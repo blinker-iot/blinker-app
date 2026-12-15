@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.app.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "paths": {
+      "capacitor-wifiprov": ["../capacitor-wifiprov/dist/esm/index.d.ts"]
+    }
+  }
+}

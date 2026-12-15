@@ -6,3 +6,14 @@ apply from: 'capacitor.settings.gradle'
 
 // Same JS/plugin identity and SDK versions; maintained Android one-shot fix.
 project(':capacitor-geolocation').projectDir = new File(rootDir, 'geolocation')
+
+// The reviewed WiFiProv SDK adds connection ownership to the provisioning module.
+def wifiProvSdkDir = providers.gradleProperty('wifiProvSdkDir').orNull
+if (wifiProvSdkDir) {
+    def sdkModule = new File(file(wifiProvSdkDir), 'provisioning')
+    if (!new File(sdkModule, 'build.gradle').isFile()) {
+        throw new GradleException('wifiProvSdkDir must point to the patched ESP provisioning SDK checkout.')
+    }
+    include ':wifiprov-esp-provisioning'
+    project(':wifiprov-esp-provisioning').projectDir = sdkModule
+}
