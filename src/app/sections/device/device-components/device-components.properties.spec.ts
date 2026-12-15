@@ -29,6 +29,16 @@ describe('UI4 existing component settings persistence boundary', () => {
     return { page, layout, saveCandidate };
   }
 
+  it('rejects cached or invalidated capability snapshots before saving', async () => {
+    for (const state of [{ fromCache: true }, { accessInvalidated: true }]) {
+      const { page, saveCandidate } = setup();
+      page.snapshot = { ...page.snapshot!, ...state };
+      await page.saveStyle();
+      expect(saveCandidate).not.toHaveBeenCalled();
+      expect(page.writable).toBe(false);
+    }
+  });
+
   it('rejects invalid raw input before any save of the previous valid widget', async () => {
     const { page, saveCandidate } = setup();
     const editing = page.editing;

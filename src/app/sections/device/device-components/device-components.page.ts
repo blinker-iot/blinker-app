@@ -83,6 +83,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.id = route.snapshot.paramMap.get('id') ?? '';
   }
 
+  get writable(): boolean {
+    return !!this.snapshot?.manifestAccepted && !this.snapshot.accessInvalidated && !this.snapshot.fromCache;
+  }
+
   get rows(): { key: string; title: string; visible: boolean }[] {
     if (!this.snapshot?.manifestAccepted) return [];
 
@@ -119,6 +123,12 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         this.stateSubscription?.unsubscribe();
         this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
           this.snapshot = snapshot;
+          if (snapshot.accessInvalidated) {
+            this.editing = undefined;
+            this.layout = undefined;
+            this.configReady = false;
+            this.error = '访问权限已失效，请重新读取。';
+          }
           this.cd.markForCheck();
         });
         this.connection = this.deviceUi.openConnection(this.id);
@@ -158,7 +168,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async setVisible(key: string, event: CustomEvent<{ checked: boolean }>): Promise<void> {
-    if (this.saving || this.loading || !this.configReady || !this.device || !this.snapshot?.manifestAccepted) return;
+    if (this.saving || this.loading || !this.configReady || !this.device || !this.writable) return;
     const device = this.device;
     const visible = event.detail.checked;
     const hidden = new Set(device.config.hiddenEndpointKeys ?? []);
@@ -263,14 +273,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async openStyle(key: string): Promise<void> {
-    if (this.saving || !this.snapshot?.manifestAccepted) return;
+    if (this.saving || !this.writable) return;
     this.error = '';
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       const { layout, revision } = await this.editableLayout();
       assertDeviceV2AccountContext(this.data, context);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.destroyed && widget) this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
+      if (!this.destroyed && this.writable && widget) this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
     } catch {
       if (!this.destroyed) this.error = '读取组件布局失败，请重试。';
     } finally {
@@ -280,7 +290,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   async saveStyle(): Promise<void> {
     const editing = this.editing;
-    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.snapshot?.manifestAccepted) return;
+    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.writable) return;
     this.saving = true;
     this.error = '';
     try {

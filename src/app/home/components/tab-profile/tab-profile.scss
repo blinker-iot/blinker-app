@@ -230,3 +230,19 @@ app-menu-list { display: block; }
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+// Give the feedback entry its own visible touch target without changing navigation.
+.support-links button.feedback-entry {
+  min-inline-size: 120px;
+  min-block-size: 48px;
+  padding: 12px 20px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--ion-color-primary);
+  border: 1px solid currentColor;
+  border-radius: 12px;
+}
+.support-links button.feedback-entry:focus-visible {
+  outline: 3px solid var(--ion-color-primary);
+  outline-offset: 3px;
+}

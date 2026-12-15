@@ -31,11 +31,11 @@
       <section class="components" aria-label="字段显示设置" [attr.aria-busy]="saving">
         @for (row of rows; track row.key) {
           <div class="row">
-            <ion-toggle justify="space-between" [checked]="row.visible" [disabled]="saving || !configReady"
+            <ion-toggle justify="space-between" [checked]="row.visible" [disabled]="saving || !configReady || !writable"
               (ionChange)="setVisible(row.key, $event)">{{ row.title }}</ion-toggle>
-            <button type="button" class="style" [disabled]="saving || !configReady || !row.visible"
-              [attr.aria-label]="'修改' + row.title + '的组件样式'"
-              (click)="openStyle(row.key)">样式</button>
+            <button type="button" class="style" [disabled]="saving || !configReady || !writable || !row.visible"
+              [attr.aria-label]="'修改' + row.title + '的功能名称与组件样式'"
+              (click)="openStyle(row.key)">名称与样式</button>
           </div>
         } @empty {
           <p class="empty">尚未读取到可配置的设备字段。</p>
@@ -50,7 +50,7 @@
     <ion-header class="control-page-header">
       <ion-toolbar>
         <ion-buttons slot="start"><ion-button class="text-action" [disabled]="saving" (click)="editing = undefined">取消</ion-button></ion-buttons>
-        <ion-title>组件样式</ion-title>
+        <ion-title>功能名称与组件样式</ion-title>
         <ion-buttons slot="end">
           <ion-button class="text-action" [disabled]="saving || editing?.invalid" (click)="saveStyle()">{{ saving ? '保存中…' : '保存' }}</ion-button>
         </ion-buttons>

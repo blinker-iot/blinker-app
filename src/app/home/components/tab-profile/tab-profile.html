@@ -67,7 +67,7 @@
           <div class="support-links">
           @for (item of menuGroup.items; track item.id) {
             @if (!item.danger) {
-              <button type="button" (click)="selectMenuItem(item)">{{ item.title }}</button>
+              <button type="button" [class.feedback-entry]="item.id === 'feedback'" (click)="selectMenuItem(item)">{{ item.title }}</button>
             }
           }
           </div>
