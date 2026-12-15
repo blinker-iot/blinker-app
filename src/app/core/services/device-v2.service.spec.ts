@@ -1,4 +1,5 @@
 import '@angular/compiler';
+import { webcrypto } from 'node:crypto';
 
 import { provideHttpClient } from '@angular/common/http';
 import {
@@ -11,6 +12,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API } from '../../configs/api.config';
 import { DataService } from './data.service';
 import { DeviceV2Service } from './device-v2.service';
+import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
+import { GatewayHttpError } from '../model/response.model';
+import { throwError } from 'rxjs';
+import { HttpClient } from '@angular/common/http';
 import { WiFiProvCloudLease, wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 
 describe('DeviceV2Service connection contract', () => {
@@ -39,6 +44,148 @@ describe('DeviceV2Service connection contract', () => {
     await service.stop();
     await localLease?.retire(async () => undefined);
     localLease = undefined;
+  });
+
+  describe('stored capabilities', () => {
+    const id = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    // Same two fields and SHA-256 as the frozen device/broker wire fixture.
+    const fresh = {
+      fingerprint: '4c765bdde27719d7beac22883b160c8b592b22d94844cd90911d3ec6c66a9dbf',
+      revision: 1, fields: [
+        { id: 1, key: 'power', kind: 0, type: 0, access: 3 },
+        { id: 2, key: 'alarm', kind: 2, type: 0, access: 8 },
+      ],
+    };
+    const reply = { status: 200, data: { ...fresh, logicalDeviceId: id, controllerSecret: 'private' } };
+    const previous = { ...fresh, revision: 0, fingerprint: 'ba'.repeat(32) };
+    const request = () => http.expectOne(API.DEVICE_V2.MANIFEST(id));
+    let cache: DeviceV2ManifestCache;
+
+    beforeEach(() => {
+      vi.stubGlobal('crypto', webcrypto);
+      localStorage.clear();
+      data.device = { list:[id], dict:{ [id]: { config:{ mode:'bbp2' }, cloudEnabled:true, data:{} } } } as any;
+      cache = TestBed.inject(DeviceV2ManifestCache);
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    });
+
+    it('serves immediately while sharing a background refresh and never installs command authority', async () => {
+      cache.save(id, previous);
+      const one = service.readStoredManifest(id);
+      const two = service.readStoredManifest(id);
+      const req = request();
+      expect(await one).toEqual(previous);
+      expect(await two).toEqual(previous);
+      expect(req.cancelled).toBe(false);
+      req.flush(reply);
+      await vi.waitFor(() => expect(cache.load(id)).toEqual(fresh));
+      expect(service.snapshot(id).manifestAccepted).toBe(false);
+      expect(localStorage.getItem(localStorage.key(0)!)).not.toContain('private');
+    });
+
+    it('rejects a structurally valid but fingerprint-mismatched gateway snapshot', async () => {
+      const read = service.readStoredManifest(id);
+      request().flush({ status: 200, data: { ...reply.data, fingerprint: 'ba'.repeat(32) } });
+      await expect(read).rejects.toThrow(/设备功能/);
+      expect(cache.load(id)).toBeUndefined();
+    });
+
+    it('does not overwrite a simultaneous direct acceptance with late HTTP data', async () => {
+      const read = service.readStoredManifest(id);
+      const req = request();
+      const direct = { ...fresh, revision: 2, fingerprint: 'ef'.repeat(32) };
+      cache.save(id, direct);
+      req.flush(reply);
+      expect(await read).toEqual(direct);
+      expect(cache.load(id)).toEqual(direct);
+    });
+
+    it('cancels a hanging read, frees its slot, and verifies a retry', async () => {
+      vi.useFakeTimers();
+      const result = service.readStoredManifest(id).catch(error => error);
+      const req = request();
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(await result).toBeInstanceOf(Error);
+      expect(req.cancelled).toBe(true);
+      vi.useRealTimers();
+      const retry = service.readStoredManifest(id);
+      request().flush(reply);
+      expect(await retry).toEqual(fresh);
+    });
+
+    it('preserves a cached schema across network failure and cancels when provisioning takes ownership', async () => {
+      cache.save(id, previous);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      request().flush({}, {status: 503, statusText:'Offline'});
+      await Promise.resolve(); await Promise.resolve();
+      expect(cache.load(id)).toEqual(previous);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      const req = request();
+      localLease = wiFiProvCloudBoundary.enter();
+      expect(req.cancelled).toBe(true);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      http.expectNone(API.DEVICE_V2.MANIFEST(id));
+    });
+
+    it('revokes even a displayed copy on access loss and refuses stale store notifications', async () => {
+      cache.save(id, previous);
+      const changes = vi.fn();
+      cache.changes$.subscribe(changes);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      request().flush({}, { status: 403, statusText:'Revoked' });
+      await vi.waitFor(() => expect(changes).toHaveBeenCalledWith({id, invalidated:true}));
+      cache.save(id, previous);
+      expect(cache.load(id)).toBeUndefined();
+      expect(cache.canDisplay(id)).toBe(false);
+    });
+
+    it('rejects a late reply under a different server', async () => {
+      const url = API.BASE_URL;
+      try {
+        const result = service.readStoredManifest(id);
+        const req = request();
+        Object.assign(API, {BASE_URL:'https://elsewhere.example'});
+        req.flush(reply);
+        await expect(result).rejects.toThrow(/访问状态/);
+        expect(cache.load(id)).toBeUndefined();
+      } finally { Object.assign(API, {BASE_URL:url}); }
+    });
+
+    it.each([
+      [404, 'DEVICE_V2_MANIFEST_NOT_READY', true],
+      [404, 'DEVICE_NOT_FOUND', false],
+      [403, 'AUTHORIZATION_DENIED', false],
+    ] as const)('handles the production interceptor response %s / %s', async (httpStatus, code, available) => {
+      cache.save(id, previous);
+      const get = vi.spyOn(TestBed.inject(HttpClient), 'get').mockReturnValue(
+        throwError(() => new GatewayHttpError({ httpStatus, code, message:'diagnostics' })));
+      try {
+        await service.readStoredManifest(id);
+        await Promise.resolve();
+        expect(cache.canDisplay(id)).toBe(available);
+        expect(cache.load(id)).toEqual(available ? previous : undefined);
+      } finally { get.mockRestore(); }
+    });
+
+    it('uses an active share in memory without calling an owner-only route', async () => {
+      data.device.dict[id].config.isShared = true;
+      data.device.dict[id].data = { shareId:'grant', accessRole:'viewer' };
+      cache.save(id, previous);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      http.expectNone(API.DEVICE_V2.MANIFEST(id));
+    });
+
+    it('cancels pending reads at logout without seeding the next session', async () => {
+      const read = service.readStoredManifest(id);
+      const req = request();
+      data.auth = null;
+      expect(req.cancelled).toBe(true);
+      await expect(read).rejects.toThrow(/访问状态/);
+      expect(cache.load(id)).toBeUndefined();
+    });
   });
 
   it('requests an explicit BBP/2 WebSocket credential and rejects silent TCP fallback', async () => {

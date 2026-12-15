@@ -1,12 +1,12 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable, NgZone, OnDestroy } from '@angular/core';
-import { BehaviorSubject, Observable, defer, firstValueFrom, takeUntil, throwError } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, switchMap, takeUntil, throwError, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
 import { DeviceV2AccountClient, DeviceV2AccountState, DeviceV2AccountSuspendedError } from '../device-v2/account-client';
 import { wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 import { openMqttDeviceV2Channel } from '../device-v2/mqtt-channel';
-import { AccountConnectionResponse } from '../model/response.model';
+import { AccountConnectionResponse, GatewayHttpError } from '../model/response.model';
 import {
   DeviceV2Ack,
   DeviceV2Manifest,
@@ -14,6 +14,7 @@ import {
   DeviceV2TargetSnapshot,
   DeviceV2TelemetryLease,
   DeviceV2TelemetryOptions,
+  decodeCachedManifest,
 } from '../protocol/device-v2';
 import { DataService } from './data.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
@@ -28,6 +29,8 @@ export class DeviceV2Service implements OnDestroy {
   private readonly client: DeviceV2AccountClient;
   private accountId?: string;
   private readonly unsubscribeBoundary: () => void;
+  private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
+  private readonly cancelReads = new Subject<void>();
 
   constructor(
     private readonly http: HttpClient,
@@ -41,6 +44,7 @@ export class DeviceV2Service implements OnDestroy {
     );
     this.store = this.client.store;
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
+      if (blocked) this.cancelReads.next();
       void this.client.setSuspended(blocked).catch(() => undefined);
     });
     this.store.subscribe((logicalDeviceId, snapshot) => zone.run(() => {
@@ -68,6 +72,8 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.cancelReads.next();
+    this.cancelReads.complete();
     this.unsubscribeBoundary();
     void this.client.stop().catch(() => undefined);
   }
@@ -97,6 +103,7 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   stop(): Promise<void> {
+    this.cancelReads.next();
     return this.client.stop();
   }
 
@@ -137,25 +144,77 @@ export class DeviceV2Service implements OnDestroy {
     return this.client.snapshot(logicalDeviceId);
   }
 
-  async readStoredManifest(logicalDeviceId: string): Promise<DeviceV2Manifest> {
-    const epoch = this.data.sessionEpoch;
-    const response = await firstValueFrom(this.http.get<{
-      status: number;
-      data: DeviceV2Manifest & { logicalDeviceId: string };
-    }>(API.DEVICE_V2.MANIFEST(logicalDeviceId)));
-
-    if (epoch !== this.data.sessionEpoch) throw new Error('登录状态已变化');
-    if (response.status !== 200 || response.data?.logicalDeviceId !== logicalDeviceId
-      || !this.manifestCache.valid(response.data)) {
-      throw new Error('设备能力快照无效');
+  async readStoredManifest(id: string): Promise<DeviceV2Manifest> {
+    const scope = this.manifestCache.scope(id);
+    if (!scope) throw new Error('设备已移除或暂无访问权限');
+    const cached = this.manifestCache.load(id);
+    const device = this.data.getDevice(id);
+    // The gateway's stored manifest route is owner-only. A share's live
+    // capabilities must not be discarded because that route returns 404.
+    if (wiFiProvCloudBoundary.blocked || !device?.cloudEnabled || device.config.isShared) {
+      if (cached) return cached;
+      throw new Error('请在设备连接后查看设备功能');
     }
+    // Only the caller with no displayable copy waits for the gateway. A refresh
+    // never acquires live state, connects a transport or grants write access.
+    let refresh = this.reads.get(scope);
+    if (!refresh) {
+      refresh = this.refreshManifest(id, scope, cached?.fingerprint)
+        .finally(() => this.reads.delete(scope));
+      this.reads.set(scope, refresh);
+    }
+    if (!cached) return refresh;
+    void refresh.catch(() => undefined);
+    return cached;
+  }
 
-    const live = this.store.snapshot(logicalDeviceId);
-    const manifest = live.manifestAccepted && live.manifest ? live.manifest : response.data;
+  private async refreshManifest(id: string, scope: object, previous?: string): Promise<DeviceV2Manifest> {
+    const cache = this.manifestCache;
+    try {
+      const manifest = await firstValueFrom(this.http.get<{
+        status: number;
+        errorCode?: string;
+        data: DeviceV2Manifest & { logicalDeviceId: string };
+      }>(API.DEVICE_V2.MANIFEST(id)).pipe(
+        switchMap(async response => {
+          if (response.status !== 200 || response.data?.logicalDeviceId !== id || !cache.valid(response.data)) {
+            throw new GatewayHttpError({ httpStatus: response?.status, code: response?.errorCode ?? 'INVALID_MANIFEST',
+              message: '设备能力快照无效' });
+          }
+          // Verify the same canonical fingerprint as a live BBP/2 transfer,
+          // without installing the HTTP result in the live command store.
+          const verifier = new DeviceV2Store(undefined, 1, candidate => candidate === id);
+          const result = await verifier.applyManifestPage(id, decodeCachedManifest(response.data));
+          if (!result.manifest) throw new Error('设备能力快照无效');
+          return result.manifest;
+        }),
+        timeout({ first: 4500 }),
+        takeUntil(this.cancelReads),
+        takeUntil(cache.changes$.pipe(filter(change => change.id === id && change.invalidated))),
+      ));
 
-    this.manifestCache.save(logicalDeviceId, manifest);
-
-    return manifest;
+      if (cache.scope(id) !== scope || wiFiProvCloudBoundary.blocked) throw new Error('设备访问状态已变化');
+      // An accepted LAN/BLE manifest can arrive while HTTP or hashing is pending.
+      const latest = cache.load(id);
+      if (latest && latest.fingerprint !== previous) return latest;
+      const live = this.store.snapshot(id);
+      const chosen = live.manifestAccepted && live.manifest ? live.manifest : manifest;
+      cache.saveVerifiedResponse(id, chosen, scope);
+      return chosen;
+    } catch (error) {
+      if (cache.scope(id) !== scope) throw new Error('设备访问状态已变化');
+      const failure = error as { status?: number; error?: { errorCode?: string; code?: string } };
+      const status = error instanceof GatewayHttpError ? error.httpStatus : failure?.status;
+      const code = error instanceof GatewayHttpError ? error.code : failure?.error?.errorCode ?? failure?.error?.code;
+      if (status === 401 || status === 403 || status === 410
+          || (status === 404 && code !== 'DEVICE_V2_MANIFEST_NOT_READY')) {
+        cache.deny(id);
+        throw new Error('设备已移除或暂无访问权限');
+      }
+      const latest = cache.load(id);
+      if (latest) return latest;
+      throw new Error('暂时无法获取设备功能，请稍后重试');
+    }
   }
 
   private watchInventoryPresence(data: DataService): void {

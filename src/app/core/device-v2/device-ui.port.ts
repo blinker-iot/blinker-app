@@ -89,6 +89,10 @@ export interface DeviceUiEndpoint {
 }
 
 export interface DeviceUiSnapshot {
+  /** Display-only schema. Never marks a live connection or grants writes. */
+  fromCache?: boolean;
+  /** Discard the preceding device layout, including its locally rendered copy. */
+  accessInvalidated?: boolean;
   manifestRevision: number | null;
   manifestFingerprint: string | null;
   manifestAccepted: boolean;
@@ -931,17 +935,33 @@ export class DeviceUiPort {
   }
 
   async readStoredSnapshot(logicalDeviceId: string): Promise<DeviceUiSnapshot | undefined> {
+    const scope = this.manifestCache?.scope?.(logicalDeviceId);
     const manifest = await this.deviceV2.readStoredManifest(logicalDeviceId);
 
-    return this.cachedSnapshot(logicalDeviceId, manifest);
+    if (scope !== this.manifestCache?.scope?.(logicalDeviceId)
+      || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return undefined;
+    return this.cachedSnapshot(logicalDeviceId, this.manifestCache?.load?.(logicalDeviceId) ?? manifest);
   }
 
   watchState(logicalDeviceId: string): Observable<DeviceUiSnapshot> {
     return new Observable(subscriber => {
+      const scope = this.manifestCache?.scope?.(logicalDeviceId);
       let selected = this.transport(logicalDeviceId).value;
       let detachLan = () => undefined;
 
+      const invalidate = () => {
+        this.zone.run(() => {
+          subscriber.next({ accessInvalidated: true, manifestAccepted: false,
+            manifestFingerprint: null, manifestRevision: null, stateRevision: null,
+            stateFresh: false, endpoints: [] });
+          // A newly granted device or account needs a new subscription.
+          subscriber.complete();
+        });
+      };
       const publish = (snapshot: DeviceV2TargetSnapshot) => {
+        if (subscriber.closed) return;
+        if (scope !== this.manifestCache?.scope?.(logicalDeviceId)
+          || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return invalidate();
         const mapped = this.mapSnapshot(snapshot);
 
         this.zone.run(() => subscriber.next(
@@ -964,6 +984,11 @@ export class DeviceUiPort {
       bindLan();
 
       const lanSubscription = this.lanChanges.subscribe(id => { if (id === logicalDeviceId) { bindLan(); publishSelected(); } });
+      const cacheSubscription = this.manifestCache?.changes$?.subscribe(change => {
+        if (change.id !== logicalDeviceId) return;
+        if (change.invalidated) invalidate();
+        else publishSelected();
+      });
 
       const transportSubscription = this.transport(logicalDeviceId).subscribe(value => {
         selected = value;
@@ -980,6 +1005,7 @@ export class DeviceUiPort {
       });
 
       return () => {
+        cacheSubscription?.unsubscribe();
         transportSubscription.unsubscribe();
         detachCloud();
         detachBle();
@@ -1030,6 +1056,19 @@ export class DeviceUiPort {
   }
 
   private async dispatchCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<void> {
+    if (this.manifestCache?.canDisplay?.(logicalDeviceId) === false) throw new Error('设备已移除或暂无访问权限');
+    const device = this.data.getDevice(logicalDeviceId);
+    if (device?.config?.isShared && (device.data?.canCommand !== true
+      || (device.data.commandEndpointKeys !== null && (!Array.isArray(device.data.commandEndpointKeys)
+        || !device.data.commandEndpointKeys.includes(endpointKey))))) throw new Error('暂无此功能的控制权限');
+    // Cached endpoint flags describe the widget shape only. The selected
+    // transport must independently have accepted the schema and fresh state.
+    if (this.manifestCache?.load?.(logicalDeviceId)) {
+      const selected = this.transport(logicalDeviceId).value;
+      const current = selected === 'lan' ? this.lanSession(logicalDeviceId)?.store.snapshot(logicalDeviceId)
+        : selected === 'ble' ? this.ble.snapshot(logicalDeviceId) : this.deviceV2.snapshot(logicalDeviceId);
+      if (!current || !isDeviceV2TargetReady(current)) throw new Error('设备暂未连接，请连接后再操作');
+    }
     if (this.transport(logicalDeviceId).value === 'lan') {
       const session = this.lanSession(logicalDeviceId);
 
@@ -1178,19 +1217,18 @@ export class DeviceUiPort {
 
   private cachedSnapshot(
     logicalDeviceId: string,
-    manifest: DeviceV2Manifest | undefined = this.manifestCache?.load(logicalDeviceId),
+    manifest: DeviceV2Manifest | undefined = this.manifestCache?.load?.(logicalDeviceId),
   ): DeviceUiSnapshot | undefined {
 
-    return manifest ? this.mapSnapshot({
-      manifest,
+    return manifest ? {
+      fromCache: true,
+      manifestRevision: manifest.revision,
+      manifestFingerprint: manifest.fingerprint,
       manifestAccepted: true,
       stateRevision: null,
       stateFresh: false,
-      values: Object.create(null),
-      eventInterrupted: true,
-      cloudReachable: null,
-      cloudLastSeenAt: null,
-    }) : undefined;
+      endpoints: manifest.fields.map(field => this.mapEndpoint(field)),
+    } : undefined;
   }
 
   private mapEndpoint(field: DeviceV2ManifestField, value?: DeviceV2Value): DeviceUiEndpoint {

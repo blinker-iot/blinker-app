@@ -10,6 +10,8 @@ import {
   DeviceV2ValueType,
 } from '../protocol/device-v2';
 import { DeviceUiPort } from './device-ui.port';
+import { generateDefaultPageLayout } from './page-layout';
+import { deviceUiRange } from './endpoint-control';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -588,7 +590,42 @@ describe('DeviceUiPort', () => {
     expect(snapshot.manifestAccepted).toBe(true);
     expect(snapshot.manifestFingerprint).toBe('ab'.repeat(32));
     expect(snapshot.stateFresh).toBe(false);
+    expect(snapshot.fromCache).toBe(true);
+    expect(deviceUiRange(snapshot.endpoints[0])).toEqual({minimum: 0, maximum: 100, step: 5});
+    expect(generateDefaultPageLayout(snapshot).widgets[0].type).toBe('slider');
     expect(snapshot.endpoints.map(endpoint => endpoint.key)).toEqual(['level']);
+    await expect(port.sendCommand(logicalDeviceId, 'level', 20)).rejects.toThrow(/连接/);
+  });
+
+  it('updates the offline layout, prefers live state, drops a revoked subscription and blocks dispatch', async () => {
+    let live = { ...rawSnapshot(), manifest: null, manifestAccepted: false, stateFresh: false };
+    const changes$ = new Subject<{id: string; invalidated: boolean}>();
+    let cached = rawSnapshot().manifest;
+    const scope = {};
+    const authorized = vi.fn(() => true);
+    const cache = { load: () => cached, changes$, scope: () => scope, canDisplay: authorized };
+    const cloud = { state: new BehaviorSubject('stopped'), snapshot: () => live, command: vi.fn(),
+      store: { subscribe: () => () => undefined } };
+    const port = new DeviceUiPort(cloud as any, {subscribe: () => () => undefined} as any,
+      {run: fn => fn()} as any, {active: new BehaviorSubject(true)} as any, inventory() as any, cache as any);
+    const values = [];
+    const sub = port.watchState(logicalDeviceId).subscribe(value => values.push(value));
+    expect(values.at(-1)).toMatchObject({fromCache: true, stateFresh: false});
+    const oldLayout = generateDefaultPageLayout(values.at(-1));
+    cached = { ...cached, revision: 4, fingerprint: 'ef'.repeat(32) };
+    changes$.next({ id: logicalDeviceId, invalidated: false });
+    expect(values.at(-1)).toMatchObject({fromCache: true, manifestRevision: 4});
+    live = rawSnapshot();
+    changes$.next({ id: logicalDeviceId, invalidated: false });
+    expect(values.at(-1)).toMatchObject({stateFresh: true, manifestRevision: 3});
+    expect(generateDefaultPageLayout(values.at(-1))).toEqual(oldLayout);
+    authorized.mockReturnValue(false);
+    changes$.next({id: logicalDeviceId, invalidated: true});
+    expect(values.at(-1)).toMatchObject({ accessInvalidated: true, manifestAccepted: false, endpoints: [] });
+    expect(sub.closed).toBe(true);
+    expect(changes$.observed).toBe(false);
+    await expect(port.sendCommand(logicalDeviceId, 'level', 20)).rejects.toThrow(/访问权限/);
+    expect(cloud.command).not.toHaveBeenCalled();
   });
 
   it('syncs an owner PresenceKey before proving a pure BLE credential', async () => {
