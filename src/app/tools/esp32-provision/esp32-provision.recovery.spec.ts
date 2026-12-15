@@ -7,6 +7,7 @@ import { base64UrlEncode } from '../../core/device-v2/ble-direct/wire';
 import { createWiFiProvUnknownCheckpoint, WiFiProvUnknownRecovery, WIFI_PROV_UNKNOWN_TTL_MS }
   from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { Esp32ProvisionPage } from './esp32-provision.page';
+import { GatewayHttpError } from '../../core/model/response.model';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   getCapabilities: vi.fn(), addListener: vi.fn(), stopBleScan: vi.fn(), clearState: vi.fn(),
@@ -150,6 +151,32 @@ describe('AR-4t persistent UNKNOWN explicit read-only recovery Page', () => {
     expect(f.page.wifiCloudState).toBe('error'); expect(f.page.canCheckWiFiCloud).toBe(true);
     expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce(); expect(f.page.unknownRecoveries).toEqual([f.candidate]);
     expect(f.record.wifiUnknown).toBe(f.candidate.checkpoint); expect(f.store.clearUnknown).not.toHaveBeenCalled(); f.noWrites();
+  });
+
+  it.each([404, 409, 410])('normalized Gateway HTTP %s blocks explicit UNKNOWN recovery without clearing its record', async httpStatus => {
+    const f = setup(); await f.page.ngOnInit();
+    f.management.readProvisioningCloudV2.mockRejectedValueOnce(new GatewayHttpError({ httpStatus,
+      code: `HTTP_${httpStatus}`, message: 'Synthetic normalized response' }));
+    await f.page.recoverUnknownWiFi(f.candidate);
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'unknown', cloud: 'blocked', reason: 'context-changed' });
+    expect(f.page.canCheckWiFiCloud).toBe(false);
+    await f.page.checkUnknownWiFiCloud();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(f.record.wifiUnknown).toBe(f.candidate.checkpoint);
+    expect(f.page.unknownRecoveries).toEqual([f.candidate]);
+    expect(f.store.clearUnknown).not.toHaveBeenCalled(); f.noWrites();
+  });
+
+  it.each([0, 401, 503])('normalized Gateway HTTP %s preserves the existing explicit-read recovery policy', async httpStatus => {
+    const f = setup(); await f.page.ngOnInit();
+    f.management.readProvisioningCloudV2.mockRejectedValueOnce(new GatewayHttpError({ httpStatus,
+      code: `HTTP_${httpStatus}`, message: 'Synthetic normalized response' }));
+    await f.page.recoverUnknownWiFi(f.candidate); await turn();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'unknown', cloud: 'unavailable' });
+    expect(f.page.canCheckWiFiCloud).toBe(true);
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(f.record.wifiUnknown).toBe(f.candidate.checkpoint);
+    expect(f.store.clearUnknown).not.toHaveBeenCalled(); f.noWrites();
   });
 
   it('dismisses only the exact UNKNOWN hint without allocation completion, credential deletion or Cloud', async () => {

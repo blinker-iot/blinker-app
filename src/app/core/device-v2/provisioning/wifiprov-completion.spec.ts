@@ -1,5 +1,6 @@
 import { base64UrlEncode } from '../ble-direct/wire';
 import type { WiFiProvCloudReadResult } from '../../model/response.model';
+import { GatewayHttpError } from '../../model/response.model';
 import { WiFiProvCloudObservation, WiFiProvCloudReconciliation, WiFiProvCloudReadPorts }
   from './wifiprov-cloud-reconciliation';
 import { confirmWiFiProvCompletion, wiFiProvCompletionResult, WiFiProvCompletionPorts,
@@ -94,6 +95,28 @@ describe('WiFiProv product completion, independent of official receipt', () => {
       cloud: 'blocked', outcome: 'unconfirmed', reason: 'context-changed' });
     expect(f.ports.read).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
   });
+
+  for (const receipt of ['confirmed', 'unknown'] as const) {
+    it.each([401, 403, 404, 409, 410])(`normalized Gateway HTTP %s blocks with the original ${receipt} receipt`, async httpStatus => {
+      const f = fixture();
+      vi.mocked(f.ports.read).mockRejectedValue(new GatewayHttpError({ httpStatus, code: `HTTP_${httpStatus}`,
+        message: 'Synthetic normalized response' }));
+      await expect(confirmWiFiProvCompletion(receipt, f.ports)).resolves.toEqual({ officialReceipt: receipt,
+        cloud: 'blocked', outcome: receipt === 'confirmed' ? 'wifi-connected' : 'unconfirmed', reason: 'context-changed' });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(f.ports.read).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([0, 500, 503])(`normalized Gateway HTTP %s stays unavailable with the original ${receipt} receipt`, async httpStatus => {
+      const f = fixture();
+      vi.mocked(f.ports.read).mockRejectedValue(new GatewayHttpError({ httpStatus, code: `HTTP_${httpStatus}`,
+        message: 'Synthetic transport or server error' }));
+      await expect(confirmWiFiProvCompletion(receipt, f.ports)).resolves.toEqual({ officialReceipt: receipt,
+        cloud: 'unavailable', outcome: receipt === 'confirmed' ? 'wifi-connected' : 'unconfirmed', reason: 'read-error' });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(f.ports.read).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
+    });
+  }
 
   it('initial account/generation failure prevents even the first read', async () => {
     const f = fixture(); vi.mocked(f.ports.assertCurrent).mockImplementation(() => { throw Error('old account'); });

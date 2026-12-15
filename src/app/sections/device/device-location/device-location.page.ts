@@ -219,12 +219,12 @@ export class DeviceLocationPage implements OnDestroy {
   }
 
   startEditing(): void {
-    if (!this.canMutate || !this.record || this.locationSource !== 'installation') return;
+    if (!this.canMutate || !this.record || this.editing || this.locationSource !== 'installation') return;
     this.locationWatch.pause();
     this.editing = true; this.viewingSaved = false; this.clearPrompt = false; this.notice = ''; this.locationError = '';
     this.useRecord(this.record);
     this.mark();
-    if (!this.record.location) void this.locate();
+    // Opening the editor is a map preview, never consent to phone positioning.
   }
   cancelEditing(): void {
     if (this.busy) return;

@@ -1,4 +1,5 @@
 import type { WiFiProvCloudCheck } from './wifiprov-cloud-reconciliation';
+import { GatewayHttpError } from '../../model/response.model';
 
 export type WiFiProvOfficialReceipt = 'confirmed' | 'rejected' | 'unknown';
 export type WiFiProvCompletionCloud = 'checking' | WiFiProvCloudCheck | 'blocked';
@@ -116,7 +117,8 @@ function isContextError(error: unknown): boolean {
   const value = error as { contextChanged?: boolean; status?: number; code?: string; message?: string;
     error?: { errorCode?: string } } | null;
   const code = value?.error?.errorCode ?? value?.code ?? value?.message ?? '';
-  return value?.contextChanged === true || [401, 403, 404, 409, 410].includes(value?.status ?? 0)
+  const status = error instanceof GatewayHttpError ? error.httpStatus : value?.status;
+  return value?.contextChanged === true || [401, 403, 404, 409, 410].includes(status ?? 0)
     || ['WIFIPROV_KEY_CONTEXT_CHANGED', 'WIFIPROV_DEVICE_CONTEXT_CHANGED', 'WIFIPROV_CHECKPOINT_EXPIRED',
       'WIFIPROV_CHECKPOINT_NOT_CURRENT', 'WIFIPROV_ADMIN_EPOCH_CONFLICT', 'WIFIPROV_CHECKPOINT_CONFLICT',
       'WIFIPROV_CHECKPOINT_CHANGED', 'WIFIPROV_ALLOCATION_CONFLICT', 'WIFIPROV_ALLOCATION_CHANGED',

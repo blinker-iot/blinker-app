@@ -93,7 +93,7 @@ import { DeviceV2ManagementService } from 'src/app/core/services/device-v2-manag
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 import { AppVisibilityService, AppVisibilityTransition } from 'src/app/core/services/app-visibility.service';
-import { DeviceKeyContext } from 'src/app/core/model/response.model';
+import { DeviceKeyContext, GatewayHttpError } from 'src/app/core/model/response.model';
 import {
   BleDevice,
   ConnectOptions,
@@ -2819,7 +2819,8 @@ function unknownLocalStep<T>(signal: AbortSignal, work: () => Promise<T>): Promi
 
 function isUnknownRecoveryInvalid(error: unknown): boolean {
   const value = error as { status?: number; code?: string; message?: string; error?: { errorCode?: string } } | null;
-  return [404, 409, 410].includes(value?.status ?? 0)
+  const status = error instanceof GatewayHttpError ? error.httpStatus : value?.status;
+  return [404, 409, 410].includes(status ?? 0)
     || ['WIFIPROV_CHECKPOINT_NOT_CURRENT', 'WIFIPROV_KEY_CONTEXT_CHANGED', 'DEVICE_V2_NOT_FOUND', 'DEVICE_V2_NOT_CURRENT']
       .includes(value?.error?.errorCode ?? value?.code ?? value?.message ?? '');
 }

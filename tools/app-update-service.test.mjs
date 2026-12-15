@@ -1,0 +1,167 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync } from 'node:child_process';
+import ts from 'typescript';
+import { BehaviorSubject } from 'rxjs';
+const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
+const baseline=process.argv.includes('--baseline');
+const sourcePath='src/app/core/services/update.service.ts';
+const source=baseline?execFileSync('git',['show','96b724cc07a7edb7a94d093d909e56424d573eaf:'+sourcePath],{cwd:root,encoding:'utf8',windowsHide:true}):fs.readFileSync(path.join(root,sourcePath),'utf8');
+const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020,experimentalDecorators:true}}).outputText;
+const register=(name,fn)=>test(name,{skip:baseline&&!name.startsWith('ordinary check'),timeout:5000},fn);
+const deferred=()=>{let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no;});return{promise,resolve,reject};};
+const turn=()=>new Promise(resolve=>setImmediate(resolve));
+function harness(options={}) {
+ const active={id:'builtin',version:'1.0',status:'success',checksum:''};
+ const candidate={id:'cache-new',version:'2.0',status:'pending',checksum:''};
+ const calls=[],events=new Map(); let saved=options.saved??null,activeListener;
+ const native={
+  current:async()=>({bundle:active}),list:async()=>({bundles:[active]}),getNextBundle:async()=>undefined,
+  isAutoUpdateEnabled:async()=>({enabled:options.nativeAuto??false}),
+  getLatest:async()=>{calls.push(['getLatest']);return{version:'2.0',url:'https://updates.example.invalid/update',sessionKey:'synthetic-session',manifest:[{file_name:'index.html',file_hash:'synthetic-hash',download_url:'https://updates.example.invalid/index'}]};},
+  download:async params=>{calls.push(['download',params]);return candidate;},
+  next:async params=>{calls.push(['next',params]);},reload:async()=>{calls.push(['reload']);},
+  addListener:async(name,callback)=>{events.set(name,callback);return{remove:async()=>{events.delete(name);calls.push(['remove',name]);}};},
+ };
+ const host={available:()=>options.available??true,readPreference:()=>saved,writePreference:value=>{saved=value;calls.push(['preference',value]);},onActive:async callback=>{activeListener=callback;callback(options.active??true);return{remove:async()=>calls.push(['remove-active'])};}};
+ const module={exports:{}};
+ const context=vm.createContext({console,Promise,setTimeout,clearTimeout});
+ const require=name=>{
+  if(name==='@angular/core')return{Injectable:()=>x=>x,Inject:()=>()=>{}};
+  if(name==='rxjs')return{BehaviorSubject};
+  if(name==='./app-updater.port')return{APP_UPDATER:{},APP_UPDATE_HOST:{}};
+  if(name==='@capacitor/app')return{App:{getInfo:async()=>({version:'1.0'})}};
+  if(name==='@ionic/angular/standalone'||name==='@angular/common/http'||name==='src/app/configs/app.config')return{};
+  throw Error('Unexpected runtime dependency '+name);
+ };
+ vm.runInContext('(function(require,module,exports){'+compiled+'\n})',context,{filename:sourcePath})(require,module,module.exports);
+ const service=new module.exports.UpdateService(native,host);
+ return{service,native,host,active,candidate,calls,events,get saved(){return saved;},pause:()=>activeListener(false),resume:()=>activeListener(true)};
+}
+register('ordinary check uses the native configured feed and reports availability',async()=>{
+ const h=harness();const result=await h.service.checkForUpdate();assert.equal(result,true);assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);
+});
+register('default is manual with no eager query and preserves native mode',async()=>{
+ const h=harness();await h.service.init();assert.equal(h.service.state.automatic,false);assert.equal(h.calls.length,0);
+ const legacy=harness({nativeAuto:true});await legacy.service.init();assert.equal(legacy.service.state.nativeAutomatic,true);assert.equal(await legacy.service.setAutomatic(false),false);await legacy.service.checkUpdate();assert.equal(legacy.calls.length,0);
+});
+register('unsupported host never calls the native plugin',async()=>{
+ const h=harness({available:false});h.native.current=()=>{throw Error('must not call');};await h.service.init();await h.service.checkUpdate();assert.equal(h.service.state.phase,'unsupported');assert.equal(h.calls.length,0);
+});
+register('duplicate checks share one flight and a successful session query is reused',async()=>{
+ const h=harness(),d=deferred();h.native.getLatest=()=>{h.calls.push(['getLatest']);return d.promise;};
+ const first=h.service.checkUpdate(),second=h.service.checkUpdate();assert.equal(first,second);await turn();assert.equal(h.calls.length,1);
+ d.resolve({kind:'up_to_date',error:'already-current'});await first;await h.service.checkUpdate();assert.equal(h.calls.length,1);assert.equal(h.service.state.phase,'current');
+ await h.service.checkUpdate(true);assert.equal(h.calls.length,2);
+});
+register('cancellation retires a late result but keeps the native single flight',async()=>{
+ const h=harness(),d=deferred();h.native.getLatest=()=>{h.calls.push(['getLatest']);return d.promise;};const first=h.service.checkUpdate();await turn();
+ h.service.cancelCheck();assert.equal(h.service.state.phase,'waiting');assert.equal(h.service.checkUpdate(),first);assert.equal(h.service.state.busy,true);
+ d.resolve({version:'2',url:'https://updates.example.invalid/late'});await first;assert.equal(h.calls.length,1);assert.equal(h.service.state.phase,'idle');assert.equal(h.service.state.availableVersion,'');
+});
+register('backgrounded query cannot publish or start a duplicate download on resume',async()=>{
+ const h=harness(),d=deferred();h.native.getLatest=()=>{h.calls.push(['getLatest']);return d.promise;};const first=h.service.checkUpdate();await turn();h.pause();h.resume();
+ d.resolve({version:'2',url:'https://updates.example.invalid/late'});await first;await turn();assert.equal(h.service.state.availableVersion,'');assert.equal(h.calls.length,1);
+});
+register('saved automatic choice restores and checks/downloads at most once',async()=>{
+ const h=harness({saved:true});await h.service.init();for(let i=0;i<8;i++)await turn();h.pause();h.resume();await h.service.init();await turn();
+ assert.equal(h.service.state.automatic,true);assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);assert.equal(h.calls.filter(c=>c[0]==='download').length,1);assert.equal(h.calls.some(c=>c[0]==='reload'||c[0]==='next'),false);
+});
+register('disabling while an automatic check is pending prevents a late download',async()=>{
+ const h=harness({saved:true}),d=deferred();h.native.getLatest=()=>{h.calls.push(['getLatest']);return d.promise;};await h.service.init();await turn();assert.equal(await h.service.setAutomatic(false),true);
+ d.resolve({version:'2',url:'https://updates.example.invalid/late'});for(let i=0;i<5;i++)await turn();assert.equal(h.saved,false);assert.equal(h.calls.filter(c=>c[0]==='download').length,0);
+});
+register('preference write failure cannot display a choice as applied',async()=>{
+ const h=harness();h.host.writePreference=()=>{throw Error('synthetic-storage-failure');};await h.service.init();assert.equal(await h.service.setAutomatic(true),false);assert.equal(h.saved,null);assert.equal(h.service.state.automatic,false);assert.equal(h.service.state.error,'preference');
+});
+register('classified no-update and blocked responses never become downloadable',async()=>{
+ for(const kind of ['up_to_date','blocked']){const h=harness();h.native.getLatest=async()=>({kind,error:'synthetic'});await h.service.checkUpdate();assert.equal(h.service.state.phase,kind==='up_to_date'?'current':'error');assert.equal(h.calls.length,0);}
+});
+register('query failure allows an explicit retry without changing authority',async()=>{
+ const h=harness();h.native.getLatest=async()=>{throw Error('synthetic-failure');};await h.service.checkUpdate();assert.equal(h.service.state.error,'check');
+ h.native.getLatest=async()=>({kind:'up_to_date'});await h.service.checkUpdate(true);assert.equal(h.service.state.phase,'current');
+});
+register('manifest sessionKey is forwarded verbatim without inventing ZIP checksum',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();const params=h.calls.find(c=>c[0]==='download')[1];assert.equal(params.sessionKey,'synthetic-session');assert.equal('checksum'in params,false);assert.equal(params.manifest.length,1);assert.equal(h.service.state.phase,'ready');
+});
+register('cache reuse requires a native download result with the existing usable ID',async()=>{
+ const h=harness();h.native.list=async()=>({bundles:[h.active,h.candidate]});await h.service.checkUpdate();await h.service.downloadUpdate();assert.equal(h.service.state.cached,true);assert.equal(h.calls.filter(c=>c[0]==='download').length,1);
+});
+register('ambiguous or failed cache is not silently reused or deleted',async()=>{
+ for(const copies of [[{id:'a',version:'2.0',status:'error'}],[{id:'a',version:'2.0',status:'pending'},{id:'b',version:'2.0',status:'pending'}]]){
+ const h=harness();h.native.list=async()=>({bundles:[h.active,...copies]});await h.service.checkUpdate();await h.service.downloadUpdate();assert.equal(h.service.state.error,'download');assert.equal(h.calls.filter(c=>c[0]==='download').length,0);}
+});
+register('unsettled native download cannot be duplicated or falsely cancelled',async()=>{
+ const h=harness(),d=deferred();h.native.download=()=>{h.calls.push(['download']);return d.promise;};await h.service.checkUpdate();const first=h.service.downloadUpdate();await turn();h.service.cancelCheck();assert.equal(h.service.downloadUpdate(),first);assert.equal(h.service.state.busy,true);d.resolve(h.candidate);await first;assert.equal(h.calls.filter(c=>c[0]==='download').length,1);
+});
+register('empty undefined next is accepted but a malformed object blocks mutation',async()=>{
+ const h=harness();h.native.getNextBundle=async()=>({});await h.service.checkUpdate();assert.equal(h.service.state.error,'read');assert.equal(h.calls.length,0);
+});
+register('apply revalidates the exact cached ID and no ready acknowledgement is fabricated',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();h.native.list=async()=>({bundles:[h.active,h.candidate]});await h.service.applyUpdate();assert.deepEqual(h.calls.filter(c=>c[0]==='next').map(c=>c[1].id),['cache-new']);assert.equal(h.calls.filter(c=>c[0]==='reload').length,1);assert.equal(h.service.state.phase,'applying');
+});
+register('disappearing cache or another scheduled version prevents apply',async()=>{
+ for(const foreign of [false,true]){const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();const other={id:'other',version:'3',status:'pending'};
+ h.native.list=async()=>({bundles:foreign?[h.active,h.candidate,other]:[h.active]});h.native.getNextBundle=async()=>foreign?other:undefined;await h.service.applyUpdate();assert.equal(h.service.state.error,'apply');assert.equal(h.calls.some(c=>c[0]==='next'||c[0]==='reload'),false);}
+});
+register('reload failure can recover by reading real pending state without redownload',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();h.native.list=async()=>({bundles:[h.active,h.candidate]});h.native.getNextBundle=async()=>h.candidate;h.native.reload=async()=>{throw Error('synthetic-reload-failure');};await h.service.applyUpdate();assert.equal(h.service.state.error,'apply');await h.service.refreshStatus();assert.equal(h.service.state.phase,'ready');assert.equal(h.calls.filter(c=>c[0]==='download').length,1);assert.equal(h.calls.some(c=>c[0]==='next'),false);
+});
+register('only owned event handles are removed and disposed work cannot publish',async()=>{
+ const h=harness(),d=deferred();h.native.getLatest=()=>d.promise;const check=h.service.checkUpdate();await turn();const previous=h.service.state;h.service.ngOnDestroy();d.resolve({kind:'up_to_date'});await check;assert.equal(h.service.state,previous);assert.equal(h.calls.filter(c=>c[0]==='remove').length,4);
+});
+register('raw registered downloads block mutation even without a completed target directory',async()=>{
+ const h=harness();let raw;h.native.list=async options=>{raw=options.raw;return{bundles:[h.active,{id:'pending-job',version:'2.0',status:'downloading'}]};};await h.service.checkUpdate();assert.equal(raw,true);assert.equal(h.service.state.nativeWorking,true);assert.equal(h.calls.length,0);
+});
+register('failure events do not prove another native job terminal',async()=>{
+ const h=harness();await h.service.init();h.events.get('download')({percent:25,bundle:h.candidate});h.events.get('downloadFailed')({version:'2.0'});assert.equal(h.service.state.nativeWorking,true);assert.equal(h.service.state.error,'download');
+ await h.service.refreshStatus();assert.equal(h.service.state.nativeWorking,false);
+});
+register('explicit failed-cache retry uses normal native download and never claims cache reuse',async()=>{
+ const h=harness();h.native.list=async()=>({bundles:[h.active,{...h.candidate,status:'error'}]});await h.service.checkUpdate();await h.service.downloadUpdate(true);assert.equal(h.calls.filter(c=>c[0]==='download').length,1);assert.equal(h.service.state.cached,false);assert.equal(h.service.state.phase,'ready');
+});
+register('a cache that became current is not applied to itself',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();h.native.current=async()=>({bundle:{...h.candidate,status:'success'}});h.native.list=async()=>({bundles:[h.active,{...h.candidate,status:'success'}]});await h.service.applyUpdate();assert.equal(h.service.state.phase,'current');assert.equal(h.calls.some(c=>c[0]==='next'||c[0]==='reload'),false);
+});
+register('partial event registration is cleaned before an explicit initialization retry',async()=>{
+ const h=harness();const add=h.native.addListener;let fail=true;
+ h.native.addListener=async(name,callback)=>{if(name==='downloadFailed'&&fail){fail=false;throw Error('synthetic-listener-failure');}return add(name,callback);};
+ await h.service.init();assert.equal(h.events.size,0);assert.equal(h.service.state.error,'read');
+ await h.service.refreshStatus();assert.equal(h.events.size,4);
+});
+register('a failed or unknown classification cannot smuggle downloadable metadata',async()=>{
+ for(const kind of ['failed','unknown']){const h=harness();h.native.getLatest=async()=>({kind,version:'2',url:'https://updates.example.invalid/bad'});await h.service.checkUpdate();assert.equal(h.service.state.phase,'error');await h.service.downloadUpdate();assert.equal(h.calls.length,0);}
+});
+register('disabling auto during its download snapshot prevents actual native dispatch',async()=>{
+ const h=harness({saved:true}),gate=deferred();let reads=0,entered=false;
+ h.native.current=()=>{reads++;if(reads===3){entered=true;return gate.promise;}return Promise.resolve({bundle:h.active});};
+ await h.service.init();for(let i=0;i<20&&!entered;i++)await turn();assert.equal(entered,true);
+ await h.service.setAutomatic(false);gate.resolve({bundle:h.active});for(let i=0;i<8;i++)await turn();
+ assert.equal(h.calls.filter(c=>c[0]==='download').length,0);
+});
+register('fresh download guard discovered at apply snapshot blocks next and reload',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();
+ h.native.list=async()=>({bundles:[h.active,h.candidate,{id:'another',version:'3',status:'downloading'}]});
+ await h.service.applyUpdate();assert.equal(h.calls.some(c=>c[0]==='next'||c[0]==='reload'),false);
+});
+register('a concurrent status read cannot consume the automatic query opportunity',async()=>{
+ const h=harness(),gate=deferred();await h.service.init();h.native.current=()=>gate.promise;
+ const status=h.service.refreshStatus();await turn();await h.service.setAutomatic(true);gate.resolve({bundle:h.active});await status;
+ for(let i=0;i<10;i++)await turn();assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);
+});
+register('registered deleting metadata is accepted but never reusable or applicable',async()=>{
+ const h=harness();h.native.list=async()=>({bundles:[h.active,{id:'removing',version:'2.0',status:'deleting'}]});
+ await h.service.init();assert.equal(h.service.state.error,null);assert.equal(h.service.state.nativeWorking,true);await h.service.checkUpdate();assert.equal(h.calls.length,0);
+});
+register('an initially backgrounded app waits for a real foreground before its one automatic check',async()=>{
+ const h=harness({saved:true,active:false});await h.service.init();for(let i=0;i<4;i++)await turn();assert.equal(h.calls.length,0);
+ h.resume();for(let i=0;i<8;i++)await turn();h.pause();h.resume();await turn();assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);
+});
+register('a selected cache cannot overwrite the waiting state of another deleting bundle',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();h.native.list=async()=>({bundles:[h.active,h.candidate,{id:'removing',version:'3',status:'deleting'}]});
+ await h.service.refreshStatus();assert.equal(h.service.state.phase,'waiting');assert.equal(h.service.state.nativeWorking,true);
+});

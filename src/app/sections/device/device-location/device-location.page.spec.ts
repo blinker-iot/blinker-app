@@ -326,19 +326,35 @@ describe('Device location server-authoritative manual production template', () =
     f.data.deviceDataLoader.next(true); f.page.ionViewWillEnter(); expect(f.page.record).toBeNull(); f.http.expectNone(url());
   });
 
-  it('starts one phone fix only after the unset-state setup action and never saves the obtained point automatically', async () => {
+  it('previews an unset map without positioning and starts one fix only from the explicit locate action', async () => {
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     expect(f.getCurrentPosition).not.toHaveBeenCalled(); expect(f.map()!.active).toBe(false);
     expect(f.element.querySelector<HTMLElement>('.map-area')!.hidden).toBe(true);
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
-    expect(f.page.editing).toBe(true); expect(f.page.locating).toBe(true); expect(f.map()?.editable).toBe(true);
+    expect(f.page.editing).toBe(true); expect(f.page.locating).toBe(false); expect(f.map()?.editable).toBe(true);
+    expect(f.map()?.point).toBeNull(); expect(f.map()?.active).toBe(true); expect(f.getCurrentPosition).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     expect(f.getCurrentPosition).toHaveBeenCalledOnce(); expect(f.getCurrentPosition.mock.calls[0][0]).toBeInstanceOf(AbortSignal);
     f.http.expectNone(() => true); expect(f.page.record).toEqual(empty);
     resolve({ longitude: 0, latitude: 0, coordinateSystem: 'WGS84', accuracyMeters: 20, measuredAt: 1000 }); await f.settle();
     expect(f.page.longitude).toBe('0.000000'); expect(f.page.latitude).toBe('0.000000');
     expect(f.page.canSave).toBe(true); expect(f.page.record).toEqual(empty); expect(f.page.notice).toBe('');
     expect(f.map()?.point).toMatchObject({ longitude: 0, latitude: 0 }); f.http.expectNone(() => true);
+  });
+  it('cancels an empty preview without native calls, writes or changes to unrelated drafts', async () => {
+    const f = await render(); const storage = vi.spyOn(Storage.prototype, 'setItem');
+    f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    expect(f.map()?.point).toBeNull(); expect(f.page.canSave).toBe(false);
+    f.element.querySelector<HTMLButtonElement>('.cancel')!.click(); await f.settle();
+    expect(f.getCurrentPosition).not.toHaveBeenCalled(); expect(f.browserLocation).not.toHaveBeenCalled();
+    expect(f.page.record).toEqual(empty); expect(f.page.editing).toBe(false); expect(storage).not.toHaveBeenCalled();
+    expect(f.saveDeviceConfig).not.toHaveBeenCalled(); f.http.expectNone(() => true);
+  });
+  it('does not replace an existing dirty edit on a repeated startEditing call', async () => {
+    const f = await render(); f.page.startEditing(); await f.settle(); await f.type('longitude', '12'); await f.type('latitude', '34');
+    f.page.startEditing(); expect(f.page.longitude).toBe('12'); expect(f.page.latitude).toBe('34');
+    expect(f.page.canSave).toBe(true); expect(f.getCurrentPosition).not.toHaveBeenCalled(); f.http.expectNone(() => true);
   });
   it('shows an existing point as a readonly map and edits/cancels it without locating or writing', async () => {
     const f = await render({ record: recorded });
@@ -356,6 +372,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     const signal = f.getCurrentPosition.mock.calls[0][0] as AbortSignal;
     f.element.querySelector<HTMLButtonElement>('.cancel')!.click(); await f.settle(); expect(signal.aborted).toBe(true);
     resolve({ longitude: 20, latitude: 30, coordinateSystem: 'WGS84' }); await f.settle();
@@ -367,6 +384,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     const signal = f.getCurrentPosition.mock.calls[0][0] as AbortSignal;
     if (source === 'map') { f.map()!.pointChange.emit({ longitude: 0, latitude: 5 }); await f.settle(); }
     else { f.page.locationError = '上一次手机定位尚未结束'; await f.type('longitude', '0'); await f.type('latitude', '5'); }
@@ -379,6 +397,7 @@ describe('Device location server-authoritative manual production template', () =
   });
   it('keeps manual map selection usable after permission denial and saves only on explicit confirmation', async () => {
     const f = await render(); f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     expect(f.element.querySelector('[role=alert]')?.textContent).toContain('定位权限');
     expect(f.page.locating).toBe(false); expect(f.map()?.editable).toBe(true);
     f.http.expectNone(() => true);
@@ -441,6 +460,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     const signal = f.getCurrentPosition.mock.calls[0][0] as AbortSignal;
     f.visibility.active.next(false); await f.settle();
     expect(signal.aborted).toBe(false); expect(f.map()!.active).toBe(false);
@@ -457,6 +477,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     f.visibility.active.next(false); await f.settle();
     resolve({ longitude: 99, latitude: 88, coordinateSystem: 'WGS84' }); await f.settle();
     expect(f.page.draftPoint).toBeNull(); expect(f.page.locationError).toContain('定位未完成');
@@ -467,6 +488,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render(); let resolve!: (point: unknown) => void;
     f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     f.visibility.active.next(false); await f.settle();
     f.visibility.active.next(true); await f.read(recorded);
     resolve({ longitude: 99, latitude: 88, coordinateSystem: 'WGS84' }); await f.settle();
