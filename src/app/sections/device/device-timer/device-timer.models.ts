@@ -59,6 +59,8 @@ export function taskErrorCode(error: unknown): string {
   return e?.code ?? e?.error?.errorCode ?? e?.message ?? '';
 }
 export function taskErrorText(error: unknown): string {
+  if (taskErrorCode(error) === 'TASK_SUBMISSION_TIMEOUT') return '3 秒内未完成下发确认；请手动查询结果，勿重复下发。';
+  if (taskErrorCode(error) === 'TASK_READBACK_TIMEOUT') return '3 秒内未收到完整任务列表，请手动查询。';
   const code = taskErrorCode(error);
   const messages: Record<string, string> = {
     TASK_SCOPE_REQUIRED: '设备尚未启用本机任务，请明确确认后启用。',

@@ -1,4 +1,4 @@
-import { Component, Input } from '@angular/core';
+import { Component, Inject, Input } from '@angular/core';
 import { AlertController, IonButton, IonSpinner } from '@ionic/angular/standalone';
 import { TimerService } from './timer.service';
 import { taskOperationText } from './device-timer.models';
@@ -11,6 +11,7 @@ import { taskOperationText } from './device-timer.models';
       <p class="source-text">{{ timer.sourceText }}</p>
     </section>
     @if (timer.busy) { <p class="workflow-feedback task-busy" role="status"><ion-spinner name="crescent" aria-hidden="true" />{{ timer.statusText }}</p> }
+    @if (timer.readbackBusy) { <p class="workflow-feedback" role="status">{{ timer.statusText }}</p> }
     @if (timer.error) { <p class="workflow-feedback error" role="alert">{{ timer.error }}</p> }
     @if (error) { <p class="workflow-feedback error" role="alert">{{ error }}</p> }
     @if (timer.notice) { <p class="workflow-feedback" role="status">{{ timer.notice }}</p> }
@@ -60,7 +61,7 @@ export class TaskStatusComponent {
   @Input({ required: true }) timer!: TimerService;
   error = '';
   readonly operationText = taskOperationText;
-  constructor(private readonly alerts: AlertController) {}
+  constructor(@Inject(AlertController) private readonly alerts: AlertController) {}
   async initialize(): Promise<void> {
     if (!this.timer.canInitialize) return;
     const expected = JSON.stringify(this.timer.journal);

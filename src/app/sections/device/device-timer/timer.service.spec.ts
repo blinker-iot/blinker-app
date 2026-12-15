@@ -1,5 +1,5 @@
 import '@angular/compiler';
-import { Component, Input } from '@angular/core';
+import { Component, Input, ɵresolveComponentResources as resolveResources } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { AlertController } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
@@ -186,15 +186,14 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute).not.toHaveBeenCalled();
     } finally { clock.mockRestore(); page.ngOnDestroy(); }
   });
-  it('retains verified management evidence if leaving during the subsequent local journal inspection', async () => {
+  it('retains verified management evidence after leaving without another journal inspection', async () => {
     const f = fixture(), page = f.page(); await page.open(id);
-    let finish!: () => void;
-    vi.spyOn(f.client, 'inspect').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ held: false }); }));
-    const task = page.write({ operation: 'create', expectedRevision: 0, definition }, false);
-    await vi.waitFor(() => expect(page.phase).toBe('confirmed'));
+    const inspect = vi.spyOn(f.client, 'inspect');
+    expect(await page.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(true);
     const record = clientTimings.read('timer').records.at(-1)!;
     expect(record).toMatchObject({ outcome: 'success', evidence: 'fresh', physicalExecution: 'unobserved' });
-    page.close(); finish(); await task;
+    expect(inspect).not.toHaveBeenCalled();
+    page.close();
     expect(clientTimings.read('timer').records.at(-1)).toEqual(record);
     page.ngOnDestroy();
   });
@@ -254,6 +253,94 @@ describe('V2 task page lifecycle and original intent', () => {
     expect(f.execute).not.toHaveBeenCalled(); expect(page.ready).toBe(false); expect(page.busy).toBe(false);
     page.ngOnDestroy();
   });
+  it('feedback: HTTP start is not success; verified submission releases busy while readback fails separately', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    const execute = f.execute.getMockImplementation()!;
+    let finish!: () => void, failRead!: (e: Error) => void;
+    f.execute.mockImplementation((device, request, signal, onDispatch) => {
+      if (request.operation === 'create') { onDispatch?.(); return new Promise(resolve => { finish = () => { void execute(device, request, signal).then(resolve); }; }); }
+      return new Promise((_, reject) => { failRead = reject; });
+    });
+    try {
+      const work = page.write({ operation: 'create', expectedRevision: 0, definition });
+      await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+      expect(page.notice).toBe(''); expect(page.busy).toBe(true);
+      finish(); expect(await work).toBe(true);
+      expect(page.busy).toBe(false); expect(page.notice).toBe('下发成功');
+      await vi.waitFor(() => expect(failRead).toBeTypeOf('function'));
+      expect(page.readbackBusy).toBe(true); expect(page.canWrite).toBe(false);
+      failRead(new Error('TASK_DEVICE_OFFLINE'));
+      await vi.waitFor(() => expect(page.readbackBusy).toBe(false));
+      expect(page.error).toContain('回读失败'); expect(page.notice).toBe('');
+      expect(page.readbackCode).toBe('TASK_DEVICE_OFFLINE'); expect(page.pending).toBeUndefined();
+      expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('feedback: a late readback error cannot overwrite a newer manual operation', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    const execute = f.execute.getMockImplementation()!; let rejectOld!: (e: Error) => void;
+    f.execute.mockImplementation((device, request, signal, onDispatch) => request.operation === 'create'
+      ? execute(device, request, signal, onDispatch) : new Promise((_, reject) => { rejectOld = reject; }));
+    try {
+      await page.write({ operation: 'create', expectedRevision: 0, definition });
+      await vi.waitFor(() => expect(rejectOld).toBeTypeOf('function'));
+      await page.refresh(); // Actual client's per-device slot rejects this newer read as busy.
+      const error = page.error; expect(error).toContain('繁忙');
+      rejectOld(new Error('TASK_DEVICE_OFFLINE'));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(page.error).toBe(error); expect(page.readbackBusy).toBe(false); expect(page.busy).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('feedback: a submission without confirmation stops at three seconds, retains intent and ignores a late result', async () => {
+    vi.useFakeTimers(); const f = fixture(), page = f.page();
+    try {
+      await page.open(id); const execute = f.execute.getMockImplementation()!;
+      let finish!: () => void, signal!: AbortSignal;
+      f.execute.mockImplementation((device, request, current, dispatch) => {
+        signal = current; dispatch?.(); return new Promise(resolve => { finish = () => { void execute(device, request, current).then(resolve); }; });
+      });
+      const work = page.write({ operation: 'create', expectedRevision: 0, definition });
+      for (let i=0;i<30;i++) await Promise.resolve();
+      expect(finish).toBeTypeOf('function'); expect(page.notice).toBe('');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(page.busy).toBe(false); expect(await work).toBe(false);
+      expect(page.error).toContain('3 秒'); expect(page.notice).toBe(''); expect(signal.aborted).toBe(true);
+      expect(f.storage.size).toBe(1); finish(); for (let i=0;i<30;i++) await Promise.resolve();
+      expect(page.notice).toBe(''); expect(f.storage.size).toBe(1); expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+  it('feedback: readback timeout reports failure at three seconds without replaying accepted submission', async () => {
+    vi.useFakeTimers(); const f = fixture(), page = f.page();
+    try {
+      await page.open(id); const execute = f.execute.getMockImplementation()!;
+      f.execute.mockImplementation((device, request, signal, dispatch) => request.operation === 'create'
+        ? execute(device, request, signal, dispatch) : new Promise(() => {}));
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(true);
+      expect(page.busy).toBe(false); expect(page.notice).toBe('下发成功');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(page.readbackBusy).toBe(false); expect(page.error).toContain('回读失败'); expect(page.error).toContain('3 秒');
+      expect(page.notice).toBe(''); expect(page.pending).toBeUndefined();
+      expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+  it('feedback: a device rejection never displays submission success and preserves its exact intent', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    try {
+      f.execute.mockImplementationOnce(async (_, request) => ({ contract: 'device-tasks/1', logicalDeviceId: id,
+        requestId: request.requestId, state: 'rejected', evidence: 'fresh', result: {
+          kind: 'rejection', tableRevision: 0, count: 0, reason: 'write-budget' } }) as unknown as TaskResponse);
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
+      expect(page.notice).toBe(''); expect(page.error).toContain('回读失败'); expect(page.pending?.operation).toBe('create');
+    } finally { page.ngOnDestroy(); }
+  });
+  it('feedback: an editor hands accepted feedback to the same list scope and its readback failure', async () => {
+    const f = fixture(), editor = f.page(); await editor.open(id);
+    expect(await editor.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(true);
+    editor.close(); const list = f.page(); f.execute.mockRejectedValueOnce(new Error('TASK_DEVICE_OFFLINE'));
+    try { await list.open(id); expect(list.error).toContain('回读失败'); expect(list.notice).toBe(''); }
+    finally { editor.ngOnDestroy(); list.ngOnDestroy(); }
+  });
+
   it.each([
     { config: { mode: 'bbp2', disabled: true } },
     { config: { mode: 'bbp2' }, deviceType: 'ble' },
@@ -315,6 +402,10 @@ describe('V2 task page lifecycle and original intent', () => {
   it('DS-4 renders the actual denied reason through the original status template without granting actions', async () => {
     const f = fixture(); Object.assign(f.data.device.dict[id].config, { disabled: true });
     const timer = f.page(); await timer.open(id);
+    await resolveResources(async url => {
+      if (url === './task-status.component.scss') return ''; // DOM state test; no layout engine.
+      throw new Error(`Unexpected component resource: ${url}`);
+    });
     TestBed.configureTestingModule({ imports: [TaskStatusComponent],
       providers: [{ provide: AlertController, useValue: { create: vi.fn() } }] });
     const view = TestBed.createComponent(TaskStatusComponent); view.componentInstance.timer = timer;
@@ -441,8 +532,8 @@ describe('V2 task page lifecycle and original intent', () => {
       return execute(device, request, signal, onDispatch);
     });
     expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(true);
-    expect(page.notice).toContain('设备已确认本次管理操作');
-    expect(page.phase).toBe('refreshing'); expect(page.busy).toBe(true); expect(page.ready).toBe(false);
+    expect(page.notice).toContain('下发成功');
+    expect(page.phase).toBe('readback'); expect(page.busy).toBe(false); expect(page.readbackBusy).toBe(true); expect(page.ready).toBe(false);
     expect(page.revision).toBe(0); expect(page.canWrite).toBe(false); expect(page.pending).toBeUndefined();
     finish(); await vi.waitFor(() => expect(page.ready).toBe(true));
     expect(page.records).toHaveLength(1); expect(page.revision).toBe(1); page.ngOnDestroy();
@@ -455,8 +546,8 @@ describe('V2 task page lifecycle and original intent', () => {
       return execute(device, request, signal, onDispatch);
     });
     expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(true);
-    await vi.waitFor(() => expect(page.busy).toBe(false));
-    expect(page.notice).toContain('设备已确认本次管理操作'); expect(page.error).toContain('云端连接');
+    await vi.waitFor(() => expect(page.readbackBusy).toBe(false));
+    expect(page.notice).toBe(''); expect(page.error).toContain('回读失败'); expect(page.error).toContain('云端连接');
     expect(page.ready).toBe(false); expect(page.capacity).toBeNull(); expect(page.records).toEqual([]);
     expect(page.pending).toBeUndefined(); expect(f.storage.size).toBe(0);
     expect(f.execute.mock.calls.filter(([, request]) => request.operation === 'create')).toHaveLength(1);
@@ -482,7 +573,7 @@ describe('V2 task page lifecycle and original intent', () => {
         phases: { submissionMs: 200, dispatchWaitMs: 50, confirmationMs: 150, refreshMs: null } });
       expect(page.timingText).toContain('HTTP开始至设备确认 150 ms');
       expect(page.timingText).not.toContain('设备接收耗时');
-      finish(); await vi.waitFor(() => expect(page.busy).toBe(false));
+      finish(); await vi.waitFor(() => expect(page.readbackBusy).toBe(false));
       expect(page.timings.refreshMs).toBe(400); expect(page.timingText).toContain('列表读取 400 ms');
       expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ operation: 'refresh', outcome: 'success', evidence: 'list-read', phases: { refreshMs: 400 } });
     } finally { clock.mockRestore(); page.ngOnDestroy(); }
@@ -494,7 +585,7 @@ describe('V2 task page lifecycle and original intent', () => {
     expect(await page.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(true);
     expect(page.timings.evidence).toBe('historical'); expect(page.timingText).toContain('历史确认');
     expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ outcome: 'success', evidence: 'historical', physicalExecution: 'unobserved' });
-    expect(page.notice).toContain('原请求已有历史确认'); expect(page.notice).not.toContain('设备已确认本次');
+    expect(page.notice).toContain('原请求下发成功（历史确认）'); expect(page.notice).not.toContain('设备已确认本次');
     expect(page.ready).toBe(false); page.ngOnDestroy();
   });
   it('saves target page reads after a write but still fetches changed progress at the same revision', async () => {
@@ -516,8 +607,8 @@ describe('V2 task page lifecycle and original intent', () => {
       return execute(device, request, signal, onDispatch);
     });
     expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(true);
-    await vi.waitFor(() => expect(page.busy).toBe(false));
-    expect(page.notice).toContain('设备已确认本次管理操作'); expect(page.error).toContain('云端连接');
+    await vi.waitFor(() => expect(page.readbackBusy).toBe(false));
+    expect(page.notice).toBe(''); expect(page.error).toContain('回读失败'); expect(page.error).toContain('云端连接');
     expect(page.ready).toBe(false); expect(page.canWrite).toBe(false); expect(page.revision).toBe(0);
     expect(page.records).toEqual([]); expect(page.pending).toBeUndefined(); expect(f.storage.size).toBe(0);
     expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['create', 'catalog', 'read']);
@@ -812,7 +903,7 @@ describe('V2 task page lifecycle and original intent', () => {
     expect(await page.write({ operation: 'initialize' })).toBe(true);
     await vi.waitFor(() => expect(page.ready).toBe(true));
     expect(page.ready).toBe(true); expect(page.pending).toEqual(original); expect(page.journal.held).toBe(true);
-    expect(page.notice).toBe('设备已确认授权同步；原操作仍需核对，不会自动重提。');
+    expect(page.notice).toBe('下发成功：设备已确认授权同步；原操作仍需核对，不会自动重提。');
     expect(page.canWrite).toBe(false); expect(page.canRetry).toBe(false); expect(page.canReviewPending).toBe(true);
     expect(f.execute.mock.calls.slice(calls).map(c => c[1].operation)).toEqual(['initialize', 'catalog', 'catalog']);
     page.close(); await page.open(id);
@@ -835,7 +926,7 @@ describe('V2 task page lifecycle and original intent', () => {
       requestId: request.requestId, state: 'verified', evidence: 'historical', result: null }));
     expect(await page.write({ operation: 'initialize' })).toBe(true);
     expect(f.execute.mock.calls[calls][1]).toEqual(authority);
-    expect(page.notice).toBe('授权同步已有历史确认；原操作仍需核对，不会自动重提。');
+    expect(page.notice).toBe('下发成功：授权同步已有历史确认；原操作仍需核对，不会自动重提。');
     expect(page.pending).toEqual(original); expect(page.journal.authority).toBeUndefined();
     page.ngOnDestroy();
   });

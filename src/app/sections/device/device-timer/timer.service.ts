@@ -27,7 +27,10 @@ export const TASK_CLIENT = new InjectionToken<DeviceTaskClient>('task client', {
   },
 });
 type Mutation = Exclude<TaskIntent, { operation: 'read' | 'catalog' }>;
-type TaskPhase = 'idle' | 'submitting' | 'confirming' | 'confirmed' | 'refreshing';
+type TaskPhase = 'idle' | 'submitting' | 'confirming' | 'confirmed' | 'refreshing' | 'readback';
+const OPERATION_BUDGET_MS = 3000;
+// One short-lived handoff between retained editor/list views of the same client/scope.
+const submissionHandoff = new WeakMap<DeviceTaskClient, { scope: string; id: string; notice: string; expires: number }>();
 type TaskView = 'table' | 'create';
 interface TaskTimings {
   submissionMs: number | null; dispatchWaitMs: number | null; confirmationMs: number | null;
@@ -42,7 +45,7 @@ export class TimerService implements OnDestroy {
   // template event. Signal-backed accessors notify every consuming page/status
   // view without injecting a view's ChangeDetectorRef into this service.
   private readonly state = signal({ id: '', busy: false, ready: false, error: '', notice: '',
-    phase: 'idle' as TaskPhase, timings: emptyTimings(),
+    phase: 'idle' as TaskPhase, readbackBusy: false, readbackCode: '', timings: emptyTimings(),
     observedCapacity: null as number | null,
     capacity: null as number | null, revision: 0, records: [] as TaskRecord[], targets: [] as TaskTarget[],
     creationCount: null as number | null, journal: { held: false } as TaskPendingState });
@@ -71,11 +74,15 @@ export class TimerService implements OnDestroy {
   private set phase(value: TaskPhase) { this.state.update(s => ({ ...s, phase: value })); }
   get timings(): Readonly<TaskTimings> { return this.state().timings; }
   private set timings(value: TaskTimings) { this.state.update(s => ({ ...s, timings: value })); }
+  get readbackBusy(): boolean { return this.state().readbackBusy; }
+  get readbackCode(): string { return this.state().readbackCode; }
+  private operation = 0;
   get statusText(): string {
     switch (this.phase) {
       case 'submitting': return '正在准备提交任务请求…';
       case 'confirming': return '请求已提交，等待设备确认…';
       case 'confirmed': return this.timings.evidence === 'historical' ? '已收到历史确认，正在整理请求记录…' : '设备已确认，正在整理请求记录…';
+      case 'readback': return '正在回读任务列表…';
       case 'refreshing': return '正在更新任务目录与列表；不会重复下发已确认的操作…';
       default: return this.busy ? '正在更新本地请求记录…' : '';
     }
@@ -147,7 +154,7 @@ export class TimerService implements OnDestroy {
   }
   private get foreground(): boolean { return this.visibility?.active.value ?? true; }
   private get usedSlots(): number { return this.state().creationCount ?? this.records.length; }
-  get canWrite(): boolean { return this.foreground && this.ready && !this.busy && !this.pending; }
+  get canWrite(): boolean { return this.foreground && this.ready && !this.busy && !this.readbackBusy && !this.pending; }
   get canCreate(): boolean {
     return this.canWrite && this.targets.length > 0 && this.capacity !== null && this.usedSlots < this.capacity;
   }
@@ -166,16 +173,16 @@ export class TimerService implements OnDestroy {
   }
   get sourceText(): string { return '设备本地执行，通过云端查询和管理；查询与管理需要设备云端连接。'; }
   get canInitialize(): boolean {
-    return this.foreground && !this.busy && !!this.controller && !this.recoveryUnsupported
+    return this.foreground && !this.busy && !this.readbackBusy && !!this.controller && !this.recoveryUnsupported
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
-  get canRetry(): boolean { return this.foreground && !!this.controller && !!this.pending && !this.busy && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
+  get canRetry(): boolean { return this.foreground && !!this.controller && !!this.pending && !this.busy && !this.readbackBusy && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
   private get recoveryUnsupported(): boolean { return this.lastCode === 'TASK_AUTHORITY_RECOVERY_UNSUPPORTED'; }
   private lastCode = '';
   async open(id: string, view: TaskView = 'table'): Promise<void> {
     this.close(); this.id = id; this.view = view; this.notice = '';
     if (!this.foreground) { this.resumeId = id; return; }
-    const generation = this.viewGeneration;
+    const generation = this.viewGeneration, deadline = performance.now() + OPERATION_BUDGET_MS;
     const started = performance.now(), timing = clientTimings.begin('timer', 'open');
     let bootstrapStarted: number | undefined, bootstrapMs: number | null = 0;
     let journalStarted: number | undefined, journalMs: number | null = null;
@@ -191,7 +198,7 @@ export class TimerService implements OnDestroy {
       this.busy = true;
       if (this.data.authRestoreCompleted?.value === false || this.data.initCompleted?.value === false) {
         bootstrapStarted = performance.now(); bootstrapMs = null;
-        await waitForTaskPageBootstrap(this.data, controller.signal, () => API.BASE_URL);
+        await this.bounded(controller, signal => waitForTaskPageBootstrap(this.data, signal, () => API.BASE_URL), deadline, 'TASK_READBACK_TIMEOUT');
         bootstrapMs = performance.now() - bootstrapStarted;
         controller.signal.throwIfAborted();
         if (this.controller !== controller) return;
@@ -199,12 +206,16 @@ export class TimerService implements OnDestroy {
       this.account = context(this.data);
       if (!taskEntryState(this.data.device?.dict?.[id]).available) throw new Error('TASK_PAGE_UNAVAILABLE');
       journalStarted = performance.now(); timing.update(preparation());
-      const journal = await this.client.inspect(id); this.assertCurrent(controller);
+      const journal = await this.bounded(controller, () => this.client.inspect(id), deadline, 'TASK_READBACK_TIMEOUT'); this.assertCurrent(controller);
       journalMs = performance.now() - journalStarted;
       this.journal = journal; this.busy = false;
       // open measures preparation only; the existing refresh owns list I/O.
       timing.finish('success', preparation()); this.activeTimings.delete(timing);
-      await this.refresh();
+      const handoff = submissionHandoff.get(this.client);
+      const inherited = !!handoff && handoff.scope === JSON.stringify(this.account) && handoff.id === id && handoff.expires > performance.now();
+      if (handoff) submissionHandoff.delete(this.client);
+      if (inherited) this.notice = handoff!.notice;
+      await this.refresh(inherited, deadline);
     } catch (error) {
       timing.finish(generation === this.viewGeneration ? 'failure' : 'cancelled', preparation());
       if (generation === this.viewGeneration) {
@@ -222,44 +233,46 @@ export class TimerService implements OnDestroy {
     this.lastCode = '';
   }
   private stopView(): void {
-    ++this.viewGeneration;
+    ++this.viewGeneration; ++this.operation;
     for (const cancel of this.activeTimings.values()) cancel();
     this.activeTimings.clear();
     this.controller?.abort(); this.controller = undefined;
     this.busy = false; this.phase = 'idle';
+    this.state.update(s => ({ ...s, readbackBusy: false, readbackCode: '' }));
   }
   private clearTable(preserveObservation = false): void {
     this.state.update(s => ({ ...s, ready: false, capacity: null, revision: 0, records: [], targets: [], creationCount: null,
       observedCapacity: preserveObservation ? s.observedCapacity : null }));
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
-  async refresh(): Promise<void> {
+  async refresh(readback = false, deadline = performance.now() + OPERATION_BUDGET_MS): Promise<void> {
     if (this.busy || !this.foreground) return;
     if (!this.controller) { if (this.id) await this.open(this.id, this.view); return; }
-    const controller = this.controller, started = performance.now();
+    const controller = this.controller, started = performance.now(), operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
     this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
     let read = false, fullTable = false;
-    this.busy = true; this.phase = 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
+    this.state.update(s => ({ ...s, readbackBusy: readback, readbackCode: '' }));
+    this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
     this.timings = { ...this.timings, refreshMs: null };
     try {
       const observeCapacity = (capacity: number) => {
-        this.assertCurrent(controller);
+        this.assertOperation(controller, operation);
         this.state.update(s => ({ ...s, observedCapacity: capacity }));
       };
       if (this.view === 'create') {
         const { catalog, revision, count, records, journal } =
-          await this.client.creationSnapshot(this.id, controller.signal, observeCapacity);
-        this.assertCurrent(controller);
+          await this.bounded(controller, signal => this.client.creationSnapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+        this.assertOperation(controller, operation);
         if (count > catalog.capacity || records && records.length !== count) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = records !== undefined;
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision, records: records ?? [],
           creationCount: fullTable ? null : count, targets: taskTargets(catalog, this.manifests.load(this.id)), journal, ready: true }));
       } else {
-        const { catalog, table } = await this.client.snapshot(this.id, controller.signal, observeCapacity);
-        this.assertCurrent(controller);
-        const journal = await this.client.inspect(this.id);
-        this.assertCurrent(controller);
+        const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+        this.assertOperation(controller, operation);
+        const journal = await this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_READBACK_TIMEOUT');
+        this.assertOperation(controller, operation);
         if (table.records.length > catalog.capacity) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = true;
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision: table.revision, records: table.records,
@@ -267,7 +280,7 @@ export class TimerService implements OnDestroy {
       }
       read = true;
     } catch (error) {
-      if (this.controller === controller) {
+      if (this.controller === controller && this.operation === operation) {
         this.readFailed = true;
         try { this.assertCurrent(controller); } catch (changed) { error = changed; }
         // Only a transient connection loss can keep the current read's narrow
@@ -276,14 +289,21 @@ export class TimerService implements OnDestroy {
           'TASK_CONNECTION_AMBIGUOUS'].includes(taskErrorCode(error))
           && taskEntryState(this.data.device?.dict?.[this.id]).available;
         this.fail(error, preserve);
+        if (readback) {
+          this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
+          this.error = `回读失败：${this.error}`; this.notice = '';
+        }
       }
     }
     finally {
-      if (this.controller === controller) {
+      if (this.controller === controller && this.operation === operation) {
         this.timings = { ...this.timings, refreshMs: Math.max(0, performance.now() - started) };
         timing.finish(read ? 'success' : 'failure', { refreshMs: this.timings.refreshMs },
           read ? fullTable ? 'list-read' : 'fresh' : 'none');
         this.busy = false; this.phase = 'idle';
+        this.state.update(s => ({ ...s, readbackBusy: false }));
+      } else {
+        timing.finish('cancelled', { refreshMs: Math.max(0, performance.now() - started) });
       }
       this.activeTimings.delete(timing);
     }
@@ -316,25 +336,28 @@ export class TimerService implements OnDestroy {
     } finally { if (this.controller === controller) this.busy = false; }
   }
   get canReviewPending(): boolean { return this.ready && this.state().creationCount === null && !!this.pending && !this.busy; }
-  private async mutate(send: (signal: AbortSignal, onDispatch: () => void) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operation: TimingOperation = 'retry'): Promise<boolean> {
+  private async mutate(send: (signal: AbortSignal, onDispatch: () => void) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
     const controller = this.controller; if (!controller) return false;
-    const started = performance.now(); let dispatched: number | undefined;
-    const timing = clientTimings.begin('timer', operation);
+    const started = performance.now(), operation = ++this.operation;
+    const deadline = started + OPERATION_BUDGET_MS;
+    let dispatched: number | undefined, confirmed = false, finished = false;
+    const timing = clientTimings.begin('timer', operationKind);
     this.activeTimings.set(timing, () => timing.finish('cancelled', {
       submissionMs: performance.now() - started,
       dispatchWaitMs: dispatched === undefined ? null : dispatched - started,
       confirmationMs: null,
     }));
     this.busy = true; this.phase = 'submitting'; this.timings = emptyTimings(); this.readFailed = false;
-    this.clearTable(); this.error = ''; this.notice = ''; let confirmed = false;
+    this.state.update(s => ({ ...s, readbackBusy: false, readbackCode: '' }));
+    this.clearTable(); this.error = ''; this.notice = '';
     try {
-      const response = await send(controller.signal, () => {
-        if (this.controller !== controller || controller.signal.aborted || confirmed || dispatched !== undefined) return;
+      const response = await this.bounded(controller, signal => send(signal, () => {
+        if (this.controller !== controller || this.operation !== operation || controller.signal.aborted || finished || dispatched !== undefined) return;
         dispatched = performance.now(); this.phase = 'confirming';
         this.timings = { ...this.timings, dispatchWaitMs: Math.max(0, dispatched - started) };
         timing.update({ dispatchWaitMs: this.timings.dispatchWaitMs });
-      });
-      this.assertCurrent(controller);
+      }), deadline, 'TASK_SUBMISSION_TIMEOUT');
+      this.assertOperation(controller, operation);
       confirmed = true;
       const now = performance.now();
       this.timings = { ...this.timings, submissionMs: Math.max(0, now - started),
@@ -344,34 +367,59 @@ export class TimerService implements OnDestroy {
       this.activeTimings.delete(timing);
       this.phase = 'confirmed';
       this.notice = authorityRecovery
-        ? (response.evidence === 'historical' ? '授权同步已有历史确认；原操作仍需核对，不会自动重提。'
-          : '设备已确认授权同步；原操作仍需核对，不会自动重提。')
-        : response.evidence === 'historical' ? '原请求已有历史确认；仍需新鲜查询核对当前任务。'
-          : '设备已确认本次管理操作；不代表到期动作或物理输出已完成。';
-    } catch (error) { if (this.controller === controller) this.fail(error); }
-    finally {
-      if (this.controller === controller) {
-        try {
-          const journal = await this.client.inspect(this.id);
-          if (this.controller === controller) this.journal = journal;
-        } catch (error) { if (this.controller === controller) this.fail(error); }
-        if (this.controller === controller) {
-          if (!confirmed) this.timings = { ...this.timings, submissionMs: Math.max(0, performance.now() - started) };
-          timing.finish(confirmed ? 'success' : 'failure', {
-            submissionMs: this.timings.submissionMs, dispatchWaitMs: this.timings.dispatchWaitMs,
-            confirmationMs: this.timings.confirmationMs,
-          }, this.timings.evidence ?? 'none');
-          this.busy = false; this.phase = 'idle';
+        ? (response.evidence === 'historical' ? '下发成功：授权同步已有历史确认；原操作仍需核对，不会自动重提。'
+          : '下发成功：设备已确认授权同步；原操作仍需核对，不会自动重提。')
+        : response.evidence === 'historical' ? '原请求下发成功（历史确认）；仍需回读核对当前任务。' : '下发成功';
+      // Client.submit only resolves after verified response + exact journal settlement.
+      this.journal = authorityRecovery ? { ...this.journal, authority: undefined, held: true } : { held: false };
+      if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id,
+        notice: this.notice, expires: performance.now() + OPERATION_BUDGET_MS });
+    } catch (error) {
+      if (this.controller === controller && this.operation === operation) {
+        this.fail(error);
+        if (['TASK_ATTEMPT_WRITE_BUDGET', 'TASK_ATTEMPT_START_COOLDOWN'].includes(taskErrorCode(error))) {
+          this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
+          this.error = `回读失败：${this.error}`;
         }
+        // A timeout/abort is not evidence that the management operation did not run.
+        try {
+          const journal = await this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_SUBMISSION_TIMEOUT');
+          this.assertOperation(controller, operation); this.journal = journal;
+        } catch { /* Keep the original diagnostic; explicit refresh can inspect the durable intent. */ }
+      }
+    } finally {
+      finished = true;
+      if (this.controller === controller && this.operation === operation) {
+        if (!confirmed) this.timings = { ...this.timings, submissionMs: Math.max(0, performance.now() - started) };
+        timing.finish(confirmed ? 'success' : 'failure', {
+          submissionMs: this.timings.submissionMs, dispatchWaitMs: this.timings.dispatchWaitMs,
+          confirmationMs: this.timings.confirmationMs,
+        }, this.timings.evidence ?? 'none');
+        this.busy = false;
+        if (!confirmed) this.phase = 'idle';
       }
       this.activeTimings.delete(timing);
     }
-    // An editor returning to the list leaves the fresh read to that view. Do
-    // not read the entire catalog/table twice or mark this stale view ready.
-    // Confirmation is complete before this read. Its eventual failure cannot
-    // turn the confirmed mutation into an unknown write or delay feedback.
-    if (confirmed && refreshAfter && this.controller === controller && this.foreground) void this.refresh();
-    return confirmed && this.controller === controller;
+    const accepted = confirmed && this.controller === controller && this.operation === operation;
+    if (accepted && refreshAfter && this.foreground) void this.refresh(true);
+    return accepted;
+  }
+  private assertOperation(controller: AbortController, operation: number): void {
+    this.assertCurrent(controller);
+    if (this.operation !== operation) throw new Error('TASK_OPERATION_CHANGED');
+  }
+  private bounded<T>(parent: AbortController, run: (signal: AbortSignal) => Promise<T>, deadline: number, code: string): Promise<T> {
+    const child = new AbortController();
+    let timer!: ReturnType<typeof setTimeout>, onAbort!: () => void;
+    const result = new Promise<T>((resolve, reject) => {
+      onAbort = () => { reject(parent.signal.reason ?? new Error('TASK_ACCOUNT_CHANGED')); child.abort(); };
+      if (parent.signal.aborted) { onAbort(); return; }
+      if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); return; }
+      parent.signal.addEventListener('abort', onAbort, { once: true });
+      timer = setTimeout(() => { reject(new Error(code)); child.abort(); }, Math.max(0, deadline - performance.now()));
+      try { child.signal.throwIfAborted(); run(child.signal).then(resolve, reject); } catch (error) { reject(error); }
+    });
+    return result.finally(() => { clearTimeout(timer); parent.signal.removeEventListener('abort', onAbort); });
   }
   private assertCurrent(controller: AbortController): void {
     controller.signal.throwIfAborted();
