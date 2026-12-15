@@ -1,4 +1,4 @@
-import { ChangeDetectorRef, Component, OnDestroy, OnInit, ViewChild } from '@angular/core';
+import { ChangeDetectorRef, Component, Inject, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Clipboard } from '@capacitor/clipboard';
 import { Capacitor } from '@capacitor/core';
@@ -39,6 +39,7 @@ import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-devi
 import { DeviceShortcutService } from 'src/app/core/services/device-shortcut.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { taskEntryState } from '../device-timer/device-timer.models';
+import { TASK_BLE_CARRIER_PROFILE, taskCarrierBinding, type TaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 
 import { readDevicePanelMode, saveSharedDevicePanelMode } from 'src/app/device/device-panel-mode';
 import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
@@ -203,9 +204,21 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     return this.device?.data?.hasNewVersion;
   }
 
+  private get timerEntry() {
+    if (!environment.deployment.tasks) {
+      return { available: false, description: '当前服务环境暂未开放定时任务。设备上已有的任务会继续运行。' };
+    }
+    // The normal Timer uses this same binding. A nearby device, a cached
+    // manifest or a previous account cannot select a BLE task channel.
+    const accountId = this.dataService.auth?.uuid;
+    const selected = !!(accountId && this.taskProfile && this.id && taskCarrierBinding(this.taskProfile, {
+      accountId, authority: API.BASE_URL, sessionEpoch: this.dataService.sessionEpoch,
+    }, this.id));
+    return taskEntryState(this.device, selected);
+  }
+
   get deviceMenuItems(): readonly MenuListItem[] {
-    const timer = environment.deployment.tasks ? taskEntryState(this.device)
-      : { available: false, description: '当前服务环境暂未开放定时任务；已有设备任务不受此入口影响。' };
+    const timer = this.timerEntry;
     const items: MenuListItem[] = [
       {
         id: 'timer',
@@ -362,6 +375,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     private readonly panels?: DevicePanelService,
     private readonly roomService?: RoomService,
     readonly cardEditor?: DeviceCardEditor,
+    @Inject(TASK_BLE_CARRIER_PROFILE) private readonly taskProfile?: TaskCarrierProfile,
   ) {}
 
   ngOnInit(): void {
@@ -1325,7 +1339,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   selectMenuItem(item: MenuListItem): void {
-    if (item.disabled || (item.id === 'timer' && (!environment.deployment.tasks || !taskEntryState(this.device).available))) return;
+    if (item.disabled) return;
+    if (item.id === 'timer' && (!this.timerEntry.available || item.route !== `/device-manager/${this.id}/timer`)) return;
     if (item.id === 'home-card') {
       this.openHomeCardSettings();
       return;

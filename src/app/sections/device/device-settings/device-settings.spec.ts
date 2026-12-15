@@ -9,6 +9,8 @@ import { Capacitor } from '@capacitor/core';
 import { CapacitorBleControllerCredentialStore } from '../../../core/device-v2/ble-direct/credential-store';
 import { environment } from 'src/environments/environment';
 import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deployment';
+import { API } from 'src/app/configs/api.config';
+import { readTaskCarrierProfile, type TaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 
 const originalDeployment = environment.deployment;
 beforeEach(() => { environment.deployment = localCapabilities; });
@@ -31,7 +33,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
   const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
   const deviceKey = 'A'.repeat(43);
 
-  function harness(confirmRole = 'confirm', cardEditor?: Partial<DeviceCardEditor>) {
+  function harness(confirmRole = 'confirm', cardEditor?: Partial<DeviceCardEditor>, taskProfile?: TaskCarrierProfile) {
     const device: any = {
       logicalDeviceId,
       credentialVersion: 1,
@@ -97,10 +99,39 @@ describe('DeviceSettingsPage V2 access flow', () => {
       undefined,
       undefined,
       cardEditor as DeviceCardEditor | undefined,
+      taskProfile,
     );
     page.ngOnInit();
     return { page, device, data, management, users, alerts, nav, notice, route };
   }
+
+  it('shows BLE tasks only for the current service, owner and device, and rechecks on tap', () => {
+    const profile = readTaskCarrierProfile({ value: {
+      contract: 'admin-ble-tasks/3', sealed: true,
+      bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: logicalDeviceId, authorityOperation: 1 }],
+    } });
+    const f = harness('confirm', undefined, profile);
+    try {
+      f.device.deviceType = 'ble';
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      const entry = timer();
+      expect(entry.disabled).toBe(false);
+      expect(entry.description).toContain('蓝牙');
+      f.data.auth.uuid = 'other';
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      f.data.auth.uuid = 'owner';
+      f.device.config.isShared = true;
+      f.page.selectMenuItem(entry);
+      f.device.config.isShared = false;
+      f.page.selectMenuItem({ ...entry, route: '/device-manager/other/timer' });
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      f.page.selectMenuItem(entry);
+      expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(`/device-manager/${logicalDeviceId}/timer`);
+      environment.deployment = cloudBetaCapabilities;
+      expect(timer().disabled).toBe(true);
+    } finally { f.page.ngOnDestroy(); }
+  });
 
   it('keeps one task entry for ordinary WiFi candidates without promising firmware support or a fixed capacity', () => {
     const f = harness(); f.device.deviceType = 'wifi';
