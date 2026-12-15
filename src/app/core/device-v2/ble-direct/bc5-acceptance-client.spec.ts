@@ -97,7 +97,7 @@ function harness() {
     owner: InitialCloudRegistrationOwner) => {
     await owner.beforeWrite(); owner.signal.throwIfAborted(); owner.assertCurrent(); radioWrite();
     const ack = Uint8Array.of(0x83, 1, 0x50, ...bytes(16, 1), 0x50, ...Buffer.from(metadata.targetKey.locator, 'base64url'));
-    const confirmation = await confirmInitialCloudKeyAck(new BleDirectCrypto(), metadata, bytes(16, 8), bytes(16, 9), ack);
+    const confirmation = await confirmInitialCloudKeyAck(new BleDirectCrypto(), metadata, Uint8Array.from(bytes(16, 8)), Uint8Array.from(bytes(16, 9)), ack);
     return { close, confirmation } as unknown as InitialCloudRegistrationInstallation;
   });
   const direct = { installInitialCloudRegistrationKey };

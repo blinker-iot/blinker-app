@@ -20,7 +20,7 @@ const sha = (...parts: (string | Uint8Array)[]) => {
   for (const part of parts) hash.update(part);
   return hash.digest();
 };
-const ackBody = Buffer.from('8301500101010101010101010101010101010150063f21c532be08683280eabbf47efd90', 'hex');
+const ackBody = Uint8Array.from(Buffer.from('8301500101010101010101010101010101010150063f21c532be08683280eabbf47efd90', 'hex'));
 const response = (kind: Bbp2MessageKind, sequence: number, body: Uint8Array, flags = Bbp2FrameFlag.IsResponse) =>
   encodeFrame({ kind, sequence, body, flags });
 
@@ -216,7 +216,7 @@ async function fixture() {
     { load } as unknown as BleControllerCredentialStore, crypto);
   return { crypto, key, value, credential, target, owner, current, beforeWrite, abort, client, link, load,
     mutations, options, dispatched, nativeDrop: () => waiting?.reject(Error('synthetic peer disconnected')),
-    received: () => received!, binding: () => material!.subarray(80, 96),
+    received: () => received!, binding: () => Uint8Array.from(material!.subarray(80, 96)),
     install: () => client.installInitialCloudRegistrationKey(value, key, target, owner) };
 }
 
