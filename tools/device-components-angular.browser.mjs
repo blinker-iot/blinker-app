@@ -1,0 +1,227 @@
+// Isolated Angular JIT render. No dev server, app build, network or native shell.
+import assert from 'node:assert/strict';
+import { readFileSync, mkdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+
+const root = fileURLToPath(new URL('../', import.meta.url)), require = createRequire(import.meta.url);
+const sass = createRequire(require.resolve('@angular/build/package.json'))('sass');
+const { chromium } = require(process.env.WIDGET_BROWSER_DRIVER || 'playwright');
+const css = path => sass.compile(resolve(root, path), { logger: sass.Logger.silent, loadPaths: [resolve(root, 'node_modules')] }).css;
+const globalCss = ['src/theme/variables.scss', 'src/global.scss'].map(css).join('\n');
+const rendered = await build({
+  absWorkingDir: root, entryPoints: ['tools/device-components-angular.fixture.ts'], write: false, bundle: true,
+  target: 'chrome120', format: 'iife', platform: 'browser', logLevel: 'silent', tsconfig: 'tsconfig.app.json',
+  plugins: [{ name: 'local-angular-resources', setup(builder) {
+    builder.onLoad({ filter: /[\\/]src[\\/].*\.ts$/ }, ({ path }) => {
+      if (path.includes('node_modules')) return;
+      const local = name => resolve(dirname(path), name);
+      const source = readFileSync(path, 'utf8')
+        .replace(/templateUrl:\s*['"](.+?)['"]/g, (_, name) => 'template:' + JSON.stringify(readFileSync(local(name), 'utf8')))
+        .replace(/styleUrls:\s*\[\s*['"](.+?)['"]\s*\]/g, (_, name) => 'styles:[' + JSON.stringify(css(local(name))) + ']')
+        .replace(/styleUrl:\s*['"](.+?)['"]/g, (_, name) => 'styles:[' + JSON.stringify(css(local(name))) + ']');
+      return { loader: 'ts', contents: source };
+    });
+  } }],
+});
+const browser = await chromium.launch({ headless: true, args: ['--disable-background-networking','--host-resolver-rules=MAP * ~NOTFOUND'],
+  ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}) });
+try {
+  console.log(await browser.version());
+  const page = await browser.newPage({ reducedMotion: 'reduce', viewport: { width: 320, height: 568 } });
+  const failures = [];
+  page.on('pageerror', e => { failures.push(e.message); console.log(e.message.slice(0,400)); });
+  page.on('console', c => { if (c.type() === 'error' && !c.text().startsWith('Failed to load resource')) console.log(c.text().slice(0,550)); });
+  await page.route('**/*', route => route.request().isNavigationRequest() && route.request().url() === 'http://localhost/'
+    ? route.fulfill({ contentType:'text/html', body:'<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><body><fixture-root></fixture-root></body></html>' })
+    : route.abort());
+  await page.goto('http://localhost/');
+  await page.addStyleTag({ content: globalCss });
+  await page.addScriptTag({ content: rendered.outputFiles[0].text });
+  const evidence = process.env.WIDGET_BROWSER_EVIDENCE;
+  if (evidence) mkdirSync(evidence, { recursive:true });
+  const shot = name => evidence && page.screenshot({ path: resolve(evidence, name+'.png') });
+  async function resize(width,height,scale) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(s => {
+      document.documentElement.style.cssText = 'font-size:'+16*s+'px;--ion-safe-area-top:20px;--ion-safe-area-bottom:20px;--ion-safe-area-left:0px;--ion-safe-area-right:0px';
+    },scale);
+    await page.waitForTimeout(180);
+  }
+  async function geometry() {
+    return page.evaluate(async () => {
+      const modal = document.querySelector('ion-modal.component-style-modal');
+      const query = s => modal.querySelector(s);
+      const box = s => {
+        const el = query(s);
+        if (!el) return null;
+        const r = el.getBoundingClientRect();
+        return [r.x,r.y,r.width,r.height].map(Math.round);
+      };
+      const content = await query('ion-content').getScrollElement();
+      return { header:box('ion-header'), title:box('ion-title'), cancel:box('ion-button'), save:box('ion-buttons[slot="end"] ion-button'),
+        preview:box('.editor-preview'), card:box('app-page-widget'), field:box('[data-title]'),
+        previewName:query('.hd-t')?.textContent, inert:query('.panel').hasAttribute('inert'),
+        fields:box('.editor-fields'), regions:['.preview-area','.editor-fields'].map(s => {
+          const el=query(s);
+          return [el.clientWidth,el.scrollWidth,el.clientHeight,el.scrollHeight];
+        }),
+        scroll:[content.scrollHeight,content.scrollTop,content.clientHeight,content.scrollWidth,content.clientWidth] };
+    });
+  }
+  page.setDefaultTimeout(5000);
+
+  const pageMain = page.locator('app-device-components main');
+  await pageMain.locator('.style').first().waitFor();
+  await resize(320,568,1.5);
+  await shot('narrow-main');
+  const name = pageMain.locator('ion-toggle').first();
+  assert.equal((await name.textContent()).trim(), '卧室温度');
+  await pageMain.locator('.edit-names').click();
+  const alias = pageMain.locator('.component-item .alias input');
+  await alias.first().waitFor();
+  assert.equal(await alias.count(), 3);
+  assert.equal(await alias.first().inputValue(), '卧室温度');
+  await alias.first().fill('客厅温度');
+  assert.equal((await name.textContent()).trim(), '卧室温度');
+  await shot('name-draft');
+  await resize(568,320,1.5);
+  assert.equal(await alias.first().inputValue(), '客厅温度');
+  await resize(320,568,1.5);
+  await pageMain.locator('.save-names').scrollIntoViewIfNeeded();
+  await shot('names-bottom');
+  await pageMain.locator('.save-names').click();
+  await page.waitForFunction(() => document.querySelector('ion-toggle').textContent.trim() === '客厅温度');
+  await pageMain.locator('.style').first().click();
+  const title = page.locator('app-widget-inspector input[data-title]');
+  await title.waitFor();
+  const editor = page.locator('.editor-fields');
+  const save = page.locator('ion-modal ion-buttons[slot="end"] ion-button');
+  const visible = (bounds,w,h) => bounds[0]>=0 && bounds[1]>=0 && bounds[0]+bounds[2]<=w+1 && bounds[1]+bounds[3]<=h+1;
+  const screens = [
+    ['narrow',320,568,1.5], ['landscape',844,390,1], ['small',360,640,1],
+    ['short',568,320,1.5], ['large-text',320,480,2], ['keyboard',320,320,1.5],
+  ];
+  for (const [label,w,h,z] of screens) {
+    await resize(w,h,z);
+    await editor.evaluate(el => el.scrollTop=0);
+    const info = await geometry();
+    console.log(label, JSON.stringify(info));
+    await shot(label);
+    assert.equal(info.previewName, '客厅温度', label + ' live preview fallback');
+    assert.equal(await title.inputValue(), '', label + ' alias not materialized as title');
+    assert.ok(info.scroll[0] === info.scroll[2] && info.scroll[3] === info.scroll[4], label + ' outer content overflow');
+    assert.ok(info.regions.every(r => r[1] <= r[0]+1), label + ' horizontal scroll');
+    assert.ok(info.preview[1]>=info.header[3] && info.fields[1]>=info.header[3], label + ' header overlap');
+    assert.ok(info.cancel[3]>=48 && info.save[3]>=48 && visible(info.cancel,w,h) && visible(info.save,w,h), label + ' header actions');
+    assert.ok(info.inert, label + ' preview must never control device');
+    assert.ok(info.regions[1][3] > info.regions[1][2], label + ' independent settings scroll');
+    assert.ok(info.regions[0][3] <= info.regions[0][2]+1, label + ' clipped 2x2 card');
+    if (label !== 'keyboard') {
+      assert.ok(visible(info.field,w,h) && info.field[3]>=48, label + ' first property');
+    }
+    const advanced = editor.locator('.advanced-group > summary');
+    await advanced.click();
+    const bottom = editor.locator('.json-details > summary');
+    await bottom.scrollIntoViewIfNeeded();
+    await editor.evaluate(el => el.scrollTop = el.scrollHeight);
+    const after = await geometry();
+    assert.deepEqual(after.card, info.card, label + ' stationary preview');
+    const box = await bottom.boundingBox();
+    assert.ok(box.y >= info.fields[1] && box.y+box.height<=h-20, label + ' safe area and last action');
+    await shot(label+'-bottom');
+    await bottom.click();
+    await editor.locator('pre.json').waitFor();
+    await bottom.click();
+    await advanced.click();
+    await editor.evaluate(el => el.scrollTop=0);
+  }
+  await resize(320,568,1.5);
+  await title.fill('新标题');
+  await page.waitForFunction(() => document.querySelector('.editor-preview .hd-t')?.textContent === '新标题');
+  const over = '超长'.repeat(14);
+  await title.fill(over);
+  await page.locator('.validation-hint').waitFor();
+  assert.ok(await save.evaluate(el=>el.disabled), 'invalid input must disable save');
+  await resize(568,320,1.5);
+  assert.equal(await title.inputValue(),over);
+  assert.equal((await geometry()).previewName, '新标题');
+  await title.fill('已更改');
+  await page.waitForFunction(() => document.querySelector('.editor-preview .hd-t')?.textContent === '已更改');
+  assert.ok(!await save.evaluate(el=>el.disabled), 'correcting title should allow save');
+  await resize(320,320,1.5);
+  await title.scrollIntoViewIfNeeded();
+  await shot('keyboard-edit');
+  assert.equal(await title.inputValue(),'已更改');
+  // A wider card with a software-keyboard-sized viewport may need to scroll.
+  // The properties must not move when this happens, nor lose the valid draft.
+  await editor.locator('.appearance-group > summary').click();
+  await editor.locator('[aria-label="宽度"] button').last().click();
+  const preview = page.locator('.preview-area');
+  await page.locator('.preview-inner:not(.preview-small)').waitFor();
+  const fieldsTop = await editor.evaluate(el => el.scrollTop);
+  const previewTop = await preview.evaluate(el => el.scrollTop = el.scrollHeight);
+  assert.ok(previewTop > 0 && await preview.evaluate(el => el.scrollTop > 0));
+  assert.equal(await editor.evaluate(el => el.scrollTop), fieldsTop);
+  assert.equal(await title.inputValue(), '已更改');
+  for (const [theme, color] of [['dark','rgb(12, 13, 15)'], ['electronic','rgb(7, 8, 9)']]) {
+    await page.evaluate(style => {
+      const component = window.componentPage;
+      component.layout = { ...component.editing.layout, style };
+      component.cd.markForCheck();
+    }, theme);
+    await page.locator('.editor[data-ui-theme="'+theme+'"]').waitFor();
+    assert.equal(await page.locator('.editor').evaluate(el=>getComputedStyle(el).backgroundColor),color);
+  }
+
+  async function controls(rows, showTitle, columns=4, value=40) {
+    const label = 'controls-' + rows + (showTitle ? '-title' : '-no-title')
+      + (columns === 2 ? '-compact' : value > 100 ? '-long' : '');
+    await page.evaluate(args => window.panelFixture.show(...args), [rows,showTitle,columns,value,label]);
+    const panel = page.locator('.interactive');
+    const number = panel.locator('.ns-input'), send = panel.locator('.ns-go'), mode = panel.locator('select');
+    await number.waitFor();
+    await page.waitForTimeout(160);
+    await shot(label);
+    const rects = await panel.evaluate(container => {
+      const box = selector => {
+        const el = container.querySelector(selector);
+        const { x, y, width, height } = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+        return { x, y, width, height, hit: el.contains(hit) };
+      };
+      return ['.ns-input', '.ns-go', '.ns-digits', 'select', 'app-stepper-widget', 'app-mode-widget'].map(box);
+    });
+    const [input, go, digits, select, stepper, dropdown] = rects;
+    console.log(label,rects.map(r=>[r.x,r.y,r.width,r.height,+r.hit].map(Math.round).join(',')).join(' / '));
+    const inside = (a,b) => a.x >= b.x - 1 && a.y >= b.y - 1 && a.x+a.width <= b.x+b.width+1 && a.y+a.height <= b.y+b.height+1;
+    const overlap = (a,b) => a.x < b.x+b.width && b.x < a.x+a.width && a.y < b.y+b.height && b.y < a.y+a.height;
+    assert.ok([input,go,select].every(r => r.hit && r.width>=48 && r.height>=48), label + ' hit targets');
+    assert.ok([input,go,digits].every(r=>inside(r,stepper)) && inside(select,dropdown),label + ' clipped controls');
+    assert.ok(!overlap(digits,go) && !overlap(input,go), label + ' send overlaps digits');
+    await number.click();
+    await number.fill('100');
+    await shot(label+'-entry');
+    assert.ok(await number.evaluate(el => el.value === '100' && el.clientWidth >= el.scrollWidth),label + ' clipped entry');
+    await number.fill('63');
+    const events = () => page.evaluate(() => window.panelFixture.events);
+    assert.deepEqual(await events(), [],label + ' no automatic command');
+    await send.click();
+    assert.deepEqual(await events(),[{kind:'range', value:63, widgetId:label}],label + ' sent once');
+    await mode.selectOption('省电');
+    assert.deepEqual(await events(),[{kind:'range',value:63,widgetId:label},{kind:'select',value:'省电', widgetId:'mode'}],label + ' selected once');
+    assert.equal(await mode.inputValue(), '自动', label + ' wait for actual feedback');
+  }
+  await page.locator('ion-modal ion-buttons[slot="start"] ion-button').click();
+  await page.locator('.editor').waitFor({ state:'hidden' });
+  await resize(320,568,1.5);
+  for (const rows of [1,2]) for (const showTitle of [false,true]) await controls(rows,showTitle);
+
+
+  for (const rows of [1,2]) await controls(rows,true,4,123456);
+  for (const showTitle of [false,true]) await controls(2,showTitle,2);
+  assert.deepEqual(failures, []);
+  console.log('PASS: editor and panel interactions');
+} finally { await browser.close(); }

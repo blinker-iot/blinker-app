@@ -29,6 +29,47 @@ describe('UI4 existing component settings persistence boundary', () => {
     return { page, layout, saveCandidate };
   }
 
+  it('shows the matching saved name beside the component without making it a panel title', () => {
+    const { page, layout, saveCandidate } = setup();
+    const metadata = { logicalDeviceId: 'test-device', revision: 4, name: '设备', capabilities: [
+      { key: 'temperature', kind: 0, type: 2, displayName: '卧室温度' },
+      { key: 'voltage', kind: 0, type: 0, displayName: '失效的开关' },
+      { key: 'unlisted', kind: 1, type: 0, displayName: '未显示功能' },
+    ] };
+    page.snapshot = { manifestAccepted: true, manifestFingerprint: layout.manifestFingerprint,
+      endpoints: ['temperature', 'voltage'].map((key, i) => ({ id: i + 1, key, role: 'property',
+        valueType: 'number', manifestKind: 0, manifestType: 2, readable: true, writable: false })) } as unknown as DeviceUiSnapshot;
+    Object.assign(page.device!, { displayMetadata: metadata });
+    page.aliases = structuredClone(metadata);
+    delete layout.widgets[1].title;
+    delete page.editing!.widget.title;
+    const row = page.rows.find(entry => entry.key === 'temperature')!;
+    expect(row.title).toBe('卧室温度');
+    expect(row.alias).toBe(page.aliases.capabilities[0]);
+    expect(page.rows.find(entry => entry.key === 'voltage')?.alias).toBeUndefined();
+    expect(page.otherAliases(page.rows).map(item => item.key)).toEqual(['voltage', 'unlisted']);
+    row.alias!.displayName = '未保存';
+    expect(page.previewCards[0].widget.title).toBe('卧室温度');
+    expect(page.editing!.widget.title).toBeUndefined();
+    expect(layout.widgets[1].title).toBeUndefined();
+    page.editing!.widget.title = '专用标题';
+    expect(page.previewCards[0].widget.title).toBe('专用标题');
+    expect(metadata.capabilities[0].displayName).toBe('卧室温度');
+    expect(saveCandidate).not.toHaveBeenCalled();
+  });
+
+  it('preserves the name draft and rejects writes after owner access is lost', async () => {
+    const { page } = setup();
+    const save = vi.fn();
+    Object.assign(page, { management: { saveDisplayMetadataV2: save } });
+    page.aliases = { logicalDeviceId: 'test-device', revision: 3, name: '设备',
+      capabilities: [{ key: 'temperature', kind: 0, type: 2, displayName: '保留草稿' }] };
+    page.device!.config.isShared = true;
+    await page.saveAliases();
+    expect(save).not.toHaveBeenCalled();
+    expect(page.aliases.capabilities[0].displayName).toBe('保留草稿');
+  });
+
   it('publishes aliases only after versioned server save and retains draft on rejection', async () => {
     const { page } = setup();
     const candidate = { logicalDeviceId: 'test-device', revision: 3, name: '设备', capabilities: [{ key: 'temperature', kind: 0, type: 2, displayName: '室温' }] };

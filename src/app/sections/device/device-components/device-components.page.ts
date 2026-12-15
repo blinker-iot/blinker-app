@@ -1,7 +1,7 @@
 import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
-import { DeviceDisplayMetadata, displayText } from '../../../core/device-v2/display-metadata';
+import { CapabilityDisplayMetadata, DeviceDisplayMetadata, capabilityDisplayName, displayText } from '../../../core/device-v2/display-metadata';
 import { ActivatedRoute } from '@angular/router';
 import {
   IonBackButton,
@@ -19,7 +19,7 @@ import { Subscription } from 'rxjs';
 
 import { API } from '../../../configs/api.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
-import { DeviceUiConnection, DeviceUiPort, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { DeviceUiConnection, DeviceUiEndpoint, DeviceUiPort, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import {
   generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayout, PageLayoutWidget, parsePageLayout,
 } from '../../../core/device-v2/page-layout';
@@ -142,14 +142,34 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     return !!this.snapshot?.manifestAccepted && !this.snapshot.accessInvalidated && !this.snapshot.fromCache;
   }
 
-  get rows(): { key: string; title: string; visible: boolean }[] {
-    if (!this.snapshot?.manifestAccepted) return [];
+  private fieldName(field: DeviceUiEndpoint, title?: string): string {
+    return capabilityDisplayName(this.device, { key: field.key, kind: field.manifestKind,
+      type: field.manifestType, valueType: field.valueType }, title === field.key ? undefined : title);
+  }
 
-    return generateDefaultPageLayout(this.snapshot).widgets.map(widget => ({
-      key: widget.endpointKey,
-      title: this.layout?.widgets.find(item => item.endpointKey === widget.endpointKey)?.title || widget.title || widget.endpointKey,
-      visible: !this.device?.config.hiddenEndpointKeys?.includes(widget.endpointKey),
-    }));
+  get rows(): { key: string; title: string; visible: boolean; alias?: CapabilityDisplayMetadata }[] {
+    const snapshot = this.snapshot;
+    if (!snapshot?.manifestAccepted || !snapshot.manifestFingerprint || snapshot.accessInvalidated) return [];
+    const fields = new Map(snapshot.endpoints.map(item => [item.key, item]));
+    const aliases = new Map(this.aliases?.capabilities.map(item => [item.key, item]));
+    return generateDefaultPageLayout(snapshot).widgets.map(widget => {
+      const key = widget.endpointKey;
+      const field = fields.get(key)!;
+      const alias = aliases.get(key);
+      return {
+        key,
+        title: this.fieldName(field, this.layout?.widgets.find(item => item.endpointKey === key)?.title || widget.title),
+        visible: !this.device?.config.hiddenEndpointKeys?.includes(key),
+        alias: alias && alias.kind === field.manifestKind && alias.type === field.manifestType ? alias : undefined,
+      };
+    });
+  }
+
+  // Keep metadata fields without a matching widget editable in their own
+  // section. Never attach a previous capability's alias to a new type.
+  otherAliases(rows: { alias?: CapabilityDisplayMetadata }[]): CapabilityDisplayMetadata[] {
+    const attached = new Set(rows.map(row => row.alias));
+    return this.aliases?.capabilities.filter(alias => !attached.has(alias)) ?? [];
   }
 
   ngOnInit(): void {
@@ -312,7 +332,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     return (this.snapshot?.endpoints ?? []).filter(endpoint => isExtraReading(endpoint)).map(endpoint => ({
       key: endpoint.key,
       role: endpoint.role, valueType: endpoint.valueType,
-      label: this.layout?.widgets.find(widget => widget.endpointKey === endpoint.key)?.title || endpoint.key,
+      label: this.fieldName(endpoint, this.layout?.widgets.find(widget => widget.endpointKey === endpoint.key)?.title),
     }));
   }
 
@@ -325,7 +345,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       const extra = this.snapshot?.endpoints.find(endpoint => endpoint.key === key);
       return extra ? [{ field: extra, value: extra.value }] : [];
     });
-    return [{ widget: { ...widget, grid: { ...widget.grid, x: 0, y: 0 } }, field, value: field.value, extras,
+    // Resolve the same presentation fallback as the device page. Keep the
+    // editable widget untouched so a shared name never becomes a saved title.
+    return [{ widget: { ...widget, title: this.fieldName(field, widget.title),
+      grid: { ...widget.grid, x: 0, y: 0 } }, field, value: field.value, extras,
       display: String(field.value ?? '—'), draft: '', error: '', disabled: false }];
   }
 

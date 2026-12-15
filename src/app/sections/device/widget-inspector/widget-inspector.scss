@@ -204,3 +204,21 @@ details[open] > summary::after { content: '−'; }
   .field { grid-template-columns: minmax(0, 1fr); gap: 8px; }
   .field.top > :first-child { padding-top: 0; }
 }
+
+// Only the component settings modal shares vertical space with a preview.
+// Keep the regular inspector, its other hosts and 48px controls unchanged.
+:host(.component-settings) {
+  .head p { margin: 4px 0 8px; line-height: 1.4; }
+  .group { padding-block: 8px; }
+  .disclosure { padding-block: 2px; }
+  .common-group, .group-body { gap: 8px; }
+  .stack { gap: 4px; }
+  .field {
+    grid-template-columns: minmax(60px, 22%) minmax(0, 1fr);
+    gap: 8px;
+    font-size: 0.875rem;
+    &.top > :first-child { padding-top: 12px; }
+  }
+  .input { font-size: max(16px, 1rem); }
+  .seg { flex-wrap: wrap; }
+}
