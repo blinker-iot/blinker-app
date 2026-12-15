@@ -1,3 +1,4 @@
+import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
@@ -20,14 +21,17 @@ describe('WiFiProv one-shot owner Cloud observation', () => {
   const headers = { 'Cache-Control': 'private, no-store' };
   const url = () => API.DEVICE_V2.RESOLVE_INSTANCE;
   let service: DeviceV2ManagementService, http: HttpTestingController;
-  let data: { auth: any; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
+  let data: { sessionEpoch: number; auth: any; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
   let nav: { navigateRoot: ReturnType<typeof vi.fn> };
   const read = (signal = new AbortController().signal) => service.readProvisioningCloudV2(instance, context, signal);
   const envelope = (patch: object = {}) => ({ status: 200, data: { device, observation, ...patch } });
 
   beforeEach(() => {
-    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test' },
+    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test', tokenType: 'bearer' }, sessionEpoch: 1,
       authDataChanged: new Subject<void>(), replaceAuthData: vi.fn() };
+    const auth = data.auth, epoch = data.sessionEpoch;
+    bindAuthSessionScope(auth, captureAuthSessionScope(),
+      () => data.auth === auth && data.sessionEpoch === epoch);
     nav = { navigateRoot: vi.fn() };
     TestBed.configureTestingModule({ providers: [provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },

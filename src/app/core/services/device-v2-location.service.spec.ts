@@ -1,3 +1,4 @@
+import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
@@ -13,11 +14,14 @@ const location = { longitude: 0, latitude: 0, coordinateSystem: 'WGS84' as const
 const empty = { logicalDeviceId: id, revision: 0, location: null, updatedAt: null };
 describe('Device location real authenticated HTTP chain without automatic replay', () => {
   let service: DeviceV2LocationService, http: HttpTestingController;
-  let data: { auth: any; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
+  let data: { sessionEpoch: number; auth: any; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
   let nav: { navigateRoot: ReturnType<typeof vi.fn> };
   beforeEach(() => {
-    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test' },
+    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test', tokenType: 'bearer' }, sessionEpoch: 1,
       authDataChanged: new Subject<void>(), replaceAuthData: vi.fn() };
+    const auth = data.auth, epoch = data.sessionEpoch;
+    bindAuthSessionScope(auth, captureAuthSessionScope(),
+      () => data.auth === auth && data.sessionEpoch === epoch);
     nav = { navigateRoot: vi.fn() };
     TestBed.configureTestingModule({ providers: [provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },

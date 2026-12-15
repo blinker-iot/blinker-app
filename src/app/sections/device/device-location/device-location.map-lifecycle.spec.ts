@@ -1,3 +1,4 @@
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../../core/services/auth-session-scope';
 import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -34,10 +35,13 @@ describe('location page retains the real map terminal state across foreground re
   it.each(['auth', 'limit', 'disabled'] as const)(
     'keeps %s terminal while hiding and releasing the child, until an explicit retry', async kind => {
       localStorage.clear();
-      const data = { auth: { uuid: 'owner', accessToken: 'test-access', refreshToken: 'test-refresh' },
+      const data = { auth: { uuid: 'owner', accessToken: 'test-access', refreshToken: 'test-refresh', tokenType: 'bearer' },
         sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(true),
         device: { dict: { [id]: { state: 'active', deviceName: id, name: '位置测试设备',
           config: { mode: 'bbp2', disabled: false, isPreview: false, isShared: false } } } } };
+      const auth = data.auth, epoch = data.sessionEpoch;
+      bindAuthSessionScope(auth, captureAuthSessionScope(),
+        () => data.auth === auth && data.sessionEpoch === epoch);
       const visibility = { active: new BehaviorSubject(true) };
       const snapshot = new BehaviorSubject<DeviceUiSnapshot>({ manifestAccepted: true, manifestRevision: 1,
         manifestFingerprint: 'accepted-test', stateRevision: 1, stateFresh: true, endpoints: [] });
