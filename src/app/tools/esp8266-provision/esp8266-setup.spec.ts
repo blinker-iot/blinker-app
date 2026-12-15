@@ -1,0 +1,108 @@
+import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sendEsp8266Setup } from './esp8266-setup';
+
+const { enabled, http } = vi.hoisted(() => ({ enabled: vi.fn(), http: vi.fn() }));
+vi.mock('../esp8266-lab', () => ({ esp8266LabEnabled: enabled }));
+vi.mock('@capacitor/core', () => ({ CapacitorHttp: { request: http } }));
+
+const key = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
+const code = key.toString('base64url');
+const endpoint = 'http://192.168.4.1/blinker/esp8266/v1';
+const aad = Buffer.from('{"alg":"dir","enc":"A256GCM","typ":"blinker-esp8266-v1"}').toString('base64url');
+const ssid = ' 0123456789abcdef0123456789abcd ';
+const password = ' 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abc ';
+const challenge = Buffer.alloc(16, 121);
+const stay = () => true;
+let phone: Buffer;
+
+function decode(data: string) {
+  const segments = data.split('.');
+  expect(segments.slice(0, 2)).toEqual([aad, '']);
+  const [iv, cipher, tag] = segments.slice(2).map(value => Buffer.from(value, 'base64url'));
+  const dec = createDecipheriv('aes-256-gcm', key, iv);
+  dec.setAAD(Buffer.from(aad));
+  dec.setAuthTag(tag);
+  return Buffer.concat([dec.update(cipher), dec.final()]);
+}
+
+function reply(kind: number, client: Buffer, board = challenge) {
+  const iv = Buffer.alloc(12, kind);
+  const enc = createCipheriv('aes-256-gcm', key, iv);
+  enc.setAAD(Buffer.from(aad));
+  const cipher = Buffer.concat([enc.update(Buffer.concat([Buffer.of(kind), client, board])), enc.final()]);
+  return { status: 200, url: endpoint, data: [aad, '', iv.toString('base64url'),
+    cipher.toString('base64url'), enc.getAuthTag().toString('base64url')].join('.') };
+}
+
+function hello({ data }: { data: string }) {
+  const first = decode(data);
+  expect(first.length).toEqual(17);
+  expect(first[0]).toEqual(1);
+  phone = first.subarray(1);
+  return reply(2, phone);
+}
+
+describe('ESP8266 setup only on lab Android', () => {
+  beforeEach(() => { enabled.mockReturnValue(true); });
+  afterEach(() => { vi.resetAllMocks(); });
+
+  it('transports only compact JWE and preserves exact Android SetConfig bytes', async () => {
+    http.mockImplementationOnce(hello).mockImplementationOnce(() => reply(4, phone));
+    expect(await sendEsp8266Setup(code, ssid, password, stay)).toBe('received');
+    expect(http).toHaveBeenCalledTimes(2);
+    for (const [call] of http.mock.calls) {
+      expect(call).toMatchObject({ url: endpoint, disableRedirects: true, method: 'POST',
+        headers: { 'Content-Type': 'application/jose' } });
+      for (const value of [code, password, ssid]) expect(JSON.stringify(call)).not.toContain(value);
+    }
+    expect(decode(http.mock.calls[1][0].data)).toEqual(Buffer.concat([
+      Buffer.of(3), challenge, Buffer.of(8, 2, 98, 99, 10, 32), Buffer.from(ssid),
+      Buffer.of(18, 63), Buffer.from(password),
+    ]));
+  });
+
+  it('keeps unsupported builds and background pages off the network', async () => {
+    enabled.mockReturnValue(false);
+    expect(await sendEsp8266Setup(code, ssid, password, stay)).toBe('disabled');
+    enabled.mockReturnValue(true);
+    expect(await sendEsp8266Setup(code, ssid, password, () => false)).toBe('disabled');
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['', ssid, password], ['A'.repeat(43), ssid, password], [code, 'no\0ssid', password],
+    [code, '中'.repeat(11), password], [code, 'a', ''], [code, 'a', 'badpass'],
+    [code, 'a', 'a'.repeat(64)], [code, 'a', '12345678\n'], [code, 'a', code],
+  ])('refuses malformed inputs before transport %#', async (badCode, name, pass) => {
+    expect(await sendEsp8266Setup(badCode, name, pass, stay)).toBe('invalid');
+    expect(http).not.toHaveBeenCalled();
+  });
+
+  it.each(['tag', 'url', 'binding', 'status', 'phase', 'leave', 'lost'])(
+    'never sends the candidate after failed board proof or navigation (%s)', async fault => {
+      let active = true;
+      http.mockImplementationOnce(call => {
+        const response = hello(call);
+        if (fault === 'lost') throw new Error();
+        if (fault === 'leave') active = false;
+        if (fault === 'url') response.url = 'http://other.invalid';
+        if (fault === 'tag') response.data = response.data.slice(0, -3) + '!!!';
+        if (fault === 'status') response.status = 302;
+        if (fault === 'phase') return reply(4, phone);
+        if (fault === 'binding') return reply(2, Buffer.alloc(16, 1));
+        return response;
+      });
+      expect(await sendEsp8266Setup(code, ssid, password, () => active)).toBe('unverified');
+      expect(http).toHaveBeenCalledTimes(1);
+    });
+
+  it.each(['lost', 'foreign', 'wrongPhase'])('retains uncertainty after SET %s without retry', async fault => {
+    http.mockImplementationOnce(hello).mockImplementationOnce(() => {
+      if (fault === 'lost') throw new Error();
+      return fault === 'foreign' ? reply(4, phone, Buffer.alloc(16, 111)) : reply(2, phone);
+    });
+    expect(await sendEsp8266Setup(code, ssid, password, stay)).toBe('unknown');
+    expect(http).toHaveBeenCalledTimes(2);
+  });
+});
