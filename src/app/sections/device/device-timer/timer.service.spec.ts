@@ -826,6 +826,21 @@ describe('V2 task page lifecycle and original intent', () => {
     expect(f.execute.mock.calls.filter(c => !['read', 'catalog'].includes(c[1].operation)).map(c => c[1].operation)).toEqual(['create']);
     page.ngOnDestroy();
   });
+  it('keeps a failed account lookup readable and never reselects a carrier from the error template', async () => {
+    const f = fixture(), page = f.page();
+    const select = vi.spyOn(f.client, 'carrierFor').mockImplementation(() => { throw Error('TASK_ACCOUNT_CHANGED'); });
+    try {
+      await expect(page.open(id)).resolves.toBeUndefined();
+      expect(page.busy).toBe(false);
+      expect(page.canWrite).toBe(false);
+      expect(page.error).toBeTruthy();
+      expect(page.sourceText).toContain('尚未确认');
+      expect(page.sourceText).not.toContain('云端连接');
+      expect(select).toHaveBeenCalledTimes(1);
+      expect(f.execute).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); select.mockRestore(); }
+  });
+
   it.each([1, 10])('shows actual %i-slot capacity only after a fresh catalog and table, without a fixed four-slot guess', async capacity => {
     const f = fixture({ capacity }), page = f.page();
     expect(page.capacity).toBeNull(); expect(page.capacityText).toBe('容量尚未确认');

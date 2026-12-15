@@ -112,6 +112,9 @@ export class TimerService implements OnDestroy {
   get clientTimingText(): string { return clientTimingSummary('timer'); }
   private resumeId?: string;
   private account?: DeviceV2AccountContext;
+  // Only describe the carrier selected during a validated open. Rendering and
+  // error recovery must never initiate account capture or choose a fallback.
+  private readonly displayedCarrier = signal<'cloud-v1' | 'ble-typed-v3' | null>(null);
   private readonly subscription: Subscription;
   private viewGeneration = 0;
   private view: TaskView = 'table';
@@ -182,9 +185,11 @@ export class TimerService implements OnDestroy {
     return '';
   }
   get sourceText(): string {
-    return this.id && this.client.carrierFor(this.id) === 'ble-typed-v3'
-      ? '设备本地执行，任务数据仅经当前认证蓝牙连接读写；手机联网完成授权。'
-      : '设备本地执行，通过云端查询和管理；查询与管理需要设备云端连接。';
+    const carrier = this.displayedCarrier();
+    if (!carrier) return '定时任务由设备本地执行，当前连接方式尚未确认。';
+    return carrier === 'ble-typed-v3'
+      ? '设备本地执行，任务数据仅经当前认证蓝牙连接读写。手机需联网完成授权。'
+      : '设备本地执行，通过云端查询和管理。查询与管理需要设备云端连接。';
   }
   get canInitialize(): boolean {
     return this.foreground && !this.busy && !this.readbackBusy && !!this.controller && !this.recoveryUnsupported
@@ -218,7 +223,9 @@ export class TimerService implements OnDestroy {
         if (this.controller !== controller) return;
       }
       this.account = context(this.data);
-      if (!taskEntryState(this.data.device?.dict?.[id], this.client.carrierFor(id) === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
+      const carrier = this.client.carrierFor(id);
+      if (!taskEntryState(this.data.device?.dict?.[id], carrier === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
+      this.displayedCarrier.set(carrier);
       journalStarted = performance.now(); timing.update(preparation());
       const journal = await this.bounded(controller, () => this.client.inspect(id), deadline, 'TASK_READBACK_TIMEOUT'); this.assertCurrent(controller);
       journalMs = performance.now() - journalStarted;
@@ -240,6 +247,7 @@ export class TimerService implements OnDestroy {
   close(): void {
     this.stopView();
     this.account = undefined;
+    this.displayedCarrier.set(null);
     this.resumeId = undefined;
     this.clearTable(); this.readFailed = false;
     this.phase = 'idle'; this.timings = emptyTimings(); this.notice = '';
@@ -301,7 +309,8 @@ export class TimerService implements OnDestroy {
         // hint. Auth/contract/UNKNOWN failures cannot reuse it as permission.
         const preserve = ['TASK_DEVICE_OFFLINE', 'TASK_CONNECTION_NOT_READY', 'TASK_CONNECTION_CHANGED',
           'TASK_CONNECTION_AMBIGUOUS'].includes(taskErrorCode(error))
-          && taskEntryState(this.data.device?.dict?.[this.id], this.client.carrierFor(this.id) === 'ble-typed-v3').available;
+          && this.displayedCarrier() !== null
+          && taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3').available;
         this.fail(error, preserve);
         if (readback) {
           this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
@@ -455,7 +464,7 @@ export class TimerService implements OnDestroy {
   private fail(error: unknown, preserveObservation = false): void {
     this.clearTable(preserveObservation);
     this.lastCode = taskErrorCode(error);
-    const entry = taskEntryState(this.data.device?.dict?.[this.id], this.client.carrierFor(this.id) === 'ble-typed-v3');
+    const entry = taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3');
     this.error = this.lastCode === 'TASK_PAGE_UNAVAILABLE' && !entry.available
       ? entry.description : taskErrorText(error);
   }
