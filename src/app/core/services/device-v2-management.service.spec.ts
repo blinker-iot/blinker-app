@@ -8,6 +8,7 @@ import { API, isGatewayUrl } from '../../configs/api.config';
 import { base64UrlEncode } from '../device-v2/ble-direct/wire';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { DataService } from './data.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 
 describe('Device V2 display metadata CAS', () => {
   const value = { logicalDeviceId: 'device_a', revision: 2, name: '客厅灯',
@@ -82,13 +83,15 @@ describe('Device V2 fresh reconfigure context owner read', () => {
   const headers = { 'Cache-Control': 'private, no-store' };
   const url = () => API.DEVICE_V2.DETAIL(id);
   let service: DeviceV2ManagementService, http: HttpTestingController;
-  let data: { auth: any; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
+  let data: { auth: any; sessionEpoch: number; authDataChanged: Subject<void>; replaceAuthData: ReturnType<typeof vi.fn> };
   let nav: { navigateRoot: ReturnType<typeof vi.fn> };
   const read = (target = id, signal = new AbortController().signal) => service.readDeviceContextV2(target, signal);
 
   beforeEach(() => {
-    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test' },
+    data = { auth: { uuid: 'owner', tokenType: 'Bearer', accessToken: 'access-test', refreshToken: 'refresh-test' }, sessionEpoch: 1,
       authDataChanged: new Subject<void>(), replaceAuthData: vi.fn() };
+    const { auth, sessionEpoch } = data;
+    bindAuthSessionScope(auth, captureAuthSessionScope(), () => data.auth === auth && data.sessionEpoch === sessionEpoch);
     nav = { navigateRoot: vi.fn() };
     TestBed.configureTestingModule({ providers: [provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },

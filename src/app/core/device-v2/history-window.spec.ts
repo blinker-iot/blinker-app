@@ -2,7 +2,9 @@ import { historyEndInput, historyLocalText, historyWindow, parseHistoryEnd, shif
 
 const now = Date.UTC(2026, 9, 20, 12, 30, 15), hour = 3600000;
 describe('QA-2 phone-local history window boundaries', () => {
+  afterEach(() => vi.unstubAllEnvs());
   it('QA-2 Shanghai formats a local cross-day end and converts it to the original UTC instant', () => {
+    vi.stubEnv('TZ', 'Asia/Shanghai');
     const at = Date.parse('2026-10-20T18:30:15Z');
     expect(new Date(at).getTimezoneOffset()).toBe(-480);
     expect(historyEndInput(at)).toBe('2026-10-21T02:30:15');
@@ -10,12 +12,14 @@ describe('QA-2 phone-local history window boundaries', () => {
     expect(parseHistoryEnd('2026-10-21T02:30')).toBe(at - 15000);
   });
   it('QA-2 New_York rejects skipped and repeated local times rather than silently picking an instant', () => {
+    vi.stubEnv('TZ', 'America/New_York');
     expect(new Date('2026-11-01T06:30:00Z').getTimezoneOffset()).toBe(300);
     expect(parseHistoryEnd('2026-03-08T02:30:00')).toBeUndefined();
     expect(parseHistoryEnd('2026-11-01T01:30:00')).toBeUndefined();
     expect(parseHistoryEnd('2026-11-01T02:30:00')).toBe(Date.parse('2026-11-01T07:30:00Z'));
   });
   it('QA-2 New_York preserves an unchanged applied second-fold UTC mapping and displays each offset', () => {
+    vi.stubEnv('TZ', 'America/New_York');
     const first = Date.parse('2026-11-01T05:30:00Z'), second = Date.parse('2026-11-01T06:30:00Z');
     expect(new Date(second).getTimezoneOffset()).toBe(300);
     expect(historyEndInput(first)).toBe('2026-11-01T01:30:00');
@@ -26,12 +30,14 @@ describe('QA-2 phone-local history window boundaries', () => {
     expect(previous.to).toBe(current.from); expect(shiftHistoryWindow(previous, 1, second)).toEqual(current);
   });
   it('QA-2 Lord_Howe rejects half-hour skipped and repeated local times', () => {
+    vi.stubEnv('TZ', 'Australia/Lord_Howe');
     expect(new Date('2026-04-04T15:15:00Z').getTimezoneOffset()).toBe(-630);
     expect(parseHistoryEnd('2026-04-05T01:45:00')).toBeUndefined();
     expect(parseHistoryEnd('2026-10-04T02:15:00')).toBeUndefined();
     expect(parseHistoryEnd('2026-04-05T02:15:00')).toBe(Date.parse('2026-04-04T15:45:00Z'));
   });
   it('QA-2 UTC retains UTC instants when the phone itself has zero offset', () => {
+    vi.stubEnv('TZ', 'UTC');
     expect(new Date(now).getTimezoneOffset()).toBe(0);
     expect(historyEndInput(now)).toBe('2026-10-20T12:30:15');
     expect(parseHistoryEnd('2026-10-20T12:30:15')).toBe(now);

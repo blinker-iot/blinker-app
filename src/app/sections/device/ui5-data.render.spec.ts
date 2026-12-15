@@ -18,6 +18,7 @@ async function render(kind: 'history' | 'trends' | 'activity', shared = false) {
     displayMetadata: { name: '客厅环境', capabilities: [{ key: 'reading', kind: 0, type: 2, displayName: '空气读数' }] },
     data: {}, storage: {}, subject: new Subject() };
   const data = { auth: { uuid: 'ui5-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+    authRestoreCompleted: new BehaviorSubject(true),
     deviceDataLoader: new BehaviorSubject(true), device: { dict: { [ID]: device } }, getDevice: (id: string) => id === ID ? device : undefined };
   const visibility = { active: new BehaviorSubject(true) };
   const history = { read: vi.fn(async (_id: string, q: any) => ({ items: [{ id: '1', key: 'reading', kind: 0, type: 2,
@@ -93,13 +94,13 @@ describe('UI5 production data-page grouping and state boundaries', () => {
     expect(f.trends.save).not.toHaveBeenCalled();
   });
 
-  it('keeps the UTC error next to its actual input and does not query an invalid draft', async () => {
+  it('keeps the phone-local time error next to its input and does not query an invalid draft', async () => {
     const f = await render('trends');
     const input = f.element.querySelector<HTMLInputElement>('.window-end')!;
     input.value = ''; input.dispatchEvent(new Event('input', { bubbles: true })); await f.fixture.whenStable();
     const status = f.element.querySelector('.window-status')!;
     expect(input.getAttribute('aria-describedby')).toBe(status.id);
-    expect(status.querySelector('[role="alert"]')?.textContent).toContain('有效的 UTC');
+    expect(status.querySelector('[role="alert"]')?.textContent).toContain('有效的手机本地结束时间');
     expect(f.element.querySelector<HTMLButtonElement>('.apply-window')?.disabled).toBe(true);
     expect(f.trends.read).toHaveBeenCalledTimes(1);
   });

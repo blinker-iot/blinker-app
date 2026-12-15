@@ -9,6 +9,7 @@ import { ServerInterceptor } from '../injectable/server.interceptor';
 import { MANAGED_MAP_LIMITS, ManagedMapLayer, ManagedMapSession } from '../maps/managed-map';
 import { AppVisibilityService } from './app-visibility.service';
 import { DataService } from './data.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { MapTileClientService } from './map-tile-client.service';
 
 const config = { enabled: true, provider: 'tianditu', version: 1, layers: ['base', 'annotation'],
@@ -28,8 +29,10 @@ describe('managed map authenticated HTTP session without auth replay', () => {
   const session = () => { const value = client.createSession(); sessions.add(value); return value; };
   beforeEach(() => {
     localStorage.clear();
-    data = { auth: { uuid: 'owner', accessToken: 'access-test', refreshToken: 'refresh-test' }, sessionEpoch: 1,
+    data = { auth: { uuid: 'owner', tokenType: 'Bearer', accessToken: 'access-test', refreshToken: 'refresh-test' }, sessionEpoch: 1,
       authDataChanged: new Subject<void>(), replaceAuthData: vi.fn(), removeAuthData: vi.fn() };
+    const { auth, sessionEpoch } = data;
+    bindAuthSessionScope(auth, captureAuthSessionScope(), () => data.auth === auth && data.sessionEpoch === sessionEpoch);
     visibility = { active: new BehaviorSubject(true) }; nav = { navigateRoot: vi.fn() };
     TestBed.configureTestingModule({ providers: [provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
@@ -73,7 +76,10 @@ describe('managed map authenticated HTTP session without auth replay', () => {
   });
 
   it('uses the same session for annotation and legitimate same-account token rotation', async () => {
-    const value = session(); data.auth = { ...data.auth, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' };
+    const value = session();
+    data.auth = { ...data.auth, accessToken: 'rotated-access', refreshToken: 'rotated-refresh' };
+    const { auth, sessionEpoch } = data;
+    bindAuthSessionScope(auth, captureAuthSessionScope(), () => data.auth === auth && data.sessionEpoch === sessionEpoch);
     data.authDataChanged.next(); expect(value.current()).toBe(true);
     const pending = value.getTile('annotation', coords, signal());
     const request = http.expectOne(API.MAPS.TILE('annotation', coords.z, coords.x, coords.y));

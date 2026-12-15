@@ -37,7 +37,7 @@ async function settled(instance: DeviceTrendsPage) { await vi.waitFor(() => expe
 async function opened() { const f = setup(); f.instance.ionViewWillEnter(); await settled(f.instance); return f; }
 function draft(f: ReturnType<typeof setup>) { f.instance.selectField('reading', true); f.instance.setEnabled(true); }
 describe('Online trends page lifecycle and save confirmation', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
   it('waits for secure account restoration and the device catalog before cold policy/history reads', async () => {
     const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
     Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
@@ -73,6 +73,8 @@ describe('Online trends page lifecycle and save confirmation', () => {
     expect(f.history.detail).toHaveBeenCalledTimes(detailCalls); expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
   });
   it('QA-2 New_York keeps an applied repeated-hour window pending-free without another query', async () => {
+    vi.stubEnv('TZ', 'America/New_York');
+
     const to = Date.parse('2026-11-01T06:30:00Z'); vi.spyOn(Date, 'now').mockReturnValue(to);
     expect(new Date(to).getTimezoneOffset()).toBe(300); const f = await opened();
     expect(f.instance.state().endInput).toBe('2026-11-01T01:30:00');
