@@ -1,9 +1,12 @@
 import { App } from '@capacitor/app';
+import { APP_UPDATER, type AppUpdaterPort } from './core/services/app-updater.port';
+import { startAppUpdateCheck } from './core/services/app-update-bootstrap';
 import { parseConsoleLink } from './core/services/device-console.service';
 import { parseShareInvitation } from './core/device-v2/sharing/invitation-link';
 
 import {
   Component,
+  Inject,
   ViewChild,
   ElementRef,
   HostListener,
@@ -93,7 +96,8 @@ export class AppComponent implements OnInit, AfterViewInit {
     private audioService: AudioService,
     private ntfyService: NtfyService,
     private messageService: MessageService,
-    private cdr: ChangeDetectorRef
+    private cdr: ChangeDetectorRef,
+    @Inject(APP_UPDATER) private readonly nativeUpdater?: AppUpdaterPort,
   ) {}
 
   ngOnInit() {
@@ -164,7 +168,12 @@ export class AppComponent implements OnInit, AfterViewInit {
       this.viewService.init(); // 适配手机样式
       this.networkService.init();
       this.updateService.init();
-      await this.ntfyService.init();
+      if (this.nativeUpdater && Capacitor.isPluginAvailable('CapacitorUpdater')) {
+        startAppUpdateCheck(this.nativeUpdater);
+      }
+      // Notification permission and subscription can outlive the foreground
+      // visit. A pending system dialog must never hold up the application.
+      void this.ntfyService.init().catch(() => undefined);
 
       // 国内无法使用推送服务
       // this.pusherService.init();

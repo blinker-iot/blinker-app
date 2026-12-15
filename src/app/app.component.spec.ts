@@ -75,24 +75,38 @@ describe('AppComponent read-only child route restoration', () => {
   });
   afterEach(() => { window.history.replaceState(null, '', '/'); vi.restoreAllMocks(); });
 
-  function startup(restore: Promise<void>) {
+  function startup(restore: Promise<void>, notifications: () => Promise<void> = async () => undefined) {
     let authenticated = false;
     const isLogin = vi.fn(() => authenticated), navigateRoot = vi.fn();
     const getAllInfo = vi.fn().mockResolvedValue(true);
     const init = () => ({ init: vi.fn() });
-    const app = new AppComponent({} as Platform, { swipeEnable: false } as ViewService,
+    const app = new AppComponent({} as Platform, { swipeEnable: false, init: vi.fn() } as unknown as ViewService,
       { ...init(), isLogin } as unknown as AuthService, { getAllInfo } as unknown as UserService,
       { init: vi.fn(() => restore) } as unknown as DataService,
       init() as unknown as NoticeService, init() as unknown as UpdateService, init() as unknown as NetworkService,
       { navigateRoot } as unknown as NavController, init() as unknown as DeviceService,
       init() as unknown as ImageService, { list: [] } as unknown as ToastService, { list: [] } as unknown as TipService,
       init() as unknown as TranslationService, init() as unknown as AudioService,
-      { init: vi.fn().mockResolvedValue(undefined) } as unknown as NtfyService,
+      { init: notifications } as unknown as NtfyService,
       { init: vi.fn().mockResolvedValue(undefined) } as unknown as MessageService,
       { detectChanges: vi.fn() } as unknown as ChangeDetectorRef);
     app.audio = { nativeElement: {} } as ElementRef;
     return { app, isLogin, navigateRoot, getAllInfo, authenticate: () => { authenticated = true; } };
   }
+
+  it('does not hold native startup open while the notification permission dialog is unanswered', async () => {
+    vi.mocked(Capacitor.isNativePlatform).mockReturnValue(true);
+    let finish!: () => void;
+    const wait = new Promise<void>(resolve => { finish = resolve; });
+    const notify = vi.fn(() => wait);
+    const { app } = startup(Promise.resolve(), notify);
+    let ready = false;
+    const pending = app.initService().then(() => { ready = true; });
+    try {
+      await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(1));
+      expect(ready).toBe(true);
+    } finally { finish(); await pending; }
+  });
 
   it('does not check or redirect while restoration is pending and preserves the valid child route afterwards', async () => {
     let finish!: () => void;

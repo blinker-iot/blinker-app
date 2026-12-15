@@ -1,4 +1,5 @@
 import { CapacitorConfig } from '@capacitor/cli';
+import { appOtaProfile } from './tools/app-ota-profile.mjs';
 import { bc5Profile, readBc5Admission, readInitialNetworkAdmission } from './tools/sync-cloud-beta.mjs';
 
 // Production keeps an HTTPS WebView origin so insecure API/MQTT endpoints are
@@ -45,6 +46,7 @@ const config: CapacitorConfig = {
     cleartext: localCleartext,
   },
   plugins: {
+    CapacitorUpdater: appOtaProfile(process.env),
     ...(bc5 === 'admission' || initialNetwork ? { WiFiProv: { initialCloudWifiCandidate: true } } : {}),
     ...(bc5 ? { BlinkerBc5Checkpoint: { [bc5]: bc5Admission } } : {}),
     ...(sealedInstall === '1' ? { BlinkerWiFiProvAllocation: { enabled: true } } : {}),

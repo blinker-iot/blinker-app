@@ -1,0 +1,28 @@
+import { createPublicKey } from 'node:crypto';
+
+// Deliberately keep signing material out of the App. A release build accepts
+// the public RSA verification key only, never a signing key or a token URL.
+export function appOtaProfile(env = {}) {
+  const base = {
+    autoUpdate: false, updateUrl: '', statsUrl: '', channelUrl: '',
+    allowModifyUrl: false, allowModifyAppId: false, allowPreview: false,
+    resetWhenUpdate: true, appReadyTimeout: 30000, disableJSLogging: true,
+  };
+  const url = env.BLINKER_OTA_UPDATE_URL;
+  const publicKey = env.BLINKER_OTA_PUBLIC_KEY;
+  if (!url && !publicKey) return base;
+  if (!url || !publicKey) throw Error('OTA needs both the update endpoint and the public verification key');
+  let endpoint;
+  try { endpoint = new URL(url); } catch { throw Error('Invalid OTA endpoint'); }
+  if (endpoint.protocol !== 'https:' || endpoint.username || endpoint.password || endpoint.search ||
+      endpoint.hash || endpoint.href !== url || endpoint.pathname === '/') throw Error('Use an HTTPS update endpoint without credentials');
+  const pem = publicKey.trim();
+  if (!/^-----BEGIN RSA PUBLIC KEY-----\r?\n[A-Za-z0-9+/=\r\n]+\r?\n-----END RSA PUBLIC KEY-----$/.test(pem)) {
+    throw Error('Expected an RSA public key in PKCS#1 PEM format');
+  }
+  const key = createPublicKey(pem);
+  if (key.asymmetricKeyType !== 'rsa' || key.asymmetricKeyDetails.modulusLength < 2048) {
+    throw Error('OTA verification needs RSA-2048 or stronger');
+  }
+  return { ...base, autoUpdate: 'atBackground', updateUrl: endpoint.href, publicKey: pem };
+}
