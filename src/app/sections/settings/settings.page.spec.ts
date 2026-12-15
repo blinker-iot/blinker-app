@@ -8,6 +8,8 @@ import { TranslationService } from '../../core/services/translation.service';
 import type { LanguageCode } from '../../core/services/translation.loader';
 import { setServiceRegion } from '../../configs/service-region.config';
 import { SettingsPage } from './settings.page';
+import { BehaviorSubject } from 'rxjs';
+import { UpdateService } from '../../core/services/update.service';
 
 function deferred() {
   let resolve!: () => void;
@@ -37,12 +39,20 @@ describe('Settings grouped production UI and existing preference actions', () =>
     };
     const view = { theme: 'light', setTheme: vi.fn((theme: string) => { view.theme = theme; }) };
     const auth = { logout: vi.fn(async (_region: string) => undefined) };
+    const updates = {
+      state$: new BehaviorSubject({ phase: 'idle', supported: true, busy: false, automatic: false,
+        nativeAutomatic: false, nativeWorking: false, preference: null, saving: false, currentVersion: '1.0', availableVersion: '', progress: null, cached: false, error: null }),
+      init: vi.fn(async () => undefined), setAutomatic: vi.fn(async () => true),
+      checkUpdate: vi.fn(async () => undefined), refreshStatus: vi.fn(async () => undefined),
+      cancelCheck: vi.fn(), downloadUpdate: vi.fn(async () => undefined), applyUpdate: vi.fn(async () => undefined),
+    };
     await TestBed.configureTestingModule({ imports: [SettingsPage], providers: [
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: { get: () => from } } } },
       { provide: ViewService, useValue: view },
       { provide: TranslationService, useValue: translations },
       { provide: AuthService, useValue: auth },
+      { provide: UpdateService, useValue: updates },
     ] }).compileComponents();
     const translate = TestBed.inject(TranslateService);
     translate.setTranslation('ui2-test', { SETTINGS: {
@@ -51,13 +61,16 @@ describe('Settings grouped production UI and existing preference actions', () =>
       LIGHT_DESC: '明亮', DARK_DESC: '柔和', SAVED_HINT: '选择自动保存',
       SERVICE_REGION: '服务地区', SERVICE_REGION_HINT: '切换后需要重新登录',
       LANGUAGE_SAVE_FAILED: '未能应用语言，请重试', REGION_CHANGE_FAILED: '切换未完成，请核对后重试',
+      UPDATE: { TITLE: '应用更新', AUTOMATIC: '自动检查并下载', CHECK: '检查更新', REFRESH: '刷新状态',
+        STOP_WAITING: '停止等待', DOWNLOAD: '下载更新', RESTART: '重启并应用', STATE_idle: '尚未检查',
+        STATE_checking: '正在检查', STATE_waiting: '等待原请求', ERROR_check: '检查未完成' },
     } });
     translate.use('ui2-test');
     const fixture = TestBed.createComponent(SettingsPage);
     fixture.autoDetectChanges();
     await fixture.whenStable();
     const element = fixture.nativeElement as HTMLElement;
-    return { fixture, element, page: fixture.componentInstance, translations, view, auth };
+    return { fixture, element, page: fixture.componentInstance, translations, view, auth, updates };
   }
 
   it.each([['', '/home/profile'], ['login', '/login']])('preserves the %s return destination', async (from, href) => {
@@ -70,7 +83,7 @@ describe('Settings grouped production UI and existing preference actions', () =>
   it('opens low-frequency choices without changing any preference or service scope', async () => {
     const f = await render();
     const details = Array.from(f.element.querySelectorAll<HTMLDetailsElement>('details'));
-    expect(details).toHaveLength(3);
+    expect(details).toHaveLength(4);
     expect(details.every(detail => !detail.open)).toBe(true);
     details.forEach(detail => detail.open = true);
     f.fixture.detectChanges();
@@ -85,6 +98,32 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(f.element.querySelector('#service-region-hint')?.textContent).toContain('重新登录');
     expect(Array.from(f.element.querySelectorAll<HTMLInputElement>('input[name="app-theme"]')).map(el => el.value))
       .toEqual(['light', 'dark']);
+  });
+
+  it('connects ordinary update choices and check actions to the shared service', async () => {
+    const f = await render();
+    expect(f.element.querySelector('#app-update-heading')?.textContent).toContain('应用更新');
+    const toggle = f.element.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    toggle.checked = true; toggle.dispatchEvent(new Event('change'));
+    const button = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.update-actions button'))
+      .find(value => value.textContent?.includes('检查更新'))!;
+    button.click(); await f.fixture.whenStable();
+    expect(f.updates.setAutomatic).toHaveBeenCalledWith(true);
+    expect(f.updates.checkUpdate).toHaveBeenCalledWith(true);
+    expect(f.auth.logout).not.toHaveBeenCalled();
+  });
+
+  it('keeps controls locked while the native request settles and never offers fake download cancellation', async () => {
+    const f = await render();
+    f.updates.state$.next({ ...f.updates.state$.value, phase: 'checking', busy: true });
+    f.fixture.detectChanges();
+    const buttons = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.update-actions button'));
+    expect(buttons.find(button => button.textContent?.includes('检查更新'))!.disabled).toBe(true);
+    buttons.find(button => button.textContent?.includes('停止等待'))!.click();
+    expect(f.updates.cancelCheck).toHaveBeenCalledOnce();
+    f.updates.state$.next({ ...f.updates.state$.value, phase: 'downloading' });
+    f.fixture.detectChanges();
+    expect(f.element.querySelector('.update-actions')?.textContent).not.toContain('停止等待');
   });
 
   it('applies theme immediately through the existing service without switching account or language', async () => {

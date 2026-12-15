@@ -1,5 +1,7 @@
 import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
+import { AsyncPipe } from '@angular/common';
+import { UpdateService } from '../../core/services/update.service';
 import {
   IonBackButton,
   IonButtons,
@@ -39,6 +41,7 @@ import {
     IonTitle,
     IonToolbar,
     TranslatePipe,
+    AsyncPipe,
   ],
 })
 export class SettingsPage {
@@ -88,7 +91,8 @@ export class SettingsPage {
     private viewService: ViewService,
     private translationService: TranslationService,
     private authService: AuthService,
-    route: ActivatedRoute
+    route: ActivatedRoute,
+    public readonly updates: UpdateService,
   ) {
     this.languageList = this.translationService.getLanguageList();
     this.defaultBackHref =
@@ -96,6 +100,8 @@ export class SettingsPage {
         ? '/login'
         : '/home/profile';
   }
+
+  ionViewWillEnter(): void { void this.updates.init(); }
 
   selectTheme(theme: AppTheme): void {
     if (theme !== 'light' && theme !== 'dark') return;

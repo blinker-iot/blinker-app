@@ -89,6 +89,12 @@ fieldset:disabled label:active { background: transparent; }
 .preview-dark { --preview-line: #32353b; --preview-page: #111215; --preview-card: #202226; --preview-ink: #b0b2b9; }
 .region-warning { font-weight: 500; }
 .error { margin: 12px 0 0; color: var(--ion-color-danger); font-size: 0.875rem; line-height: 1.6; overflow-wrap: anywhere; }
+.update-choice { display: flex; gap: 12px; align-items: center; padding: 12px 0; }
+.update-choice input { width: 20px; height: 20px; flex: 0 0 auto; }
+.update-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.update-actions button { min-height: 44px; padding: 10px 16px; border: 1px solid var(--blinker-divider); border-radius: 12px;
+  background: var(--blinker-bg); color: var(--ion-color-primary); font: inherit; }
+.update-actions button:disabled { opacity: .45; }
 
 @media (min-width: 600px) {
   .language-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
