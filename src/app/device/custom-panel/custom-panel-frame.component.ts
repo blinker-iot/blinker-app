@@ -5,18 +5,43 @@ import { parseCustomPanel, type CustomPanelDocument } from '../../core/device-v2
 
 let runtime: Promise<{ script: string; styles: string }> | undefined;
 
-function loadRuntime() {
-  return runtime ??= fetch(new URL('custom-panel-runtime/runtime.json', document.baseURI)).then(async response => {
-    if (!response.ok) throw new Error(`原子组件资源未加载（${response.status}）`);
+async function fetchRuntime(): Promise<{ script: string; styles: string }> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(new Error('Panel load timed out'));
+        controller.abort();
+      }, 4000);
+    });
+    const assets = fetch(new URL('custom-panel-runtime/runtime.json', document.baseURI), {
+      signal: controller.signal,
+    }).then(async response => {
+      if (!response.ok) throw new Error('Panel unavailable');
+      const data = await response.json();
+      if (typeof data?.script !== 'string' || typeof data?.styles !== 'string') throw new Error('Panel incomplete');
+      return { script: data.script, styles: data.styles };
+    });
+    return await Promise.race([assets, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-    return response.json();
-  }).catch(error => { runtime = undefined; throw error; });
+function loadRuntime() {
+  return runtime ??= fetchRuntime().catch(error => { runtime = undefined; throw error; });
 }
 
 @Component({
   selector: 'app-custom-panel-frame', standalone: true,
   template: `
-    @if (error) { <p role="alert">{{ error }}</p><button type="button" (click)="prepare()">重试加载</button> }
+    @if (error) {
+      <div class="load-error" role="status">
+        <p>{{ error }}</p>
+        <button type="button" (click)="prepare()">重新加载</button>
+      </div>
+    }
     @if (sizeError) { <p role="alert">{{ sizeError }}</p> }
     @if (source) {
       <div class="frame-viewport">
@@ -54,6 +79,12 @@ function loadRuntime() {
       background: transparent;
     }
     p { color: var(--ui-alert); padding: 12px; }
+    .load-error { text-align: center; padding: 20px 16px; }
+    .load-error p { color: var(--ion-text-color, inherit); margin: 0; }
+    .load-error button {
+      min-height: 44px; padding: 0 18px; border-radius: 12px; font: inherit;
+      color: var(--ion-color-primary-contrast, white); background: var(--ion-color-primary, #1766c4);
+    }
   `],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
@@ -165,14 +196,14 @@ export class CustomPanelFrameComponent implements OnChanges, OnDestroy {
       this.timeout = setTimeout(() => {
         if (channel !== this.channel || this.ready) return;
 
-        this.error = '自定义界面未能启动，请检查 HTML 或重试。';
+        this.error = '面板启动时间较长，请重新加载。';
 
         this.cd.markForCheck();
-      }, 15000);
-    } catch (error) {
+      }, 8000);
+    } catch {
       if (channel !== this.channel || this.destroyed) return;
 
-      this.error = error instanceof Error ? error.message : '自定义界面加载失败';
+      this.error = '暂时无法打开面板。可以重新加载，或返回设备列表。';
     }
 
     this.cd.markForCheck();

@@ -13,6 +13,7 @@ import {
   shareReplay,
   tap,
   throwError,
+  timeout,
 } from 'rxjs';
 import {
   ThirdPartyServicesService,
@@ -762,7 +763,9 @@ export class WeatherService {
   ): Observable<WeatherServiceResponse<T>> {
     return this.http
       .get<T>(url, { params })
-      .pipe(map((data) => ({ provider, data })));
+      // Bound the underlying shared HTTP request, so a stalled provider cannot
+      // leave a cached in-flight entry after all widget subscribers have left.
+      .pipe(timeout({ first: 8000 }), map((data) => ({ provider, data })));
   }
 
   private requestWithCoordinateCache<T>(

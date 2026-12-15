@@ -36,8 +36,28 @@ describe('WeatherService', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     httpTesting.verify();
+  });
+
+  it('ends a shared stalled request and allows a fresh read of the same location', () => {
+    vi.useFakeTimers();
+    selectProvider('openWeather');
+    const read = () => service.getCurrentWeather({ latitude: 39.9, longitude: 116.4 });
+    const fail = vi.fn();
+    read().subscribe({ error: fail });
+    read().subscribe({ error: fail });
+    const request = httpTesting.expectOne(req => req.method === 'GET');
+    vi.advanceTimersByTime(7999);
+    expect(fail).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(request.cancelled).toBe(true);
+    expect(fail).toHaveBeenCalledTimes(2);
+    const success = vi.fn();
+    read().subscribe(success);
+    httpTesting.expectOne(req => req.method === 'GET').flush({ weather: [] });
+    expect(success).toHaveBeenCalledOnce();
   });
 
   it('formats coordinates and authentication for Seniverse', () => {

@@ -367,6 +367,29 @@ describe('WidgetWeatherComponent', () => {
     expect(component.selectedAlert).toBeNull();
   });
 
+  it('keeps raw provider messages and credentials out of offline hints', async () => {
+    const { component, getCurrentWeather } = createComponent();
+    getCurrentWeather.mockReturnValueOnce(throwError(() => ({
+      status: 503, error: { error: { message: 'E_NETWORK_DOWN key=private' } }, message: 'API Key: private',
+    })));
+    component.ngOnInit();
+    await vi.waitFor(() => expect(component.weatherState).toBe('error'));
+    expect(component.errorMessage).toBe('天气数据加载失败，请稍后重试');
+  });
+
+  it('shows the last snapshot and a network hint after the provider times out', async () => {
+    const { component, getCurrentWeather } = createComponent();
+    component.ngOnInit();
+    await vi.waitFor(() => expect(component.weatherState).toBe('ready'));
+    const snapshot = component.snapshot;
+    getCurrentWeather.mockReturnValueOnce(throwError(() => ({ name: 'TimeoutError' })));
+    component.refresh(false);
+    await vi.waitFor(() => expect(component.stale).toBe(true));
+    expect(component.snapshot).toBe(snapshot);
+    expect(component.refreshing).toBe(false);
+    expect(component.errorMessage).toBe('暂时无法更新天气，请检查网络后重试');
+  });
+
   it('keeps existing data marked stale when a background current refresh fails', async () => {
     const { component, getCurrentWeather } = createComponent();
     component.ngOnInit();
