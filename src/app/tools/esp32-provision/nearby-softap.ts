@@ -1,0 +1,47 @@
+import type { PlatformCapabilities } from 'capacitor-wifiprov';
+
+export interface NearbySoftAp {
+  ssid: string;
+  rssi: number;
+}
+
+export function supportsNearbySoftAp(capabilities: PlatformCapabilities | undefined): boolean {
+  return capabilities?.platform === 'android' && 'softApNearbyDiscovery' in capabilities
+    && capabilities.softApNearbyDiscovery === true;
+}
+
+export async function readNearbySoftAp(plugin: object): Promise<NearbySoftAp[]> {
+  const bridge = plugin as { discoverNearbySoftAp?: () => Promise<unknown> };
+  if (typeof bridge.discoverNearbySoftAp !== 'function') throw Error('SOFTAP_DISCOVERY_UNSUPPORTED');
+  const response = await bridge.discoverNearbySoftAp();
+  const hotspots = (response as { hotspots?: unknown } | null)?.hotspots;
+  if (!Array.isArray(hotspots) || hotspots.length > 20) throw Error('SOFTAP_DISCOVERY_SCAN_FAILED');
+  const results = new Map<string, NearbySoftAp>();
+  for (const raw of hotspots) {
+    const candidate = raw as Partial<NearbySoftAp> | null;
+    if (!candidate || typeof candidate.ssid !== 'string' || !/^BLINKER_[0-9A-F]{12}$/.test(candidate.ssid)
+      || typeof candidate.rssi !== 'number' || !Number.isInteger(candidate.rssi) || candidate.rssi < -127 || candidate.rssi > 0) continue;
+    const previous = results.get(candidate.ssid);
+    if (!previous || candidate.rssi > previous.rssi) results.set(candidate.ssid, { ssid: candidate.ssid, rssi: candidate.rssi });
+  }
+  if (hotspots.length && !results.size) throw Error('SOFTAP_DISCOVERY_SCAN_FAILED');
+  return [...results.values()].sort((left, right) => right.rssi - left.rssi || left.ssid.localeCompare(right.ssid));
+}
+
+export function nearbySoftApFailureText(error: unknown): string {
+  const value = error as { code?: unknown; message?: unknown } | null;
+  switch (value?.code ?? value?.message) {
+    case 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED':
+      return '扫描需要精确位置权限。可在系统设置授权，或手动填写热点名。';
+    case 'SOFTAP_DISCOVERY_LOCATION_DISABLED':
+      return '系统定位未开启。可开启后再扫描，或手动填写热点名。';
+    case 'SOFTAP_DISCOVERY_NOT_STARTED':
+      return '手机没有启动扫描。请稍后再试，或手动填写热点名。';
+    case 'SOFTAP_DISCOVERY_TIMEOUT':
+      return '未收到新的扫描结果。请稍后再试，或手动填写热点名。';
+    case 'SOFTAP_DISCOVERY_CANCELLED':
+      return '扫描已取消。可以重新扫描，或手动填写热点名。';
+    default:
+      return '未能获取附近热点。仍可以手动填写热点名。';
+  }
+}

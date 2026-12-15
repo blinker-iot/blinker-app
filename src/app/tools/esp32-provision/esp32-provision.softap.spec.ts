@@ -3,6 +3,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { Capacitor } from '@capacitor/core';
 import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-wifiprov';
+import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -23,16 +24,17 @@ function setup(transport: 'ble' | 'softap' = 'softap', mode: string | null = nul
     revealDeviceKeyV2: vi.fn(async () => ({ status: 200, data: { ...context, deviceKey } })),
     rotateDeviceKeyV2: vi.fn(), enableDeviceCloudV2: vi.fn(), getDirectAdminV2: vi.fn(),
     registerDirectAdminV2: vi.fn(), resetDirectAdminV2: vi.fn(), deleteDeviceV2: vi.fn(), readDeviceStateV2: vi.fn(),
+    readProvisioningCloudV2: vi.fn(),
     readDeviceContextV2: vi.fn(async () => ({ ...context })) };
   const user = { getAllInfo: vi.fn(async () => true) }, nav = { navigateRoot: vi.fn() };
+  const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), getDevice: vi.fn() };
   const page = new Esp32ProvisionPage({ run: (cb: () => void) => cb() } as any,
-    { detectChanges: vi.fn() } as any, { create: vi.fn() } as any, management as any, user as any,
-    { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), getDevice: vi.fn() } as any,
+    { detectChanges: vi.fn() } as any, { create: vi.fn() } as any, management as any, user as any, data as any,
     { startDirectHandoff: vi.fn() } as any,
     { snapshot: { queryParamMap: { get: (key: string) => key === 'mode' ? mode : id } } } as any,
     nav as any, {} as any, { active: new BehaviorSubject(true) } as any);
   page.selectedDevice = { name: 'fixture', transport, connected: true, security: 1, capabilities: [] };
-  page.phase = 'ready'; page.ssid = 'fixture-only';
+  page.transport = transport; page.phase = 'ready'; page.ssid = 'fixture-only';
   const request = vi.fn(async (_endpoint: string, payload: Uint8Array) =>
     payload[1] === BlinkerConfigOperation.GetInfo ? info() : Uint8Array.of(2, payload[1], 0));
   (page as any).provisioningTransport = { request };
@@ -43,21 +45,27 @@ function setup(transport: 'ble' | 'softap' = 'softap', mode: string | null = nul
   const credentials = { load: vi.fn(async () => undefined), save: vi.fn(), remove: vi.fn() };
   (page as any).controllerCredentials = credentials;
   const release = vi.spyOn(page as any, 'releasePlugin').mockResolvedValue(undefined);
-  return { page, management, user, nav, request, store, pending, credentials, release };
+  return { page, data, management, user, nav, request, store, pending, credentials, release };
 }
-afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
+function seedConfirmedIdentity(page: Esp32ProvisionPage): void {
+  (page as any).allocation = { logicalDeviceId: id, deviceKey: '', deviceInstanceId: info().slice(4, 20),
+    accessEpoch: 0, preserveAccess: false, credentialStored: true };
+  (page as any).confirmedIdentityContext = { ...context };
+}
+
+const native = WiFiProv as typeof WiFiProv & {
+  getProvisioningNetworkState: ReturnType<typeof vi.fn>;
+  getInternetState: ReturnType<typeof vi.fn>;
+};
+beforeEach(() => {
+  vi.resetAllMocks();
+  vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+  native.getProvisioningNetworkState.mockResolvedValue({ softApAttempted: false });
+  native.getInternetState.mockResolvedValue({ ready: true });
+});
+afterEach(() => { vi.restoreAllMocks(); });
 
 describe('AR-3c cross-page provisioning Cloud fence', () => {
-  const native = WiFiProv as typeof WiFiProv & {
-    getProvisioningNetworkState: ReturnType<typeof vi.fn>;
-    getInternetState: ReturnType<typeof vi.fn>;
-  };
-  beforeEach(() => {
-    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
-    native.getProvisioningNetworkState.mockReset().mockResolvedValue({ softApAttempted: false });
-    native.getInternetState.mockReset().mockResolvedValue({ ready: true });
-  });
-
   it('a new page blocks owner detail when the native process remembers a SoftAP attempt', async () => {
     native.getProvisioningNetworkState.mockResolvedValue({ softApAttempted: true });
     const first = setup('ble', 'reconfigure');
@@ -146,15 +154,29 @@ describe('AR-3c cross-page provisioning Cloud fence', () => {
   });
 
   it('does not replace an account fence with a network hint after an awaited native read', async () => {
-    let resolve!: (value: unknown) => void;
-    native.getProvisioningNetworkState.mockReturnValueOnce(new Promise(done => { resolve = done; }));
     const f = setup('ble');
-    (f.page as any).allocation = { logicalDeviceId: id }; f.page.phase = 'success'; f.page.result = { success: true };
-    const status = f.page.statusMessage, work = f.page.openProvisionedDevice();
-    for (let i = 0; i < 8; i++) await Promise.resolve();
-    (f.page as any).dataService.sessionEpoch++;
-    const rejected = expect(work).rejects.toThrow(); resolve({ softApAttempted: false }); await rejected;
-    expect(f.page.statusMessage).toBe(status); expect(f.user.getAllInfo).not.toHaveBeenCalled();
+    seedConfirmedIdentity(f.page);
+    const { authority, accountId, sessionEpoch } = (f.page as any).currentAccount();
+    (f.page as any).completionAttempt = { identity: { ...context }, deviceInstanceId: info().slice(4, 20),
+      attemptedAt: Date.now(), account: { authority, accountId, sessionEpoch } };
+    f.page.completion = { officialReceipt: 'confirmed', cloud: 'online', outcome: 'ready' };
+    f.page.phase = 'success'; f.page.result = { success: true };
+    let resolve!: (value: { softApAttempted: boolean }) => void;
+    native.getProvisioningNetworkState.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    expect(f.page.canOpenCompletion).toBe(true);
+    const status = f.page.statusMessage, work = f.page.openCompletionDevice();
+    try {
+      await vi.waitFor(() => expect(native.getProvisioningNetworkState).toHaveBeenCalledOnce());
+      f.data.sessionEpoch++;
+    } finally {
+      resolve({ softApAttempted: true }); await work;
+    }
+    expect(f.page.statusMessage).toBe(status);
+    expect(f.page.completionActionMessage).toContain('核对账号与设备');
+    expect(f.page.completionActionMessage).not.toContain('网络隔离尚未解除');
+    expect(f.page.canOpenCompletion).toBe(false);
+    expect(f.management.readDeviceContextV2).not.toHaveBeenCalled();
+    expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
   });
 });
 
@@ -204,7 +226,8 @@ describe('AR-3a SoftAP Cloud boundary in the existing identity flow', () => {
   it('keeps the BLE first-allocation and Key-only Install path unchanged', async () => {
     const f = setup('ble'); f.page.transport = 'softap';
     await (f.page as any).installBlinkerIdentity();
-    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledTimes(1);
+    const instance = info().slice(4, 20);
+    expect(f.management.resolveDeviceInstanceV2.mock.calls).toEqual([[instance, 'cloud'], [instance, 'ble_direct']]);
     expect(f.management.createDeviceKeyV2).toHaveBeenCalledExactlyOnceWith(f.pending.name, f.pending.requestId, 'diy');
     expect(f.management.revealDeviceKeyV2).toHaveBeenCalledExactlyOnceWith(context);
     expect(f.request.mock.calls.map(call => call[1][1])).toEqual([BlinkerConfigOperation.GetInfo, BlinkerConfigOperation.Install]);
@@ -212,35 +235,67 @@ describe('AR-3a SoftAP Cloud boundary in the existing identity flow', () => {
 
   it('allows an already confirmed local identity to send WiFi without Cloud, then avoids Cloud refresh', async () => {
     const f = setup(); f.request.mockResolvedValue(info(1));
-    (f.page as any).allocation = { logicalDeviceId: id, deviceKey: '', deviceInstanceId: info().slice(4, 20),
-      accessEpoch: 0, preserveAccess: false, credentialStored: true };
+    seedConfirmedIdentity(f.page);
+    native.getProvisioningNetworkState.mockResolvedValue({ softApAttempted: true });
     vi.mocked(WiFiProv.provision).mockResolvedValue({ success: true });
     await f.page.provision();
     expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({ ssid: f.page.ssid, password: undefined });
-    expect(f.page.phase).toBe('success'); expect(f.user.getAllInfo).not.toHaveBeenCalled();
-    expect(f.nav.navigateRoot).not.toHaveBeenCalled(); expect(f.page.statusMessage).toContain('互联网');
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'wifi-connected' });
+    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
+      phase: 'assertCloud', outcome: 'failure', code: 'SOFTAP_CLOUD_NETWORK_REQUIRED',
+    });
+    expect(f.release).toHaveBeenCalledOnce(); expect(native.getProvisioningNetworkState).toHaveBeenCalledOnce();
+    expect(f.page.canOpenCompletion).toBe(false); expect(f.user.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
     for (const method of Object.values(f.management)) expect(method).not.toHaveBeenCalled();
   });
 
-  it('preserves confirmed WiFi success when SoftAP native cleanup remains unconfirmed', async () => {
+  it.each(['native close rejects', 'local owner remains'] as const)('reports an unconfirmed close without losing the WiFi receipt when %s', async failure => {
     const f = setup(); f.request.mockResolvedValue(info(1));
-    (f.page as any).allocation = { logicalDeviceId: id, deviceKey: '', deviceInstanceId: info().slice(4, 20),
-      accessEpoch: 0, preserveAccess: false, credentialStored: true };
+    seedConfirmedIdentity(f.page);
     const result = { success: true }; vi.mocked(WiFiProv.provision).mockResolvedValue(result);
-    f.release.mockRejectedValue(Object.assign(Error('fixture-close-unknown'), { code: 'WIFIPROV_CLOSE_UNCONFIRMED' }));
-    await f.page.provision();
-    expect(f.page.result).toBe(result); expect(f.page.phase).toBe('success');
-    expect((f.page as any).closeFailed).toBe(true); expect(f.page.canOperate).toBe(false);
-    expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
-    expect(f.store.complete).not.toHaveBeenCalled();
-    expect(f.page.statusMessage).toContain('不会自动');
+    const lease = failure === 'local owner remains' ? wiFiProvCloudBoundary.enter() : undefined;
+    let finishClose: (() => void) | undefined;
+    f.release.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+      finishClose = lease ? resolve : () => reject(Error('fixture-close-unknown'));
+    }));
+    const work = f.page.provision();
+    try {
+      try {
+        await vi.waitFor(() => expect(f.release).toHaveBeenCalledOnce());
+        expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'checking' });
+        expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+      } finally { finishClose?.(); await work; }
+      expect(f.page.result).toBe(result); expect(WiFiProv.provision).toHaveBeenCalledOnce();
+      expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'blocked', outcome: 'wifi-connected' });
+      expect(f.page.wifiReceiptUnknown).toBe(false);
+      expect((f.page as any).closeFailed).toBe(!lease); expect(f.page.canOperate).toBe(false);
+      expect(f.page.canCheckCompletion).toBe(false); expect(f.page.canOpenCompletion).toBe(false);
+      expect(native.getProvisioningNetworkState).not.toHaveBeenCalled();
+      expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+      expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+      expect(f.store.complete).not.toHaveBeenCalled();
+      expect(f.page.completionTimingSummary).toContain('释放配网连接 · 失败');
+      expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
+        phase: 'closeLocal', outcome: 'failure', code: 'WIFIPROV_CLOSE_UNCONFIRMED',
+      });
+    } finally { await lease?.retire(async () => undefined); }
   });
 
   it('does not hide an unconfirmed native close when WiFi has no confirmed result', async () => {
-    const f = setup(); (f.page as any).allocation = { logicalDeviceId: id };
-    const error = Error('fixture-close-unknown'); f.release.mockRejectedValue(error);
-    await expect(f.page.openProvisionedDevice()).rejects.toBe(error);
-    expect(f.page.result).toBeUndefined(); expect(f.page.phase).not.toBe('success');
+    const f = setup(), selected = f.page.selectedDevice;
+    await f.page.provision();
+    expect(f.page.phase).toBe('error'); expect(f.page.completion).toBeUndefined();
+    f.release.mockRejectedValueOnce(Error('fixture-close-unknown'));
+    await f.page.openProvisionedDevice();
+    expect(f.release).not.toHaveBeenCalled();
+    await f.page.startOver();
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.page.statusMessage).toContain('关闭尚未确认');
+    expect(f.page.selectedDevice).toBe(selected); expect(f.page.canOperate).toBe(false);
+    expect(f.page.result).toBeUndefined(); expect(f.page.phase).toBe('error');
+    expect(WiFiProv.provision).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    for (const method of Object.values(f.management)) expect(method).not.toHaveBeenCalled();
     expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.store.complete).not.toHaveBeenCalled();
   });
 

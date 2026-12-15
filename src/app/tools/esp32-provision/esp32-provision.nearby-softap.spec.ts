@@ -1,0 +1,122 @@
+import { TestBed } from '@angular/core/testing';
+import { ActivatedRoute, provideRouter } from '@angular/router';
+import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
+import { BehaviorSubject, Subject } from 'rxjs';
+import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
+import { AppVisibilityService } from '../../core/services/app-visibility.service';
+import { DataService } from '../../core/services/data.service';
+import { DeviceV2ManagementService } from '../../core/services/device-v2-management.service';
+import { UserService } from '../../core/services/user.service';
+import { Esp32ProvisionPage } from './esp32-provision.page';
+
+const bridge = vi.hoisted(() => ({
+  discoverNearbySoftAp: vi.fn<() => Promise<unknown>>(),
+  clearState: vi.fn(async () => undefined),
+  stopBleScan: vi.fn(async () => undefined),
+  createDevice: vi.fn(),
+  connect: vi.fn(),
+  scanWifiNetworks: vi.fn(),
+  provision: vi.fn(),
+}));
+vi.mock('capacitor-wifiprov', () => ({ WiFiProv: bridge }));
+
+const capabilities = {
+  platform: 'android' as const, bleProvisioning: true, softApProvisioning: true,
+  customEndpoints: true, qrPayloadImport: true, nativeQrScanner: false, notes: [],
+};
+
+async function render(discovery = true) {
+  vi.spyOn(Esp32ProvisionPage.prototype, 'ngOnInit').mockResolvedValue(undefined);
+  await TestBed.configureTestingModule({ imports: [Esp32ProvisionPage], providers: [
+    provideRouter([]), provideIonicAngular({ animated: false }),
+    { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: { get: () => null } } } },
+    { provide: DataService, useValue: { auth: { uuid: 'fixture-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() } },
+    { provide: DeviceV2ManagementService, useValue: {} }, { provide: UserService, useValue: {} },
+    { provide: DeviceUiPort, useValue: {} }, { provide: NavController, useValue: {} },
+    { provide: ToastController, useValue: {} }, { provide: AlertController, useValue: {} },
+    { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
+  ] }).compileComponents();
+  const fixture = TestBed.createComponent(Esp32ProvisionPage), page = fixture.componentInstance;
+  Object.defineProperty(page, 'nativeSupported', { value: true });
+  page.capabilities = discovery ? Object.assign({}, capabilities, { softApNearbyDiscovery: true }) : capabilities;
+  page.transport = 'softap';
+  fixture.autoDetectChanges();
+  await fixture.whenStable();
+  return { fixture, page, element: fixture.nativeElement as HTMLElement };
+}
+
+describe('nearby SoftAP discovery on the production provisioning template', () => {
+  afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+  it('keeps manual entry available on the old native plugin and never calls the new bridge', async () => {
+    const { element, page } = await render(false);
+    expect(element.querySelector('#discover-softap')).toBeNull();
+    const manual = element.querySelector<HTMLInputElement>('#device-name')!;
+    expect(manual.disabled).toBe(false);
+    await page.discoverNearbySoftAp();
+    expect(bridge.discoverNearbySoftAp).not.toHaveBeenCalled();
+  });
+
+  it('starts once, filters bridge data, and only fills the hotspot name on selection', async () => {
+    let settle!: (value: unknown) => void;
+    bridge.discoverNearbySoftAp.mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+    const { fixture, element, page } = await render();
+    const scan = element.querySelector<HTMLButtonElement>('#discover-softap')!;
+    expect(bridge.discoverNearbySoftAp).not.toHaveBeenCalled();
+    scan.click();
+    fixture.detectChanges();
+    expect(scan.disabled).toBe(true);
+    expect(page.operationBusy).toBe(true);
+    await page.discoverNearbySoftAp();
+    await page.connectSoftAp();
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    settle({ hotspots: [
+      { ssid: 'BLINKER_111111111111', rssi: -58 },
+      { ssid: 'BLINKER_111111111111', rssi: -40, bssid: 'hidden-radio-identifier' },
+      { ssid: 'router-fixture', rssi: -20 },
+    ] });
+    await fixture.whenStable();
+    const choice = element.querySelector<HTMLButtonElement>('.scan-options .network-row')!;
+    expect(choice.textContent).toContain('BLINKER_111111111111');
+    expect(choice.textContent).toContain('-40 dBm');
+    expect(element.textContent).not.toMatch(/hidden-radio-identifier|router-fixture/);
+    choice.click();
+    await fixture.whenStable();
+    expect(element.querySelector<HTMLInputElement>('#device-name')?.value).toBe('BLINKER_111111111111');
+    expect(choice.getAttribute('aria-pressed')).toBe('true');
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
+    expect(bridge.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['SOFTAP_DISCOVERY_PERMISSION_REQUIRED', '精确位置权限'],
+    ['SOFTAP_DISCOVERY_TIMEOUT', '未收到新的扫描结果'],
+    [undefined, '未发现支持的 ESP32 热点'],
+  ] as const)('leaves an editable manual fallback for %s', async (code, expected) => {
+    if (code) bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code });
+    else bridge.discoverNearbySoftAp.mockResolvedValueOnce({ hotspots: [] });
+    const { fixture, element } = await render();
+    element.querySelector<HTMLButtonElement>('#discover-softap')!.click();
+    await fixture.whenStable();
+    expect(element.querySelector('#nearby-softap-status')?.textContent).toContain(expected);
+    expect(element.querySelector<HTMLInputElement>('#device-name')?.disabled).toBe(false);
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+  });
+
+  it('retires discovery on exit and ignores late results from the previous page', async () => {
+    let settle!: (value: unknown) => void;
+    bridge.discoverNearbySoftAp.mockReturnValueOnce(new Promise(resolve => { settle = resolve; }));
+    const { page } = await render();
+    const pending = page.discoverNearbySoftAp();
+    page.ionViewWillLeave();
+    await vi.waitFor(() => expect(bridge.clearState).toHaveBeenCalledOnce());
+    settle({ hotspots: [{ ssid: 'BLINKER_111111111111', rssi: -50 }] });
+    await pending;
+    expect(page.nearbySoftAp).toEqual([]);
+    expect(page.nearbySoftApMessage).toBe('');
+    expect(page.nearbySoftApScanning).toBe(false);
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+  });
+});

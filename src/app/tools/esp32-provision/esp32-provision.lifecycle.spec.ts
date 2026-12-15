@@ -143,6 +143,54 @@ describe('WiFiProv bounded page lifecycle and operation gates', () => {
     connection.resolve({ connected: true }); await work;
     expect(f.page.sessionReady).toBe(false); expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled(); f.page.ngOnDestroy();
   });
+  it('requires reopening the app after native quarantine without bypassing the native close', async () => {
+    const f = setup(), close = deferred<void>(); await f.page.ngOnInit(); await f.page.startBleScan();
+    const device = { id: 'fixture-device', name: 'Fixture', transport: 'ble' as const };
+    vi.mocked(WiFiProv.selectDevice).mockResolvedValue({ ...device, connected: false } as any);
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SCOPE_QUARANTINED', message: 'native failure' });
+    await f.page.selectBleDevice(device);
+    expect(f.page.nativeRestartRequired).toBe(true);
+    expect(f.page.statusMessage).toContain('退出并重新打开 App');
+    await f.page.startOver(); await f.page.startBleScan(); await f.page.selectBleDevice(device);
+    expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
+    f.page.ionViewWillLeave(); await turn();
+    expect(f.release).not.toHaveBeenCalled();
+    close.resolve(); await (f.page as any).releasePlugin();
+    expect(f.release).toHaveBeenCalledOnce();
+    await f.page.ionViewWillEnter();
+    expect(f.page.canOperate).toBe(false);
+    expect(f.page.statusMessage).toContain('退出并重新打开 App');
+    f.page.ngOnDestroy();
+  });
+  it('retains the discovery lease when a quarantined BLE connection cannot confirm exit', async () => {
+    const fixture = setup(); await fixture.page.ngOnInit(); await fixture.page.startBleScan();
+    const device = { id: 'fixture-device', name: 'Fixture', transport: 'ble' as const };
+    vi.mocked(WiFiProv.selectDevice).mockResolvedValue({
+      ...device, connected: false, security: 1, capabilities: [],
+    });
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SCOPE_QUARANTINED' });
+    await fixture.page.selectBleDevice(device);
+    const unconfirmed = { code: 'WIFIPROV_CLOSE_UNCONFIRMED' };
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(unconfirmed);
+
+    fixture.page.ionViewWillLeave();
+    await expect(fixture.page['releasePlugin']()).rejects.toThrow('BLE_SCAN_CLOSE_FAILED');
+    await fixture.page.ionViewWillEnter();
+    await fixture.page.startOver(); await fixture.page.startBleScan(); await fixture.page.selectBleDevice(device);
+
+    expect(fixture.release).not.toHaveBeenCalled();
+    expect(fixture.page.canOperate).toBe(false);
+    expect(fixture.page.statusMessage).toContain('退出并重新打开 App');
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    fixture.page.ngOnDestroy();
+  });
   it('keeps a failed native close fenced until an explicit manual retry confirms it', async () => {
     const f = setup(); await f.page.ngOnInit(); await f.page.startBleScan();
     vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(Error('unknown native close'));

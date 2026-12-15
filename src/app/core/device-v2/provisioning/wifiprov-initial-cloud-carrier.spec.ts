@@ -8,7 +8,8 @@ import { assertInitialCloudWifiProvAvailable, createInitialCloudWifiProvConsumer
 const scopeOwner = (session = '4af0631b-6360-43e5-91f8-2381b97efd70') => ({ kind: 'isolated-softap', version: 1, session });
 const mismatch = scopeOwner('4af0631b-6360-43e5-91f8-2381b97efd71');
 const candidateSsid = 'BLK-a1b2c3d4e5f6a789';
-const asBytes = (value: string) => new TextEncoder().encode(value);
+// Under JSDOM, TextEncoder can allocate in Node's realm.
+const asBytes = (value: string) => Uint8Array.from(new TextEncoder().encode(value));
 
 function fixture() {
   const boundary = new WiFiProvCloudBoundary(), abort = new AbortController();
@@ -103,7 +104,8 @@ describe('opt-in initial Cloud SoftAP worker', () => {
   });
 
   it('opts in only the private initial-network Service carrier, not ordinary BC5', () => {
-    const source = readFileSync(new URL('../../services/device-v2-ble.service.ts', import.meta.url), 'utf8');
+    // Angular runs the bundled spec from a virtual URL, not the source file.
+    const source = readFileSync('src/app/core/services/device-v2-ble.service.ts', 'utf8');
     const start = source.indexOf('\n  runInstalledKeyInitialNetwork('), end = source.indexOf('\n  inspectInstalledKeyInitialNetwork(');
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const marker = "diagnostic: (phase, reason) => console.warn('INITIAL_NETWORK_WIFI_STOP', phase, reason)";

@@ -4,7 +4,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { environment } from '../../../environments/environment';
-import * as serviceRegion from '../../configs/service-region.config';
+import { getServiceRegion, setServiceRegion } from '../../configs/service-region.config';
 import { base64UrlEncode } from '../../core/device-v2/ble-direct/wire';
 import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { WiFiProvAdmin } from '../../core/device-v2/provisioning/wifiprov-admin';
@@ -339,10 +339,11 @@ const rekeyOperation = new Uint8Array(16).fill(4);
 const rekeyNext = { credentialVersion: 2, locator: base64UrlEncode(new Uint8Array(16).fill(5)) };
 const rekeyIdentity = { logicalDeviceId: identity.logicalDeviceId, ...rekeyNext };
 const defaultOperation = environment.wifiProvRekeyPilotOperation;
+const defaultRegion = getServiceRegion();
 function setupRekey(recovered = false) {
   const f = setup(), page = f.page as any;
   environment.wifiProvRekeyPilotOperation = base64UrlEncode(rekeyOperation);
-  vi.spyOn(serviceRegion, 'getServiceRegion').mockReturnValue('Development');
+  setServiceRegion('Development');
   page.reconfigureTarget = identity.logicalDeviceId; page.reconfigureContext = { ...identity }; page.reconfigureReady = true;
   Object.assign(f.data.auth, { accessToken: 'fixture-access-token' });
   const authority = page.currentAccount().authority;
@@ -411,6 +412,7 @@ afterEach(async () => {
   for (const page of pages.splice(0)) page.ngOnDestroy();
   await turn(); await Promise.allSettled(pending.splice(0));
   environment.wifiProvRekeyPilotOperation = defaultOperation;
+  setServiceRegion(defaultRegion);
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
 });
 

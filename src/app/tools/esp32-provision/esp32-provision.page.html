@@ -155,6 +155,30 @@
             }
           </div>
         } @else {
+          @if (offersNearbySoftAp) {
+            <div class="scan-options" role="group" aria-label="附近 ESP32 热点" [attr.aria-busy]="nearbySoftApScanning">
+              <button id="discover-softap" type="button" class="system-connected-button" [disabled]="!canDiscoverNearbySoftAp"
+                aria-describedby="nearby-softap-help" (click)="discoverNearbySoftAp()">
+                {{ nearbySoftApScanning ? '正在扫描…' : '扫描附近的 ESP32 热点' }}
+              </button>
+              <div class="field-group">
+                <p id="nearby-softap-help">使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。也可以直接填写热点名。</p>
+                <p id="nearby-softap-status" role="status">{{ nearbySoftApMessage }}</p>
+              </div>
+              @if (nearbySoftAp.length) {
+                <div class="device-list">
+                  @for (hotspot of nearbySoftAp; track hotspot.ssid) {
+                    <button type="button" class="network-row" [class.selected]="deviceName === hotspot.ssid"
+                      [disabled]="!canDiscoverNearbySoftAp" [attr.aria-pressed]="deviceName === hotspot.ssid"
+                      (click)="chooseNearbySoftAp(hotspot.ssid)">
+                      <span><strong>{{ hotspot.ssid }}</strong></span>
+                      <b>{{ hotspot.rssi }} dBm</b>
+                    </button>
+                  }
+                </div>
+              }
+            </div>
+          }
           <div class="field-group">
             <label for="device-name">ESP32 临时热点名称</label>
             <div class="input-shell">
@@ -390,7 +414,7 @@
         @if (isProvisioning || phase === 'success') {
           <div class="progress-track"><span [style.width.%]="progress"></span></div>
         }
-        @if (!wifiReceiptUnknown && !acquisitionWaiting && !handoffWaiting && (phase === 'success' || phase === 'error')) {
+        @if (!nativeRestartRequired && !wifiReceiptUnknown && !acquisitionWaiting && !handoffWaiting && (phase === 'success' || phase === 'error')) {
           <button type="button" class="retry-button" [disabled]="isProvisioning" (click)="phase === 'success' ? openProvisionedDevice() : startOver()">
             <i [class]="phase === 'success' ? 'fa-light fa-arrow-right' : 'fa-light fa-rotate-right'" aria-hidden="true"></i>{{ phase === 'success' ? '进入设备' : '重新开始' }}
           </button>
@@ -398,7 +422,7 @@
       </section>
     }
 
-    @if (phase === 'error' || (completion && completion.outcome !== 'ready')) {
+    @if (!nativeRestartRequired && (phase === 'error' || (completion && completion.outcome !== 'ready'))) {
       <details class="tips recovery-help">
         <summary>重试与重置帮助</summary>
         <ol>
