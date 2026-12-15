@@ -186,6 +186,93 @@ describe('NtfyService backend installation', () => {
     expect(Ntfy.start).toHaveBeenCalledTimes(1);
   });
 
+  it('retires a hung permission prompt without starting on its late completion', async () => {
+    vi.useFakeTimers();
+    let release!: (value: { state: 'granted' }) => void;
+    vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'prompt' });
+    vi.mocked(Ntfy.requestNotificationPermission).mockImplementation(() => new Promise(resolve => { release = resolve; }));
+    const result = service.ensureInstallation(); await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    request.flush(installationEnvelope(200, request.request.body.installationId,
+      'server-installation', 'active', credentials), noStoreResponse(200, 'OK'));
+    await settle(); await vi.advanceTimersByTimeAsync(10_000);
+    await expect(result).resolves.toBe(false);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    release({ state: 'granted' }); await settle();
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    expect(Ntfy.requestNotificationPermission).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the subscription usable when the native permission getter rejects', async () => {
+    vi.mocked(Ntfy.getNotificationPermission).mockRejectedValue(new Error('native permission unavailable'));
+    const result = service.ensureInstallation(); await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    request.flush(installationEnvelope(200, request.request.body.installationId,
+      'server-installation', 'active', credentials), noStoreResponse(200, 'OK'));
+    await expect(result).resolves.toBe(true);
+    expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+    expect(Ntfy.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a stalled HTTP request and releases provisioning for a fresh retry', async () => {
+    vi.useFakeTimers();
+    const result = service.ensureInstallation(); await settle();
+    const first = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    const body = first.request.body, key = first.request.headers.get('Idempotency-Key');
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(first.cancelled).toBe(true);
+    await expect(result).resolves.toBe(false);
+    const recovered = service.ensureInstallation(); await settle();
+    const retry = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(retry.request.body).toEqual(body);
+    expect(retry.request.headers.get('Idempotency-Key')).toBe(key);
+    retry.flush(installationEnvelope(200, body.installationId,
+      'server-installation', 'active', credentials), noStoreResponse(200, 'OK'));
+    await expect(recovered).resolves.toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('quarantines a hung native start and stops its late completion before allowing another start', async () => {
+    vi.useFakeTimers();
+    let release!: (value: NtfyStatus) => void;
+    vi.mocked(Ntfy.start).mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const port = service as unknown as { startSubscription(c: typeof credentials, a: string, e: number): Promise<boolean> };
+    const first = port.startSubscription(credentials, 'account-a', 1); await settle();
+    await vi.advanceTimersByTimeAsync(10_000); await expect(first).resolves.toBe(false);
+    await expect(port.startSubscription(credentials, 'account-a', 1)).resolves.toBe(false);
+    expect(Ntfy.start).toHaveBeenCalledTimes(1);
+    release(connectedStatus); await settle();
+    expect(Ntfy.stop).toHaveBeenCalledTimes(1);
+    await expect(port.startSubscription(credentials, 'account-a', 1)).resolves.toBe(true);
+    expect(Ntfy.start).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not open duplicate native prompts while the first request remains unresolved', async () => {
+    vi.useFakeTimers();
+    vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'prompt' });
+    vi.mocked(Ntfy.requestNotificationPermission).mockImplementation(() => new Promise(() => {}));
+    const port = service as unknown as { startSubscription(c: typeof credentials, a: string, e: number): Promise<boolean> };
+    const a = port.startSubscription(credentials, 'account-a', 1);
+    const b = port.startSubscription(credentials, 'account-a', 1); await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(a).resolves.toBe(false); await expect(b).resolves.toBe(false);
+    expect(Ntfy.requestNotificationPermission).toHaveBeenCalledTimes(1);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps live delivery available when optional history never settles', async () => {
+    vi.useFakeTimers();
+    vi.mocked(Ntfy.getMessages).mockImplementation(() => new Promise(() => {}));
+    const port = service as unknown as { startSubscription(c: typeof credentials, a: string, e: number): Promise<boolean> };
+    const result = port.startSubscription(credentials, 'account-a', 1); await settle();
+    await vi.advanceTimersByTimeAsync(10_000); await expect(result).resolves.toBe(true);
+    expect(Ntfy.start).toHaveBeenCalledTimes(1); expect(Ntfy.stop).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   async function startWithStoredInstallation(): Promise<void> {
     vi.mocked(SecureStorage.get).mockImplementation(key => Promise.resolve(
       key === NTFY_CONFIG.secureStorageKey ? storedState(storedActiveInstallation(), []) : null,
@@ -1067,5 +1154,5 @@ function message(id: string, raw: Record<string, unknown>): NtfyMessage {
 }
 
 async function settle(): Promise<void> {
-  for (let index = 0; index < 32; index += 1) await Promise.resolve();
+  for (let index = 0; index < 64; index += 1) await Promise.resolve();
 }

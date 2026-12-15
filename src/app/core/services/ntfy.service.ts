@@ -7,7 +7,7 @@ import { Injectable } from '@angular/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { Ntfy, type NtfyMessage, type NtfyStartOptions } from 'capacitor-ntfy';
-import { Subject, Subscription, firstValueFrom } from 'rxjs';
+import { Subject, Subscription, firstValueFrom, from, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
@@ -75,10 +75,14 @@ interface ErrorInfo {
   retryAfterMs: number | null;
 }
 
+const NOTIFICATION_IO_TIMEOUT_MS = 10_000;
+
 @Injectable({ providedIn: 'root' })
 export class NtfyService {
   private static readonly LOGOUT_REVOKE_WAIT_MS = 2000;
   private initialized = false;
+  private permissionInFlight: Promise<void> | null = null;
+  private nativeStartInFlight: Promise<void> | null = null;
   private disabledStop?: Promise<void>;
   private storageReady: Promise<void> | null = null;
   private storageLoaded = false;
@@ -167,7 +171,7 @@ export class NtfyService {
       return this.revokeInFlight.then(() => this.ensureInstallation());
     }
     if (this.sessionCleanupInFlight) {
-      return this.sessionCleanupInFlight.then(() => this.ensureInstallation());
+      return this.sessionCleanupInFlight.then(() => this.ensureInstallation(), () => false);
     }
     const accountId = this.currentAccountId();
     if (!accountId) return Promise.resolve(false);
@@ -375,7 +379,7 @@ export class NtfyService {
         headers: { 'Idempotency-Key': record.idempotencyKey },
         observe: 'response',
       },
-    ));
+    ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
     this.requireNoStore(response);
     return this.installationData(response, record.installationId);
   }
@@ -438,7 +442,7 @@ export class NtfyService {
         const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.DETAIL(record.serverInstallationId),
           { observe: 'response' },
-        ));
+        ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
         const data = this.revocationData(response, record.serverInstallationId);
         if (data.installation.state === 'revoked') {
           await this.removeInstallation(record);
@@ -539,7 +543,7 @@ export class NtfyService {
         const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.DETAIL(serverInstallationId),
           { observe: 'response' },
-        ));
+        ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
         const data = this.revocationData(response, serverInstallationId);
         if (data.installation.state === 'revoked') {
           await this.removePendingCleanup(record);
@@ -618,15 +622,7 @@ export class NtfyService {
   ): Promise<boolean> {
     try {
       if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
-      try {
-        const permission = await Ntfy.getNotificationPermission();
-        if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
-        // Reconnecting an already-authorized installation must not wait for an
-        // Activity permission round-trip (for example while the phone is locked).
-        if (permission.state === 'prompt') await Ntfy.requestNotificationPermission();
-      } catch {
-        // A denied notification permission must not expose or replace credentials.
-      }
+      if (!await this.preparePermission(accountId, sessionEpoch)) return false;
       if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
       const options: NtfyStartOptions = {
         baseUrl: credentials.baseUrl,
@@ -644,13 +640,35 @@ export class NtfyService {
         messageChannelId: NTFY_CONFIG.messageChannelId,
         messageChannelName: NTFY_CONFIG.messageChannelName,
       };
-      await Ntfy.start(options);
+      if (this.nativeStartInFlight) return false;
+      let retired = false;
+      const work = (async () => {
+        await Ntfy.start(options);
+        if (retired || !this.isCurrentSession(accountId, sessionEpoch)) {
+          await this.stopSubscription(true);
+        }
+      })();
+      const tracked = work.finally(() => {
+        if (this.nativeStartInFlight === tracked) this.nativeStartInFlight = null;
+      });
+      this.nativeStartInFlight = tracked;
+      let startTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const started = await Promise.race([
+          tracked.then(() => true),
+          new Promise<boolean>(resolve => { startTimer = setTimeout(() => {
+            retired = true; resolve(false);
+          }, NOTIFICATION_IO_TIMEOUT_MS); }),
+        ]);
+        if (!started) return false;
+      } finally { if (startTimer !== undefined) clearTimeout(startTimer); }
       if (!this.isCurrentSession(accountId, sessionEpoch)) {
         await this.stopSubscription(true);
         return false;
       }
       try {
-        const history = await Ntfy.getMessages({ limit: NTFY_CONFIG.historyLimit });
+        const history = await firstValueFrom(from(Ntfy.getMessages({ limit: NTFY_CONFIG.historyLimit }))
+          .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
         if (!this.isCurrentSession(accountId, sessionEpoch)) {
           await this.stopSubscription(true);
           return false;
@@ -663,6 +681,29 @@ export class NtfyService {
     } catch {
       return false;
     }
+  }
+
+  private async preparePermission(accountId: string, sessionEpoch: number): Promise<boolean> {
+    if (!this.permissionInFlight) {
+      const work = (async () => {
+        const permission = await Ntfy.getNotificationPermission();
+        if (!this.isCurrentSession(accountId, sessionEpoch)) return;
+        if (permission.state === 'prompt') await Ntfy.requestNotificationPermission();
+      })().catch(() => undefined);
+      const tracked = work.finally(() => {
+        if (this.permissionInFlight === tracked) this.permissionInFlight = null;
+      });
+      this.permissionInFlight = tracked;
+    }
+    // A timed-out native prompt is still owned: do not open a second prompt.
+    // Its late completion never starts a subscription; a fresh caller must retry.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.permissionInFlight.then(() => true),
+        new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), NOTIFICATION_IO_TIMEOUT_MS); }),
+      ]);
+    } finally { if (timer !== undefined) clearTimeout(timer); }
   }
 
   private async stopSubscription(clearMessages: boolean): Promise<void> {
@@ -749,7 +790,7 @@ export class NtfyService {
       this.sessionCleanupInFlight = cleanup;
       void cleanup.then(() => {
         if (this.dataService.auth?.accessToken) this.handleAuthStateChanged();
-      });
+      }).catch(() => undefined);
       return;
     }
     this.handleAuthStateChanged();
