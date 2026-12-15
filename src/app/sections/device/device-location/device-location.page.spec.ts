@@ -20,6 +20,7 @@ import { PhoneLocationError, PhoneLocationService } from '../../../core/services
 import { DeviceV2NetworkLocationService } from '../../../core/services/device-v2-network-location.service';
 import { HomeCardPreferencesStore } from '../../../home/device-card-preferences';
 import { DeviceLocationPage } from './device-location.page';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../../core/services/auth-session-scope';
 
 const id = 'device_location_owner', url = () => API.DEVICE_V2.LOCATION(id);
 const empty: DeviceLocationRecord = { logicalDeviceId: id, revision: 0, location: null, updatedAt: null };
@@ -42,10 +43,17 @@ async function render(options: { record?: DeviceLocationRecord; config?: Record<
   Object.defineProperty(navigator, 'geolocation', { configurable: true, value: { getCurrentPosition: browserLocation } });
   const device: any = { state: options.state ?? 'active', deviceName: id, name: '位置测试设备', config: { mode: 'bbp2', disabled: false,
     isPreview: false, isShared: false, position: { location: [123.456, 45.678] }, ...options.config } };
-  const data = { auth: options.authenticated === false ? null : { uuid: 'owner', accessToken: 'test-access', refreshToken: 'test-refresh' },
+  const data = { auth: options.authenticated === false ? null : { uuid: 'owner', accessToken: 'test-access', refreshToken: 'test-refresh', tokenType: 'bearer' },
     sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(true),
     device: { dict: options.missing ? {} : { [id]: device } } as { dict: Record<string, any> } };
   const visibility = { active: new BehaviorSubject(true) };
+  // Model a normally restored session, including the request provenance now
+  // required by the real interceptor. Do not bypass that production fence.
+  if (data.auth) {
+    const auth = data.auth, epoch = data.sessionEpoch;
+    bindAuthSessionScope(auth, captureAuthSessionScope(),
+      () => data.auth === auth && data.sessionEpoch === epoch);
+  }
   const stateSnapshot = new BehaviorSubject<DeviceUiSnapshot>({ manifestAccepted: true, manifestRevision: 1,
     manifestFingerprint: 'accepted-test', stateRevision: 1, stateFresh: true, endpoints: [] });
   const deviceUi = { watchState: vi.fn(() => stateSnapshot.asObservable()), connect: vi.fn(), query: vi.fn(), command: vi.fn(), openTelemetry: vi.fn() };
@@ -294,7 +302,7 @@ describe('Device location server-authoritative manual production template', () =
     const f = await render({ pendingRead: true }), request = f.http.expectOne(url());
     f.data.auth = null; f.data.sessionEpoch++; f.data.authDataChanged.next(); await f.settle();
     expect(request.cancelled).toBe(true); expect(f.page.record).toBeNull(); expect(f.page.longitude).toBe('');
-    f.data.auth = { uuid: 'other', accessToken: 'other', refreshToken: 'other' }; f.data.sessionEpoch++;
+    f.data.auth = { uuid: 'other', accessToken: 'other', refreshToken: 'other', tokenType: 'bearer' }; f.data.sessionEpoch++;
     f.data.authDataChanged.next(); f.data.deviceDataLoader.next(true); await f.settle();
     expect(f.page.state).toBe('unavailable'); f.http.expectNone(url());
   });
@@ -420,7 +428,7 @@ describe('Device location server-authoritative manual production template', () =
     expect(f.stateSnapshot.observers).toHaveLength(1);
     if (mode === 'leave') f.page.ionViewWillLeave();
     else if (mode === 'background') f.visibility.active.next(false);
-    else { f.data.auth = { uuid: 'other', accessToken: 'other', refreshToken: 'other' }; f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    else { f.data.auth = { uuid: 'other', accessToken: 'other', refreshToken: 'other', tokenType: 'bearer' }; f.data.sessionEpoch++; f.data.authDataChanged.next(); }
     await f.settle(); expect(signal.aborted).toBe(mode !== 'background'); expect(f.stateSnapshot.observers).toHaveLength(0);
     resolve({ longitude: 99, latitude: 88, coordinateSystem: 'WGS84' }); await work; await f.settle();
     expect(f.page.record).toBeNull(); expect(f.page.longitude).not.toBe('99.000000');
