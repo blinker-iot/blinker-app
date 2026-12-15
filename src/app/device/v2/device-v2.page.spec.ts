@@ -804,6 +804,60 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each([401, 403, 410])('retires cached and live console access on a denied initial read (%s)', async httpStatus => {
+    const consoles = { get: vi.fn().mockRejectedValue({ httpStatus, message: 'private denial data' }) };
+    const { page, state, port } = harness(snapshot(), undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.snapshot.accessInvalidated).toBe(true));
+      state.next(snapshot(true));
+      page.retry();
+      await page.send(snapshot().endpoints[0], true);
+      expect(page.layout).toBeUndefined();
+      expect(page.canControl || page.canEdit).toBe(false);
+      expect(page.offlineHint).toContain('权限');
+      expect(page.offlineHint).not.toContain('private');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      expect(consoles.get).toHaveBeenCalledOnce();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('rejects delayed console data and further state after losing access on the periodic read', async () => {
+    vi.useFakeTimers();
+    let finish!: (record: unknown) => void;
+    const consoles = { get: vi.fn().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce({ status: 403 }) };
+    const { page, state, port } = harness(snapshot(), undefined, undefined, true, consoles);
+    try {
+      page.device.config.isShared = true;
+      page.device.data.canCommand = true;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.snapshot.accessInvalidated).toBe(true);
+      finish({ logicalDeviceId, revision: 9, layout: null, uiConfig: { panelMode: 'custom' },
+        capabilities: { canRead: true, canCommand: true, canEditConsole: true } });
+      state.next(snapshot(true));
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(page.layout).toBeUndefined();
+      expect(page.device.data.canCommand).toBe(false);
+      expect(page.device.config.canEditConsole).toBe(false);
+      expect(page.device.config.panelMode).not.toBe('custom');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('keeps an offline preview after temporary console failure without exposing diagnostics', async () => {
+    const consoles = { get: vi.fn().mockRejectedValue({ httpStatus: 503, message: 'private diagnostic' }) };
+    const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
+      expect(page.snapshot.accessInvalidated).not.toBe(true);
+      expect(page.showingSavedPanel).toBe(true);
+      expect(page.offlineHint).not.toContain('private');
+      expect(page.canControl).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('drops cached panels, pending layout results and events on access loss', async () => {
     let complete!: (record: unknown) => void;
     const { page, state, port, events } = harness(snapshot(), { get: () => new Promise(resolve => { complete = resolve; }) });

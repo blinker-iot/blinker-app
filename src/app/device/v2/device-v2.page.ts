@@ -567,6 +567,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   async updateLayout(): Promise<void> {
     if (!this.logicalDeviceId || !this.storedLayout || !this.layoutStale || this.layoutUpdating || !this.canEdit || this.consoleConflict) return;
 
+    const session = this.host.sessionVersion, device = this.device, id = this.logicalDeviceId;
+    const retired = () => this.destroyed || this.snapshot.accessInvalidated || session !== this.host.sessionVersion
+      || this.device !== device || id !== this.logicalDeviceId;
     this.layoutUpdating = true;
     this.error = '';
 
@@ -578,11 +581,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion || this.consoleDevice !== this.device) {
           throw new Error('请重新读取控制台后确认。');
         }
-        const session = this.host.sessionVersion;
-        const device = this.device, id = this.logicalDeviceId;
         const source = await this.consoles.save(id, { layout: candidate }, this.consoleRevision);
 
-        if (session !== this.host.sessionVersion || this.destroyed || this.device !== device || this.logicalDeviceId !== id) return;
+        if (retired()) return;
 
         this.consoleRevision = source.revision;
 
@@ -593,8 +594,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         record = await this.pageLayouts.saveCandidate(this.logicalDeviceId, candidate, this.snapshot.endpoints, this.storedLayout.revision);
       }
 
-      this.applyStoredLayout(record, this.snapshot);
+      if (!retired()) this.applyStoredLayout(record, this.snapshot);
     } catch (error) {
+      if (retired()) return;
       if (consoleWriteConflict(error)) {
         this.consoleConflict = true;
         this.error = '界面已在其他位置更新，请重新读取后确认。';
@@ -628,12 +630,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.directConnectAllowed = true;
     this.bleAdapterEnabled = null;
     this.logicalDeviceId = nextId;
-    this.reconcileConsoleTimer();
-
     this.history = nextId ? new EndpointHistory() : undefined;
     this.accountState = 'idle';
     this.activeTransport = 'cloud';
     this.snapshot = emptySnapshot();
+    this.reconcileConsoleTimer();
     this.layout = undefined;
     this.layoutStale = undefined;
     this.layoutUpdating = false;
@@ -747,16 +748,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private applySnapshot(snapshot: DeviceUiSnapshot): void {
+    // An old connection or poll cannot reinstate a revoked console. A fresh
+    // page binding must establish its own access and transport.
+    if (this.snapshot.accessInvalidated) return;
     if (snapshot.accessInvalidated) {
       // Revocation is different from losing a connection. Purge stale content,
       // including custom HTML, editor drafts and in-flight layout requests.
       this.snapshot = snapshot;
+      this.reconcileConsoleTimer();
       this.cancelSynchronization();
       this.cancelBleReconnect();
       this.releaseTelemetry();
       this.layoutEpoch++;
       this.layoutLoadKey = '';
       this.layout = this.storedLayout = this.layoutStale = undefined;
+      this.layoutUpdating = false;
       this.panelLayoutReady = false;
       this.consoleRevision = this.consoleSession = undefined;
       this.consoleDevice = undefined;
@@ -772,7 +778,6 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.requestRender();
       return;
     }
-    if (this.snapshot.accessInvalidated && !snapshot.manifestAccepted) return;
     if (snapshot.fromCache && this.snapshot.stateFresh && this.snapshot.manifestAccepted) return;
     if (this.snapshot.stateFresh && !snapshot.stateFresh) this.holdEpoch += 1;
     if (this.snapshot.manifestFingerprint !== snapshot.manifestFingerprint) {
@@ -839,28 +844,32 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     epoch: number,
   ): Promise<void> {
     let validatingRecord = false;
+    const session = this.host.sessionVersion;
+    const device = this.device;
+    const current = () => !this.destroyed && !this.snapshot.accessInvalidated && session === this.host.sessionVersion
+      && this.device === device && this.layoutRequestIsCurrent(logicalDeviceId, loadKey, epoch);
 
     try {
-      const session = this.host.sessionVersion;
-      const device = this.device;
       const source = cloudConsole(this.device) ? await this.consoles.get(logicalDeviceId) : undefined;
 
-      if (session !== this.host.sessionVersion || this.device !== device || !this.layoutRequestIsCurrent(logicalDeviceId, loadKey, epoch)) return;
+      if (!current()) return;
       if (source) {
+        if (this.consoleRevision !== undefined && source.revision < this.consoleRevision) return;
         installConsole(this.device, source); this.consoleRevision = source.revision;
         this.consoleSession = session; this.consoleDevice = device;
       }
 
       const record = source ? consoleLayout(source) : await this.pageLayouts.get(logicalDeviceId);
 
-      if (!this.layoutRequestIsCurrent(logicalDeviceId, loadKey, epoch)) return;
+      if (!current()) return;
 
       // The live schema may have replaced an invalid preview with the same hash.
       validatingRecord = !!record;
 
       this.applyStoredLayout(record ?? undefined, this.snapshot);
     } catch (error) {
-      if (this.layoutRequestIsCurrent(logicalDeviceId, loadKey, epoch)) {
+      if (current()) {
+        if (cloudConsole(device) && this.retireDeniedConsole(error)) return;
         this.error = this.messageOf(error, '页面布局同步失败');
 
         if (validatingRecord) this.layoutError = this.error;
@@ -870,8 +879,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
   }
 
+  private retireDeniedConsole(error: unknown): boolean {
+    const failure = error as { httpStatus?: number; status?: number; code?: string };
+    const status = failure?.httpStatus ?? failure?.status;
+    if (status !== 401 && status !== 403 && status !== 410 && !(status === 404 &&
+      ['DEVICE_NOT_FOUND', 'DEVICE_V2_DEVICE_NOT_FOUND'].includes(failure.code ?? ''))) return false;
+    if (this.device.config.isShared) {
+      this.device.data.canCommand = false;
+      this.device.config.canEditConsole = false;
+    }
+    this.applySnapshot({ ...emptySnapshot(), accessInvalidated: true });
+    return true;
+  }
+
   private reconcileConsoleTimer(): void {
-    if (this.destroyed || !this.pageVisible || !this.appActive || !this.logicalDeviceId || !cloudConsole(this.device)) {
+    if (this.destroyed || this.snapshot.accessInvalidated || !this.pageVisible || !this.appActive || !this.logicalDeviceId || !cloudConsole(this.device)) {
       clearInterval(this.consoleTimer);
       this.consoleTimer = undefined;
     } else if (!this.consoleTimer) {
@@ -895,6 +917,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       const source = await this.consoles.get(id);
 
       if (this.destroyed || this.snapshot.accessInvalidated || session !== this.host.sessionVersion || id !== this.logicalDeviceId || this.device !== device) return;
+      if (this.consoleRevision !== undefined && source.revision < this.consoleRevision) return;
 
       installConsole(this.device, source);
       this.consoleSession = session; this.consoleDevice = device;
@@ -906,6 +929,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       }
     } catch (error) {
       if (this.destroyed || this.snapshot.accessInvalidated || this.device !== device || session !== this.host.sessionVersion || id !== this.logicalDeviceId) return;
+      if (this.retireDeniedConsole(error)) return;
 
       if (this.device.config.isShared) {
         this.device.data.canCommand = false;

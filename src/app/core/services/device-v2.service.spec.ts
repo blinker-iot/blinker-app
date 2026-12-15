@@ -14,6 +14,7 @@ import { DataService } from './data.service';
 import { DeviceV2Service } from './device-v2.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { GatewayHttpError } from '../model/response.model';
+import { decodeCachedManifest } from '../protocol/device-v2';
 import { throwError } from 'rxjs';
 import { HttpClient } from '@angular/common/http';
 import { WiFiProvCloudLease, wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
@@ -84,6 +85,52 @@ describe('DeviceV2Service connection contract', () => {
       await vi.waitFor(() => expect(cache.load(id)).toEqual(fresh));
       expect(service.snapshot(id).manifestAccepted).toBe(false);
       expect(localStorage.getItem(localStorage.key(0)!)).not.toContain('private');
+    });
+
+    it('retires live values and schema on removal before the same id reappears, preserving other devices', async () => {
+      const other = 'device_11111111-1111-4111-8111-111111111111';
+      const original = data.device.dict[id];
+      data.device.dict[other] = { ...original, data: {} };
+      data.device.list.push(other);
+      for (const target of [id, other]) {
+        await service.store.applyManifestPage(target, decodeCachedManifest(fresh));
+        service.store.markManifestAccepted(target, fresh.revision, fresh.fingerprint);
+        service.store.beginState(target);
+        service.store.applyStatePage(target, { revision: 9, cursor: 0, nextCursor: 2, totalFields: 2,
+          values: { power: { type: 0, value: true, cbor: Uint8Array.of(0xf5) } } });
+      }
+      expect(service.snapshot(id).stateFresh).toBe(true);
+      delete data.device.dict[id];
+      data.device.list = [other];
+      data.deviceDataLoader.next(true);
+      data.device.dict[id] = { ...original, data: { cloudReachable: true, cloudLastSeenAt: 5 } };
+      data.device.list.push(id);
+      data.deviceDataLoader.next(true);
+      // Inventory notifications also start normal account presence. Keep
+      // that independent HTTP request held until the store checks finish.
+      const presence = http.expectOne(req => req.url === API.ACCOUNT.CONNECTION);
+      expect(cache.load(id)).toBeUndefined();
+      expect(service.snapshot(id)).toMatchObject({ manifest: null, manifestAccepted: false, stateFresh: false, values: {} });
+      expect(service.snapshot(other)).toMatchObject({ manifestAccepted: true, stateFresh: true, values: { power: { value: true } } });
+      await service.stop();
+      expect(presence.cancelled).toBe(true);
+    });
+
+    it('discards a previous grant’s unfinished hash and releases a stalled cache-hit refresh', async () => {
+      vi.useFakeTimers();
+      cache.save(id, previous);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      const req = request();
+      await vi.advanceTimersByTimeAsync(4500);
+      expect(req.cancelled).toBe(true);
+      expect(await service.readStoredManifest(id)).toEqual(previous);
+      const retry = request();
+      const hashing = service.store.applyManifestPage(id, decodeCachedManifest(fresh));
+      cache.deny(id);
+      expect(retry.cancelled).toBe(true);
+      await expect(hashing).rejects.toThrow('superseded');
+      expect(cache.load(id)).toBeUndefined();
+      expect(service.snapshot(id).manifest).toBeNull();
     });
 
     it('rejects a structurally valid but fingerprint-mismatched gateway snapshot', async () => {

@@ -31,6 +31,7 @@ export class DeviceV2Service implements OnDestroy {
   private readonly unsubscribeBoundary: () => void;
   private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
   private readonly cancelReads = new Subject<void>();
+  private readonly unsubscribeAccess: () => void;
 
   constructor(
     private readonly http: HttpClient,
@@ -43,6 +44,12 @@ export class DeviceV2Service implements OnDestroy {
       response => openMqttDeviceV2Channel(response.mqtt),
     );
     this.store = this.client.store;
+    // The account store outlives individual device grants. Presence updates
+    // otherwise re-publish the old accepted schema and values after a re-bind.
+    const access = manifestCache.changes$?.subscribe(change => {
+      if (change.invalidated) this.store.clear(change.id);
+    });
+    this.unsubscribeAccess = () => access?.unsubscribe();
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
       if (blocked) this.cancelReads.next();
       void this.client.setSuspended(blocked).catch(() => undefined);
@@ -72,6 +79,7 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.unsubscribeAccess();
     this.cancelReads.next();
     this.cancelReads.complete();
     this.unsubscribeBoundary();
@@ -225,6 +233,8 @@ export class DeviceV2Service implements OnDestroy {
         && device.cloudEnabled === true;
     });
     for (const logicalDeviceId of logicalDeviceIds) {
+      // Track the grant even before the first Manifest transfer finishes.
+      this.manifestCache.scope?.(logicalDeviceId);
       const presence = data.device.dict[logicalDeviceId]?.data;
       if (typeof presence?.cloudReachable === 'boolean'
         && (presence.cloudLastSeenAt === null
