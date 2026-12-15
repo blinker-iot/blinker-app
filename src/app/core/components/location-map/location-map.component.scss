@@ -20,3 +20,13 @@ button:focus-visible { outline: 2px solid var(--ion-color-primary, #3b82f6); out
   border: 3px solid white; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); box-shadow: -2px 3px 12px #18395755; }
 :host ::ng-deep .leaflet-control-zoom { overflow: hidden; border: 0; border-radius: 13px; box-shadow: 0 3px 16px #102c4520; }
 :host ::ng-deep .leaflet-control-zoom a { background: var(--blinker-surface, white); color: var(--blinker-text-primary, #1a2530); }
+:host ::ng-deep .blinker-location-pin.is-selected > span { background: var(--blinker-text-primary, #10213a); }
+:host ::ng-deep .blinker-device-cluster { display: grid; place-items: center; border-radius: 50%;
+  background: var(--ion-color-primary-shade, #075fc6); border: 3px solid var(--blinker-surface, white);
+  color: white; font-size: 15px; font-weight: 600; }
+:host ::ng-deep .blinker-phone-pin { display: grid; place-items: center; border-radius: 50%;
+  background: var(--blinker-surface, white); border: 2px solid var(--ion-color-primary, #087eff); }
+:host ::ng-deep .blinker-phone-pin > span { width: 12px; height: 12px; border-radius: 50%; background: var(--ion-color-primary, #087eff); }
+:host ::ng-deep .leaflet-overlay-pane .heatmap-canvas,
+:host ::ng-deep .leaflet-overlay-pane > .leaflet-zoom-hide { pointer-events: none; }
+.map-canvas:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -3px; }

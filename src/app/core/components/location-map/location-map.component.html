@@ -1,7 +1,8 @@
 <div class="location-map" [class.is-editable]="editable" role="region" aria-label="WGS84 位置地图">
-  <div #mapContainer class="map-canvas"></div>
+  <div #mapContainer class="map-canvas" aria-label="位置地图，可用方向键移动"></div>
   @if (mapState === 'ready' || mapState === 'loading') {
-    @if (!hasPoint) { <span class="hint-badge">{{ editable ? '点选地图设置位置' : '尚未设置位置' }}</span> }
+    @if (heatmapEnabled && heatmapFailed) { <span class="hint-badge" role="status">热力图暂时无法显示，请刷新重试</span> }
+    @if (!hasPoint && !hasPhonePoint && !markers.length) { <span class="hint-badge">{{ editable ? '点选地图设置位置' : '尚未设置位置' }}</span> }
     @if (mapState === 'loading') { <span class="loading-badge" role="status">正在加载地图…</span> }
   } @else if (mapState !== 'inactive') {
     <div class="map-message" role="status">

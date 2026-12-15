@@ -1026,7 +1026,7 @@ function validateNumeric(field: DeviceV2ManifestField, value: number | bigint): 
   }
 }
 
-function decodeValue(field: DeviceV2ManifestField, encoded: Uint8Array): DeviceV2Value {
+export function decodeEndpointValue(field: DeviceV2ManifestField, encoded: Uint8Array): DeviceV2Value {
   const reader = new CborReader(encoded);
   let value: DeviceV2Value['value'];
   if (field.type === DeviceV2ValueType.Boolean) value = reader.readBool();
@@ -1109,7 +1109,7 @@ function decodeEndpointValues(
       || Object.prototype.hasOwnProperty.call(values, field.key)) {
       throw new Error('endpoint is not allowed by the current manifest');
     }
-    values[field.key] = decodeValue(field, reader.readEncodedValue());
+    values[field.key] = decodeEndpointValue(field, reader.readEncodedValue());
   }
   return values;
 }
@@ -1496,6 +1496,6 @@ export function encodeCommandBody(field: DeviceV2ManifestField, value: unknown):
   } else {
     throw new Error('command endpoint type is unsupported');
   }
-  decodeValue({ ...field, kind: DeviceV2EndpointKind.Property, access: 1 }, encoded);
+  decodeEndpointValue({ ...field, kind: DeviceV2EndpointKind.Property, access: 1 }, encoded);
   return concat(encodeHead(5, 1), encodeUnsigned(field.id), encoded);
 }

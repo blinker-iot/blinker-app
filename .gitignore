@@ -16,6 +16,7 @@ log.txt
 /.sourcemaps
 /.versions
 /coverage
+/.gis-build
 
 # Ionic
 /.ionic

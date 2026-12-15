@@ -1,12 +1,15 @@
 import { ChangeDetectorRef, ElementRef, NgZone, SimpleChange } from '@angular/core';
 import * as L from 'leaflet';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { API } from '../../../configs/api.config';
 import { createManagedMapLayers } from '../../maps/managed-grid-layer';
 import { ManagedMapConfig, ManagedMapError, ManagedMapSession } from '../../maps/managed-map';
 import { AppVisibilityService } from '../../services/app-visibility.service';
 import { DataService } from '../../services/data.service';
 import { MapTileClientService } from '../../services/map-tile-client.service';
 import { LocationMapComponent } from './location-map.component';
+
+const heatLayers: { addTo: ReturnType<typeof vi.fn>; setData: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> }[] = [];
 
 const enabled: ManagedMapConfig = { enabled: true, provider: 'tianditu', version: 1,
   layers: ['base', 'annotation'], minZoom: 1, maxZoom: 18, tileSize: 256, crs: 'EPSG:3857',
@@ -23,6 +26,7 @@ describe('LocationMapComponent managed map and controlled selection', () => {
   const observers: { callback: ResizeObserverCallback; disconnect: ReturnType<typeof vi.fn> }[] = [];
   beforeEach(() => {
     vi.clearAllMocks();
+    heatLayers.length = 0;
     vi.stubGlobal('ResizeObserver', class {
       disconnect = vi.fn(); observe = vi.fn(); unobserve = vi.fn();
       constructor(public callback: ResizeObserverCallback) { observers.push(this); }
@@ -52,16 +56,19 @@ describe('LocationMapComponent managed map and controlled selection', () => {
     });
     const component = new LocationMapComponent(
       { createSession } as unknown as MapTileClientService, visibility as AppVisibilityService,
-      { authDataChanged: authChanged } as DataService,
+      { authDataChanged: authChanged, auth: { uuid: 'fixture-map-owner' }, sessionEpoch: 1 } as DataService,
       { run: callback => callback(), runOutsideAngular: callback => callback() } as NgZone,
-      { markForCheck: vi.fn() } as unknown as ChangeDetectorRef);
+      { markForCheck: vi.fn() } as unknown as ChangeDetectorRef, () => {
+        const layer = { addTo: vi.fn(), setData: vi.fn(), remove: vi.fn() }; heatLayers.push(layer); return layer;
+      });
     const element = document.createElement('div'); document.body.append(element);
     Object.defineProperties(element, { clientWidth: { value: 360 }, clientHeight: { value: 440 } });
     element.getBoundingClientRect = () => ({ width: 360, height: 440 } as DOMRect);
     Object.assign(component, { container: new ElementRef(element) });
     const changed = vi.fn(); component.pointChange.subscribe(changed);
+    const selected = vi.fn(); component.markerSelect.subscribe(selected);
     mounted.push({ component, element });
-    return { component, element, changed, createSession, loadConfig, getTile, sessions, visibility, authChanged,
+    return { component, element, changed, selected, createSession, loadConfig, getTile, sessions, visibility, authChanged,
       invalidate: () => { scopeCurrent = false; },
       map: () => Reflect.get(component, 'map') as L.Map | null,
       marker: () => Reflect.get(component, 'marker') as L.Marker | null,
@@ -212,6 +219,101 @@ describe('LocationMapComponent managed map and controlled selection', () => {
     expect(invalidate).toHaveBeenCalledOnce(); expect(f.loadConfig).toHaveBeenCalledOnce();
     f.component.ngOnDestroy(); window.dispatchEvent(new Event('resize')); expect(invalidate).toHaveBeenCalledOnce();
     expect(f.element.querySelector('.leaflet-pane')).toBeNull();
+  });
+
+  it('renders read-only overview markers and keeps device names as text', async () => {
+    const f = fixture();
+    f.component.markers = [
+      { id: 'fixture-a', name: '<img src=x>', point: { longitude: 1, latitude: 1 } },
+      { id: 'fixture-b', name: '合成位置', point: { longitude: 1.03, latitude: 1.02 } },
+    ];
+    await f.start();
+    const overview = Reflect.get(f.component, 'overviewMarkers') as L.Marker[];
+    expect(overview).toHaveLength(2); expect(f.marker()).toBeNull();
+    expect((overview[0].getTooltip()!.getContent() as HTMLElement).textContent).toBe('<img src=x>');
+    expect((overview[0].getTooltip()!.getContent() as HTMLElement).querySelector('img')).toBeNull();
+    f.map()!.fire('click', { latlng: L.latLng(2, 2) }); expect(f.changed).not.toHaveBeenCalled();
+    f.component.markers = [];
+    f.component.ngOnChanges({ markers: new SimpleChange(null, [], false) });
+    expect(Reflect.get(f.component, 'overviewMarkers')).toHaveLength(0);
+  });
+
+  it('owns one heat layer and removes it on empty, mismatched account and pause', async () => {
+    const f = fixture(), context = { authority: API.BASE_URL, accountId: 'fixture-map-owner', sessionEpoch: 1 };
+    const sample = { context, location: { logicalDeviceId: 'fixture-a', revision: 1, updatedAt: 1,
+      location: { longitude: 1, latitude: 1, source: 'manual' as const, coordinateSystem: 'WGS84' as const } },
+    snapshot: { manifestAccepted: true, stateFresh: true, manifestRevision: 1, manifestFingerprint: 'fixture', stateRevision: 1,
+      endpoints: [{ id: 1, key: 'pm25', unit: 'µg/m³', role: 'property' as const, valueType: 'number' as const,
+        value: 0, readable: true, writable: false, notifies: true }] } };
+    f.component.heatmapEnabled = true; f.component.heatmapMetric = { key: 'pm25', unit: 'µg/m³' };
+    f.component.markers = [{ id: 'fixture-a', name: '合成', point: { longitude: 1, latitude: 1 } }];
+    f.component.heatmapDataset = { context, ownerDeviceIds: new Set(['fixture-a']), samples: [sample], positionSource: 'installation' };
+    await f.start(); expect(heatLayers).toHaveLength(1);
+    expect(Reflect.get(f.component, 'overviewMarkers')).toHaveLength(1);
+    expect(Reflect.get(f.component, 'clusterGroup').getLayers()).toHaveLength(1);
+    expect(heatLayers[0].setData).toHaveBeenCalledWith({ min: 0, max: 1, data: [{ lat: 1, lng: 1, count: 0 }] });
+    const accepted = f.component.heatmapDataset;
+    f.component.heatmapDataset = { ...accepted, samples: [] };
+    f.component.markers = [];
+    const fitWorld = vi.spyOn(f.map()!, 'fitWorld').mockImplementation(() => {
+      expect(heatLayers[0].remove).toHaveBeenCalledOnce(); return f.map()!;
+    });
+    f.component.ngOnChanges({ heatmapDataset: new SimpleChange(accepted, f.component.heatmapDataset, false),
+      markers: new SimpleChange(null, [], false) });
+    fitWorld.mockRestore();
+    expect(heatLayers[0].remove).toHaveBeenCalledOnce(); expect(heatLayers).toHaveLength(1);
+    f.component.heatmapDataset = { ...accepted, context: { ...context, accountId: 'another-owner' } };
+    f.component.ngOnChanges({ heatmapDataset: new SimpleChange(null, f.component.heatmapDataset, false) });
+    expect(heatLayers).toHaveLength(1);
+    f.component.heatmapDataset = accepted;
+    f.component.ngOnChanges({ heatmapDataset: new SimpleChange(null, accepted, false) });
+    expect(heatLayers).toHaveLength(2);
+    f.visibility.active.next(false);
+    expect(heatLayers[1].remove).toHaveBeenCalledOnce(); expect(f.map()).toBeNull();
+    f.visibility.active.next(true); await flush();
+    const failed = { addTo: vi.fn(), setData: vi.fn(() => { throw Error('synthetic renderer failure'); }), remove: vi.fn() };
+    Reflect.set(f.component, 'heatmapFactory', () => failed);
+    f.component.refresh(); await flush();
+    expect(failed.remove).toHaveBeenCalledOnce(); expect(f.component.heatmapFailed).toBe(true);
+    expect(Reflect.get(f.component, 'heatmap')).toBeNull();
+    f.component.heatmapEnabled = false;
+    f.component.ngOnChanges({ heatmapEnabled: new SimpleChange(true, false, false) });
+    expect(f.component.heatmapFailed).toBe(false);
+  });
+
+  it('uses the mature cluster for coincident points and keeps selection usable with the heat layer', async () => {
+    const f = fixture();
+    f.component.markers = ['a', 'b'].map(id => ({ id, name: `设备${id}`, point: { longitude: 1, latitude: 1 } }));
+    await f.start();
+    const group = Reflect.get(f.component, 'clusterGroup');
+    const markers = Reflect.get(f.component, 'overviewMarkers') as L.Marker[];
+    expect(group.getLayers()).toHaveLength(2);
+    expect(group.getVisibleParent(markers[0]).getChildCount()).toBe(2);
+    markers[0].fire('click'); expect(f.selected).toHaveBeenLastCalledWith('a');
+    f.component.selectedMarkerId = 'a';
+    f.component.ngOnChanges({ selectedMarkerId: new SimpleChange(null, 'a', false) });
+    expect(markers[0].options.icon!.options.className).toContain('is-selected');
+    f.map()!.fire('click', { latlng: L.latLng(0, 0) }); expect(f.selected).toHaveBeenLastCalledWith(null);
+    const oldClick = vi.fn(); markers[0].on('click', oldClick);
+    f.visibility.active.next(false);
+    markers[0].fire('click'); expect(oldClick).not.toHaveBeenCalled();
+    expect(group.getLayers()).toHaveLength(0);
+  });
+
+  it('renders a temporary phone fix outside device clusters and removes it on clear or pause', async () => {
+    const f = fixture(); f.component.phonePoint = { longitude: 0, latitude: 0 };
+    f.component.markers = [{ id: 'a', name: '设备a', point: { longitude: 1, latitude: 1 } }];
+    await f.start();
+    const phone = Reflect.get(f.component, 'phoneMarker') as L.Marker;
+    expect(phone.getLatLng()).toEqual(L.latLng(0, 0));
+    expect(Reflect.get(f.component, 'clusterGroup').getLayers()).toHaveLength(1);
+    expect(f.map()!.getCenter()).toEqual(L.latLng(0, 0));
+    f.component.phonePoint = null;
+    f.component.ngOnChanges({ phonePoint: new SimpleChange({}, null, false) });
+    expect(Reflect.get(f.component, 'phoneMarker')).toBeNull();
+    f.component.phonePoint = { longitude: 1, latitude: 1 };
+    f.component.ngOnChanges({ phonePoint: new SimpleChange(null, f.component.phonePoint, false) });
+    f.visibility.active.next(false); expect(Reflect.get(f.component, 'phoneMarker')).toBeNull();
   });
 
   it('needs a successful tile, not just an empty batch, and stops all listeners on destruction', async () => {

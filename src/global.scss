@@ -10,6 +10,7 @@
  */
 /* Core CSS required for Ionic components to work properly */
 @use "@ionic/angular/css/core.css";
+@use "./app/core/maps/vendor/MarkerCluster.css";
 /* Basic CSS for apps built with Ionic */
 @use "@ionic/angular/css/normalize.css";
 @use "@ionic/angular/css/structure.css";

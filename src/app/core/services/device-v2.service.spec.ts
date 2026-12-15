@@ -9,7 +9,9 @@ import {
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { API } from '../../configs/api.config';
+import { API, isGatewayUrl } from '../../configs/api.config';
+import { getServiceRegion, setServiceRegion } from '../../configs/service-region.config';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { DataService } from './data.service';
 import { DeviceV2Service } from './device-v2.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
@@ -232,6 +234,210 @@ describe('DeviceV2Service connection contract', () => {
       expect(req.cancelled).toBe(true);
       await expect(read).rejects.toThrow(/访问状态/);
       expect(cache.load(id)).toBeUndefined();
+    });
+  });
+
+  describe('Broker snapshot HTTP reads', () => {
+    const id = 'device_00000000-0000-4000-8000-000000000001';
+    // SHA-256 over the canonical one-field BBP/2 Manifest below.
+    const fingerprint = '304601eff0e0654365715c5f7bfc0230d0b9ff113ccfc331c5d774186e6569d3';
+    const manifest = {
+      logicalDeviceId: id, tenantId: 'tenant-qa', revision: 1, fingerprint, updatedAt: 1000,
+      fields: [{ id: 1, key: 'temperature', kind: 0, type: 1, access: 1, constraints: { unit: '°C' } }],
+    };
+    const state = {
+      logicalDeviceId: id, tenantId: manifest.tenantId, manifestFingerprint: fingerprint,
+      revision: 4, updatedAt: 2000, values: { temperature: { type: 1, cbor: 'AA', value: 999 } },
+    };
+
+    let cache: DeviceV2ManifestCache;
+
+    beforeEach(() => {
+      vi.stubGlobal('crypto', webcrypto);
+      data.device = { list: [id], dict: { [id]: {
+        config: { mode: 'bbp2', isShared: false }, tenantId: manifest.tenantId, cloudEnabled: true, data: {},
+      } } } as any;
+      cache = TestBed.inject(DeviceV2ManifestCache);
+    });
+
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    function startRead() {
+      const controller = new AbortController();
+      const result = service.readBrokerSnapshot(id, controller.signal);
+      const manifestRequest = http.expectOne({ method: 'GET', url: API.DEVICE_V2.MANIFEST(id) });
+      const stateRequest = http.expectOne({ method: 'GET', url: API.DEVICE_V2.STATE(id) });
+      return { controller, result, manifestRequest, stateRequest };
+    }
+
+    it('only routes an exact state URL through the Gateway Bearer chain', () => {
+      const url = API.DEVICE_V2.STATE(id);
+      expect(isGatewayUrl(url)).toBe(true);
+      expect(isGatewayUrl(url + '?old=1')).toBe(false);
+      expect(isGatewayUrl(url + '#old')).toBe(false);
+      expect(isGatewayUrl(API.DEVICE_V2.STATE('device/path'))).toBe(false);
+    });
+
+    it('reads and decodes a coherent stored sample without starting or populating the live store', async () => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      expect(manifestRequest.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      expect(stateRequest.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      expect(manifestRequest.request.context).not.toBe(stateRequest.request.context);
+      stateRequest.flush({ status: 200, data: state });
+      manifestRequest.flush({ status: 200, data: manifest });
+
+      const snapshot = await result;
+      expect(snapshot).toMatchObject({
+        manifestAccepted: true, stateFresh: true, stateRevision: 4, stateUpdatedAt: 2000,
+        values: { temperature: { type: 1, value: 0 } },
+      });
+      expect(service.store.snapshot(id).stateRevision).toBeNull();
+      http.expectNone(API.ACCOUNT.CONNECTION);
+    });
+
+    it('rejects a missing access token and a path-like device id before issuing requests', async () => {
+      const signal = new AbortController().signal;
+      await expect(service.readBrokerSnapshot('device/test', signal)).rejects
+        .toThrow('DEVICE_V2_BROKER_SNAPSHOT_ID_INVALID');
+      data.auth = { ...data.auth!, accessToken: '' };
+      await expect(service.readBrokerSnapshot(id, signal)).rejects
+        .toThrow('DEVICE_V2_ACCOUNT_CONTEXT_INVALID');
+      http.expectNone(() => true);
+    });
+
+    it.each([
+      { tenantId: 'tenant-other' },
+      { manifestFingerprint: 'b'.repeat(64) },
+      { logicalDeviceId: 'device_wrong_id' },
+      { values: { temperature: { type: 1, cbor: '9Q' } } },
+      { values: { temperature: { type: 1, cbor: 'AB' } } },
+      { values: { unexpected: { type: 1, cbor: 'AA' } } },
+    ])('rejects an invalid stored state instead of falling back to the live store', async invalid => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      manifestRequest.flush({ status: 200, data: manifest });
+      stateRequest.flush({ status: 200, data: { ...state, ...invalid } });
+      await expect(result).rejects.toThrow('DEVICE_V2_BROKER_SNAPSHOT_INVALID');
+    });
+
+    it('rejects a substituted schema even if both replies carry the same fingerprint', async () => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      const fields = [{ ...manifest.fields[0], constraints: { unit: '°F' } }];
+      manifestRequest.flush({ status: 200, data: { ...manifest, fields } });
+      stateRequest.flush({ status: 200, data: state });
+      await expect(result).rejects.toThrow('DEVICE_V2_BROKER_SNAPSHOT_INVALID');
+    });
+
+    it('does not read a shared device or start GIS requests during local provisioning', async () => {
+      const signal = new AbortController().signal;
+      data.getDevice(id)!.config.isShared = true;
+      await expect(service.readBrokerSnapshot(id, signal)).rejects.toMatchObject({ httpStatus: 403 });
+      data.getDevice(id)!.config.isShared = false;
+      localLease = wiFiProvCloudBoundary.enter();
+      await expect(service.readBrokerSnapshot(id, signal)).rejects.toMatchObject({ code: 'DEVICE_V2_ACCOUNT_SUSPENDED' });
+      http.expectNone(() => true);
+    });
+
+    it('cancels both reads and discards revoked data if permissions change', async () => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      cache.deny(id);
+      expect(manifestRequest.cancelled).toBe(true);
+      expect(stateRequest.cancelled).toBe(true);
+      await expect(result).rejects.toMatchObject({ httpStatus: 403 });
+    });
+
+    it.each([
+      ['DEVICE_NOT_FOUND', false],
+      ['UNEXPECTED_NOT_FOUND', false],
+      ['DEVICE_V2_STATE_NOT_READY', true],
+      ['DEVICE_V2_MANIFEST_NOT_READY', true],
+    ] as const)('distinguishes revocation from missing stored data for %s', async (code, visible) => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      const failed = code === 'DEVICE_V2_MANIFEST_NOT_READY' ? manifestRequest : stateRequest;
+      failed.flush({ status: 404, errorCode: code }, { status: 404, statusText: 'Not found' });
+      await expect(result).rejects.toMatchObject({ httpStatus: 404, code });
+      expect(cache.canDisplay(id)).toBe(visible);
+    });
+
+    it('ignores even an access denial that arrives after a server switch', async () => {
+      const authority = API.BASE_URL;
+      try {
+        const { result, stateRequest } = startRead();
+        Object.assign(API, { BASE_URL: 'https://elsewhere.example' });
+        stateRequest.flush({}, { status: 403, statusText: 'Forbidden' });
+        await expect(result).rejects.toThrow('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+      } finally {
+        Object.assign(API, { BASE_URL: authority });
+      }
+      expect(cache.canDisplay(id)).toBe(true);
+    });
+
+    it('unsubscribes both GETs when the caller leaves the scope', async () => {
+      const { controller, result, manifestRequest, stateRequest } = startRead();
+      controller.abort();
+      expect(manifestRequest.cancelled).toBe(true);
+      expect(stateRequest.cancelled).toBe(true);
+      await expect(result).rejects.toHaveProperty('name', 'AbortError');
+    });
+
+    it('cancels a pending state read when the account epoch changes', async () => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      const rejected = expect(result).rejects.toThrow('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+      manifestRequest.flush({ status: 200, data: manifest });
+      data.auth = { ...data.auth!, uuid: 'user-b' };
+      expect(stateRequest.cancelled).toBe(true);
+      await rejected;
+    });
+
+    it('discards a completed HTTP pair if the account changes during manifest verification', async () => {
+      const { result, manifestRequest, stateRequest } = startRead();
+      const rejected = expect(result).rejects.toThrow('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+      manifestRequest.flush({ status: 200, data: manifest });
+      stateRequest.flush({ status: 200, data: state });
+      data.auth = { ...data.auth!, uuid: 'user-b' };
+      await rejected;
+    });
+
+    it('does not project a response after the service region changes', async () => {
+      const region = getServiceRegion();
+      try {
+        const { result, manifestRequest, stateRequest } = startRead();
+        manifestRequest.flush({ status: 200, data: manifest });
+        setServiceRegion(region === 'Development' ? 'China' : 'Development');
+        stateRequest.flush({ status: 200, data: state });
+        await expect(result).rejects.toThrow('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+      } finally {
+        setServiceRegion(region);
+      }
+    });
+
+    it('times out and cancels both GETs while the Broker read is stalled', async () => {
+      vi.useFakeTimers();
+      try {
+        const { result, manifestRequest, stateRequest } = startRead();
+        const failure = expect(result).rejects.toHaveProperty('name', 'TimeoutError');
+        await vi.advanceTimersByTimeAsync(15000);
+        await failure;
+        expect(manifestRequest.cancelled).toBe(true);
+        expect(stateRequest.cancelled).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it.each([401, 403, 410])('preserves %i through synchronous child cancellation', async status => {
+      const { result, controller, manifestRequest, stateRequest } = startRead();
+      const watch = cache.changes$.subscribe(change => {
+        if (change.id === id && change.invalidated) controller.abort();
+      });
+      try {
+        stateRequest.flush({ status, errorCode: 'ACCESS_CHANGED', data: null }, { status, statusText: 'Denied' });
+        expect(manifestRequest.cancelled).toBe(true);
+        await expect(result).rejects.toBeInstanceOf(GatewayHttpError);
+        await expect(result).rejects.toMatchObject({ httpStatus: status, code: 'ACCESS_CHANGED' });
+        expect(controller.signal.aborted).toBe(true);
+      } finally {
+        watch.unsubscribe();
+      }
     });
   });
 

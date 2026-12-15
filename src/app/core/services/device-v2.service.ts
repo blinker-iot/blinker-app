@@ -1,26 +1,48 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpContext } from '@angular/common/http';
 import { Injectable, NgZone, OnDestroy } from '@angular/core';
-import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, switchMap, takeUntil, throwError, timeout } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, forkJoin, fromEvent, switchMap, takeUntil, throwError, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
+import { getServiceRegion } from '../../configs/service-region.config';
+import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from '../device-v2/account-scope';
+import { base64UrlEncode } from '../device-v2/base64url';
 import { DeviceV2AccountClient, DeviceV2AccountState, DeviceV2AccountSuspendedError } from '../device-v2/account-client';
 import { wiFiProvCloudBoundary } from '../device-v2/provisioning/wifiprov-cloud-boundary';
 import { openMqttDeviceV2Channel } from '../device-v2/mqtt-channel';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { AccountConnectionResponse, GatewayHttpError } from '../model/response.model';
 import {
+  BBP2_MAX_FRAME_BYTES,
   DeviceV2Ack,
+  DeviceV2EndpointAccess,
+  DeviceV2EndpointKind,
   DeviceV2Manifest,
+  DeviceV2ManifestField,
   DeviceV2Store,
   DeviceV2TargetSnapshot,
   DeviceV2TelemetryLease,
   DeviceV2TelemetryOptions,
+  DeviceV2Value,
   decodeCachedManifest,
+  decodeEndpointValue,
 } from '../protocol/device-v2';
 import { DataService } from './data.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
 
 export type { DeviceV2AccountState } from '../device-v2/account-client';
+
+interface BrokerSnapshotResource {
+  logicalDeviceId: string;
+  tenantId: string;
+  updatedAt: number;
+}
+
+interface BrokerSnapshotState extends BrokerSnapshotResource {
+  manifestFingerprint: string;
+  revision: number;
+  values: Record<string, { type: number; cbor: string }>;
+}
 
 @Injectable({ providedIn: 'root' })
 export class DeviceV2Service implements OnDestroy {
@@ -150,6 +172,130 @@ export class DeviceV2Service implements OnDestroy {
 
   snapshot(logicalDeviceId: string): DeviceV2TargetSnapshot {
     return this.client.snapshot(logicalDeviceId);
+  }
+
+  /** Owner-only, read-only GIS snapshot. Never seed the live store or acquire a transport. */
+  async readBrokerSnapshot(
+    id: string, signal: AbortSignal,
+  ): Promise<DeviceV2TargetSnapshot & { stateUpdatedAt: number }> {
+    signal.throwIfAborted();
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+      throw new Error('DEVICE_V2_BROKER_SNAPSHOT_ID_INVALID');
+    }
+    if (!this.data.auth?.uuid?.trim() || !this.data.auth.accessToken?.trim()) {
+      throw new Error('DEVICE_V2_ACCOUNT_CONTEXT_INVALID');
+    }
+    const account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
+    const region = getServiceRegion();
+    const cache = this.manifestCache;
+    const scope = cache.scope(id);
+    const tenant = this.data.getDevice(id)?.tenantId;
+    const assertCurrent = () => {
+      signal.throwIfAborted();
+      assertDeviceV2AccountContext(this.data, account);
+      if (!this.data.auth?.accessToken?.trim() || this.data.auth.uuid !== account.accountId
+        || API.BASE_URL !== account.authority || getServiceRegion() !== region) {
+        throw new Error('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+      }
+      if (wiFiProvCloudBoundary.blocked) throw new DeviceV2AccountSuspendedError();
+      const device = this.data.getDevice(id);
+      if (!scope || cache.scope(id) !== scope || !cache.canDisplay(id)
+        || device?.config?.mode !== 'bbp2' || device.config.isShared !== false
+        || device.config.disabled || device.config.isPreview || device.tenantId !== tenant
+        || ('state' in device && device.state !== undefined && device.state !== 'active')) {
+        throw new GatewayHttpError({ httpStatus: 403, code: 'OWNER_REQUIRED', message: '设备访问状态已变化' });
+      }
+      if (device.cloudEnabled !== true) throw new Error('DEVICE_V2_CLOUD_UNAVAILABLE');
+    };
+    assertCurrent();
+
+    try {
+      const result = await firstValueFrom(forkJoin({
+        manifest: this.http.get<{ status: number; data: DeviceV2Manifest & BrokerSnapshotResource }>(
+          API.DEVICE_V2.MANIFEST(id),
+          { transferCache: false, context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
+        ),
+        state: this.http.get<{ status: number; data: BrokerSnapshotState }>(
+          API.DEVICE_V2.STATE(id),
+          { transferCache: false, context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
+        ),
+      }).pipe(
+        switchMap(async ({ manifest, state }) => {
+          if (manifest?.status !== 200 || state?.status !== 200) {
+            throw new Error('DEVICE_V2_BROKER_SNAPSHOT_INVALID');
+          }
+          return this.decodeBrokerSnapshot(id, tenant, manifest.data, state.data);
+        }),
+        timeout(15000),
+        takeUntil(fromEvent(signal, 'abort')),
+        takeUntil(this.cancelReads),
+        takeUntil(cache.changes$.pipe(filter(change => change.id === id && change.invalidated))),
+      ));
+      assertCurrent();
+      return result;
+    } catch (error) {
+      // An old account's late denial must not revoke a replacement grant.
+      assertCurrent();
+      const raw = error as { status?: number; error?: { errorCode?: string; code?: string } };
+      const status = error instanceof GatewayHttpError ? error.httpStatus : raw?.status;
+      if (status === 401 || status === 403 || status === 404 || status === 410) {
+        const code = error instanceof GatewayHttpError ? error.code : raw?.error?.errorCode ?? raw?.error?.code;
+        const failure = error instanceof GatewayHttpError ? error : new GatewayHttpError({
+          httpStatus: status, code: typeof code === 'string' && code ? code : 'DEVICE_V2_ACCESS_UNAVAILABLE',
+          message: '无法读取设备状态',
+        });
+        const pending = code === 'DEVICE_V2_MANIFEST_NOT_READY' || code === 'DEVICE_V2_STATE_NOT_READY';
+        // deny() can synchronously invalidate the page's child signal. Preserve
+        // the original HTTP failure so the page can still clear its session.
+        if (status !== 404 || !pending) cache.deny(id);
+        throw failure;
+      }
+      throw error;
+    }
+  }
+
+  private async decodeBrokerSnapshot(
+    id: string, tenant: string | undefined, manifest: DeviceV2Manifest & BrokerSnapshotResource,
+    state: BrokerSnapshotState,
+  ): Promise<DeviceV2TargetSnapshot & { stateUpdatedAt: number }> {
+    const invalid = () => new Error('DEVICE_V2_BROKER_SNAPSHOT_INVALID');
+    if (manifest?.logicalDeviceId !== id || state?.logicalDeviceId !== id
+      || typeof manifest.tenantId !== 'string' || !manifest.tenantId || state.tenantId !== manifest.tenantId
+      || (tenant !== undefined && tenant !== manifest.tenantId)
+      || !this.manifestCache.valid(manifest) || state.manifestFingerprint !== manifest.fingerprint
+      || !Number.isInteger(state.revision) || state.revision < 0 || state.revision > 0xffffffff
+      || !Number.isSafeInteger(state.updatedAt) || state.updatedAt < 0
+      || !state.values || typeof state.values !== 'object' || Array.isArray(state.values)
+      || Object.keys(state.values).length > manifest.fields.length) throw invalid();
+
+    // Recompute the canonical Manifest digest outside the account store. Only
+    // verified BBP/2 fields and decoded CBOR enter the display snapshot.
+    const verifier = new DeviceV2Store(undefined, 1, candidate => candidate === id);
+    const verified = await verifier.applyManifestPage(id, decodeCachedManifest(manifest)).catch(() => undefined);
+    if (!verified?.manifest) throw invalid();
+    const fields = new Map<string, DeviceV2ManifestField>();
+    for (const field of verified.manifest.fields) fields.set(field.key, field);
+    const values: Record<string, DeviceV2Value> = Object.create(null);
+    try {
+      for (const [key, stored] of Object.entries(state.values)) {
+        const field = fields.get(key);
+        if (!field || field.kind !== DeviceV2EndpointKind.Property || stored?.type !== field.type
+          || !(field.access & (DeviceV2EndpointAccess.Read | DeviceV2EndpointAccess.Notify))
+          || typeof stored.cbor !== 'string' || stored.cbor.length > Math.ceil(BBP2_MAX_FRAME_BYTES * 4 / 3)
+          || !/^[A-Za-z0-9_-]+$/.test(stored.cbor)) throw invalid();
+        // A valid CBOR zero is one zero byte. The credential decoder rejects it.
+        const encoded = Uint8Array.from(
+          atob(stored.cbor.replace(/-/g, '+').replace(/_/g, '/')), symbol => symbol.charCodeAt(0),
+        );
+        if (base64UrlEncode(encoded) !== stored.cbor) throw invalid();
+        values[key] = decodeEndpointValue(field, encoded);
+      }
+    } catch { throw invalid(); }
+
+    return {
+      manifest: verified.manifest, manifestAccepted: true, stateRevision: state.revision, stateFresh: true,
+      values, eventInterrupted: true, cloudReachable: null, cloudLastSeenAt: null, stateUpdatedAt: state.updatedAt,
+    };
   }
 
   async readStoredManifest(id: string): Promise<DeviceV2Manifest> {

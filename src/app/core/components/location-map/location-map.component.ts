@@ -1,7 +1,12 @@
-import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, EventEmitter, Input,
+import { AfterViewInit, ChangeDetectorRef, Component, ElementRef, EventEmitter, Inject, Input,
   NgZone, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild } from '@angular/core';
 import * as L from 'leaflet';
 import { Subscription } from 'rxjs';
+import { API } from '../../../configs/api.config';
+import { captureDeviceV2AccountContext } from '../../device-v2/account-scope';
+import { createDeviceHeatmapOverlay, HeatmapDataset, HeatmapMetric, LegacyHeatmapFactory } from '../../maps/device-heatmap';
+import { createLegacyHeatmapLayer, LEGACY_HEATMAP_FACTORY } from '../../maps/legacy-heatmap.factory';
+import { createDeviceMarkerCluster } from '../../maps/marker-cluster.factory';
 import { createManagedMapLayers } from '../../maps/managed-grid-layer';
 import { ManagedMapEnabledConfig, ManagedMapError, ManagedMapSession, managedMapError } from '../../maps/managed-map';
 import { validMapPoint, Wgs84MapPoint } from '../../maps/map-tiles';
@@ -10,6 +15,7 @@ import { DataService } from '../../services/data.service';
 import { MapTileClientService } from '../../services/map-tile-client.service';
 
 export type { Wgs84MapPoint } from '../../maps/map-tiles';
+export interface LocationMapMarker { id: string; name: string; point: Wgs84MapPoint; }
 type MapState = 'loading' | 'ready' | 'error' | 'inactive' | 'auth' | 'limit' | 'unavailable' | 'forbidden';
 
 @Component({
@@ -22,12 +28,21 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   @Input() editable = false;
   @Input() active = true;
   @Input() followPoint = true;
+  @Input() markers: readonly LocationMapMarker[] = [];
+  @Input() heatmapDataset: HeatmapDataset | null = null;
+  @Input() heatmapMetric: HeatmapMetric | null = null;
+  @Input() heatmapEnabled = false;
+  @Input() selectedMarkerId: string | null = null;
+  @Input() phonePoint: Wgs84MapPoint | null = null;
   @Output() readonly pointChange = new EventEmitter<Wgs84MapPoint>();
+  @Output() readonly markerSelect = new EventEmitter<string | null>();
   @ViewChild('mapContainer', { static: true }) private container!: ElementRef<HTMLElement>;
 
   mapState: MapState = 'loading';
   providerName = '';
+  heatmapFailed = false;
   get hasPoint(): boolean { return validMapPoint(this.point); }
+  get hasPhonePoint(): boolean { return validMapPoint(this.phonePoint); }
   get mapMessage(): string {
     switch (this.mapState) {
       case 'auth': return '请重新登录后查看地图';
@@ -46,6 +61,13 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
 
   private map: L.Map | null = null;
   private marker: L.Marker | null = null;
+  private overviewMarkers: L.Marker[] = [];
+  private readonly overviewById = new Map<string, L.Marker>();
+  private clusterGroup: ReturnType<typeof createDeviceMarkerCluster> | null = null;
+  private markerContent = '';
+  private phoneMarker: L.Marker | null = null;
+  private markerBounds = '';
+  private heatmap: ReturnType<typeof createDeviceHeatmapOverlay> | null = null;
   private layers: L.GridLayer[] = [];
   private configuration: ManagedMapEnabledConfig | null = null;
   private layerOwner: ReturnType<typeof createManagedMapLayers> | null = null;
@@ -61,8 +83,9 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   private readonly resize = () => this.initializeOrResize();
 
   constructor(private readonly client: MapTileClientService,
-    private readonly visibility: AppVisibilityService, data: DataService,
-    private readonly zone: NgZone, private readonly changeDetector: ChangeDetectorRef) {
+    private readonly visibility: AppVisibilityService, private readonly data: DataService,
+    private readonly zone: NgZone, private readonly changeDetector: ChangeDetectorRef,
+    @Inject(LEGACY_HEATMAP_FACTORY) private readonly heatmapFactory: LegacyHeatmapFactory = createLegacyHeatmapLayer) {
     this.subscriptions.add(visibility.active.subscribe(() => this.synchronizeActivity()));
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       if (this.session && !this.session.current()) this.showFailure(new ManagedMapError('unavailable'));
@@ -73,12 +96,20 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   ngOnChanges(changes: SimpleChanges): void {
     if (this.destroyed) return;
     if (!this.viewReady) { this.mapState = this.available ? 'loading' : 'inactive'; return; }
-    if (changes['active']) { this.synchronizeActivity(); return; }
+    if (changes['active']) this.synchronizeActivity();
     if (changes['point'] || changes['name'] || changes['editable'] || changes['followPoint']) {
       this.updateMarker(!!changes['followPoint']);
     }
+    if (changes['markers'] || changes['heatmapDataset'] || changes['heatmapMetric'] || changes['heatmapEnabled']) {
+      this.updateOverview();
+    }
+    if (changes['selectedMarkerId']) this.updateSelection();
+    if (changes['phonePoint']) this.updatePhonePoint(true);
   }
   ngOnDestroy(): void { this.destroyed = true; this.subscriptions.unsubscribe(); this.releaseMap(); }
+
+  /** Manual map navigation remains available after a declined phone fix. */
+  focus(): void { if (this.available) this.container.nativeElement.focus({ preventScroll: true }); }
 
   /** The sole retry entry is a deliberate user action, never an error timer. */
   refresh(): void {
@@ -172,10 +203,13 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
         layer.addTo(this.map);
       }
       this.updateMarker();
+      this.updateOverview();
+      this.updatePhonePoint(true);
     } catch { this.showFailure(new ManagedMapError('unavailable')); }
   }
 
   private readonly selectPoint = (event: L.LeafletMouseEvent): void => {
+    if (this.available && this.session?.current()) this.zone.run(() => this.markerSelect.emit(null));
     const candidate = { longitude: event.latlng.lng, latitude: event.latlng.lat };
     this.emitPoint(candidate);
   };
@@ -187,7 +221,8 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
     if (!this.map || !this.available || !this.session?.current()) return;
     if (!this.hasPoint) {
       this.marker?.off().remove(); this.marker = null;
-      this.map.fitWorld({ animate: false }); return;
+      if (!this.hasPhonePoint && !this.markers.some(marker => validMapPoint(marker.point))) this.map.fitWorld({ animate: false });
+      return;
     }
     const latlng: L.LatLngTuple = [this.point!.latitude, this.point!.longitude];
     const firstPoint = !this.marker;
@@ -207,6 +242,74 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
     if (firstPoint) this.map.setView(latlng, 15, { animate: false });
     else if (recenter || this.followPoint) this.map.panTo(latlng, { animate: false });
   }
+  private updateOverview(): void {
+    if (!this.map || !this.available || !this.session?.current()) return;
+    this.heatmapFailed = false;
+    // fitBounds/fitWorld synchronously emit moveend. Retire the previous
+    // dataset first, so it cannot redraw during refresh or source changes.
+    this.heatmap?.dispose(); this.heatmap = null;
+    const markers = this.markers.filter(marker => validMapPoint(marker.point));
+    const boundsKey = JSON.stringify(markers.map(marker => [marker.id, marker.point.latitude, marker.point.longitude]));
+    const content = JSON.stringify(markers.map(marker => [marker.id, marker.name, marker.point.latitude, marker.point.longitude]));
+    if (content !== this.markerContent) {
+      this.overviewMarkers.forEach(marker => marker.off());
+      this.clusterGroup?.clearLayers(); this.overviewById.clear(); this.overviewMarkers = [];
+      if (markers.length && !this.clusterGroup) this.clusterGroup = createDeviceMarkerCluster().addTo(this.map);
+      for (const item of markers) {
+        const marker = L.marker([item.point.latitude, item.point.longitude], { title: item.name, alt: item.name,
+          bubblingMouseEvents: false, icon: this.deviceIcon(item.id) });
+        const label = document.createElement('span'); label.textContent = item.name;
+        marker.bindTooltip(label, { direction: 'top', offset: L.point(0, -30) });
+        const generation = this.generation, session = this.session;
+        marker.on('click', () => {
+          if (!this.owns(generation, session) || !session.current() || this.overviewById.get(item.id) !== marker) return;
+          this.zone.run(() => this.markerSelect.emit(item.id));
+        });
+        this.overviewById.set(item.id, marker); this.overviewMarkers.push(marker);
+      }
+      this.clusterGroup?.addLayers(this.overviewMarkers);
+      this.markerContent = content;
+    }
+    if (!this.hasPoint && !this.hasPhonePoint && boundsKey !== this.markerBounds) {
+      if (markers.length) this.map.fitBounds(L.latLngBounds(markers.map(marker =>
+        [marker.point.latitude, marker.point.longitude] as L.LatLngTuple)), { animate: false, padding: [36, 36], maxZoom: 13 });
+      else this.map.fitWorld({ animate: false });
+    }
+    this.markerBounds = boundsKey;
+    if (this.heatmapEnabled && this.heatmapDataset && this.heatmapMetric) {
+      if (!this.heatmap) {
+        const generation = this.generation, session = this.session;
+        try {
+          this.heatmap = createDeviceHeatmapOverlay(this.map, this.heatmapFactory,
+            captureDeviceV2AccountContext(this.data, API.BASE_URL), () => this.sessionCurrent(generation, session));
+        } catch { this.heatmapFailed = true; return; }
+      }
+      try { this.heatmap.update(this.heatmapDataset, this.heatmapMetric); }
+      catch { this.heatmap.dispose(); this.heatmap = null; this.heatmapFailed = true; }
+    }
+    this.updateSelection();
+  }
+  private deviceIcon(id: string): L.DivIcon {
+    return L.divIcon({ className: `blinker-location-pin${id === this.selectedMarkerId ? ' is-selected' : ''}`,
+      html: '<span></span>', iconSize: [30, 38], iconAnchor: [15, 36] });
+  }
+  private updateSelection(): void {
+    for (const [id, marker] of this.overviewById) {
+      const selected = id === this.selectedMarkerId;
+      const element = marker.getElement();
+      if (!!element?.classList.contains('is-selected') !== selected) marker.setIcon(this.deviceIcon(id));
+      marker.getElement()?.setAttribute('aria-pressed', String(selected));
+    }
+  }
+  private updatePhonePoint(recenter: boolean): void {
+    if (!this.map || !this.available || !this.session?.current()) return;
+    if (!this.hasPhonePoint) { this.phoneMarker?.remove(); this.phoneMarker = null; return; }
+    const point: L.LatLngTuple = [this.phonePoint!.latitude, this.phonePoint!.longitude];
+    if (!this.phoneMarker) this.phoneMarker = L.marker(point, { interactive: false, keyboard: false,
+      icon: L.divIcon({ className: 'blinker-phone-pin', html: '<span></span>', iconSize: [24, 24], iconAnchor: [12, 12] }) }).addTo(this.map);
+    else this.phoneMarker.setLatLng(point);
+    if (recenter) this.map.setView(point, 15, { animate: false });
+  }
   private setState(state: MapState): void {
     if (this.destroyed) return;
     if (state !== 'loading' && this.timer !== null) { clearTimeout(this.timer); this.timer = null; }
@@ -221,6 +324,12 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
     this.resizeObserver?.disconnect(); this.resizeObserver = null;
     window.removeEventListener('resize', this.resize);
     this.layers.forEach(layer => layer.off()); this.layers = [];
+    this.heatmapFailed = false;
+    this.heatmap?.dispose(); this.heatmap = null;
+    this.overviewMarkers.forEach(marker => marker.off().remove()); this.overviewMarkers = []; this.markerBounds = '';
+    this.overviewById.clear(); this.markerContent = '';
+    this.clusterGroup?.clearLayers().remove(); this.clusterGroup = null;
+    this.phoneMarker?.remove(); this.phoneMarker = null;
     this.marker?.off(); this.marker = null;
     this.map?.off().remove(); this.map = null;
     this.configuration = null;

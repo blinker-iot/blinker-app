@@ -29,6 +29,7 @@ import {
 import { AppVisibilityService } from '../services/app-visibility.service';
 import { DeviceV2ManifestCache } from '../services/device-v2-manifest-cache.service';
 import { DataService } from '../services/data.service';
+import { GatewayHttpError } from '../model/response.model';
 import { NetworkService } from '../services/network.service';
 import { DeviceV2LanService } from '../services/device-v2-lan.service';
 import { API } from '../../configs/api.config';
@@ -98,6 +99,8 @@ export interface DeviceUiSnapshot {
   manifestAccepted: boolean;
   stateRevision: number | null;
   stateFresh: boolean;
+  /** Timestamp of the stored Broker state. It does not indicate live reachability. */
+  stateUpdatedAt?: number;
 
   endpoints: DeviceUiEndpoint[];
 }
@@ -941,6 +944,17 @@ export class DeviceUiPort {
     if (scope !== this.manifestCache?.scope?.(logicalDeviceId)
       || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return undefined;
     return this.cachedSnapshot(logicalDeviceId, this.manifestCache?.load?.(logicalDeviceId) ?? manifest);
+  }
+
+  async readBrokerSnapshot(logicalDeviceId: string, signal: AbortSignal): Promise<DeviceUiSnapshot> {
+    const scope = this.manifestCache?.scope(logicalDeviceId);
+    const snapshot = await this.deviceV2.readBrokerSnapshot(logicalDeviceId, signal);
+    signal.throwIfAborted();
+    if (scope !== this.manifestCache?.scope(logicalDeviceId)
+      || this.manifestCache?.canDisplay(logicalDeviceId) === false) {
+      throw new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: '设备访问状态已变化' });
+    }
+    return { ...this.mapSnapshot(snapshot), stateUpdatedAt: snapshot.stateUpdatedAt };
   }
 
   watchState(logicalDeviceId: string): Observable<DeviceUiSnapshot> {

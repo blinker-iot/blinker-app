@@ -73,6 +73,7 @@ export const API = {
     TASKS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:execute',
     TASK_BOOTSTRAP_STATUS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:admin-ble-bootstrap-status',
     MANIFEST: (id: string) => deviceKeyV2Url(id) + '/manifest',
+    STATE: (id: string) => deviceKeyV2Url(id) + '/state',
     CONSOLE: (id: string) => deviceKeyV2Url(id) + "/console",
     CONSOLE_LINK: (id: string) => deviceKeyV2Url(id) + "/console-link",
     DIRECT_ADMIN: (logicalDeviceId: string) =>
@@ -258,6 +259,7 @@ function isDeviceKeyManagementUrl(url: string): boolean {
       return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');
     }
     return parts[1] === 'manifest'
+      || (parts[1] === 'state' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))
       || parts[1] === 'device-key:reveal'
       || parts[1] === 'tasks:execute'
       || parts[1] === 'tasks:admin-ble-digest'
