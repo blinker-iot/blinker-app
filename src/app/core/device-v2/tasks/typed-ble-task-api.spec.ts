@@ -3,10 +3,13 @@ import {afterEach,describe,it,expect,vi} from 'vitest';
 import {Injector,runInInjectionContext,inject} from '@angular/core';
 import {HttpBackend,HttpClient,HttpRequest,HttpResponse,HttpErrorResponse,HttpHeaders} from '@angular/common/http';
 import {Observable,Subject,BehaviorSubject} from 'rxjs';
+import {BleClient,BluetoothLe} from '@capacitor-community/bluetooth-le';
+import {WebPlugin} from '@capacitor/core';
 import {webcrypto,generateKeyPairSync,verify as verifySignature,createHmac,randomUUID} from 'node:crypto';
-import {createRequire,registerHooks} from 'node:module';
-import {pathToFileURL} from 'node:url';
-import {runInThisContext} from 'node:vm';
+import {createRequire} from 'node:module';
+import {readFileSync} from 'node:fs';
+import {dirname,relative,isAbsolute,resolve} from 'node:path';
+import {createContext,runInContext} from 'node:vm';
 import {API} from '../../../configs/api.config';
 import {environment} from '../../../../environments/environment';
 import {ServerInterceptor,GATEWAY_NO_AUTH_REPLAY} from '../../injectable/server.interceptor';
@@ -33,35 +36,58 @@ import {encodeTaskCatalogCandidate} from './catalog-candidate';
 import {createControlledIntentDatabase} from './task-carrier-journal.spec';
 import {deviceV2AccountStoragePrefix} from '../account-scope';
 import type {DigestRequest} from '../ble-direct/admin-task-digest-contract';
-vi.mock('../../services/data.service',()=>({DataService:class{}}));
-vi.mock('../../services/device-v2-manifest-cache.service',()=>({DeviceV2ManifestCache:class{}}));
-vi.mock('../../services/app-visibility.service',()=>({AppVisibilityService:class{}}));
-vi.mock('@ionic/angular/standalone',()=>({NavController:class{}}));
-const nativePortBinding=vi.hoisted(()=>({current:undefined as any}));
-vi.mock('@capacitor-community/bluetooth-le',()=>{
+const nativePortBinding={current:undefined as any};
+async function bindControlledNativePort(){
  const method=(group:string,name:string)=>(...args:any[])=>{
   const target=nativePortBinding.current?.[group];
   if(!target||typeof target[name]!=='function')return Promise.reject(Error('CONTROLLED_NATIVE_PORT_ABSENT'));
   return target[name](...args);
  };
- return {ScanMode:{SCAN_MODE_LOW_LATENCY:2},
-  BleClient:Object.fromEntries(['initialize','isEnabled','startEnabledNotifications','stopEnabledNotifications','addListener',
+ for(const name of ['initialize','isEnabled','startEnabledNotifications','stopEnabledNotifications',
    'requestLEScan','stopLEScan','connect','getServices','discoverServices','startNotifications','stopNotifications',
-   'write','writeWithoutResponse','disconnect'].map(name=>[name,method('BleClient',name)])),
-  BluetoothLe:Object.fromEntries(['getMtu','requestConnectionPriority'].map(name=>[name,method('BluetoothLe',name)]))};
-});
+   'write','writeWithoutResponse','disconnect'])vi.spyOn(BleClient as any,name).mockImplementation(method('BleClient',name));
+ // The installed CJS package bundles a private copy of its Web subclass, so
+ // spying on a separately imported ESM subclass cannot bind this actual proxy.
+ // Its public unavailable() response identifies the leaf implementation before
+ // any native owner exists. No App/session/store object is read or replaced.
+ let implementation:any;
+ const unavailable=(WebPlugin.prototype as any).unavailable;
+ const capture=vi.spyOn(WebPlugin.prototype as any,'unavailable').mockImplementation(function(this:any,...args:any[]){
+  if(args[0]==='getMtu is not available on web.')implementation=this;
+  return unavailable.apply(this,args);
+ });
+ try{await expect(BluetoothLe.getMtu({deviceId:'unowned-test-plugin'})).rejects.toThrow('getMtu is not available on web.');}
+ finally{capture.mockRestore();}
+ if(!implementation)throw Error('CONTROLLED_NATIVE_IMPLEMENTATION_ABSENT');
+ for(const name of ['getMtu','requestConnectionPriority'])vi.spyOn(implementation,name).mockImplementation(method('BluetoothLe',name));
+}
 
-const I='C:/Users/Administrator/Desktop/server/12.DeviceV2/worktrees/devicev2-admin-ble-digest-issuer-20261205';
+// ng test runs from the App checkout; the reviewed service checkout is its sibling.
+const I=resolve(process.cwd(),'../aily-blinker-services');
 const requireSource=createRequire(import.meta.url);
-// Exact real public source alias for I's workspace package, never a business mock.
-const hook=registerHooks({resolve(id,context,next){return id==='@aily-iot/device-v2-protocol'
- ?{url:pathToFileURL(I+'/packages/device-v2-protocol/src/index.js').href,shortCircuit:true}:next(id,context);}});
-const protocol=requireSource(I+'/packages/device-v2-protocol/src/index.js');
-const digestContract=requireSource(I+'/services/gateway/src/device-v2/admin-ble-digest-http-contract.js');
-const {createTypedTaskGrantSigner}=requireSource(I+'/services/gateway/src/device-v2/typed-task-grant-signer.js');hook.deregister();
-const hostJson=runInThisContext('JSON');
-const HostBytes=runInThisContext('Uint8Array') as Uint8ArrayConstructor;
-const bytes=(n:number,v=1)=>new HostBytes(n).fill(v),text=(s:string)=>new TextEncoder().encode(s),nil=Uint8Array.of(0xf6),bool=(v:boolean)=>Uint8Array.of(v?0xf5:0xf4);
+// Load unchanged public CJS source in one server realm. JSDOM replaces global
+// Uint8Array; normal Node Buffer must retain its native constructor relationship.
+// JSON.parse below creates server-owned DTOs, as a real HTTP receiver does.
+const HostBytes=Object.getPrototypeOf(Buffer.prototype).constructor as Uint8ArrayConstructor;
+const serverRealm=createContext({Buffer,Uint8Array:HostBytes,TextEncoder,TextDecoder});
+const serverModules=new Map<string,{exports:any}>();
+function loadServerSource(id:string,from=I+'/package.json'):any {
+ if(id.startsWith('node:'))return requireSource(id);
+ const filename=requireSource.resolve(id==='@aily-iot/device-v2-protocol'?I+'/packages/device-v2-protocol/src/index.js'
+  :id.startsWith('.')?resolve(dirname(from),id):id);
+ const within=relative(I,filename);if(isAbsolute(within)||within==='..'||within.startsWith('..\\')||within.startsWith('../'))throw Error('SERVER_SOURCE_OUTSIDE_FIXTURE');
+ const cached=serverModules.get(filename);if(cached)return cached.exports;
+ const module={exports:{}};serverModules.set(filename,module);
+ const source=readFileSync(filename,'utf8');
+ const factory=runInContext('(function(exports,require,module,__filename,__dirname){\n'+source+'\n})',serverRealm,{filename});
+ factory(module.exports,(child:string)=>loadServerSource(child,filename),module,filename,dirname(filename));
+ return module.exports;
+}
+const protocol=loadServerSource(I+'/packages/device-v2-protocol/src/index.js');
+const digestContract=loadServerSource(I+'/services/gateway/src/device-v2/admin-ble-digest-http-contract.js');
+const {createTypedTaskGrantSigner}=loadServerSource(I+'/services/gateway/src/device-v2/typed-task-grant-signer.js');
+const hostJson=runInContext('JSON',serverRealm),HostObject=runInContext('Object',serverRealm);
+const bytes=(n:number,v=1)=>new Uint8Array(n).fill(v),text=(s:string)=>new TextEncoder().encode(s),nil=Uint8Array.of(0xf6),bool=(v:boolean)=>Uint8Array.of(v?0xf5:0xf4);
 export const SYNTHETIC_BLE_TASK_ID='device_11111111-1111-4111-8111-111111111111';
 function nonce(prefix:Uint8Array,seq:number){const out=new Uint8Array(12);out.set(prefix);new DataView(out.buffer).setUint32(8,seq);return out;}
 function header(length:number,seq:number){const out=new Uint8Array(8);out.set([0xd3,0x10]);new DataView(out.buffer).setUint16(2,length);new DataView(out.buffer).setUint32(4,seq);return out;}
@@ -91,7 +117,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const normalNative=options.normalNativeAcquisition===true,previousNativePort=nativePortBinding.current;
  const binding=options.syntheticBinding,deviceId=binding?.deviceId??SYNTHETIC_BLE_TASK_ID,crypto=new BleDirectCrypto(webcrypto as unknown as Crypto),pair=options.syntheticKeys??{
   adminSecret:bytes(32,6),deviceKey:bytes(32,11),...generateKeyPairSync('ec',{namedCurve:'prime256v1'})};
- const instance=binding?.deviceInstanceId.slice()??bytes(16,2),root=binding?.rootDigest.slice()??bytes(32,4),controllerId=binding?.controllerId.slice()??bytes(16,5),locator=new HostBytes(protocol.deriveDeviceKeyLocator(pair.deviceKey));
+ const instance=binding?.deviceInstanceId.slice()??bytes(16,2),root=binding?.rootDigest.slice()??bytes(32,4),controllerId=binding?.controllerId.slice()??bytes(16,5),locator=new HostBytes(protocol.deriveDeviceKeyLocator(new HostBytes(pair.deviceKey)));
  let scope=binding?.taskScope?.slice()??bytes(16,3);
  const cold=binding?.taskScope===null,accessEpoch=binding?.accessEpoch??1,credentialVersion=binding?.credentialVersion??1,permissions=binding?.permissions??15;
  // External real issuer owns signing; do not request or construct its private key.
@@ -154,7 +180,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
      const c=protocol.decodeTaskManagementChallenge(new HostBytes(base64UrlDecode(input.exactChallenge)));
      expect(base64UrlEncode(c.requestId)).toBe(row.requestId);expect(base64UrlEncode(c.deviceInstanceId)).toBe(input.peer.deviceInstanceId);
      if(row.operationClass>2)expect(base64UrlEncode(c.operationDigest)).toBe(row.operationDigest);
-     row.challenge=c;const HostObject=runInThisContext('Object'),signingInput=HostObject.assign(new HostObject(),{deviceInstanceId:c.deviceInstanceId,taskScope:c.taskScope,nonce:c.nonce,requestId:c.requestId,operationDigest:c.operationDigest,operationClass:row.operationClass,replayFloor:0});const signed=signer!.sign(signingInput);row.state='ISSUED';
+     row.challenge=c;const signingInput=HostObject.assign(new HostObject(),{deviceInstanceId:c.deviceInstanceId,taskScope:c.taskScope,nonce:c.nonce,requestId:c.requestId,operationDigest:c.operationDigest,operationClass:row.operationClass,replayFloor:0});const signed=signer!.sign(signingInput);row.state='ISSUED';
      result={...common,attemptId:row.attemptId,exactGrant:base64UrlEncode(signed.encodedGrant)};
     }else if(input.action==='complete'){
      const proof=protocol.decodeAdminBleTaskDeviceProof(new HostBytes(base64UrlDecode(input.deviceProof)));
@@ -174,11 +200,16 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const http=new HttpClient({handle:(request:HttpRequest<any>)=>interceptor.intercept(request,backend)});
  let nativePort:ReturnType<typeof createNormalBleNativePort>|undefined;
  if(normalNative){
+  await bindControlledNativePort();
   const locator=await deriveBlePresenceLocator(presenceKey,{deviceInstanceId:instance,accessEpoch,presenceKeyVersion:1},bytes(4,19),crypto);
   const advertisement=Uint8Array.of(1,BleApplicationMode.Direct,3,0x51,0,...locator);
-  nativePort=createNormalBleNativePort({advertisement:{device:{deviceId:'normal-native-'+randomUUID()},rssi:-35,
+  const physicalId='normal-native-'+randomUUID();
+  nativePort=createNormalBleNativePort({advertisement:{device:{deviceId:physicalId},rssi:-35,
    serviceData:{[BLINKER_BLE_SERVICE_UUID]:new DataView(advertisement.buffer)}} as any,createPeripheral,mtu:options.mtu??23});
   nativePortBinding.current=nativePort;
+  // Resolve the test-only lazy JS plugin before the real 250ms native-fact
+  // probe. It has no owner yet: no scan, connection, auth or task is prepared.
+  await expect(BluetoothLe.getMtu({deviceId:physicalId})).rejects.toThrow('NATIVE_PORT_NOT_READY');
  }
  const injector=Injector.create({providers:[{provide:HttpClient,useValue:http},{provide:DataService,useValue:data},{provide:DeviceV2ManifestCache,useValue:manifests},
   {provide:AppVisibilityService,useValue:visibility},{provide:TASK_BLE_CARRIER_PROFILE,useValue:profile},{provide:ADMITTED_ADMIN_BLE_TYPED_TASKS,useFactory:admittedTypedBleTasksFactory},
@@ -228,8 +259,8 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
     }
     expect(decoded.kind).toBe(Kind.TaskManagement);const r=new CborReader(decoded.body);expect(r.readArraySize(3)).toBe(3);expect(r.readUnsigned()).toBe(1);const op=r.readUnsigned(),body=r.readBytes(197);r.finish();
     if(op!==3){let tag:number,digest:Uint8Array,req:any;
-     if(op===1){req=protocol.decodeTaskMutationPrepare(new HostBytes(body));tag=3+req.kind;digest=new HostBytes(protocol.taskMutationPrepareDigest(req,root));}
-     else if(op===2){expect(body.length).toBeLessThanOrEqual(59);req=protocol.decodeTaskReadPrepare(new HostBytes(body));tag=req.snapshotId!==undefined?12:req.catalogFingerprint!==undefined?(req.index===0xffffffff?10:11):req.index===0xffffffff?8:9;digest=new HostBytes(protocol.taskReadPrepareDigest(req,root));}
+     if(op===1){req=protocol.decodeTaskMutationPrepare(new HostBytes(body));tag=3+req.kind;digest=new HostBytes(protocol.taskMutationPrepareDigest(req,new HostBytes(root)));}
+     else if(op===2){expect(body.length).toBeLessThanOrEqual(59);req=protocol.decodeTaskReadPrepare(new HostBytes(body));tag=req.snapshotId!==undefined?12:req.catalogFingerprint!==undefined?(req.index===0xffffffff?10:11):req.index===0xffffffff?8:9;digest=new HostBytes(protocol.taskReadPrepareDigest(req,new HostBytes(root)));}
      else{req=protocol.decodeTaskAuthorityChange(new HostBytes(body));tag=req.previousRoot.length?2:1;digest=new HostBytes(protocol.taskAuthorityChangeDigest(req));
       if(tag===1&&physicalState!=='Empty'||tag===2&&physicalState!=='Bound'){
        trace.ble.push({op,tag,sequence:decoded.sequence,requestId:base64UrlEncode(req.requestId)});
@@ -244,7 +275,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
       trace.ble.push({op,tag,sequence:decoded.sequence,requestId:base64UrlEncode(req.requestId)});
       await send(Kind.TaskManagement,decoded.sequence,a([u(1),u(6),b(a([u(op),u(2)]))]));return;
      }
-     currentChallenge={deviceInstanceId:instance,taskScope:proposedScope,rootDigest:op===0?req.currentRoot:root,nonce:bytes(16,++serial),requestId:req.requestId,operationDigest:digest};prepared={tag,req,challenge:currentChallenge};
+     currentChallenge={deviceInstanceId:new HostBytes(instance),taskScope:new HostBytes(proposedScope),rootDigest:new HostBytes(op===0?req.currentRoot:root),nonce:new HostBytes(bytes(16,++serial)),requestId:req.requestId,operationDigest:digest};prepared={tag,req,challenge:currentChallenge};
      trace.ble.push({op,tag,sequence:decoded.sequence,requestId:base64UrlEncode(req.requestId)});
      await send(Kind.TaskManagement,decoded.sequence,a([u(1),u(4),b(protocol.encodeTaskManagementChallenge(currentChallenge))]));return;
     }
