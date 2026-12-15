@@ -19,6 +19,9 @@
       inset: auto;
       width: 100%;
       height: auto;
+      // WebView 80 ignores the logical shorthand and keeps Ionic's 90px inset.
+      padding-left: 8px;
+      padding-right: 8px;
       padding-inline: 8px;
       text-align: center;
 

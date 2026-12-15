@@ -7,7 +7,7 @@ import { decodeLocalAccessGrant, localAccessNoisePrologue } from '../../protocol
 import { BleDirectCrypto, NoiseNnInitiator, NoisePattern } from '../ble-direct/crypto';
 import { encodeLocalSecureRecord, LocalSecureRecordType } from '../ble-direct/wire';
 
-const golden = Object.fromEntries(readFileSync(path.resolve(process.cwd(),
+const golden = Object.fromEntries(readFileSync(process.env['BLINKER_LOCAL_ACCESS_GOLDEN'] || path.resolve(process.cwd(),
   '../blinker-library/tests/golden/local_access_golden_vectors.properties'), 'utf8')
   .split(/\r?\n/).filter(line => line && !line.startsWith('#')).map(line => line.split('=')));
 const bytes = (name: string) => Uint8Array.from(Buffer.from(golden[name]!, 'hex'));

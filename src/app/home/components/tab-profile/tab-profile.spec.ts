@@ -1,9 +1,11 @@
-import { BehaviorSubject } from 'rxjs';
+import { NavigationEnd } from '@angular/router';
+import { BehaviorSubject, Observable, of, Subject, throwError } from 'rxjs';
 import { TabProfileComponent } from './tab-profile';
 
 describe('profile account refresh', () => {
   function harness() {
-    const data = { auth: { uuid: 'user-a' } as unknown, sessionEpoch: 1,
+    const data = { auth: { uuid: 'user-a', accessToken: 'test-access' } as { uuid: string; accessToken: string } | null,
+      authDataChanged: new Subject<void>(), sessionEpoch: 1,
       user: { id: 'user-a', username: 'User', avatar: '', phone: '', subscriptionPlan: {
         name: 'pro', display_name: 'Pro',
       }, entitlements: { 'iot.devices': 3 } },
@@ -16,16 +18,20 @@ describe('profile account refresh', () => {
     const update = { currentVersion: undefined as string | undefined };
     const auth = { logout: vi.fn() };
     const navigation = { navigateForward: vi.fn() };
+    const sharingService = { getOwnedSharedDeviceCount: vi.fn<() => Observable<number>>(() => of(0)) };
+    const router = { url: '/home/device', events: new Subject<NavigationEnd>() };
     const component = new TabProfileComponent(data as any, update as any, auth as any,
       { instant: (key: string, params?: unknown) => `${key}:${JSON.stringify(params)}` } as any,
-      navigation as any, messages as any, users as any);
-    return { data, users, component, messages, update, auth, navigation };
+      navigation as any, messages as any, users as any, sharingService as any, router as any,
+      { active: new BehaviorSubject(true) } as any);
+    return { data, users, component, messages, update, auth, navigation, sharingService, router };
   }
 
   it('does not add a new auto-refresh or polling chain on initialization', () => {
     const h = harness(); h.component.ngOnInit();
     expect(h.messages.init).toHaveBeenCalledOnce();
     expect(h.users.getAllInfo).not.toHaveBeenCalled();
+    expect(h.sharingService.getOwnedSharedDeviceCount).not.toHaveBeenCalled();
     expect(h.component.deviceQuotaLabel).toBe('PROFILE.DEVICE_QUOTA_COUNT:{"used":1,"limit":3}');
   });
 
@@ -72,6 +78,57 @@ describe('profile account refresh', () => {
     h.configLoadError.next(null); h.data.deviceLoadError.next(new Error('device-read-failed'));
     expect(h.sharing()?.value).toBeUndefined();
     expect(h.users.getAllInfo).not.toHaveBeenCalled();
+  });
+
+  it('loads after auth restoration and fences late responses across account changes without reloading on token rotation', () => {
+    const h = sharingFixture();
+    const previous = new Subject<number>();
+    const current = new Subject<number>();
+    h.sharingService.getOwnedSharedDeviceCount.mockReturnValueOnce(previous).mockReturnValueOnce(current);
+    h.router.url = '/home/profile';
+    h.data.auth = null;
+    h.component.ngOnInit();
+    expect(h.sharingService.getOwnedSharedDeviceCount).not.toHaveBeenCalled();
+
+    h.data.auth = { uuid: 'user-a', accessToken: 'test-restored' };
+    h.data.sessionEpoch++;
+    h.data.authDataChanged.next();
+    expect(h.sharingService.getOwnedSharedDeviceCount).toHaveBeenCalledTimes(1);
+    h.data.auth = { uuid: 'user-a', accessToken: 'test-rotated' };
+    h.data.authDataChanged.next();
+    expect(h.sharingService.getOwnedSharedDeviceCount).toHaveBeenCalledTimes(1);
+
+    h.data.auth = { uuid: 'user-b', accessToken: 'test-new-account' };
+    h.data.sessionEpoch++;
+    h.data.authDataChanged.next();
+    expect(h.sharingService.getOwnedSharedDeviceCount).toHaveBeenCalledTimes(2);
+    current.next(2);
+    previous.next(1);
+    expect(h.sharing()?.description).toBe('PROFILE.OWNED_SHARED_DEVICE_COUNT:{"count":2}');
+
+    h.data.auth = null;
+    h.data.sessionEpoch++;
+    h.data.authDataChanged.next();
+    current.next(3);
+    expect(h.sharing()?.description).toBeUndefined();
+    h.component.ngOnDestroy();
+  });
+
+  it('hides an unavailable owner count independently and recovers through explicit refresh', async () => {
+    const h = sharingFixture();
+    h.router.url = '/home/profile';
+    h.sharingService.getOwnedSharedDeviceCount.mockReturnValueOnce(of(2))
+      .mockReturnValueOnce(throwError(() => ({ status: 404 })));
+    h.component.ngOnInit();
+    expect(h.sharing()?.description).toBe('PROFILE.OWNED_SHARED_DEVICE_COUNT:{"count":2}');
+
+    await h.component.refreshAccount();
+    expect(h.sharing()?.description).toBeUndefined();
+    expect(h.sharing()?.value).toBe('PROFILE.RECEIVED_DEVICE_COUNT:{"count":0}');
+    expect(h.component.showAccountRefreshFailure).toBe(false);
+    await h.component.refreshAccount();
+    expect(h.sharing()?.description).toBe('PROFILE.OWNED_SHARED_DEVICE_COUNT:{"count":0}');
+    h.component.ngOnDestroy();
   });
 
   it('coalesces repeated refresh clicks and preserves the account data on failure', async () => {

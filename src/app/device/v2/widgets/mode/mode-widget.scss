@@ -3,6 +3,30 @@
 
 @include c.base;
 
+.mode-dropdown {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+
+  select {
+    width: 100%;
+    min-width: 0;
+    min-height: 48px;
+    padding: 8px 12px;
+    border: 1px solid var(--ui-faint);
+    border-radius: 8px;
+    background: var(--ui-well);
+    color: var(--ui-ink);
+    font: inherit;
+    font-size: 16px;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    &:disabled { opacity: 0.5; cursor: default; }
+    option { background: var(--ui-card); color: var(--ui-ink); }
+  }
+}
+
 .modes {
   flex: 1;
   min-width: 0;

@@ -98,6 +98,7 @@ export const API = {
     PREVIEW_SHARE: API_V2_URL + '/share-invitations:preview',
     DECLINE_SHARE: API_V2_URL + '/share-invitations:decline',
     INVITATION_INBOX: API_V2_URL + '/share-invitations/received',
+    SHARE_SUMMARY: API_V2_URL + '/shares/summary',
     RECEIVED_SHARES: API_V2_URL + '/shares/received',
     RECEIVED_SHARE: (logicalDeviceId: string) =>
       API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId),
@@ -184,6 +185,7 @@ export function isGatewayUrl(url: string): boolean {
     || url === API.DEVICE_V2.PREVIEW_SHARE
     || url === API.DEVICE_V2.DECLINE_SHARE
     || url === API.DEVICE_V2.INVITATION_INBOX
+    || url === API.DEVICE_V2.SHARE_SUMMARY
     || url === API.DEVICE_V2.RECEIVED_SHARES
     || url.startsWith(API.DEVICE_V2.RECEIVED_SHARES + '/')
     || url === API.DEVICE_V2.BLE_ENROLLMENT_INTENTS

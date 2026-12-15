@@ -1,12 +1,21 @@
 import {
   ChangeDetectionStrategy,
   Component,
+  OnDestroy,
   OnInit,
+  signal,
 } from '@angular/core';
 
+import { NavigationEnd, Router } from '@angular/router';
 import { IonicModule, NavController } from '@ionic/angular';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
+import {
+  catchError, combineLatest, distinctUntilChanged, EMPTY, filter, map,
+  startWith, Subject, Subscription, switchMap,
+} from 'rxjs';
+import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
+import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
 import { UpdateService } from '../../../core/services/update.service';
 import { AuthService } from '../../../core/services/auth.service';
 import { UserService } from '../../../core/services/user.service';
@@ -32,15 +41,20 @@ import { profileReceivedDeviceCount } from './profile-sharing';
     MenuListComponent,
   ],
 })
-export class TabProfileComponent implements OnInit {
+export class TabProfileComponent implements OnInit, OnDestroy {
   readonly messagesAvailable = environment.deployment.messages;
   refreshingAccount = false;
   private failedAccountEpoch: number | null = null;
+  private readonly ownedSharedDeviceCount = signal<number | null>(null);
+  private readonly sharingRefresh = new Subject<void>();
+  private sharingSummarySubscription?: Subscription;
+
   get menuGroups() {
     return createProfileMenuGroups(
       {
         roomNum: this.roomNum,
         receivedDeviceNum: this.receivedDeviceNum,
+        ownedSharedDeviceCount: this.ownedSharedDeviceCount(),
       },
       (key, params) => this.translate.instant(key, params)
     );
@@ -130,10 +144,49 @@ export class TabProfileComponent implements OnInit {
     private navController: NavController,
     private messageService: MessageService,
     private userService: UserService,
+    private sharing: DeviceV2SharingService,
+    private router: Router,
+    private visibility: AppVisibilityService,
   ) {}
 
   ngOnInit(): void {
     void this.messageService.init().catch(() => undefined);
+
+    // Returning from a root-level page can reuse this nested Ionic tab without
+    // entering its own outlet again. The final router URL covers both paths.
+    const profileRoute = this.router.events.pipe(
+      filter((event): event is NavigationEnd => event instanceof NavigationEnd),
+      map(event => event.urlAfterRedirects),
+      startWith(this.router.url),
+      map(url => url.split(/[?#]/, 1)[0] === '/home/profile'),
+    );
+    const profileVisible = combineLatest([profileRoute, this.visibility.active]).pipe(
+      map(([onProfile, foreground]) => onProfile && foreground),
+      distinctUntilChanged(),
+    );
+    const account = this.dataService.authDataChanged.pipe(
+      startWith(undefined),
+      map(() => ({
+        epoch: this.dataService.sessionEpoch,
+        uuid: this.dataService.auth?.uuid,
+        authenticated: !!this.dataService.auth?.accessToken,
+      })),
+      distinctUntilChanged((a, b) => a.epoch === b.epoch
+        && a.uuid === b.uuid && a.authenticated === b.authenticated),
+    );
+    this.sharingSummarySubscription = combineLatest([
+      profileVisible, account, this.sharingRefresh.pipe(startWith(undefined)),
+    ]).pipe(
+      switchMap(([visible, session]) => {
+        this.ownedSharedDeviceCount.set(null);
+        if (!visible || !session.authenticated) return EMPTY;
+        return this.sharing.getOwnedSharedDeviceCount().pipe(catchError(() => EMPTY));
+      }),
+    ).subscribe(count => this.ownedSharedDeviceCount.set(count));
+  }
+
+  ngOnDestroy(): void {
+    this.sharingSummarySubscription?.unsubscribe();
   }
 
   async refreshAccount(): Promise<void> {
@@ -141,6 +194,7 @@ export class TabProfileComponent implements OnInit {
     this.refreshingAccount = true;
     this.failedAccountEpoch = null;
     const epoch = this.dataService.sessionEpoch;
+    this.sharingRefresh.next();
     try {
       const loaded = await this.userService.getAllInfo();
       if (epoch === this.dataService.sessionEpoch && !loaded) this.failedAccountEpoch = epoch;

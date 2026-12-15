@@ -35,6 +35,27 @@ async function settled(page: DeviceStoragePage) { await vi.waitFor(() => expect(
 
 describe('State history page existing account/read lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
+  it('waits for secure account restoration and the device catalog before a cold deep-link query', async () => {
+    const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
+    Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
+    f.page.ionViewWillEnter();
+    expect(f.history.read).not.toHaveBeenCalled(); expect(f.page.state().error).toBe('');
+    f.data.auth = { uuid: 'owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next(); auth.next(true);
+    expect(f.history.read).not.toHaveBeenCalled();
+    init.next(true); await vi.waitFor(() => expect(f.page.state().ready).toBe(true));
+    expect(f.history.read).toHaveBeenCalledTimes(1); f.page.ngOnDestroy();
+  });
+  it.each(['leave', 'destroy', 'account'])('does not query a late bootstrap after %s', async reason => {
+    const f = setup(), auth = new BehaviorSubject(true), init = new BehaviorSubject(false);
+    Object.assign(f.data, { authRestoreCompleted: auth, initCompleted: init });
+    f.page.ionViewWillEnter();
+    if (reason === 'leave') f.page.ionViewWillLeave();
+    if (reason === 'destroy') f.page.ngOnDestroy();
+    if (reason === 'account') { f.data.auth.uuid = 'other'; f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    init.next(true); await Promise.resolve(); await Promise.resolve();
+    expect(f.history.read).not.toHaveBeenCalled(); expect(f.page.state().ready).toBe(false);
+    if (reason !== 'destroy') f.page.ngOnDestroy();
+  });
   it('opens the existing storage route with only one 24h server range read, preserving compatible names and baseline semantics', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(now);
     const f = setup(); f.page.ionViewWillEnter(); await settled(f.page);

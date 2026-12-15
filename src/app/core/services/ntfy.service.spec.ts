@@ -151,6 +151,7 @@ describe('NtfyService backend installation', () => {
     await service.init();
     await expect(service.ensureInstallation()).resolves.toBe(false);
     await expect(service.revoke()).resolves.toBe(true);
+    await expect(service.revokeForLogout()).resolves.toBe(true);
     expect(Ntfy.stop).toHaveBeenCalledTimes(1);
     for (const fn of [SecureStorage.get, SecureStorage.set, SecureStorage.remove,
       Ntfy.addListener, Ntfy.getNotificationPermission, Ntfy.requestNotificationPermission,
@@ -701,6 +702,101 @@ describe('NtfyService backend installation', () => {
       await expect(result).resolves.toBe(false);
     }
     expect(Ntfy.start).not.toHaveBeenCalled();
+  });
+
+  it('coalesces logout, stops local delivery and acknowledges a prompt remote revocation', async () => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
+    const result = service.revokeForLogout();
+    expect(service.revokeForLogout()).toBe(result);
+    await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'));
+    expect(request.request.method).toBe('DELETE');
+    expect(Ntfy.stop).toHaveBeenCalled(); expect(Ntfy.clearMessages).toHaveBeenCalled();
+    await expect(service.ensureInstallation()).resolves.toBe(false);
+    const ids: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    (service as any).handleMessage(message('old', { sequence_id: 'message-old' }));
+    expect(ids).toEqual([]);
+    request.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    await expect(result).resolves.toBe(true);
+    expect(SecureStorage.remove).toHaveBeenCalledWith(NTFY_CONFIG.secureStorageKey);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('bounds logout during retriable DELETE failures and persists credential-free cleanup intent', async () => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
+    const result = service.revokeForLogout(); await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation')).flush(
+      { errorCode: 'NOTIFICATION_UNAVAILABLE' }, { status: 503, statusText: 'Unavailable' });
+    await vi.advanceTimersByTimeAsync(999); await settle();
+    httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'));
+    await vi.advanceTimersByTimeAsync(1); await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation')).flush(
+      { errorCode: 'NOTIFICATION_UNAVAILABLE' }, { status: 503, statusText: 'Unavailable' });
+    await vi.advanceTimersByTimeAsync(1000); await expect(result).resolves.toBe(false);
+    expect(vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1]).toEqual({ version: 2, current: null,
+      pendingCleanup: [{ ownerAccountId: 'account-a', installationId: 'client-installation',
+        idempotencyKey: 'operation-key', serverInstallationId: 'server-installation' }] });
+    await expect(service.ensureInstallation()).resolves.toBe(false);
+    dataService.sessionEpoch++; dataService.auth = null; dataService.user = {};
+    await vi.advanceTimersByTimeAsync(10000); await settle();
+    httpTesting.expectNone(() => true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not wait indefinitely for provisioning or persist its late active credentials after logout', async () => {
+    vi.useFakeTimers();
+    const provisioning = service.ensureInstallation(); await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    const installationId = request.request.body.installationId;
+    const result = service.revokeForLogout(); await settle();
+    await vi.advanceTimersByTimeAsync(2000); await expect(result).resolves.toBe(false);
+    expect(vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1]).toMatchObject({ version: 2, current: null,
+      pendingCleanup: [{ ownerAccountId: 'account-a', installationId }] });
+    dataService.sessionEpoch++; dataService.auth = null; dataService.user = {};
+    request.flush(installationEnvelope(201, installationId, 'late-server-id', 'active', credentials), noStoreResponse(201, 'Created'));
+    await expect(provisioning).resolves.toBe(false); await settle();
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    const saved = vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1];
+    expect(saved).toMatchObject({ version: 2, current: null,
+      pendingCleanup: [{ ownerAccountId: 'account-a', installationId, serverInstallationId: 'late-server-id' }] });
+    expect(JSON.stringify(saved)).not.toContain('private-token');
+    httpTesting.expectNone(() => true); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('honors an explicit zero Retry-After rather than treating it as absent', async () => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
+    const result = service.revokeForLogout(); await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation')).flush(
+      { errorCode: 'NOTIFICATION_UNAVAILABLE' }, { status: 503, statusText: 'Unavailable', headers: { 'Retry-After': '0' } });
+    await vi.advanceTimersByTimeAsync(1); await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation')).flush(
+      installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    await expect(result).resolves.toBe(true); expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps late old-account revocation serialized and never erases a newer account record', async () => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
+    const logout = service.revokeForLogout(); await settle();
+    const oldDelete = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'));
+    await vi.advanceTimersByTimeAsync(2000); await expect(logout).resolves.toBe(false);
+    dataService.sessionEpoch++; dataService.auth = { accessToken: 'b-token', uuid: 'account-b' }; dataService.user = { id: 'account-b' };
+    const provisioning = service.ensureInstallation(); await settle();
+    httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    oldDelete.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    await settle();
+    const next = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    const nextCredentials = { ...credentials, username: 'b-user', topic: 'b-topic', token: 'b-private-token' };
+    next.flush(installationEnvelope(201, next.request.body.installationId, 'b-server-id', 'active', nextCredentials), noStoreResponse(201, 'Created'));
+    await expect(provisioning).resolves.toBe(true); await settle();
+    expect(vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1]).toMatchObject({ version: 2,
+      current: { ownerAccountId: 'account-b', serverInstallationId: 'b-server-id', ntfy: nextCredentials }, pendingCleanup: [] });
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('replays DELETE for revoke_pending and removes the secure record after revoked', async () => {

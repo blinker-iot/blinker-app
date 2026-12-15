@@ -3,6 +3,7 @@ import {
   HttpEventType,
   HttpHandler,
   HttpClient,
+  HttpContext,
   HttpRequest,
   provideHttpClient,
   withInterceptorsFromDi,
@@ -12,12 +13,17 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
+import { Capacitor } from '@capacitor/core';
 import { NavController } from '@ionic/angular/standalone';
-import { NEVER, concat, of } from 'rxjs';
+import { NEVER, concat, firstValueFrom, of } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { GatewayHttpError } from '../model/response.model';
-import { DataService } from '../services/data.service';
-import { ServerInterceptor } from './server.interceptor';
+import { DataService, WEB_AUTH_STORAGE_KEY } from '../services/data.service';
+import { DeviceV2SharingService } from '../services/device-v2-sharing.service';
+import { environment } from '../../../environments/environment';
+import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from './server.interceptor';
+import { authDiagnostics } from './auth-diagnostics';
+import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
 import { HttpAutomationApi } from '../device-v2/automation/http';
 
 describe('ServerInterceptor', () => {
@@ -25,9 +31,13 @@ describe('ServerInterceptor', () => {
   let httpTesting: HttpTestingController;
   let dataService: DataService;
   let navigateRoot: ReturnType<typeof vi.fn>;
+  let diagnosticStart: number;
+  const diagnostics = () => authDiagnostics.read().records.filter(row => row.id > diagnosticStart);
 
   beforeEach(() => {
+    diagnosticStart = authDiagnostics.read().records.at(-1)?.id || 0;
     localStorage.clear();
+    sessionStorage.clear();
     navigateRoot = vi.fn().mockResolvedValue(true);
     TestBed.configureTestingModule({
       providers: [
@@ -55,6 +65,338 @@ describe('ServerInterceptor', () => {
   afterEach(() => {
     httpTesting.verify();
     vi.restoreAllMocks();
+  });
+
+  describe('bound authority and region fences', () => {
+    const drift = (kind: 'region' | 'authority') => {
+      if (kind === 'region') localStorage.setItem('service-region', 'Global');
+      else Object.defineProperty(API, 'BASE_URL', { value: 'https://other.invalid' });
+    };
+    let authority: string;
+    beforeEach(() => { authority = API.BASE_URL; });
+    afterEach(() => { Object.defineProperty(API, 'BASE_URL', { value: authority }); });
+
+    it.each(['region', 'authority'] as const)('does not dispatch a GET with old credentials after %s changes', kind => {
+      const original = dataService.auth, binding = getAuthSessionBinding(original!);
+      const remove = vi.spyOn(dataService, 'removeAuthData');
+      let received: unknown;
+      drift(kind);
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      expect(received).toMatchObject({ httpStatus: 401, code: 'AUTH_SESSION_CHANGED' });
+      httpTesting.expectNone(() => true);
+      expect(dataService.auth).toBe(original);
+      expect(getAuthSessionBinding(dataService.auth!)).toBe(binding);
+      expect(binding!.scope).toEqual({ authority, region: 'China' });
+      expect(remove).not.toHaveBeenCalled(); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it.each(['region', 'authority'] as const)('does not refresh or expire an inflight 401 after %s changes', kind => {
+      const original = dataService.auth, remove = vi.spyOn(dataService, 'removeAuthData');
+      const expire = vi.spyOn(dataService.authDataExpire, 'next');
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      const request = httpTesting.expectOne(API.AUTH.ME);
+      drift(kind);
+      request.flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      httpTesting.expectNone(() => true);
+      expect(dataService.auth).toBe(original);
+      expect(expire).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it.each(['region', 'authority'] as const)('does not persist or replay a late refresh response after %s changes', async kind => {
+      const original = dataService.auth, replace = vi.spyOn(dataService, 'replaceAuthData');
+      const remove = vi.spyOn(dataService, 'removeAuthData'), expire = vi.spyOn(dataService.authDataExpire, 'next');
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+      const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+      expect(refresh.request.headers.get('x-region')).toBe('China');
+      drift(kind);
+      refresh.flush({ data: { access_token: 'late-access', refresh_token: 'late-refresh' } });
+      await vi.waitFor(() => expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' }));
+      expect(replace).not.toHaveBeenCalled(); expect(dataService.auth).toBe(original);
+      expect(remove).not.toHaveBeenCalled(); expect(expire).not.toHaveBeenCalled();
+      expect(navigateRoot).not.toHaveBeenCalled(); httpTesting.expectNone(() => true);
+      expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({ httpStatus: null, code: 'AUTH_SESSION_CHANGED' });
+    });
+
+    it('rechecks scope at deferred request dispatch', () => {
+      const interceptor = TestBed.inject(HTTP_INTERCEPTORS).find(value => value instanceof ServerInterceptor)!;
+      const handle = vi.fn(() => NEVER);
+      const pending = interceptor.intercept(new HttpRequest('GET', API.AUTH.ME), { handle });
+      drift('region');
+      let received: unknown;
+      pending.subscribe({ error: error => received = error });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(handle).not.toHaveBeenCalled();
+    });
+
+    it('rechecks scope immediately before the fresh refresh dispatch', () => {
+      vi.spyOn(console, 'info').mockImplementation(line => {
+        if (String(line).includes('"event":"refresh-start"')) drift('region');
+      });
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      httpTesting.expectNone(() => true);
+      expect(dataService.auth?.accessToken).toBe('old-access');
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('does not replay if scope changes after token persistence resolves', async () => {
+      const replace = dataService.replaceAuthData.bind(dataService);
+      vi.spyOn(dataService, 'replaceAuthData').mockImplementationOnce(async (expected, tokens) => {
+        const accepted = await replace(expected, tokens);
+        drift('region');
+        return accepted;
+      });
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+      httpTesting.expectOne(API.AUTH.REFRESH).flush({ data: { access_token: 'rotated', refresh_token: 'rotated-r' } });
+      await vi.waitFor(() => expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' }));
+      httpTesting.expectNone(() => true);
+      expect(getAuthSessionBinding(dataService.auth!)!.scope.region).toBe('China');
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('does not expire the session when an inflight replay 401 arrives after a region flip', async () => {
+      const remove = vi.spyOn(dataService, 'removeAuthData');
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+      httpTesting.expectOne(API.AUTH.REFRESH).flush({ data: { access_token: 'rotated', refresh_token: 'rotated-r' } });
+      await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+      const replay = httpTesting.expectOne(API.AUTH.ME);
+      drift('region');
+      replay.flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(remove).not.toHaveBeenCalled(); expect(navigateRoot).not.toHaveBeenCalled();
+      expect(dataService.auth?.accessToken).toBe('rotated');
+      httpTesting.expectNone(() => true);
+    });
+
+    it('does not mistake identical token strings in a new realm for the old request session', () => {
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      const request = httpTesting.expectOne(API.AUTH.ME), old = dataService.auth;
+      drift('region');
+      dataService.auth = { accessToken: old!.accessToken, refreshToken: old!.refreshToken, tokenType: 'bearer' };
+      const replacement = dataService.auth;
+      request.flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(dataService.auth).toBe(replacement);
+      expect(getAuthSessionBinding(replacement!)!.scope.region).toBe('Global');
+      httpTesting.expectNone(() => true); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('does not refresh a newer same-realm session with identical token strings', () => {
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      const request = httpTesting.expectOne(API.AUTH.ME), original = dataService.auth;
+      dataService.auth = { accessToken: original!.accessToken, refreshToken: original!.refreshToken, tokenType: 'bearer' };
+      const replacement = dataService.auth;
+      request.flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(dataService.auth).toBe(replacement);
+      httpTesting.expectNone(() => true); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('rechecks the logout fence after synchronous expiry subscribers change scope', async () => {
+      const remove = vi.spyOn(dataService, 'removeAuthData');
+      const subscription = dataService.authDataExpire.subscribe(() => {
+        drift('region');
+        dataService.auth = { accessToken: 'global-access', refreshToken: 'global-refresh', tokenType: 'bearer' };
+      });
+      try {
+        let received: unknown;
+        http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+        httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+        httpTesting.expectOne(API.AUTH.REFRESH).flush({}, { status: 403, statusText: 'Forbidden' });
+        await vi.waitFor(() => expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' }));
+        expect(dataService.auth?.accessToken).toBe('global-access');
+        expect(remove).not.toHaveBeenCalled(); expect(navigateRoot).not.toHaveBeenCalled();
+      } finally { subscription.unsubscribe(); }
+    });
+
+    it('fails closed for an unbound credential-bearing test double rather than rebinding it', () => {
+      const unbound = { accessToken: 'unbound-access', refreshToken: 'unbound-refresh', tokenType: 'bearer' };
+      vi.spyOn(dataService, 'auth', 'get').mockReturnValue(unbound);
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(getAuthSessionBinding(unbound)).toBeUndefined(); httpTesting.expectNone(() => true);
+    });
+
+    it('honors the binding validity callback even while authority and region are unchanged', () => {
+      const auth = dataService.auth!, scope = getAuthSessionBinding(auth)!.scope;
+      bindAuthSessionScope(auth, scope, () => false);
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' }); httpTesting.expectNone(() => true);
+    });
+
+    it.each(['China', 'Global'])('preserves explicit console-view requested region %s without account credentials', region => {
+      const url = API.CONSOLE_VIEW_SESSIONS + '/session';
+      const authorization = 'ConsoleView ' + 'a'.repeat(43);
+      http.get(url, { headers: { 'x-region': region, Authorization: authorization } }).subscribe();
+      const request = httpTesting.expectOne(url);
+      expect(request.request.headers.get('x-region')).toBe(region);
+      expect(request.request.headers.get('Authorization')).toBe(authorization);
+      request.flush({ ok: true });
+    });
+
+    it('preserves signed-out requests with no account credentials or refresh attempt', () => {
+      dataService.auth = null;
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      const request = httpTesting.expectOne(API.AUTH.ME);
+      expect(request.request.headers.has('Authorization')).toBe(false);
+      request.flush({}, { status: 401, statusText: 'Unauthorized' });
+      expect(received).toMatchObject({ code: 'HTTP_401' }); httpTesting.expectNone(API.AUTH.REFRESH);
+    });
+
+    it('does not forward a caller-supplied Bearer without a bound account session', () => {
+      dataService.auth = null;
+      drift('region');
+      let received: unknown;
+      http.get(API.AUTH.ME, { headers: { Authorization: 'Bearer stale-access' } })
+        .subscribe({ error: error => received = error });
+      expect(received).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      httpTesting.expectNone(() => true);
+      expect(dataService.auth).toBeNull(); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([401, 403, 503])('diagnoses refresh HTTP %s and the actual logout decision without payloads', async status => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const expire = vi.spyOn(dataService.authDataExpire, 'next');
+    let received: unknown;
+    const url = API.DEVICE_V2.STATE_HISTORY('private-device') + '?email=private-email&token=private-query';
+    http.post(url, { deviceId: 'private-body-id', email: 'private-email', credential: 'private-credential' },
+      { headers: { 'X-Request-ID': 'private-request-id' } }).subscribe({ error: error => received = error });
+    httpTesting.expectOne(url).flush({ errorCode: 'private-code', message: 'private-body', stack: 'private-stack' },
+      { status: 401, statusText: 'private-status', headers: { 'X-Request-ID': 'private-response-id' } });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ errorCode: 'AUTH_REFRESH_TOKEN_EXPIRED', message: 'private-response' },
+      { status, statusText: 'Refresh failed' });
+    await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+    expect(diagnostics().map(row => row.event)).toEqual([
+      'request-error', 'refresh-start', 'refresh-rejected', status === 503 ? 'session-retained' : 'logout-triggered',
+    ]);
+    expect(diagnostics()[0]).toMatchObject({ httpStatus: 401, code: 'HTTP_401', logoutTriggered: false });
+    expect(diagnostics()[2]).toMatchObject({ httpStatus: status, code: 'AUTH_REFRESH_TOKEN_EXPIRED', logoutTriggered: false });
+    expect(diagnostics().at(-1)).toMatchObject({ httpStatus: status === 503 ? status : null, logoutTriggered: status !== 503 });
+    expect(expire).toHaveBeenCalledTimes(status === 503 ? 0 : 1);
+    expect(navigateRoot).toHaveBeenCalledTimes(status === 503 ? 0 : 1);
+    expect(!!dataService.auth).toBe(status === 503);
+    httpTesting.expectNone(url); httpTesting.expectNone(API.AUTH.REFRESH);
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private|old-access|old-refresh|https?:|Bearer|\/api\//);
+    expect(info.mock.calls.map(([line]) => line).join('\n')).not.toMatch(/private|old-access|old-refresh/);
+  });
+
+  it.each([403, 503])('records original HTTP %s without refreshing or logging out', status => {
+    http.get(API.AUTH.ME).subscribe({ error: () => undefined });
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status, statusText: 'Rejected' });
+    expect(diagnostics().map(row => row.event)).toEqual(['request-error', 'session-retained']);
+    expect(diagnostics()[0]).toMatchObject({ httpStatus: status, code: 'HTTP_' + status });
+    expect(navigateRoot).not.toHaveBeenCalled();
+    httpTesting.expectNone(API.AUTH.REFRESH);
+  });
+
+  it('records one coalesced refresh success and still fails closed on a replay 401', async () => {
+    let firstError: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => firstError = error });
+    http.get(API.AUTH.ME).subscribe();
+    for (const request of httpTesting.match(API.AUTH.ME)) request.flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ data: { access_token: 'private-new-access', refresh_token: 'private-new-refresh' } });
+    await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+    const replays = httpTesting.match(API.AUTH.ME);
+    expect(replays).toHaveLength(2);
+    replays[1].flush({ ok: true });
+    replays[0].flush({}, { status: 401, statusText: 'Unauthorized' });
+    await vi.waitFor(() => expect(firstError).toBeInstanceOf(GatewayHttpError));
+    expect(diagnostics().filter(row => row.event === 'refresh-start')).toHaveLength(1);
+    expect(diagnostics().filter(row => row.event === 'refresh-success')).toHaveLength(1);
+    expect(diagnostics().slice(-2).map(row => row.event)).toEqual(['replay-error', 'logout-triggered']);
+    expect(dataService.auth).toBeNull();
+    expect(navigateRoot).toHaveBeenCalledWith('/login');
+    httpTesting.expectNone(API.AUTH.REFRESH); httpTesting.expectNone(API.AUTH.ME);
+    expect(JSON.stringify(diagnostics())).not.toMatch(/private|old-access|old-refresh/);
+  });
+
+  it('does not collect or emit auth diagnostics in production while preserving rejection', () => {
+    const production = environment.production;
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    environment.production = true;
+    try {
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 403, statusText: 'Forbidden' });
+      expect(received).toMatchObject({ httpStatus: 403 });
+      expect(authDiagnostics.read().records).toEqual([]);
+      expect(info.mock.calls.some(([line]) => String(line).startsWith('[BLINKER_AUTH_DIAGNOSTIC]'))).toBe(false);
+      httpTesting.expectNone(API.AUTH.REFRESH);
+    } finally { environment.production = production; }
+    expect(diagnostics()).toEqual([]);
+  });
+
+  it('replaces arbitrary refresh error codes with OTHER without changing the caller error', async () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ errorCode: 'private-code', message: 'private-message', stack: 'private-stack' },
+      { status: 403, statusText: 'Forbidden', headers: { 'X-Request-ID': 'private-header' } });
+    await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+    expect(received).toMatchObject({ code: 'private-code', httpStatus: 403 });
+    expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({ code: 'OTHER', httpStatus: 403 });
+    expect(JSON.stringify(diagnostics())).not.toContain('private');
+    expect(JSON.stringify(info.mock.calls)).not.toContain('private');
+    expect(navigateRoot).toHaveBeenCalledWith('/login');
+  });
+
+  it('does not let a throwing diagnostic console sink affect refresh and replay', async () => {
+    vi.spyOn(console, 'info').mockImplementation(() => { throw Error('diagnostic sink failed'); });
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe(value => received = value);
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ data: { access_token: 'new-access', refresh_token: 'new-refresh' } });
+    await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+    httpTesting.expectOne(API.AUTH.ME).flush({ ok: true });
+    expect(received).toEqual({ ok: true });
+    expect(navigateRoot).not.toHaveBeenCalled();
+    httpTesting.expectNone(API.AUTH.REFRESH);
+  });
+
+  it.each([503, 401, 403])('production Web persistence survives only transient refresh failure, HTTP %s', async status => {
+    const production = environment.production;
+    environment.production = true;
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    try {
+      await dataService.setAuthData({ accessToken: 'web-access', refreshToken: 'web-refresh', tokenType: 'bearer' });
+      const saved = sessionStorage.getItem(WEB_AUTH_STORAGE_KEY);
+      expect(saved).not.toBeNull();
+      let received: unknown;
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+      httpTesting.expectOne(API.AUTH.REFRESH).flush({}, { status, statusText: 'Refresh failure' });
+      await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+      httpTesting.expectNone(API.AUTH.ME); httpTesting.expectNone(API.AUTH.REFRESH);
+      expect(authDiagnostics.read().records).toEqual([]);
+      const restarted = new DataService(); await restarted.init();
+      if (status === 503) {
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBe(saved);
+        expect(restarted.auth?.refreshToken).toBe('web-refresh');
+        expect(navigateRoot).not.toHaveBeenCalled();
+      } else {
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+        expect(restarted.auth).toBeNull();
+        expect(navigateRoot).toHaveBeenCalledWith('/login');
+      }
+    } finally { environment.production = production; sessionStorage.clear(); }
   });
 
   it('never leaks Gateway credentials or request ids to another origin', () => {
@@ -294,6 +636,16 @@ describe('ServerInterceptor', () => {
     request.flush({ status: 200, data: { rules: [], nextAfter: null } },
       { headers: { 'Cache-Control': 'private, no-store' } });
     expect(await pending).toEqual({ rules: [], nextAfter: null });
+  });
+
+  it('authenticates the owner share summary client on its exact Gateway route', async () => {
+    const client = new DeviceV2SharingService(http);
+    const pending = firstValueFrom(client.getOwnedSharedDeviceCount());
+    const request = httpTesting.expectOne({ method: 'GET', url: API.DEVICE_V2.SHARE_SUMMARY });
+    expect(request.request.headers.get('Authorization')).toBe('Bearer old-access');
+    expect(request.request.headers.has('X-Request-ID')).toBe(true);
+    request.flush({ status: 200, data: { ownedSharedDeviceCount: 1 } });
+    await expect(pending).resolves.toBe(1);
   });
 
   it('does not authenticate automation lookalikes, foreign origins or unknown paths', () => {
@@ -604,7 +956,7 @@ describe('ServerInterceptor', () => {
     }
   });
 
-  it('times out a pending refresh and clears the expired session', async () => {
+  it('times out a pending refresh without discarding the session or replaying the request', async () => {
     vi.useFakeTimers();
     try {
       let received: unknown;
@@ -625,11 +977,65 @@ describe('ServerInterceptor', () => {
         httpStatus: 0,
         code: 'GATEWAY_TIMEOUT',
       });
-      expect(dataService.auth).toBeNull();
-      expect(navigateRoot).toHaveBeenCalledWith('/login');
+      expect(dataService.auth?.accessToken).toBe('old-access');
+      expect(dataService.auth?.refreshToken).toBe('old-refresh');
+      expect(navigateRoot).not.toHaveBeenCalled();
+      httpTesting.expectNone(API.AUTH.ME);
+      httpTesting.expectNone(API.AUTH.REFRESH);
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([0, 408, 425, 429, 500, 502, 503, 504])(
+    'preserves the current session on transient refresh HTTP %s without automatic replay', async status => {
+      let received: unknown;
+      const epoch = dataService.sessionEpoch;
+      const expire = vi.spyOn(dataService.authDataExpire, 'next');
+      const remove = vi.spyOn(dataService, 'removeAuthData');
+      http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.AUTH.ME).flush({ errorCode: 'AUTH_TOKEN_EXPIRED' },
+        { status: 401, statusText: 'Unauthorized' });
+      const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+      if (status === 0) refresh.error(new ProgressEvent('error'));
+      else refresh.flush({ errorCode: 'AUTH_SERVICE_TEMPORARILY_UNAVAILABLE' },
+        { status, statusText: 'Refresh temporarily unavailable' });
+      await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+      expect(received).toMatchObject({ httpStatus: status });
+      expect(dataService.auth).toMatchObject({ accessToken: 'old-access', refreshToken: 'old-refresh' });
+      expect(dataService.sessionEpoch).toBe(epoch);
+      expect(expire).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+      expect(navigateRoot).not.toHaveBeenCalled();
+      httpTesting.expectNone(API.AUTH.ME); httpTesting.expectNone(API.AUTH.REFRESH);
+    },
+  );
+
+  it('coalesces a failed transient refresh and recovers on a later explicit request', async () => {
+    const errors: unknown[] = [], values: unknown[] = [];
+    http.get(API.AUTH.ME).subscribe({ error: error => errors.push(error) });
+    http.get(API.DEVICE_V2.LIST).subscribe({ error: error => errors.push(error) });
+    const first = httpTesting.expectOne(API.AUTH.ME), second = httpTesting.expectOne(API.DEVICE_V2.LIST);
+    first.flush({}, { status: 401, statusText: 'Unauthorized' });
+    second.flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ errorCode: 'AUTH_SERVICE_TEMPORARILY_UNAVAILABLE' },
+      { status: 503, statusText: 'Service Unavailable' });
+    await vi.waitFor(() => expect(errors).toHaveLength(2));
+    expect(dataService.auth?.refreshToken).toBe('old-refresh');
+    httpTesting.expectNone(API.AUTH.ME); httpTesting.expectNone(API.DEVICE_V2.LIST);
+    httpTesting.expectNone(API.AUTH.REFRESH);
+
+    http.get(API.AUTH.ME).subscribe(body => values.push(body));
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+    expect(refresh.request.body).toEqual({ refresh_token: 'old-refresh' });
+    refresh.flush({ status: 200, data: { access_token: 'new-access', refresh_token: 'new-refresh', token_type: 'bearer' } });
+    await vi.waitFor(() => expect(dataService.auth?.accessToken).toBe('new-access'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const replay = httpTesting.expectOne(API.AUTH.ME);
+    expect(replay.request.headers.get('Authorization')).toBe('Bearer new-access');
+    replay.flush({ ok: true });
+    expect(values).toEqual([{ ok: true }]); expect(navigateRoot).not.toHaveBeenCalled();
+    httpTesting.expectNone(API.AUTH.REFRESH);
   });
 
   it('times out a pending replay without refreshing or clearing the new session', async () => {
@@ -751,11 +1157,12 @@ describe('ServerInterceptor', () => {
     const storage = new Promise<void>((resolve) => {
       releaseStorage = resolve;
     });
-    vi.spyOn(dataService, 'replaceAuthData').mockImplementation(
-      async (_expected, tokens) => {
-        dataService.auth = tokens;
+    const internals = dataService as unknown as { persistAuthData(auth: unknown): Promise<void> };
+    const persist = internals.persistAuthData.bind(dataService);
+    vi.spyOn(internals, 'persistAuthData').mockImplementationOnce(
+      async (auth) => {
         await storage;
-        return true;
+        await persist(auth);
       },
     );
     const results: string[] = [];
@@ -1034,12 +1441,16 @@ describe('ServerInterceptor', () => {
 
     expect(oldError).toBeInstanceOf(GatewayHttpError);
     expect(newError).toBeUndefined();
+    expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({
+      httpStatus: null, code: 'AUTH_SESSION_CHANGED', logoutTriggered: false,
+    });
+    expect(diagnostics().some(row => row.logoutTriggered)).toBe(false);
     expect(newValue).toEqual({ value: 'new-account-devices' });
     expect(dataService.auth?.accessToken).toBe('other-account-new-access');
     expect(navigateRoot).not.toHaveBeenCalled();
   });
 
-  it('clears the session when refresh fails', async () => {
+  it.each([401, 403])('clears the session when refresh credentials are rejected with HTTP %s', async status => {
     let received: unknown;
     http.get(API.AUTH.ME).subscribe({ error: (error) => (received = error) });
     httpTesting.expectOne(API.AUTH.ME).flush(
@@ -1048,13 +1459,41 @@ describe('ServerInterceptor', () => {
     );
     httpTesting.expectOne(API.AUTH.REFRESH).flush(
       { errorCode: 'AUTH_REFRESH_TOKEN_EXPIRED' },
-      { status: 401, statusText: 'Unauthorized' },
+      { status, statusText: 'Credentials rejected' },
     );
 
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(received).toBeInstanceOf(GatewayHttpError);
     expect(dataService.auth).toBeNull();
     expect(navigateRoot).toHaveBeenCalledWith('/login');
+  });
+
+  it('still fails closed when a refresh response has an incomplete token pair', async () => {
+    let received: unknown;
+    http.get(API.AUTH.ME).subscribe({ error: error => received = error });
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({ status: 200, data: { access_token: 'incomplete-access' } });
+    await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+    expect(received).toMatchObject({ httpStatus: 401, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' });
+    expect(diagnostics().filter(row => row.event === 'refresh-rejected' || row.event === 'logout-triggered'))
+      .toEqual([
+        expect.objectContaining({ event: 'refresh-rejected', httpStatus: null, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' }),
+        expect.objectContaining({ event: 'logout-triggered', httpStatus: null, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' }),
+      ]);
+    expect(dataService.auth).toBeNull(); expect(navigateRoot).toHaveBeenCalledWith('/login');
+    httpTesting.expectNone(API.AUTH.ME);
+  });
+
+  it.each(['GET', 'POST'])('does not refresh or replay an opt-out management %s after 401', async method => {
+    let received: unknown;
+    const url = API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a');
+    http.request(method, url, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
+      .subscribe({ error: error => received = error });
+    httpTesting.expectOne(url).flush({}, { status: 401, statusText: 'Unauthorized' });
+    expect(received).toBeInstanceOf(GatewayHttpError);
+    expect(dataService.auth?.accessToken).toBe('old-access');
+    expect(navigateRoot).not.toHaveBeenCalled();
+    httpTesting.expectNone(url); httpTesting.expectNone(API.AUTH.REFRESH);
   });
 
   it('drops remembered refresh lineage when local auth is cleared', async () => {

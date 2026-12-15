@@ -67,6 +67,7 @@
     "@fontsource-variable/outfit": "^5.3.0",
     "@ionic/angular": "^8.8.17",
     "@ionic/core": "8.8.17",
+    "@noble/curves": "2.4.0",
     "@ngx-translate/core": "^18.0.0",
     "altcha-lib": "^2.3.2",
     "angular-gridster2": "^22.0.0",

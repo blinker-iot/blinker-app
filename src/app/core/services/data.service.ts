@@ -11,6 +11,7 @@ import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCa
 import { createGuestDevicePreview } from '../data/guest-device-preview.data';
 import { AuthData, OrderData, ShareDate, UserData } from '../model/data.model';
 import { BlinkerDevice } from '../model/device.model';
+import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
 import {
   CurrentUser,
@@ -22,6 +23,7 @@ import {
 const AUTH_STORAGE_KEY = 'session';
 export const AUTH_INVALIDATED_STORAGE_KEY = 'blinker-auth-invalidated';
 export const DEV_WEB_AUTH_STORAGE_KEY = 'blinker-dev-web-session';
+export const WEB_AUTH_STORAGE_KEY = 'blinker-web-session-v1';
 const INSTALLATION_ID_KEY = 'blinker-installation-id';
 const FEEDBACK_DRAFT_STORAGE_KEY = 'blinker_feedback_draft';
 
@@ -42,6 +44,8 @@ export class DataService {
   readonly authStorageCleanupError = new BehaviorSubject<unknown>(null);
   firstBoot = true;
   private _auth: AuthData | null = null;
+  private authScope: AuthSessionScope | null = null;
+  private readonly committedAuth = new WeakSet<AuthData>();
   private _sessionEpoch = 0;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
@@ -65,6 +69,9 @@ export class DataService {
     this._auth = auth
       ? { ...auth, token: auth.token || auth.accessToken }
       : null;
+    this.authScope = auth ? getAuthSessionBinding(auth)?.scope ?? captureAuthSessionScope() : null;
+    if (this._auth && this.authScope) bindAuthSessionScope(this._auth, this.authScope, () => true);
+    if (this._auth) this.committedAuth.add(this._auth);
 
     this.authDataLoader.next(!!auth);
     this.authDataChanged.next();
@@ -104,23 +111,38 @@ export class DataService {
       throw new Error('The Gateway did not return a complete token pair.');
     }
 
-    const previous = this._auth ? { ...this._auth } : null;
+    const binding = getAuthSessionBinding(auth);
+    const scope = binding?.scope ?? captureAuthSessionScope();
+    if (!isAuthSessionScopeCurrent(scope) || (binding && !binding.isCurrent())) return false;
+
+    const previous = this._auth && this.committedAuth.has(this._auth) ? this._auth : null;
+    const previousScope = previous ? this.authScope : null;
 
     this._sessionEpoch += 1;
+    const epoch = this._sessionEpoch;
 
     this.resetBlinkerMemory();
 
     const next = { ...auth, token: auth.token || auth.accessToken };
 
     this._auth = next;
+    this.authScope = scope;
+    bindAuthSessionScope(next, scope, () => true);
 
     this.authDataLoader.next(true);
     this.authDataChanged.next();
 
     try {
-      await this.persistAuthData(next);
+      await this.persistAuthData(next, scope);
 
-      if (!this.authMatches(next)) {
+      if (this._sessionEpoch !== epoch || !this.authMatches(next)
+        || !isAuthSessionScopeCurrent(scope) || (binding && !binding.isCurrent())) {
+        if (this._sessionEpoch === epoch && this.authMatches(next)) {
+          this._auth = previous;
+          this.authScope = previousScope;
+          this.authDataLoader.next(!!previous);
+          this.authDataChanged.next();
+        }
         await this.persistCurrentAuth();
 
         return false;
@@ -136,10 +158,12 @@ export class DataService {
         // Authentication still succeeds when local storage is unavailable.
       }
 
+      if (this._auth) this.committedAuth.add(this._auth);
       return true;
     } catch (error) {
-      if (this.authMatches(next)) {
+      if (this._sessionEpoch === epoch && this.authMatches(next)) {
         this._auth = previous;
+        this.authScope = previousScope;
 
         this.authDataLoader.next(!!previous);
         this.authDataChanged.next();
@@ -157,9 +181,11 @@ export class DataService {
       throw new Error('The Gateway did not return a complete token pair.');
     }
 
-    if (!this.authMatches(expected)) return false;
+    const scope = this.authScope;
+    if (!scope || !isAuthSessionScopeCurrent(scope) || !this.authMatches(expected)) return false;
+    const epoch = this._sessionEpoch;
 
-    const previous = this._auth ? { ...this._auth } : null;
+    const previous = this._auth;
 
     const next = {
       ...auth,
@@ -168,22 +194,29 @@ export class DataService {
     };
 
     this._auth = next;
+    bindAuthSessionScope(next, scope, () => true);
 
     this.authDataLoader.next(true);
     this.authDataChanged.next();
 
     try {
-      await this.persistAuthData(next);
+      await this.persistAuthData(next, scope);
 
-      if (!this.authMatches(next)) {
+      if (this._sessionEpoch !== epoch || !this.authMatches(next) || !isAuthSessionScopeCurrent(scope)) {
+        if (this._sessionEpoch === epoch && this.authMatches(next)) {
+          this._auth = previous;
+          this.authDataLoader.next(!!previous);
+          this.authDataChanged.next();
+        }
         await this.persistCurrentAuth();
 
         return false;
       }
 
+      if (this._auth) this.committedAuth.add(this._auth);
       return true;
     } catch (error) {
-      if (this.authMatches(next)) {
+      if (this._sessionEpoch === epoch && this.authMatches(next)) {
         this._auth = previous;
 
         this.authDataLoader.next(!!previous);
@@ -196,13 +229,7 @@ export class DataService {
 
   async loadAuthData(): Promise<void> {
     const isNative = Capacitor.isNativePlatform();
-    const isDevWeb = this.isDevWebSessionEnabled();
-
-    if (!isNative && !isDevWeb) {
-      this.clearDevWebAuthData();
-
-      return;
-    }
+    const scope = captureAuthSessionScope();
 
     const epoch = this._sessionEpoch;
 
@@ -212,6 +239,7 @@ export class DataService {
       if (this._sessionEpoch !== epoch) { await this.persistCurrentAuth(); return; }
 
       this._auth = null;
+      this.authScope = null;
 
       this.resetBlinkerMemory();
       this.authDataLoader.next(false);
@@ -221,8 +249,8 @@ export class DataService {
       return;
     }
 
-    if (isDevWeb) {
-      this.loadDevWebAuthData();
+    if (!isNative) {
+      this.loadWebAuthData();
 
       return;
     }
@@ -230,24 +258,28 @@ export class DataService {
     try {
       await this.configureSecureStorage();
 
-      if (this._sessionEpoch !== epoch) return;
+      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
 
       const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
 
-      if (this._sessionEpoch !== epoch) return;
+      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
 
       if (this.isValidAuth(saved)) {
-        this.restoreAuthData(saved);
+        const stored = saved as unknown as Record<string, unknown>;
+        if ((stored['authority'] !== undefined || stored['region'] !== undefined)
+          && (stored['authority'] !== scope.authority || stored['region'] !== scope.region)) return;
+        this.restoreAuthData(saved, scope);
       } else if (saved !== null) {
         await SecureStorage.remove(AUTH_STORAGE_KEY);
 
         if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
       }
     } catch {
-      if (this._sessionEpoch !== epoch) return;
+      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
 
       this._sessionEpoch += 1;
       this._auth = null;
+      this.authScope = null;
 
       this.resetBlinkerMemory();
       this.authDataLoader.next(false);
@@ -262,6 +294,7 @@ export class DataService {
 
     this._sessionEpoch += 1;
     this._auth = null;
+    this.authScope = null;
 
     this.authDataLoader.next(false);
     this.authDataChanged.next();
@@ -526,6 +559,7 @@ export class DataService {
 
   loadGatewayUser(currentUser: CurrentUser): void {
     if (this._auth) {
+      const committed = this.committedAuth.has(this._auth);
       const changed = this._auth.uuid !== currentUser.id;
 
       if (this._auth.uuid && changed) {
@@ -539,6 +573,8 @@ export class DataService {
         uuid: currentUser.id,
         token: this._auth.accessToken,
       };
+      if (this.authScope) bindAuthSessionScope(this._auth, this.authScope, () => true);
+      if (committed) this.committedAuth.add(this._auth);
 
       if (changed) {
         this.authDataChanged.next();
@@ -596,49 +632,48 @@ export class DataService {
     this.user.avatar = this.user.avatar.split('?')[0] + '?date=' + Date.now();
   }
 
-  private async persistAuthData(auth: AuthData): Promise<void> {
+  private async persistAuthData(auth: AuthData, scope = this.authScope): Promise<void> {
+    if (!scope || !isAuthSessionScopeCurrent(scope)) return;
     this.removeLegacyAuthData();
 
     if (!Capacitor.isNativePlatform()) {
-      if (this.isDevWebSessionEnabled()) this.persistDevWebAuthData(auth);
-      else this.clearDevWebAuthData();
+      this.persistWebAuthData(auth, scope);
 
       return;
     }
 
     await this.configureSecureStorage();
+    if (!isAuthSessionScopeCurrent(scope)) return;
 
     await SecureStorage.set(
       AUTH_STORAGE_KEY,
-      auth as unknown as Record<string, unknown>,
+      { ...auth, authority: scope.authority, region: scope.region },
     );
   }
 
   private async persistCurrentAuth(): Promise<void> {
-    if (!Capacitor.isNativePlatform()) {
-      if (this.isDevWebSessionEnabled() && this._auth) {
-        this.persistDevWebAuthData(this._auth);
+    // A repair write/remove may itself finish after a newer login. Reconcile
+    // until the completed storage operation belongs to the current session.
+    for (;;) {
+      const current = this._auth;
+      const scope = this.authScope;
+      const epoch = this._sessionEpoch;
+      if (!Capacitor.isNativePlatform()) {
+        if (current && scope) this.persistWebAuthData(current, scope);
+        else this.clearWebAuthData();
+      } else if (current) {
+        await this.persistAuthData(current, scope);
       } else {
-        this.clearDevWebAuthData();
+        await this.configureSecureStorage();
+        if (this._sessionEpoch !== epoch || this._auth !== current) continue;
+        await SecureStorage.remove(AUTH_STORAGE_KEY);
       }
-
-      return;
+      if (this._sessionEpoch === epoch && this._auth === current && this.authScope === scope) return;
     }
-
-    const current = this._auth;
-
-    if (current) {
-      await this.persistAuthData(current);
-
-      return;
-    }
-
-    await this.configureSecureStorage();
-    await SecureStorage.remove(AUTH_STORAGE_KEY);
   }
 
   private async clearPersistedAuthData(): Promise<unknown | null> {
-    if (!Capacitor.isNativePlatform()) return this.clearDevWebAuthData();
+    if (!Capacitor.isNativePlatform()) return this.clearWebAuthData();
 
     try {
       await this.configureSecureStorage();
@@ -717,54 +752,70 @@ export class DataService {
     }
   }
 
-  private isDevWebSessionEnabled(): boolean {
-    return !environment.production && !Capacitor.isNativePlatform();
+  private webAuthStorageKey(): string {
+    return environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
   }
 
-  private loadDevWebAuthData(): void {
+  private loadWebAuthData(): void {
+    const scope = captureAuthSessionScope();
     const storage = this.getSessionStorage();
 
     if (!storage) return;
 
+    const key = this.webAuthStorageKey();
     try {
-      const raw = storage.getItem(DEV_WEB_AUTH_STORAGE_KEY);
+      if (environment.production) storage.removeItem(DEV_WEB_AUTH_STORAGE_KEY);
+      const raw = storage.getItem(key);
 
       if (!raw) return;
 
-      const saved: unknown = JSON.parse(raw);
+      const value: unknown = JSON.parse(raw);
+      // Production credentials belong to this tab, Gateway and identity region.
+      // Never promote a development session or use persistent localStorage tokens.
+      if (environment.production && (!this.isRecord(value) || value['version'] !== 1
+        || value['authority'] !== scope.authority || value['region'] !== scope.region)) {
+        storage.removeItem(key);
+        return;
+      }
+      const saved: unknown = environment.production ? (value as Record<string, unknown>)['auth'] : value;
 
       if (!this.isValidAuth(saved)) {
-        storage.removeItem(DEV_WEB_AUTH_STORAGE_KEY);
+        storage.removeItem(key);
 
         return;
       }
 
-      this.restoreAuthData(saved);
+      this.restoreAuthData(saved, scope);
     } catch {
       try {
-        storage.removeItem(DEV_WEB_AUTH_STORAGE_KEY);
+        storage.removeItem(key);
       } catch {
         // The app remains signed out when session storage is unavailable.
       }
     }
   }
 
-  private persistDevWebAuthData(auth: AuthData): void {
+  private persistWebAuthData(auth: AuthData, scope: AuthSessionScope): void {
     const storage = this.getSessionStorage();
 
     if (!storage) throw new Error('Session storage is unavailable.');
 
-    storage.setItem(DEV_WEB_AUTH_STORAGE_KEY, JSON.stringify({
+    const saved = {
       accessToken: auth.accessToken,
       refreshToken: auth.refreshToken,
       tokenType: auth.tokenType,
       ...(this.nonEmptyString(auth.uuid) ? { uuid: auth.uuid } : {}),
-    }));
+    };
+    const value = environment.production
+      ? { version: 1, authority: scope.authority, region: scope.region, auth: saved } : saved;
+    if (environment.production) storage.removeItem(DEV_WEB_AUTH_STORAGE_KEY);
+    storage.setItem(this.webAuthStorageKey(), JSON.stringify(value));
   }
 
-  private clearDevWebAuthData(): unknown | null {
+  private clearWebAuthData(): unknown | null {
     try {
       this.getSessionStorage()?.removeItem(DEV_WEB_AUTH_STORAGE_KEY);
+      this.getSessionStorage()?.removeItem(WEB_AUTH_STORAGE_KEY);
 
       return null;
     } catch (error) {
@@ -772,8 +823,9 @@ export class DataService {
     }
   }
 
-  private restoreAuthData(saved: AuthData): void {
+  private restoreAuthData(saved: AuthData, scope: AuthSessionScope): void {
     this._sessionEpoch += 1;
+    this.authScope = scope;
 
     this._auth = {
       accessToken: saved.accessToken,
@@ -784,6 +836,8 @@ export class DataService {
         ? saved.token
         : saved.accessToken,
     };
+    bindAuthSessionScope(this._auth, scope, () => true);
+    this.committedAuth.add(this._auth);
 
     this.authDataLoader.next(true);
     this.authDataChanged.next();

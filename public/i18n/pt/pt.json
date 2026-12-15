@@ -153,6 +153,7 @@
     "SCENE_COUNT": "{{count}} cenários",
     "DEVICE_SHARING": "Partilha de dispositivos",
     "RECEIVED_DEVICE_COUNT": "{{count}} dispositivos recebidos",
+    "OWNED_SHARED_DEVICE_COUNT": "{{count}} dispositivos compartilhados",
     "SELF_HOSTED_SERVER": "Servidor próprio",
     "SELF_HOSTED_SERVER_DESCRIPTION": "Configurar endereço e chave",
     "THIRD_PARTY_SERVICES": "Serviços de terceiros",

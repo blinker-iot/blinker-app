@@ -1,0 +1,9 @@
+{
+  "extends": "../../../../../tsconfig.spec.json",
+  "files": [],
+  "include": [
+    "./panel-sortable*.spec.ts",
+    "../../../../**/*.d.ts",
+    "../../../../test-setup.ts"
+  ]
+}

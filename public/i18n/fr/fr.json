@@ -153,6 +153,7 @@
     "SCENE_COUNT": "{{count}} scènes",
     "DEVICE_SHARING": "Partage d’appareils",
     "RECEIVED_DEVICE_COUNT": "{{count}} appareils reçus",
+    "OWNED_SHARED_DEVICE_COUNT": "{{count}} appareils partagés",
     "SELF_HOSTED_SERVER": "Serveur auto-hébergé",
     "SELF_HOSTED_SERVER_DESCRIPTION": "Configurer l’adresse et la clé",
     "THIRD_PARTY_SERVICES": "Services tiers",

@@ -1,10 +1,12 @@
 import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DataService } from '../../../core/services/data.service';
 import { UpdateService } from '../../../core/services/update.service';
 import { AuthService } from '../../../core/services/auth.service';
+import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
 import { UserService } from '../../../core/services/user.service';
 import { MessageService } from '../../../sections/message/message.service';
 import { TabProfileComponent } from './tab-profile';
@@ -17,7 +19,7 @@ describe('profile entitlement production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
 
   async function render(name: string | null, limit: number | null, used: number | null, currentVersion = '3.0.0') {
-    const data = { auth: { uuid: 'user-a' }, sessionEpoch: 1,
+    const data = { auth: { uuid: 'user-a' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
       user: { username: 'User', avatar: '', phone: '',
         subscriptionPlan: name ? { name: name.toLowerCase(), display_name: name } : null,
         entitlements: limit === null ? {} : { 'iot.devices': limit } },
@@ -29,10 +31,11 @@ describe('profile entitlement production template', () => {
     const auth = { logout: vi.fn() };
     const update = { currentVersion, hasNewVersion: false };
     await TestBed.configureTestingModule({ imports: [TabProfileComponent], providers: [
-      provideIonicAngular({ animated: false }), provideTranslateService(),
+      provideIonicAngular({ animated: false }), provideTranslateService(), provideRouter([]),
       { provide: DataService, useValue: data },
       { provide: UpdateService, useValue: update },
       { provide: AuthService, useValue: auth },
+      { provide: DeviceV2SharingService, useValue: { getOwnedSharedDeviceCount: () => of(0) } },
       { provide: UserService, useValue: users },
       { provide: MessageService, useValue: { unreadTotal: 0, init: vi.fn(async () => undefined) } },
       { provide: NavController, useValue: navigation },

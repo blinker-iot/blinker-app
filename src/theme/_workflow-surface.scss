@@ -103,7 +103,11 @@
   ion-header ion-toolbar {
     --padding-start: max(6px, var(--ion-safe-area-left, 0px));
     --padding-end: max(6px, var(--ion-safe-area-right, 0px));
-    ion-title { position: relative; inset: auto; width: 100%; height: auto; padding-inline: 8px; font-size: 1rem; text-align: center; }
+    ion-title {
+      position: relative; inset: auto; width: 100%; height: auto;
+      padding-left: 8px; padding-right: 8px; padding-inline: 8px;
+      font-size: 1rem; text-align: center;
+    }
     ion-buttons {
       flex-shrink: 0;
       ion-button, ion-back-button {

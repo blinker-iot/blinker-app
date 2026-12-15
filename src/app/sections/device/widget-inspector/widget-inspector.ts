@@ -138,6 +138,7 @@ export class WidgetInspectorComponent {
 
   // Common options with dedicated controls are left out of the generic list.
   get specific(): PageWidgetOptionKey[] {
+    if (this.variant === 'mode' && this.options.style === 'dropdown') return ['style'];
     return [...VARIANT_WIDGET_OPTIONS[this.variant]];
   }
   get currentOptions(): PageWidgetOptionKey[] { return this.specific.filter(key => !ADVANCED_OPTIONS.has(key)); }

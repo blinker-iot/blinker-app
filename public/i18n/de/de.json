@@ -153,6 +153,7 @@
     "SCENE_COUNT": "{{count}} Szenen",
     "DEVICE_SHARING": "Gerätefreigabe",
     "RECEIVED_DEVICE_COUNT": "{{count}} empfangene Geräte",
+    "OWNED_SHARED_DEVICE_COUNT": "{{count}} Geräte freigegeben",
     "SELF_HOSTED_SERVER": "Eigener Server",
     "SELF_HOSTED_SERVER_DESCRIPTION": "Adresse und Schlüssel konfigurieren",
     "THIRD_PARTY_SERVICES": "Drittanbieterdienste",

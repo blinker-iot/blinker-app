@@ -13,26 +13,44 @@ function notifyDispatch(callback?: () => void): void {
 }
 export class HttpTaskApi implements TaskApi {
   private nextAt = 0;
+  private pacedReadDevice?: string;
+  private active = 0;
+  private canNegotiateRead = false;
   constructor(private readonly http: HttpClient) {}
   async execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void): Promise<TaskResponse> {
-    signal.throwIfAborted(); taskDeviceId(id);
-    const owned = taskRequest(request);
-    // Each management request exchanges Prepare + Commit. Respect the existing
-    // physical Broker's 4 exchanges/second; this is pacing, never a success guess.
-    const delay = this.nextAt - performance.now();
-    if (delay > 0) await firstValueFrom(timer(delay).pipe(takeUntil(fromEvent(signal, 'abort'))));
-    signal.throwIfAborted();
+    const pacedDevice = this.pacedReadDevice;
+    this.pacedReadDevice = undefined;
+    // Consume on the next attempt; overlapping calls cannot renew the hint.
+    this.canNegotiateRead = ++this.active === 1;
     try {
-      notifyDispatch(onDispatch);
       signal.throwIfAborted();
-      const response = await firstValueFrom(this.http.post<{ status: number; data: unknown }>(
-        API.DEVICE_V2.TASKS(id), owned, { observe: 'response' },
-      ).pipe(timeout(20000), takeUntil(fromEvent(signal, 'abort'))));
+      taskDeviceId(id);
+      const owned = taskRequest(request);
+      const read = owned.operation === 'read' || owned.operation === 'catalog';
+      // Keep the Prepare + Commit cooldown unless the Broker has taken over
+      // pacing for the immediately following READ of this same device.
+      const delay = this.nextAt - performance.now();
+      if (delay > 0 && !(read && pacedDevice === id)) {
+        await firstValueFrom(timer(delay).pipe(takeUntil(fromEvent(signal, 'abort'))));
+      }
       signal.throwIfAborted();
-      if (response.status !== 200 || response.body?.status !== 200
-        || !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('Cache-Control') ?? '')) throw new Error('TASK_RESPONSE_INVALID');
-      return taskResponse(response.body.data, id, owned);
-    } finally { this.nextAt = performance.now() + 550; }
+      try {
+        notifyDispatch(onDispatch);
+        signal.throwIfAborted();
+        const response = await firstValueFrom(this.http.post<{ status: number; data: unknown }>(
+          API.DEVICE_V2.TASKS(id), owned, { observe: 'response' },
+        ).pipe(timeout(20000), takeUntil(fromEvent(signal, 'abort'))));
+        signal.throwIfAborted();
+        if (response.status !== 200 || response.body?.status !== 200
+          || !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('Cache-Control') ?? '')) throw new Error('TASK_RESPONSE_INVALID');
+        const result = taskResponse(response.body.data, id, owned);
+        if (this.canNegotiateRead && read && result.evidence === 'fresh') {
+          const pacing = response.headers.getAll('X-Blinker-Task-Read-Pacing');
+          if (pacing?.length === 1 && pacing[0] === 'broker-v1') this.pacedReadDevice = id;
+        }
+        return result;
+      } finally { this.nextAt = performance.now() + 550; }
+    } finally { --this.active; }
   }
 }
 
@@ -133,6 +151,21 @@ export class DeviceTaskClient {
     const table = await this.readRecords(id, revision, count, signal, account);
     signal.throwIfAborted(); this.assertAccount(account);
     return { catalog, table };
+  }
+  // The create form does not display existing definitions. Read them only
+  // when the durable journal needs a complete table for manual reconciliation.
+  async creationSnapshot(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void):
+    Promise<{ catalog: TaskCatalog; revision: number; count: number; records?: TaskRecord[]; journal: TaskPendingState }> {
+    const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
+    signal.throwIfAborted(); this.assertAccount(account);
+    let journal = await this.inspect(id), records: TaskRecord[] | undefined;
+    signal.throwIfAborted(); this.assertAccount(account);
+    if (journal.pending) {
+      ({ records } = await this.readRecords(id, revision, count, signal, account));
+      journal = await this.inspect(id);
+    }
+    signal.throwIfAborted(); this.assertAccount(account);
+    return { catalog, revision, count, records, journal };
   }
   private async readCatalog(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void): Promise<{ catalog: TaskCatalog; revision: number; count: number }> {
     const account = this.capture(), key = this.key(account, id), generation = this.catalogGeneration;

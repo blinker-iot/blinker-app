@@ -53,6 +53,7 @@ export class MessagePage implements OnInit, OnDestroy {
   private currentDetail: MessageItem | null = null;
   private detailEpoch = -1;
   private destroyed = false;
+  private restoreFailed = false;
   openingInvitation = false;
   get detailItem(): MessageItem | null {
     return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail : null;
@@ -110,7 +111,9 @@ export class MessagePage implements OnInit, OnDestroy {
         if (previousMessageId) this.resetDetail();
         return;
       }
-      void initialization.then(() => this.openMessageById(messageId));
+      void initialization.then(ready => {
+        if (ready && !this.destroyed && this.routeMessageId === messageId) return this.openMessageById(messageId);
+      });
     });
   }
 
@@ -120,21 +123,33 @@ export class MessagePage implements OnInit, OnDestroy {
     this.routeSubscription?.unsubscribe();
   }
 
-  private async initialize(): Promise<void> {
+  private async initialize(): Promise<boolean> {
     try {
       await this.messageService.init();
-    } catch {
+    } catch (error) {
       // The service exposes a stable UI-safe error; the page renders it below.
-      return;
+      this.restoreFailed = error instanceof Error && error.message === 'MESSAGE_AUTH_RESTORE_UNAVAILABLE';
+      return !this.restoreFailed;
     }
     if (!this.messageService.hasLoaded && !this.messageService.loading) {
       await this.loadFirst();
     }
+    return !this.destroyed;
   }
 
   async loadFirst(): Promise<void> {
     this.actionError = '';
     try {
+      if (this.restoreFailed) {
+        await this.messageService.init();
+        if (this.destroyed) return;
+        this.restoreFailed = false;
+        if (this.routeMessageId) {
+          await this.openMessageById(this.routeMessageId);
+          return;
+        }
+        if (this.messageService.hasLoaded) return;
+      }
       await this.messageService.loadFirst();
     } catch {
       if (!this.messageService.errorMessage) {

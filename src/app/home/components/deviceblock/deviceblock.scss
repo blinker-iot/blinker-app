@@ -7,7 +7,7 @@
 
 .device-card {
   --device-card-radius: 18px;
-  --device-card-side: 100cqw;
+  --device-card-side: var(--device-card-width-px, 156px);
   --device-card-height: min(220px, var(--device-card-side));
   --device-card-header-height: max(24px, 1.1375rem);
   --device-card-footer-height: max(44px, calc(10px + 2.0125rem));
@@ -27,7 +27,12 @@
 }
 
 .device-card.wide {
-  --device-card-side: calc((100cqw - 12px) / 2);
+  --device-card-side: calc((var(--device-card-width-px, 324px) - 12px) / 2);
+}
+
+@supports (width: 1cqw) {
+  .device-card { --device-card-side: 100cqw; }
+  .device-card.wide { --device-card-side: calc((100cqw - 12px) / 2); }
 }
 
 .device-heading {

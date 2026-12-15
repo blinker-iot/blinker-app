@@ -1,0 +1,138 @@
+import { TestBed } from '@angular/core/testing';
+import { StepperWidgetComponent } from './stepper-widget';
+import type { PanelCard } from '../widget-kit';
+
+describe('stepper native numeric entry', () => {
+  beforeEach(async () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+    await TestBed.configureTestingModule({ imports: [StepperWidgetComponent] }).compileComponents();
+    vi.useFakeTimers();
+  });
+  afterEach(() => { TestBed.resetTestingModule(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  function create(role: 'property' | 'action' = 'property', rows = 2) {
+    let model: PanelCard = {
+      widget: { widgetId: 'numeric-stepper', endpointKey: 'level', type: 'slider', variant: 'stepper', title: '设定值',
+        grid: { x: 0, y: 0, width: 4, height: rows } },
+      field: { id: 1, key: 'level', role, valueType: 'number', readable: true, writable: true, notifies: true,
+        minimum: 0, maximum: 100, step: 1, unit: '%' },
+      value: 40, display: '40', draft: '', error: '', disabled: false,
+    };
+    const fixture = TestBed.createComponent(StepperWidgetComponent), act = vi.fn();
+    fixture.componentRef.setInput('card', model); fixture.detectChanges();
+    fixture.componentInstance.act.subscribe(act);
+    const input: HTMLInputElement = fixture.nativeElement.querySelector('input.ns-input');
+    const key = (value: string, options: KeyboardEventInit = {}) => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: value, bubbles: true, cancelable: true, ...options }));
+      fixture.detectChanges();
+    };
+    return { fixture, input, act, component: fixture.componentInstance, key, get model() { return model; },
+      focus() { input.dispatchEvent(new FocusEvent('focus')); fixture.detectChanges(); },
+      type(value: string) { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); fixture.detectChanges(); },
+      blur() { input.dispatchEvent(new FocusEvent('blur')); fixture.detectChanges(); },
+      update(next: PanelCard) { model = next; fixture.componentRef.setInput('card', next); fixture.detectChanges(); },
+      send() { fixture.nativeElement.querySelector('button.ns-go').click(); fixture.detectChanges(); },
+    };
+  }
+
+  it.each([1, 2])('uses a real, bounded numeric input with the existing %s-row layout', rows => {
+    const t = create('property', rows);
+    expect(t.input.type).toBe('number'); expect(t.input.inputMode).toBe('decimal');
+    expect([t.input.min, t.input.max, t.input.step]).toEqual(['0', '100', '1']);
+    expect(t.input.getAttribute('aria-label')).toBe('设定值 (%)');
+    expect(t.fixture.nativeElement.querySelectorAll('input.ns-input')).toHaveLength(1);
+    expect(t.model.widget.grid.height).toBe(rows);
+  });
+
+  it('emits one property command on Enter, not on typing or the subsequent blur', () => {
+    const t = create(); t.focus(); t.type('63'); expect(t.act).not.toHaveBeenCalled();
+    t.key('Enter'); t.blur(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 63 });
+    expect(t.input.value).toBe('63'); expect(t.component.numberEditing).toBe(false);
+  });
+
+  it('applies a valid property edit on blur once', () => {
+    const t = create(); t.focus(); t.type('52'); t.blur(); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 52 });
+  });
+
+  it.each(['', '101', '-1', 'invalid'])('never sends invalid or empty entry %s as zero or as the old value', text => {
+    const t = create('action'); t.focus(); t.type(text); t.send();
+    expect(t.act).not.toHaveBeenCalled(); expect(t.component.numberInvalid).toBe(true);
+    t.blur(); expect(t.act).not.toHaveBeenCalled(); expect(t.input.value).toBe('40');
+  });
+
+  it('corrects a rejected value without retaining browser custom validity', () => {
+    const t = create(); t.focus(); t.type('101'); t.key('Enter'); expect(t.input.validationMessage).not.toBe('');
+    t.type('60'); t.key('Enter'); expect(t.input.validationMessage).toBe('');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 60 });
+  });
+
+  it('snaps accepted input using the same endpoint step as the buttons', () => {
+    const t = create(); t.update({ ...t.model, field: { ...t.model.field, step: 15 } });
+    t.focus(); t.type('38'); t.key('Enter');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 45 }); expect(t.input.value).toBe('45');
+  });
+
+  it('keeps an action blur draft local until its existing send button is clicked', () => {
+    const t = create('action'); t.focus(); t.type('70'); t.blur(); expect(t.act).not.toHaveBeenCalled();
+    expect(t.component.value).toBe(70); t.send(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 70 });
+  });
+
+  it('sends a focused action draft once from the send button, including its later blur', () => {
+    const t = create('action'); t.focus(); t.type('75');
+    const pointer = new Event('pointerdown', { bubbles: true, cancelable: true });
+    t.fixture.nativeElement.querySelector('button.ns-go').dispatchEvent(pointer); expect(pointer.defaultPrevented).toBe(true);
+    t.send(); t.blur(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 75 });
+  });
+
+  it('preserves explicit Enter-to-send for an action', () => {
+    const t = create('action'); t.focus(); t.type('80'); t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
+  });
+
+  it('leaves focus after a successful send so another tap starts a fresh draft', () => {
+    const t = create('action'); t.input.focus(); t.fixture.detectChanges(); t.type('75'); t.send();
+    expect(document.activeElement).not.toBe(t.input); expect(t.component.numberEditing).toBe(false);
+    t.input.focus(); t.fixture.detectChanges(); expect(t.component.numberEditing).toBe(true);
+    t.type('80'); t.send(); expect(t.act.mock.calls).toEqual([[{ kind: 'range', value: 75 }], [{ kind: 'range', value: 80 }]]);
+  });
+
+  it('cancels Escape without a command, including its subsequent blur', () => {
+    const t = create(); t.focus(); t.type('89'); t.key('Escape'); t.blur();
+    expect(t.act).not.toHaveBeenCalled(); expect(t.input.value).toBe('40');
+  });
+
+  it('does not overwrite a new report when the user only focused the value', () => {
+    const t = create(); t.focus(); t.update({ ...t.model, value: 55 }); t.blur();
+    expect(t.act).not.toHaveBeenCalled(); expect(t.input.value).toBe('55');
+  });
+
+  it('keeps a deliberate draft across same-binding reports and title changes', () => {
+    const t = create(); t.focus(); t.type('62');
+    t.update({ ...t.model, value: 55, widget: { ...t.model.widget, title: '新名称' } });
+    expect(t.input.value).toBe('62'); t.key('Enter');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 62 });
+  });
+
+  it.each(['binding', 'limits', 'disabled', 'rows', 'unit'] as const)('retires pending entry on %s change without a late write', change => {
+    const t = create(); t.focus(); t.type('90');
+    t.update(change === 'binding' ? { ...t.model, field: { ...t.model.field, id: 2, key: 'other' } }
+      : change === 'limits' ? { ...t.model, field: { ...t.model.field, maximum: 50 } }
+      : change === 'disabled' ? { ...t.model, disabled: true }
+      : change === 'unit' ? { ...t.model, field: { ...t.model.field, unit: 'm' } }
+      : { ...t.model, widget: { ...t.model.widget, grid: { ...t.model.widget.grid, height: 1 } } });
+    t.key('Enter'); t.blur(); expect(t.act).not.toHaveBeenCalled(); expect(t.component.numberEditing).toBe(false);
+  });
+
+  it('does not submit an IME candidate on Enter', () => {
+    const t = create(); t.focus(); t.type('65'); t.key('Enter', { isComposing: true });
+    expect(t.act).not.toHaveBeenCalled(); expect(t.component.numberEditing).toBe(true);
+    t.key('Enter'); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 65 });
+  });
+
+  it('keeps read-only previews from entering numeric edit or sending commands', () => {
+    const t = create('action'); t.fixture.componentRef.setInput('readOnly', true); t.fixture.detectChanges();
+    t.focus(); t.type('80'); t.key('Enter'); t.send();
+    expect(t.input.readOnly).toBe(true); expect(t.component.numberEditing).toBe(false); expect(t.act).not.toHaveBeenCalled();
+  });
+});

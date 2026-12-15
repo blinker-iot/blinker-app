@@ -349,6 +349,12 @@ export const WIDGET_PRESETS = {
     width: 8, height: 2,
     options: { icon: 'terminal', actionText: '发送', multiline: true },
   },
+
+  'mode-dropdown': {
+    type: 'select', variant: 'mode',
+    width: 4, height: 1,
+    options: { style: 'dropdown' },
+  },
 } as const satisfies Record<string, WidgetPreset>;
 
 export type WidgetPresetId = keyof typeof WIDGET_PRESETS;

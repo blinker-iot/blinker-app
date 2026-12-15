@@ -153,6 +153,7 @@
     "SCENE_COUNT": "Сценариев: {{count}}",
     "DEVICE_SHARING": "Общий доступ к устройствам",
     "RECEIVED_DEVICE_COUNT": "Получено устройств: {{count}}",
+    "OWNED_SHARED_DEVICE_COUNT": "Устройств в общем доступе: {{count}}",
     "SELF_HOSTED_SERVER": "Собственный сервер",
     "SELF_HOSTED_SERVER_DESCRIPTION": "Настроить адрес и ключ",
     "THIRD_PARTY_SERVICES": "Сторонние сервисы",

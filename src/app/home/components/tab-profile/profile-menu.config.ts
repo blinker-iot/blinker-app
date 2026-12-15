@@ -4,6 +4,7 @@ import { environment } from 'src/environments/environment';
 export interface ProfileMenuStats {
   roomNum: number;
   receivedDeviceNum: number | null;
+  ownedSharedDeviceCount: number | null;
 }
 
 export interface ProfileMenuGroup {
@@ -43,6 +44,8 @@ export function createProfileMenuGroups(
           id: 'sharing',
           title: translate('PROFILE.DEVICE_SHARING'),
           icon: 'fa-user-group',
+          description: stats.ownedSharedDeviceCount === null ? undefined
+            : translate('PROFILE.OWNED_SHARED_DEVICE_COUNT', { count: stats.ownedSharedDeviceCount }),
           value: stats.receivedDeviceNum === null ? undefined
             : translate('PROFILE.RECEIVED_DEVICE_COUNT', { count: stats.receivedDeviceNum }),
           route: '/share-manager',

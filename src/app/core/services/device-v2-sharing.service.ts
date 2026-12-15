@@ -1,6 +1,6 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, map, Observable } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { parseShareInvitationId } from '../device-v2/sharing/invitation-link';
 
@@ -39,6 +39,18 @@ export type ShareInvitationReference = string | { invitationId: string };
 
 export class DeviceV2SharingService {
   constructor(private readonly http: HttpClient) {}
+
+  getOwnedSharedDeviceCount(): Observable<number> {
+    return this.http.get<{ status: number; data: { ownedSharedDeviceCount: unknown } }>(
+      API.DEVICE_V2.SHARE_SUMMARY,
+    ).pipe(map(response => {
+      const count = this.body(response).data.ownedSharedDeviceCount;
+      if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error('共享设备计数响应无效');
+      }
+      return count;
+    }));
+  }
 
   async listDevice(logicalDeviceId: string): Promise<DeviceV2OwnerShares> {
     const id = this.deviceId(logicalDeviceId);

@@ -14,6 +14,7 @@ import { GatewayHttpError } from '../../../core/model/response.model';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
+import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 86400000;
 const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = {
@@ -35,6 +36,7 @@ export class DeviceTrendsPage implements OnDestroy {
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
+  private bootstrap?: AbortController;
   private controller?: AbortController;
   private generation = 0;
   private visible = false;
@@ -62,7 +64,7 @@ export class DeviceTrendsPage implements OnDestroy {
       }
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
-      if (this.visible && !this.available) { this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' })); }
+      if (this.visible && this.account && !this.available) { this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' })); }
     }));
   }
   get defaultBackHref(): string { return `/device-manager/${this.id}`; }
@@ -105,16 +107,31 @@ export class DeviceTrendsPage implements OnDestroy {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
     this.appliedEndInput = '';
     this.state.update(s => ({ ...s, rangeMs: DAY, from: 0, to: 0, endInput: '' }));
+    const controller = this.bootstrap = new AbortController();
+    void this.openWhenReady(controller);
+  }
+  private async openWhenReady(controller: AbortController): Promise<void> {
     try {
+      if (this.data.authRestoreCompleted?.value === false || this.data.initCompleted?.value === false) {
+        await waitForDevicePageBootstrap(this.data, controller.signal, () => API.BASE_URL,
+          { changed: 'PERIODIC_HISTORY_ACCOUNT_CHANGED', unavailable: 'PERIODIC_HISTORY_CONTEXT_UNAVAILABLE' });
+      }
+      if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('PERIODIC_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       if (!this.available) throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE');
       if (this.canQuery) void this.refresh();
-    } catch { this.state.update(s => ({ ...s, error: '请登录并从有效的 V2 设备重新进入。' })); }
+    } catch {
+      if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
+        this.state.update(s => ({ ...s, error: '请登录并从有效的 V2 设备重新进入。' }));
+    }
   }
   ionViewWillLeave(): void { this.close(); }
   ngOnDestroy(): void { this.destroyed = true; this.close(); this.subscriptions.unsubscribe(); }
-  close(): void { this.visible = false; this.account = undefined; this.clear(); }
+  close(): void {
+    this.bootstrap?.abort(); this.bootstrap = undefined;
+    this.visible = false; this.account = undefined; this.clear();
+  }
   private clear(preserveFilter = false): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
     if (!preserveFilter) this.readFailed = false;

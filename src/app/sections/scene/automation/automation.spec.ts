@@ -61,6 +61,48 @@ function expectTransportGuidance(message: string, cause: string): void {
 }
 
 describe('minimal automation view lifecycle', () => {
+  it('keeps opposite On/Off rules on one target independent through create and enable, with the real intent journal', async () => {
+    const f = transportSetup(), rules: AutomationRule[] = [];
+    f.api.list.mockImplementation(async () => ({ rules: structuredClone(rules), nextAfter: null }));
+    f.api.write.mockImplementation(async intent => {
+      if (intent.operation !== 'put') throw new Error('unexpected retirement');
+      if (!('condition' in intent.body)) throw new Error('expected typed condition');
+      const rule: AutomationRule = { ...intent.body, ruleId: intent.ruleId,
+        definitionRevision: intent.body.expectedRevision + 1, condition: intent.body.condition, policyVersion: 2,
+        status: intent.body.enabled ? 'waiting-baseline' : 'disabled', targetOutcomeUnknown: false,
+        retiredAtMs: null, updatedAtMs: 1 };
+      const index = rules.findIndex(r => r.ruleId === rule.ruleId);
+      if (index < 0) rules.push(rule); else rules[index] = rule;
+      return { rule: structuredClone(rule), recentExecutions: [] };
+    });
+    try {
+      await f.service.open();
+      for (const [direction, value] of [['rising', true], ['falling', false]] as const) {
+        expect(await f.service.create('source:1', 'target:1', value, { kind: 'boolean-edge', direction })).toBe(true);
+        await vi.waitFor(() => expect(f.service.state().busy).toBe(false));
+      }
+      expect(rules).toHaveLength(2); expect(rules[0].ruleId).not.toBe(rules[1].ruleId);
+      expect(rules.map(r => r.target.value)).toEqual([true, false]);
+      expect(rules.every(r => r.target.deviceId === 'target' && !r.enabled)).toBe(true);
+      for (const rule of [...rules]) {
+        await f.service.toggle(rule); await vi.waitFor(() => expect(f.service.state().busy).toBe(false));
+      }
+      expect(rules.map(r => [r.enabled, r.target.value, r.condition])).toEqual([
+        [true, true, { kind: 'boolean-edge', direction: 'rising' }],
+        [true, false, { kind: 'boolean-edge', direction: 'falling' }],
+      ]);
+      expect(f.api.write).toHaveBeenCalledTimes(4); expect(await f.client.pending()).toEqual([]);
+      expect(f.storage.size).toBe(0);
+    } finally { f.service.ngOnDestroy(); }
+  });
+
+  it('does not present retirement as settlement of an UNKNOWN target execution', () => {
+    const retired = { ...detail.rule, enabled: false, retiredAtMs: 2, status: 'retired' as const, targetOutcomeUnknown: true };
+    const before = structuredClone(retired);
+    expect(automationRuleStatus(retired)).toBe('已删除 · 上次执行待确认');
+    expect(retired).toEqual(before);
+    expect(automationExecutionText.outcome_unknown).toBe('结果未知，不自动重发');
+  });
   it.each(transportErrors)('DS-4 identifies a read-only $code without implying a write exists or automatically retrying', async failure => {
     const f = transportSetup(); f.api.list.mockRejectedValueOnce(transportError(failure));
     try {

@@ -45,6 +45,7 @@ import { EmbeddedPanelSession, SavedPanelEdit } from './embedded-panel-session';
 import { InlineWidgetPropertiesComponent } from './inline-widget-properties';
 import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { API } from '../../../configs/api.config';
+import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-panel-sizing.directive';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext, DeviceV2AccountSource } from '../../../core/device-v2/account-scope';
 type EditorMode = 'edit' | 'layout' | 'preview';
 
@@ -65,6 +66,7 @@ type EditorMode = 'edit' | 'layout' | 'preview';
     IonToolbar,
     FormsModule,
     PageWidgetComponent,
+    LegacyPanelSizingDirective,
     PanelSortableDirective,
     PanelSortItemDirective,
     NgTemplateOutlet,

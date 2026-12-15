@@ -22,6 +22,7 @@ import { InlineWidgetPropertiesComponent } from './inline-widget-properties';
 import { PanelEditorPage } from './panel-editor.page';
 import { PanelSortableDirective, PanelSortItemDirective } from './panel-sortable.directive';
 import { PanelWidgetEditorContextService } from './panel-widget-editor-context.service';
+import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-panel-sizing.directive';
 
 // Keep the production editor, sortable, widgets and property templates. Only
 // Ionic overlay portals are projected locally: JSDOM cannot verify native
@@ -135,6 +136,12 @@ describe('embedded editor production template', () => {
       devices.saveDeviceConfig, layouts.get, layouts.saveCandidate, panels.get, panels.save, consoles.get, consoles.save,
       nav.navigateForward, nav.navigateBack]) expect(fn).not.toHaveBeenCalled();
   }
+
+  it('connects the existing legacy sizing directive to the actual embedded editor grid', () => {
+    const f = render();
+    expect(f.fixture.debugElement.queryAll(By.directive(LegacyPanelSizingDirective))).toHaveLength(1);
+    noRemoteWork();
+  });
 
   function dialog(role = 'cancel') {
     return { present: vi.fn(async () => undefined), onDidDismiss: vi.fn(async () => ({ role })),

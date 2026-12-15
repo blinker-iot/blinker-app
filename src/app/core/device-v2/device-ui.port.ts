@@ -683,12 +683,15 @@ export class DeviceUiPort {
     return new Observable(subscriber => {
       let selected = this.transport(logicalDeviceId).value;
       let cloudState: DeviceUiConnectionState = this.deviceV2.state.value;
+      const initial = this.deviceV2.snapshot(logicalDeviceId);
+      let cloudUnavailable = initial.cloudReachable === false || initial.cloudPresenceLost === true;
       let bleState: DeviceUiConnectionState = this.ble.connectionSnapshot(logicalDeviceId);
       let last: DeviceUiConnectionState | undefined;
 
       const publish = () => {
         const next = selected === 'lan' ? (this.lanSession(logicalDeviceId) ? 'ready' : 'stopped')
-          : selected === 'ble' ? bleState : cloudState;
+          : selected === 'ble' ? bleState
+          : cloudState === 'ready' && cloudUnavailable ? 'stopped' : cloudState;
 
         if (next === last) return;
 
@@ -709,6 +712,14 @@ export class DeviceUiPort {
         publish();
       });
 
+      // An account socket can stay ready while this device reconnects. Emit
+      // that edge so visible pages reacquire their own state observation.
+      const detachCloud = this.deviceV2.store.subscribe((id, snapshot) => {
+        if (id !== logicalDeviceId) return;
+        cloudUnavailable = snapshot.cloudReachable === false || snapshot.cloudPresenceLost === true;
+        publish();
+      });
+
       const lanSubscription = this.lanChanges.subscribe(id => { if (id === logicalDeviceId) publish(); });
 
       const bleSubscription = this.ble.watchConnection(logicalDeviceId).subscribe(value => {
@@ -722,6 +733,7 @@ export class DeviceUiPort {
       return () => {
         transportSubscription.unsubscribe();
         cloudSubscription.unsubscribe();
+        detachCloud();
         bleSubscription.unsubscribe();
         lanSubscription.unsubscribe();
       };

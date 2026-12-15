@@ -155,7 +155,11 @@
           撤销
         </button>
       </div>
-      } @if (!sharedUserCount) {
+      } @if (membersLoading) {
+      <p class="empty-members" role="status"><ion-spinner name="crescent" />正在读取共享成员…</p>
+      } @else if (membersError) {
+      <p class="empty-members error" role="alert">{{ membersError }}</p>
+      } @else if (!sharedUserCount) {
       <p class="empty-members">暂无成员</p>
       }
 

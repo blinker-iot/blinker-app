@@ -312,6 +312,7 @@
     "SCENE_COUNT": "{{count}} scenes",
     "DEVICE_SHARING": "Device sharing",
     "RECEIVED_DEVICE_COUNT": "{{count}} devices received",
+    "OWNED_SHARED_DEVICE_COUNT": "Shared {{count}} devices",
     "SELF_HOSTED_SERVER": "Self-hosted server",
     "SELF_HOSTED_SERVER_DESCRIPTION": "Configure address and key",
     "THIRD_PARTY_SERVICES": "Third-party services",

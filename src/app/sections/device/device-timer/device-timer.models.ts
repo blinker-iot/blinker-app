@@ -89,6 +89,7 @@ export function taskErrorText(error: unknown): string {
     TASK_RETRY_LIMIT: '原请求重试次数已用完，请先刷新核对任务。',
     TASK_CONTRACT_INVALID: '参数或响应不符合任务合同，请核对数值和时间。',
     TASK_ACCOUNT_CHANGED: '账号会话已变化，请重新进入任务页面。',
+    TASK_CONTEXT_UNAVAILABLE: '账号或设备列表尚未加载完成，请检查连接后手动重新查询。',
     TASK_PAGE_UNAVAILABLE: '仅支持当前账号拥有的普通 WiFi 设备；预览、分享和网关任务暂未开放。',
     TASK_TABLE_CHANGED: '任务表已变化，请手动刷新后再操作。',
     TASK_TARGET_UNAVAILABLE: '固件没有允许这个属性参与定时，请刷新后检查设备代码。',

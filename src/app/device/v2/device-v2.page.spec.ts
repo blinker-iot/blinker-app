@@ -19,6 +19,8 @@ import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
+import { clientTimings } from '../../core/device-v2/client-timings';
+import { DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -187,6 +189,97 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it.each([
+    [{ code: 'DEVICE_V2_TARGET_UNREACHABLE' }, 'DEVICE_V2_TARGET_UNREACHABLE', undefined],
+    [{ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' }, 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', undefined],
+    [new DeviceV2RouteError(Bbp2ErrorCode.NegotiationRequired), 'DEVICE_V2_WIRE_REJECTION', 3],
+  ])('records the failing control readiness without replaying the command', async (error, code, wireError) => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    port.sendCommand.mockRejectedValueOnce(error);
+    await page.send(state.value.endpoints[0], true);
+    expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'failure',
+      diagnostic: { code, carrier: 'ble', viewReady: true, cloudAccountReady: false, connectionOpen: true,
+        synchronized: true, manifestAccepted: true, stateFresh: true,
+        ...(wireError === undefined ? {} : { wireError }) } });
+    expect(page.timingText).toContain(code);
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+  it('measures the real port call, not optimistic state, and never logs payloads', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    let finish!: () => void, now = 100;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const log = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const task = page.send(state.value.endpoints[2], 'private-body-token-key');
+      now = 170; state.next({ ...snapshot(), stateRevision: 8 });
+      expect(clientTimings.read('control').records.at(-1)!.outcome).toBe('running');
+      now = 250; finish(); await task;
+      expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'success',
+        evidence: 'protocol-return', physicalExecution: 'unobserved', elapsedMs: 150, phases: { queueMs: 0, commandMs: 150 } });
+      expect(page.timingText).toContain('命令调用 150 ms');
+      expect(page.timingJson + JSON.stringify(log.mock.calls)).not.toContain('private-body-token-key');
+      expect(port.sendCommand).toHaveBeenCalledOnce();
+    } finally { clock.mockRestore(); log.mockRestore(); page.ngOnDestroy(); }
+  });
+  it('records coalesced queue cancellation, failure and navigation cancellation exactly once', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const after = clientTimings.read().records.at(-1)?.id ?? 0;
+    let fail!: (error: Error) => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }));
+    const field = state.value.endpoints[0], task = page.send(field, true);
+    await page.send(field, false); await page.send(field, true);
+    fail(Error('private-error-token')); await task;
+    const records = () => clientTimings.read('control').records.filter(r => r.id > after);
+    expect(records().map(r => r.outcome)).toEqual(['failure', 'cancelled', 'cancelled']);
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    let finish!: () => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const next = page.send(field, true);
+    page.viewActive = false;
+    expect(records().at(-1)!.outcome).toBe('cancelled');
+    finish(); await next;
+    expect(records().at(-1)).toMatchObject({ outcome: 'cancelled', evidence: 'none' });
+    expect(page.timingJson).not.toContain('private-error-token');
+    page.ngOnDestroy();
+  });
+  it('includes actual queued time when a successful command releases the next command', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    let finish!: () => void, now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const task = page.send(state.value.endpoints[0], true);
+      now = 10; await page.send(state.value.endpoints[0], false);
+      now = 40; finish(); await task; await Promise.resolve();
+      expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'success', phases: { queueMs: 30, commandMs: 0 } });
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it.each([true, false])('reacquires a recovered target only while the page is visible (%s)', async visible => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const opens = port.openConnection.mock.calls.length;
+    if (!visible) { page.viewActive = false; page.ngOnChanges(changed('viewActive')); }
+    state.next({ ...snapshot(), stateFresh: false });
+    port.connectionState.next('stopped');
+    expect(page.canControl).toBe(false);
+    port.connectionState.next('ready');
+    await Promise.resolve(); await Promise.resolve();
+    expect(port.openConnection).toHaveBeenCalledTimes(opens + (visible ? 1 : 0));
+    expect(port.sendCommand).not.toHaveBeenCalled();
+    if (visible) {
+      state.next(snapshot());
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+    }
+    page.ngOnDestroy();
+  });
+
   it.each(['carrier', 'readiness', 'freshness'] as const)(
     'QA5 Hold retires old release and queued tails across a %s round trip', async boundary => {
     const { page, port, connectivity, state } = harness();

@@ -14,7 +14,7 @@ import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
 } from '@ionic/angular';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, EMPTY } from 'rxjs';
 
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
@@ -64,6 +64,29 @@ describe('MessagePage', () => {
       expect(service.init).toHaveBeenCalled();
       expect(service.loadFirst).toHaveBeenCalled();
     });
+  });
+
+  it('does not turn a session-restore timeout into a false missing-message result', async () => {
+    const item = message({ id: 'message-deferred', unread: false });
+    queryParamMap.next(convertToParamMap({ messageId: item.id }));
+    service.init.mockRejectedValueOnce(new Error('MESSAGE_AUTH_RESTORE_UNAVAILABLE'));
+    service.getMessage.mockResolvedValue(item);
+    createFixture();
+    await vi.waitFor(() => expect(service.init).toHaveBeenCalledOnce());
+    await Promise.resolve(); expect(service.getMessage).not.toHaveBeenCalled();
+    await page.loadFirst();
+    expect(service.init).toHaveBeenCalledTimes(2);
+    expect(service.getMessage).toHaveBeenCalledExactlyOnceWith(item.id);
+    expect(page.detailItem?.id).toBe(item.id);
+  });
+
+  it('does not open a queued deep link after the page has been destroyed', async () => {
+    let finish!: () => void;
+    service.init.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    queryParamMap.next(convertToParamMap({ messageId: 'message-deferred' }));
+    createFixture(); fixture.destroy(); finish();
+    await Promise.resolve(); await Promise.resolve();
+    expect(service.getMessage).not.toHaveBeenCalled();
   });
 
   it('renders server content and falls back safely for unknown message types', () => {
@@ -297,13 +320,16 @@ describe('TabProfileComponent message badge', () => {
       init: vi.fn().mockResolvedValue(undefined),
     };
     const profile = new TabProfileComponent(
-      {} as never,
+      { authDataChanged: EMPTY } as never,
       {} as never,
       {} as never,
       { instant: (key: string) => key } as never,
       {} as never,
       messageService as never,
       {} as never,
+      {} as never,
+      { url: '/', events: EMPTY } as never,
+      { active: new BehaviorSubject(true) } as never,
     );
 
     profile.ngOnInit();
@@ -317,6 +343,7 @@ describe('TabProfileComponent message badge', () => {
 
     messageService.unreadTotal = 100;
     expect(profile.unreadMessageBadge).toBe('99+');
+    profile.ngOnDestroy();
   });
 });
 

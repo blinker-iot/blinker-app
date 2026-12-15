@@ -117,7 +117,7 @@ describe('AR-4j Page fixed manual GetInfo', () => {
     vi.mocked(WiFiProv.createDevice).mockResolvedValue(device(nextOwner, false));
     vi.mocked(WiFiProv.connect).mockResolvedValue(device(nextOwner));
     vi.mocked(WiFiProv.readBlinkerConfigInfo).mockResolvedValue({ ...info(), localOwner: device(nextOwner).localOwner });
-    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise(resolve => { close = resolve; }));
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise<void>(resolve => { close = resolve; }));
     const next = f.page.connectSoftAp('system-connected'); await turn();
     expect((f.page as any).manualPreparing).toBe(true); expect(f.page.operationBusy).toBe(true);
     finish(info()); await old;
@@ -214,7 +214,7 @@ describe('AR-4g explicit system-connected read-only Page', () => {
 
   it('blocks parallel manual actions while retirement is pending and does not recapture an edited SSID', async () => {
     const f = await setup(); let release!: () => void;
-    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
     const first = f.page.connectSoftAp('system-connected'); await turn();
     expect(f.page.operationBusy).toBe(true); f.page.deviceName = 'OTHER';
     await f.page.connectSoftAp('system-connected'); release(); await first;
@@ -245,7 +245,7 @@ describe('AR-4g explicit system-connected read-only Page', () => {
 
   it('does not replace the clicked account with a new account while waiting for old-owner retirement', async () => {
     const f = await setup(); let release!: () => void;
-    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
     const work = f.page.connectSoftAp('system-connected'); await turn();
     f.data.auth = { uuid: 'other-owner' }; ++f.data.sessionEpoch; f.data.authDataChanged.next();
     release(); await work;

@@ -1,6 +1,7 @@
 import { Directive, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, inject } from '@angular/core';
 import { DragDropManager, KeyboardSensor, PointerActivationConstraints, PointerSensor } from '@dnd-kit/dom';
 import { Sortable, SortableKeyboardPlugin, isSortable } from '@dnd-kit/dom/sortable';
+import { installLegacyInlineTouchAction, installLegacyPanelFeedback, panelLayoutKeyframes } from './panel-sortable-compat';
 export interface PanelSortMove { from: string; to: string; }
 // @dnd-kit/dom Accessibility writes these on the drag activator and does not
 // restore them when a Sortable is destroyed. Keep unrelated host state intact.
@@ -56,12 +57,10 @@ export class PanelSortableDirective implements OnChanges, OnDestroy {
       if (!isSortable(source) || !isSortable(target) || source.id === target.id) return;
 
       this.manager.collisionObserver.disable();
-      const generation = this.generation;
 
+      // Keep the actual hover target. Resetting it to the source synthesizes
+      // another dragover over the same tall card and swaps the order back.
       void this.animateLayout(() => this.sortMoved.emit({ from: String(source.id), to: String(target.id) }))
-        .then(() => {
-          if (!this.destroyed && generation === this.generation) return this.manager.actions.setDropTarget(source.id);
-        })
         .then(() => {
           if (!this.destroyed) this.manager.collisionObserver.enable();
         });
@@ -149,10 +148,8 @@ export class PanelSortableDirective implements OnChanges, OnDestroy {
 
       // Animate the card, leaving its grid cell available at the new location
       // for collision detection. This also covers cells whose index is unchanged.
-      const animation = card.animate([
-        { translate: `${x}px ${y}px` },
-        { translate: '0px 0px' },
-      ], { duration: 240, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' });
+      const animation = card.animate(panelLayoutKeyframes(card, x, y),
+        { duration: 240, easing: 'cubic-bezier(0.25, 1, 0.5, 1)' });
 
       this.animations.set(card, animation);
 
@@ -189,6 +186,7 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
   private sortable?: Sortable;
   private sortAttributes?: Map<string, string | null>;
   private releaseInline?: () => void;
+  private releaseLegacyFeedback?: () => void;
   private readonly modeSubscription = this.grid.inlineModeChanged.subscribe(() => this.updateInlineBindings());
 
   ngOnChanges(): void {
@@ -208,6 +206,7 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
         // Angular owns DOM ordering, including during the drag preview.
         plugins: [SortableKeyboardPlugin],
       }, this.grid.manager);
+      this.releaseLegacyFeedback = installLegacyPanelFeedback(this.element);
       this.grid.registerItem(this.panelSortItem);
       this.updateInlineBindings();
 
@@ -225,6 +224,7 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
       return;
     }
     if (this.releaseInline) return;
+    const releaseTouchAction = installLegacyInlineTouchAction(this.element);
     const document = this.element.ownerDocument;
     let press: { pointerId: number; x: number; y: number } | undefined;
     const stopTracking = () => {
@@ -257,8 +257,9 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
       stopTracking();
       this.grid.beginTap();
       press = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-      // Do not prevent pointerdown or native scrolling. Only an active dnd-kit
-      // drag may capture a pointer; cancellation and scroll can never be taps.
+      // Do not cancel pointerdown. Legacy inline surfaces reserve touch-action
+      // before this event; modern engines keep native scrolling unchanged.
+      // Only an active drag captures a pointer; cancellation is never a tap.
       document.addEventListener('pointermove', move, { capture: true, passive: true });
       document.addEventListener('pointerup', up, true);
       document.addEventListener('pointercancel', cancel, true);
@@ -281,6 +282,7 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
       this.element.removeEventListener('pointerdown', down, true);
       this.element.removeEventListener('click', click, true);
       this.element.removeEventListener('keydown', key, true);
+      releaseTouchAction();
     };
   }
 
@@ -288,6 +290,8 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
     if (!this.sortable) return;
     this.releaseInline?.();
     this.releaseInline = undefined;
+    this.releaseLegacyFeedback?.();
+    this.releaseLegacyFeedback = undefined;
     this.grid.unregisterItem(this.panelSortItem);
     this.sortable.destroy();
     this.sortable = undefined;

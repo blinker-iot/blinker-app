@@ -77,6 +77,7 @@ interface ErrorInfo {
 
 @Injectable({ providedIn: 'root' })
 export class NtfyService {
+  private static readonly LOGOUT_REVOKE_WAIT_MS = 2000;
   private initialized = false;
   private disabledStop?: Promise<void>;
   private storageReady: Promise<void> | null = null;
@@ -88,6 +89,8 @@ export class NtfyService {
   private provisionAccountId: string | null = null;
   private provisionSessionEpoch: number | null = null;
   private revokeInFlight: Promise<boolean> | null = null;
+  private logoutInFlight: Promise<boolean> | null = null;
+  private logoutEpoch: number | null = null;
   private sessionCleanupInFlight: Promise<void> | null = null;
   private listeners: PluginListenerHandle[] = [];
   private subscriptions: Subscription[] = [];
@@ -159,6 +162,7 @@ export class NtfyService {
     if (!this.isAndroid() || !this.dataService.auth?.accessToken) {
       return Promise.resolve(false);
     }
+    if (this.logoutEpoch === this.dataService.sessionEpoch) return Promise.resolve(false);
     if (this.revokeInFlight) {
       return this.revokeInFlight.then(() => this.ensureInstallation());
     }
@@ -189,6 +193,41 @@ export class NtfyService {
     this.provisionAccountId = accountId;
     this.provisionSessionEpoch = sessionEpoch;
     this.provisionInFlight = tracked;
+    return tracked;
+  }
+
+  revokeForLogout(): Promise<boolean> {
+    if (!this.isAndroid()) return Promise.resolve(true);
+    const epoch = this.dataService.sessionEpoch, accountId = this.currentAccountId();
+    if (this.logoutInFlight && this.logoutEpoch === epoch) return this.logoutInFlight;
+    this.logoutEpoch = epoch;
+    // Fence provisioning immediately, but keep the serialized revocation job
+    // alive so a late response cannot become a different account's record.
+    const revocation = this.revoke().catch(() => false);
+    const task = (async () => {
+      await this.stopSubscription(true);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const revoked = await Promise.race([
+          revocation,
+          new Promise<boolean>(resolve => {
+            timer = setTimeout(() => resolve(false), NtfyService.LOGOUT_REVOKE_WAIT_MS);
+          }),
+        ]);
+        if (!revoked) {
+          await this.loadStoredInstallation();
+          const record = this.storedInstallation;
+          if (record && (this.dataService.sessionEpoch === epoch || record.ownerAccountId === accountId)) {
+            await this.preserveForCleanup(record, false);
+          }
+        }
+        return revoked;
+      } finally { if (timer !== undefined) clearTimeout(timer); }
+    })();
+    const tracked = task.finally(() => {
+      if (this.logoutInFlight === tracked) this.logoutInFlight = null;
+    });
+    this.logoutInFlight = tracked;
     return tracked;
   }
 
@@ -359,13 +398,13 @@ export class NtfyService {
         attempt <= NTFY_CONFIG.provisionRetryDelaysMs.length;
         attempt += 1
       ) {
-        if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
+        if (!this.isCurrentSession(accountId, sessionEpoch, true)) return false;
         try {
           const response = await this.postInstallation(record);
           record.serverInstallationId = response.installation.id;
           record.state = response.installation.state;
           delete record.ntfy;
-          if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
+          if (!this.isCurrentSession(accountId, sessionEpoch, true)) return false;
           await this.persist(record);
           break;
         } catch (error) {
@@ -394,7 +433,7 @@ export class NtfyService {
       attempt <= NTFY_CONFIG.revokeRetryDelaysMs.length;
       attempt += 1
     ) {
-      if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
+      if (!this.isCurrentSession(accountId, sessionEpoch, true)) return false;
       try {
         const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.DETAIL(record.serverInstallationId),
@@ -644,7 +683,7 @@ export class NtfyService {
 
   private currentMessageId(message: NtfyMessage): string | null {
     const record = this.storedInstallation;
-    if (!record || record.state !== 'active' || record.ownerAccountId !== this.currentAccountId()
+    if (this.logoutEpoch === this.dataService.sessionEpoch || !record || record.state !== 'active' || record.ownerAccountId !== this.currentAccountId()
       || !record.ntfy || message?.topic !== record.ntfy.topic || message.event !== 'message') return null;
     const value = message?.raw?.['sequence_id'];
     return typeof value === 'string' ? normalizeMessageId(value) : null;
@@ -735,9 +774,10 @@ export class NtfyService {
     return this.text(this.dataService.user?.id, 128);
   }
 
-  private isCurrentSession(accountId: string, sessionEpoch: number): boolean {
+  private isCurrentSession(accountId: string, sessionEpoch: number, allowLogout = false): boolean {
     return this.dataService.sessionEpoch === sessionEpoch
-      && this.currentAccountId() === accountId;
+      && this.currentAccountId() === accountId
+      && (allowLogout || this.logoutEpoch !== sessionEpoch);
   }
 
   private async preserveForCleanup(
@@ -854,7 +894,8 @@ export class NtfyService {
     if (error instanceof HttpErrorResponse) {
       const body = this.record(error.error);
       const code = body?.['errorCode'] ?? body?.['code'];
-      const retryAfter = Number(error.headers?.get('Retry-After'));
+      const retryHeader = error.headers?.get('Retry-After');
+      const retryAfter = retryHeader?.trim() ? Number(retryHeader) : NaN;
       return {
         status: error.status,
         code: code === undefined || code === null ? `HTTP_${error.status}` : String(code),

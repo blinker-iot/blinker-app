@@ -9,6 +9,7 @@
 .task-busy { display: flex; align-items: flex-start; gap: 12px; }
 .task-busy ion-spinner { flex: 0 0 24px; width: 24px; height: 24px; }
 .task-diagnostics { padding-block: 4px; }
+.client-timing { color: var(--blinker-text-secondary); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .task-diagnostics details + details { border-top: 1px solid var(--blinker-divider); }
 .task-pending { border: 1px solid var(--ion-color-warning); }
 .task-pending > strong { font-size: 1.0625rem; line-height: 1.5; }

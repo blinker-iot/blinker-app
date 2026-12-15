@@ -36,6 +36,89 @@ const response = (kind: 'online' | 'unconfirmed' | 'unavailable' = 'online') => 
     issuedAt: kind === 'online' ? now + 100 : null, stateUpdatedAt: kind === 'online' ? now + 500 : null },
 });
 
+describe('safe completion stage timings', () => {
+  it('records a failed Cloud read and explicit recheck without repeating the WiFi write', async () => {
+    const f = setup();
+    f.management.readProvisioningCloudV2.mockRejectedValueOnce(Object.assign(Error('private-fixture-password'),
+      { code: 'private-fixture-token', status: 0 }));
+    await f.page.provision();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'unavailable', reason: 'read-error' });
+    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 1, phase: 'read', outcome: 'failure', code: 'OTHER', status: 0 });
+    expect(f.page.completionTimingSummary).toContain('网络错误');
+    const first = JSON.parse(f.page.completionTimingsJson);
+    expect(first.version).toBe(1); expect(first.events).toHaveLength(6);
+    expect(f.page.completionTimingsJson).not.toMatch(/private-fixture|fixture-target|completion-owner|device_1111/);
+    await f.page.checkCompletionCloud();
+    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 2, phase: 'read', outcome: 'success', result: 'online' });
+    expect(f.page.completionDiagnostics.some(event => event.run === 1 && event.outcome === 'failure')).toBe(true);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(2);
+    expect(f.store.complete).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled();
+  });
+
+  it('does not append a late observation after leaving the original page', async () => {
+    const f = setup(), read = deferred<ReturnType<typeof response>>();
+    f.management.readProvisioningCloudV2.mockReturnValueOnce(read.promise);
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'read', outcome: 'enter' });
+    f.page.ionViewWillLeave(); const saved = f.page.completionTimingsJson;
+    read.resolve(response()); await work;
+    expect(f.page.completionTimingsJson).toBe(saved);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+});
+
+describe('SoftAP WebView network return', () => {
+  function softAp() {
+    const f = setup(); f.page.transport = 'softap';
+    f.page.selectedDevice = { ...f.page.selectedDevice!, transport: 'softap' };
+    let online = false;
+    vi.spyOn(window.navigator, 'onLine', 'get').mockImplementation(() => online);
+    return { ...f, online: () => { online = true; window.dispatchEvent(new Event('online')); } };
+  }
+
+  it('waits after actual owner close, then uses the original fenced read without resending WiFi', async () => {
+    const f = softAp(), close = deferred<void>();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
+    const work = tracked(f.page.provision()); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(f.page.completionDiagnostics.at(-1)?.phase).toBe('closeLocal');
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    close.resolve(); await turn();
+    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'assertCloud', outcome: 'enter' });
+    window.dispatchEvent(new Event('online')); await turn();
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    f.online(); await work;
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
+    expect(WiFiProv.provision).toHaveBeenCalledOnce(); expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled();
+  });
+
+  it('uses the existing total deadline and preserves the confirmed WiFi receipt if network never returns', async () => {
+    const f = softAp(), work = tracked(f.page.provision()); await turn();
+    await vi.advanceTimersByTimeAsync(30000); await work;
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', reason: 'timeout', outcome: 'wifi-connected' });
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    f.online(); await turn(); expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+  });
+
+  it('removes the network wait when leaving and does not resume a late Cloud read', async () => {
+    const f = softAp(), work = tracked(f.page.provision()); await turn();
+    f.page.ionViewWillLeave(); await work; const saved = f.page.completionTimingsJson;
+    f.online(); await turn();
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(f.page.completionTimingsJson).toBe(saved);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not let network return bypass a changed identity or trigger another configuration write', async () => {
+    const f = softAp(), work = tracked(f.page.provision()); await turn();
+    (f.page as any).confirmedIdentityContext = { ...identity, credentialVersion: 2 };
+    f.online(); await work;
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'blocked', reason: 'context-changed' });
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+});
+
 describe('terminal onboarding recovery exit', () => {
   it('leaves an explicit WiFi rejection without restarting identity, Cloud reads or configuration', async () => {
     const f = setup(); vi.mocked(WiFiProv.provision).mockResolvedValueOnce({ success: false });

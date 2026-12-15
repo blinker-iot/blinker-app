@@ -30,6 +30,8 @@
         [editingActive]="viewActive" (changed)="panelEditChanged.emit()" (saved)="acceptPanelEdit($event)" />
     } @else {
 
+    <small class="client-timing" data-client-timing-page="control" [attr.data-client-timings]="timingJson">{{ timingText }}</small>
+
     @if (error) {
       <section class="notice error" role="alert">
         <span>{{ error }}</span>

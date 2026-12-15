@@ -23,6 +23,7 @@ import { DeviceV2HistoryService } from '../../../core/services/device-v2-history
 import { DeviceV2ManifestCache } from '../../../core/services/device-v2-manifest-cache.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
+import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 24 * 60 * 60 * 1000;
 const TYPE_LABELS = ['开关', '整数', '非负整数', '数值', '数值', '文字'];
@@ -57,6 +58,7 @@ export class DeviceStoragePage implements OnDestroy {
   private generation = 0;
   private controller?: AbortController;
   private account?: DeviceV2AccountContext;
+  private bootstrap?: AbortController;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
     private readonly history: DeviceV2HistoryService, private readonly manifests: DeviceV2ManifestCache,
@@ -73,7 +75,7 @@ export class DeviceStoragePage implements OnDestroy {
       else if (this.visible && this.accountCurrent() && !this.state().error) void this.refresh();
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
-      if (this.visible && !this.available) {
+      if (this.visible && this.account && !this.available) {
         this.cancelAndClear(); this.state.update(s => ({ ...s, error: '设备不可用或权限已变化，请刷新设备列表。' }));
       }
     }));
@@ -115,16 +117,29 @@ export class DeviceStoragePage implements OnDestroy {
 
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
+    const controller = this.bootstrap = new AbortController();
+    void this.openWhenReady(controller);
+  }
+  private async openWhenReady(controller: AbortController): Promise<void> {
     try {
+      if (this.data.authRestoreCompleted?.value === false || this.data.initCompleted?.value === false) {
+        await waitForDevicePageBootstrap(this.data, controller.signal, () => API.BASE_URL,
+          { changed: 'STATE_HISTORY_ACCOUNT_CHANGED', unavailable: 'STATE_HISTORY_CONTEXT_UNAVAILABLE' });
+      }
+      if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('STATE_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       if (!this.available) throw Error('STATE_HISTORY_DEVICE_UNAVAILABLE');
       if (this.visibility.active.value) void this.refresh();
-    } catch (error) { this.state.update(s => ({ ...s, error: this.errorText(error) })); }
+    } catch (error) {
+      if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
+        this.state.update(s => ({ ...s, error: this.errorText(error) }));
+    }
   }
   ionViewWillLeave(): void { this.close(); }
   ngOnDestroy(): void { this.destroyed = true; this.close(); this.subscriptions.unsubscribe(); }
   close(): void {
+    this.bootstrap?.abort(); this.bootstrap = undefined;
     this.visible = false; this.account = undefined; this.cancelAndClear();
     this.state.update(s => ({ ...s, error: '' }));
   }

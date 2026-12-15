@@ -8,10 +8,15 @@
 .orb {
   position: relative;
 
-  width: min(112px, 100cqi, 100cqb);
-
+  width: var(--legacy-memory-size, 112px);
+  height: var(--legacy-memory-size, 112px);
   aspect-ratio: 1;
   overflow: hidden;
+
+  @supports (width: 1cqi) and (height: 1cqb) {
+    width: min(112px, 100cqi, 100cqb);
+    height: auto;
+  }
 
   border: 1px solid color-mix(in srgb, var(--ui-accent) 25%, transparent);
 

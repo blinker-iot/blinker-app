@@ -4,7 +4,7 @@
       <ion-back-button text="" [defaultHref]="defaultBackHref"></ion-back-button>
     </ion-buttons>
     <ion-title>固件更新</ion-title>
-    @if (loaded && !usingTestData) {
+    @if (loaded && supportsLegacyUpdate) {
     <ion-buttons slot="end">
       <ion-button aria-label="检查更新" [disabled]="checking || isWorking" (click)="refreshStatus()">
         <i class="fa-light fa-rotate-right" [class.fa-spin]="checking"></i>
@@ -39,6 +39,7 @@
       </div>
       }
 
+      @if (showUpdateControls) {
       <div class="status-action">
         @if (canUpdate) {
         <button type="button" class="primary-action" (click)="updateDevice()">
@@ -62,6 +63,7 @@
         </button>
         }
       </div>
+      }
     </section>
 
     @if (usingTestData) {
@@ -71,6 +73,7 @@
     </p>
     }
 
+    @if (showUpdateControls) {
     <div class="section-label">版本信息</div>
     <section class="surface-card version-card">
       <div class="version-row">
@@ -86,6 +89,7 @@
         <p>{{ releaseDescription }}</p>
       </div>
     </section>
+    }
 
     @if (usingTestData) {
     <div class="section-label">调试状态</div>

@@ -121,11 +121,19 @@
                 <input id="device-prefix" type="text" placeholder="默认 BLINKER_" [(ngModel)]="devicePrefix" [disabled]="!canOperate || operationBusy || isScanning" />
               </div>
             </div>
-            <button type="button" class="primary-button compact" [disabled]="!canOperate || operationBusy || !nativeSupported" (click)="toggleBleScan()">
+            <button type="button" class="primary-button compact" [disabled]="!canOperate || operationBusy || !nativeSupported || (!isScanning && scanRetrySeconds > 0)" (click)="toggleBleScan()">
               <i [class]="isScanning ? 'fa-light fa-stop' : 'fa-light fa-radar'" aria-hidden="true"></i>
               {{ isScanning ? '停止扫描' : '扫描 ESP32' }}
             </button>
           </div>
+
+          @if (scanRetrySeconds > 0) {
+            <p class="scan-timing" role="status" [attr.data-ble-scan-retry-seconds]="scanRetrySeconds">扫描频率受限，{{ scanRetrySeconds }} 秒后可重试。</p>
+          }
+          @if (scanFailureHint) { <p class="scan-timing">{{ scanFailureHint }}</p> }
+          @if (provisioningDiagnosticsEnabled && scanTimingSummary) {
+            <p class="scan-timing" [attr.data-ble-scan-timings]="scanTimingsJson">{{ scanTimingSummary }}</p>
+          }
 
           <div class="device-list">
             @for (device of devices; track device.id) {
@@ -194,6 +202,10 @@
           }
         }
       </section>
+    }
+
+    @if (provisioningDiagnosticsEnabled && localTimingSummary) {
+      <p class="scan-timing" [attr.data-provisioning-local-timings]="localTimingsJson">{{ localTimingSummary }}</p>
     }
 
     @if (!completion && sessionReady && !wifiReceiptUnknown) {
@@ -310,6 +322,9 @@
             </span>
           </div>
         </div>
+        @if (provisioningDiagnosticsEnabled && completionTimingSummary) {
+          <p class="completion-timing" [attr.data-provisioning-timings]="completionTimingsJson">{{ completionTimingSummary }}</p>
+        }
         <details class="completion-diagnostics">
           <summary>查看配网详情</summary>
           <dl>

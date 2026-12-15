@@ -28,9 +28,9 @@ vi.mock('@dnd-kit/dom', async importOriginal => Object.assign(
   },
 }));
 
-vi.mock('@dnd-kit/dom/sortable', () => ({
+vi.mock('@dnd-kit/dom/sortable', async importOriginal => ({
   SortableKeyboardPlugin: class {},
-  isSortable: () => false,
+  isSortable: (await importOriginal<typeof import('@dnd-kit/dom/sortable')>()).isSortable,
   Sortable: class {
     index: number;
     destroy = vi.fn();
@@ -49,6 +49,121 @@ vi.mock('@dnd-kit/dom/sortable', () => ({
     }
   },
 }));
+
+describe('panel sort monitor moves real sortable entities before visual feedback', () => {
+  let grid: PanelSortableDirective;
+  let state: any;
+  let panel: HTMLElement;
+  let sortables: Array<import('@dnd-kit/dom/sortable').Sortable>;
+  let animations: Array<{ cancel: ReturnType<typeof vi.fn>; onfinish: (() => void) | null }>;
+  let moved: ReturnType<typeof vi.fn>;
+  let finished: ReturnType<typeof vi.fn>;
+
+  const order = () => Array.from(panel.children, cell => cell.id);
+  const settle = async () => { for (let turn = 0; turn < 6; turn++) await Promise.resolve(); };
+  const over = (target: import('@dnd-kit/dom/sortable').Sortable) => {
+    state.listeners.get('dragover')({ operation: { source: sortables[0].draggable, target: target.droppable } });
+  };
+
+  beforeEach(async () => {
+    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    const { Sortable } = await vi.importActual<typeof import('@dnd-kit/dom/sortable')>('@dnd-kit/dom/sortable');
+    grid = new PanelSortableDirective(); grid.sortInline = true;
+    state = dnd.managers.at(-1);
+    panel = document.createElement('div'); document.body.append(panel);
+    animations = [];
+    sortables = ['endpoint-1', 'endpoint-2', 'endpoint-3'].map((id, index) => {
+      const cell = document.createElement('div'); cell.id = id;
+      const card = document.createElement('div'); cell.append(card); panel.append(cell);
+      vi.spyOn(card, 'getBoundingClientRect').mockImplementation(() =>
+        new DOMRect(0, Array.from(panel.children).indexOf(cell) * 100, 100, 100));
+      // Isolate monitor ordering from visual animation progress; no layout engine.
+      Object.defineProperty(card, 'animate', { configurable: true, value: vi.fn(() => {
+        const animation = { cancel: vi.fn(), onfinish: null };
+        animations.push(animation); return animation;
+      }) });
+      const sortable = new Sortable({ id, index, element: cell, transition: null, plugins: [] }, undefined);
+      vi.spyOn(sortable.droppable, 'refreshShape').mockReturnValue(undefined);
+      grid.registerItem(id);
+      return sortable;
+    });
+    state.registry.droppables = sortables.map(sortable => sortable.droppable);
+    state.dragOperation.source = sortables[0].draggable; state.dragOperation.status.idle = false;
+    moved = vi.fn(({ from, to }) => {
+      const cells = Array.from(panel.children);
+      const fromIndex = cells.findIndex(cell => cell.id === from), toIndex = cells.findIndex(cell => cell.id === to);
+      const [cell] = cells.splice(fromIndex, 1); cells.splice(toIndex, 0, cell);
+      panel.append(...cells);
+      for (const [index, cell] of cells.entries()) sortables.find(sortable => sortable.id === cell.id)!.index = index;
+    });
+    finished = vi.fn(); grid.sortMoved.subscribe(moved); grid.sortFinished.subscribe(finished);
+    state.listeners.get('dragstart')({});
+  });
+
+  afterEach(() => {
+    grid.ngOnDestroy(); sortables.forEach(sortable => sortable.destroy()); panel.remove(); vi.unstubAllGlobals();
+  });
+
+  it('moves on successive valid dragovers and finishes without waiting for visual animations', async () => {
+    over(sortables[1]);
+    expect(order()).toEqual(['endpoint-2', 'endpoint-1', 'endpoint-3']);
+    expect(state.collisionObserver.disable).toHaveBeenCalledOnce();
+    expect(state.actions.setDropTarget).not.toHaveBeenCalled();
+    await settle();
+    expect(state.actions.setDropTarget).not.toHaveBeenCalled();
+    expect(state.collisionObserver.enable).toHaveBeenCalledOnce();
+    expect(animations).toHaveLength(1);
+    over(sortables[2]); await settle();
+    expect(order()).toEqual(['endpoint-2', 'endpoint-3', 'endpoint-1']);
+    expect(moved.mock.calls.map(([move]) => move)).toEqual([
+      { from: 'endpoint-1', to: 'endpoint-2' }, { from: 'endpoint-1', to: 'endpoint-3' },
+    ]);
+    expect(animations[0].cancel).toHaveBeenCalledOnce();
+    state.actions.stop({ canceled: false }); await settle();
+    expect(finished).toHaveBeenCalledExactlyOnceWith(false); expect(grid.dragActive).toBe(false);
+    expect(order()).toEqual(['endpoint-2', 'endpoint-3', 'endpoint-1']);
+    expect(state.collisionObserver.enable).toHaveBeenCalledTimes(2);
+  });
+
+  it('emits a move and a finish without CSS translate support or animation progress', async () => {
+    vi.stubGlobal('CSS', { supports: vi.fn(() => false) });
+    expect(CSS.supports('translate', '10px 20px')).toBe(false);
+    over(sortables[2]); await settle();
+    const card = sortables[1].element!.firstElementChild!;
+    expect(card.animate).toHaveBeenCalledWith([
+      { transform: 'translate3d(0px, 100px, 0)' }, { transform: 'translate3d(0, 0, 0)' },
+    ], expect.any(Object));
+    state.actions.stop({ canceled: false }); await settle();
+    expect(moved).toHaveBeenCalledExactlyOnceWith({ from: 'endpoint-1', to: 'endpoint-3' });
+    expect(finished).toHaveBeenCalledExactlyOnceWith(false);
+    expect(order()).toEqual(['endpoint-2', 'endpoint-3', 'endpoint-1']);
+    expect(state.collisionObserver.enable).toHaveBeenCalledOnce();
+  });
+
+  it('finishes a dragend during pending layout without setting a stale drop target', async () => {
+    over(sortables[1]); state.actions.stop({ canceled: false });
+    await settle();
+    expect(moved).toHaveBeenCalledOnce(); expect(finished).toHaveBeenCalledExactlyOnceWith(false);
+    expect(state.actions.setDropTarget).not.toHaveBeenCalled();
+    expect(state.collisionObserver.enable).toHaveBeenCalledOnce();
+    expect(order()).toEqual(['endpoint-2', 'endpoint-1', 'endpoint-3']);
+  });
+
+  it('does not move for the source itself or a non-sortable target', async () => {
+    over(sortables[0]);
+    state.listeners.get('dragover')({ operation: { source: sortables[0].draggable, target: { id: 'other' } } });
+    await settle();
+    expect(moved).not.toHaveBeenCalled(); expect(state.collisionObserver.disable).not.toHaveBeenCalled();
+    expect(order()).toEqual(['endpoint-1', 'endpoint-2', 'endpoint-3']);
+  });
+
+  it('does not resume pending collision work after destruction', async () => {
+    over(sortables[1]); grid.ngOnDestroy(); await settle();
+    expect(state.actions.setDropTarget).not.toHaveBeenCalled();
+    expect(state.collisionObserver.enable).not.toHaveBeenCalled();
+    expect(finished).not.toHaveBeenCalled();
+  });
+});
 
 describe('panel sort item has drag ownership only during layout', () => {
   let directive: PanelSortItemDirective;
@@ -144,6 +259,7 @@ describe('inline panel sort distinguishes properties, movement and native cancel
   }
 
   beforeEach(() => {
+    vi.stubGlobal('CSS', { supports: vi.fn(() => false) });
     vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
     grid = new PanelSortableDirective();
     grid.sortInline = true;
@@ -178,6 +294,46 @@ describe('inline panel sort distinguishes properties, movement and native cancel
     grid.sortInline = false;
     expect(pointerOptions.activationConstraints()).toEqual([]);
     expect(pointerOptions.preventActivation(event, { element })).toBe(true);
+  });
+
+  it('owns legacy touch action only while inline sorting is enabled, never while ordinary widgets are interactive', () => {
+    expect(element.style.getPropertyValue('touch-action')).toBe('none');
+    grid.sortInline = false; grid.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('');
+    grid.sortInline = true; grid.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('none');
+    directive.sortDisabled = true; directive.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('');
+    directive.sortDisabled = false; directive.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('none');
+    directive.ngOnDestroy();
+    expect(element.style.getPropertyValue('touch-action')).toBe('');
+  });
+
+  it('does not reserve touch action or change the 8px/tap contract on modern engines', () => {
+    grid.sortInline = false; grid.ngOnChanges();
+    vi.stubGlobal('CSS', { supports: vi.fn(() => true) });
+    element.style.setProperty('touch-action', 'pan-y');
+    grid.sortInline = true; grid.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('pan-y');
+    expect(state.input.sensors[0].options.activationConstraints()[0].options.value).toBe(8);
+    expect(pointer('pointerdown').defaultPrevented).toBe(false);
+    pointer('pointerup', 10, 10, 7, document); click();
+    expect(tapped).toHaveBeenCalledExactlyOnceWith('inline-widget');
+    directive.sortDisabled = true; directive.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('pan-y');
+  });
+
+  it('restores an existing legacy style across repeated mode changes without disturbing feedback ownership', () => {
+    grid.sortInline = false; grid.ngOnChanges();
+    element.style.setProperty('touch-action', 'manipulation', 'important');
+    element.style.setProperty('--dnd-transform', 'scale(0.9)');
+    grid.sortInline = true; grid.ngOnChanges(); grid.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('none');
+    grid.sortInline = false; grid.ngOnChanges();
+    expect(element.style.getPropertyValue('touch-action')).toBe('manipulation');
+    expect(element.style.getPropertyPriority('touch-action')).toBe('important');
+    expect(element.style.getPropertyValue('--dnd-transform')).toBe('scale(0.9)');
   });
 
   it('keeps pointerdown and sub-threshold movement native, then emits exactly one property tap', () => {

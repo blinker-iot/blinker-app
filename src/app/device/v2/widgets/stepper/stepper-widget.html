@@ -11,8 +11,22 @@
 </ng-template>
 
 <ng-template #go>
-  <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="card.disabled" (click)="send()">
+  <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="card.disabled"
+    (pointerdown)="numberEditing && $event.preventDefault()" (click)="send()">
     <app-ui-icon [name]="sent() ? 'check' : 'arrow'" /></button>
+</ng-template>
+
+<ng-template #numberReading let-compact="compact">
+  <span class="ns-v ns-number num" [class.ns-sm]="compact" [class.entry-active]="numberEditing">
+    <span class="ns-digits" aria-hidden="true"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
+    <input #numberInput class="ns-input" type="number" inputmode="decimal" enterkeyhint="done"
+      [attr.aria-label]="unit ? title + ' (' + unit + ')' : title" [attr.aria-valuenow]="numberEditing ? null : value"
+      [attr.aria-invalid]="numberInvalid ? 'true' : null"
+      [min]="min" [max]="max" [step]="step" [readOnly]="readOnly" [disabled]="card.disabled"
+      [value]="numberEditing ? numberDraft : value" (focus)="beginNumber(numberInput)" (input)="updateNumber(numberInput)"
+      (blur)="finishNumber(numberInput)" (keydown)="numberKey($event, numberInput)"
+      (compositionstart)="numberComposing = true" (compositionend)="numberComposing = false; updateNumber(numberInput)" />
+  </span>
 </ng-template>
 
 @if (rows === 1) {
@@ -24,7 +38,7 @@
     </span>
     <div class="rc-controls" role="group" [attr.aria-label]="title">
       <ng-container *ngTemplateOutlet="dec" />
-      <span class="ns-v ns-sm num"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
+      <ng-container *ngTemplateOutlet="numberReading; context: { compact: true }" />
       <ng-container *ngTemplateOutlet="inc" />
       @if (command) { <ng-container *ngTemplateOutlet="go" /> }
     </div>
@@ -39,9 +53,8 @@
   }
 
   <ng-template #middle>
-    <div class="ns-mid" role="spinbutton" tabindex="0" [attr.aria-label]="title" [attr.aria-valuemin]="min"
-      [attr.aria-valuemax]="max" [attr.aria-valuenow]="value" (keydown)="key($event)" (keydown.enter)="send()">
-      <span class="ns-v num"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
+    <div class="ns-mid">
+      <ng-container *ngTemplateOutlet="numberReading; context: { compact: false }" />
       @if (showRange) { <span class="ns-range">{{ min }}–{{ max }} · 步长 {{ step }}</span> }
     </div>
   </ng-template>

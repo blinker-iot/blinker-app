@@ -38,6 +38,28 @@ async function opened() { const f = setup(); f.instance.ionViewWillEnter(); awai
 function draft(f: ReturnType<typeof setup>) { f.instance.selectField('reading', true); f.instance.setEnabled(true); }
 describe('Online trends page lifecycle and save confirmation', () => {
   afterEach(() => vi.restoreAllMocks());
+  it('waits for secure account restoration and the device catalog before cold policy/history reads', async () => {
+    const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
+    Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
+    f.instance.ionViewWillEnter();
+    expect(f.history.read).not.toHaveBeenCalled(); expect(f.instance.state().error).toBe('');
+    f.data.auth = { uuid: 'owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next(); auth.next(true);
+    expect(f.history.detail).not.toHaveBeenCalled();
+    init.next(true); await vi.waitFor(() => expect(f.instance.state().ready).toBe(true));
+    expect(f.history.detail).toHaveBeenCalledTimes(1); expect(f.history.read).toHaveBeenCalledTimes(1);
+    expect(f.history.save).not.toHaveBeenCalled(); f.instance.ngOnDestroy();
+  });
+  it.each(['leave', 'destroy', 'account'])('rejects late bootstrap after %s without policy reads or writes', async reason => {
+    const f = setup(), auth = new BehaviorSubject(true), init = new BehaviorSubject(false);
+    Object.assign(f.data, { authRestoreCompleted: auth, initCompleted: init });
+    f.instance.ionViewWillEnter();
+    if (reason === 'leave') f.instance.ionViewWillLeave();
+    if (reason === 'destroy') f.instance.ngOnDestroy();
+    if (reason === 'account') { f.data.auth.uuid = 'other'; f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    init.next(true); await Promise.resolve(); await Promise.resolve();
+    expect(f.history.detail).not.toHaveBeenCalled(); expect(f.history.read).not.toHaveBeenCalled();
+    expect(f.history.save).not.toHaveBeenCalled(); if (reason !== 'destroy') f.instance.ngOnDestroy();
+  });
   it('QA-2 timezone projection updates an unedited end on foreground without retrying a failed read', async () => {
     const offset = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(0);
     vi.spyOn(Date, 'now').mockReturnValue(now); const f = await opened();

@@ -15,6 +15,7 @@ function state() {
     ready: true, busy: false, capacity: 4, revision: 2, generation: 1, records,
     targets: [{ key: 'power', valueType: 'boolean' }], deviceName: '客厅灯',
     error: '', notice: '', statusText: '', timingText: '', pending: undefined as any, journal: { held: false } as any,
+    clientTimingText: '', timingJson: '{"version":1,"capacity":64,"records":[]}',
     canInitialize: false, canRetry: false, canReviewPending: false,
     get canWrite() { return this.ready && !this.busy && !this.pending; },
     get canCreate() { return this.canWrite && this.records.length < this.capacity; },
@@ -87,16 +88,22 @@ describe('UI5 task grouping and truthful state rendering', () => {
     expect(f.timer.write).not.toHaveBeenCalled();
   });
 
-  it('keeps confirmation visible while the independent list refresh is busy, with timings folded', async () => {
+  it('keeps confirmation and small timings visible while the independent list refresh is busy', async () => {
     const timer = state(); timer.busy = true; timer.ready = false;
     timer.notice = '设备已确认本次管理操作；不代表到期动作或物理输出已完成。';
     timer.statusText = '正在更新任务目录与列表'; timer.timingText = 'HTTP开始至设备确认 210 ms';
+    timer.clientTimingText = '客户端 进行中 0 ms；物理执行未观测';
     const f = await render('list', timer);
     expect(f.element.querySelector('.task-busy[role="status"]')?.textContent).toContain('更新任务目录');
     expect([...f.element.querySelectorAll('.workflow-feedback[role="status"]')].some(p => p.textContent === timer.notice)).toBe(true);
     const details = f.element.querySelector<HTMLDetailsElement>('.task-timing-details')!;
     expect(details.open).toBe(false);
     expect(details.textContent).toContain('确认也不代表到期动作已执行');
+    const diagnostics = f.element.querySelector('[data-client-timing-page="timer"]')!;
+    expect(diagnostics.getAttribute('data-client-timings')).toBe(timer.timingJson);
+    expect(diagnostics.querySelector('.client-timing')!.closest('details')).toBeNull();
+    expect(diagnostics.textContent).toContain(timer.timingText);
+    expect(diagnostics.textContent).toContain(timer.clientTimingText);
     expect(f.element.querySelector('.task-list')).toBeNull();
     expect(timer.write).not.toHaveBeenCalled();
   });

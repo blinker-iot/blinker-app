@@ -176,10 +176,14 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     Object.assign(f.management, { createDeviceForWiFiProvInstallV2: create, readWiFiProvInstallationStatusV2: read });
     vi.mocked(WiFiProv.sendCustomData).mockImplementation(async options => {
       const op = atob(options.data)[1].charCodeAt(0);
-      if (op === BlinkerConfigOperation.GetInfo) return { base64: encoded(rawInfo()) };
+      if (op === BlinkerConfigOperation.GetInfo) {
+        const base64 = encoded(rawInfo());
+        return { base64, data: base64, encoding: 'base64' as const };
+      }
       expect(op).toBe(BlinkerConfigOperation.Bootstrap); expect(checkpoint.phase).toBe('bootstrap-dispatched');
       trace.push('bootstrap');
-      return { base64: encoded(Uint8Array.of(2, BlinkerConfigOperation.Bootstrap, 0)) };
+      const base64 = encoded(Uint8Array.of(2, BlinkerConfigOperation.Bootstrap, 0));
+      return { base64, data: base64, encoding: 'base64' as const };
     });
     return { ...f, internal: page, create, read, trace, checkpoint: () => checkpoint };
   }

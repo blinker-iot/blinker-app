@@ -48,6 +48,40 @@
   font-size: 11px;
 }
 
+.ns-number {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 48px;
+  min-width: 3.2ch;
+}
+
+.ns-digits { pointer-events: none; }
+.entry-active .ns-digits { visibility: hidden; }
+.ns-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  appearance: textfield;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--ui-ink);
+  font: inherit;
+  text-align: center;
+  &:read-only { cursor: default; }
+  &[aria-invalid='true'] { outline: 2px solid var(--ui-danger, #c83434); outline-offset: 2px; }
+  &::-webkit-inner-spin-button, &::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+}
+.entry-active .ns-input { color: var(--ui-ink); }
+
 .ns.split {
   flex-direction: column;
   align-items: stretch;
@@ -141,7 +175,7 @@
 
 // Compact cards still have one measured row, not a fixed 78px allowance.
 // Keep the title beside the 48px controls; narrow controls scroll sideways.
-@container (max-width: 380px) {
+@mixin narrow-controls {
   .rc-body { gap: 8px; }
   .rc-ico, .rc-copy small { display: none; }
   .rc-copy { flex: 0 1 30%; min-width: 48px; }
@@ -152,10 +186,12 @@
   .ns.split .ns-v { font-size: 32px; }
   .ns.split .ns-range { font-size: 10px; line-height: 12px; }
 }
+@container (max-width: 380px) { @include narrow-controls; }
+:host([data-legacy-width='narrow']), :host([data-legacy-width='small']) { @include narrow-controls; }
 
 // The same 48px keys must not squeeze a multi-row quarter-card's reading.
 // Reuse the existing split arrangement visually without changing its options.
-@container (max-width: 230px) {
+@mixin small-controls {
   .ns:not(.split) {
     display: grid;
     grid-template-columns: repeat(2, minmax(48px, 1fr));
@@ -169,3 +205,5 @@
     .ns-range { font-size: 10px; line-height: 12px; }
   }
 }
+@container (max-width: 230px) { @include small-controls; }
+:host([data-legacy-width='small']) { @include small-controls; }

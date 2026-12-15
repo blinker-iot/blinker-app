@@ -54,6 +54,54 @@ function inventory() {
 }
 
 describe('DeviceUiPort', () => {
+  it.each(['offline', 'presence-lost'])('reports target %s and recovery while the account stays ready', reason => {
+    let snapshot: DeviceV2TargetSnapshot = rawSnapshot();
+    let notify!: (id: string, value: DeviceV2TargetSnapshot) => void;
+    const detach = vi.fn();
+    const service = { state: new BehaviorSubject('ready'), snapshot: () => snapshot,
+      store: { subscribe: vi.fn(listener => { notify = listener; return detach; }) } };
+    const ble = { connectionSnapshot: () => 'idle', watchConnection: () => new BehaviorSubject('idle') };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    const states: string[] = [];
+    const subscription = port.watchConnection(logicalDeviceId).subscribe(state => states.push(state));
+    expect(states).toEqual(['ready']);
+
+    snapshot = { ...snapshot, cloudReachable: reason === 'offline' ? false : null,
+      cloudPresenceLost: reason === 'presence-lost', stateFresh: false };
+    notify('device_22222222-2222-4222-8222-222222222222', snapshot);
+    expect(states).toEqual(['ready']);
+    notify(logicalDeviceId, snapshot);
+    notify(logicalDeviceId, snapshot);
+    expect(states).toEqual(['ready', 'stopped']);
+
+    snapshot = { ...snapshot, cloudReachable: true, cloudPresenceLost: false };
+    notify(logicalDeviceId, snapshot);
+    notify(logicalDeviceId, { ...snapshot, stateFresh: true });
+    expect(states).toEqual(['ready', 'stopped', 'ready']);
+    expect(service.state.value).toBe('ready');
+    subscription.unsubscribe();
+    expect(detach).toHaveBeenCalledOnce();
+  });
+
+  it.each(['ble', 'lan'])('does not interrupt ready %s when Cloud Presence is lost', carrier => {
+    let snapshot: DeviceV2TargetSnapshot = rawSnapshot();
+    let notify!: (id: string, value: DeviceV2TargetSnapshot) => void;
+    const service = { state: new BehaviorSubject('ready'), snapshot: () => snapshot,
+      store: { subscribe: vi.fn(listener => { notify = listener; return () => undefined; }) } };
+    const ble = { connectionSnapshot: () => 'ready', watchConnection: () => new BehaviorSubject('ready') };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    vi.spyOn(port as any, 'lanSession').mockReturnValue(carrier === 'lan' ? {} : undefined);
+    (port as any).transport(logicalDeviceId).next(carrier);
+    const states: string[] = [];
+    const subscription = port.watchConnection(logicalDeviceId).subscribe(state => states.push(state));
+    snapshot = { ...snapshot, cloudReachable: false, cloudPresenceLost: true };
+    notify(logicalDeviceId, snapshot);
+    expect(states).toEqual(['ready']);
+    subscription.unsubscribe();
+  });
+
   it('does not mark a residual BLE ready state online when the adapter is disabled', () => {
     let enabled: boolean | null = true;
     const device = { data: { cloudReachable: false } };

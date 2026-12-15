@@ -1,5 +1,6 @@
 import '@angular/compiler';
-import { of, Subject } from 'rxjs';
+import { HttpHeaders, HttpResponse } from '@angular/common/http';
+import { of, Subject, throwError } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { base64UrlEncode } from '../base64url';
 import { DeviceTaskClient, HttpTaskApi, TaskApi } from './client';
@@ -399,6 +400,128 @@ describe('HttpTaskApi', () => {
     await expect(client.submit(id, start, aborter.signal, () => aborter.abort())).rejects.toThrow();
     expect(post).not.toHaveBeenCalled(); expect((await client.pending(id))?.operation).toBe('start');
     expect(f.data.size).toBe(1);
+  });
+
+  describe('negotiated READ pacing', () => {
+    const catalog = taskRequest({ contract: 'device-tasks/1', requestId, operation: 'catalog', fingerprint: null, index: null });
+    const record = taskRequest({ contract: 'device-tasks/1', requestId: base64UrlEncode(new Uint8Array(16).fill(2)),
+      operation: 'read', expectedRevision: 3, index: 0 });
+    const mutation = taskRequest({ contract: 'device-tasks/1', requestId, ...start });
+    const broker = 'broker-v1', other = 'device_b';
+
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    function reply(request: TaskRequest, pacing?: string | string[], data = response(request), cache = 'no-store') {
+      if (request.operation === 'read' && request.index !== null && data.evidence === 'fresh') {
+        data = { ...data, result: { kind: 'record', tableRevision: request.expectedRevision, count: 1, index: request.index,
+          record: { taskId: 7, definitionRevision: 2, consumedUtcMillis: 0, startSequence: 0, progress: 0,
+            definition: { enabled: true, key: 'power', valueType: 'boolean', value: false,
+              schedule: { kind: 'countdown', durationMillis: 3000 } } } } };
+      }
+      let headers = new HttpHeaders({ 'Cache-Control': cache });
+      if (pacing !== undefined) headers = headers.set('x-blinker-task-read-pacing', pacing);
+      return new HttpResponse({ status: 200, headers, body: { status: 200, data } });
+    }
+
+    function fixture() {
+      const post = vi.fn((_url: string, request: TaskRequest) => of(reply(request)));
+      const api = new HttpTaskApi({ post } as unknown as ConstructorParameters<typeof HttpTaskApi>[0]);
+      const send = (request = catalog, device = id, dispatch?: () => void) =>
+        api.execute(device, request, new AbortController().signal, dispatch);
+      return { api, post, send, async expectCooldown(request = catalog, device = id) {
+        const count = post.mock.calls.length, dispatch = vi.fn();
+        const pending = send(request, device, dispatch);
+        await vi.advanceTimersByTimeAsync(549);
+        expect(post).toHaveBeenCalledTimes(count);
+        expect(dispatch).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await pending;
+        expect(post).toHaveBeenCalledTimes(count + 1);
+        expect(dispatch).toHaveBeenCalledTimes(1);
+      } };
+    }
+
+    it('paces catalog and record READs at the Broker only while each response renews the hint', async () => {
+      const f = fixture(), dispatch = vi.fn();
+      f.post.mockReturnValueOnce(of(reply(catalog, broker))).mockReturnValueOnce(of(reply(record, broker)));
+      await f.send();
+      const row = f.send(record, id, dispatch);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(f.post).toHaveBeenCalledTimes(2);
+      expect((await row).result?.kind).toBe('record');
+      const next = f.send();
+      expect(f.post).toHaveBeenCalledTimes(3);
+      await next; // No header on this response: do not reuse the earlier hint.
+      await f.expectCooldown();
+    });
+
+    it.each([
+      { label: 'absent', pacing: undefined },
+      { label: 'unknown version', pacing: 'broker-v2' },
+      { label: 'wrong case', pacing: 'Broker-v1' },
+      { label: 'combined values', pacing: 'broker-v1, broker-v2' },
+      { label: 'repeated values', pacing: [broker, broker] },
+    ])('keeps the 550 ms legacy cooldown when the header is $label', async ({ pacing }) => {
+      const f = fixture();
+      f.post.mockReturnValueOnce(of(reply(catalog, pacing)));
+      await f.send();
+      await f.expectCooldown();
+    });
+
+    it.each(['transport error', 'uncorrelated response', 'missing no-store', 'historical evidence'])(
+      'does not renew the hint after %s', async outcome => {
+        const f = fixture();
+        f.post.mockReturnValueOnce(of(reply(catalog, broker)));
+        await f.send();
+        const data = response(catalog, outcome === 'historical evidence');
+        if (outcome === 'uncorrelated response') data.requestId = record.requestId;
+        f.post.mockReturnValueOnce(outcome === 'transport error' ? throwError(() => new Error('network'))
+          : of(reply(catalog, broker, data, outcome === 'missing no-store' ? 'private' : 'no-store')));
+        const next = f.send();
+        expect(f.post).toHaveBeenCalledTimes(2);
+        if (outcome === 'historical evidence') await expect(next).resolves.toMatchObject({ evidence: 'historical' });
+        else await expect(next).rejects.toThrow();
+        await f.expectCooldown();
+      });
+
+    it('does not use a prior READ hint for a mutation or honor a hint on its response', async () => {
+      const f = fixture();
+      f.post.mockReturnValueOnce(of(reply(catalog, broker))).mockReturnValueOnce(of(reply(mutation, broker)));
+      await f.send();
+      await f.expectCooldown(mutation);
+      await f.expectCooldown();
+    });
+
+    it('keeps the full cooldown on a device switch, including when switching back', async () => {
+      const f = fixture();
+      f.post.mockReturnValueOnce(of(reply(catalog, broker)))
+        .mockReturnValueOnce(of(reply(catalog, broker, { ...response(catalog), logicalDeviceId: other })));
+      await f.send();
+      await f.expectCooldown(catalog, other);
+      expect(f.post.mock.calls[1][0]).toBe(API.DEVICE_V2.TASKS(other));
+      await f.expectCooldown();
+    });
+
+    it('consumes the hint on cancellation without dispatching or removing the existing cooldown', async () => {
+      const f = fixture(), aborter = new AbortController();
+      f.post.mockReturnValueOnce(of(reply(catalog, broker)));
+      await f.send();
+      await expect(f.api.execute(id, record, aborter.signal, () => aborter.abort())).rejects.toThrow();
+      expect(f.post).toHaveBeenCalledTimes(1);
+      await f.expectCooldown();
+    });
+
+    it('does not arm a hint from an overlapping READ that settles after a device switch', async () => {
+      const f = fixture(), first = new Subject<ReturnType<typeof reply>>();
+      f.post.mockReturnValueOnce(first)
+        .mockReturnValueOnce(of(reply(catalog, broker, { ...response(catalog), logicalDeviceId: other })));
+      const pending = f.send();
+      await f.send(catalog, other);
+      first.next(reply(catalog, broker));
+      await pending;
+      await f.expectCooldown();
+    });
   });
 });
 

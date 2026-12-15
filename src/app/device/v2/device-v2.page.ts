@@ -5,6 +5,8 @@ import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
+import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
+import { DeviceV2RouteError } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -188,6 +190,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private syncAbort?: AbortController;
   private connection?: DeviceUiConnection;
   private synchronized = false;
+  private cloudAccountReady?: boolean;
   private layoutLoadKey = '';
   private layoutEpoch = 0;
   private storedLayout?: DeviceV2PageLayoutRecord;
@@ -222,7 +225,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private readonly eventValues = new Map<string, DeviceUiValue | undefined>();
   // The newest value waiting behind a field's command in flight; sent once that
   // settles, so a release (false, stop) is never lost behind its press.
-  private readonly queued = new Map<string, { value: unknown; controlScope?: string }>();
+  private readonly queued = new Map<string, { value: unknown; controlScope?: string; timing: ClientTimingTrace }>();
+  private readonly commandTimings = new Map<ClientTimingTrace, () => void>();
+  get timingJson(): string { return clientTimings.json('control'); }
+  get timingText(): string { return clientTimingSummary('control'); }
   private history?: EndpointHistory;
   private readonly drafts = new Map<string, string>();
   private readonly fieldErrors = new Map<string, string>();
@@ -622,6 +628,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscriptions.unsubscribe();
 
     this.deviceSubscriptions = new Subscription();
+    this.cloudAccountReady = undefined;
 
     if (!nextId) return;
 
@@ -654,6 +661,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
       this.deviceSubscriptions.add(this.deviceUi.watchConnectivity(nextId).subscribe(
         connectivity => {
+          this.cloudAccountReady = connectivity.cloudSessionState === 'ready';
           // Ready -> ready carrier changes do not emit watchConnection again.
           // Retire the old stream before accepting a new source or its samples.
           const carrier = connectivity.activeTransport;
@@ -1164,6 +1172,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   private retireCommands(): void {
     this.commandGeneration += 1;
+    for (const cancel of this.commandTimings.values()) cancel();
+    this.commandTimings.clear();
     this.queued.clear();
     this.pending = new Set<string>();
   }
@@ -1254,18 +1264,32 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   async send(field: DeviceUiEndpoint, value: unknown, controlScope?: string): Promise<void> {
-    if (this.panelEditSession) return;
-    if (controlScope !== undefined && controlScope !== this.controlScope) return;
-    if (!this.allowedEndpoint(field)) return;
-    if (!this.logicalDeviceId || !this.canControl) return;
+    return this.sendTimed(field, value, controlScope);
+  }
+
+  private async sendTimed(field: DeviceUiEndpoint, value: unknown, controlScope?: string, queuedTiming?: ClientTimingTrace): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
-    if (!current || current.id !== field.id || current.valueType !== field.valueType || current.role !== field.role) return;
+    if (this.panelEditSession || controlScope !== undefined && controlScope !== this.controlScope
+      || !this.allowedEndpoint(field) || !this.logicalDeviceId || !this.canControl
+      || !current || current.id !== field.id || current.valueType !== field.valueType || current.role !== field.role) {
+      queuedTiming?.finish('cancelled', { queueMs: queuedTiming.elapsed() });
+      if (queuedTiming) this.commandTimings.delete(queuedTiming);
+      return;
+    }
+    const timing = queuedTiming ?? clientTimings.begin('control', 'command');
 
     if (this.pending.has(field.key)) {
-      this.queued.set(field.key, { value, controlScope });
+      const previous = this.queued.get(field.key)?.timing;
+      if (previous) { this.commandTimings.get(previous)?.(); this.commandTimings.delete(previous); }
+      this.commandTimings.set(timing, () => timing.finish('cancelled', { queueMs: timing.elapsed() }));
+      this.queued.set(field.key, { value, controlScope, timing });
 
       return;
     }
+    timing.update({ queueMs: queuedTiming ? timing.elapsed() : 0 });
+    const commandStarted = performance.now();
+    const commandMs = () => Math.max(0, performance.now() - commandStarted);
+    this.commandTimings.set(timing, () => timing.finish('cancelled', { commandMs: commandMs() }));
 
     this.setFieldError(field.key, '');
 
@@ -1281,9 +1305,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     try {
       await this.deviceUi.sendCommand(deviceId, field.key, value);
       confirmed = true;
+      // The port's protocol completion is not a physical-output observation.
+      timing.finish(isCurrent() ? 'success' : 'cancelled', { commandMs: commandMs() }, 'protocol-return');
     } catch (error) {
+      const wireError = error instanceof DeviceV2RouteError ? error.code : undefined;
+      timing.finish(isCurrent() ? 'failure' : 'cancelled', { commandMs: commandMs() }, 'none', {
+        code: wireError === undefined
+          ? clientTimingFailureCode(this.errorCode(error) || (error instanceof Error ? error.message : 'OTHER'))
+          : 'DEVICE_V2_WIRE_REJECTION',
+        wireError,
+        carrier: this.activeTransport,
+        viewReady: this.accountState === 'ready',
+        cloudAccountReady: this.cloudAccountReady,
+        connectionOpen: !!this.connection && !this.connection.signal.aborted,
+        synchronized: this.synchronized,
+        manifestAccepted: this.snapshot.manifestAccepted,
+        stateFresh: this.snapshot.stateFresh,
+      });
       if (isCurrent()) this.setFieldError(field.key, this.messageOf(error, '指令发送失败'));
     } finally {
+      this.commandTimings.delete(timing);
       if (!isCurrent()) return;
       const pending = new Set(this.pending);
 
@@ -1296,7 +1337,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         this.queued.delete(field.key);
         // Never turn an unknown/rejected command into an automatic follow-up.
-        if (confirmed) void this.send(current, next.value, next.controlScope);
+        if (confirmed) void this.sendTimed(current, next.value, next.controlScope, next.timing);
+        else { this.commandTimings.get(next.timing)?.(); this.commandTimings.delete(next.timing); }
       }
 
       this.requestRender();

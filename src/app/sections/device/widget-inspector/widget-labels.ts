@@ -41,7 +41,7 @@ export const VALUE_LABELS: Readonly<Record<string, string>> = {
   inline: '两侧按钮', split: '底部按钮', sup: '右上', base: '基线',
   line: '折线', area: '面积', bars: '柱形', steps: '阶梯',
   wheel: '色环', swatches: '色板', both: '两者',
-  tiles: '宫格', segmented: '分段', chips: '胶囊', dots: '圆点', segment: '分段', text: '文字', banner: '横幅',
+  tiles: '宫格', segmented: '分段', chips: '胶囊', dropdown: '下拉菜单', dots: '圆点', segment: '分段', text: '文字', banner: '横幅',
   number: '数字', percent: '百分比', duration: '时长', clock: '时钟', bytes: '字节',
 };
 

@@ -26,6 +26,9 @@ import { API } from 'src/app/configs/api.config';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { environment } from '../../../environments/environment';
 import { bleScanner } from 'src/app/core/bluetooth/scan';
+import { BleScanFeedback, bleScanFailureCode } from './ble-scan-feedback';
+import { observeWiFiProvLocal, WiFiProvLocalDiagnostic, WiFiProvLocalPhase }
+  from 'src/app/core/device-v2/provisioning/wifiprov-local-diagnostic';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext,
   DeviceV2AccountContext } from 'src/app/core/device-v2/account-scope';
 import {
@@ -62,7 +65,7 @@ import { explicitWiFiRejectionReason, WiFiProvWiFiFailureReason }
   from 'src/app/core/device-v2/provisioning/wifiprov-wifi-failure';
 import { supportsWifiReconfigure, WiFiProvWifiReconfigurePort }
   from 'src/app/core/device-v2/provisioning/wifiprov-wifi-reconfigure';
-import { WiFiProvCloudCheck, WiFiProvCloudObservation, WiFiProvCloudReconciliation, WiFiProvUnknownWiFiReceipt }
+import { WiFiProvCloudCheck, WiFiProvCloudDiagnostic, WiFiProvCloudObservation, WiFiProvCloudReconciliation, WiFiProvUnknownWiFiReceipt }
   from 'src/app/core/device-v2/provisioning/wifiprov-cloud-reconciliation';
 import { confirmWiFiProvCompletion, wiFiProvCompletionResult, WiFiProvCompletionResult, WiFiProvOfficialReceipt }
   from 'src/app/core/device-v2/provisioning/wifiprov-completion';
@@ -70,6 +73,7 @@ import { createWiFiProvUnknownCheckpoint, wiFiProvUnknownAvailability, WiFiProvU
   from 'src/app/core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { waitForWiFiProvAccount } from 'src/app/core/device-v2/provisioning/wifiprov-account-ready';
 import { readWiFiProvSoftApAttempt } from 'src/app/core/device-v2/provisioning/wifiprov-network-state';
+import { waitForWiFiProvWebNetwork } from 'src/app/core/device-v2/provisioning/wifiprov-web-network';
 import { WiFiProvSoftApStages, WiFiProvSoftApHandoff, consumeWiFiProvSoftApHandoff,
   assertWiFiProvSoftApHandoff, isolatedWiFiProvOwner } from 'src/app/core/device-v2/provisioning/wifiprov-softap-stages';
 import { readSystemConnectedConfigInfo, supportsSystemConnectedConfigInfo }
@@ -212,6 +216,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   result?: ProvisionResult;
   capabilities?: PlatformCapabilities;
   readonly nativeSupported = Capacitor.isNativePlatform();
+  readonly provisioningDiagnosticsEnabled = !environment.production;
   handoffWaiting?: 'cloud' | 'local';
   acquisitionWaiting = false;
   wifiCloudState: 'idle' | 'checking' | WiFiProvCloudCheck | 'error' = 'idle';
@@ -221,9 +226,71 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   wifiCheckpointState: 'idle' | 'saving' | 'saved' | 'unconfirmed' = 'idle';
   completion?: WiFiProvCompletionResult;
   completionActionMessage = '';
+  completionDiagnostics: readonly (WiFiProvCloudDiagnostic & { readonly run: number })[] = [];
+  private completionDiagnosticRun = 0;
+  localDiagnostics: readonly (WiFiProvLocalDiagnostic & { readonly run: number })[] = [];
+  private localDiagnosticRun = 0;
+  get localTimingsJson(): string { return JSON.stringify({ version: 1, events: this.localDiagnostics }); }
+  get localTimingSummary(): string {
+    const last = this.localDiagnostics[this.localDiagnostics.length - 1];
+    if (!last) return '';
+    const phase = { select: '选择配网设备', connect: '连接配网设备', 'wifi-scan': '读取 Wi-Fi 列表' }[last.phase];
+    const outcome = { enter: '进行中', success: '已完成', failure: '失败' }[last.outcome];
+    return `${phase} · ${outcome}${last.outcome === 'enter' ? '' : ` · ${last.elapsedMs} ms`}${last.code ? ` · ${last.code}` : ''}`;
+  }
+  private localDiagnosticStep<T>(phase: WiFiProvLocalPhase, work: () => Promise<T>): Promise<T> {
+    if (!this.provisioningDiagnosticsEnabled) return work();
+    const generation = this.generation, run = ++this.localDiagnosticRun;
+    return observeWiFiProvLocal(phase, work, event => {
+      if (!this.current(generation)) return;
+      this.localDiagnostics = [...this.localDiagnostics.slice(-31), { ...event, run }];
+      this.cdr.detectChanges();
+    });
+  }
+
+  get completionTimingsJson(): string { return JSON.stringify({ version: 1, events: this.completionDiagnostics }); }
+  get completionTimingSummary(): string {
+    const last = this.completionDiagnostics[this.completionDiagnostics.length - 1];
+    if (!last) return '';
+    const phase = { closeLocal: '释放配网连接', assertCloud: '网络隔离检查', read: '云端查询' }[last.phase];
+    const state = last.outcome === 'enter' ? this.completionChecking ? '进行中' : '未完成'
+      : last.outcome === 'failure' ? '失败' : last.phase !== 'read' ? '已完成'
+        : last.result === 'online' ? '已确认上线' : last.result === 'unavailable' ? '暂不可用' : '尚未确认';
+    return `${phase} · ${state}${last.outcome === 'enter' ? '' : ` · ${last.elapsedMs} ms`}`
+      + (last.code ? ` · ${last.code}` : '')
+      + (last.status === undefined ? '' : last.status === 0 ? ' · 网络错误' : ` · HTTP ${last.status}`);
+  }
+
+  private completionDiagnosticSink(generation: number, attempt: CompletionAttempt | UnknownWiFiReceipt): ((event: WiFiProvCloudDiagnostic) => void) | undefined {
+    if (!this.provisioningDiagnosticsEnabled) return undefined;
+    const run = ++this.completionDiagnosticRun;
+    return event => {
+      if (!this.current(generation) || (this.completionAttempt !== attempt && this.unknownWiFi !== attempt)) return;
+      this.completionDiagnostics = [...this.completionDiagnostics.slice(-31), { ...event, run }];
+      this.cdr.detectChanges();
+    };
+  }
 
   private listeners: PluginListenerHandle[] = [];
   private scanTimer?: ReturnType<typeof setTimeout>;
+  readonly scanFeedback = new BleScanFeedback();
+  scanRetrySeconds = this.scanFeedback.retrySeconds;
+  private scanRetryTimer?: ReturnType<typeof setTimeout>;
+  get scanTimingsJson(): string { return JSON.stringify({ version: 1, events: this.scanFeedback.events }); }
+  get scanTimingSummary(): string {
+    const last = this.scanFeedback.events[this.scanFeedback.events.length - 1];
+    if (!last) return '';
+    const phase = { permissions: '扫描权限', ownership: '扫描器交接', 'native-start': '原生扫描启动',
+      discovery: '发现设备', 'native-stop': '停止扫描' }[last.phase];
+    const outcome = { enter: '进行中', ok: '已完成', 'first-result': '首个结果', completed: '已结束',
+      stopped: '已停止', cancelled: '已取消', failure: '失败' }[last.outcome];
+    return `${phase} · ${outcome} · ${last.elapsedMs} ms${last.code ? ` · ${last.code}` : ''}`;
+  }
+  get scanFailureHint(): string {
+    const last = this.scanFeedback.events[this.scanFeedback.events.length - 1];
+    return last?.code === 'BLE_SCAN_BUSY' ? '扫描器仍被占用，请结束当前扫描后再试。'
+      : last?.code === 'BLE_SCAN_CLOSE_FAILED' ? '扫描关闭未确认，请手动重新开始。' : '';
+  }
   private destroyed = false;
   private viewActive = true;
   private generation = 0;
@@ -283,6 +350,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private pluginRelease?: Promise<void>;
   private discoveryLease?: Promise<() => void>;
   private discoveryStarting?: Promise<void>;
+  private scanRequestPending = false;
   private discoveryStopping?: Promise<boolean>;
   private readonly rawProvisioningTransport = new CapacitorEsp32ProvisioningTransport();
   private readonly provisioningTransport: Esp32ProvisioningTransport = {
@@ -512,6 +580,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   async ionViewWillEnter(): Promise<void> {
     const returning = !this.viewActive;
     this.viewActive = true;
+    this.refreshScanRetry();
     if (returning && !this.destroyed) {
       if (this.completion || this.unknownWiFi || this.unknownRecoveries.length || this.unknownRecoveryError || this.sealedRecoveries.length) this.cdr.detectChanges(); // No resume or automatic read.
       else if (this.reconfigureTarget !== null) this.setError('配网已暂停，请手动重新开始以核对原设备；不会自动重试');
@@ -537,6 +606,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private suspendPage(message: string, preserveHandoff = false): void {
+    this.scanFeedback.end('cancelled');
+    if (this.scanRetryTimer) clearTimeout(this.scanRetryTimer);
+    this.scanRetryTimer = undefined;
     this.cancelCompletion();
     this.completionNavigationAbort?.abort(); this.completionNavigationAbort = undefined;
     this.cancelWiFiCloudRead();
@@ -605,18 +677,24 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   async startBleScan(): Promise<void> {
-    if (!this.canOperate || this.isScanning || this.operationBusy || this.sessionReady) return;
+    if (!this.canOperate || this.isScanning || this.operationBusy || this.sessionReady || this.scanRequestPending) return;
+    this.refreshScanRetry();
+    if (this.scanRetrySeconds) return;
     if (!this.nativeSupported) {
       await this.showToast('ESP32 配网需要在 Android 或 iOS App 中使用');
       return;
     }
 
     const generation = this.generation;
+    this.scanRequestPending = true;
+    this.scanFeedback.begin();
     try {
       await this.ensurePermissions('ble');
       if (!this.current(generation)) return;
+      this.scanFeedback.advance('ownership');
       await this.acquireDiscovery();
       if (!this.current(generation)) return;
+      this.scanFeedback.advance('native-start');
       this.devices = [];
       this.phase = 'scanning';
       this.statusMessage = '正在扫描附近的 ESP32 配网设备…';
@@ -627,10 +705,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await starting;
       if (!this.current(generation) || this.discoveryStarting !== starting
         || this.discoveryStopping || this.phase !== 'scanning') return;
+      this.scanFeedback.advance('discovery');
       this.clearScanTimer();
       this.scanTimer = setTimeout(() => void this.stopBleScan(), 12000);
     } catch (error) {
-      if (this.current(generation)) this.setError(this.errorMessage(error, 'BLE 扫描启动失败'));
+      if (this.current(generation)) this.scanFailed(error, 'BLE 扫描启动失败');
+    } finally {
+      this.scanRequestPending = false;
     }
   }
 
@@ -647,6 +728,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private async stopDiscovery(starting: Promise<void> | undefined, generation: number): Promise<boolean> {
+    this.scanFeedback.advance('native-stop');
     try {
       // An observed device can arrive before the start bridge promise. Drain
       // that exact acquisition before stopping it or admitting selection.
@@ -656,12 +738,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await WiFiProv.stopBleScan();
     } catch {
       if (this.current(generation)) {
+        this.scanFeedback.fail(Error('BLE_SCAN_CLOSE_FAILED'));
         this.closeFailed = true;
         this.setError('扫描停止尚未确认，请手动重新开始；不会继续连接设备。');
       }
       return false;
     }
     if (!this.current(generation)) return false;
+    this.scanFeedback.end('stopped');
     if (this.phase === 'scanning') {
       this.phase = 'idle';
       this.statusMessage = this.devices.length
@@ -684,11 +768,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.statusMessage = `正在选择 ${device.name}…`;
     try {
       if (!await this.stopBleScan() || !this.current(generation) || this.phase !== 'selecting') return;
-      this.selectionStarting = WiFiProv.selectDevice({
+      this.selectionStarting = this.localDiagnosticStep('select', () => WiFiProv.selectDevice({
         id: device.id,
         security: this.usesRekeyPilot ? 1 : this.security,
         ...(pop === undefined ? {} : { pop }),
-      });
+      }));
       const selected = await this.selectionStarting;
       if (!this.current(generation)) return;
       this.selectedDevice = selected;
@@ -791,7 +875,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       } as const;
       this.softApSpec = spec;
       const lease = this.enterSoftApLocal();
-      this.selectionStarting = WiFiProv.createDevice(spec).then(selected => {
+      this.selectionStarting = this.localDiagnosticStep('select', () => WiFiProv.createDevice(spec)).then(selected => {
         this.rememberSoftApOwner(lease, selected); return selected;
       });
       const selected = await this.selectionStarting;
@@ -819,7 +903,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.scanningNetworks = true;
     this.statusMessage = '正在让 ESP32 扫描附近 Wi-Fi…';
     try {
-      const response = await this.localStep(() => WiFiProv.scanWifiNetworks());
+      const response = await this.localStep(() => this.localDiagnosticStep('wifi-scan', () => WiFiProv.scanWifiNetworks()));
       if (!this.current(generation)) return;
       this.networks = [...response.networks].sort((a, b) => b.rssi - a.rssi);
       this.statusMessage = this.networks.length
@@ -835,7 +919,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.setError(this.errorMessage(error, '配网会话无法确认，请手动重新开始；不会自动重试。'));
         return;
       }
-      this.statusMessage = '设备不支持 Wi-Fi 扫描，请手动输入 SSID';
+      this.statusMessage = 'Wi-Fi 列表读取失败，可重试或手动输入 SSID';
       await this.showToast(this.errorMessage(error, this.statusMessage));
     } finally {
       if (this.current(generation)) { this.scanningNetworks = false; this.cdr.detectChanges(); }
@@ -1107,6 +1191,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!attempt || !this.current(generation) || this.completionAbort) return;
     if (attempt.rekey && (officialReceipt !== 'confirmed' || !this.rekeyPilotReady)) return;
     const controller = new AbortController(); this.completionAbort = controller;
+    const diagnostic = this.completionDiagnosticSink(generation, attempt);
     this.completion = wiFiProvCompletionResult(officialReceipt, 'checking');
     this.progress = 90;
     this.statusMessage = officialReceipt === 'confirmed' ? 'Wi-Fi 已连接，正在确认设备可用' : '正在确认设备是否已上线';
@@ -1131,13 +1216,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         const result = await confirmWiFiProvCompletion(officialReceipt, {
           signal: controller.signal, assertCurrent: check,
           read: signal => (observer ??= new WiFiProvCloudObservation(attempt, attempt.rekey === true)).read({ signal, assertCurrent: check,
+            diagnostic,
             closeLocal: async () => {
               try { await this.releasePlugin(); }
               catch { this.closeFailed = true; throw Error('WIFIPROV_CLOSE_UNCONFIRMED'); }
               if (this.softApCloudLease || wiFiProvCloudBoundary.blocked) throw Error('WIFIPROV_CLOSE_UNCONFIRMED');
               closeConfirmed = true;
             },
-            assertCloud: () => this.assertProvisioningCloudNetwork(signal),
+            assertCloud: () => this.assertCompletionCloudNetwork(signal, check),
             read: (instance, expected, readSignal) => this.deviceManagement.readProvisioningCloudV2(instance, expected, readSignal),
           }),
         });
@@ -1265,13 +1351,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.phase = 'connecting';
     this.statusMessage = '正在建立安全配网会话…';
     const expected = owner ? account ?? this.currentAccount() : undefined;
-    const connect = () => WiFiProv.connect({
+    const connect = () => this.localDiagnosticStep('connect', () => WiFiProv.connect({
       softApPassword: transport === 'softap' && this.selectedSoftApMode !== 'system-connected'
         ? (this.softApSpec?.softApPassword ?? this.softApPassword) || undefined : undefined,
       ...(this.selectedSoftApMode === 'system-connected' ? { softApConnectionMode: 'system-connected' as const } : {}),
       ...(transport === 'softap' && this.softApSpec?.pop !== undefined ? { pop: this.softApSpec.pop } : {}),
       ...(transport === 'ble' && blePoP !== undefined ? { pop: blePoP } : {}),
-    });
+    }));
     const connected = owner ? await this.acquireSoftApConnection(owner, expected!, connect) : await connect();
     if (!this.current(generation)) return;
     if (owner) {
@@ -1552,6 +1638,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.softApNetworkUnconfirmed = this.softApNetworkUnconfirmed || attempted;
     }
     if (this.softApNetworkUnconfirmed) assertWiFiProvCloudTransport('softap');
+  }
+
+  private async assertCompletionCloudNetwork(signal: AbortSignal, check: () => void): Promise<void> {
+    await this.assertProvisioningCloudNetwork(signal);
+    check();
+    if (Capacitor.getPlatform() === 'android' && this.transport === 'softap') {
+      await waitForWiFiProvWebNetwork(signal, check);
+      check();
+      await this.assertProvisioningCloudNetwork(signal);
+    }
   }
 
   private managementPort(transport: WiFiProvTransport | undefined): WiFiProvManagement {
@@ -1952,6 +2048,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const receipt = this.unknownWiFi!, generation = this.generation;
     const controller = new AbortController();
     this.wifiCloudAbort = controller;
+    const diagnostic = this.completionDiagnosticSink(generation, receipt);
     this.wifiCloudState = 'checking';
     this.completion = wiFiProvCompletionResult('unknown', 'checking');
     let closeConfirmed = false;
@@ -1968,12 +2065,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const deadline = setTimeout(() => controller.abort(), 15000);
     try {
       const result = await receipt.reader.read({ signal: controller.signal, assertCurrent: check,
+        diagnostic,
         closeLocal: async () => {
           await this.releasePlugin();
           if (this.softApCloudLease || wiFiProvCloudBoundary.blocked) throw new Error('WIFIPROV_CLOSE_UNCONFIRMED');
           closeConfirmed = true;
         },
-        assertCloud: () => this.assertProvisioningCloudNetwork(controller.signal),
+        assertCloud: () => this.assertCompletionCloudNetwork(controller.signal, check),
         read: async (instance, expected, signal) => {
           if (receipt.recovery) await this.assertRecoveryRecord(receipt.recovery, signal);
           check();
@@ -2386,17 +2484,24 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try {
       this.listeners.push(
         await WiFiProv.addListener('bleScanResult', (device) => {
-          update(() => this.upsertDevice(device));
+          update(() => { this.scanFeedback.firstResult(); this.upsertDevice(device); });
         })
       );
       this.listeners.push(
         await WiFiProv.addListener('bleScanState', (event) => {
           update(() => {
             if (event.state !== 'started' && this.phase === 'scanning') {
+              this.clearScanTimer();
+              const cancelled = this.isScanCancellation(event.message);
+              if (event.state === 'failed' && !cancelled) {
+                this.scanFailed(event.message, 'BLE 扫描失败');
+                return;
+              }
+              this.scanFeedback.end(cancelled || event.state === 'stopped' ? 'stopped' : 'completed');
               this.phase = 'idle';
               this.statusMessage = this.devices.length
                 ? `已发现 ${this.devices.length} 台设备，请选择一台连接`
-                : event.message || '扫描已结束，未发现设备';
+                : cancelled ? '扫描已停止' : event.message || '扫描已结束，未发现设备';
             }
           });
         })
@@ -2449,6 +2554,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       );
       this.listeners.push(
         await WiFiProv.addListener('error', (event) => {
+          if (event.operation === 'startBleScan' &&
+              this.isScanCancellation(event.message, event.code)) return;
+          if (event.operation === 'startBleScan') {
+            update(() => {
+              if (this.isScanning || this.scanFeedback.active) this.scanFailed(event, 'BLE 扫描失败');
+            });
+            return;
+          }
           update(() =>
             this.setError(event.message || `${event.operation} 操作失败`)
           );
@@ -2470,7 +2583,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private setError(message: string): void {
     this.phase = 'error';
     this.statusMessage = message;
-    if (!this.destroyed && this.viewActive) this.cdr.detectChanges();
+    if (this.current(this.generation)) this.cdr.detectChanges();
   }
 
   private persistNetwork(): void {
@@ -2505,6 +2618,25 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.scanTimer = undefined;
   }
 
+  private scanFailed(error: unknown, fallback: string): void {
+    this.clearScanTimer();
+    this.scanFeedback.fail(error);
+    if (bleScanFailureCode(error) === 'BLE_SCAN_CLOSE_FAILED') this.closeFailed = true;
+    this.refreshScanRetry();
+    const message = (error as { message?: unknown } | null)?.message;
+    this.setError(typeof message === 'string' && message ? message : this.errorMessage(error, fallback));
+  }
+
+  private refreshScanRetry(): void {
+    if (this.scanRetryTimer) clearTimeout(this.scanRetryTimer);
+    this.scanRetryTimer = undefined;
+    this.scanRetrySeconds = this.scanFeedback.retrySeconds;
+    if (this.scanRetrySeconds && this.current(this.generation)) this.scanRetryTimer = setTimeout(() => {
+      this.refreshScanRetry();
+      if (this.current(this.generation)) this.cdr.detectChanges();
+    }, 1000);
+  }
+
   private releasePlugin(): Promise<void> {
     if (!this.nativeSupported) return Promise.resolve();
     if (!this.pluginRelease) this.pluginRelease = this.releasePluginNow();
@@ -2533,6 +2665,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.listeners = [];
     release?.();
     this.discoveryLease = undefined;
+  }
+
+  private isScanCancellation(message?: string, code?: string): boolean {
+    return (code || message) === 'BLE_SCAN_CANCELLED';
   }
 
   private errorMessage(error: unknown, fallback: string): string {

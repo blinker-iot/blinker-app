@@ -1,6 +1,6 @@
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { filter, firstValueFrom, take, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
   AilyResponse,
@@ -101,8 +101,19 @@ export class MessageService {
   }
 
   async init(): Promise<void> {
+    if (!this.available) return;
+    // A cold notification/deep link can arrive before secure session restore.
+    const restored = this.dataService.authRestoreCompleted;
+    if (restored?.value === false) {
+      try {
+        await firstValueFrom(restored.pipe(filter(done => done), take(1), timeout(15000)));
+      } catch {
+        this.currentErrorMessage = '登录状态恢复超时，请稍后重试。';
+        throw new Error('MESSAGE_AUTH_RESTORE_UNAVAILABLE');
+      }
+    }
     this.syncSession();
-    if (!this.available || this.initialized) return;
+    if (this.initialized) return;
     this.initialized = true;
     if (!this.canRefreshInBackground()) return;
     await this.loadFirst();
@@ -117,6 +128,7 @@ export class MessageService {
     const listRequestId = ++this.listRequestId;
     const summaryRequestId = ++this.summaryRequestId;
     this.firstPageLoading = true;
+    this.nextPageLoading = false;
     this.currentErrorMessage = null;
 
     try {

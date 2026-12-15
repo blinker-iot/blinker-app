@@ -11,6 +11,7 @@ import { TimerService } from './timer.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { taskEntryState } from './device-timer.models';
 import { TaskStatusComponent } from './task-status.component';
+import { clientTimings } from '../../../core/device-v2/client-timings';
 
 const id = 'device_task';
 @Component({ selector: 'task-view-child', template: '{{ timer.pending?.operation }} {{ timer.error }}' })
@@ -59,6 +60,200 @@ const definition = { schedule: { kind: 'countdown' as const, durationMillis: 300
   key: 'power', valueType: 'boolean' as const, value: false };
 
 describe('V2 task page lifecycle and original intent', () => {
+  function populate(f: ReturnType<typeof fixture>, count: number) {
+    f.setRevision(count + 3);
+    for (let i = 0; i < count; i++) f.records.push({ taskId: i + 1, definitionRevision: 1,
+      consumedUtcMillis: 0, startSequence: 0, progress: 0, definition });
+  }
+  it('opens a warm new form in one authenticated exchange and leaves the normal table fresh', async () => {
+    const f = fixture(), list = f.page(), form = f.page();
+    populate(f, 3);
+    await list.open(id);
+    expect(list.records).toHaveLength(3);
+    f.execute.mockClear();
+    await form.open(id, 'create');
+    expect(form.capacityText).toBe('已用 3 / 4 条');
+    expect(form.records).toEqual([]);
+    expect(form.canCreate).toBe(true);
+    expect(form.revision).toBe(6);
+    expect(form.canReviewPending).toBe(false);
+    expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['catalog']);
+    expect(clientTimings.read('timer').records.at(-1)?.evidence).toBe('fresh');
+    expect(await form.write({ operation: 'remove', expectedRevision: 6, taskId: 1 })).toBe(false);
+    f.execute.mockClear();
+    await list.refresh();
+    expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['catalog', 'read', 'read', 'read']);
+    expect(list.records).toHaveLength(3);
+    form.ngOnDestroy(); list.ngOnDestroy();
+  });
+  it('uses the fresh occupied count to block creation even with no row requests', async () => {
+    const f = fixture(), form = f.page();
+    populate(f, 4);
+    await form.open(id, 'create');
+    expect(form.capacityText).toBe('已用 4 / 4 条');
+    expect(form.canCreate).toBe(false);
+    expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['catalog', 'catalog']);
+    expect(await form.write({ operation: 'create', expectedRevision: 7, definition })).toBe(false);
+    expect(f.storage.size).toBe(0);
+    form.ngOnDestroy();
+  });
+  it('reads every row and preserves a pending write that appears during the new-form query', async () => {
+    const f = fixture(), form = f.page();
+    populate(f, 2);
+    const pending = { operation: 'create', expectedRevision: 5, definition, contract: 'device-tasks/1',
+      requestId: base64UrlEncode(new Uint8Array(16).fill(65)) };
+    const inspect = f.client.inspect.bind(f.client);
+    vi.spyOn(f.client, 'inspect').mockImplementationOnce(inspect).mockImplementationOnce(async () => ({ held: false, pending } as any))
+      .mockResolvedValueOnce({ held: false, pending } as any);
+    await form.open(id, 'create');
+    expect(form.pending).toEqual(pending);
+    expect(form.records).toHaveLength(2);
+    expect(form.canCreate).toBe(false);
+    expect(form.canReviewPending).toBe(true);
+    expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['catalog', 'catalog', 'read', 'read']);
+    form.ngOnDestroy();
+  });
+  it('does not enable a reopened form after session changes during a metadata-only read', async () => {
+    const f = fixture(), form = f.page(), execute = f.execute.getMockImplementation()!;
+    f.execute.mockImplementationOnce(async (...args) => {
+      const response = await execute(...args);
+      f.data.sessionEpoch++;
+      return response;
+    });
+    await form.open(id, 'create');
+    expect(form.ready).toBe(false);
+    expect(form.canCreate).toBe(false);
+    expect(f.execute).toHaveBeenCalledTimes(1);
+    form.ngOnDestroy();
+  });
+  it('measures open bootstrap and journal preparation separately from the subsequent refresh', async () => {
+    const f = fixture(), boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    Object.assign(f.data, boot);
+    const page = f.page(); let now = 100, finish!: () => void;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const inspect = vi.spyOn(f.client, 'inspect').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ held: false }); }));
+    const snapshot = f.client.snapshot.bind(f.client);
+    vi.spyOn(f.client, 'snapshot').mockImplementationOnce((...args) => { now = 900; return snapshot(...args); });
+    try {
+      const task = page.open(id);
+      expect(f.execute).not.toHaveBeenCalled(); expect(inspect).not.toHaveBeenCalled();
+      now = 140; boot.authRestoreCompleted.next(true); boot.initCompleted.next(true);
+      await vi.waitFor(() => expect(inspect).toHaveBeenCalledOnce());
+      expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ operation: 'open', outcome: 'running', phases: { bootstrapMs: 40 } });
+      expect(page.clientTimingText).toContain('启动等待 40 ms');
+      expect(f.execute).not.toHaveBeenCalled();
+      now = 170; finish(); await task;
+      const records = clientTimings.read('timer').records;
+      expect(records.at(-2)).toMatchObject({ operation: 'open', outcome: 'success', evidence: 'none', elapsedMs: 70,
+        physicalExecution: 'unobserved', phases: { bootstrapMs: 40, journalMs: 30, openMs: 70, refreshMs: null } });
+      expect(records.at(-1)).toMatchObject({ operation: 'refresh', outcome: 'success', phases: { refreshMs: 730, openMs: null } });
+      expect(f.execute).toHaveBeenCalledTimes(2);
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it.each(['bootstrap', 'journal'] as const)('records open cancellation during %s without a refresh or late overwrite', async stage => {
+    const f = fixture(), boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    if (stage === 'bootstrap') Object.assign(f.data, boot);
+    let finish!: () => void, now = 100;
+    const inspect = vi.spyOn(f.client, 'inspect').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ held: false }); }));
+    const page = f.page(), clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const task = page.open(id); now = 160; page.close();
+      const record = clientTimings.read('timer').records.at(-1)!;
+      expect(record).toMatchObject({ operation: 'open', outcome: 'cancelled', evidence: 'none', elapsedMs: 60,
+        phases: { openMs: 60, bootstrapMs: stage === 'bootstrap' ? 60 : 0, journalMs: stage === 'journal' ? 60 : null } });
+      if (stage === 'journal') finish();
+      boot.authRestoreCompleted.next(true); boot.initCompleted.next(true); await task;
+      expect(clientTimings.read('timer').records.at(-1)).toEqual(record);
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(inspect).toHaveBeenCalledTimes(stage === 'journal' ? 1 : 0);
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it.each(['bootstrap', 'journal'] as const)('records open failure during %s without leaking error data or making requests', async stage => {
+    const f = fixture(), boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    const loadError = new BehaviorSubject(false);
+    if (stage === 'bootstrap') Object.assign(f.data, boot, { deviceLoadError: loadError });
+    let fail!: (reason: Error) => void, now = 100;
+    const inspect = vi.spyOn(f.client, 'inspect').mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }));
+    const page = f.page(), clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const task = page.open(id); now = 180;
+      if (stage === 'bootstrap') loadError.next(true);
+      else fail(Error('private-journal-body-token'));
+      await task;
+      expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ operation: 'open', outcome: 'failure', evidence: 'none',
+        phases: { openMs: 80, bootstrapMs: stage === 'bootstrap' ? 80 : 0, journalMs: stage === 'journal' ? 80 : null } });
+      expect(page.timingJson).not.toMatch(/private-bootstrap|private-journal/);
+      expect(f.execute).not.toHaveBeenCalled();
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it('retains verified management evidence if leaving during the subsequent local journal inspection', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    let finish!: () => void;
+    vi.spyOn(f.client, 'inspect').mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ held: false }); }));
+    const task = page.write({ operation: 'create', expectedRevision: 0, definition }, false);
+    await vi.waitFor(() => expect(page.phase).toBe('confirmed'));
+    const record = clientTimings.read('timer').records.at(-1)!;
+    expect(record).toMatchObject({ outcome: 'success', evidence: 'fresh', physicalExecution: 'unobserved' });
+    page.close(); finish(); await task;
+    expect(clientTimings.read('timer').records.at(-1)).toEqual(record);
+    page.ngOnDestroy();
+  });
+  it('records failed writes and cancelled reads without logging errors or adding requests', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    const after = clientTimings.read().records.at(-1)?.id ?? 0;
+    const calls = f.execute.mock.calls.length;
+    f.execute.mockRejectedValueOnce(Error('private-body-key-token'));
+    expect(await page.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(false);
+    expect(f.execute).toHaveBeenCalledTimes(calls + 1);
+    const records = () => clientTimings.read('timer').records.filter(r => r.id > after);
+    expect(records()[0]).toMatchObject({ operation: 'create', outcome: 'failure', evidence: 'none',
+      physicalExecution: 'unobserved', phases: { confirmationMs: null } });
+    let finish!: (value: any) => void;
+    vi.spyOn(f.client, 'snapshot').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const refresh = page.refresh(); page.close();
+    expect(records().at(-1)).toMatchObject({ operation: 'refresh', outcome: 'cancelled' });
+    finish({ catalog: {}, table: {} }); await refresh;
+    expect(records().at(-1)!.outcome).toBe('cancelled');
+    expect(page.timingJson).not.toContain('private-body-key-token');
+    expect(f.execute).toHaveBeenCalledTimes(calls + 1);
+    page.ngOnDestroy();
+  });
+  it('records mutation cancellation immediately on backgrounding and ignores a late result', async () => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    let finish!: (value: TaskResponse) => void;
+    vi.spyOn(f.client, 'submit').mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const task = page.write({ operation: 'create', expectedRevision: 0, definition }, false);
+    f.visibility.active.next(false);
+    const record = clientTimings.read('timer').records.at(-1)!;
+    expect(record).toMatchObject({ operation: 'create', outcome: 'cancelled', evidence: 'none', phases: { confirmationMs: null } });
+    finish({ contract: 'device-tasks/1', logicalDeviceId: id, requestId: 'private-id', state: 'verified', evidence: 'fresh', result: null });
+    expect(await task).toBe(false);
+    expect(clientTimings.read('timer').records.at(-1)).toEqual(record);
+    page.ngOnDestroy();
+  });
+  it('waits for cold account restoration and inventory before the first read', async () => {
+    const f = fixture();
+    const boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    Object.assign(f.data, boot, { auth: null });
+    const page = f.page(), pending = page.open(id);
+    await Promise.resolve(); expect(page.busy).toBe(true); expect(page.error).toBe('');
+    expect(f.execute).not.toHaveBeenCalled();
+    f.data.auth = { uuid: 'owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next();
+    boot.authRestoreCompleted.next(true); await Promise.resolve();
+    expect(f.execute).not.toHaveBeenCalled();
+    boot.initCompleted.next(true); await pending;
+    expect(page.ready).toBe(true); expect(page.error).toBe('');
+    page.ngOnDestroy();
+  });
+  it('does not query after leaving a cold page while restoration is pending', async () => {
+    const f = fixture(), boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    Object.assign(f.data, boot, { auth: null });
+    const page = f.page(), pending = page.open(id); page.close(); await pending;
+    f.data.auth = { uuid: 'owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next();
+    boot.authRestoreCompleted.next(true); boot.initCompleted.next(true); await Promise.resolve();
+    expect(f.execute).not.toHaveBeenCalled(); expect(page.ready).toBe(false); expect(page.busy).toBe(false);
+    page.ngOnDestroy();
+  });
   it.each([
     { config: { mode: 'bbp2', disabled: true } },
     { config: { mode: 'bbp2' }, deviceType: 'ble' },
@@ -282,10 +477,14 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(true);
       expect(page.timings).toMatchObject({ submissionMs: 200, dispatchWaitMs: 50, confirmationMs: 150,
         refreshMs: null, evidence: 'fresh' });
+      expect(clientTimings.read('timer').records.filter(r => r.operation === 'create').at(-1)).toMatchObject({
+        outcome: 'success', evidence: 'fresh', physicalExecution: 'unobserved',
+        phases: { submissionMs: 200, dispatchWaitMs: 50, confirmationMs: 150, refreshMs: null } });
       expect(page.timingText).toContain('HTTP开始至设备确认 150 ms');
       expect(page.timingText).not.toContain('设备接收耗时');
       finish(); await vi.waitFor(() => expect(page.busy).toBe(false));
       expect(page.timings.refreshMs).toBe(400); expect(page.timingText).toContain('列表读取 400 ms');
+      expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ operation: 'refresh', outcome: 'success', evidence: 'list-read', phases: { refreshMs: 400 } });
     } finally { clock.mockRestore(); page.ngOnDestroy(); }
   });
   it('keeps historical confirmation distinct from a new device ACK', async () => {
@@ -294,6 +493,7 @@ describe('V2 task page lifecycle and original intent', () => {
       requestId: request.requestId, state: 'verified', evidence: 'historical', result: null }));
     expect(await page.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(true);
     expect(page.timings.evidence).toBe('historical'); expect(page.timingText).toContain('历史确认');
+    expect(clientTimings.read('timer').records.at(-1)).toMatchObject({ outcome: 'success', evidence: 'historical', physicalExecution: 'unobserved' });
     expect(page.notice).toContain('原请求已有历史确认'); expect(page.notice).not.toContain('设备已确认本次');
     expect(page.ready).toBe(false); page.ngOnDestroy();
   });

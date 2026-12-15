@@ -124,10 +124,11 @@ function installServer(
     presence?: boolean;
     presenceRecovery?: boolean;
   } = {},
-): { stateBody: (body: Uint8Array) => void; manifestRequestCount: () => number } {
+): { stateBody: (body: Uint8Array) => void; presenceBody: (body: Uint8Array) => void; manifestRequestCount: () => number } {
   let serverSequence = 100;
   let manifestRequests = 0;
   let state = hexToBytes('a5000201000202030204a101f4');
+  let presence = hexToBytes('a200f401f6');
   const respond = (
     request: ReturnType<typeof decodeDeliveryBody>,
     kind: Bbp2MessageKind,
@@ -167,8 +168,7 @@ function installServer(
     }
     const request = decodeDeliveryBody(frame.body);
     if (request.messageKind === Bbp2MessageKind.PresenceControl) {
-      respond(request, Bbp2MessageKind.Presence, Bbp2FrameFlag.IsResponse,
-        hexToBytes('a200f401f6'));
+      respond(request, Bbp2MessageKind.Presence, Bbp2FrameFlag.IsResponse, presence);
     } else if (request.messageKind === Bbp2MessageKind.ManifestRequest) {
       manifestRequests += 1;
       if (options.dropFirstManifest && manifestRequests === 1) return;
@@ -206,6 +206,7 @@ function installServer(
   };
   return {
     stateBody: body => { state = body; },
+    presenceBody: body => { presence = body; },
     manifestRequestCount: () => manifestRequests,
   };
 }
@@ -443,6 +444,95 @@ describe('DeviceV2Session', () => {
     expect(session.store.snapshot(logicalDeviceId).values['power'].value).toBe(true);
     expect(server.manifestRequestCount()).toBe(1);
     await session.close();
+  });
+
+  it.each(['notification', 'subscription'])('fences a pre-reconnect State page from %s before a single Command', async origin => {
+    const channel = new FakeChannel(), server = installServer(channel, { presence: true });
+    const session = new DeviceV2Session(channel, undefined, { requestId: requestIds() });
+    await session.start();
+    if (origin === 'notification') await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, { cloudReachable: true, cloudLastSeenAt: 100 });
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!;
+    let reads = 0, commands = 0;
+    channel.responder = async payload => {
+      const request = decodeDeliveryBody(decodeFrame(payload).body);
+      if (request.messageKind === Bbp2MessageKind.Command) ++commands;
+      if (request.messageKind === Bbp2MessageKind.StateRequest && ++reads === 1) {
+        if (origin === 'notification') {
+          for (const body of ['a200f4011865', 'a200f5011866']) channel.emit(encodeFrame({
+            kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 200,
+            body: presenceNotificationBody(hexToBytes(body)),
+          }));
+        } else {
+          session.store.applyPresence(logicalDeviceId, {cloudReachable:false,cloudLastSeenAt:101});
+          server.presenceBody(hexToBytes('a200f5011866'));
+          await session.subscribePresence(logicalDeviceId);
+        }
+        server.stateBody(hexToBytes('a5000301000202030204a101f5'));
+        channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:201,
+          body:encodeDeliveryBody({...request,messageKind:Bbp2MessageKind.StatePage,
+            messageFlags:Bbp2FrameFlag.IsResponse | Bbp2FrameFlag.IdMode,
+            messageBody:hexToBytes('a5000201000202030204a101f4')})}));
+        return;
+      }
+      return original(payload);
+    };
+    const fresh = session.refresh(logicalDeviceId);
+    const command = session.command(logicalDeviceId, 'power', true);
+    try {
+      await expect(Promise.all([fresh, command])).resolves.toHaveLength(2);
+      expect(reads).toBe(2); expect(commands).toBe(1);
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({stateFresh:true,stateRevision:3});
+      expect(session.store.snapshot(logicalDeviceId).values['power'].value).toBe(true);
+      expect(server.manifestRequestCount()).toBe(1);
+    } finally { await session.close(); }
+  });
+
+  it.each([99, 100, 101])('does not restart a State read for stale/duplicate/unchanged online Presence at %i', async seen => {
+    const channel = new FakeChannel(); installServer(channel, {presence:true});
+    const session = new DeviceV2Session(channel, undefined, {requestId:requestIds()});
+    await session.start(); await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, {cloudReachable:true,cloudLastSeenAt:100});
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!; let reads = 0;
+    channel.responder = payload => {
+      if (decodeDeliveryBody(decodeFrame(payload).body).messageKind === Bbp2MessageKind.StateRequest) {
+        ++reads;
+        channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:200,
+          body:presenceNotificationBody(concat(hexToBytes('a200f501'),unsigned(seen)))}));
+      }
+      return original(payload);
+    };
+    try { await session.refresh(logicalDeviceId); expect(reads).toBe(1); }
+    finally { await session.close(); }
+  });
+
+  it('exhausts only the existing one State restart on repeated reconnects without sending a Command', async () => {
+    const channel = new FakeChannel(); installServer(channel, {presence:true});
+    const session = new DeviceV2Session(channel, undefined, {requestId:requestIds()});
+    await session.start(); await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, {cloudReachable:true,cloudLastSeenAt:100});
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!; let reads = 0, commands = 0;
+    channel.responder = payload => {
+      const request = decodeDeliveryBody(decodeFrame(payload).body);
+      if (request.messageKind === Bbp2MessageKind.Command) ++commands;
+      if (request.messageKind === Bbp2MessageKind.StateRequest) {
+        ++reads;
+        for (const [online, seen] of [[false,100+reads*2],[true,101+reads*2]] as const) {
+          channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:200,
+            body:presenceNotificationBody(concat(Uint8Array.of(0xa2,0x00,online?0xf5:0xf4,0x01),unsigned(seen)))}));
+        }
+      }
+      return original(payload);
+    };
+    const fresh = session.refresh(logicalDeviceId), command = session.command(logicalDeviceId,'power',true);
+    try {
+      await expect(Promise.all([fresh,command])).rejects.toMatchObject({code:Bbp2ErrorCode.StateConflict});
+      expect(reads).toBe(2); expect(commands).toBe(0);
+      expect(session.store.snapshot(logicalDeviceId).stateFresh).toBe(false);
+    } finally { await session.close(); }
   });
 
   it.each(['internal', 'timeout', 'network'])('labels an unconfirmed Command as unknown after %s, without a fresh request', async failure => {

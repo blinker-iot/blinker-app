@@ -153,6 +153,7 @@
     "SCENE_COUNT": "シーン：{{count}}",
     "DEVICE_SHARING": "デバイス共有",
     "RECEIVED_DEVICE_COUNT": "受け取ったデバイス：{{count}}",
+    "OWNED_SHARED_DEVICE_COUNT": "共有したデバイス：{{count}}",
     "SELF_HOSTED_SERVER": "セルフホストサーバー",
     "SELF_HOSTED_SERVER_DESCRIPTION": "アドレスとキーを設定",
     "THIRD_PARTY_SERVICES": "サードパーティサービス",

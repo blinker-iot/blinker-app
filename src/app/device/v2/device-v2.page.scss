@@ -105,6 +105,19 @@ ion-content {
   line-height: 1.5;
 }
 
+.client-timing {
+  display: block;
+  flex-shrink: 0;
+  margin: 0 0 8px;
+  color: var(--blinker-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  &:empty { display: none; }
+}
+
+.custom-panel-view > .client-timing { margin: 0 16px 8px; }
+
 .telemetry-freshness.stale {
   color: var(--ion-color-warning-shade);
 }

@@ -153,6 +153,7 @@
     "SCENE_COUNT": "장면 {{count}}개",
     "DEVICE_SHARING": "기기 공유",
     "RECEIVED_DEVICE_COUNT": "받은 기기 {{count}}대",
+    "OWNED_SHARED_DEVICE_COUNT": "공유한 기기 {{count}}대",
     "SELF_HOSTED_SERVER": "자체 호스팅 서버",
     "SELF_HOSTED_SERVER_DESCRIPTION": "주소 및 키 설정",
     "THIRD_PARTY_SERVICES": "서드파티 서비스",

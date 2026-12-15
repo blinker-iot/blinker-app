@@ -48,6 +48,8 @@ main {
   @include settings.button;
   flex: 0 0 auto;
   min-width: 64px;
+  margin-top: 4px;
+  margin-bottom: 4px;
   margin-block: 4px;
   padding-inline: 12px;
   font-size: 0.875rem;
@@ -58,8 +60,8 @@ ion-toggle {
   display: block;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 56px;
-  box-sizing: border-box;
+  // Ionic enforces content-box on the host; 32 + 12 + 12 gives a 56px row.
+  min-height: 32px;
   padding: 12px 16px;
   font-size: 0.9375rem;
   line-height: 1.5;
@@ -143,7 +145,17 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
 
 .editor-preview {
   display: block;
+  position: sticky;
+  top: calc(var(--transparent-page-content-top) + 8px);
+  z-index: 2;
+  box-sizing: border-box;
   max-width: grid.$page-max-width - 2 * grid.$page-inset;
+  max-height: min(240px, 34vh);
+  overflow: auto;
+  overscroll-behavior: contain;
   margin-inline: auto;
-  margin-bottom: 20px;
+  margin-bottom: 12px;
+  padding: 8px 0 12px;
+  border-bottom: 1px solid var(--ui-line);
+  background: var(--ui-bg);
 }

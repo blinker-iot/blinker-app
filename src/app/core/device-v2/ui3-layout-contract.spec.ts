@@ -7,16 +7,16 @@ import { PAGE_WIDGET_TYPES, PAGE_WIDGET_VARIANTS, VARIANT_SIZES, type PageWidget
 import { DEFAULT_WIDGET_PRESETS, WIDGET_PRESETS } from './widget-presets';
 
 describe('UI3 preserved layout and shared catalogue contract', () => {
-  it('retains all 7 types, 23 appearances and 48 presets in the Agent catalogue', () => {
+  it('retains all 7 types and 23 appearances while adding the dropdown preset', () => {
     const variants = Object.values(PAGE_WIDGET_VARIANTS).flat();
     const presets = Object.entries(WIDGET_PRESETS);
 
     expect(PAGE_WIDGET_TYPES).toHaveLength(7);
     expect(new Set(variants).size).toBe(23);
-    expect(presets).toHaveLength(48);
+    expect(presets).toHaveLength(49);
     expect(ATOM_CATALOG).toHaveLength(23);
     expect(ATOM_CATALOG.map(atom => atom.variant)).toEqual(variants);
-    expect(ATOM_CATALOG.flatMap(atom => atom.presets)).toHaveLength(48);
+    expect(ATOM_CATALOG.flatMap(atom => atom.presets)).toHaveLength(49);
 
     for (const atom of ATOM_CATALOG) {
       expect(atom.tag).toBe(`blinker-${atom.variant}`);

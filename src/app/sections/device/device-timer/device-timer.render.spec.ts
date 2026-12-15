@@ -45,7 +45,7 @@ async function render(kind: 'list' | 'edit', timer: TimerService | ReturnType<ty
 describe('task pages production template rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
 
-  it('shows confirmation separately from ongoing refresh and folds truthful client timing details', async () => {
+  it('shows confirmation and client durations directly while folding only timing explanations', async () => {
     const timer = timerState(); timer.ready = false; timer.busy = true;
     timer.notice = '设备已确认本次管理操作；不代表到期动作或物理输出已完成。';
     timer.statusText = '正在更新任务目录与列表；不会重复下发已确认的操作…';
@@ -56,7 +56,9 @@ describe('task pages production template rendering', () => {
     expect(f.element.textContent).not.toContain('正在等待设备确认/读取任务');
     const details = f.element.querySelector<HTMLDetailsElement>('.task-timing-details')!;
     expect(details.open).toBe(false); expect(details.textContent).toContain('HTTP开始不是设备收到');
-    expect(details.textContent).toContain('550 ms'); expect(timer.write).not.toHaveBeenCalled();
+    const duration = f.element.querySelector('.task-diagnostics .client-timing')!;
+    expect(duration.textContent).toContain('550 ms'); expect(duration.closest('details')).toBeNull();
+    expect(timer.write).not.toHaveBeenCalled();
   });
 
   it('renders an asynchronous service result through the real template without a user click or extra request', async () => {

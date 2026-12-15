@@ -216,7 +216,7 @@ export class DeviceV2Session {
         this.expectDelivery(result.delivery, Bbp2MessageKind.Presence, Bbp2FrameFlag.IsResponse);
         return decodePresenceBody(result.delivery.messageBody);
       },
-      apply: (target, value) => { this.store.applyPresence(target, value, true); },
+      apply: (target, value) => { this.applyPresence(target, value); },
       lost: target => {
         const peer = this.peerId(target);
         this.store.losePresence(target);
@@ -489,6 +489,15 @@ export class DeviceV2Session {
     const sync = this.synchronizing.get(logicalDeviceId);
     if (sync) ++sync.stateGeneration;
     this.store.interruptNotifications(logicalDeviceId);
+  }
+
+  private applyPresence(logicalDeviceId: string, value: ReturnType<typeof decodePresenceBody>): void {
+    const wasOffline = this.store.snapshot(logicalDeviceId).cloudReachable === false;
+    if (!this.store.applyPresence(logicalDeviceId, value, true) || !wasOffline || !value.cloudReachable) return;
+    // Store discards the old bearer transfer on reconnect. Fence its pending
+    // response too, so only the existing bounded State restart can restore fresh.
+    const sync = this.synchronizing.get(logicalDeviceId);
+    if (sync) { ++sync.stateGeneration; sync.notifiedRevision = 0; }
   }
 
   // Explicit ownership only. Pages must not activate this until Hub arbitration
@@ -893,7 +902,7 @@ export class DeviceV2Session {
         throw new Error('unsolicited Presence metadata is invalid');
       }
       const presence = decodePresenceBody(delivery.messageBody);
-      if (this.presence.accepts(logicalDeviceId)) this.store.applyPresence(logicalDeviceId, presence, true);
+      if (this.presence.accepts(logicalDeviceId)) this.applyPresence(logicalDeviceId, presence);
       return;
     }
     if (delivery.messageKind === Bbp2MessageKind.ManifestChanged) {

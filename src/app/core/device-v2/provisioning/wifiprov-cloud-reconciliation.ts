@@ -15,10 +15,41 @@ export interface WiFiProvCloudReadPorts {
   closeLocal(): Promise<void>;
   assertCloud(): Promise<void>;
   read(instance: Uint8Array, expected: DeviceKeyContext, signal: AbortSignal): Promise<WiFiProvCloudReadResult>;
+  /** Optional safe projection, never release/Apply evidence or a protocol participant. */
+  diagnostic?(event: WiFiProvCloudDiagnostic): void;
 }
 
 export type WiFiProvCloudCheck = 'online' | 'unconfirmed' | 'unavailable';
 export type WiFiProvCloudIdentityMode = 'logical-peer' | 'metadata-reference';
+const diagnosticCodes = ['WIFIPROV_OPERATION_CANCELLED', 'WIFIPROV_CLOSE_UNCONFIRMED',
+  'WIFIPROV_CLOUD_BOUNDARY_BUSY', 'WIFIPROV_OWNER_NOT_CURRENT', 'WIFIPROV_CLOUD_RESPONSE_INVALID',
+  'WIFIPROV_KEY_CONTEXT_CHANGED', 'WIFIPROV_DEVICE_CONTEXT_CHANGED', 'ACCESS_REGISTRATION_CANCELLED',
+  'WIFIPROV_NETWORK_STATE_UNCONFIRMED', 'SOFTAP_CLOUD_NETWORK_REQUIRED', 'BLE_DIRECT_APP_INACTIVE'] as const;
+const diagnosticStatuses = [0, 400, 401, 403, 404, 408, 409, 410, 412, 422, 429, 500, 502, 503, 504] as const;
+export interface WiFiProvCloudDiagnostic {
+  readonly phase: 'closeLocal' | 'assertCloud' | 'read';
+  readonly outcome: 'enter' | 'success' | 'failure';
+  readonly elapsedMs: number;
+  readonly code?: typeof diagnosticCodes[number] | 'OTHER';
+  readonly status?: typeof diagnosticStatuses[number];
+  /** The fenced read result, not proof of the independent Local Apply. */
+  readonly result?: WiFiProvCloudCheck;
+}
+
+function diagnosticFailure(error: unknown): Pick<WiFiProvCloudDiagnostic, 'code' | 'status'> {
+  let code: NonNullable<WiFiProvCloudDiagnostic['code']> = 'OTHER';
+  let status: WiFiProvCloudDiagnostic['status'];
+  // Own data fields only: no getters, message, cause, response or coercion.
+  try {
+    if (error && typeof error === 'object') {
+      const rawCode = Object.getOwnPropertyDescriptor(error, 'code')?.value;
+      code = diagnosticCodes.find(allowed => allowed === rawCode) ?? 'OTHER';
+      const rawStatus = Object.getOwnPropertyDescriptor(error, 'status')?.value;
+      status = diagnosticStatuses.find(allowed => allowed === rawStatus);
+    }
+  } catch { /* Even a hostile error descriptor cannot replace the original failure. */ }
+  return { code, ...(status === undefined ? {} : { status }) };
+}
 const coded = (code: string) => Object.assign(Error(code), { code });
 
 /** One scoped observation; callers must preserve the independent official receipt. */
@@ -64,15 +95,35 @@ export class WiFiProvCloudObservation {
       check();
       return result;
     };
+    let phase: WiFiProvCloudDiagnostic['phase'] = 'closeLocal', started = 0;
+    const diagnose = (outcome: WiFiProvCloudDiagnostic['outcome'], error?: unknown, result?: WiFiProvCloudCheck) => {
+      try {
+        const sink = ports.diagnostic;
+        if (!sink) return; // Default-off also avoids inspecting errors or reading the clock.
+        const now = performance.now();
+        if (outcome === 'enter') started = now;
+        const elapsed = now - started;
+        sink({ phase, outcome, elapsedMs: Number.isFinite(elapsed)
+          ? Math.min(Number.MAX_SAFE_INTEGER, Math.round(Math.max(0, elapsed))) : 0,
+          ...(outcome === 'failure' ? diagnosticFailure(error) : {}),
+          ...(result === 'online' || result === 'unconfirmed' || result === 'unavailable' ? { result } : {}) });
+      } catch { /* Observability cannot alter fences, errors or the returned result. */ }
+    };
+    const completed = (result: WiFiProvCloudCheck) => { diagnose('success', undefined, result); return result; };
     try {
+      diagnose('enter');
       await step(ports.closeLocal);
+      diagnose('success');
+      phase = 'assertCloud'; diagnose('enter');
       await step(ports.assertCloud);
+      diagnose('success');
+      phase = 'read'; diagnose('enter');
       const result = await step(() => ports.read(this.instance.slice(), { ...this.identity }, ports.signal));
       if (!sameAllocationContext(this.context(result.device), this.identity)) {
         throw coded('WIFIPROV_KEY_CONTEXT_CHANGED');
       }
       const observation = result.observation;
-      if (observation.kind !== 'online') return observation.kind;
+      if (observation.kind !== 'online') return completed(observation.kind);
       if (observation.deviceInstanceId !== base64UrlEncode(this.instance)) throw coded('WIFIPROV_DEVICE_CONTEXT_CHANGED');
       // A State refresh from a session at or before the strict dispatch fence
       // cannot qualify. For rekey the matching firmware must also gate new-Key
@@ -81,8 +132,11 @@ export class WiFiProvCloudObservation {
         || observation.issuedAt < this.attemptedAt || observation.stateUpdatedAt < observation.issuedAt
         || observation.observedAt < observation.stateUpdatedAt
         || (this.requireNewSession && (observation.issuedAt === this.attemptedAt
-          || ![observation.issuedAt, observation.stateUpdatedAt, observation.observedAt].every(Number.isSafeInteger)))) return 'unconfirmed';
-      return 'online';
+          || ![observation.issuedAt, observation.stateUpdatedAt, observation.observedAt].every(Number.isSafeInteger)))) return completed('unconfirmed');
+      return completed('online');
+    } catch (error) {
+      diagnose('failure', error);
+      throw error;
     } finally { this.busy = false; }
   }
 

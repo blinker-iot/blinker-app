@@ -25,7 +25,7 @@ async function request() {
     rootBindingId: base64UrlEncode(bytes(16, 6)), bindingRevision: 1,
     intentId: base64UrlEncode(bytes(16, 7)), commitId: bytes(16, 8), expectedRoot: {
       deviceInstanceId: base64UrlEncode(bytes(16, 1)), accessEpoch: 1, controllerId: base64UrlEncode(bytes(16, 2)),
-      credentialVersion: 1, adminFingerprint: base64UrlEncode(await new BleDirectCrypto().adminFingerprint(bytes(16, 2), bytes(32, 3))),
+      credentialVersion: 1 as const, adminFingerprint: base64UrlEncode(await new BleDirectCrypto().adminFingerprint(bytes(16, 2), bytes(32, 3))),
       cloudCredentialVersion: 1,
     } };
 }

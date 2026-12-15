@@ -52,6 +52,15 @@ function cleared(h: ReturnType<typeof harness>) {
 afterEach(() => vi.restoreAllMocks());
 
 describe('read-only existing WiFiProv Admin inspection', () => {
+  it('rechecks the same root on repeated explicit attempts without replacing identity or credentials', async () => {
+    const h = harness(), before = copy(h.stored());
+    for (let attempt = 0; attempt < 3; ++attempt) {
+      await expect(h.client.inspectExistingNetwork(context(), info())).resolves.toEqual({ ...context(), accessEpoch: 7 });
+      readonly(h); cleared(h); expect(h.stored()).toEqual(before);
+    }
+    expect(h.store.load).toHaveBeenCalledTimes(3); expect(h.management.getDirectAdminV2).toHaveBeenCalledTimes(3);
+    expect(h.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+  });
   it('admits explicit network-only reuse without reveal, writes, resume or secret exposure', async () => {
     const h = harness();
     await expect(h.client.inspectExistingNetwork(context(), info())).resolves.toEqual({ ...context(), accessEpoch: 7 });

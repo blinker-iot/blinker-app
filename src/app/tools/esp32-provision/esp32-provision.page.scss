@@ -36,6 +36,7 @@ main.tool-page-shell { max-width: 720px; min-height: auto; }
 .inline-action { @include surface.icon-button; }
 .scan-options { display: grid; gap: 8px; margin-bottom: 16px; }
 .scan-options .field-group { margin-bottom: 0; }
+.scan-timing { margin-block: 8px 12px; font-size: 0.875rem; line-height: 1.6; color: var(--blinker-text-secondary); overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .primary-button, .refresh-button, .retry-button, .connected-card > button, .remember-row { @include surface.button; }
 .primary-button { width: 100%; display: flex; align-items: center; justify-content: center; gap: 8px; color: var(--ion-color-primary-contrast); background: var(--ion-color-primary); }
 .manual-connection { display: grid; gap: 8px; margin-top: 16px; }
@@ -88,6 +89,7 @@ main.tool-page-shell { max-width: 720px; min-height: auto; }
 .completion-card.success .status-icon { color: var(--ion-color-success-shade); }
 .completion-card button, .completion-diagnostics > summary { min-height: 48px; }
 .completion-diagnostics { margin-top: 12px; min-width: 0; }
+.completion-timing { margin-block: 8px 0; font-size: 0.875rem; line-height: 1.6; color: var(--blinker-text-secondary); overflow-wrap: anywhere; }
 .completion-diagnostics > summary { display: list-item; padding-block: 12px; cursor: pointer; color: var(--blinker-text-primary); }
 .completion-diagnostics dl { display: grid; gap: 8px; margin: 0; }
 .completion-diagnostics dl > div { display: flex; flex-wrap: wrap; gap: 4px 12px; }

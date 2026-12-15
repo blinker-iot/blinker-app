@@ -24,6 +24,8 @@ import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
+import { API } from '../../../configs/api.config';
+import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 @Component({
   selector: 'device-share',
@@ -47,6 +49,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   id = '';
   device;
   busyId = '';
+  membersLoading = false;
+  membersError = '';
 
   viewLink: ConsoleLink | null = null;
   linkLoading = true;
@@ -95,6 +99,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private linkDeviceKey = '';
   private destroyed = false;
   private pageEpoch = 0;
+  private bootstrap?: AbortController;
+  private readGeneration = 0;
   private pendingInvitation?: { canEditConsole: boolean; recipientAccount?: string;
     role: DeviceV2ShareRole; idempotencyKey: string; epoch: number; deviceId: string };
 
@@ -157,24 +163,49 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.loadSubscription = this.dataService.deviceDataLoader.subscribe((loaded) => {
       if (loaded) this.bindDevice();
     });
-
-    void this.refresh();
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.bootstrap?.abort();
+    this.readGeneration++;
     this.pendingInvitation = undefined;
 
     this.loadSubscription?.unsubscribe();
     this.sessionSubscription?.unsubscribe();
   }
 
-  ionViewWillEnter(): void {
-    void this.refresh();
+  async ionViewWillEnter(): Promise<void> {
+    this.bootstrap?.abort();
+    const controller = this.bootstrap = new AbortController();
+    this.membersLoading = true;
+    this.membersError = '';
+    try {
+      if (this.dataService.authRestoreCompleted?.value === false || this.dataService.initCompleted?.value === false) {
+        await waitForDevicePageBootstrap(this.dataService, controller.signal, () => API.BASE_URL,
+          { changed: 'DEVICE_V2_SHARE_ACCOUNT_CHANGED', unavailable: 'DEVICE_V2_SHARE_CONTEXT_UNAVAILABLE' });
+      }
+      if (controller.signal.aborted || this.destroyed || controller !== this.bootstrap) return;
+      if (!this.dataService.auth?.uuid) throw Error('DEVICE_V2_SHARE_ACCOUNT_CHANGED');
+      this.bindDevice();
+      await this.refresh();
+    } catch (error) {
+      if (controller.signal.aborted || this.destroyed || controller !== this.bootstrap) return;
+      this.membersError = error instanceof Error && error.message === 'DEVICE_V2_SHARE_ACCOUNT_CHANGED'
+        ? '登录账号已变化，请重新进入共享管理。' : '账号或设备目录尚未就绪，请重新进入共享管理。';
+    } finally {
+      if (!controller.signal.aborted && !this.destroyed && controller === this.bootstrap) {
+        this.membersLoading = false;
+        this.cd.markForCheck();
+      }
+    }
   }
 
   ionViewWillLeave(): void {
     this.pageEpoch += 1;
+    this.bootstrap?.abort();
+    this.readGeneration++;
+    this.membersLoading = false;
     this.invitationDetails = null;
   }
 
@@ -400,6 +431,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
     this.cd.markForCheck();
 
+    if (this.dataService.authRestoreCompleted?.value === false || this.dataService.initCompleted?.value === false
+      || !this.dataService.auth?.uuid) return;
+
     const key = this.supportsConsoleLink && !this.device?.config.isShared ? `${this.host.sessionVersion}:${this.id}` : '';
 
     if (key === this.linkDeviceKey) return;
@@ -552,21 +586,30 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private async refresh(): Promise<void> {
     if (!this.id || this.device?.config?.isShared) return;
 
-    const epoch = this.dataService.sessionEpoch, deviceId = this.id;
+    const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
+    const generation = ++this.readGeneration;
+    this.membersLoading = true;
+    this.membersError = '';
 
     try {
       const access = await this.sharing.listDevice(deviceId);
 
-      if (!this.current(epoch, deviceId)) return;
+      if (!this.current(epoch, deviceId, pageEpoch) || generation !== this.readGeneration) return;
 
       this.dataService.share = {
         ...this.dataService.share,
         byDevice: { ...this.dataService.share.byDevice, [this.id]: access },
       };
     } catch (error) {
-      console.error('Failed to load Device V2 shares', error);
+      if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
+        this.membersError = '共享成员暂不可用，请重新进入共享管理。';
+        console.error('Failed to load Device V2 shares', error);
+      }
     } finally {
-      if (this.current(epoch, deviceId)) this.cd.markForCheck();
+      if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
+        this.membersLoading = false;
+        this.cd.markForCheck();
+      }
     }
   }
 

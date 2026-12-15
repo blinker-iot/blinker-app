@@ -7,6 +7,7 @@ import { environment } from '../../../environments/environment';
 import {
   AUTH_INVALIDATED_STORAGE_KEY,
   DEV_WEB_AUTH_STORAGE_KEY,
+  WEB_AUTH_STORAGE_KEY,
   DataService,
 } from './data.service';
 
@@ -26,10 +27,10 @@ describe('DataService', () => {
     vi.clearAllMocks();
     localStorage.clear();
     sessionStorage.clear();
-    vi.mocked(SecureStorage.setKeyPrefix).mockResolvedValue(undefined);
-    vi.mocked(SecureStorage.get).mockResolvedValue(null);
-    vi.mocked(SecureStorage.set).mockResolvedValue(undefined);
-    vi.mocked(SecureStorage.remove).mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.setKeyPrefix).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.get).mockReset().mockResolvedValue(null);
+    vi.mocked(SecureStorage.set).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.remove).mockReset().mockResolvedValue(undefined);
     service = new DataService();
   });
 
@@ -254,6 +255,8 @@ describe('DataService', () => {
       refreshToken: 'refresh-token',
       tokenType: 'bearer',
       token: 'access-token',
+      authority: API.BASE_URL,
+      region: 'China',
     });
     expect(service.auth).toMatchObject({
       accessToken: 'access-token',
@@ -318,7 +321,7 @@ describe('DataService', () => {
     expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
   });
 
-  it('does not persist or restore the development Web session in production', async () => {
+  it('restores production Web login after a same-tab reload without importing development credentials', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     const previousProduction = environment.production;
     environment.production = true;
@@ -336,13 +339,120 @@ describe('DataService', () => {
       })).resolves.toBe(true);
 
       expect(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      expect(SecureStorage.set).not.toHaveBeenCalled();
 
       const restarted = new DataService();
-      await restarted.loadAuthData();
-      expect(restarted.auth).toBeNull();
+      await restarted.init();
+      expect(restarted.auth).toMatchObject({ accessToken: 'production-access', refreshToken: 'production-refresh' });
+      expect(restarted.authRestoreCompleted.value).toBe(true);
+      expect(restarted.userDataLoader.value).toBe(false);
+      sessionStorage.clear();
+      const independentTab = new DataService();
+      await independentTab.init();
+      expect(independentTab.auth).toBeNull();
     } finally {
       environment.production = previousProduction;
     }
+  });
+
+  describe('production Web session boundaries', () => {
+    let production: boolean;
+    beforeEach(() => {
+      production = environment.production; environment.production = true;
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    });
+    afterEach(() => { environment.production = production; });
+
+    it.each(['authority', 'region', 'version', 'auth', 'json', 'development', 'logout'])(
+      'does not restore a mismatched, invalid or logged-out session: %s', async kind => {
+        await service.setAuthData(auth);
+        const saved = JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!);
+        if (kind === 'authority') saved.authority = 'https://different.invalid';
+        if (kind === 'region') saved.region = 'Global';
+        if (kind === 'version') saved.version = 2;
+        if (kind === 'auth') delete saved.auth.refreshToken;
+        sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, kind === 'json' ? '{broken' : JSON.stringify(saved));
+        if (kind === 'development') {
+          sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+          sessionStorage.setItem(DEV_WEB_AUTH_STORAGE_KEY, JSON.stringify(auth));
+        }
+        if (kind === 'logout') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+        const restarted = new DataService(); await restarted.init();
+        expect(restarted.auth).toBeNull(); expect(restarted.authRestoreCompleted.value).toBe(true);
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+        expect(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
+      });
+
+    it('persists only the rotated pair, and logout prevents restoration on a subpage reload', async () => {
+      await service.setAuthData(auth);
+      const epoch = service.sessionEpoch;
+      await expect(service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-refresh' })).resolves.toBe(true);
+      expect(service.sessionEpoch).toBe(epoch);
+      const restarted = new DataService(); await restarted.init();
+      expect(restarted.auth).toMatchObject({ accessToken: 'rotated', refreshToken: 'rotated-refresh', uuid: auth.uuid });
+      await restarted.removeAuthData();
+      expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      const loggedOut = new DataService(); await loggedOut.init(); expect(loggedOut.auth).toBeNull();
+    });
+
+    it.each(['region', 'authority'] as const)('rejects a refresh after %s drifts without relabeling the China session', async kind => {
+      await service.setAuthData(auth);
+      const original = sessionStorage.getItem(WEB_AUTH_STORAGE_KEY);
+      const authority = API.BASE_URL;
+      try {
+        if (kind === 'region') localStorage.setItem('service-region', 'Global');
+        else Object.defineProperty(API, 'BASE_URL', { value: 'https://other.invalid' });
+        await expect(service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-r' })).resolves.toBe(false);
+        expect(service.auth?.accessToken).toBe(auth.accessToken);
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBe(original);
+        const restarted = new DataService(); await restarted.init();
+        expect(restarted.auth).toBeNull();
+      } finally { Object.defineProperty(API, 'BASE_URL', { value: authority }); }
+    });
+
+    it('does not relabel a restored China session when user metadata arrives after a cross-tab region change', async () => {
+      await service.setAuthData(auth);
+      const restarted = new DataService(); await restarted.init();
+      localStorage.setItem('service-region', 'Global');
+      restarted.loadGatewayUser({ id: 'resolved-user' } as any);
+      await Promise.resolve();
+      const saved = JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!);
+      expect(saved.region).toBe('China');
+      expect(saved.auth.accessToken).toBe(auth.accessToken);
+      const globalReload = new DataService(); await globalReload.init();
+      expect(globalReload.auth).toBeNull();
+    });
+
+    it('rolls back a refresh if the region changes while its persistence is pending', async () => {
+      await service.setAuthData(auth);
+      let release!: () => void;
+      const internals = service as unknown as { persistAuthData(auth: unknown): Promise<void> };
+      vi.spyOn(internals, 'persistAuthData').mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const refresh = service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-r' });
+      localStorage.setItem('service-region', 'Global');
+      release();
+      await expect(refresh).resolves.toBe(false);
+      expect(service.auth?.accessToken).toBe(auth.accessToken);
+      expect(JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!).region).toBe('China');
+      const restarted = new DataService(); await restarted.init(); expect(restarted.auth).toBeNull();
+    });
+
+    it('fails a login closed when session storage is unavailable without falling back to localStorage', async () => {
+      vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new Error('storage unavailable'); });
+      await expect(service.setAuthData(auth)).rejects.toThrow('storage unavailable');
+      expect(service.auth).toBeNull(); expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+    });
+
+    it('finishes restoration signed out when the browser denies session storage access', async () => {
+      const storage = sessionStorage;
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: () => { throw new Error('storage denied'); } });
+      try {
+        await service.init(); expect(service.auth).toBeNull(); expect(service.authRestoreCompleted.value).toBe(true);
+        await expect(service.setAuthData(auth)).rejects.toThrow('Session storage is unavailable');
+        expect(service.auth).toBeNull(); expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      } finally { Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage }); }
+    });
   });
 
   it('restores a valid native token pair and never restores through a logout tombstone', async () => {
@@ -369,6 +479,59 @@ describe('DataService', () => {
 
     expect(SecureStorage.get).not.toHaveBeenCalled();
     expect(restarted.auth).toBeNull();
+  });
+
+  it.each(['region', 'authority'] as const)('does not restore a native session under a different %s', async kind => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue({ ...auth,
+      authority: kind === 'authority' ? 'https://other.invalid' : API.BASE_URL,
+      region: kind === 'region' ? 'Global' : 'China' });
+    await service.loadAuthData();
+    expect(service.auth).toBeNull();
+  });
+
+  it('does not restore a native read completed after a region switch', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let release!: (value: any) => void;
+    vi.mocked(SecureStorage.get).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const loading = service.loadAuthData();
+    await vi.waitFor(() => expect(SecureStorage.get).toHaveBeenCalledOnce());
+    localStorage.setItem('service-region', 'Global');
+    release(auth); await loading;
+    expect(service.auth).toBeNull();
+  });
+
+  it.each(['write', 'remove'] as const)('reconciles a native repair %s that finishes after a newer login', async repair => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null;
+    let releaseOld!: () => void;
+    let releaseRepair!: () => void;
+    let middleWrites = 0, removals = 0;
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+      if (value.accessToken === 'old') await new Promise<void>(resolve => { releaseOld = resolve; });
+      if (value.accessToken === 'middle' && ++middleWrites === 2) {
+        await new Promise<void>(resolve => { releaseRepair = resolve; });
+      }
+      saved = value;
+    });
+    vi.mocked(SecureStorage.remove).mockImplementation(async () => {
+      if (++removals === 2) await new Promise<void>(resolve => { releaseRepair = resolve; });
+      saved = null;
+      return true;
+    });
+    vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+    const old = service.setAuthData({ ...auth, accessToken: 'old' });
+    await vi.waitFor(() => expect(releaseOld).toBeDefined());
+    if (repair === 'write') await service.setAuthData({ ...auth, accessToken: 'middle' });
+    else await service.removeAuthData();
+    releaseOld();
+    await vi.waitFor(() => expect(releaseRepair).toBeDefined());
+    await service.setAuthData({ ...auth, accessToken: 'latest' });
+    releaseRepair();
+    await expect(old).resolves.toBe(false);
+    expect(saved.accessToken).toBe('latest');
+    const restarted = new DataService(); await restarted.loadAuthData();
+    expect(restarted.auth?.accessToken).toBe('latest');
   });
 
   it('does not let a late refresh replace a newer login', async () => {

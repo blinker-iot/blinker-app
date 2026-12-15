@@ -14,11 +14,12 @@ import { taskOperationText } from './device-timer.models';
     @if (timer.error) { <p class="workflow-feedback error" role="alert">{{ timer.error }}</p> }
     @if (error) { <p class="workflow-feedback error" role="alert">{{ error }}</p> }
     @if (timer.notice) { <p class="workflow-feedback" role="status">{{ timer.notice }}</p> }
-    @if (timer.timingText || timer.ready) {
-      <section class="task-diagnostics surface-card" aria-label="查询与耗时说明">
+      <section class="task-diagnostics surface-card" aria-label="查询与耗时说明"
+        data-client-timing-page="timer" [attr.data-client-timings]="timer.timingJson">
+      @if (timer.clientTimingText) { <p class="client-timing">{{ timer.clientTimingText }}</p> }
+      @if (timer.timingText) { <p class="client-timing">{{ timer.timingText }}</p> }
       @if (timer.timingText) {
       <details class="task-timing-details"><summary>客户端操作耗时</summary>
-        <p>{{ timer.timingText }}</p>
         <p>提交准备包含本地请求记录和发送节拍；确认段包含响应校验和请求记录整理。HTTP开始不是设备收到指令的时刻，确认也不代表到期动作已执行。</p>
       </details>
       }
@@ -28,7 +29,6 @@ import { taskOperationText } from './device-timer.models';
       </details>
       }
       </section>
-    }
     @if ((!timer.busy && !timer.ready) || timer.canInitialize) {
       <div class="workflow-actions task-recovery-actions">
         @if (!timer.busy && !timer.ready) { <ion-button fill="outline" (click)="timer.refresh()">重新查询</ion-button> }

@@ -153,6 +153,7 @@
     "SCENE_COUNT": "عدد المشاهد: {{count}}",
     "DEVICE_SHARING": "مشاركة الأجهزة",
     "RECEIVED_DEVICE_COUNT": "الأجهزة المستلمة: {{count}}",
+    "OWNED_SHARED_DEVICE_COUNT": "الأجهزة التي شاركتها: {{count}}",
     "SELF_HOSTED_SERVER": "خادم مستضاف ذاتيًا",
     "SELF_HOSTED_SERVER_DESCRIPTION": "إعداد العنوان والمفتاح",
     "THIRD_PARTY_SERVICES": "خدمات الجهات الخارجية",

@@ -5,12 +5,23 @@ import {
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { Capacitor } from '@capacitor/core';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { NavController } from '@ionic/angular/standalone';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import { AuthService } from './auth.service';
-import { DataService } from './data.service';
+import { AUTH_INVALIDATED_STORAGE_KEY, DataService, WEB_AUTH_STORAGE_KEY } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { environment } from '../../../environments/environment';
+
+vi.mock('@aparajita/capacitor-secure-storage', () => ({
+  SecureStorage: {
+    setKeyPrefix: vi.fn().mockResolvedValue(undefined),
+    get: vi.fn().mockResolvedValue(null),
+    set: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+  },
+}));
 
 vi.mock('altcha-lib/v1', () => ({
   solveChallenge: vi.fn(() => ({
@@ -28,6 +39,11 @@ describe('AuthService Gateway authentication', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    vi.mocked(SecureStorage.setKeyPrefix).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.get).mockReset().mockResolvedValue(null);
+    vi.mocked(SecureStorage.set).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.remove).mockReset().mockResolvedValue(undefined);
     navigateRoot = vi.fn().mockResolvedValue(true);
     revokeNtfy = vi.fn().mockResolvedValue(true);
     TestBed.configureTestingModule({
@@ -42,7 +58,7 @@ describe('AuthService Gateway authentication', () => {
       TestBed.inject(HttpClient),
       dataService,
       { navigateRoot } as unknown as NavController,
-      { revoke: revokeNtfy } as unknown as NtfyService,
+      { revokeForLogout: revokeNtfy } as unknown as NtfyService,
     );
     httpTesting = TestBed.inject(HttpTestingController);
   });
@@ -125,6 +141,214 @@ describe('AuthService Gateway authentication', () => {
 
     await expect(login).resolves.toBe(false);
     expect(dataService.auth).toBeNull();
+  });
+
+  const loginResponse = (access = 'late-access') => ({ status: 200,
+    data: { access_token: access, refresh_token: `${access}-refresh`, token_type: 'bearer' } });
+
+  it.each(['logout', 'clear', 'external-remove', 'region-switch'] as const)(
+    'rejects an email response arriving after %s', async action => {
+      const login = service.loginWithEmailCode('person@example.com', '654321');
+      const request = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+      if (action === 'logout') await service.logout();
+      if (action === 'clear') await service.clearLocalSession();
+      if (action === 'external-remove') await dataService.removeAuthData();
+      if (action === 'region-switch') await service.logout('Global');
+      request.flush(loginResponse());
+      await expect(login).resolves.toBe(false);
+      expect(dataService.auth).toBeNull();
+      expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+      if (action === 'region-switch') expect(localStorage.getItem('service-region')).toBe('Global');
+    });
+
+  it('invalidates pending email login as soon as logout starts, before notification revocation completes', async () => {
+    let release!: (value: boolean) => void;
+    revokeNtfy.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    const login = service.loginWithEmailCode('person@example.com', '654321');
+    const request = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    const logout = service.logout();
+    request.flush(loginResponse());
+    await expect(login).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+    release(true); await logout;
+    expect(navigateRoot).toHaveBeenCalledWith('/login');
+  });
+
+  it.each(['region', 'authority'] as const)('rejects email login after cross-tab %s drift without changing an existing session', async kind => {
+    await dataService.setAuthData({ accessToken: 'existing', refreshToken: 'existing-r', tokenType: 'bearer' });
+    const epoch = dataService.sessionEpoch;
+    const authority = API.BASE_URL;
+    const login = service.loginWithEmailCode('person@example.com', '654321');
+    const request = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    try {
+      if (kind === 'region') localStorage.setItem('service-region', 'Global');
+      else Object.defineProperty(API, 'BASE_URL', { value: 'https://other.invalid' });
+      request.flush(loginResponse());
+      await expect(login).resolves.toBe(false);
+      expect(dataService.auth?.accessToken).toBe('existing');
+      expect(dataService.sessionEpoch).toBe(epoch);
+    } finally { Object.defineProperty(API, 'BASE_URL', { value: authority }); }
+  });
+
+  it.each(['old-first', 'new-first'] as const)('only accepts the newest email login request: %s', async order => {
+    const oldLogin = service.loginWithEmailCode('old@example.com', '111111');
+    const oldRequest = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    const newLogin = service.loginWithEmailCode('new@example.com', '222222');
+    const newRequest = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    if (order === 'old-first') {
+      oldRequest.flush(loginResponse('old'));
+      await expect(oldLogin).resolves.toBe(false);
+      expect(dataService.auth).toBeNull();
+    }
+    newRequest.flush(loginResponse('new'));
+    await expect(newLogin).resolves.toBe(true);
+    if (order === 'new-first') oldRequest.flush(loginResponse('old'));
+    await expect(oldLogin).resolves.toBe(false);
+    expect(dataService.auth?.accessToken).toBe('new');
+  });
+
+  it('shares the login sequence with the legacy login entry points', async () => {
+    const email = service.loginWithEmailCode('old@example.com', '111111');
+    const emailRequest = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    const github = service.loginWithGithub();
+    const githubRequest = httpTesting.expectOne(API.AUTH.GITHUB_LOGIN);
+    emailRequest.flush(loginResponse('old'));
+    await expect(email).resolves.toBe(false);
+    githubRequest.flush({ message: 1000, detail: { uuid: 'github-user', token: 'github-token' } });
+    await expect(github).resolves.toBe(true);
+    expect(dataService.auth?.accessToken).toBe('github-token');
+  });
+
+  it('does not accept an older email response after the newer login fails', async () => {
+    const older = service.loginWithEmailCode('old@example.com', '111111');
+    const oldRequest = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
+    const newer = service.loginWithEmailCode('new@example.com', '222222');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush({}, { status: 503, statusText: 'Unavailable' });
+    await expect(newer).resolves.toBe(false);
+    oldRequest.flush(loginResponse('old'));
+    await expect(older).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+  });
+
+  it('does not restore a superseded provisional login when its successor storage write fails', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null;
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+      if (value.accessToken === 'old') await new Promise<void>(resolve => { release = resolve; });
+      if (value.accessToken === 'new') throw new Error('storage unavailable');
+      saved = value;
+    });
+    vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+    vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+    const older = service.loginWithEmailCode('old@example.com', '111111');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse('old'));
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const newer = service.loginWithEmailCode('new@example.com', '222222');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse('new'));
+    await expect(newer).resolves.toBe(false);
+    release();
+    await expect(older).resolves.toBe(false);
+    expect(dataService.auth).toBeNull(); expect(saved).toBeNull();
+    const restarted = new DataService(); await restarted.init(); expect(restarted.auth).toBeNull();
+  });
+
+  it('does not report login success after optional binding encounters session cleanup', async () => {
+    const pending = service as unknown as { pendingWechatBind: { loginId: string; expiresAt: number } };
+    pending.pendingWechatBind = { loginId: 'pending', expiresAt: Date.now() + 60000 };
+    const login = service.loginWithEmailCode('person@example.com', '654321');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse());
+    await vi.waitFor(() => expect(dataService.auth).not.toBeNull());
+    await Promise.resolve();
+    const bind = httpTesting.expectOne(API.AUTH.WECHAT_MOBILE_BIND);
+    await dataService.removeAuthData();
+    bind.flush({}, { status: 401, statusText: 'Unauthorized' });
+    await expect(login).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+  });
+
+  it.each([401, 503])('keeps an existing session on email login HTTP %s', async status => {
+    await dataService.setAuthData({ accessToken: 'existing', refreshToken: 'existing-r', tokenType: 'bearer' });
+    const login = service.loginWithEmailCode('person@example.com', '654321');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush({}, { status, statusText: 'Rejected' });
+    await expect(login).resolves.toBe(false);
+    expect(dataService.auth?.accessToken).toBe('existing');
+  });
+
+  it.each(['region', 'new-login', 'logout'] as const)('rejects a login invalidated during native persistence: %s', async action => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+    const login = service.loginWithEmailCode('person@example.com', '654321');
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse('old'));
+    await vi.waitFor(() => expect(SecureStorage.set).toHaveBeenCalledOnce());
+    let newer: Promise<boolean> | undefined;
+    let logout: Promise<void> | undefined;
+    if (action === 'region') localStorage.setItem('service-region', 'Global');
+    if (action === 'new-login') newer = service.loginWithEmailCode('new@example.com', '222222');
+    if (action === 'logout') {
+      logout = service.logout(); await Promise.resolve();
+      httpTesting.expectOne(API.AUTH.LOGOUT).flush({ status: 200, data: null });
+    }
+    release();
+    await expect(login).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+    if (newer) {
+      httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse('new'));
+      await expect(newer).resolves.toBe(true);
+      expect(dataService.auth?.accessToken).toBe('new');
+    }
+    if (logout) { await logout; expect(navigateRoot).toHaveBeenCalledWith('/login'); }
+  });
+
+  it('rejects the reproduced China refresh response after cross-tab Global selection and reload', async () => {
+    const production = environment.production; environment.production = true;
+    try {
+      await dataService.setAuthData({ accessToken: 'china', refreshToken: 'china-r', tokenType: 'bearer' });
+      const refresh = service.refreshSession();
+      const request = httpTesting.expectOne(API.AUTH.REFRESH);
+      expect(request.request.body).toEqual({ refresh_token: 'china-r' });
+      localStorage.setItem('service-region', 'Global');
+      request.flush(loginResponse('rotated-china'));
+      await expect(refresh).resolves.toBeNull();
+      const saved = JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!);
+      expect(saved.region).toBe('China'); expect(saved.auth.accessToken).toBe('china');
+      const restarted = new DataService(); await restarted.init();
+      expect(restarted.auth).toBeNull();
+      await expect(service.refreshSession()).resolves.toBeNull();
+      httpTesting.expectNone(API.AUTH.REFRESH);
+    } finally { environment.production = production; }
+  });
+
+  it('rotates a current session normally without changing its epoch', async () => {
+    await dataService.setAuthData({ accessToken: 'old', refreshToken: 'old-r', tokenType: 'bearer' });
+    const epoch = dataService.sessionEpoch;
+    const refresh = service.refreshSession();
+    httpTesting.expectOne(API.AUTH.REFRESH).flush(loginResponse('rotated'));
+    await expect(refresh).resolves.toMatchObject({ accessToken: 'rotated', refreshToken: 'rotated-refresh' });
+    expect(dataService.sessionEpoch).toBe(epoch);
+  });
+
+  it.each(['same-region', 'different-region'] as const)('rejects an old same-token refresh after a new %s session', async region => {
+    const tokens = { accessToken: 'same', refreshToken: 'same-r', tokenType: 'bearer' };
+    await dataService.setAuthData(tokens);
+    const refresh = service.refreshSession();
+    const request = httpTesting.expectOne(API.AUTH.REFRESH);
+    if (region === 'different-region') localStorage.setItem('service-region', 'Global');
+    await dataService.setAuthData(tokens);
+    const replace = vi.spyOn(dataService, 'replaceAuthData');
+    request.flush({ status: 200, data: { access_token: 'same', refresh_token: 'same-r', token_type: 'bearer' } });
+    await expect(refresh).resolves.toBeNull();
+    expect(replace).not.toHaveBeenCalled();
+    expect(dataService.auth?.accessToken).toBe('same');
+  });
+
+  it.each([401, 503])('does not commit or remove a session on refresh HTTP %s', async status => {
+    await dataService.setAuthData({ accessToken: 'old', refreshToken: 'old-r', tokenType: 'bearer' });
+    const refresh = service.refreshSession();
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({}, { status, statusText: 'Rejected' });
+    await expect(refresh).resolves.toBeNull();
+    expect(dataService.auth?.accessToken).toBe('old');
   });
 
   it('adapts a legacy username login into the compatible token pair', async () => {
@@ -234,6 +458,16 @@ describe('AuthService Gateway authentication', () => {
     expect(revokeNtfy).toHaveBeenCalledOnce();
     expect(dataService.auth).toBeNull();
     expect(navigateRoot).toHaveBeenCalledWith('/login');
+  });
+
+  it.each(['pending-cleanup', 'revocation-error'])('still clears local auth when %s and server logout are unavailable', async mode => {
+    await dataService.setAuthData({ accessToken: 'access', refreshToken: 'refresh', tokenType: 'bearer' });
+    if (mode === 'pending-cleanup') revokeNtfy.mockResolvedValue(false);
+    else revokeNtfy.mockRejectedValue(new Error('Secure notification cleanup unavailable'));
+    const logout = service.logout(); await Promise.resolve();
+    httpTesting.expectOne(API.AUTH.LOGOUT).flush({ errorCode: 'AUTH_VERIFICATION_FAILED' }, { status: 401, statusText: 'Unauthorized' });
+    await logout;
+    expect(dataService.auth).toBeNull(); expect(navigateRoot).toHaveBeenCalledWith('/login');
   });
 
   it('does not let a late logout clear a newer login session', async () => {

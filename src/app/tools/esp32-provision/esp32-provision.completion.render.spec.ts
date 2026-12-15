@@ -9,6 +9,7 @@ import { DeviceV2ManagementService } from '../../core/services/device-v2-managem
 import { UserService } from '../../core/services/user.service';
 import { AppVisibilityService } from '../../core/services/app-visibility.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
+import { BleScanCooldown, BleScanFeedback } from './ble-scan-feedback';
 
 async function render(receipt: WiFiProvOfficialReceipt, cloud: WiFiProvCompletionResult['cloud'], reason?: WiFiProvCompletionResult['reason']) {
   vi.spyOn(Esp32ProvisionPage.prototype, 'ngOnInit').mockResolvedValue(undefined);
@@ -39,6 +40,53 @@ async function render(receipt: WiFiProvOfficialReceipt, cloud: WiFiProvCompletio
 
 describe('onboarding completion real production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it('omits debug timing text and attributes in a release view without hiding the real result', async () => {
+    const f = await render('confirmed', 'online');
+    Object.defineProperty(f.page, 'provisioningDiagnosticsEnabled', { value: false });
+    f.page.localDiagnostics = [{ run: 1, phase: 'connect', outcome: 'success', elapsedMs: 123 }];
+    f.page.completionDiagnostics = [{ run: 1, phase: 'read', outcome: 'success', elapsedMs: 456, result: 'online' }];
+    f.page.scanFeedback.begin(); f.page.scanFeedback.end('completed');
+    f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.element.querySelector('[data-ble-scan-timings], [data-provisioning-local-timings], [data-provisioning-timings]')).toBeNull();
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备已上线');
+    expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
+  });
+  it('shows connection failure phase and safe timing data after device selection is no longer visible', async () => {
+    const f = await render('confirmed', 'online');
+    f.page.localDiagnostics = [{ run: 2, phase: 'connect', outcome: 'failure', elapsedMs: 413, code: 'OTHER' }];
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const timing = f.element.querySelector<HTMLElement>('[data-provisioning-local-timings]')!;
+    expect(timing.textContent).toContain('连接配网设备 · 失败 · 413 ms');
+    expect(JSON.parse(timing.dataset['provisioningLocalTimings']!).events).toHaveLength(1);
+  });
+
+  it('renders scan cooldown and safe phase timings beside a disabled scan command', async () => {
+    const f = await render('confirmed', 'online'); f.page.completion = undefined; f.page.transport = 'ble';
+    Object.defineProperty(f.page, 'nativeSupported', { value: true });
+    Object.defineProperty(f.page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown(() => 0), () => 0) });
+    f.page.scanFeedback.begin(); f.page.scanFeedback.advance('native-start');
+    f.page.scanFeedback.fail(Error('BLE_SCAN_THROTTLED')); f.page.scanRetrySeconds = f.page.scanFeedback.retrySeconds;
+    const scan = vi.spyOn(f.page, 'toggleBleScan').mockResolvedValue(undefined);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const button = f.element.querySelector<HTMLButtonElement>('.scan-options .primary-button')!;
+    expect(button.disabled).toBe(true); button.click(); expect(scan).not.toHaveBeenCalled();
+    expect(f.element.querySelector('[data-ble-scan-retry-seconds]')?.textContent).toContain('30 秒');
+    const timing = f.element.querySelector<HTMLElement>('[data-ble-scan-timings]')!;
+    expect(timing.textContent).toContain('原生扫描启动');
+    expect(JSON.parse(timing.dataset['bleScanTimings']!).events.at(-1)).toMatchObject({ code: 'BLE_SCAN_THROTTLED' });
+  });
+
+  it('exposes compact safe timing data without adding an action or changing the result', async () => {
+    const f = await render('confirmed', 'unavailable', 'read-error');
+    f.page.completionDiagnostics = [{ run: 1, phase: 'read', outcome: 'failure', elapsedMs: 37, code: 'OTHER', status: 0 }];
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const timing = f.card.querySelector<HTMLElement>('[data-provisioning-timings]')!;
+    expect(timing.textContent).toContain('37 ms');
+    expect(timing.textContent).toContain('网络错误');
+    expect(JSON.parse(timing.dataset['provisioningTimings']!)).toMatchObject({ version: 1, events: [{ phase: 'read', status: 0 }] });
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('云端尚未就绪');
+    expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
+  });
 
   it('shows the same masked, labelled PoP field before selecting a BLE device', async () => {
     const f = await render('confirmed', 'online'); f.page.completion = undefined; f.page.transport = 'ble';

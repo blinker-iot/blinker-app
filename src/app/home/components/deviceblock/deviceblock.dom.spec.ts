@@ -126,6 +126,72 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(nearby.getAttribute('aria-live')).toBeNull();
   });
 
+  it('updates the Cloud indicator on presence loss and recovery while BLE proximity follows its own evidence', async () => {
+    fixture.autoDetectChanges();
+    const device = fixture.componentInstance.device;
+    const updatePresence = (cloudReachable: boolean, cloudLastSeenAt: number) => {
+      device.data = { ...device.data, cloudReachable, cloudLastSeenAt };
+      device.subject.next({ cloudReachable, cloudLastSeenAt });
+      return fixture.whenStable();
+    };
+    const expectCloudIndicator = (label: string, status: 'offline' | 'reachable' | 'ready') => {
+      const indicator = card().querySelector('.device-status');
+      expect(indicator?.getAttribute('aria-label')).toBe(label);
+      expect(indicator?.getAttribute('title')).toBe(label);
+      expect(indicator?.querySelector('i')?.classList.contains('fa-wifi')).toBe(true);
+      expect(card().classList.contains(`status-${status}`)).toBe(true);
+    };
+
+    connectivity.next({ ...connectivity.value, bleNearby: true, bleState: 'scanning' });
+    await fixture.whenStable();
+    expectCloudIndicator('云端已同步', 'ready');
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+
+    await updatePresence(false, 1000);
+    expectCloudIndicator('离线', 'offline');
+    expect(card().classList.contains('status-ready')).toBe(false);
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+
+    state.next({ ...state.value, stateFresh: false });
+    connectivity.next({ ...connectivity.value, bleNearby: false });
+    await fixture.whenStable();
+    expectCloudIndicator('离线', 'offline');
+    expect(card().querySelector('.device-nearby')).toBeNull();
+
+    await updatePresence(true, 2000);
+    expectCloudIndicator('云端在线', 'reachable');
+    expect(card().classList.contains('status-offline')).toBe(false);
+    expect(card().classList.contains('status-ready')).toBe(false);
+
+    state.next({ ...state.value, stateRevision: 2, stateFresh: true });
+    await fixture.whenStable();
+    expectCloudIndicator('云端已同步', 'ready');
+    expect(port.watchState).toHaveBeenCalledOnce();
+    expect(port.watchConnectivity).toHaveBeenCalledOnce();
+  });
+
+  it('changes the primary icon only when the selected route changes while Cloud stays reachable', async () => {
+    fixture.autoDetectChanges();
+    connectivity.next({ ...connectivity.value, bleNearby: true, bleState: 'ready' });
+    await fixture.whenStable();
+    const primary = () => card().querySelector('.device-status');
+    expect(primary()?.querySelector('i')?.classList.contains('fa-wifi')).toBe(true);
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+
+    connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+    await fixture.whenStable();
+    expect(fixture.componentInstance.device.data.cloudReachable).toBe(true);
+    expect(primary()?.getAttribute('aria-label')).toBe('蓝牙已连接');
+    expect(primary()?.querySelector('i')?.classList.contains('fa-bluetooth-b')).toBe(true);
+    expect(card().querySelector('.device-nearby')).toBeNull();
+
+    connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+    await fixture.whenStable();
+    expect(primary()?.getAttribute('aria-label')).toBe('云端已同步');
+    expect(primary()?.querySelector('i')?.classList.contains('fa-wifi')).toBe(true);
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+  });
+
   it('QA-2 keeps LAN primary beside BLE proximity and never claims fresh State from a connected BLE link alone', () => {
     fixture.componentInstance.device.data.cloudReachable = false;
     connectivity.next({ ...connectivity.value, activeTransport: 'lan', bleNearby: true }); fixture.detectChanges();
@@ -138,6 +204,32 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().classList.contains('status-ready')).toBe(false);
     expect(card().classList.contains('status-reachable')).toBe(true);
     expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('蓝牙已连接，数据待同步');
+  });
+
+  it('keeps LAN primary through Cloud presence loss until the selected route falls back', async () => {
+    fixture.autoDetectChanges();
+    connectivity.next({ ...connectivity.value, activeTransport: 'lan', bleAccess: false, bleNearbyOnly: true });
+    await fixture.whenStable();
+    const mainStatus = () => card().querySelector('.device-status');
+    expect(mainStatus()?.getAttribute('aria-label')).toBe('局域网已同步');
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+
+    const device = fixture.componentInstance.device;
+    device.data = { ...device.data, cloudReachable: false, cloudLastSeenAt: 1000 };
+    device.subject.next({ cloudReachable: false, cloudLastSeenAt: 1000 });
+    await fixture.whenStable();
+    expect(mainStatus()?.getAttribute('aria-label')).toBe('局域网已同步');
+    expect(mainStatus()?.querySelector('i')?.classList.contains('fa-network-wired')).toBe(true);
+    expect(card().classList.contains('status-ready')).toBe(true);
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+
+    connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+    state.next({ ...state.value, stateFresh: false });
+    await fixture.whenStable();
+    expect(mainStatus()?.getAttribute('aria-label')).toBe('离线');
+    expect(mainStatus()?.querySelector('i')?.classList.contains('fa-wifi')).toBe(true);
+    expect(card().classList.contains('status-offline')).toBe(true);
+    expect(card().querySelector('.device-nearby')?.getAttribute('aria-label')).toBe('蓝牙在附近，非当前控制通道');
   });
 
   it('QA-2 uses only permitted recent nearby evidence and consumes refreshed snapshots after foreground return', () => {

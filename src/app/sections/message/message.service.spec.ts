@@ -27,6 +27,7 @@ describe('MessageService', () => {
     auth: Record<string, string> | null;
     sessionEpoch: number;
     authDataExpire: Subject<boolean>;
+    authRestoreCompleted: BehaviorSubject<boolean>;
     userDataLoader: BehaviorSubject<boolean>;
   };
   let appVisibility: { active: BehaviorSubject<boolean> };
@@ -41,6 +42,7 @@ describe('MessageService', () => {
       },
       sessionEpoch: 1,
       authDataExpire: new Subject<boolean>(),
+      authRestoreCompleted: new BehaviorSubject(true),
       userDataLoader: new BehaviorSubject(true),
     };
     appVisibility = { active: new BehaviorSubject(true) };
@@ -81,6 +83,36 @@ describe('MessageService', () => {
     expect(await service.deleteMessage('message-1')).toBeNull();
     expect(service.unreadTotal).toBe(0);
     httpTesting.expectNone(() => true);
+  });
+
+  it('waits for restored authentication before initializing cold message links', async () => {
+    dataService.auth = null; dataService.authRestoreCompleted.next(false);
+    const pending = service.init();
+    httpTesting.expectNone(() => true);
+    dataService.auth = { accessToken: 'restored', refreshToken: 'refresh', tokenType: 'Bearer' };
+    dataService.sessionEpoch++;
+    dataService.authRestoreCompleted.next(true);
+    await settleAsync();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await pending; expect(service.hasLoaded).toBe(true);
+    expect(dataService.authRestoreCompleted.observed).toBe(false);
+  });
+
+  it('bounds restoration wait, unsubscribes, and permits an explicit retry', async () => {
+    vi.useFakeTimers();
+    try {
+      dataService.auth = null; dataService.authRestoreCompleted.next(false);
+      const failed = expect(service.init()).rejects.toThrow('MESSAGE_AUTH_RESTORE_UNAVAILABLE');
+      await vi.advanceTimersByTimeAsync(15000); await failed;
+      expect(service.errorMessage).toContain('恢复超时');
+      expect(dataService.authRestoreCompleted.observed).toBe(false);
+      httpTesting.expectNone(() => true);
+      dataService.auth = { accessToken: 'restored', refreshToken: 'refresh', tokenType: 'Bearer' };
+      dataService.sessionEpoch++; dataService.authRestoreCompleted.next(true);
+      const retried = service.init();
+      flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+      await retried; expect(service.hasLoaded).toBe(true); expect(service.errorMessage).toBeNull();
+    } finally { vi.useRealTimers(); }
   });
 
   it('only accepts typed canonical actions from matching authenticated message details', async () => {
@@ -196,6 +228,52 @@ describe('MessageService', () => {
     ]);
     expect(service.items[1].title).toBe('new title');
     expect(service.hasMore).toBe(false);
+    expect(service.loadingMore).toBe(false);
+  });
+
+  it.each([
+    { outcome: 'successful', failed: false, expectedId: 'refreshed-message', nextCursor: 'new-cursor' },
+    { outcome: 'failed', failed: true, expectedId: 'initial-message', nextCursor: 'old-cursor' },
+  ])('unblocks pagination after a $outcome refresh supersedes a page', async ({ failed, expectedId, nextCursor }) => {
+    const summary: UnreadSummary = { total: 0, categories: {}, beforeCursor: null };
+    const first = service.loadFirst();
+    flushFirstPage([message('initial-message')], 'old-cursor', summary);
+    await first;
+
+    const stalePage = service.loadMore();
+    const staleRequest = httpTesting.expectOne(request =>
+      request.url === API.MESSAGE.COLLECTION && request.params.get('cursor') === 'old-cursor'
+    );
+    expect(service.loadingMore).toBe(true);
+
+    const refresh = service.refresh();
+    if (failed) {
+      const refreshList = httpTesting.expectOne(request =>
+        request.url === API.MESSAGE.COLLECTION && !request.params.has('cursor')
+      );
+      const refreshSummary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      refreshList.flush(null, { status: 503, statusText: 'Unavailable' });
+      refreshSummary.flush(envelope(summary));
+      await expect(refresh).rejects.toMatchObject({ status: 503 });
+    } else {
+      flushFirstPage([message('refreshed-message')], nextCursor, summary);
+      await refresh;
+    }
+    expect(service.loadingMore).toBe(false);
+
+    const currentPage = service.loadMore();
+    const currentRequest = httpTesting.expectOne(request =>
+      request.url === API.MESSAGE.COLLECTION && request.params.get('cursor') === nextCursor
+    );
+    staleRequest.flush(envelope<MessagePage>({ items: [message('stale-message')], nextCursor: null }));
+    await stalePage;
+    expect(service.items.map(item => item.id)).toEqual([expectedId]);
+    expect(service.nextCursor).toBe(nextCursor);
+    expect(service.loadingMore).toBe(true);
+
+    currentRequest.flush(envelope<MessagePage>({ items: [message('current-message')], nextCursor: null }));
+    await currentPage;
+    expect(service.items.map(item => item.id)).toEqual([expectedId, 'current-message']);
     expect(service.loadingMore).toBe(false);
   });
 

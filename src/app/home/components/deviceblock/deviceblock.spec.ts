@@ -95,6 +95,22 @@ describe('device card presence evidence', () => {
     expect(reported).toHaveBeenCalledTimes(2);
   });
 
+  it.each([false, true])('measures legacy card width only when container units are unsupported: %s', supported => {
+    const h = harness(), element = document.createElement('article');
+    let width = 136;
+    vi.spyOn(element, 'getBoundingClientRect').mockImplementation(() => ({ width } as DOMRect));
+    Object.assign(h.card, { cardElement: { nativeElement: element } });
+    vi.stubGlobal('CSS', { supports: vi.fn(() => supported) });
+    try {
+      (h.card as any).measureCard();
+      expect(element.style.getPropertyValue('--device-card-width-px')).toBe(supported ? '' : '136px');
+      width = 284; (h.card as any).measureCard();
+      expect(element.style.getPropertyValue('--device-card-width-px')).toBe(supported ? '' : '284px');
+      width = 0; (h.card as any).measureCard();
+      expect(element.style.getPropertyValue('--device-card-width-px')).toBe(supported ? '' : '284px');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
   it('keeps single items in base columns and distributes multiple visible spans without changing capacity reports', async () => {
     const h = harness(), capacities = vi.fn(), ranges = vi.fn();
     Object.assign(h.card, { measuredWidth: 360 });

@@ -10,6 +10,7 @@ import { DeviceV2PageLayoutService } from '../../core/services/device-v2-page-la
 import { DeviceConsoleService } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DeviceV2Page } from './device-v2.page';
+import { clientTimings } from '../../core/device-v2/client-timings';
 
 // Retain the production child/render lifecycle, with an OnPush parent reading
 // its label exactly as the dynamic DevicePage header does. No device/network I/O.
@@ -50,6 +51,11 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     fixture.autoDetectChanges();
     // DevicePage similarly retains the dynamically created child instance.
     fixture.componentInstance.child.set(fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance);
+    clientTimings.begin('control', 'command').finish('failure', { queueMs: 0, commandMs: 25 });
+    await vi.waitFor(() => expect(fixture.nativeElement.querySelector('[data-client-timing-page="control"]')?.textContent).toContain('命令调用 25 ms'));
+    const timing = fixture.nativeElement.querySelector('[data-client-timing-page="control"]');
+    expect(timing.tagName).toBe('SMALL'); expect(timing.closest('details')).toBeNull();
+    expect(JSON.parse(timing.getAttribute('data-client-timings')).records.at(-1)).toMatchObject({ outcome: 'failure', physicalExecution: 'unobserved' });
     await vi.waitFor(() => expect(fixture.nativeElement.querySelector('.shell-state').textContent).toContain('正在连接并同步'));
     connectionState.next('ready');
     // Ready includes the authenticated Manifest and State, not only a fresh flag.

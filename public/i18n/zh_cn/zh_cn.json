@@ -312,6 +312,7 @@
     "SCENE_COUNT": "{{count}} 个场景",
     "DEVICE_SHARING": "设备共享",
     "RECEIVED_DEVICE_COUNT": "收到 {{count}} 台设备",
+    "OWNED_SHARED_DEVICE_COUNT": "已共享 {{count}} 台设备",
     "SELF_HOSTED_SERVER": "自建服务器",
     "SELF_HOSTED_SERVER_DESCRIPTION": "配置地址与密钥",
     "THIRD_PARTY_SERVICES": "第三方服务",

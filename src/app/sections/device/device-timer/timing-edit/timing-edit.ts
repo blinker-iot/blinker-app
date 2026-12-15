@@ -52,7 +52,12 @@ export class TimingEditPage implements OnDestroy {
     this.invalidRoute = routeId !== 'new' && (!match || !Number.isSafeInteger(this.taskId) || this.taskId! > 0xffffffff);
     this.record = undefined; this.loaded = false; this.error = ''; this.key = ''; this.kind = 'countdown';
     this.seconds = 1800; this.value = ''; this.enabled = true;
-    await this.timer.open(this.id);
+    if (this.invalidRoute) {
+      this.timer.close();
+      return;
+    }
+    if (this.taskId === undefined) await this.timer.open(this.id, 'create');
+    else await this.timer.open(this.id);
     if (generation !== this.generation || !this.timer.ready) return;
     this.loadForm();
   }

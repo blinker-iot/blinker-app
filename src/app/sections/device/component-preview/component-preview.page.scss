@@ -16,6 +16,12 @@
 }
 
 ion-content { --background: transparent; }
+// Native focus scrolling must use the visible area below the fixed toolbar.
+ion-content::part(scroll) {
+  top: var(--transparent-page-content-top);
+  scroll-padding-block: 16px;
+}
+main::before { display: none !important; }
 ion-toolbar { --ion-color-contrast: var(--ui-ink); }
 button {
   margin: 0;
@@ -45,7 +51,7 @@ button {
   align-items: flex-end;
   justify-content: space-between;
   gap: 18px 28px;
-  // The shell's header spacer ends right at the toolbar; keep the title clear of its glass.
+  // The scrollport starts below the toolbar; keep the title clear of its glass.
   padding: 12px 0 26px;
 }
 
@@ -190,7 +196,7 @@ button {
 .insp {
   position: sticky;
 
-  top: calc(var(--transparent-page-content-top) + 12px);
+  top: 12px;
   max-height: calc(100vh - var(--transparent-page-content-top) - 28px);
 
   overflow: auto;

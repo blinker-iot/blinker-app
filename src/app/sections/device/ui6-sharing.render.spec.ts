@@ -82,6 +82,18 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
 
+  it('does not report an empty member list while the first read is loading or failed', async () => {
+    const f = await render('device');
+    f.page.membersLoading = true; await update(f);
+    expect(f.element.querySelector('.member-list [role="status"]')?.textContent).toContain('正在读取共享成员');
+    expect(f.element.querySelector('.member-list')?.textContent).not.toContain('暂无成员');
+    f.page.membersLoading = false; f.page.membersError = '共享成员暂不可用，请重新进入共享管理。'; await update(f);
+    expect(f.element.querySelector('.member-list [role="alert"]')?.textContent).toContain('共享成员暂不可用');
+    expect(f.element.querySelector('.member-list')?.textContent).not.toContain('暂无成员');
+    expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+    expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+  });
+
   it('keeps owned inventory separate from received shares and does not read or accept on category changes', async () => {
     const f = await render('manager');
     expect(f.element.querySelector('.device-copy strong')?.textContent).toBe(f.device.config.customName);

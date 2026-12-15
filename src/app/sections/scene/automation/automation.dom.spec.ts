@@ -209,7 +209,7 @@ describe('automation rendered form management flow (local API/cache/storage doub
     expect(control('ion-input', '名称').value).toBe('保留未保存名称');
     expect(control('ion-select', '源属性').value).toBe('source:1');
     expect(fixture.nativeElement.querySelector('[aria-label="自动化设备能力引导"]')).toBeNull();
-    expect(control('ion-select', '目标属性').textContent).toContain('Target · power');
+    expect(control('ion-select', '目标属性').textContent).toContain('Target · 电源开关');
     expect(api.write).not.toHaveBeenCalled();
   });
   it('requires another physical device even when one cached device has both condition and action capabilities', async () => {
@@ -441,6 +441,37 @@ describe('automation rendered form management flow (local API/cache/storage doub
       condition: { kind: 'boolean-edge', direction: 'falling' } } });
     expect(fixture.nativeElement.textContent).toContain('关灯联动');
     await click('停用'); expect(api.write.mock.calls[3][0]).toMatchObject({ body: { name: '关灯联动', enabled: false } });
+  });
+  it('DOM creates and enables opposite On/Off rules on the same target without replacing either rule', async () => {
+    for (const [name, direction, value] of [['On rule', 'rising', true], ['Off rule', 'falling', false]] as const) {
+      await click('新建自动化'); await input('ion-input', '名称', name);
+      await input('ion-select', '源属性', 'source:1'); await input('ion-select', '目标属性', 'target:1');
+      await input('ion-select', '触发条件', direction); await input('ion-select', '目标值', value);
+      await click('保存自动化'); await click('启用'); await click('返回');
+    }
+    const rules = [...replies.values()].map(detail => detail.rule);
+    expect(new Set(rules.map(rule => rule.ruleId)).size).toBe(2);
+    expect(rules.map(rule => [rule.enabled, rule.target.deviceId, rule.target.value, rule.condition])).toEqual([
+      [true, 'target', true, { kind: 'boolean-edge', direction: 'rising' }],
+      [true, 'target', false, { kind: 'boolean-edge', direction: 'falling' }],
+    ]);
+    expect(fixture.nativeElement.querySelectorAll('.rule-card')).toHaveLength(2);
+    expect(api.write).toHaveBeenCalledTimes(4);
+  });
+  it('DOM retired history retains the UNKNOWN warning and never writes to settle it', async () => {
+    const ruleId = 'retired-unknown';
+    replies.set(ruleId, automationDetail({ rule: { ruleId, definitionRevision: 2, enabled: false,
+      source: { deviceId: 'source', key: 'power', fingerprint: manifest.fingerprint, valueType: 'boolean' },
+      target: { deviceId: 'target', key: 'power', fingerprint: manifest.fingerprint, valueType: 'boolean', value: true },
+      condition: { kind: 'boolean-edge', direction: 'rising' }, policyVersion: 2,
+      status: 'retired', targetOutcomeUnknown: true, retiredAtMs: 200, updatedAtMs: 200 }, recentExecutions: [] }, ruleId));
+    const before = structuredClone(replies.get(ruleId));
+    await click('已删除记录');
+    expect(fixture.nativeElement.querySelector('.rule-status').textContent).toContain('已删除 · 上次执行待确认');
+    expect(fixture.nativeElement.textContent).toContain('不能重复创建来绕过');
+    await click('详情与结果'); await click('刷新');
+    expect(replies.get(ruleId)).toEqual(before); expect(api.write).not.toHaveBeenCalled();
+    expect(service.state().detail?.rule.targetOutcomeUnknown).toBe(true);
   });
   it('DOM deletion is confirmed soft retirement, with a read-only history not a second executable list', async () => {
     await click('新建自动化'); await input('ion-input', '名称', '删除对照');

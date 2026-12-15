@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { firstValueFrom, of } from 'rxjs';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { DeviceV2SharingService } from './device-v2-sharing.service';
 
@@ -16,6 +16,26 @@ const grant = {
 };
 
 describe('DeviceV2SharingService', () => {
+  it('gets one owned-device summary from the authenticated Gateway route', async () => {
+    const get = vi.fn(() => of({ status: 200, data: { ownedSharedDeviceCount: 0 } }));
+    const service = new DeviceV2SharingService({ get } as any);
+
+    await expect(firstValueFrom(service.getOwnedSharedDeviceCount())).resolves.toBe(0);
+    expect(API.DEVICE_V2.SHARE_SUMMARY).toMatch(/\/api\/v2\/shares\/summary$/);
+    expect(isGatewayUrl(API.DEVICE_V2.SHARE_SUMMARY)).toBe(true);
+    expect(get).toHaveBeenCalledExactlyOnceWith(API.DEVICE_V2.SHARE_SUMMARY);
+  });
+
+  it.each([undefined, null, -1, 1.5, '1', Number.MAX_SAFE_INTEGER + 1])(
+    'rejects a malformed owned-device count (%s)',
+    async ownedSharedDeviceCount => {
+      const get = vi.fn(() => of({ status: 200, data: { ownedSharedDeviceCount } }));
+      const service = new DeviceV2SharingService({ get } as any);
+
+      await expect(firstValueFrom(service.getOwnedSharedDeviceCount())).rejects.toThrow();
+    },
+  );
+
   it('adds console editing without changing the directed recipient parameter or granting command access', async () => {
     const data: any = { invitationId: 'A'.repeat(22), role: 'viewer', commandEndpointKeys: null,
       state: 'pending', expiresAt: 2000, replayed: false, targeted: true, canEditConsole: true };

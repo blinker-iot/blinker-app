@@ -421,6 +421,9 @@ export class Deviceblock implements AfterViewInit {
     const element = this.cardElement.nativeElement;
     const width = element.getBoundingClientRect().width;
     if (!Number.isFinite(width) || width <= 0) return false;
+    if (typeof CSS === 'undefined' || typeof CSS.supports !== 'function' || !CSS.supports('width', '1cqw')) {
+      element.style.setProperty('--device-card-width-px', `${width}px`);
+    }
     const rootFont = Number.parseFloat(getComputedStyle(element.ownerDocument.documentElement).fontSize);
     const minimum = Number.isFinite(rootFont) ? Math.max(44, rootFont * 3) : 48;
     if (width === this.measuredWidth && minimum === this.tileMinimum) return false;

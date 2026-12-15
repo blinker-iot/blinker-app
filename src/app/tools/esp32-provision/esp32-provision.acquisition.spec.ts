@@ -71,8 +71,15 @@ beforeEach(() => {
   native.getProvisioningNetworkState.mockResolvedValue({ softApAttempted: false });
 });
 afterEach(async () => {
-  for (const page of pages.splice(0)) page.ngOnDestroy();
+  const retired = pages.splice(0);
+  for (const page of retired) page.ngOnDestroy();
   await turn(); await Promise.allSettled(pending.splice(0));
+  // A failed-close fixture keeps the real boundary fenced until its matching
+  // simulated owner acknowledges close; do not leak it into the next test.
+  for (const page of retired) {
+    await (page as any).releasePlugin().catch(() => undefined);
+    await (page as any).retireSoftApLocal();
+  }
   vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
 });
 

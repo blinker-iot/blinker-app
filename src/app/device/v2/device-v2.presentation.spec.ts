@@ -63,7 +63,9 @@ describe('Default device control presentation preserves layout and telemetry own
     expect(details.querySelector('summary')?.textContent).toContain('蓝牙直连');
     expect(details.querySelector('summary')?.textContent).toContain('1 秒');
     expect(details.querySelector('.live-fields strong')?.textContent).toBe('舱内温度');
-    expect(f.element.querySelector('main')?.firstElementChild?.tagName.toLowerCase()).toBe('app-page-layout-panel');
+    const main = f.element.querySelector('main.v2-content');
+    const firstContent = main?.querySelector(':scope > :not(small.client-timing[data-client-timing-page="control"])');
+    expect(firstContent?.tagName.toLowerCase()).toBe('app-page-layout-panel');
     details.open = true;
     details.dispatchEvent(new Event('toggle'));
     f.fixture.detectChanges();

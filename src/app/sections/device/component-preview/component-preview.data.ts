@@ -104,6 +104,7 @@ const SECTIONS: { id: string; title: string; english: string; demos: Demo[] }[] 
       { preset: 'adc-mode', title: 'ADC 精度', field: { choices: ['9 bit', '10 bit', '11 bit', '12 bit'] }, value: '12 bit' },
       { preset: 'log-mode', title: '日志级别', field: { choices: ['ERROR', 'WARN', 'INFO', 'DEBUG', 'VERBOSE'] }, value: 'INFO', options: { choiceTones: 'ERROR:red,WARN:orange,INFO:blue,DEBUG:teal,VERBOSE:purple' } },
       { preset: 'serial-text', title: '串口发送', field: { valueType: 'text', maxLength: 120 }, value: '', options: { placeholder: 'AT+GMR' } },
+      { preset: 'mode-dropdown', title: '模式选择', field: { choices: ['自动', '省电', '性能', '调试'] }, value: '自动' },
     ],
   },
 ];

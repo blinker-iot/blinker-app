@@ -83,7 +83,7 @@ export function automationTriggerText(condition: AutomationRule['condition'] | A
 }
 // Enabled is configuration, not evidence of device presence or recent execution.
 export function automationRuleStatus(rule: AutomationRule): string {
-  if (rule.retiredAtMs !== null) return '已删除';
+  if (rule.retiredAtMs !== null) return rule.targetOutcomeUnknown ? '已删除 · 上次执行待确认' : '已删除';
   if (rule.targetOutcomeUnknown || rule.status === 'execution-unknown') return `${rule.enabled ? '已启用' : '未启用'} · 上次执行待确认`;
   if (!rule.enabled) return '未启用';
   return rule.status === 'waiting-baseline' ? '已启用 · 等待首次数据' : '已启用';

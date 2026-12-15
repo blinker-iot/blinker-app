@@ -11,7 +11,7 @@ describe('explicit product instance lookup', () => {
   const cloud = { logicalDeviceId: id, state: 'active', cloudEnabled: true,
     registrationProduct: 'cloud', credentialVersion: 1, locator, name: 'Cloud card' };
   function setup(device: unknown = cloud, cache = 'private, no-store') {
-    const http = { post: vi.fn(() => of({ status: 200, headers: { get: () => cache },
+    const http = { post: vi.fn((..._args: unknown[]) => of({ status: 200, headers: { get: () => cache },
       body: { status: 200, data: { device } } })) };
     return { service: new DeviceV2ManagementService(http as any), http };
   }
