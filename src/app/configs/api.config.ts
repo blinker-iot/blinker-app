@@ -70,6 +70,7 @@ export const API = {
     PERIODIC_HISTORY: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/periodic-history',
     PERIODIC_HISTORY_POLICY: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/periodic-history-policy',
     TASKS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:execute',
+    TASK_BOOTSTRAP_STATUS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:admin-ble-bootstrap-status',
     MANIFEST: (id: string) => deviceKeyV2Url(id) + '/manifest',
     CONSOLE: (id: string) => deviceKeyV2Url(id) + "/console",
     CONSOLE_LINK: (id: string) => deviceKeyV2Url(id) + "/console-link",
@@ -254,6 +255,8 @@ function isDeviceKeyManagementUrl(url: string): boolean {
     return parts[1] === 'manifest'
       || parts[1] === 'device-key:reveal'
       || parts[1] === 'tasks:execute'
+      || parts[1] === 'tasks:admin-ble-digest'
+      || parts[1] === 'tasks:admin-ble-bootstrap-status'
       || parts[1] === 'local-access'
       || parts[1] === 'device-key:rotate'
       || parts[1] === 'presence-key'

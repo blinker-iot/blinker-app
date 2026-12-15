@@ -32,6 +32,14 @@ export interface BleControllerCredentialChange extends DeviceV2AccountScope {
 // key, epoch or receipt is retained or replayed to a later subscriber.
 const credentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 export const bleControllerCredentialChanges = credentialChanges.asObservable();
+const credentialRevisions = new Map<string, number>();
+const taskCredentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
+function changed(scope: DeviceV2AccountScope, logicalDeviceId: string, reason?: BleControllerCredentialChange['reason']) {
+  const k = key(scope, logicalDeviceId);
+  credentialRevisions.set(k, (credentialRevisions.get(k) ?? 0) + 1);
+  taskCredentialChanges.next(Object.freeze({ ...scope, logicalDeviceId, ...(reason ? { reason } : {}) }));
+}
+credentialChanges.subscribe(change => changed(change, change.logicalDeviceId, change.reason));
 
 export interface BlePresenceCredential {
   state: 'current' | 'previous';
@@ -73,6 +81,8 @@ export interface BleControllerCredential {
 }
 
 export interface BleControllerCredentialStore {
+  captureScope?(logicalDeviceId: string): () => void;
+  subscribeChanges?(logicalDeviceId: string, close: () => void): () => void;
   save(credential: BleControllerCredential): Promise<void>;
   load(logicalDeviceId: string): Promise<BleControllerCredential | undefined>;
   findPending(deviceInstanceId: Uint8Array): Promise<BleControllerCredential | undefined>;
@@ -125,6 +135,23 @@ async function mutateCredentialScope<T>(scope: DeviceV2AccountScope, work: () =>
 
 export class CapacitorBleControllerCredentialStore implements BleControllerCredentialStore {
   constructor(private readonly scope: DeviceV2AccountScopeProvider) {}
+
+  captureScope(logicalDeviceId: string): () => void {
+    const scope = this.currentScope(), k = key(scope, logicalDeviceId), revision = credentialRevisions.get(k) ?? 0;
+    return () => {
+      const now = this.currentScope();
+      if (scope.authority !== now.authority || scope.accountId !== now.accountId || revision !== (credentialRevisions.get(k) ?? 0))
+        throw Error('BLE_DIRECT_CREDENTIAL_SCOPE_CHANGED');
+    };
+  }
+
+  subscribeChanges(logicalDeviceId: string, close: () => void): () => void {
+    const scope = this.currentScope();
+    const subscription = taskCredentialChanges.subscribe(change => {
+      if (change.logicalDeviceId === logicalDeviceId && change.authority === scope.authority && change.accountId === scope.accountId) close();
+    });
+    return () => subscription.unsubscribe();
+  }
 
   async save(credential: BleControllerCredential): Promise<void> {
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
@@ -300,6 +327,7 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
     const scope = this.currentScope();
     const storedKey = key(scope, logicalDeviceId);
+    changed(scope, logicalDeviceId);
     await mutateCredentialScope(scope, async () => {
       this.assertScope(scope);
       const encoded = await SecureStorage.getItem(storedKey), references = this.references(scope);
@@ -586,6 +614,7 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     credential: BleControllerCredential,
   ): Promise<void> {
     const stored = this.storedForScope(scope, credential);
+    changed(scope, stored.logicalDeviceId);
     await mutateCredentialScope(scope, async () => {
       this.assertScope(scope);
       const encoded = await SecureStorage.getItem(key(scope, stored.logicalDeviceId)), references = this.references(scope);

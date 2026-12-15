@@ -5,9 +5,26 @@ import { DeviceV2AccountContext, deviceV2AccountStoragePrefix, validateDeviceV2A
 import { base64UrlEncode } from '../base64url';
 import { IntentStorage } from '../intent-storage';
 import { TaskCatalog, TaskIntent, TaskRecord, TaskRequest, TaskResponse, taskDeviceId, taskRequest, taskResponse } from './contract';
+import type {TaskSnapshotRequest} from './snapshot-contract';
+import {carrierApi,TaskCarrierChoice,TaskCarrierCheckpoint,TaskOperationDeadline,assertTaskOperation,taskOperationDeadline} from './task-carrier-context';
+import {TaskCarrierJournalRecord,newTaskCarrierJournal,parseTaskCarrierJournal} from './task-carrier-journal';
 
 // A local HTTP-start observation, not proof of Broker delivery or device receipt.
-export interface TaskApi { execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void): Promise<TaskResponse>; }
+export interface TaskApiTiming {
+  operation: TaskRequest['operation'];
+  index?: number | null;
+  phase: 'pace' | 'http' | 'validate' | 'server';
+  durationMs: number;
+  status: 'ok' | 'error';
+  detail?: string;
+}
+export type TaskTimingObserver = (timing: TaskApiTiming) => void;
+// A local HTTP-start observation, not proof of Broker delivery or device receipt.
+export interface TaskApi { execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse>;
+  supportsSnapshot?(id: string): boolean;
+  snapshot?(id: string, request: TaskSnapshotRequest, signal: AbortSignal, onTiming?: TaskTimingObserver): Promise<unknown>;
+}
+
 function notifyDispatch(callback?: () => void): void {
   try { callback?.(); } catch { /* Diagnostics must not change request or journal outcomes. */ }
 }
@@ -58,6 +75,7 @@ export interface TaskPendingState {
   pending?: TaskRequest;
   authority?: TaskRequest;
   held: boolean;
+  carrierRecord?:TaskCarrierJournalRecord;
 }
 type TaskTable = { revision: number; records: TaskRecord[] };
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -67,6 +85,7 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 // Storage contains typed intent only, never a DeviceKey, Grant or session token.
 export class DeviceTaskClient {
   private readonly active = new Set<string>();
+  private readonly storagePending = new Set<string>();
   // Only complete, authenticated capability targets live here. A cache hit
   // still requires fresh metadata; task tables, grants and receipts never do.
   private readonly catalogs = new Map<string, TaskCatalog>();
@@ -89,41 +108,73 @@ export class DeviceTaskClient {
     const account = this.capture(), key = this.key(account, id);
     await this.exclusive(key, async () => {
       if (!expected.pending || !same(await this.load(key), expected)) throw new Error('TASK_JOURNAL_CHANGED');
-      this.assertAccount(account); await this.storage.removeItem(key); this.assertAccount(account);
+      this.assertAccount(account);
+      if(expected.carrierRecord){const raw=await this.storage.getItem(key);this.assertAccount(account);if(!raw||!same(parseTaskCarrierJournal(raw),expected.carrierRecord)
+        ||!this.storage.compareAndSet||!await this.storage.compareAndSet(key,raw,null))throw Error('TASK_JOURNAL_CHANGED');}
+      else await this.storage.removeItem(key);
+      this.assertAccount(account);
     });
   }
-  async submit(id: string, intent: Exclude<TaskIntent, { operation: 'read' | 'catalog' }>, signal = new AbortController().signal, onDispatch?: () => void): Promise<TaskResponse> {
+  async submit(id: string, intent: Exclude<TaskIntent, { operation: 'read' | 'catalog' }>, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     // Own the device slot BEFORE async storage. Never race two new intents.
+    const routed=carrierApi(this.api),deadline=taskOperationDeadline(),ble=routed?.selectCarrier(id,account)==='ble-typed-v3';
+    const initial=ble?routed!.captureCarrier(id,account,deadline):undefined;initial?.assertCurrent();
     const request = taskRequest({ ...intent, contract: 'device-tasks/1', requestId: base64UrlEncode(this.random()) });
     return this.exclusive(key, async () => {
-      if ((await this.load(key)).pending) throw new Error('TASK_PENDING_INTENT');
+      if ((await (ble?this.storageWithin(key,deadline,signal,()=>this.load(key)):this.load(key))).pending) throw new Error('TASK_PENDING_INTENT');
       signal.throwIfAborted(); this.assertAccount(account);
+      if(ble){
+        initial!.assertCurrent();
+        assertTaskOperation(deadline,signal);
+        const selected=await routed!.prepareCarrier(id,account,deadline,'single',signal,async()=>{
+          const state=await this.storageWithin(key,deadline,signal,()=>this.load(key));this.assertAccount(account);assertTaskOperation(deadline,signal);
+          if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
+        },initial);
+        try{
+        if(!this.storage.compareAndSet)throw Error('TASK_JOURNAL_UNAVAILABLE');
+        const record=newTaskCarrierJournal(request);
+        if(!await this.storageWithin(key,deadline,signal,()=>this.storage.compareAndSet!(key,null,JSON.stringify(record))))throw Error('TASK_PENDING_INTENT');
+        this.assertAccount(account);assertTaskOperation(selected.deadline,signal);
+        return await this.sendBle(account,key,id,request,signal,'pending',selected,onDispatch,onTiming);
+        }finally{selected.nonceReservation?.release();}
+      }
       // The storage port must resolve only after its durable commit, not a JS cache write.
       await this.storage.setItem(key, JSON.stringify(request));
-      return this.send(account, key, id, request, signal, 'pending', onDispatch);
+      return this.send(account, key, id, request, signal, 'pending', onDispatch, onTiming);
     });
   }
-  async retry(id: string, signal = new AbortController().signal, onDispatch?: () => void): Promise<TaskResponse> {
+  async retry(id: string, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     return this.exclusive(key, async () => {
       const state = await this.load(key);
       if (!state.pending) throw new Error('TASK_NO_PENDING_INTENT');
+      if(state.carrierRecord){const selected=carrierApi(this.api)?.captureCarrier(id,account);if(!selected||selected.carrier!=='ble-typed-v3')throw Error('TASK_CARRIER_CHANGED');
+        return this.sendBle(account,key,id,state.pending,signal,'pending',selected,onDispatch,onTiming,true);}
       if (state.held) throw new Error('TASK_INTENT_HELD');
-      return this.send(account, key, id, state.pending, signal, 'pending', onDispatch);
+      return this.send(account, key, id, state.pending, signal, 'pending', onDispatch, onTiming);
     });
   }
   // Called only after an explicit UI confirmation of authority recovery. Freeze
   // the old write BEFORE I/O; a new Key must never silently resubmit it. Failed
   // sync resumes its own exact ID, including after process/account recreation.
-  async synchronizeAuthority(id: string, expected: TaskPendingState, signal = new AbortController().signal, onDispatch?: () => void): Promise<TaskResponse> {
+  async synchronizeAuthority(id: string, expected: TaskPendingState, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     return this.exclusive(key, async () => {
       const state = await this.load(key);
       if (!state.pending || !same(state, expected)) throw new Error('TASK_JOURNAL_CHANGED');
+      if(state.carrierRecord){
+        const api=carrierApi(this.api),selected=api?.captureCarrier(id,account);if(!selected||selected.carrier!=='ble-typed-v3')throw Error('TASK_CARRIER_CHANGED');
+        const raw=await this.storage.getItem(key);this.assertAccount(account);if(!raw||!this.storage.compareAndSet)throw Error('TASK_JOURNAL_UNAVAILABLE');
+        let record=parseTaskCarrierJournal(raw),recover=!!record.authority;
+        if(!record.authority){const authority=taskRequest({contract:'device-tasks/1',operation:'initialize',requestId:base64UrlEncode(this.random())});
+          if(authority.requestId===record.pending.requestId)throw Error('TASK_JOURNAL_CHANGED');record={...record,authority};
+          if(!await this.storage.compareAndSet(key,raw,JSON.stringify(record)))throw Error('TASK_JOURNAL_CHANGED');}
+        this.clearCatalogs();return this.sendBle(account,key,id,record.authority!,signal,'authority',selected,onDispatch,onTiming,recover);
+      }
       if (!state.authority) {
         const authority = taskRequest({ contract: 'device-tasks/1', operation: 'initialize', requestId: base64UrlEncode(this.random()) });
         if (authority.requestId === state.pending.requestId) throw new Error('TASK_JOURNAL_CHANGED');
@@ -131,7 +182,7 @@ export class DeviceTaskClient {
         signal.throwIfAborted(); this.assertAccount(account);
         await this.saveRecovery(key, state);
       }
-      return this.send(account, key, id, state.authority, signal, 'authority', onDispatch);
+      return this.send(account, key, id, state.authority, signal, 'authority', onDispatch, onTiming);
     });
   }
   async read(id: string, expectedRevision = 0, index: number | null = null, signal = new AbortController().signal): Promise<TaskResponse> {
@@ -145,7 +196,20 @@ export class DeviceTaskClient {
   }
   // Catalog/Target already authenticate the current table header. Keep that
   // header local to this read, never in the capability cache or mutation path.
-  async snapshot(id: string, signal = new AbortController().signal, onCapacity?: (capacity: number) => void): Promise<{ catalog: TaskCatalog; table: TaskTable }> {
+  async snapshot(id: string, signal = new AbortController().signal, onCapacity?: (capacity: number) => void, onTiming?: TaskTimingObserver): Promise<{ catalog: TaskCatalog; table: TaskTable }> {
+    signal.throwIfAborted();
+    const selectedAccount = this.capture(), selectedKey = this.key(selectedAccount, id);
+    const routed=carrierApi(this.api),deadline=taskOperationDeadline(),ble=routed?.selectCarrier(id,selectedAccount)==='ble-typed-v3';
+    const initial=ble?routed!.captureCarrier(id,selectedAccount,deadline):undefined;initial?.assertCurrent();
+    if(ble)return this.exclusive(selectedKey,async()=>{
+      assertTaskOperation(deadline,signal);
+      const selected=await routed!.prepareCarrier(id,selectedAccount,deadline,'snapshot',signal,async()=>{
+        const state=await this.storageWithin(selectedKey,deadline,signal,()=>this.load(selectedKey));this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);
+        if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
+      },initial);
+      try{const result=await routed!.snapshotCarrier(selected,signal,onTiming);this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);onCapacity?.(result.catalog.capacity);this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);return result;}
+      finally{selected.nonceReservation?.release();}
+    });
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
     signal.throwIfAborted(); this.assertAccount(account);
     const table = await this.readRecords(id, revision, count, signal, account);
@@ -156,6 +220,12 @@ export class DeviceTaskClient {
   // when the durable journal needs a complete table for manual reconciliation.
   async creationSnapshot(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void):
     Promise<{ catalog: TaskCatalog; revision: number; count: number; records?: TaskRecord[]; journal: TaskPendingState }> {
+    if(this.carrierFor(id)==='ble-typed-v3'){
+      const account=this.capture();
+      const {catalog,table}=await this.snapshot(id,signal,onCapacity);this.assertAccount(account);
+      const journal=await this.inspect(id);signal.throwIfAborted();this.assertAccount(account);
+      return {catalog,revision:table.revision,count:table.records.length,records:journal.pending?table.records:undefined,journal};
+    }
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
     signal.throwIfAborted(); this.assertAccount(account);
     let journal = await this.inspect(id), records: TaskRecord[] | undefined;
@@ -207,6 +277,8 @@ export class DeviceTaskClient {
     }
   }
   async table(id: string, signal = new AbortController().signal): Promise<TaskTable> {
+    const selectedAccount=this.capture(),routed=carrierApi(this.api);
+    if(routed?.selectCarrier(id,selectedAccount)==='ble-typed-v3')return (await this.snapshot(id,signal)).table;
     const account = this.capture(), response = await this.read(id, 0, null, signal);
     this.assertAccount(account);
     const metadata = response.result;
@@ -226,18 +298,30 @@ export class DeviceTaskClient {
     signal.throwIfAborted(); this.assertAccount(account);
     return { revision, records };
   }
-  private query(id: string, intent: Extract<TaskIntent, { operation: 'read' | 'catalog' }>, signal: AbortSignal): Promise<TaskResponse> {
+  private query(id: string, intent: Extract<TaskIntent, { operation: 'read' | 'catalog' }>, signal: AbortSignal, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     const request = taskRequest({ contract: 'device-tasks/1', requestId: base64UrlEncode(this.random()), ...intent });
-    return this.exclusive(key, () => this.send(account, key, id, request, signal));
+    const routed=carrierApi(this.api),deadline=taskOperationDeadline(),ble=routed?.selectCarrier(id,account)==='ble-typed-v3';
+    const initial=ble?routed!.captureCarrier(id,account,deadline):undefined;initial?.assertCurrent();
+    if(ble)return this.exclusive(key,async()=>{
+      assertTaskOperation(deadline,signal);
+      const selected=await routed!.prepareCarrier(id,account,deadline,'single',signal,async()=>{
+        const state=await this.storageWithin(key,deadline,signal,()=>this.load(key));this.assertAccount(account);assertTaskOperation(deadline,signal);
+        if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
+      },initial);
+      try{const response=taskResponse(await routed!.executeCarrier(selected,request,signal,undefined,onTiming),id,request);
+      this.assertAccount(account);assertTaskOperation(deadline,signal);return response;}
+      finally{selected.nonceReservation?.release();}
+    });
+    return this.exclusive(key, () => this.send(account, key, id, request, signal, undefined, undefined, onTiming));
   }
   private async exclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
-    if (this.active.has(key)) throw new Error('TASK_BUSY');
+    if (this.active.has(key)||this.storagePending.has(key)) throw new Error('TASK_BUSY');
     this.active.add(key);
     try { return await action(); } finally { this.active.delete(key); }
   }
-  private async send(account: DeviceV2AccountContext, key: string, id: string, request: TaskRequest, signal: AbortSignal, lane?: 'pending' | 'authority', onDispatch?: () => void): Promise<TaskResponse> {
+  private async send(account: DeviceV2AccountContext, key: string, id: string, request: TaskRequest, signal: AbortSignal, lane?: 'pending' | 'authority', onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
       const before = lane ? await this.load(key) : undefined;
       if (lane && (!same(before?.[lane], request) || (lane === 'pending' && before?.held))) throw new Error('TASK_JOURNAL_CHANGED');
       signal.throwIfAborted(); this.assertAccount(account);
@@ -245,8 +329,9 @@ export class DeviceTaskClient {
       // is unknown. Forget display targets, never the durable intent, and keep
       // an older in-flight directory from repopulating the cache afterwards.
       if (request.operation === 'initialize') this.clearCatalogs();
-      const response = taskResponse(await this.api.execute(id, request, signal,
-        onDispatch ? () => notifyDispatch(onDispatch) : undefined), id, request);
+      const routed=carrierApi(this.api);
+      const response = taskResponse(await (routed?routed.executeCloud(id,request,signal,onDispatch ? () => notifyDispatch(onDispatch) : undefined,onTiming):this.api.execute(id, request, signal,
+        onDispatch ? () => notifyDispatch(onDispatch) : undefined, onTiming)), id, request);
       signal.throwIfAborted(); this.assertAccount(account);
       if (lane) {
         const retained = await this.load(key);
@@ -264,6 +349,9 @@ export class DeviceTaskClient {
   private async load(key: string): Promise<TaskPendingState> {
     const text = await this.storage.getItem(key);
     if (text === null) return { held: false };
+    if(text.length<=8192&&JSON.parse(text)?.format==='task-carrier/3'){
+      const record=parseTaskCarrierJournal(text);return {pending:record.pending,authority:record.authority??undefined,held:true,carrierRecord:record};
+    }
     if (text.length > 2048) throw new Error('TASK_JOURNAL_CORRUPT');
     const value = JSON.parse(text);
     if (value?.format === 'task-recovery/1') {
@@ -299,5 +387,53 @@ export class DeviceTaskClient {
   private assertAccount(expected: DeviceV2AccountContext): void {
     const c = this.capture();
     if (c.accountId !== expected.accountId || c.authority !== expected.authority || c.sessionEpoch !== expected.sessionEpoch) throw new Error('TASK_ACCOUNT_CHANGED');
+  }
+
+  carrierFor(id:string):'cloud-v1'|'ble-typed-v3'{return carrierApi(this.api)?.selectCarrier(id,this.capture())??'cloud-v1';}
+
+  private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>Promise<T>):Promise<T>{
+    assertTaskOperation(deadline,signal);
+    if(this.storagePending.has(key))throw Error('TASK_JOURNAL_SETTLEMENT_UNKNOWN');
+    this.storagePending.add(key);
+    // Timeout is caller publication only, never cancellation of an IDB commit.
+    // Keep the key fenced until its real storage promise settles successfully.
+    return new Promise<T>((resolve,reject)=>{
+      let done=false,timer:ReturnType<typeof setTimeout>|undefined;
+      const clean=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);};
+      const stop=()=>{if(done)return;done=true;clean();reject(Error(signal.aborted?'TASK_CANCELLED':'TASK_DEADLINE_EXPIRED'));};
+      const arm=()=>{const n=Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now());
+        if(n<=0||signal.aborted){stop();return;}timer=setTimeout(arm,Math.max(1,n));};
+      signal.addEventListener('abort',stop,{once:true});arm();
+      const task=Promise.resolve().then(()=>{assertTaskOperation(deadline,signal);return work();});
+      void task.then(value=>{
+        this.storagePending.delete(key);
+        if(done)return;
+        try{assertTaskOperation(deadline,signal);done=true;clean();resolve(value);}catch{stop();}
+      },error=>{
+        if(done)return; // late rejection has unknown durable outcome, retain fence
+        this.storagePending.delete(key);done=true;clean();reject(error);
+      });
+    });
+  }
+
+  private async sendBle(account:DeviceV2AccountContext,key:string,id:string,request:TaskRequest,signal:AbortSignal,lane:'pending'|'authority',selected:TaskCarrierChoice,
+    onDispatch?:()=>void,onTiming?:TaskTimingObserver,recovery=false):Promise<TaskResponse>{
+    const api=carrierApi(this.api);if(!api||selected.carrier!=='ble-typed-v3'||!this.storage.compareAndSet)throw Error('TASK_CARRIER_CHANGED');
+    let text=await this.storage.getItem(key);this.assertAccount(account);if(text===null)throw Error('TASK_JOURNAL_CHANGED');
+    let record=parseTaskCarrierJournal(text);if(!same(lane==='pending'?record.pending:record.authority,request))throw Error('TASK_JOURNAL_CHANGED');
+    const owner=this;
+    const checkpoint:TaskCarrierCheckpoint={get original(){return record;},async update(next){
+      owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
+      const checked=parseTaskCarrierJournal(JSON.stringify(next));if(!same(checked.pending,record.pending)||!same(checked.authority,record.authority))throw Error('TASK_JOURNAL_CHANGED');
+      const encoded=JSON.stringify(checked);if(!await owner.storage.compareAndSet!(key,text,encoded))throw Error('TASK_JOURNAL_CHANGED');
+      text=encoded;record=checked;owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
+    }};
+    if(request.operation==='initialize')this.clearCatalogs();
+    const response=taskResponse(await (recovery?api.recoverCarrier(selected,record,signal,lane==='authority'):
+      api.executeCarrier(selected,request,signal,onDispatch?()=>notifyDispatch(onDispatch):undefined,onTiming,checkpoint,lane==='authority')),id,request);
+    this.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
+    const next=lane==='authority'?JSON.stringify({...record,authority:null,checkpoints:{...record.checkpoints,authority:null}}):null;
+    if(!await this.storage.compareAndSet(key,text,next))throw Error('TASK_JOURNAL_CHANGED');
+    this.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);return response;
   }
 }

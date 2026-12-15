@@ -16,7 +16,7 @@ type TaskEntryDevice = {
 
 // Availability grants access to a read-only query, not task support or authority.
 // Only the fresh authenticated catalog/table can confirm capacity and targets.
-export function taskEntryState(device?: TaskEntryDevice | null): { available: boolean; description: string } {
+export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected = false): { available: boolean; description: string } {
   let description: string;
   if (!device) description = '尚未找到设备，暂不能查询定时任务。';
   else if (device.config?.isPreview) description = '预览设备不能管理定时任务，请先完成认领。';
@@ -25,7 +25,8 @@ export function taskEntryState(device?: TaskEntryDevice | null): { available: bo
   else if (device.config?.mode !== 'bbp2') description = '此设备未使用 BBP/2，暂不能查询定时任务。';
   else if (device.deviceType === 'edge-hub') description = '网关设备的定时管理暂未开放。';
   else if (device.gatewayRouted) description = '网关子设备的定时管理暂未开放。';
-  else if (device.deviceType === 'ble') description = 'BLE 设备的定时管理暂未开放。';
+  else if (device.deviceType === 'ble' && !typedBleSelected) description = 'BLE 设备的定时管理暂未开放。';
+  else if (typedBleSelected) return { available: true, description: '任务数据仅通过当前认证蓝牙连接读取和下发，手机联网完成授权。' };
   else return { available: true, description: '设备本地执行，通过云端查询和管理；容量以设备查询结果为准。' };
   return { available: false, description };
 }

@@ -383,6 +383,7 @@ describe('BLE Direct transport', () => {
       { timeout: 15_000 },
     );
     expect(bleClient.startNotifications).toHaveBeenCalled();
+    await link.disconnect();
   });
 
   it('refreshes a stale Android GATT cache before rejecting the contract', async () => {
@@ -404,6 +405,7 @@ describe('BLE Direct transport', () => {
 
     expect(bleClient.discoverServices).toHaveBeenCalledWith('AA:BB:CC:DD:EE:FF');
     expect(bleClient.startNotifications).toHaveBeenCalled();
+    await link.disconnect();
   });
 
   it('allows only the first security-establishing record a longer write timeout', async () => {
@@ -437,6 +439,7 @@ describe('BLE Direct transport', () => {
       expect.any(DataView),
       undefined,
     );
+    await link.disconnect();
   });
 
   it('does not retire an authenticated session merely because it is idle', async () => {

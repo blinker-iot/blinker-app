@@ -84,12 +84,38 @@ export interface BleDirectRecordLink {
   // Optional transport-local hint only; must never throw or delay readiness.
   finishBootstrap?(): void;
   disconnect(): Promise<void>;
+  captureGeneration?(): () => void;
+  captureRetirementOwner?(): BleDirectRetirementOwner;
 }
+
+export interface BleDirectRetirementOwner {
+  assertOwned(): void;
+  close(): Promise<void>;
+}
+
+// Identity is the native plugin's exact deviceId, not an account/logical id.
+// Keep an acquisition occupied through late connect and unknown release.
+interface NativeAcquisition {
+  readonly deviceId: string;
+  readonly key: string;
+  connecting: boolean;
+  connectSettled: Promise<void>;
+  nativeConnectStarted: boolean;
+  nativeConnectPending: boolean;
+  nativeConnectSucceeded: boolean;
+  notificationPending: boolean;
+  closing?: Promise<void>;
+  absent: boolean;
+  released: boolean;
+}
+const nativeAcquisitions = new Map<string, NativeAcquisition>();
 
 // Caller-owned lifetime and policy, independent of MQTT, UI and owner codecs.
 // Acquisition is checked at the native boundary; existing traffic can use the
 // original bounded promise while a new revision is still being negotiated.
 export interface BleDirectConnectionAdmission {
+  // Optional operation-only acquisition bound; the owner retires it after bootstrap.
+  bootstrapRemaining?(): number;
   readonly signal: AbortSignal;
   assertAcquire(): void;
   assertActive(): void;
@@ -142,6 +168,7 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
   private generation = 0;
   private detachAbort?: () => void;
   private disconnecting?: Promise<void>;
+  private acquisition?: NativeAcquisition;
   private bootstrapPriority?: BleBootstrapPriorityWindow;
   private reassembler = new FragmentReassembler();
   private readonly records: Uint8Array[] = [];
@@ -156,13 +183,49 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     private readonly bootstrapPriorityEnabled = false,
   ) {}
 
+  captureGeneration(): () => void {
+    const generation = this.generation;
+    const check = () => {
+      if (nativeReleaseFailure || !this.connected || this.disconnected || generation !== this.generation)
+        throw Error('BLE_DIRECT_TRANSPORT_CHANGED');
+      this.admission?.signal.throwIfAborted(); this.admission?.assertActive();
+    };
+    check(); return check;
+  }
+
+  captureRetirementOwner(): BleDirectRetirementOwner {
+    const acquisition = this.acquisition;
+    if (!acquisition) throw Error('BLE_DIRECT_RETIREMENT_OWNER');
+    const assertOwned = () => {
+      if (this.acquisition !== acquisition || nativeAcquisitions.get(acquisition.key) !== acquisition)
+        throw Error('BLE_DIRECT_RETIREMENT_OWNER');
+    };
+    assertOwned();
+    return Object.freeze({ assertOwned, close: () => {
+      // A settled receipt remains readable, never dispatches against a successor.
+      if (acquisition.closing) return acquisition.closing;
+      if (acquisition.released) return Promise.resolve();
+      assertOwned();
+      return this.disconnectAcquisition(acquisition);
+    }});
+  }
+
   async connect(target: BleDirectTarget): Promise<void> {
     if (this.connected) throw new Error('BLE_DIRECT_ALREADY_CONNECTED');
     validateTarget(target);
+    // Do not mutate the generation of an acquisition that is still opening.
+    // A closing successor may wait, but cannot overwrite an unresolved owner.
+    const previous = this.acquisition;
+    if (previous && !previous.released) {
+      if (!previous.closing) throw Error('BLE_DIRECT_ACQUISITION_BUSY');
+      await previous.closing;
+      if (this.acquisition && !this.acquisition.released) throw Error('BLE_DIRECT_ACQUISITION_BUSY');
+    }
     const generation = ++this.generation;
     const check = () => {
       if (nativeReleaseFailure) throw nativeReleaseFailure;
       this.admission?.signal.throwIfAborted();
+      this.admission?.assertActive();
       if (generation !== this.generation) throw new Error('BLE_DIRECT_CONNECT_CANCELLED');
     };
     check();
@@ -170,6 +233,16 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     await initializeBle();
     check();
     this.admission?.assertAcquire(); // After all async preparation, immediately before native acquisition.
+    check();
+    if (this.acquisition && !this.acquisition.released) throw Error('BLE_DIRECT_ACQUISITION_BUSY');
+    const physicalKey = target.device.deviceId.toLowerCase();
+    if (nativeAcquisitions.has(physicalKey)) throw Error('BLE_DIRECT_ACQUISITION_BUSY');
+    let finishConnect!: () => void;
+    const acquisition: NativeAcquisition = { deviceId: target.device.deviceId, key:physicalKey, connecting: true,
+      connectSettled: new Promise<void>(resolve => { finishConnect = resolve; }), nativeConnectStarted:false,nativeConnectPending:false,
+      nativeConnectSucceeded:false,notificationPending:false, absent: false, released: false };
+    nativeAcquisitions.set(acquisition.key, acquisition);
+    this.acquisition = acquisition;
     this.disconnecting = undefined;
     this.disconnected = false;
     this.packetSize = GATT_PACKET_SIZE;
@@ -188,11 +261,20 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     this.detachAbort = () => this.admission?.signal.removeEventListener('abort', abort);
     try {
       this.admission?.onAcquire?.();
-      await BleClient.connect(
+      check(); acquisition.nativeConnectStarted = true; acquisition.nativeConnectPending = true;
+      try { await BleClient.connect(
         target.device.deviceId,
-        () => { if (generation === this.generation) this.onDisconnected(); },
-        { timeout: 15_000 },
+        () => {
+          if (nativeAcquisitions.get(acquisition.key) !== acquisition) return;
+          acquisition.absent = true;
+          if (generation === this.generation) this.onDisconnected();
+          // While connect is in flight a later success can reacquire natively.
+          if (!acquisition.connecting && !acquisition.closing) this.releaseAcquisition(acquisition);
+        },
+        { timeout: Math.max(1,Math.min(15_000,Math.ceil(this.admission?.bootstrapRemaining?.()??15_000))) },
       );
+      acquisition.nativeConnectSucceeded = true;
+      } finally { acquisition.nativeConnectPending = false; }
       check();
       let contract = findGattContract(await BleClient.getServices(target.device.deviceId));
       check();
@@ -205,16 +287,17 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
       if (!contract) throw new Error('BLE_DIRECT_GATT_CONTRACT_INVALID');
       this.writeWithoutResponse = !contract.receive.properties.write
         && contract.receive.properties.writeWithoutResponse;
-      await BleClient.startNotifications(
+      acquisition.notificationPending = true;
+      try { await BleClient.startNotifications(
         target.device.deviceId,
         BLINKER_BLE_SERVICE_UUID,
         BLINKER_BLE_TRANSMIT_UUID,
         value => {
-          if (generation === this.generation) this.onFragment(new Uint8Array(
+          if (nativeAcquisitions.get(acquisition.key) === acquisition && generation === this.generation) this.onFragment(new Uint8Array(
             value.buffer, value.byteOffset, value.byteLength,
           ).slice());
         },
-      );
+      ); } finally { acquisition.notificationPending = false; }
       check();
       this.connected = true;
       if (this.bootstrapPriorityEnabled && Capacitor.getPlatform() === 'android') {
@@ -229,15 +312,11 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
             && !this.disconnected && !this.admission?.signal.aborted,
         );
       }
+      acquisition.connecting = false; finishConnect();
     } catch (error) {
-      if (generation !== this.generation || this.admission?.signal.aborted) {
-        // An SDK connect may succeed AFTER cancellation's first disconnect.
-        // Drain that cleanup, then close the late native result before allowing
-        // the service's original opening slot to settle.
-        await this.disconnecting;
-        this.disconnecting = undefined;
-      }
-      await this.disconnect().catch(() => undefined);
+      // The owned close itself waits for the original native connect to settle.
+      if (acquisition.connecting) { acquisition.connecting = false; finishConnect(); }
+      if (!acquisition.released) await this.disconnectAcquisition(acquisition).catch(() => undefined);
       throw error;
     }
   }
@@ -396,11 +475,34 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
 
   async disconnect(): Promise<void> {
     if (this.disconnecting) return this.disconnecting;
+    const acquisition = this.acquisition;
+    if (acquisition) {
+      if (acquisition.closing) return acquisition.closing;
+      if (acquisition.released) return;
+      return this.disconnectAcquisition(acquisition);
+    }
+    // No native acquisition was made: retire local waiters only.
+    this.onDisconnected();
+  }
+
+  private releaseAcquisition(acquisition: NativeAcquisition): void {
+    if (nativeAcquisitions.get(acquisition.key) !== acquisition) return;
+    acquisition.released = true;
+    nativeAcquisitions.delete(acquisition.key);
+  }
+
+  private disconnectAcquisition(acquisition: NativeAcquisition): Promise<void> {
+    if (acquisition.closing) return acquisition.closing;
+    const owned = () => {
+      if (this.acquisition !== acquisition || nativeAcquisitions.get(acquisition.key) !== acquisition)
+        throw Error('BLE_DIRECT_RETIREMENT_OWNER');
+    };
+    owned();
     ++this.generation;
     this.cancelBootstrapPriority();
     this.detachAbort?.();
     this.detachAbort = undefined;
-    const deviceId = this.target?.device.deviceId;
+    const deviceId = acquisition.deviceId;
     this.connected = false;
     this.disconnected = true;
     this.packetSize = GATT_PACKET_SIZE;
@@ -410,16 +512,32 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     this.reassembler.reset();
     this.records.length = 0;
     this.rejectWaiters('BLE_DIRECT_DISCONNECTED');
-    if (!deviceId) return;
-    this.disconnecting = Promise.resolve().then(async () => {
-      await BleClient.stopNotifications(
-        deviceId, BLINKER_BLE_SERVICE_UUID, BLINKER_BLE_TRANSMIT_UUID,
-      ).catch(() => undefined);
-      await BleClient.disconnect(deviceId);
+    acquisition.closing = Promise.resolve().then(async () => {
+      const nativeClose = async () => {
+        owned();
+        if (!acquisition.nativeConnectStarted) return;
+        await BleClient.stopNotifications(
+          deviceId, BLINKER_BLE_SERVICE_UUID, BLINKER_BLE_TRANSMIT_UUID,
+        ).catch(() => undefined);
+        owned();
+        await BleClient.disconnect(deviceId);
+        owned();
+      };
+      // Cancel now, without waiting behind native connect. The first ACK does
+      // not release capacity: native connect/notification setup can finish late.
+      await nativeClose();
+      const lateConnect = acquisition.nativeConnectPending;
+      const lateNotifications = acquisition.notificationPending;
+      // This is a setup-only barrier, resolved BEFORE connect.catch awaits us.
+      await acquisition.connectSettled;
+      if ((lateConnect && acquisition.nativeConnectSucceeded) || lateNotifications) await nativeClose();
+      this.releaseAcquisition(acquisition);
     }).catch(() => {
       nativeReleaseFailure ??= new Error('BLE_DIRECT_NATIVE_RELEASE_FAILED');
       throw nativeReleaseFailure;
     });
+    this.disconnecting = acquisition.closing;
+    void acquisition.closing.catch(() => undefined);
     return this.disconnecting;
   }
 

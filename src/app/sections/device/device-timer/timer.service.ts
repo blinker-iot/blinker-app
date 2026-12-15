@@ -4,6 +4,11 @@ import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { DeviceTaskClient, HttpTaskApi, TaskPendingState } from '../../../core/device-v2/tasks/client';
+import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
+import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
+import { TASK_BLE_CARRIER_PROFILE } from '../../../core/device-v2/tasks/task-carrier-context';
+import { HttpAdminTaskDigestIssuer } from '../../../core/device-v2/ble-direct/http-admin-task-digest-issuer';
+import { HttpAdminTaskBootstrapStatus } from '../../../core/device-v2/ble-direct/http-admin-task-bootstrap-status';
 import { IndexedDbIntentStorage } from '../../../core/device-v2/intent-storage';
 import { TaskIntent, TaskRecord, TaskResponse } from '../../../core/device-v2/tasks/contract';
 import { DataService } from '../../../core/services/data.service';
@@ -19,12 +24,17 @@ function context(data: DataService): DeviceV2AccountContext {
   return { authority: API.BASE_URL, accountId: data.auth.uuid, sessionEpoch: data.sessionEpoch };
 }
 // One client per app, page state per view. Ionic may retain both list and editor.
-export const TASK_CLIENT = new InjectionToken<DeviceTaskClient>('task client', {
-  providedIn: 'root', factory: () => {
+export function normalTimerTaskClientFactory(): DeviceTaskClient {
     const data = inject(DataService);
-    return new DeviceTaskClient(new HttpTaskApi(inject(HttpClient)),
+    const http = inject(HttpClient);
+    const api = new TypedBleTaskApi(new HttpTaskApi(http), new HttpAdminTaskDigestIssuer(http),
+      inject(DeviceV2BleService), inject(TASK_BLE_CARRIER_PROFILE), () => context(data), undefined,
+      new HttpAdminTaskBootstrapStatus(http));
+    return new DeviceTaskClient(api,
       new IndexedDbIntentStorage('blinker-device-tasks', 'TASK_JOURNAL_UNAVAILABLE'), () => context(data));
-  },
+}
+export const TASK_CLIENT = new InjectionToken<DeviceTaskClient>('task client', {
+  providedIn: 'root', factory: normalTimerTaskClientFactory,
 });
 type Mutation = Exclude<TaskIntent, { operation: 'read' | 'catalog' }>;
 type TaskPhase = 'idle' | 'submitting' | 'confirming' | 'confirmed' | 'refreshing' | 'readback';
@@ -129,7 +139,7 @@ export class TimerService implements OnDestroy {
           // and owner view, even if a hidden-page change emitted no event.
           try {
             this.assertAccount();
-            if (!taskEntryState(this.data.device?.dict?.[id]).available) throw new Error('TASK_PAGE_UNAVAILABLE');
+            if (!taskEntryState(this.data.device?.dict?.[id], this.client.carrierFor(id) === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
           } catch (error) { this.close(); this.fail(error); }
         } else void this.open(id, this.view); // Interrupted work may reconcile read-only; failed reads wait for a click.
       }
@@ -171,7 +181,11 @@ export class TimerService implements OnDestroy {
     if (this.usedSlots >= this.capacity) return '任务容量已满；仍可编辑、停用或删除已有任务。';
     return '';
   }
-  get sourceText(): string { return '设备本地执行，通过云端查询和管理；查询与管理需要设备云端连接。'; }
+  get sourceText(): string {
+    return this.id && this.client.carrierFor(this.id) === 'ble-typed-v3'
+      ? '设备本地执行，任务数据仅经当前认证蓝牙连接读写；手机联网完成授权。'
+      : '设备本地执行，通过云端查询和管理；查询与管理需要设备云端连接。';
+  }
   get canInitialize(): boolean {
     return this.foreground && !this.busy && !this.readbackBusy && !!this.controller && !this.recoveryUnsupported
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
@@ -204,7 +218,7 @@ export class TimerService implements OnDestroy {
         if (this.controller !== controller) return;
       }
       this.account = context(this.data);
-      if (!taskEntryState(this.data.device?.dict?.[id]).available) throw new Error('TASK_PAGE_UNAVAILABLE');
+      if (!taskEntryState(this.data.device?.dict?.[id], this.client.carrierFor(id) === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
       journalStarted = performance.now(); timing.update(preparation());
       const journal = await this.bounded(controller, () => this.client.inspect(id), deadline, 'TASK_READBACK_TIMEOUT'); this.assertCurrent(controller);
       journalMs = performance.now() - journalStarted;
@@ -287,7 +301,7 @@ export class TimerService implements OnDestroy {
         // hint. Auth/contract/UNKNOWN failures cannot reuse it as permission.
         const preserve = ['TASK_DEVICE_OFFLINE', 'TASK_CONNECTION_NOT_READY', 'TASK_CONNECTION_CHANGED',
           'TASK_CONNECTION_AMBIGUOUS'].includes(taskErrorCode(error))
-          && taskEntryState(this.data.device?.dict?.[this.id]).available;
+          && taskEntryState(this.data.device?.dict?.[this.id], this.client.carrierFor(this.id) === 'ble-typed-v3').available;
         this.fail(error, preserve);
         if (readback) {
           this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
@@ -441,7 +455,7 @@ export class TimerService implements OnDestroy {
   private fail(error: unknown, preserveObservation = false): void {
     this.clearTable(preserveObservation);
     this.lastCode = taskErrorCode(error);
-    const entry = taskEntryState(this.data.device?.dict?.[this.id]);
+    const entry = taskEntryState(this.data.device?.dict?.[this.id], this.client.carrierFor(this.id) === 'ble-typed-v3');
     this.error = this.lastCode === 'TASK_PAGE_UNAVAILABLE' && !entry.available
       ? entry.description : taskErrorText(error);
   }

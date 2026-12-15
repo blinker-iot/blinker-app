@@ -1,6 +1,10 @@
 import { HttpClient } from '@angular/common/http';
 import { isGatewayRoutedDevice } from '../device-v2/device-routing';
-import { Injectable, OnDestroy } from '@angular/core';
+import { Inject, Injectable, InjectionToken, OnDestroy, Optional, inject } from '@angular/core';
+import type { AdminTaskPrivateLease, AdminTaskNonceReservation, AdminTaskDeadline } from '../device-v2/ble-direct/admin-task-private-holder';
+import { TASK_BLE_CARRIER_PROFILE, TaskCarrierProfile, taskCarrierBinding } from '../device-v2/tasks/task-carrier-context';
+export function admittedTypedBleTasksFactory() { const p=inject(TASK_BLE_CARRIER_PROFILE); return p.sealed===true && p.bindings.length>0; }
+export const ADMITTED_ADMIN_BLE_TYPED_TASKS = new InjectionToken<boolean>('admitted typed BLE task channel', {providedIn:'root',factory:admittedTypedBleTasksFactory});
 import { BleClient } from '@capacitor-community/bluetooth-le';
 import { WiFiProv, type ProvisionOptions } from 'capacitor-wifiprov';
 import { BehaviorSubject, Observable, Subject, Subscription, distinctUntilChanged, filter, map } from 'rxjs';
@@ -192,6 +196,9 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   private nearbyTimer?: ReturnType<typeof setTimeout>;
   private readonly accountLinks = new Set<BleDirectRecordLink>();
   private readonly accountSessions = new Set<BleDirectSession>();
+  private readonly taskClients = new WeakMap<BleDirectSession, BleDirectClient>();
+  private taskPreparing = false;
+  private taskRenewalUnknown = false;
   private active?: ActiveBleSession;
   private closing?: Promise<void>;
   private readonly ordinaryUses = new Map<string, Set<Promise<unknown>>>();
@@ -232,6 +239,8 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     private readonly manifestCache: DeviceV2ManifestCache,
     private readonly data: DataService,
     appVisibility: AppVisibilityService,
+    @Optional() @Inject(ADMITTED_ADMIN_BLE_TYPED_TASKS) private readonly admittedTypedTasks = false,
+    @Optional() @Inject(TASK_BLE_CARRIER_PROFILE) private readonly taskCarrierProfile?: TaskCarrierProfile,
   ) {
     this.api = new HttpBleEnrollmentApi(http);
     this.accessRegistrationApi = new HttpAccessRegistrationApi(http);
@@ -1643,6 +1652,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   private client(
     link: BleDirectRecordLink = new CapacitorBleDirectRecordLink(),
     context: DeviceV2AccountContext = this.accountContext(),
+    normalActive = false,
   ): BleDirectClient {
     return new BleDirectClient(
       link, this.accountBoundApi(context), this.credentialStore(context),
@@ -1650,7 +1660,138 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         this.assertAccount(context);
         return this.manifestCache.load(logicalDeviceId);
       },
+      this.admittedTypedTasks === true && normalActive,
+      () => { this.assertAccount(context); if (!this.appActive) throw Error('ADMIN_TASK_PRIVATE_RETIRED'); },
     );
+  }
+
+  async prepareAdminTaskConnection(logicalDeviceId:string,limit:number,deadline:AdminTaskDeadline,
+    signal:AbortSignal,assertRenewable:()=>Promise<void>,
+    original?:{readonly peer?:unknown;assertCurrent():void}) {
+    if(this.taskPreparing)throw Error('TASK_BUSY');
+    if(this.taskRenewalUnknown)throw Error('TASK_RETIREMENT_UNKNOWN');
+    if(!Number.isInteger(limit)||limit<1||limit>32)throw Error('TASK_NONCE_BUDGET_EXCEEDED');
+    if(!Number.isSafeInteger(deadline.wall)||!Number.isFinite(deadline.monotonic)
+      ||deadline.wall-Date.now()>15000||deadline.monotonic-performance.now()>15000)throw Error('TASK_DEADLINE_INVALID');
+    const context=this.accountContext();
+    const check=()=>{signal.throwIfAborted();this.assertAccount(context);
+      if(Date.now()>=deadline.wall||performance.now()>=deadline.monotonic)throw Error('TASK_DEADLINE_EXPIRED');};
+    const bounded=<T>(work:Promise<T>,cancel?:()=>void):Promise<T>=>new Promise((resolve,reject)=>{
+      let done=false,timer:ReturnType<typeof setTimeout>|undefined;
+      const clean=()=>{clearTimeout(timer);signal.removeEventListener('abort',unknown);};
+      const unknown=()=>{if(done)return;done=true;clean();this.taskRenewalUnknown=true;cancel?.();reject(Error('TASK_RETIREMENT_UNKNOWN'));};
+      const arm=()=>{const n=Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now());
+        if(n<=0||signal.aborted){unknown();return;}timer=setTimeout(arm,Math.max(1,n));};
+      signal.addEventListener('abort',unknown,{once:true});arm();
+      void work.then(value=>{if(done)return;try{check();done=true;clean();resolve(value);}catch{unknown();}},
+        error=>{if(done)return;done=true;clean();reject(error);});
+    });
+    check();this.taskPreparing=true;
+    try{
+      const initial=original??this.captureAdminTaskPrivateContext(logicalDeviceId);
+      if(!initial)throw Error('TASK_BLE_CONNECTION_REQUIRED');
+      const checkOriginal=()=>{check();initial.assertCurrent();
+        const current=this.captureAdminTaskPrivateContext(logicalDeviceId);
+        if(!current||JSON.stringify(current.peer)!==JSON.stringify(initial.peer))throw Error('TASK_CONNECTION_CHANGED');};
+      checkOriginal();let renewed=false;
+      let active=this.active;
+      if(!active||active.logicalDeviceId!==logicalDeviceId||!this.typedDeviceAllowed(logicalDeviceId,context))throw Error('TASK_BLE_CONNECTION_REQUIRED');
+      const client=this.taskClients.get(active.session);if(!client)throw Error('TASK_BLE_CONNECTION_REQUIRED');
+      this.assertAccount(active.context);
+      const budget=client.readAdminTaskBudget(active.session);
+      if(budget.remainingNonces<limit){
+        if(!budget.idle||this.opening||this.closing)throw Error('TASK_RENEWAL_BLOCKED');
+        // A caller-owned admission can be irrevocably retired by onClosed.
+        // No fresh owner factory is supplied here: reject before touching it.
+        const externalOwner=Boolean(active.admission);
+        if(externalOwner)throw Error('TASK_RENEWAL_OWNER_REQUIRED');
+        await bounded(assertRenewable());checkOriginal();
+        if(this.active!==active||!client.readAdminTaskBudget(active.session).idle)throw Error('TASK_CONNECTION_CHANGED');
+        const admission=active.admission;
+        const originalGeneration=this.generation;
+        await bounded(this.closeActive());check(); // Rejected/unknown close remains this.closing.
+        if(this.generation!==originalGeneration||this.active||this.opening||this.closing)throw Error('TASK_RETIREMENT_UNKNOWN');
+        await bounded(assertRenewable());check();
+        if(this.generation!==originalGeneration||this.active||this.opening||this.closing)throw Error('TASK_CONNECTION_CHANGED');
+        const generation=++this.generation,abort=new AbortController();
+        let bootstrap=true,timer:ReturnType<typeof setTimeout>|undefined;
+        const cancel=()=>abort.abort();
+        const remaining=()=>Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now());
+        const arm=()=>{if(remaining()<=0){cancel();return;}timer=setTimeout(arm,Math.max(1,remaining()));};
+        const stop=()=>{bootstrap=false;clearTimeout(timer);signal.removeEventListener('abort',cancel);};
+        signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel();arm();
+        admission?.signal.addEventListener('abort',cancel,{once:true});
+        const guarded:BleDirectConnectionAdmission={signal:abort.signal,
+          assertAcquire:()=>{admission?.assertAcquire();if(bootstrap)check();},
+          assertActive:()=>{admission?.assertActive();if(bootstrap)check();},
+          bootstrapRemaining:()=>bootstrap?remaining():15000,
+          onAcquire:()=>admission?.onAcquire?.(),onClosed:()=>admission?.onClosed?.()};
+        const promise=this.open(logicalDeviceId,generation,abort.signal,Math.max(1,Math.ceil(remaining())),context,
+          admission,{deadline,signal:abort.signal,guarded}).then(()=>{
+            check();stop();
+          },error=>{cancel();throw error;}).finally(()=>{
+            clearTimeout(timer);signal.removeEventListener('abort',cancel);
+            if(this.opening?.promise===promise)this.opening=undefined;
+            const current=this.active;
+            if(current)current.session.subscribeClosed(()=>admission?.signal.removeEventListener('abort',cancel));
+            else admission?.signal.removeEventListener('abort',cancel);
+          });
+        this.opening={context,logicalDeviceId,promise,abort,admission};
+        try{await bounded(promise,cancel);check();}catch(error){
+          cancel();if(this.active?.context===context)void this.closeActive().catch(()=>undefined);throw error;
+        }
+        active=this.active;
+        renewed=true;
+      }
+      check();if(!active||this.active!==active)throw Error('TASK_CONNECTION_CHANGED');
+      const selected=this.taskClients.get(active.session);if(!selected)throw Error('TASK_BLE_CONNECTION_REQUIRED');
+      const reservation=selected.reserveAdminTaskBudget(active.session,limit);
+      try{
+        const current=this.captureAdminTaskPrivateContext(logicalDeviceId);
+        if(!current)throw Error('TASK_BLE_CONNECTION_REQUIRED');
+        if(!renewed)checkOriginal();
+        return Object.freeze({...current,reservation,renewed});
+      }catch(error){reservation.release();throw error;}
+    }finally{this.taskPreparing=false;}
+  }
+
+  captureAdminTaskPrivateLease(logicalDeviceId: string,reservation?:AdminTaskNonceReservation): AdminTaskPrivateLease | undefined {
+    if (this.admittedTypedTasks !== true) return undefined;
+    const active = this.active, generation = this.generation;
+    if (!active || active.logicalDeviceId !== logicalDeviceId) return undefined;
+    if(!this.typedDeviceAllowed(logicalDeviceId,active.context))return undefined;
+    const client = this.taskClients.get(active.session);
+    if (!client) return undefined;
+    const check = () => {
+      if (this.admittedTypedTasks !== true || !this.appActive || this.active !== active || this.generation !== generation
+        || active.session.state !== 'ready' || this.taskClients.get(active.session) !== client)
+        throw Error('ADMIN_TASK_PRIVATE_RETIRED');
+      this.assertAccount(active.context); active.admission?.signal.throwIfAborted(); active.admission?.assertActive();
+    };
+    check(); const lease = client.captureAdminTaskPrivateLease(active.session,reservation); if (!lease) return undefined;
+    return Object.freeze({peer:lease.peer,assertCurrent: () => { check(); lease.assertCurrent(); },
+      retireConnection:deadline=>lease.retireConnection(deadline),
+      restrictDeadline:lease.restrictDeadline?(deadline:Parameters<NonNullable<AdminTaskPrivateLease['restrictDeadline']>>[0])=>{check();lease.restrictDeadline!(deadline);check();}:undefined,
+      prepareTask:lease.prepareTask?async(...args:Parameters<NonNullable<AdminTaskPrivateLease['prepareTask']>>)=>{check();const out=await lease.prepareTask!(...args);check();return out;}:undefined,
+      prepare: async (...args: Parameters<AdminTaskPrivateLease['prepare']>) => { check(); const out = await lease.prepare(...args); check(); return out; },
+      commit: async (...args: Parameters<AdminTaskPrivateLease['commit']>) => { check(); const out = await lease.commit(...args); check(); return out; },
+    });
+  }
+
+  captureAdminTaskPrivateContext(logicalDeviceId:string){
+    if(this.admittedTypedTasks!==true)return undefined;
+    const active=this.active,generation=this.generation;if(!active||active.logicalDeviceId!==logicalDeviceId)return undefined;
+    if(!this.typedDeviceAllowed(logicalDeviceId,active.context))return undefined;
+    const client=this.taskClients.get(active.session);if(!client)return undefined;
+    const captured=client.captureAdminTaskPrivateContext(active.session);if(!captured)return undefined;
+    const check=()=>{if(this.admittedTypedTasks!==true||!this.appActive||this.active!==active||this.generation!==generation
+      ||active.session.state!=='ready'||this.taskClients.get(active.session)!==client)throw Error('TASK_CONNECTION_CHANGED');
+      this.assertAccount(active.context);active.admission?.signal.throwIfAborted();active.admission?.assertActive();captured.assertCurrent();};
+    check();return Object.freeze({peer:captured.peer,assertCurrent:check});
+  }
+
+  private typedDeviceAllowed(id:string,context:DeviceV2AccountContext){
+    return this.admittedTypedTasks===true&&this.taskCarrierProfile?.sealed===true&&!!taskCarrierBinding(this.taskCarrierProfile,context,id);
   }
 
   private accountContext(): DeviceV2AccountContext {
@@ -1948,6 +2089,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     scanTimeoutMs: number,
     context: DeviceV2AccountContext,
     admission?: BleDirectConnectionAdmission,
+    taskBootstrap?: { deadline: AdminTaskDeadline; signal: AbortSignal; guarded: BleDirectConnectionAdmission },
   ): Promise<void> {
     this.assertAccount(context);
     // Draining background discovery belongs to this opening too. Otherwise
@@ -2006,7 +2148,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         this.assertAccount(context);
         signal.throwIfAborted();
         if (generation !== this.generation) throw new Error('BLE_DIRECT_CONNECT_CANCELLED');
-        const link = this.trackLink(new CapacitorBleDirectRecordLink({
+        const link = this.trackLink(new CapacitorBleDirectRecordLink(taskBootstrap?.guarded ?? {
           signal: admission?.signal ?? signal,
           assertAcquire: () => admission?.assertAcquire(), assertActive: () => admission?.assertActive(),
           onAcquire: () => admission?.onAcquire?.(),
@@ -2014,7 +2156,9 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         const cancelLink = () => { void link.disconnect().catch(() => undefined); };
         signal.addEventListener('abort', cancelLink, { once: true });
         try {
-          session = await this.client(link, context).connect(logicalDeviceId, target);
+          const client = this.client(link, context, this.typedDeviceAllowed(logicalDeviceId, context));
+          session = await client.connect(logicalDeviceId, target, taskBootstrap);
+          this.taskClients.set(session, client);
           this.trackSession(session, link);
           await this.assertAccountOrClose(context, session);
         } catch (error) {
@@ -2116,6 +2260,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     unsubscribe = session.subscribeClosed(() => {
       unsubscribe();
       this.accountSessions.delete(session);
+      this.taskClients.delete(session);
       this.accountLinks.delete(link);
     });
   }
