@@ -61,7 +61,6 @@ export function inspectTargets(env) {
 
 export function buildPlan(args = [], parent = process.env) {
   let configuration = 'production';
-  const outputPath = resolve(projectRoot, 'dist/webview80-candidate');
   const stage = resolve(projectRoot, 'dist/webview80-stage');
   let checkOnly = false;
   for (let i = 0; i < args.length; i++) {
@@ -76,7 +75,15 @@ export function buildPlan(args = [], parent = process.env) {
   }
   // Append our opt-in entry selection after user configuration; normal ng build
   // retains its original polyfills and custom-panel entry.
-  configuration = [...configuration.split(',').filter(name => name !== 'webview80'), 'webview80'].join(',');
+  // Phone QA owns the complete profile. Don't combine environments or add
+  // optional hardware pilots to an existing installation.
+  const phone = /^production,phone-qa-(redmi|honor)$/.exec(configuration)?.[1];
+  if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
+    throw new Error('Use exactly production,phone-qa-redmi or production,phone-qa-honor');
+  }
+  const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
+  configuration = phone ? 'production,webview80,phone-qa-' + phone
+    : [...configuration.split(',').filter(name => name !== 'webview80'), 'webview80'].join(',');
   const cli = resolve(dirname(require.resolve('@angular/cli/package.json')), 'bin/ng.js');
   const templateRoot = resolve(projectRoot, 'device-template');
   const templateRequire = createRequire(resolve(templateRoot, 'package.json'));
@@ -102,6 +109,8 @@ export function buildPlan(args = [], parent = process.env) {
       { name: 'final syntax audit', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/audit-webview80-syntax.cjs'), resolve(outputPath, 'browser'),
           resolve(outputPath, 'webview80-syntax-audit.json')] },
+      ...(phone ? [{ name: 'phone QA environment and file digest', cwd: projectRoot,
+        args: [resolve(projectRoot, 'tools/verify-phone-qa.mjs'), phone] }] : []),
     ],
   };
 }

@@ -7,7 +7,10 @@ import { fileURLToPath } from 'node:url';
 import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, relative, isAbsolute } from 'node:path';
 
-const root = fileURLToPath(new URL('../dist/webview80-candidate/browser/', import.meta.url));
+const phone = process.env.WEBVIEW80_QA_PHONE;
+if (phone && !['redmi', 'honor'].includes(phone)) throw new Error('Unknown QA phone');
+const root = fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
+  : '../dist/webview80-candidate/browser/', import.meta.url));
 const require = createRequire(import.meta.url);
 const { WEBVIEW80_RUNTIME_CHECK, WEBVIEW80_DRIVER } = process.env;
 const types = {
@@ -55,6 +58,9 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
         errors.push(msg.text().slice(0,180));
       }
     });
+    if (phone) await page.evaluateOnNewDocument(() => {
+      if (location.origin === 'http://localhost') localStorage.setItem('service-region', 'Global');
+    });
     await page.goto('http://localhost/', {waitUntil:'domcontentloaded', timeout:30000});
     try {
       await page.waitForSelector('app-root[ng-version] app-login form.form-box input[name=email]',
@@ -74,6 +80,20 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
         base:location.pathname, overflow:document.documentElement.scrollWidth > window.innerWidth};
     });
     assert.deepEqual(result, {focused:true, supported:true, base:'/login', overflow:false});
+
+    if (phone) {
+      await page.waitForFunction(() => !!window.__BLINKER_LAB_SCREEN_GUARD__, {timeout:5000});
+      assert.deepEqual(await page.evaluate(() => {
+        const guard = window.__BLINKER_LAB_SCREEN_GUARD__;
+        const badge = document.getElementById('blinker-lab-test-badge');
+        const region = localStorage.getItem('service-region');
+        window.dispatchEvent(new Event('blur'));
+        const suspended = badge.style.display === 'none';
+        window.dispatchEvent(new Event('focus'));
+        const resumed = badge.style.display === 'block';
+        return {region, suspended, resumed, idleMs:guard.state().idleMs, active:guard.state().active};
+      }), {region:'Global', suspended:true, resumed:true, idleMs:60000, active:false});
+    }
 
     // Run both sub-apps in clean documents. Parent shims must not leak into them.
     await page.goto('http://localhost/device-template/index.html', {waitUntil:'load'});

@@ -113,6 +113,28 @@
             "esp8266-lab": {
               "define": { "BLINKER_ESP8266_LAB": "true" }
             },
+            "phone-qa-redmi": {
+              "outputPath": { "base": "dist/phone-qa/redmi", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.phone-qa-redmi.ts"
+                }
+              ]
+            },
+            "phone-qa-honor": {
+              "outputPath": { "base": "dist/phone-qa/honor", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.phone-qa-honor.ts"
+                }
+              ]
+            },
             "webview80": {
               "polyfills": ["src/polyfills.webview80.ts"],
               "tsConfig": "tsconfig.webview80.json",
