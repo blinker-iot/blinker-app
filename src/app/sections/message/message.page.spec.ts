@@ -56,6 +56,17 @@ describe('MessagePage', () => {
     fixture.detectChanges();
   }
 
+  it('keeps list navigation available while native notifications await confirmation', () => {
+    service.notificationPending = true;
+    createFixture();
+    expect(fixture.nativeElement.querySelector('[role="status"]').textContent).toContain('通知订阅状态待确认');
+    expect(fixture.nativeElement.querySelector('ion-back-button')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="message-loading"]')).toBeNull();
+    service.notificationPending = false;
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toContain('通知订阅状态待确认');
+  });
+
   it('loads the first page after initializing an empty state', async () => {
     service.hasLoaded = false;
     createFixture();
@@ -371,6 +382,7 @@ function createMessageService() {
     unreadTotal: 0,
     hasMore: false,
     hasLoaded: true,
+    notificationPending: false,
     loading: false,
     loadingMore: false,
     errorMessage: null as string | null,

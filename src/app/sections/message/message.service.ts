@@ -29,6 +29,7 @@ interface RequestContext {
 @Injectable({ providedIn: 'root' })
 export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
+  get notificationPending(): boolean { return this.ntfyService.confirmationPending(); }
   private currentItems: MessageItem[] = [];
   private currentSummary: UnreadSummary = this.emptySummary();
   private currentNextCursor: string | null = null;

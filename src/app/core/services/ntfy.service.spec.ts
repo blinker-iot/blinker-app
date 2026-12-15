@@ -20,6 +20,9 @@ import { API } from '../../configs/api.config';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { AppVisibilityService } from './app-visibility.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
+import type { AuthData } from '../model/data.model';
 
 vi.mock('@aparajita/capacitor-secure-storage', () => ({
   SecureStorage: {
@@ -37,6 +40,7 @@ vi.mock('capacitor-ntfy', () => ({
     requestNotificationPermission: vi.fn(),
     start: vi.fn(),
     stop: vi.fn(),
+    getStatus: vi.fn(),
     getMessages: vi.fn(),
     clearMessages: vi.fn(),
     consumeNotificationAction: vi.fn(),
@@ -48,6 +52,7 @@ interface DataServiceDouble {
   user: { id?: string };
   sessionEpoch: number;
   authDataChanged: Subject<void>;
+  authRestoreCompleted: BehaviorSubject<boolean>;
   userDataLoader: BehaviorSubject<boolean>;
 }
 
@@ -72,6 +77,7 @@ afterEach(() => { environment.deployment = originalDeployment; });
 
 describe('NtfyService backend installation', () => {
   let service: NtfyService;
+  let active: BehaviorSubject<boolean>;
   let httpTesting: HttpTestingController;
   let dataService: DataServiceDouble;
   let messageListener: ((message: NtfyMessage) => void) | null;
@@ -82,14 +88,22 @@ describe('NtfyService backend installation', () => {
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     messageListener = null;
     actionListener = null;
+    active = new BehaviorSubject(true);
+    let auth: DataServiceDouble['auth'] = null;
     dataService = {
-      auth: { accessToken: 'access-token', uuid: 'account-a' },
+      get auth() { return auth; },
+      set auth(value) {
+        auth = value;
+        if (value) bindAuthSessionScope(value as AuthData, captureAuthSessionScope(), () => auth === value);
+      },
+      authRestoreCompleted: new BehaviorSubject(true),
       user: { id: 'account-a' },
       sessionEpoch: 1,
       authDataChanged: new Subject<void>(),
       userDataLoader: new BehaviorSubject(true),
     };
 
+    dataService.auth = { accessToken: 'access-token', uuid: 'account-a' };
     vi.mocked(SecureStorage.setKeyPrefix).mockResolvedValue(undefined);
     vi.mocked(SecureStorage.get).mockResolvedValue(null);
     vi.mocked(SecureStorage.set).mockResolvedValue(undefined);
@@ -101,6 +115,7 @@ describe('NtfyService backend installation', () => {
     });
     vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'granted' });
     vi.mocked(Ntfy.requestNotificationPermission).mockResolvedValue({ state: 'granted' });
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...connectedStatus, state: 'stopped', running: false, connected: false });
     vi.mocked(Ntfy.start).mockResolvedValue(connectedStatus);
     vi.mocked(Ntfy.stop).mockResolvedValue({
       ...connectedStatus,
@@ -121,6 +136,7 @@ describe('NtfyService backend installation', () => {
     service = new NtfyService(
       TestBed.inject(HttpClient),
       dataService as unknown as DataService,
+      { active } as AppVisibilityService,
     );
     httpTesting = TestBed.inject(HttpTestingController);
   });
@@ -133,6 +149,184 @@ describe('NtfyService backend installation', () => {
       TestBed.resetTestingModule();
       vi.restoreAllMocks();
     }
+  });
+
+  const running = { ...connectedStatus, baseUrl: credentials.baseUrl, topics: [credentials.topic] };
+  function inherit(current: object = storedState(storedActiveInstallation(), [])) {
+    vi.mocked(SecureStorage.get).mockImplementation(async key =>
+      key === NTFY_CONFIG.secureStorageKey ? current as Record<string, unknown> : null);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+  }
+
+  function assertUntouched() {
+    for (const call of [Ntfy.start, Ntfy.stop, Ntfy.clearMessages, Ntfy.requestNotificationPermission,
+      SecureStorage.remove, SecureStorage.set]) expect(call).not.toHaveBeenCalled();
+    httpTesting.expectNone(() => true);
+  }
+
+  it('does not restart, register or discard a live Android stream on cold start or same-session token refresh', async () => {
+    inherit();
+    await service.init();
+    dataService.auth = { accessToken: 'rotated', uuid: 'account-a' };
+    dataService.authDataChanged.next();
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+    assertUntouched();
+  });
+
+  it('retains a pre-scope v2 installation without replaying a token or consuming private notifications', async () => {
+    const v2 = storedState(storedActiveInstallation(), []);
+    delete (v2.current as {scope?: unknown}).scope;
+    inherit(v2);
+    const ids: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    await service.init();
+    messageListener?.(message('m', { sequence_id: 'old' }));
+    expect(ids).toEqual([]);
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+    assertUntouched();
+  });
+
+  it('defers restoration without assuming a missing account or uuid means logout', async () => {
+    inherit();
+    dataService.authRestoreCompleted.next(false);
+    dataService.auth = null;
+    dataService.userDataLoader.next(false);
+    await service.init();
+    dataService.sessionEpoch++;
+    dataService.auth = { accessToken: 'restored' };
+    dataService.authDataChanged.next();
+    dataService.authRestoreCompleted.next(true);
+    await settle();
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+    assertUntouched();
+    dataService.auth = { accessToken: 'restored', uuid: 'account-a' };
+    dataService.authDataChanged.next();
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    assertUntouched();
+  });
+
+  it.each(['other-owner', 'other-region', 'other-authority', 'invalid-storage', 'retired'] as const)(
+    'never sends current credentials or recovers a stored stream with %s', async kind => {
+      const v2 = storedState(storedActiveInstallation(), []);
+      if (kind === 'other-owner') v2.current!.ownerAccountId = 'different';
+      if (kind === 'other-authority') v2.current!.scope = { ...captureAuthSessionScope(), authority: 'https://foreign.example' };
+      if (kind === 'other-region') v2.current!.scope = { ...captureAuthSessionScope(), region: 'Development' };
+      inherit(kind === 'invalid-storage' ? { version: 11 } : v2);
+      if (kind === 'retired') bindAuthSessionScope(dataService.auth as AuthData, captureAuthSessionScope(), () => false);
+      await service.init();
+      expect(service.confirmationPending()).toBe(true);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      expect(Ntfy.getStatus).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
+  it.each(['stopped', 'unknown', 'wrong-origin', 'foreign-topic', 'extra-topic', 'old-plugin'] as const)(
+    'keeps an inherited subscription pending on %s without prompting or routing', async kind => {
+      inherit();
+      if (kind === 'old-plugin') vi.mocked(Ntfy.getStatus).mockRejectedValue(new Error('unsupported'));
+      else vi.mocked(Ntfy.getStatus).mockResolvedValue({
+        ...running,
+        ...(kind === 'stopped' ? { state: 'stopped' as const, running: false, connected: false } : {}),
+        ...(kind === 'unknown' ? { topics: undefined } : {}),
+        ...(kind === 'foreign-topic' ? { topics: ['another-topic'] } : {}),
+        ...(kind === 'extra-topic' ? { topics: [credentials.topic, 'other'] } : {}),
+        ...(kind === 'wrong-origin' ? { baseUrl: 'https://another.example' } : {}),
+      });
+      const received: string[] = [];
+      service.messageIds$.subscribe(id => received.push(id));
+      await service.init();
+      messageListener?.(message('m', { sequence_id: 'old' }));
+      expect(received).toEqual([]);
+      expect(service.confirmationPending()).toBe(true);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
+  it('does not auto-register when the native status reports an explicit denial', async () => {
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({
+      ...connectedStatus, state: 'stopped', running: false, connected: false, notificationPermission: 'denied',
+    });
+    await service.init();
+    expect(service.confirmationPending()).toBe(true);
+    assertUntouched();
+  });
+
+  it('does not accept inconsistent native state as proof of the current installation', async () => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...running, state: 'stopped' });
+    await service.init();
+    expect(service.confirmationPending()).toBe(true);
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it('only inspects the foreground and discards a reply from a previous foreground visit', async () => {
+    inherit();
+    active.next(false);
+    await service.init();
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    let release!: (value: NtfyStatus) => void;
+    vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    active.next(true);
+    await settle();
+    active.next(false);
+    active.next(true);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    release({ ...running, connected: false });
+    await settle();
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(1);
+    expect(service.confirmationPending()).toBe(false);
+    assertUntouched();
+  });
+
+  it('does not treat a status timeout as permission to replace the native subscriber', async () => {
+    vi.useFakeTimers();
+    inherit();
+    let release!: (value: NtfyStatus) => void;
+    vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const pending = service.init();
+    await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await pending;
+    release(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(true);
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it.each([true, false])('settles a late start only for its exact retained session (same session = %s)', async same => {
+    vi.useFakeTimers();
+    let release!: (status: NtfyStatus) => void;
+    vi.mocked(Ntfy.start).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const pending = service.ensureInstallation();
+    await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    request.flush(installationEnvelope(200, request.request.body.installationId,
+      'server-installation', 'active', credentials), noStoreResponse(200, 'OK'));
+    await settle();
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(pending).resolves.toBe(false);
+    await expect(service.ensureInstallation()).resolves.toBe(false);
+    if (!same) {
+      dataService.sessionEpoch++;
+      dataService.auth = null;
+    }
+    release(running);
+    await settle();
+    expect(Ntfy.start).toHaveBeenCalledTimes(1);
+    expect(Ntfy.stop).toHaveBeenCalledTimes(same ? 0 : 1);
+    expect(Ntfy.clearMessages).toHaveBeenCalledTimes(same ? 0 : 1);
+    httpTesting.expectNone(() => true);
   });
 
   it('does nothing outside Android', async () => {
@@ -277,12 +471,9 @@ describe('NtfyService backend installation', () => {
     vi.mocked(SecureStorage.get).mockImplementation(key => Promise.resolve(
       key === NTFY_CONFIG.secureStorageKey ? storedState(storedActiveInstallation(), []) : null,
     ));
-    const started = service.init(); await settle();
-    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION).flush(
-      installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
-      noStoreResponse(200, 'OK'),
-    );
-    await started;
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...connectedStatus, baseUrl: credentials.baseUrl, topics: [credentials.topic] });
+    await service.init();
+    httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
   }
 
   it('consumes a cold-start tap then routes warm taps independently of received-message deduplication', async () => {
@@ -549,19 +740,7 @@ describe('NtfyService backend installation', () => {
     const init = service.init();
     await settle();
 
-    const accountAReplay = httpTesting.expectOne(
-      API.NOTIFICATION_INSTALLATIONS.COLLECTION,
-    );
-    accountAReplay.flush(
-      installationEnvelope(
-        200,
-        'client-installation',
-        'server-installation',
-        'active',
-        credentials,
-      ),
-      noStoreResponse(200, 'OK'),
-    );
+    httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
     await init;
 
     dataService.sessionEpoch += 1;
@@ -758,12 +937,9 @@ describe('NtfyService backend installation', () => {
     ));
     const ids: string[] = [];
     service.messageIds$.subscribe((id) => ids.push(id));
-    const started = service.init(); await settle();
-    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION).flush(
-      installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
-      noStoreResponse(200, 'OK'),
-    );
-    await started;
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...connectedStatus, baseUrl: credentials.baseUrl, topics: [credentials.topic] });
+    await service.init();
+    httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
     expect(messageListener).not.toBeNull();
     messageListener?.(message('transport-1', { sequence_id: 'message-1' }));
     messageListener?.(message('transport-2', { sequence_id: 'message-1' }));
@@ -1132,6 +1308,7 @@ function storedState(
   return {
     version: 2,
     current: current ? {
+      scope: captureAuthSessionScope(),
       ownerAccountId: current.ownerAccountId,
       installationId: current.installationId,
       idempotencyKey: current.idempotencyKey,

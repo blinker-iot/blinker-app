@@ -3,15 +3,17 @@ import {
   HttpErrorResponse,
   type HttpResponse,
 } from '@angular/common/http';
-import { Injectable } from '@angular/core';
+import { Injectable, signal } from '@angular/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { Ntfy, type NtfyMessage, type NtfyStartOptions } from 'capacitor-ntfy';
-import { Subject, Subscription, firstValueFrom, from, timeout } from 'rxjs';
+import { Subject, Subscription, firstValueFrom, from, skip, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { GatewayHttpError } from '../model/response.model';
+import { AppVisibilityService } from './app-visibility.service';
+import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
 
@@ -44,6 +46,7 @@ interface InstallationEnvelope {
 }
 
 interface StoredInstallation {
+  scope?: AuthSessionScope;
   ownerAccountId: string;
   installationId: string;
   idempotencyKey: string;
@@ -57,6 +60,7 @@ interface LegacyStoredInstallation extends StoredInstallation {
 }
 
 interface PendingCleanup {
+  scope?: AuthSessionScope;
   ownerAccountId: string;
   installationId: string;
   idempotencyKey: string;
@@ -81,11 +85,16 @@ const NOTIFICATION_IO_TIMEOUT_MS = 10_000;
 export class NtfyService {
   private static readonly LOGOUT_REVOKE_WAIT_MS = 2000;
   private initialized = false;
+  private statusRevision = 0;
+  private readonly pending = signal(false);
+  readonly confirmationPending = this.pending.asReadonly();
   private permissionInFlight: Promise<void> | null = null;
   private nativeStartInFlight: Promise<void> | null = null;
   private disabledStop?: Promise<void>;
   private storageReady: Promise<void> | null = null;
   private storageLoaded = false;
+  private removeLegacyAfterWrite = false;
+  private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
@@ -111,6 +120,7 @@ export class NtfyService {
   constructor(
     private readonly http: HttpClient,
     private readonly dataService: DataService,
+    private readonly visibility: AppVisibilityService,
   ) {
     this.observedSessionEpoch = dataService.sessionEpoch;
     this.userDataReadyEpoch = null;
@@ -129,6 +139,7 @@ export class NtfyService {
     }
 
     this.initialized = true;
+    this.pending.set(true);
     try {
       await this.loadStoredInstallation();
       this.listeners.push(
@@ -139,22 +150,25 @@ export class NtfyService {
       this.listeners.push(await Ntfy.addListener('notificationAction', () => {
         void this.consumeNotificationAction();
       }));
-      // Native keeps one pending tap across WebView startup, not a second inbox.
-      await this.consumeNotificationAction();
+      // Restoration can complete between service construction and native init.
+      // Do not treat that first restored epoch as a logout.
+      this.observedSessionEpoch = this.dataService.sessionEpoch;
+      this.userDataResetEpoch = this.observedSessionEpoch;
       this.subscriptions.push(
-        this.dataService.authDataChanged.subscribe(() => {
-          this.handleAuthDataChanged();
+        this.dataService.authDataChanged.subscribe(() => this.handleAuthDataChanged()),
+        this.dataService.authRestoreCompleted.pipe(skip(1)).subscribe(ready => {
+          if (ready) {
+            this.observedSessionEpoch = this.dataService.sessionEpoch;
+            this.handleAuthStateChanged();
+          }
         }),
-        this.dataService.userDataLoader.subscribe((loaded) => {
-          this.handleUserDataStateChanged(loaded);
+        this.dataService.userDataLoader.pipe(skip(1)).subscribe(loaded => this.handleUserDataStateChanged(loaded)),
+        this.visibility.active.pipe(skip(1)).subscribe(active => {
+          this.statusRevision++;
+          if (active) this.handleAuthStateChanged();
         }),
       );
-
-      if (this.currentAccountId()) {
-        await this.ensureInstallation();
-      } else {
-        await this.stopSubscription(true);
-      }
+      await this.resumeSubscription();
     } catch {
       this.initialized = false;
       this.subscriptions.splice(0).forEach((subscription) => subscription.unsubscribe());
@@ -162,8 +176,57 @@ export class NtfyService {
     }
   }
 
+  // An inherited Android stream belongs to the native shell. start() writes
+  // configuration and disconnects a running stream. Inspect before acting.
+  private async resumeSubscription(): Promise<void> {
+    const revision = ++this.statusRevision;
+    const accountId = this.currentAccountId();
+    const epoch = this.dataService.sessionEpoch;
+    if (!accountId) { this.pending.set(true); return; }
+    const current = () => revision === this.statusRevision && this.visibility.active.value
+      && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
+      && !this.sessionCleanupInFlight && !this.nativeStartInFlight;
+    if (!current()) return;
+    if (this.provisionInFlight) {
+      await this.provisionInFlight;
+      if (!current()) return;
+    }
+    const record = this.storedInstallation;
+    this.verifiedStream = null;
+    this.pending.set(true);
+    if (record && (record.ownerAccountId !== accountId || !this.matchesScope(record))) return;
+    if (record?.state === 'revoked' || record?.state === 'revoke_pending') return;
+    try {
+      const status = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      if (!current() || record !== this.storedInstallation) return;
+      if (record?.state === 'active' && record.ntfy) {
+        // Android exposes neither the secret nor an explicit disabled bit.
+        // Never replay an inherited token or restart a possibly disabled stream.
+        if (status.running !== true || status.connected !== true || status.state !== 'connected'
+          || !this.matchesNativeTopic(status, record.ntfy) || !record.scope) return;
+        this.pending.set(false);
+        this.verifiedStream = { credentials: record.ntfy, epoch };
+        await this.consumeNotificationAction();
+        return;
+      }
+      // A fresh install has no previous native destination. Old/unknown plugin
+      // responses are not evidence of an empty installation.
+      if (status.running !== false || status.connected !== false || status.state !== 'stopped'
+        || status.notificationPermission === 'denied' || status.baseUrl !== undefined || status.topics !== undefined) return;
+      if (await this.ensureInstallation() && current()) this.pending.set(false);
+    } catch { /* A status timeout or an older bridge leaves native state intact. */ }
+  }
+
+  private matchesNativeTopic(status: { baseUrl?: string; topics?: string[] }, credentials: NtfyCredentials): boolean {
+    if (typeof status.baseUrl !== 'string' || !Array.isArray(status.topics)
+      || status.topics.length !== 1 || status.topics[0] !== credentials.topic) return false;
+    const url = new URL(status.baseUrl);
+    return url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
+      && url.pathname === '/' && url.origin === new URL(credentials.baseUrl).origin;
+  }
+
   ensureInstallation(): Promise<boolean> {
-    if (!this.isAndroid() || !this.dataService.auth?.accessToken) {
+    if (!this.isAndroid() || !this.visibility.active.value || this.nativeStartInFlight || !this.dataService.auth?.accessToken) {
       return Promise.resolve(false);
     }
     if (this.logoutEpoch === this.dataService.sessionEpoch) return Promise.resolve(false);
@@ -204,6 +267,7 @@ export class NtfyService {
     if (!this.isAndroid()) return Promise.resolve(true);
     const epoch = this.dataService.sessionEpoch, accountId = this.currentAccountId();
     if (this.logoutInFlight && this.logoutEpoch === epoch) return this.logoutInFlight;
+    this.statusRevision++;
     this.logoutEpoch = epoch;
     // Fence provisioning immediately, but keep the serialized revocation job
     // alive so a late response cannot become a different account's record.
@@ -238,6 +302,7 @@ export class NtfyService {
   revoke(): Promise<boolean> {
     if (!this.isAndroid()) return Promise.resolve(true);
     if (this.revokeInFlight) return this.revokeInFlight;
+    this.statusRevision++;
 
     const pendingProvision = this.provisionInFlight;
     const task = (pendingProvision
@@ -261,19 +326,8 @@ export class NtfyService {
     let record = await this.recordForAccount(accountId, sessionEpoch);
     if (!record) return false;
 
-    let cachedSubscriptionStarted = false;
-    if (record.state === 'active' && record.ntfy) {
-      cachedSubscriptionStarted = await this.startSubscription(
-        record.ntfy,
-        accountId,
-        sessionEpoch,
-      );
-      if (!this.isCurrentSession(accountId, sessionEpoch)) {
-        await this.preserveForCleanup(record);
-        return false;
-      }
-    }
-
+    // Only a fresh, authenticated response may start a stream. The normal
+    // restoration path reuses an existing native subscription without POST.
     for (
       let rotation = 0;
       rotation <= NTFY_CONFIG.maxConflictRotations;
@@ -290,6 +344,7 @@ export class NtfyService {
           return false;
         }
         try {
+          if (!this.visibility.active.value) return false;
           const response = await this.postInstallation(record);
           record.serverInstallationId = response.installation.id;
           record.state = response.installation.state;
@@ -299,6 +354,7 @@ export class NtfyService {
           }
 
           if (record.state === 'active' && response.ntfy) {
+            record.scope = captureAuthSessionScope();
             record.ntfy = response.ntfy;
             await this.persist(record);
             if (!this.isCurrentSession(accountId, sessionEpoch)) {
@@ -324,7 +380,6 @@ export class NtfyService {
             return false;
           }
           await this.stopSubscription(false);
-          cachedSubscriptionStarted = false;
           if (attempt >= NTFY_CONFIG.provisionRetryDelaysMs.length) {
             return false;
           }
@@ -343,7 +398,7 @@ export class NtfyService {
             !this.isRetriable(info)
             || attempt >= NTFY_CONFIG.provisionRetryDelaysMs.length
           ) {
-            return cachedSubscriptionStarted;
+            return false;
           }
           await this.delay(this.retryDelay(
             info,
@@ -364,7 +419,6 @@ export class NtfyService {
         await this.preserveForCleanup(record);
         return false;
       }
-      cachedSubscriptionStarted = false;
     }
     return false;
   }
@@ -394,7 +448,7 @@ export class NtfyService {
 
     const accountId = this.currentAccountId();
     const sessionEpoch = this.dataService.sessionEpoch;
-    if (!accountId || accountId !== record.ownerAccountId) return false;
+    if (!accountId || accountId !== record.ownerAccountId || !this.matchesScope(record)) return false;
 
     if (!record.serverInstallationId) {
       for (
@@ -477,7 +531,7 @@ export class NtfyService {
   ): Promise<boolean> {
     await this.loadStoredInstallation();
     const records = this.pendingCleanup.filter(
-      record => record.ownerAccountId === accountId,
+      record => record.ownerAccountId === accountId && this.matchesScope(record),
     );
     for (const record of records) {
       if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
@@ -587,6 +641,7 @@ export class NtfyService {
     await this.loadStoredInstallation();
     if (!this.isCurrentSession(accountId, sessionEpoch)) return null;
     if (this.storedInstallation) {
+      if (!this.matchesScope(this.storedInstallation)) return null;
       if (this.storedInstallation.ownerAccountId === accountId) {
         return this.storedInstallation;
       }
@@ -609,6 +664,7 @@ export class NtfyService {
   private newRecord(ownerAccountId: string): StoredInstallation {
     return {
       ownerAccountId,
+      scope: captureAuthSessionScope(),
       installationId: this.randomValue('ntfy-installation-'),
       idempotencyKey: this.randomValue('ntfy-operation-'),
       state: 'provisioning',
@@ -621,9 +677,9 @@ export class NtfyService {
     sessionEpoch: number,
   ): Promise<boolean> {
     try {
-      if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
+      if (!this.visibility.active.value || !this.isCurrentSession(accountId, sessionEpoch)) return false;
       if (!await this.preparePermission(accountId, sessionEpoch)) return false;
-      if (!this.isCurrentSession(accountId, sessionEpoch)) return false;
+      if (!this.visibility.active.value || !this.isCurrentSession(accountId, sessionEpoch)) return false;
       const options: NtfyStartOptions = {
         baseUrl: credentials.baseUrl,
         topics: [credentials.topic],
@@ -643,9 +699,18 @@ export class NtfyService {
       if (this.nativeStartInFlight) return false;
       let retired = false;
       const work = (async () => {
-        await Ntfy.start(options);
-        if (retired || !this.isCurrentSession(accountId, sessionEpoch)) {
+        const status = await Ntfy.start(options);
+        const record = this.storedInstallation;
+        const owned = record?.ownerAccountId === accountId && record.state === 'active'
+          && record.scope && this.matchesScope(record) && record.ntfy === credentials;
+        if (!this.isCurrentSession(accountId, sessionEpoch) || (retired && !owned)) {
           await this.stopSubscription(true);
+        } else if (retired) {
+          // A pending start still holds the native slot. A late success for
+          // this exact installation is not a logout. Recheck on foreground.
+          this.pending.set(true);
+        } else if (owned && status?.running === true) {
+          this.verifiedStream = { credentials, epoch: sessionEpoch };
         }
       })();
       const tracked = work.finally(() => {
@@ -687,7 +752,7 @@ export class NtfyService {
     if (!this.permissionInFlight) {
       const work = (async () => {
         const permission = await Ntfy.getNotificationPermission();
-        if (!this.isCurrentSession(accountId, sessionEpoch)) return;
+        if (!this.visibility.active.value || !this.isCurrentSession(accountId, sessionEpoch)) return;
         if (permission.state === 'prompt') await Ntfy.requestNotificationPermission();
       })().catch(() => undefined);
       const tracked = work.finally(() => {
@@ -707,6 +772,7 @@ export class NtfyService {
   }
 
   private async stopSubscription(clearMessages: boolean): Promise<void> {
+    this.verifiedStream = null;
     try {
       await Ntfy.stop();
     } catch {
@@ -725,7 +791,8 @@ export class NtfyService {
   private currentMessageId(message: NtfyMessage): string | null {
     const record = this.storedInstallation;
     if (this.logoutEpoch === this.dataService.sessionEpoch || !record || record.state !== 'active' || record.ownerAccountId !== this.currentAccountId()
-      || !record.ntfy || message?.topic !== record.ntfy.topic || message.event !== 'message') return null;
+      || this.verifiedStream?.epoch !== this.dataService.sessionEpoch || this.verifiedStream.credentials !== record.ntfy
+      || !record.scope || !this.matchesScope(record) || !record.ntfy || message?.topic !== record.ntfy.topic || message.event !== 'message') return null;
     const value = message?.raw?.['sequence_id'];
     return typeof value === 'string' ? normalizeMessageId(value) : null;
   }
@@ -733,10 +800,14 @@ export class NtfyService {
   private async consumeNotificationAction(): Promise<void> {
     const epoch = this.dataService.sessionEpoch;
     const accountId = this.currentAccountId();
-    const installationId = this.storedInstallation?.serverInstallationId;
+    const record = this.storedInstallation;
+    const installationId = record?.serverInstallationId;
+    if (!this.visibility.active.value || !accountId || !installationId || record?.ownerAccountId !== accountId || !record.scope
+      || !this.matchesScope(record) || !this.isCurrentSession(accountId, epoch)
+      || this.verifiedStream?.epoch !== epoch || this.verifiedStream.credentials !== record.ntfy) return;
     try {
       const { message } = await Ntfy.consumeNotificationAction();
-      if (!accountId || !installationId || !this.isCurrentSession(accountId, epoch)
+      if (!this.visibility.active.value || !this.isCurrentSession(accountId, epoch)
         || installationId !== this.storedInstallation?.serverInstallationId || !message) return;
       const messageId = this.currentMessageId(message);
       if (messageId) this.notificationActionSubject.next(messageId);
@@ -761,14 +832,13 @@ export class NtfyService {
   }
 
   private handleAuthStateChanged(): void {
-    if (!this.dataService.auth?.accessToken) {
-      if (!this.sessionCleanupInFlight) void this.stopSubscription(true);
-      return;
-    }
-    if (this.currentAccountId()) void this.ensureInstallation();
+    if (!this.initialized || !this.visibility.active.value || this.sessionCleanupInFlight) return;
+    void this.resumeSubscription().catch(() => this.pending.set(true));
   }
 
   private handleAuthDataChanged(): void {
+    this.statusRevision++;
+    if (!this.dataService.authRestoreCompleted.value) return;
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
       this.observedSessionEpoch = sessionEpoch;
@@ -807,8 +877,17 @@ export class NtfyService {
     this.handleAuthStateChanged();
   }
 
+  private matchesScope(value: { scope?: AuthSessionScope }): boolean {
+    try { return !value.scope || isAuthSessionScopeCurrent(value.scope); }
+    catch { return false; }
+  }
+
   private currentAccountId(): string | null {
-    if (!this.dataService.auth?.accessToken) return null;
+    if (!this.dataService.authRestoreCompleted.value || !this.dataService.auth?.accessToken) return null;
+    const binding = getAuthSessionBinding(this.dataService.auth);
+    try {
+      if (!binding?.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return null;
+    } catch { return null; }
     const authId = this.text(this.dataService.auth.uuid, 128);
     if (authId) return authId;
     if (this.userDataReadyEpoch !== this.dataService.sessionEpoch) return null;
@@ -988,7 +1067,6 @@ export class NtfyService {
         value.pendingCleanup.forEach(
           record => this.upsertPendingCleanup(this.copyPendingCleanup(record)),
         );
-        await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
         this.storageLoaded = true;
         return;
       }
@@ -996,25 +1074,22 @@ export class NtfyService {
       let legacy = this.validLegacyStoredInstallation(value) ? value : null;
       let legacyKey: string = NTFY_CONFIG.secureStorageKey;
       if (!legacy) {
-        if (value !== null) await SecureStorage.remove(NTFY_CONFIG.secureStorageKey);
+        if (value !== null) throw new Error('Unrecognized notification installation');
         const legacyValue = await SecureStorage.get(NTFY_CONFIG.legacySecureStorageKey);
         if (this.validLegacyStoredInstallation(legacyValue)) {
           legacy = legacyValue;
           legacyKey = NTFY_CONFIG.legacySecureStorageKey;
         } else if (legacyValue !== null) {
-          await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
+          throw new Error('Unrecognized legacy notification installation');
         }
       }
 
       this.storedInstallation = legacy ? this.fromLegacyInstallation(legacy) : null;
       this.pendingCleanup = [];
       this.storageLoaded = true;
-      if (legacy) {
-        await this.writeStorage();
-        if (legacyKey !== NTFY_CONFIG.secureStorageKey) {
-          await SecureStorage.remove(legacyKey);
-        }
-      }
+      // A read-only check must not migrate a legacy record before identity
+      // restoration. Retire its previous key only on the next real mutation.
+      this.removeLegacyAfterWrite = !!legacy && legacyKey === NTFY_CONFIG.legacySecureStorageKey;
     });
   }
 
@@ -1060,6 +1135,8 @@ export class NtfyService {
   private async writeStorage(): Promise<void> {
     await this.configureSecureStorage();
     if (!this.storedInstallation && this.pendingCleanup.length === 0) {
+      if (this.removeLegacyAfterWrite) await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
+      this.removeLegacyAfterWrite = false;
       await SecureStorage.remove(NTFY_CONFIG.secureStorageKey);
       return;
     }
@@ -1072,6 +1149,10 @@ export class NtfyService {
       NTFY_CONFIG.secureStorageKey,
       value as unknown as Record<string, unknown>,
     );
+    if (this.removeLegacyAfterWrite) {
+      await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
+      this.removeLegacyAfterWrite = false;
+    }
   }
 
   private mutateStorage<T>(operation: () => Promise<T>): Promise<T> {
@@ -1097,7 +1178,7 @@ export class NtfyService {
       || state === 'revoked';
     const ntfy = stored['ntfy'];
     return !!(
-      validState
+      validState && this.validScope(stored['scope'])
       && this.text(stored['ownerAccountId'], 128)
       && this.text(stored['installationId'], 128)
       && this.text(stored['idempotencyKey'], 128)
@@ -1128,10 +1209,17 @@ export class NtfyService {
     );
   }
 
+  private validScope(value: unknown): boolean {
+    if (value === undefined) return true;
+    const scope = this.record(value);
+    return !!scope && !!this.text(scope['authority'], 512)
+      && typeof scope['region'] === 'string' && ['China', 'Global', 'Development'].includes(scope['region']);
+  }
+
   private validPendingCleanup(value: unknown): value is PendingCleanup {
     const stored = this.record(value);
     return !!(
-      stored
+      stored && this.validScope(stored['scope'])
       && this.text(stored['ownerAccountId'], 128)
       && this.text(stored['installationId'], 128)
       && this.text(stored['idempotencyKey'], 128)
@@ -1152,10 +1240,11 @@ export class NtfyService {
   }
 
   private copyPendingCleanup(
-    record: Pick<PendingCleanup, 'ownerAccountId' | 'installationId'
+    record: Pick<PendingCleanup, 'scope' | 'ownerAccountId' | 'installationId'
       | 'idempotencyKey' | 'serverInstallationId'>,
   ): PendingCleanup {
     return {
+      ...(record.scope ? { scope: { authority: record.scope.authority, region: record.scope.region } } : {}),
       ownerAccountId: record.ownerAccountId,
       installationId: record.installationId,
       idempotencyKey: record.idempotencyKey,
@@ -1182,11 +1271,12 @@ export class NtfyService {
   }
 
   private sameInstallation(
-    left: Pick<StoredInstallation, 'ownerAccountId' | 'installationId' | 'idempotencyKey'>
+    left: Pick<StoredInstallation, 'scope' | 'ownerAccountId' | 'installationId' | 'idempotencyKey'>
       | null | undefined,
-    right: Pick<StoredInstallation, 'ownerAccountId' | 'installationId' | 'idempotencyKey'>,
+    right: Pick<StoredInstallation, 'scope' | 'ownerAccountId' | 'installationId' | 'idempotencyKey'>,
   ): boolean {
-    return left?.ownerAccountId === right.ownerAccountId
+    return left?.scope?.authority === right.scope?.authority && left?.scope?.region === right.scope?.region
+      && left?.ownerAccountId === right.ownerAccountId
       && left.installationId === right.installationId
       && left.idempotencyKey === right.idempotencyKey;
   }
