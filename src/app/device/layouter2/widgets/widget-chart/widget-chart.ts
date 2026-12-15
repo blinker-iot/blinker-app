@@ -1,4 +1,5 @@
 import { Component, Input } from '@angular/core';
+import type { Subscription } from 'rxjs';
 import { Layouter2Widget } from '../config';
 import { CloudStorageService } from 'src/app/core/services/cloudStorage.service';
 import { LayouterService } from '../../../layouter.service';
@@ -11,6 +12,14 @@ import {
   WidgetChartDataPoint,
 } from './widget-chart-demo.data';
 
+interface ChartRead {
+  device: BlinkerDevice;
+  widget: unknown;
+  key: string;
+  quickCode: string;
+  realtime: boolean;
+}
+
 @Component({
   selector: 'widget-chart',
   templateUrl: 'widget-chart.html',
@@ -21,7 +30,10 @@ export class WidgetChartComponent implements Layouter2Widget {
   @Input() device: BlinkerDevice;
   @Input() widget;
   @Input() isDemo = false;
-  // chart;
+  private destroyed = false;
+  private startTimer?: ReturnType<typeof setTimeout>;
+  private actions?: Subscription;
+  private activeRead?: ChartRead;
 
   showNoData = false;
 
@@ -49,14 +61,8 @@ export class WidgetChartComponent implements Layouter2Widget {
   }
 
   getRtData(key) {
-    if (typeof this.device.data[key] != 'undefined') {
-      if (typeof this.device.data[key]['date'] != 'undefined') {
-        return {
-          value: this.device.data[key].val,
-          date: this.device.data[key].date,
-        };
-      }
-    }
+    const point = this.device?.data?.[key];
+    if (point?.date !== undefined) return { value: point.val, date: point.date };
   }
 
   selected0 = true;
@@ -172,50 +178,61 @@ export class WidgetChartComponent implements Layouter2Widget {
   }
 
   ngOnDestroy(): void {
-    clearInterval(this.updateTimer);
+    this.destroyed = true;
+    this.actions?.unsubscribe();
+    this.actions = undefined;
+    this.stopRead();
   }
 
   ngAfterViewInit() {
-    if (this.shouldUsePreviewData) return;
-    setTimeout(() => {
-      this.changeQuickCode();
-    }, 100);
-    this.LayouterService.action.subscribe((act) => {
-      if (act.data == this.widget) {
-        this.changeQuickCode();
-      }
+    if (this.destroyed || this.actions || this.shouldUsePreviewData) return;
+    this.startTimer = setTimeout(() => this.changeQuickCode(), 100);
+    this.actions = this.LayouterService.action.subscribe((act) => {
+      if (act.data !== this.widget) return;
+      if (act.name === 'delWidget') this.stopRead();
+      else this.changeQuickCode();
     });
   }
 
-  private loadPreviewData() {
+  private stopRead() {
+    clearTimeout(this.startTimer);
+    this.startTimer = undefined;
     clearInterval(this.updateTimer);
+    this.updateTimer = undefined;
+    this.activeRead = undefined;
+  }
+
+  private current(read: ChartRead) {
+    return !this.destroyed && this.activeRead === read && !this.shouldUsePreviewData
+      && this.device === read.device && this.widget === read.widget
+      && this.selectedKey === read.key && this.quickCode === read.quickCode;
+  }
+
+  private beginRead(realtime: boolean): ChartRead | undefined {
+    if (this.activeRead?.realtime === realtime && this.current(this.activeRead)) return;
+    this.stopRead();
+    if (this.destroyed || this.shouldUsePreviewData || this.selectedKey === undefined) return;
+    return this.activeRead = {
+      device: this.device, widget: this.widget, key: this.selectedKey,
+      quickCode: this.quickCode, realtime,
+    };
+  }
+
+  private loadPreviewData() {
+    this.stopRead();
     const history =
       this.device?.data?.['history']?.[this.selectedKey]?.[this.quickCode];
 
     if (Array.isArray(history) && history.length > 0) {
-      this.processData();
+      this.processData(history);
     } else {
       this.data = createWidgetChartDemoData();
     }
     this.showNoData = false;
   }
 
-  // times;
-  processData() {
-    let min = null;
-    let max = null;
-    let data: WidgetChartDataPoint[] = [];
-    // this.times = []
-    this.device.data['history'][this.selectedKey][this.quickCode].forEach(
-      (element) => {
-        let date = new Date(element.date * 1000);
-        data.push({ date: date, value: element.value });
-        // 计算最大最小值
-        // if (element.value > max || max == null) max = Math.ceil(element.value);
-        // if (element.value < min || min == null) min = Math.floor(element.value);
-      }
-    );
-    this.data = data;
+  private processData(history: { date: number; value: number }[]) {
+    this.data = history.map(point => ({ date: new Date(point.date * 1000), value: point.value }));
   }
 
   switch(item) {
@@ -225,13 +242,13 @@ export class WidgetChartComponent implements Layouter2Widget {
   }
 
   changeQuickCode() {
+    if (this.destroyed) return;
     if (this.shouldUsePreviewData) {
       this.loadPreviewData();
     } else if (this.quickCode == 'rt') {
       this.renderRtChart();
     } else {
-      clearInterval(this.updateTimer);
-      this.getDataFromCloud();
+      void this.getDataFromCloud();
     }
     if (!this.shouldUsePreviewData)
       localStorage.setItem(
@@ -241,54 +258,55 @@ export class WidgetChartComponent implements Layouter2Widget {
   }
 
   changeKey(key) {
-    if (this.selectedKey == key) return;
+    if (this.destroyed || this.selectedKey == key) return;
     this.selectedKey = key;
     if (this.shouldUsePreviewData) {
       this.loadPreviewData();
     } else if (this.quickCode == 'rt') {
       this.renderRtChart();
     } else {
-      this.getDataFromCloud();
+      void this.getDataFromCloud();
     }
   }
 
-  getDataFromCloud() {
-    if (typeof this.selectedKey != 'undefined')
-      this.cloudStorageService
-        .getTimeSeriesData(this.device, this.selectedKey, this.quickCode)
-        .then((result) => {
-          if (result) {
-            if (
-              this.device.data['history'][this.selectedKey][this.quickCode]
-                .length > 0
-            ) {
-              this.processData();
-              this.showNoData = false;
-            } else {
-              this.showNoData = true;
-            }
-          }
-        });
+  async getDataFromCloud() {
+    const read = this.beginRead(false);
+    if (!read) return;
+    try {
+      const ok = await this.cloudStorageService.getTimeSeriesData(read.device, read.key, read.quickCode);
+      if (!this.current(read)) return;
+      const history = read.device.data?.history?.[read.key]?.[read.quickCode];
+      this.showNoData = !ok || !Array.isArray(history) || !history.length;
+      if (!this.showNoData) this.processData(history);
+    } catch {
+      if (this.current(read)) this.showNoData = true;
+    } finally {
+      if (this.activeRead === read) this.activeRead = undefined;
+    }
   }
 
   renderRtChart() {
-    if (typeof this.selectedKey == 'undefined') return;
     this.updateData();
   }
 
-  updateTimer;
-  // getDataTimer;
+  private updateTimer?: ReturnType<typeof setInterval>;
+
   updateData() {
-    clearInterval(this.updateTimer);
+    const read = this.beginRead(true);
+    if (!read) return;
     this.data = [];
     this.updateTimer = setInterval(() => {
+      if (!this.current(read)) {
+        if (this.activeRead === read) this.stopRead();
+        return;
+      }
       let newData = this.data.map((el) => {
         return {
           date: el.date,
           value: el.value,
         };
       });
-      let newEl = this.getRtData(this.selectedKey);
+      let newEl = this.getRtData(read.key);
       if (typeof newEl == 'undefined') return;
 
       const nextPoint = {

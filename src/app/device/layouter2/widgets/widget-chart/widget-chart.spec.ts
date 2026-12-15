@@ -11,9 +11,10 @@ vi.mock('src/app/core/services/cloudStorage.service', () => ({
 describe('WidgetChartComponent', () => {
   function createComponent() {
     const getTimeSeriesData = vi.fn();
+    const action = new Subject<unknown>();
     const component = new WidgetChartComponent(
       { getTimeSeriesData } as unknown as CloudStorageService,
-      { action: new Subject() } as unknown as LayouterService
+      { action } as unknown as LayouterService
     );
     component.device = {
       deviceName: 'chart-test-device',
@@ -27,7 +28,7 @@ describe('WidgetChartComponent', () => {
       clr: '#389BEE',
     };
 
-    return { component, getTimeSeriesData };
+    return { component, getTimeSeriesData, action };
   }
 
   beforeEach(() => {
@@ -38,6 +39,118 @@ describe('WidgetChartComponent', () => {
   afterEach(() => {
     vi.clearAllTimers();
     vi.useRealTimers();
+  });
+
+  it('cancels a pending initial load and detaches the action listener on exit', () => {
+    const { component, getTimeSeriesData, action } = createComponent();
+    component.ngOnInit();
+    component.ngAfterViewInit();
+    component.ngAfterViewInit();
+    expect(action.observers).toHaveLength(1);
+    component.ngOnDestroy();
+    component.ngOnDestroy();
+    expect(action.observers).toHaveLength(0);
+    action.next({ name: 'refreshWidget', data: component.widget });
+    vi.advanceTimersByTime(200);
+    expect(getTimeSeriesData).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('coalesces early refreshes and ignores stale key and period results', async () => {
+    const { component, getTimeSeriesData, action } = createComponent();
+    const settle: ((ok: boolean) => void)[] = [];
+    getTimeSeriesData.mockImplementation(() => new Promise<boolean>(resolve => settle.push(resolve)));
+    component.device.data.history = {
+      temperature: { '1h': [{ date: 1, value: 13 }] },
+      humidity: { '1h': [{ date: 2, value: 31 }], '1d': [{ date: 3, value: 50 }] },
+    };
+    component.ngOnInit();
+    component.ngAfterViewInit();
+    const refresh = () => action.next({ name: 'refreshWidget', data: component.widget });
+    refresh();
+    refresh();
+    vi.advanceTimersByTime(200);
+    expect(getTimeSeriesData).toHaveBeenCalledTimes(1);
+    component.changeKey('humidity');
+    component.quickCode = '1d';
+    component.changeQuickCode();
+    settle[0](true);
+    await Promise.resolve();
+    expect(component.data).toEqual([]);
+    refresh();
+    expect(getTimeSeriesData).toHaveBeenCalledTimes(3);
+    expect(getTimeSeriesData).toHaveBeenLastCalledWith(component.device, 'humidity', '1d');
+    settle[2](true);
+    await Promise.resolve();
+    expect(component.data).toEqual([{ date: new Date(3000), value: 50 }]);
+    component.device.data.history.humidity['1d'] = [];
+    settle[1](true);
+    await Promise.resolve();
+    expect(component.showNoData).toBe(false);
+    expect(component.data[0].value).toBe(50);
+    component.ngOnDestroy();
+  });
+
+  it('does not repaint a newer request for the same key or mutate a destroyed view', async () => {
+    const { component, getTimeSeriesData } = createComponent();
+    const settle: ((ok: boolean) => void)[] = [];
+    getTimeSeriesData.mockImplementation(() => new Promise<boolean>(resolve => settle.push(resolve)));
+    component.ngOnInit();
+    component.changeQuickCode();
+    component.changeKey('humidity');
+    component.changeKey('temperature');
+    component.device.data.history = { temperature: { '1h': [{ date: 1, value: 22 }] } };
+    settle[2](true);
+    await Promise.resolve();
+    component.device.data.history.temperature['1h'] = [{ date: 2, value: 98 }];
+    settle[0](true);
+    await Promise.resolve();
+    expect(component.data[0].value).toBe(22);
+    component.changeQuickCode();
+    component.ngOnDestroy();
+    settle[1](false);
+    settle[3](true);
+    await Promise.resolve();
+    expect(component.data[0].value).toBe(22);
+    expect(component.showNoData).toBe(false);
+  });
+
+  it('handles rejected or empty history and allows the next refresh', async () => {
+    const { component, getTimeSeriesData } = createComponent();
+    getTimeSeriesData.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(true);
+    component.ngOnInit();
+    await component.getDataFromCloud();
+    expect(component.showNoData).toBe(true);
+    await component.getDataFromCloud();
+    expect(component.showNoData).toBe(true);
+    component.device.data.history = { temperature: { '1h': [{ date: 2, value: 0 }] } };
+    await component.getDataFromCloud();
+    expect(component.data[0].value).toBe(0);
+    expect(component.showNoData).toBe(false);
+    component.ngOnDestroy();
+  });
+
+  it('keeps one live 59-point window during refresh and cannot restart after exit', () => {
+    const { component, getTimeSeriesData, action } = createComponent();
+    component.ngOnInit();
+    component.ngAfterViewInit();
+    component.quickCode = 'rt';
+    component.changeQuickCode();
+    const refresh = () => action.next({ name: 'refreshWidget', data: component.widget });
+    for (let index = 1; index <= 60; ++index) {
+      component.device.data.temperature = { val: index, date: index };
+      vi.advanceTimersByTime(1000);
+      if (index % 5 === 0) refresh();
+    }
+    expect(component.data).toHaveLength(59);
+    expect(component.data[0].value).toBe(2);
+    expect(component.data[58].value).toBe(60);
+    expect(vi.getTimerCount()).toBe(1);
+    component.ngOnDestroy();
+    refresh();
+    component.renderRtChart();
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getTimeSeriesData).not.toHaveBeenCalled();
   });
 
   it('loads ascending virtual data without requesting the cloud in demo mode', () => {

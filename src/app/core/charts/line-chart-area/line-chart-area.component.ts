@@ -30,11 +30,13 @@ export class LineChartAreaComponent {
   @Input() quickCode = '1h';
 
   @ViewChild('chart') chartContainer: ElementRef;
-  private chart: IChartApi;
-  private areaSeries: ISeriesApi<'Area'>;
+  private chart?: IChartApi;
+  private areaSeries?: ISeriesApi<'Area'>;
   private themeObserver?: MutationObserver;
+  private destroyed = false;
 
   ngAfterViewInit(): void {
+    if (this.destroyed || this.themeObserver || !this.chartContainer?.nativeElement) return;
     this.darwChart();
     this.themeObserver = new MutationObserver(() => this.applyChartTheme());
     // Theme changes may come from the app, a device preference, or a saved panel.
@@ -46,10 +48,17 @@ export class LineChartAreaComponent {
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     this.themeObserver?.disconnect();
-    if (this.chart) {
-      this.chart.remove();
-    }
+    this.themeObserver = undefined;
+    this.releaseChart();
+  }
+
+  private releaseChart(): void {
+    const chart = this.chart;
+    this.areaSeries = undefined;
+    this.chart = undefined;
+    chart?.remove();
   }
 
   ngOnChanges(changes: SimpleChanges) {
@@ -58,12 +67,13 @@ export class LineChartAreaComponent {
   }
 
   darwChart() {
-    if (this.chart) {
-      this.chart.remove();
-    }
-    this.chart = createChart(this.chartContainer.nativeElement, {
-      width: this.chartContainer.nativeElement.offsetWidth,
-      height: this.chartContainer.nativeElement.offsetHeight,
+    if (this.destroyed) return;
+    this.releaseChart();
+    const container = this.chartContainer?.nativeElement;
+    if (!container) return;
+    this.chart = createChart(container, {
+      width: container.offsetWidth,
+      height: container.offsetHeight,
       autoSize: true,
       layout: {
         background: { type: ColorType.Solid, color: 'transparent' },
@@ -93,8 +103,9 @@ export class LineChartAreaComponent {
   }
 
   private applyChartTheme(): void {
-    if (!this.chart) return;
-    const style = getComputedStyle(this.chartContainer.nativeElement);
+    const container = this.chartContainer?.nativeElement;
+    if (!this.chart || !container) return;
+    const style = getComputedStyle(container);
     const text = style.getPropertyValue('--blinker-text-secondary').trim() || '#526780';
     const line = style.getPropertyValue('--blinker-divider').trim() || '#e4ebf4';
     const border = style.getPropertyValue('--blinker-border').trim() || '#d8e2ef';
@@ -107,7 +118,7 @@ export class LineChartAreaComponent {
   }
 
   updateData() {
-    if (!this.areaSeries) return;
+    if (!this.areaSeries || !this.chart) return;
     let dataList = [];
     (this.data ?? []).forEach((item) => {
       let time: UTCTimestamp = Math.floor(
