@@ -22,6 +22,14 @@ export abstract class WidgetBase {
     return title.charAt(0).toUpperCase() + title.slice(1);
   }
 
+  // Device, account, manifest, widget and endpoint must all survive a native
+  // input gesture. A report or a label change alone does not retire the input.
+  protected get controlBinding(): string {
+    const { controlScope, widget, field } = this.card;
+    return JSON.stringify([controlScope, widget.widgetId, widget.endpointKey,
+      field.id, field.key, field.role, field.valueType]);
+  }
+
   get showTitle(): boolean { return this.options.showTitle !== false; }
   get unit(): string { return this.card.field.unit ?? ''; }
   get rows(): number { return this.card.widget.grid.height; }

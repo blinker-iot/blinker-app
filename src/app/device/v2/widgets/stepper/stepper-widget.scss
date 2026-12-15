@@ -8,6 +8,7 @@
 // Keep the visible keys separate: these are real, non-overlapping targets,
 // not pseudo-elements extending into the reading or adjacent controls.
 .rbtn { width: 48px; height: 48px; }
+.ns-shell { display: contents; }
 
 .ns {
   flex: 1;
@@ -125,6 +126,7 @@
   overflow-x: auto;
 
   .ns-v { white-space: nowrap; }
+  .ns-input:focus-visible { outline-offset: -2px; }
 }
 
 .rc-ico {
@@ -177,11 +179,12 @@
 // Keep the title beside the 48px controls; narrow controls scroll sideways.
 @mixin narrow-controls {
   .rc-body { gap: 8px; }
-  .rc-ico, .rc-copy small { display: none; }
-  .rc-copy { flex: 0 1 30%; min-width: 48px; }
+  .rc-ico, .rc-copy small, .rc-copy.range-only { display: none; }
+  // Reserve the whole touch target, even with a unit and a send key.
+  .rc-copy { flex: 0 1 30%; min-width: 0; }
   .rc-copy strong { font-size: 12px; line-height: 14px; }
-  .rc-controls { flex: 1 1 auto; justify-content: space-between; gap: 4px; }
-  .ns-v.ns-sm { min-width: 0; font-size: 20px; }
+  .rc-controls { flex: 1 0 auto; justify-content: space-between; gap: 4px; }
+  .ns-v.ns-sm { min-width: 48px; font-size: 20px; }
   .ns-v.ns-sm small { font-size: 11px; }
   .ns.split .ns-v { font-size: 32px; }
   .ns.split .ns-range { font-size: 10px; line-height: 12px; }
@@ -192,6 +195,27 @@
 // The same 48px keys must not squeeze a multi-row quarter-card's reading.
 // Reuse the existing split arrangement visually without changing its options.
 @mixin small-controls {
+  // At 2 x 2 the send key and the number share one row. Keep the
+  // +/- pair on a separate row so the input never covers a key.
+  .ns-shell.with-send {
+    display: grid;
+    flex: 1;
+    margin: -6px -4px;
+    grid-template-columns: minmax(48px, 1fr) 48px;
+    grid-template-rows: auto minmax(48px, 1fr) 48px;
+    gap: 4px;
+    align-items: center;
+
+    .hd, .ns, .ns:not(.split), .ns-row { display: contents; }
+    .hd-ico, .ns-range { display: none; }
+    .hd-t { grid-area: 1 / 1 / 2 / -1; font-size: 12px; line-height: 16px; }
+    .ns .ns-mid { grid-area: 2 / 1; }
+    .ns .ns-v { min-width: 48px; font-size: 20px; }
+    .ns-v small { font-size: 11px; }
+    .ns-digits { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ns-go { grid-area: 2 / 2; margin: 0; }
+    .rbtn { grid-row: 3; width: 100%; border-radius: 12px; }
+  }
   .ns:not(.split) {
     display: grid;
     grid-template-columns: repeat(2, minmax(48px, 1fr));

@@ -165,8 +165,8 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     if (hold) this.repeat(direction, REPEAT_DELAY_MS);
   }
 
-  repeatStop(): void {
-    if (!this.repeater) return;
+  repeatStop(event?: PointerEvent): void {
+    if (!this.repeater || event && this.repeater.pointerId !== event.pointerId) return;
 
     clearTimeout(this.repeater.timer);
 
@@ -205,6 +205,7 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
     clearTimeout(this.repeater?.timer);
     this.repeater = undefined;
     this.linear = undefined;
+    this.displayed.set(undefined);
     this.discardInteraction(null);
   }
 

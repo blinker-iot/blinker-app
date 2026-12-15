@@ -33,6 +33,22 @@ describe('native dropdown mode presentation', () => {
     t.fixture.componentRef.setInput('card', { ...model, value: '省电' }); t.fixture.detectChanges();
     expect(t.select.value).toBe('省电'); t.choose('省电'); expect(t.act).toHaveBeenCalledTimes(1);
   });
+  it.each(['scope', 'control', 'endpoint'])('ignores a late native selection after changing %s', change => {
+    const t = create(), next = card();
+    if (change === 'scope') next.controlScope = 'second';
+    if (change === 'endpoint') next.field.id = 2;
+    if (change === 'control') {
+      t.fixture.componentRef.setInput('card', { ...next, controlAvailable: false }); t.fixture.detectChanges();
+      t.choose('省电'); expect(t.act).not.toHaveBeenCalled();
+    }
+    t.fixture.componentRef.setInput('card', next); t.fixture.detectChanges();
+    t.choose('性能'); expect(t.act).not.toHaveBeenCalled();
+    const fresh = t.fixture.nativeElement.querySelector('select');
+    expect(fresh).not.toBe(t.select); expect(fresh.value).toBe('自动');
+    fresh.value = '调试'; fresh.dispatchEvent(new Event('change'));
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '调试' });
+  });
+
   it('keeps numeric-looking enum choices as text and in device order', () => {
     const model = { ...card(), value: '2' };
     model.field.choices = ['0', '2', '10'];

@@ -8,14 +8,6 @@ import { quantize } from '../widget-kit';
 
 const SENT_MS = 1200;
 
-interface DraftBinding {
-  widgetId: string;
-  endpointKey: string;
-  fieldId: number;
-  fieldKey: string;
-  command: boolean;
-}
-
 // 数值步进器: − value +; one row high it becomes a row with the value between the buttons.
 // Bound to an action (e.g. "turn to 90°") it has no state to follow: − / + only
 // pick the value on screen and the send key fires it.
@@ -36,43 +28,42 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   numberInvalid = false;
   numberComposing = false;
   private numberStart = '';
-  private numberScope?: { min: number; max: number; step: number; rows: number; unit: string };
   private sentTimer?: ReturnType<typeof setTimeout>;
-  private binding?: DraftBinding;
+  private binding?: string;
 
   get hold(): boolean { return this.options.longPress !== false; }
   get showRange(): boolean { return this.options.showRange !== false; }
   get command(): boolean { return this.card.field.role === 'action'; }
 
+  get inputBlocked(): boolean {
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false;
+  }
+
   override ngOnChanges(): void {
-    const { widget, field } = this.card;
-    const binding: DraftBinding = { widgetId: widget.widgetId, endpointKey: widget.endpointKey,
-      fieldId: field.id, fieldKey: field.key, command: this.command };
-    const previous = this.binding;
-    const rebound = !!previous && (previous.widgetId !== binding.widgetId || previous.endpointKey !== binding.endpointKey
-      || previous.fieldId !== binding.fieldId || previous.fieldKey !== binding.fieldKey || previous.command !== binding.command);
-    const scope = this.numberScope;
-
-    if (rebound || this.card.disabled || this.readOnly || scope && (scope.min !== this.min || scope.max !== this.max
-      || scope.step !== this.step || scope.rows !== this.rows || scope.unit !== this.unit)) this.cancelNumber();
-
-    if (rebound && (previous!.command || binding.command)) {
+    const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rows, this.unit]);
+    const rebound = this.binding !== undefined && this.binding !== binding;
+    // A pending command can briefly disable the card. Keep its feedback,
+    // but stop active gestures and discard input when control is revoked.
+    if (rebound || this.inputBlocked) this.cancelNumber();
+    if (rebound || this.readOnly || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
       this.resetInput();
       clearTimeout(this.sentTimer);
       this.sentTimer = undefined;
       this.sent.set(false);
     }
-
     this.binding = binding;
     super.ngOnChanges();
     if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = String(this.value);
   }
 
+  override repeatStart(event: PointerEvent, direction: number, hold = true): void {
+    if (!this.inputBlocked) super.repeatStart(event, direction, hold);
+  }
+
   beginNumber(input: HTMLInputElement): void {
-    if (this.card.disabled || this.readOnly || this.numberEditing) return;
+    if (this.inputBlocked || this.numberEditing) return;
     this.numberEditing = true;
     this.numberStart = this.numberDraft = String(this.value);
-    this.numberScope = { min: this.min, max: this.max, step: this.step, rows: this.rows, unit: this.unit };
     this.numberInvalid = false;
     this.numberComposing = false;
     input.setCustomValidity('');
@@ -80,7 +71,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   }
 
   updateNumber(input: HTMLInputElement): void {
-    if (!this.numberEditing || this.card.disabled || this.readOnly) return;
+    if (!this.numberEditing || this.inputBlocked) return;
     this.numberDraft = input.value;
     this.numberInvalid = false;
     input.setCustomValidity('');
@@ -99,7 +90,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   finishNumber(input: HTMLInputElement, submit = false): boolean {
     if (!this.numberEditing) return false;
     const raw = Number(this.numberDraft);
-    if (this.card.disabled || this.readOnly || this.numberComposing) { this.cancelNumber(input); return false; }
+    if (this.inputBlocked || this.numberComposing) { this.cancelNumber(input); return false; }
     if (!this.numberDraft.trim() || !Number.isFinite(raw) || raw < this.min || raw > this.max) {
       if (!submit) this.cancelNumber(input);
       else {
@@ -111,7 +102,6 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     }
     const changed = this.numberDraft !== this.numberStart;
     this.numberEditing = false;
-    this.numberScope = undefined;
     this.numberInvalid = false;
     input.setCustomValidity('');
     const value = quantize(raw, this.min, this.max, this.step);
@@ -125,7 +115,6 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   cancelNumber(input = this.numberInput?.nativeElement, blur = false): void {
     this.numberEditing = false;
-    this.numberScope = undefined;
     this.numberInvalid = false;
     this.numberComposing = false;
     if (input) {
@@ -136,13 +125,13 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   // An action only moves the value on screen; send() fires it.
   override commit(raw: number): void {
-    if (this.card.disabled || this.readOnly) return;
+    if (this.inputBlocked) return;
     if (this.command) this.preview(raw);
     else super.commit(raw);
   }
 
   send(): void {
-    if (this.card.disabled || this.readOnly || !this.command) return;
+    if (this.inputBlocked || !this.command) return;
     if (this.numberEditing) {
       const input = this.numberInput?.nativeElement;
       if (input && this.finishNumber(input, true)) input.blur();

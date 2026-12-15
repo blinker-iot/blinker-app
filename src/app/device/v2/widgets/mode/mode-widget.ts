@@ -1,4 +1,4 @@
-import { AfterViewChecked, Component, ElementRef, Input, ViewChild } from '@angular/core';
+import { AfterViewChecked, Component, ElementRef, Input, OnChanges, ViewChild } from '@angular/core';
 
 import { UiIconComponent } from '../icon/ui-icon';
 import { WidgetBase } from '../widget-base';
@@ -14,9 +14,23 @@ import { choicesOf } from '../widget-kit';
   styleUrls: ['./mode-widget.scss'],
   host: { '[class.rowc]': 'rows === 1' },
 })
-export class ModeWidgetComponent extends WidgetBase implements AfterViewChecked {
+export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterViewChecked {
   @Input() readOnly = false;
   @ViewChild('dropdown') private dropdown?: ElementRef<HTMLSelectElement>;
+  dropdownKeys: { id: string }[] = [];
+  private wasBlocked = false;
+  private generation = 0;
+  get inputBlocked(): boolean { return this.card.disabled || this.readOnly || this.card.controlAvailable === false; }
+
+  ngOnChanges(): void {
+    // Retire the native picker when the device changes or access returns.
+    // A delayed platform change event then has no listener on its old node.
+    if (this.wasBlocked && !this.inputBlocked) this.generation++;
+    this.wasBlocked = this.inputBlocked;
+    const key = this.generation + '/' + this.controlBinding;
+    if (this.dropdownKeys[0]?.id !== key) this.dropdownKeys = [{ id: key }];
+  }
+
   get style(): string { return this.options.style ?? 'tiles'; }
   get current(): string { return typeof this.card.value === 'string' ? this.card.value : ''; }
   get showIcons(): boolean { return this.options.showIcons !== false; }
@@ -43,7 +57,7 @@ export class ModeWidgetComponent extends WidgetBase implements AfterViewChecked 
   }
 
   pick(choice: string): void {
-    if (!this.card.disabled && !this.readOnly && choice !== this.current && this.choices.some(item => item.label === choice))
+    if (!this.inputBlocked && choice !== this.current && this.choices.some(item => item.label === choice))
       this.act.emit({ kind: 'select', value: choice });
   }
 }

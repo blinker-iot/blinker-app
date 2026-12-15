@@ -48,6 +48,32 @@ describe('QA5 stepper draft binding', () => {
     expect(t.model.value).toBe(40);
   });
 
+  it('discards held property input on a new endpoint even with an equal reported value', () => {
+    const t = create('property'); t.pointer('pointerdown'); t.update(rebound(t.model));
+    vi.advanceTimersByTime(500); t.pointer('pointerup');
+    expect(t.action).not.toHaveBeenCalled(); expect(t.component.value).toBe(40);
+  });
+
+  it('rejects the previous finger release after a new hold starts', () => {
+    const t = create('property'); t.pointer('pointerdown', 7); t.pointer('pointercancel', 7);
+    t.pointer('pointerdown', 8); t.pointer('pointerup', 7); expect(t.action).not.toHaveBeenCalled();
+    t.pointer('pointerup', 8); expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 41 });
+  });
+
+  it('does not reuse action drafts across loss of control or a new session', () => {
+    const t = create(); t.nudge(); t.update({ ...t.model, controlScope: 'second' });
+    expect(t.component.value).toBe(40); t.nudge();
+    t.update({ ...t.model, controlAvailable: false }); t.send(); expect(t.action).not.toHaveBeenCalled();
+    t.update({ ...t.model, controlAvailable: true }); t.send();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 40 });
+  });
+
+  it('prevents preview buttons from changing the displayed value', () => {
+    const t = create(); t.fixture.componentRef.setInput('readOnly', true); t.fixture.detectChanges();
+    t.nudge(); expect(t.component.value).toBe(40);
+    expect(t.fixture.nativeElement.querySelectorAll('button:disabled')).toHaveLength(3);
+  });
+
   it('preserves an unsent draft across same-binding title and display refresh', () => {
     const t = create(); t.nudge();
     t.update({ ...t.model, display: '四十', widget: { ...t.model.widget, title: '新标题' } });

@@ -85,6 +85,21 @@ describe('stepper native numeric entry', () => {
     t.send(); t.blur(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 75 });
   });
 
+  it.each([1, 2])('keeps explicit send usable with the title hidden (%i rows)', rows => {
+    const t = create('action', rows);
+    t.update({ ...t.model, widget: { ...t.model.widget, options: { showTitle: false } } });
+    expect(t.fixture.nativeElement.querySelector('.hd-t, .rc-copy strong')).toBeNull();
+    expect(t.fixture.nativeElement.querySelector('button.ns-go')).not.toBeNull();
+    t.focus(); t.type('77'); t.send(); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 77 });
+  });
+
+  it('discards typed property input when the same widget is reused on another device', () => {
+    const t = create(); t.focus(); t.type('81');
+    t.update({ ...t.model, controlScope: 'second' }); t.key('Enter'); t.blur();
+    expect(t.act).not.toHaveBeenCalled(); expect(t.input.value).toBe('40');
+  });
+
   it('preserves explicit Enter-to-send for an action', () => {
     const t = create('action'); t.focus(); t.type('80'); t.key('Enter'); t.blur();
     expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 80 });
