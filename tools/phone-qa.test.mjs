@@ -56,10 +56,13 @@ test('reject foreign authority, changed flags, inherited settings and unapproved
     + 'gatewayBaseUrl:"http://192.168.1.154:17000",wifiProvRekeyPilotOperation:void 0,'
     + 'wifiProvSealedFirstInstall:!1,deployment:d};';
   verifyEnvironment('redmi', js);
+  verifyEnvironment('redmi-8266', js);
   assert.throws(() => verifyEnvironment('honor', js));
   const honor = js.replace('production:!1', 'production:!0').replace('1.154:17000', '0.195:17000');
   const oppo = honor.replace('deployment:d', 'labOppoRegistrationDirectory:!0,labOppoBleAttemptDiagnostics:!0,deployment:d');
   verifyEnvironment('honor', honor);
+  assert.throws(() => verifyEnvironment('redmi-8266', honor));
+  assert.throws(() => verifyEnvironment('redmi-8266', oppo));
   verifyEnvironment('oppo', oppo);
   assert.throws(() => verifyEnvironment('oppo', honor));
   assert.throws(() => verifyEnvironment('honor', oppo));

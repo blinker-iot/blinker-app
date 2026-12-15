@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const acorn = createRequire(require.resolve('@angular/build/package.json'))('acorn');
+const redmi = { production: false, gatewayBaseUrl: 'http://192.168.1.154:17000' };
 const profiles = {
-  redmi: { production: false, gatewayBaseUrl: 'http://192.168.1.154:17000' },
+  redmi,
+  'redmi-8266': redmi,
   honor: { production: true, gatewayBaseUrl: 'http://192.168.0.195:17000' },
   oppo: {
     production: true, gatewayBaseUrl: 'http://192.168.0.195:17000',
@@ -57,6 +59,19 @@ export function verifyEnvironment(phone, source) {
   });
 }
 
+// An optimizer or an accidental override of the Angular define can silently
+// drop a lazy experimental entry. Require the real strings in emitted JS.
+export function verifyEsp8266Surface(chunks) {
+  const required = new Set(['tools/esp8266-provision', '/tools/esp8266-provision',
+    'http://192.168.4.1/blinker/esp8266/v1', 'application/jose']);
+  for (const source of chunks) {
+    for (const token of acorn.tokenizer(source, { ecmaVersion: 'latest', sourceType: 'module' })) {
+      if (token.type.label === 'string') required.delete(token.value);
+    }
+  }
+  assert.equal(required.size, 0, 'Missing Redmi ESP8266 build evidence: ' + [...required].join(', '));
+}
+
 export function verifyPhone(phone) {
   assert.ok(Object.hasOwn(profiles, phone), 'Unknown QA phone');
   const root = fileURLToPath(new URL('../dist/phone-qa/' + phone + '/browser/', import.meta.url));
@@ -73,6 +88,7 @@ export function verifyPhone(phone) {
   visit('');
   assert.ok(files.includes('index.html'));
   let environments = 0, guards = 0;
+  const experiment = [];
   for (const file of files.sort()) {
     const data = readFileSync(join(root, file));
     digest.update(sha(data) + '  ' + file + '\n');
@@ -80,10 +96,12 @@ export function verifyPhone(phone) {
       const source = data.toString('utf8');
       if (source.includes('gatewayBaseUrl:')) { verifyEnvironment(phone, source); environments++; }
       if (source.includes('__BLINKER_LAB_SCREEN_GUARD__')) guards++;
+      if (phone === 'redmi-8266' && /esp8266|application\/jose/.test(source)) experiment.push(source);
     }
   }
   assert.equal(environments, 1);
   assert.equal(guards, 1);
+  if (phone === 'redmi-8266') verifyEsp8266Surface(experiment);
   return { phone, files: files.length, sha256: digest.digest('hex') };
 }
 

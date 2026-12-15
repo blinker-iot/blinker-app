@@ -113,6 +113,18 @@
             "esp8266-lab": {
               "define": { "BLINKER_ESP8266_LAB": "true" }
             },
+            "phone-qa-redmi-8266": {
+              "outputPath": { "base": "dist/phone-qa/redmi-8266", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "define": { "BLINKER_ESP8266_LAB": "true" },
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.phone-qa-redmi.ts"
+                }
+              ]
+            },
             "phone-qa-redmi": {
               "outputPath": { "base": "dist/phone-qa/redmi", "browser": "browser" },
               "browser": "src/main.phone-qa.ts",

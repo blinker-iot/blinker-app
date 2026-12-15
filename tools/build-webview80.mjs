@@ -61,6 +61,7 @@ export function inspectTargets(env) {
 
 export function buildPlan(args = [], parent = process.env) {
   let configuration = 'production';
+  if (args.filter(arg => arg === '--configuration').length > 1) throw new Error('Duplicate Angular configuration');
   const stage = resolve(projectRoot, 'dist/webview80-stage');
   let checkOnly = false;
   for (let i = 0; i < args.length; i++) {
@@ -75,11 +76,11 @@ export function buildPlan(args = [], parent = process.env) {
   }
   // Append our opt-in entry selection after user configuration; normal ng build
   // retains its original polyfills and custom-panel entry.
-  // Phone QA owns the complete profile. Don't combine environments or add
-  // optional hardware pilots to an existing installation.
-  const phone = /^production,phone-qa-(redmi|honor|oppo)$/.exec(configuration)?.[1];
+  // Each QA variant owns its full profile and output. Never combine a phone
+  // with another environment or append a hardware pilot to a regular build.
+  const phone = /^production,phone-qa-(redmi|honor|oppo|redmi-8266)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
-    throw new Error('Use exactly production,phone-qa-redmi, production,phone-qa-honor or production,phone-qa-oppo');
+    throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, oppo or redmi-8266)');
   }
   const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
   configuration = phone ? 'production,webview80,phone-qa-' + phone
