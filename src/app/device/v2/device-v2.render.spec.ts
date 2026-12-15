@@ -25,6 +25,56 @@ class EmbeddedDeviceHost {
 describe('embedded DeviceV2 asynchronous status rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
 
+  it('renders one read-only notice, reconnects on tap and removes the panel after revocation', async () => {
+    const state = new BehaviorSubject<DeviceUiSnapshot>({
+      fromCache: true, manifestRevision: 1, manifestFingerprint: 'cd'.repeat(32),
+      manifestAccepted: true, stateRevision: 1, stateFresh: false,
+      endpoints: [{ id: 1, key: 'lamp', role: 'property', valueType: 'boolean',
+        readable: true, writable: true, notifies: true, value: true }],
+    });
+    const connection = new BehaviorSubject('connecting');
+    const connectivity = new BehaviorSubject<DeviceUiConnectivitySnapshot>({ activeTransport: 'cloud', directConnectAllowed: false,
+      bleAccess: false, bleAdapterEnabled: false, bleState: 'idle', cloudSessionState: 'idle' });
+    const openConnection = vi.fn((_id: string, signal: AbortSignal) => ({
+      ready: Promise.reject({ code: 'DEVICE_V2_READY_TIMEOUT', message: 'HTTP 504 /private/path' }),
+      signal, closed: new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())),
+      close: vi.fn(),
+    }));
+    const sendCommand = vi.fn();
+    const port = { appActive: new BehaviorSubject(true), isBleDirect: () => false,
+      watchConnection: () => connection, watchConnectivity: () => connectivity,
+      watchState: () => state, watchEvents: () => new Subject(), openConnection, sendCommand };
+    await TestBed.configureTestingModule({ imports: [EmbeddedDeviceHost], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }), { provide: DeviceUiPort, useValue: port },
+      { provide: DeviceV2PageLayoutService, useValue: { get: async () => null } },
+      { provide: DeviceConsoleService, useValue: {} },
+      { provide: DEVICE_CONSOLE_HOST, useValue: { sessionVersion: 0 } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(EmbeddedDeviceHost);
+    fixture.autoDetectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
+    const retry = () => root.querySelector<HTMLButtonElement>('.connection-note button');
+    await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+    expect(root.querySelectorAll('.notice')).toHaveLength(1);
+    expect(root.querySelector('.notice')?.textContent).toContain('仅供查看');
+    expect(root.textContent).not.toMatch(/HTTP|DEVICE_V2|private|控制指令/);
+    expect(root.querySelector('app-page-layout-panel')).toBeTruthy();
+    expect(child.panelCards.length).toBeGreaterThan(0);
+    expect(child.panelCards.every(card => !card.controlAvailable)).toBe(true);
+    const before = openConnection.mock.calls.length;
+    retry()!.click();
+    await vi.waitFor(() => expect(openConnection).toHaveBeenCalledTimes(before + 1));
+    const cached = state.value;
+    state.next({ ...cached, accessInvalidated: true, endpoints: [] });
+    state.next({ ...cached, stateFresh: true, fromCache: false });
+    await vi.waitFor(() => expect(root.querySelector('.connection-empty')?.textContent).toContain('返回设备列表'));
+    expect(root.querySelector('app-page-layout-panel')).toBeNull();
+    expect(retry()).toBeNull();
+    expect(sendCommand).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
   it('updates the parent header after Ready finalization without a click or parent detectChanges', async () => {
     const connectionState = new BehaviorSubject('connecting');
     const snapshot = new BehaviorSubject<DeviceUiSnapshot>({ manifestRevision: null, manifestFingerprint: null,

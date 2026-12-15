@@ -82,6 +82,7 @@ import {
   telemetrySourceLabel,
 } from './telemetry-presentation';
 const BLE_FOREGROUND_RECONNECT_DELAYS_MS = [1000, 2500, 5000] as const;
+const READY_TIMEOUT_MESSAGE = '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
 
 function emptySnapshot(): DeviceUiSnapshot {
   return {
@@ -437,8 +438,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   get offlineHint(): string {
     if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
-    if (this.error && !['设备同步失败', '已保存的设备能力读取失败', '页面布局同步失败'].includes(this.error)) return this.error;
-    if (this.showingSavedPanel) return '可以查看已有面板，连接恢复后再操作。';
+    if (this.error && !['设备同步失败', '已保存的设备能力读取失败', '页面布局同步失败', READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
+    if (this.showingSavedPanel) return this.readOnly
+      ? '当前面板仅供查看，设备状态可能已变化。'
+      : '当前面板仅供查看，连接恢复后再操作。';
     if (this.activeTransport === 'ble') return '请确认蓝牙已打开，并将手机靠近设备。';
     return '请检查设备电源和网络，连接后会自动加载面板。';
   }
@@ -1475,7 +1478,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     const message = error instanceof Error ? error.message : '';
     const code = this.errorCode(error) || message;
 
-    if (code === 'DEVICE_V2_READY_TIMEOUT') return '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
+    if (code === 'DEVICE_V2_READY_TIMEOUT') return READY_TIMEOUT_MESSAGE;
     if (code === 'DEVICE_V2_READY_RETIRED') return '连接已变化，请重新连接设备';
     if (code === 'DEVICE_V2_READY_CANCELLED') return '';
     if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return '操作结果尚未确认，请先检查设备状态，勿重复操作';

@@ -117,13 +117,15 @@ ion-content {
 }
 
 .connection-note {
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   gap: 10px;
   padding: 10px 12px;
   > i { color: var(--blinker-text-secondary); font-size: 18px; }
-  > div { flex: 1; min-width: 0; }
+  > div { flex: 1 1 132px; min-width: 0; overflow-wrap: anywhere; }
   p { margin: 2px 0 0; color: var(--blinker-text-secondary); font-size: 13px; }
   button {
+    flex-shrink: 0;
+    margin-inline-start: auto;
     min-height: 44px;
     padding: 0 4px;
     background: transparent;
@@ -138,7 +140,7 @@ ion-content {
   display: flex;
   align-items: center;
   flex-direction: column;
-  padding: 48px 16px 24px;
+  padding: clamp(16px, 7vh, 48px) 16px 24px;
   text-align: center;
   > i { font-size: 32px; margin-bottom: 18px; }
   strong { font-size: 18px; color: var(--blinker-text-primary); }
