@@ -53,3 +53,33 @@ node --test tools/webview80-dnd-real80.test.mjs tools/webview80-startup-real80.t
 | 三份 APK 的 DEX 有 BlinkerBleScan、BlinkerLocalWebSocket，未找到 BlinkerBc5Checkpoint 和 BlinkerWiFiProvAllocation | 不能通过 Web 打开依赖未安装原生能力的试点或密封首装。功能扩展须先验证同签名原生壳。插件已列名也不足以证明某个新增方法可用。 |
 
 无写入的首轮检查可在断网隔离环境内完成登录页聚焦、模板首屏、天气组件挂载和指针排序。手机实际触控、原生桥接、后台恢复仍需在对应设备上单独验证，检查期间保留原账号和已验收版本。
+
+## 原机 QA 构建
+
+仅在已核对上表对应壳和业务环境时使用。普通构建与原有 WebView 80 命令都不会启用这些配置。按需逐条执行，三者复用 dist/webview80-stage，不能并行构建。
+
+~~~sh
+node tools/build-webview80.mjs --configuration production,phone-qa-redmi
+node tools/build-webview80.mjs --configuration production,phone-qa-honor
+node tools/build-webview80.mjs --configuration production,phone-qa-oppo
+~~~
+
+构建使用 production 优化，业务配置单独替换。各版本仅使用 dist/phone-qa 下对应机型的 browser 目录。输出不包含原生包，命令不会发布、上传或启动更新。若构建或校验失败，请勿采用目录中遗留的任何产物。
+
+| 配置 | environment.production | 业务地址 | 注册目录和配网阶段诊断 |
+| --- | --- | --- | --- |
+| redmi | false | http://192.168.1.154:17000 | 关闭 |
+| honor | true | http://192.168.0.195:17000 | 关闭 |
+| oppo | true | http://192.168.0.195:17000 | 分别显式开启，仅原生 Android 专属入口 |
+
+三机保留空 consoleWebBaseUrl 和本地部署功能，沿用 service-region 已存选择。合法选项为 China、Global、Development，缺失或无效时使用 China。不会指定或改写账号区域。设备局域网、优先 BLE 引导、试点重置与密封首装均关闭。三机均未选择 typedBleTaskCarrier。旧荣耀与 OPPO 的 taskSnapshotDeviceIds 仅用于旧版云任务快照优化，新版读取目录与记录，不复制旧设备列表。OPPO 的 labOppoRegistrationDirectory 与 labOppoBleAttemptDiagnostics 相互独立。原包诊断标志和 URL 参数不能开启这两个选项。发布前必须确认配套业务入口与原生能力已就绪。
+
+QA 入口在启动主应用前异步请求屏幕保护，与登录和更新确认独立。用户设定 burnin=off 或已有的 blinker.burnin-guard 关闭选项仍有效。空闲 60 秒后遮屏，唤醒的首次点击不操作设备。页面隐藏或失焦时停止计时，恢复可见或重新获得焦点后从头计时。labOtaEnabled 仅保留实验配置标识。原生更新地址、签名和成功确认仍需按前文核对，尤其要保留红米的精确更新入口。
+
+~~~sh
+node --test tools/phone-qa.test.mjs tools/webview80-compat.test.mjs
+node node_modules/@angular/cli/bin/ng.js test app --watch=false --include=src/compat/lab-screen-guard.spec.ts
+node tools/verify-phone-qa.mjs redmi
+~~~
+
+最后一条可换为 honor 或 oppo。它会从编译脚本语法树检查环境字段，按相对路径排序并输出 browser 文件树 SHA-256。摘要输入为每个文件小写 SHA-256、两个空格、以斜杠分隔的相对路径和 LF 的 UTF-8 拼接。构建流程也会运行此检查。旧内核离线运行测试另设 WEBVIEW80_QA_PHONE 为对应小写机型后运行 tools/webview80-startup-real80.test.mjs，运行时路径按上文设置。测试使用独立浏览器，验证登录页、已有区域保留、屏幕保护暂停恢复、模板和面板，无法证明真机已更新。

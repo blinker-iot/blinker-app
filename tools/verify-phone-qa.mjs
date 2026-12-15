@@ -11,6 +11,10 @@ const acorn = createRequire(require.resolve('@angular/build/package.json'))('aco
 const profiles = {
   redmi: { production: false, gatewayBaseUrl: 'http://192.168.1.154:17000' },
   honor: { production: true, gatewayBaseUrl: 'http://192.168.0.195:17000' },
+  oppo: {
+    production: true, gatewayBaseUrl: 'http://192.168.0.195:17000',
+    labOppoRegistrationDirectory: true, labOppoBleAttemptDiagnostics: true,
+  },
 };
 
 function literals(object) {

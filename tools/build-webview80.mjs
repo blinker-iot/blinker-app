@@ -77,9 +77,9 @@ export function buildPlan(args = [], parent = process.env) {
   // retains its original polyfills and custom-panel entry.
   // Phone QA owns the complete profile. Don't combine environments or add
   // optional hardware pilots to an existing installation.
-  const phone = /^production,phone-qa-(redmi|honor)$/.exec(configuration)?.[1];
+  const phone = /^production,phone-qa-(redmi|honor|oppo)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
-    throw new Error('Use exactly production,phone-qa-redmi or production,phone-qa-honor');
+    throw new Error('Use exactly production,phone-qa-redmi, production,phone-qa-honor or production,phone-qa-oppo');
   }
   const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
   configuration = phone ? 'production,webview80,phone-qa-' + phone

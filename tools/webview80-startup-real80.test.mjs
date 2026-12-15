@@ -8,7 +8,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, relative, isAbsolute } from 'node:path';
 
 const phone = process.env.WEBVIEW80_QA_PHONE;
-if (phone && !['redmi', 'honor'].includes(phone)) throw new Error('Unknown QA phone');
+if (phone && !['redmi', 'honor', 'oppo'].includes(phone)) throw new Error('Unknown QA phone');
 const root = fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
   : '../dist/webview80-candidate/browser/', import.meta.url));
 const require = createRequire(import.meta.url);

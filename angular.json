@@ -135,6 +135,17 @@
                 }
               ]
             },
+            "phone-qa-oppo": {
+              "outputPath": { "base": "dist/phone-qa/oppo", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.phone-qa-oppo.ts"
+                }
+              ]
+            },
             "webview80": {
               "polyfills": ["src/polyfills.webview80.ts"],
               "tsConfig": "tsconfig.webview80.json",
