@@ -29,6 +29,23 @@ describe('UI4 existing component settings persistence boundary', () => {
     return { page, layout, saveCandidate };
   }
 
+  it('publishes aliases only after versioned server save and retains draft on rejection', async () => {
+    const { page } = setup();
+    const candidate = { logicalDeviceId: 'test-device', revision: 3, name: '设备', capabilities: [{ key: 'temperature', kind: 0, type: 2, displayName: '室温' }] };
+    const save = vi.fn().mockRejectedValue(new Error('conflict'));
+    const update = vi.fn();
+    Object.assign(page, { management: { saveDisplayMetadataV2: save }, data: { auth: { uuid: 'test-account' }, sessionEpoch: 1, updateDeviceV2DisplayMetadata: update } });
+    page.aliases = structuredClone(candidate);
+    await page.saveAliases();
+    expect(save).toHaveBeenCalledWith(candidate);
+    expect(update).not.toHaveBeenCalled();
+    expect(page.aliases?.revision).toBe(3);
+    save.mockResolvedValue({ ...candidate, revision: 4 });
+    await page.saveAliases();
+    expect(update).toHaveBeenCalledWith({ ...candidate, revision: 4 });
+    expect(page.aliases?.revision).toBe(4);
+  });
+
   it('rejects cached or invalidated capability snapshots before saving', async () => {
     for (const state of [{ fromCache: true }, { accessInvalidated: true }]) {
       const { page, saveCandidate } = setup();

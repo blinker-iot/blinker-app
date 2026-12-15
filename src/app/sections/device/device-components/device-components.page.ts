@@ -1,4 +1,7 @@
 import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
+import { DeviceDisplayMetadata, displayText } from '../../../core/device-v2/display-metadata';
 import { ActivatedRoute } from '@angular/router';
 import {
   IonBackButton,
@@ -35,6 +38,7 @@ import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
   selector: 'app-device-components',
   standalone: true,
   imports: [
+    FormsModule,
     IonBackButton,
     IonButton,
     IonButtons,
@@ -52,6 +56,56 @@ import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
   styleUrls: ['./device-components.page.scss'],
 })
 export class DeviceComponentsPage implements OnInit, OnDestroy {
+  aliases?: DeviceDisplayMetadata;
+  aliasBusy = false;
+  aliasError = '';
+  private aliasGeneration = 0;
+  get canEditAliases(): boolean {
+    return this.writable && !!this.device && !this.device.config.isShared
+      && !this.device.config.disabled && !this.device.config.isPreview;
+  }
+  async loadAliases(): Promise<void> {
+    if (!this.canEditAliases || this.aliasBusy) return;
+    const generation = ++this.aliasGeneration;
+    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
+    this.aliasBusy = true; this.aliasError = '';
+    try {
+      const result = await this.management.getDisplayMetadataV2(this.id);
+      assertDeviceV2AccountContext(this.data, context);
+      if (generation !== this.aliasGeneration || !this.canEditAliases || this.destroyed) return;
+      this.aliases = structuredClone(result);
+      for (const endpoint of this.snapshot?.endpoints ?? []) {
+        if (endpoint.manifestKind === undefined || endpoint.manifestType === undefined) continue;
+        if (!this.aliases.capabilities.some(row => row.key === endpoint.key)) {
+          this.aliases.capabilities.push({ key: endpoint.key, kind: endpoint.manifestKind, type: endpoint.manifestType });
+        }
+      }
+    } catch { if (generation === this.aliasGeneration) this.aliasError = '功能名称读取失败，请重试。'; }
+    finally { this.aliasBusy = false; this.cd.markForCheck(); }
+  }
+  async saveAliases(): Promise<void> {
+    if (!this.canEditAliases || this.aliasBusy || !this.aliases) return;
+    const generation = this.aliasGeneration;
+    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
+    this.aliasBusy = true; this.aliasError = '';
+    try {
+      const candidate = structuredClone(this.aliases);
+      candidate.capabilities = candidate.capabilities.map(row => {
+        const result = { ...row };
+        for (const key of ['displayName', 'trueLabel', 'falseLabel'] as const) {
+          if (row[key]?.trim()) result[key] = displayText(row[key], true);
+          else delete result[key];
+        }
+        return result;
+      });
+      const saved = await this.management.saveDisplayMetadataV2(candidate);
+      assertDeviceV2AccountContext(this.data, context);
+      if (generation !== this.aliasGeneration || !this.canEditAliases || this.destroyed) return;
+      this.data.updateDeviceV2DisplayMetadata(saved);
+      this.aliases = structuredClone(saved);
+    } catch { if (generation === this.aliasGeneration) this.aliasError = '功能名称保存失败或版本已变化，请重新读取后核对。'; }
+    finally { this.aliasBusy = false; this.cd.markForCheck(); }
+  }
   readonly id: string;
   device?: BlinkerDevice;
   snapshot?: DeviceUiSnapshot;
@@ -79,6 +133,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     private readonly deviceUi: DeviceUiPort,
     private readonly cd: ChangeDetectorRef,
     private readonly consoles: DeviceConsoleService,
+    private readonly management: DeviceV2ManagementService = undefined!,
   ) {
     this.id = route.snapshot.paramMap.get('id') ?? '';
   }
@@ -124,6 +179,8 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
           this.snapshot = snapshot;
           if (snapshot.accessInvalidated) {
+            this.aliasGeneration++;
+            this.aliases = undefined;
             this.editing = undefined;
             this.layout = undefined;
             this.configReady = false;

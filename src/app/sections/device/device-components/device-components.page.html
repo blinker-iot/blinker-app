@@ -11,6 +11,18 @@
   <main>
     <p class="hint">选择控制页面显示的字段。隐藏不会影响设备运行，可随时重新开启。</p>
 
+    <section aria-label="共享功能名称">
+      <h2>功能名称</h2>
+      <p class="hint">控制、自动化和定时共用；面板标题在名称与样式中单独设置。</p>
+      <button type="button" [disabled]="!canEditAliases || aliasBusy" (click)="loadAliases()">读取功能名称</button>
+      @if (aliasError) { <p role="alert">{{ aliasError }}</p> }
+      @if (aliases) {
+        @for (alias of aliases.capabilities; track alias.key) {
+          <label>{{ alias.key }}<input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName" placeholder="功能名称" /></label>
+        }
+        <button type="button" [disabled]="!canEditAliases || aliasBusy" (click)="saveAliases()">保存功能名称</button>
+      }
+    </section>
     @if (saving && !editing) {
       <p class="save-status" role="status">正在保存组件显示设置…</p>
     }
