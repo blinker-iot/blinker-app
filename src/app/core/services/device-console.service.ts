@@ -1,6 +1,6 @@
 import { HttpClient, HttpContext } from '@angular/common/http';
 import { Inject, Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 import { getServiceRegion, ServiceRegion } from '../../configs/service-region.config';
 import { DEVICE_CONSOLE_API_BASE } from '../device-v2/console-host';
 import { CustomPanelDocument, PanelMode, parseCustomPanel } from '../device-v2/custom-panel';
@@ -122,7 +122,8 @@ export class DeviceConsoleService {
   }
 
   async get(id: string): Promise<DeviceConsole> {
-    const result = await firstValueFrom(this.http.get<{ data: DeviceConsole }>(this.consoleUrl(id)));
+    const result = await firstValueFrom(this.http.get<{ data: DeviceConsole }>(this.consoleUrl(id))
+      .pipe(timeout({ first: 8000 })));
 
     return this.record(result.data, id);
   }

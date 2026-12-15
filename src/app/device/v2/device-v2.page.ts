@@ -83,6 +83,7 @@ import {
 } from './telemetry-presentation';
 const BLE_FOREGROUND_RECONNECT_DELAYS_MS = [1000, 2500, 5000] as const;
 const READY_TIMEOUT_MESSAGE = '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
+const CONSOLE_SYNC_ERROR = '页面布局同步失败';
 
 function emptySnapshot(): DeviceUiSnapshot {
   return {
@@ -438,7 +439,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   get offlineHint(): string {
     if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
-    if (this.error && !['设备同步失败', '已保存的设备能力读取失败', '页面布局同步失败', READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
+    if (this.error && !['设备同步失败', '已保存的设备能力读取失败', CONSOLE_SYNC_ERROR, READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
     if (this.showingSavedPanel) return this.readOnly
       ? '当前面板仅供查看，设备状态可能已变化。'
       : '当前面板仅供查看，连接恢复后再操作。';
@@ -870,10 +871,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       validatingRecord = !!record;
 
       this.applyStoredLayout(record ?? undefined, this.snapshot);
+      if (this.error === CONSOLE_SYNC_ERROR) this.error = '';
     } catch (error) {
       if (current()) {
         if (cloudConsole(device) && this.retireDeniedConsole(error)) return;
-        this.error = this.messageOf(error, '页面布局同步失败');
+        this.error = this.messageOf(error, CONSOLE_SYNC_ERROR);
 
         if (validatingRecord) this.layoutError = this.error;
       }
@@ -930,6 +932,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         this.applyStoredLayout(consoleLayout(source) ?? undefined, this.snapshot);
       }
+      if (this.error === CONSOLE_SYNC_ERROR) this.error = '';
     } catch (error) {
       if (this.destroyed || this.snapshot.accessInvalidated || this.device !== device || session !== this.host.sessionVersion || id !== this.logicalDeviceId) return;
       if (this.retireDeniedConsole(error)) return;
@@ -939,7 +942,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         this.device.config.canEditConsole = false;
       }
 
-      this.error = '控制台权限或配置暂不可用，请重试。';
+      // A periodic read also fails when the gateway is unreachable. Denials
+      // already retired the panel above. Keep any more specific action warning.
+      if (!this.error) this.error = this.messageOf(error, CONSOLE_SYNC_ERROR);
     } finally { this.consoleRefreshing = false; this.requestRender(); }
   }
 

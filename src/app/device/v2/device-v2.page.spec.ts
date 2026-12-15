@@ -845,6 +845,31 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it('keeps the cached hint across periodic outages and clears only a recovered layout warning', async () => {
+    vi.useFakeTimers();
+    const offline = { status: 0, message: 'HTTP error /private/path' };
+    const fresh = { logicalDeviceId, revision: 1, layout: null, uiConfig: {},
+      capabilities: { canRead: true, canCommand: true, canEditConsole: true } };
+    const consoles = { get: vi.fn().mockRejectedValueOnce(offline).mockRejectedValueOnce(offline)
+      .mockResolvedValueOnce(fresh).mockRejectedValueOnce(offline).mockResolvedValue(fresh) };
+    const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);
+    try {
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(page.offlineHint).toContain('仅供查看');
+      expect(page.offlineHint).not.toMatch(/权限|配置|private|HTTP/);
+      expect(page.canControl).toBe(false);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.error).toBe('');
+      expect(page.canControl).toBe(false);
+      page.error = '操作结果尚未确认';
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(page.error).toBe('操作结果尚未确认');
+      expect(consoles.get).toHaveBeenCalledTimes(5);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('keeps an offline preview after temporary console failure without exposing diagnostics', async () => {
     const consoles = { get: vi.fn().mockRejectedValue({ httpStatus: 503, message: 'private diagnostic' }) };
     const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);

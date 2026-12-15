@@ -1,4 +1,4 @@
-import { of } from 'rxjs';
+import { NEVER, finalize, of } from 'rxjs';
 import { DeviceConsole, DeviceConsoleService } from './device-console.service';
 
 const id = 'device_stored_schema1_console';
@@ -26,6 +26,21 @@ describe('DeviceConsoleService stored PageLayout compatibility', () => {
     const service = new DeviceConsoleService({ get } as any, baseUrl);
     await expect(service.get(id)).resolves.toEqual(stored);
     expect(get).toHaveBeenCalledWith(`${baseUrl}/api/v2/devices/${id}/console`);
+  });
+
+  it('cancels a stuck console read and allows a fresh read', async () => {
+    vi.useFakeTimers();
+    const cancelled = vi.fn(), stored = storedConsole();
+    const get = vi.fn().mockReturnValueOnce(NEVER.pipe(finalize(cancelled))).mockReturnValue(of({ data: stored }));
+    const service = new DeviceConsoleService({ get } as any, baseUrl);
+    try {
+      const failure = expect(service.get(id)).rejects.toMatchObject({ name: 'TimeoutError' });
+      await vi.advanceTimersByTimeAsync(8000);
+      await failure;
+      expect(cancelled).toHaveBeenCalledOnce();
+      await expect(service.get(id)).resolves.toEqual(stored);
+      expect(get).toHaveBeenCalledTimes(2);
+    } finally { vi.useRealTimers(); }
   });
 
   it('does not treat explicit new variants or malformed legacy grids as old layouts', async () => {
