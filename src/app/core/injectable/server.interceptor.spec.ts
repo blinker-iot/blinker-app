@@ -1304,6 +1304,53 @@ describe('ServerInterceptor', () => {
     expect(navigateRoot).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { sameSession: true, httpStatus: 503, code: 'AUTH_SERVICE_TEMPORARILY_UNAVAILABLE' },
+    { sameSession: false, httpStatus: 401, code: 'AUTH_SESSION_CHANGED' },
+  ])('reports a joined refresh failure to a late GET only in its own session ($sameSession)', async ({
+    sameSession, httpStatus, code,
+  }) => {
+    let lateError: unknown;
+    let currentError: unknown;
+    http.get(API.AUTH.ME).subscribe();
+    http.get(API.DEVICE_V2.LIST).subscribe({ error: error => lateError = error });
+    const first = httpTesting.expectOne(API.AUTH.ME);
+    const late = httpTesting.expectOne(API.DEVICE_V2.LIST);
+    const expired = { errorCode: 'AUTH_TOKEN_EXPIRED' };
+    const unauthorized = { status: 401, statusText: 'Unauthorized' };
+    first.flush(expired, unauthorized);
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({
+      status: 200, data: { access_token: 'token-b', refresh_token: 'refresh-b', token_type: 'bearer' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    httpTesting.expectOne(API.AUTH.ME).flush({ status: 200, data: {} });
+
+    http.get(API.ACCOUNT.CONNECTION).subscribe({ error: error => currentError = error });
+    httpTesting.expectOne(API.ACCOUNT.CONNECTION).flush(expired, unauthorized);
+    const pending = httpTesting.expectOne(API.AUTH.REFRESH);
+    expect(pending.request.body).toEqual({ refresh_token: 'refresh-b' });
+    late.flush(expired, unauthorized);
+    httpTesting.expectNone(API.AUTH.REFRESH);
+    const joinedEpoch = dataService.sessionEpoch;
+    if (!sameSession) dataService.auth = { ...dataService.auth! };
+    expect(dataService.sessionEpoch === joinedEpoch).toBe(sameSession);
+    const epoch = dataService.sessionEpoch;
+    pending.flush({ errorCode: 'AUTH_SERVICE_TEMPORARILY_UNAVAILABLE' }, {
+      status: 503, statusText: 'Service Unavailable',
+    });
+
+    // Both requests belong to the old epoch when a new session takes over.
+    // Neither may leak a refresh error from that session to its replacement.
+    expect(currentError).toMatchObject({ httpStatus, code });
+    expect(lateError).toMatchObject({ httpStatus, code });
+    expect(dataService.auth?.accessToken).toBe('token-b');
+    expect(dataService.sessionEpoch).toBe(epoch);
+    expect(navigateRoot).not.toHaveBeenCalled();
+    httpTesting.expectNone(API.DEVICE_V2.LIST);
+    httpTesting.expectNone(API.ACCOUNT.CONNECTION);
+    httpTesting.expectNone(API.AUTH.REFRESH);
+  });
+
   it('does not clear the session when an old replay fails during its token refresh', async () => {
     let staleError: unknown;
     http.get(API.AUTH.ME).subscribe();

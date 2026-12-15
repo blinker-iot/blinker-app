@@ -33,7 +33,7 @@ summary:focus-visible,
 
 .head {
   h2 { margin: 0; font-size: 18px; font-weight: 600; letter-spacing: var(--ui-tracking); text-transform: var(--ui-case); }
-  p { margin: 8px 0 16px; color: var(--ui-muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+  p { margin: 8px 0 var(--widget-inspector-intro-gap, 16px); color: var(--ui-muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 }
 
 .inspector-fields {
@@ -63,6 +63,7 @@ summary:focus-visible,
 
 .common-group,
 .group-body { display: grid; gap: 16px; min-width: 0; }
+.common-group { padding-block-start: var(--widget-inspector-intro-gap, 16px); }
 .common-group h3 { margin-bottom: 0; }
 
 summary {

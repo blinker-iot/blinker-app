@@ -38,6 +38,7 @@ import {
 import { DataService } from '../services/data.service';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../services/auth-session-scope';
 import { authDiagnostics } from './auth-diagnostics';
+import { recordFeedbackFailure } from '../../sections/feedback/feedback-diagnostics';
 
 type AuthSessionBinding = NonNullable<ReturnType<typeof getAuthSessionBinding>>;
 const REQUEST_RETRIED = new HttpContextToken<boolean>(() => false);
@@ -133,6 +134,7 @@ export class ServerInterceptor implements HttpInterceptor {
 
     const prepared = this.prepareGatewayRequest(request);
     if (!prepared) return this.sessionChanged();
+    const requestEpoch = this.dataService.sessionEpoch;
     return this.withGatewayTimeout(
       defer(() => this.requestScopeIsCurrent(prepared) ? next.handle(prepared) : this.sessionChanged()),
       this.gatewayTimeoutMs(prepared.url),
@@ -155,21 +157,26 @@ export class ServerInterceptor implements HttpInterceptor {
             authDiagnostics.record('session-retained', 401, 'AUTH_RECOVERY_SKIPPED');
             return throwError(() => this.normalizeError(error));
           }
+          const joinedRefresh = recovery === this.refreshRequest;
           return recovery.pipe(
             catchError((refreshError: unknown) => {
               if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
+              const normalized = this.normalizeError(refreshError);
               if (this.isAccountDeletionUrl(prepared.url)) {
                 authDiagnostics.record('session-retained', null, 'AUTH_OPERATION_ONLY');
-                return throwError(() => this.normalizeError(refreshError));
+                return throwError(() => normalized);
               }
-              if (this.requestMatchesCurrentSession(prepared)) {
-                const normalized = this.normalizeError(refreshError);
-                // A temporary refresh outage is not credential revocation. Fail
-                // this operation without replay; a later request may refresh.
-                if (this.isTransientRefreshFailure(normalized)) {
-                  authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
-                  return throwError(() => normalized);
-                }
+              const matchesCurrent = this.requestMatchesCurrentSession(prepared);
+              // A late GET can share the same refresh after its bearer rotates.
+              // Only the original binding, epoch and region may see the failure.
+              const joinedCurrentSession = joinedRefresh && prepared.method === 'GET' &&
+                this.dataService.sessionEpoch === requestEpoch &&
+                prepared.headers.get('x-region') === getServiceRegion();
+              if ((matchesCurrent || joinedCurrentSession) && this.isTransientRefreshFailure(normalized)) {
+                authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
+                return throwError(() => normalized);
+              }
+              if (matchesCurrent) {
                 return this.expireSessionAndThrow(normalized, prepared.context.get(REQUEST_AUTH_BINDING),
                   prepared.context.get(REQUEST_AUTH_EPOCH));
               }
@@ -563,6 +570,7 @@ export class ServerInterceptor implements HttpInterceptor {
   }
 
   private normalizeError(error: unknown): GatewayHttpError {
+    recordFeedbackFailure(error instanceof HttpErrorResponse ? error.status : error instanceof TimeoutError ? 0 : -1);
     if (error instanceof GatewayHttpError) return error;
     if (error instanceof TimeoutError) {
       return new GatewayHttpError({

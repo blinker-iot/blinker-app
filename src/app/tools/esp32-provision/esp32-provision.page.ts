@@ -977,6 +977,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.setError(this.errorMessage(error, '配网会话无法确认，请手动重新开始；不会自动重试。'));
         return;
       }
+      const code = (error as { code?: unknown } | null)?.code;
+      if (code === 'WIFIPROV_RPC_TIMEOUT' || code === 'WIFIPROV_RPC_UNKNOWN'
+        || code === 'WIFIPROV_SCOPE_QUARANTINED' || code === 'PROVISIONING_RESULT_UNKNOWN') {
+        // A rejected bridge promise is not proof that the native scan stopped.
+        this.closeFailed = true;
+        this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
+        return;
+      }
       this.statusMessage = 'Wi-Fi 列表读取失败，可重试或手动输入 SSID';
       await this.showToast(this.errorMessage(error, this.statusMessage));
     } finally {

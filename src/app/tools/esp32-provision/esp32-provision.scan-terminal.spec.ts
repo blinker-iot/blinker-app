@@ -1,0 +1,139 @@
+import '@angular/compiler';
+import { BehaviorSubject, Subject } from 'rxjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { WiFiProv } from 'capacitor-wifiprov';
+import { bleScanner } from '../../core/bluetooth/scan';
+import { Esp32ProvisionPage } from './esp32-provision.page';
+
+vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
+  requestPermissions: vi.fn(), addListener: vi.fn(), startBleScan: vi.fn(),
+  stopBleScan: vi.fn(), clearState: vi.fn(), selectDevice: vi.fn(),
+  createDevice: vi.fn(), connect: vi.fn(), scanWifiNetworks: vi.fn(), provision: vi.fn(),
+} }));
+const turn = async () => { for (let i = 0; i < 24; i++) await Promise.resolve(); };
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+const device = { id: 'synthetic-device', name: 'Synthetic', transport: 'ble' as const,
+  security: 1 as const, connected: true, capabilities: [] };
+const network = { ssid: 'synthetic-network', rssi: -40, security: 1 };
+const pages: Esp32ProvisionPage[] = [];
+function setup() {
+  const callbacks = new Map<string, (event: any) => void>();
+  vi.mocked(WiFiProv.addListener).mockImplementation(async (name: any, callback: any) => {
+    callbacks.set(name, callback); return { remove: vi.fn(async () => undefined) };
+  });
+  const page = new Esp32ProvisionPage(
+    { run: (work: () => void) => work() } as any, { detectChanges: vi.fn() } as any,
+    { create: vi.fn(async () => ({ present: vi.fn(async () => undefined) })) } as any,
+    {} as any, {} as any,
+    { auth: { uuid: 'synthetic-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() } as any,
+    {} as any, { snapshot: { queryParamMap: { get: () => null } } } as any,
+    {} as any, {} as any, { active: new BehaviorSubject(true) } as any,
+  );
+  Object.defineProperty(page, 'nativeSupported', { value: true });
+  pages.push(page);
+  const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockRejectedValue(Error('MUST_NOT_ENTER_IDENTITY'));
+  return { page, callbacks, identity };
+}
+function connected(page: Esp32ProvisionPage) {
+  page.selectedDevice = { ...device }; page.phase = 'ready';
+  page.ssid = network.ssid; page.password = ''; page.blinkerDeviceName = 'Synthetic';
+}
+beforeEach(() => {
+  vi.resetAllMocks(); vi.useFakeTimers();
+  vi.spyOn(bleScanner, 'acquireExclusive').mockResolvedValue(vi.fn());
+  vi.mocked(WiFiProv.requestPermissions).mockResolvedValue({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+  vi.mocked(WiFiProv.startBleScan).mockResolvedValue({ started: true });
+  vi.mocked(WiFiProv.stopBleScan).mockResolvedValue(undefined);
+  vi.mocked(WiFiProv.clearState).mockResolvedValue(undefined);
+  vi.mocked(WiFiProv.selectDevice).mockResolvedValue({ ...device, connected: false });
+  vi.mocked(WiFiProv.connect).mockResolvedValue({ ...device });
+});
+afterEach(async () => {
+  for (const page of pages.splice(0)) {
+    page.ngOnDestroy(); await (page as any).releasePlugin().catch(() => undefined);
+  }
+  vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
+});
+
+describe('normal provisioning scan terminal boundaries', () => {
+  it('blocks every normal submit and selection entry while the actual scan promise is pending', async () => {
+    const f = setup(), scan = deferred<any>(); connected(f.page);
+    vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);
+    const work = f.page.scanWifiNetworks(); await turn();
+    expect(f.page.scanningNetworks).toBe(true); expect(f.page.canProvision).toBe(false);
+    await f.page.provision(); await f.page.scanWifiNetworks();
+    await f.page.selectBleDevice(device); await f.page.connectSoftAp();
+    await f.page.connectFirstInstallSoftAp(); await f.page.connectWifiReconfigureSoftAp();
+    f.page.selectNetwork({ ...network, ssid: 'must-not-select' });
+    expect(f.page.ssid).toBe(network.ssid); expect(f.identity).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled(); expect(WiFiProv.selectDevice).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled(); expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
+    scan.resolve({ networks: [network] }); await work;
+    expect(f.page.canProvision).toBe(true);
+  });
+
+  it.each(['WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'WIFIPROV_SCOPE_QUARANTINED', 'PROVISIONING_RESULT_UNKNOWN'])(
+    '%s keeps submission fenced before identity work, rather than offering manual fallback', async code => {
+      const f = setup(), scan = deferred<any>(); connected(f.page);
+      vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);
+      const work = f.page.scanWifiNetworks(); await turn();
+      scan.reject(Object.assign(Error('Synthetic uncertain scan'), { code })); await work;
+      expect(f.page.scanningNetworks).toBe(false);
+      const admission = { operate: f.page.canOperate, provision: f.page.canProvision, message: f.page.statusMessage };
+      await f.page.provision();
+      expect(f.identity).not.toHaveBeenCalled();
+      expect(admission.operate).toBe(false); expect(admission.provision).toBe(false);
+      expect(admission.message).not.toContain('手动输入 SSID');
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    },
+  );
+
+  it('retains manual SSID fallback for the explicit settled native scan failure', async () => {
+    const f = setup(); connected(f.page);
+    vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('Synthetic settled failure'), { code: 'WIFIPROV_SCAN_FAILED' }));
+    await f.page.scanWifiNetworks();
+    expect(f.page.canOperate).toBe(true); expect(f.page.canProvision).toBe(true);
+    expect(f.page.statusMessage).toContain('手动输入 SSID');
+    expect(f.identity).not.toHaveBeenCalled();
+  });
+
+  it('selects after normal discovery completion without cancelling selection or the following WiFi scan', async () => {
+    const f = setup(), scan = deferred<any>();
+    await (f.page as any).bindPluginEvents();
+    vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);
+    vi.mocked(WiFiProv.stopBleScan).mockImplementationOnce(async () => {
+      // Exact public result of the already-sealed host expectedCancel branch.
+      f.callbacks.get('bleScanState')!({ state: 'completed' });
+    });
+    const selection = f.page.selectBleDevice(device); await turn();
+    expect(WiFiProv.selectDevice).toHaveBeenCalledOnce(); expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(f.page.phase).toBe('ready'); expect(f.page.sessionReady).toBe(true);
+    expect(f.page.scanningNetworks).toBe(true); expect(f.page.canProvision).toBe(false);
+    scan.resolve({ networks: [network] }); await selection;
+    expect(f.page.phase).toBe('ready'); expect(f.page.networks).toEqual([network]);
+    expect(f.identity).not.toHaveBeenCalled();
+  });
+
+  it.each(['list', 'uncertain-error'] as const)('retired %s cannot clear or poison a successor WiFi scan', async outcome => {
+    const f = setup(), first = deferred<any>(), next = deferred<any>(); connected(f.page);
+    vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+    const old = f.page.scanWifiNetworks(); await turn(); f.page.ionViewWillLeave();
+    await (f.page as any).releasePlugin();
+    // Only initialization ports are suppressed; the real restart/generation/close path runs.
+    vi.spyOn(f.page as any, 'preparePage').mockResolvedValue(undefined);
+    await f.page.ionViewWillEnter(); connected(f.page);
+    const current = f.page.scanWifiNetworks(); await turn();
+    if (outcome === 'list') first.resolve({ networks: [{ ...network, ssid: 'retired-network' }] });
+    else first.reject(Object.assign(Error('Synthetic late uncertainty'), { code: 'WIFIPROV_RPC_TIMEOUT' }));
+    await old;
+    expect(f.page.networks).toEqual([]); expect(f.page.scanningNetworks).toBe(true);
+    expect(f.page.canOperate).toBe(true); expect(f.page.canProvision).toBe(false);
+    next.resolve({ networks: [network] }); await current;
+    expect(f.page.networks).toEqual([network]); expect(f.page.canProvision).toBe(true);
+    expect(f.identity).not.toHaveBeenCalled();
+  });
+});

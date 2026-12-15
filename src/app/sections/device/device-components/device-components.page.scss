@@ -159,3 +159,13 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
   border-bottom: 1px solid var(--ui-line);
   background: var(--ui-bg);
 }
+
+@media (max-width: 480px) {
+  .editor {
+    --widget-inspector-intro-gap: 8px;
+
+    > .hint { margin-block: 8px; }
+  }
+
+  .editor-preview { margin-bottom: 8px; }
+}

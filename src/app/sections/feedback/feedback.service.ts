@@ -8,6 +8,7 @@ import {
   GatewayHttpError,
 } from 'src/app/core/model/response.model';
 import { firstValueFrom } from 'rxjs';
+import { collectFeedbackDiagnostics } from './feedback-diagnostics';
 
 export const FEEDBACK_IMAGE_ACCEPT = [
   'image/jpeg',
@@ -55,10 +56,12 @@ export class FeedbackService {
   constructor(private http: HttpClient) { }
 
   async newFeedback(feedback: FeedbackRequest): Promise<FeedbackSubmitResult> {
-    const content = feedback.content.trim();
+    const originalContent = feedback.content.trim();
     const title = 'title' in feedback
       ? feedback.title.trim()
-      : this.legacyTitle(content);
+      : this.legacyTitle(originalContent);
+    // Existing content contract preserves diagnostics even on older backends.
+    const content = originalContent + await collectFeedbackDiagnostics().catch(() => '');
     try {
       const response = await firstValueFrom(
         this.http.post<FeedbackSubmitResponse>(API.FEEDBACK.SUBMIT, {

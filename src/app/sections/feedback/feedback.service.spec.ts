@@ -42,11 +42,12 @@ describe('FeedbackService', () => {
       email: 'user@example.com',
     });
 
+    await new Promise(resolve => setTimeout(resolve, 0));
     const request = httpTesting.expectOne(API.FEEDBACK.SUBMIT);
     expect(request.request.method).toBe('POST');
     expect(request.request.body).toEqual({
       title: '[设备问题] 控制异常',
-      content: '设备控制后没有响应',
+      content: expect.stringContaining('设备控制后没有响应'),
       label: 'bug',
       userAgent: 'test-agent',
       email: 'user@example.com',
@@ -80,6 +81,7 @@ describe('FeedbackService', () => {
       content: '反馈内容',
     });
 
+    await new Promise(resolve => setTimeout(resolve, 0));
     const request = httpTesting.expectOne(API.FEEDBACK.SUBMIT);
     expect(request.request.body.label).toBe('other');
     request.flush(
@@ -104,6 +106,7 @@ describe('FeedbackService', () => {
       content: '反馈内容',
     });
 
+    await new Promise(resolve => setTimeout(resolve, 0));
     const request = httpTesting.expectOne(API.FEEDBACK.SUBMIT);
     request.flush(
       { code: 'INVALID_REQUEST', message: 'content is required' },
