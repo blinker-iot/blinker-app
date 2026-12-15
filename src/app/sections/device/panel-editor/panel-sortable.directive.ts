@@ -1,6 +1,6 @@
 import { Directive, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, inject } from '@angular/core';
-import { DragDropManager, KeyboardSensor, PointerActivationConstraints, PointerSensor } from '@dnd-kit/dom';
-import { Sortable, SortableKeyboardPlugin, isSortable } from '@dnd-kit/dom/sortable';
+import { DragDropManager, KeyboardSensor, PointerActivationConstraints, PointerSensor,
+  Sortable, SortableKeyboardPlugin, isSortable, panelDndNoMotion } from 'src/compat/panel-dnd';
 import { installLegacyInlineTouchAction, installLegacyPanelFeedback, panelLayoutKeyframes } from './panel-sortable-compat';
 export interface PanelSortMove { from: string; to: string; }
 // @dnd-kit/dom Accessibility writes these on the drag activator and does not
@@ -136,8 +136,11 @@ export class PanelSortableDirective implements OnChanges, OnDestroy {
 
     if (this.destroyed || generation !== this.generation) return;
 
+    // Do not reintroduce stale shapes after a canceled legacy drag. In that
+    // profile feedback positions are measured directly, without FLIP motion.
+    if (panelDndNoMotion() && !this.dragging) return;
     for (const droppable of this.manager.registry.droppables) droppable.refreshShape();
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    if (panelDndNoMotion() || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 
     for (const [card, rect] of before) {
       const after = card.getBoundingClientRect();
@@ -206,7 +209,7 @@ export class PanelSortItemDirective implements OnChanges, OnDestroy {
         // Angular owns DOM ordering, including during the drag preview.
         plugins: [SortableKeyboardPlugin],
       }, this.grid.manager);
-      this.releaseLegacyFeedback = installLegacyPanelFeedback(this.element);
+      if (!panelDndNoMotion()) this.releaseLegacyFeedback = installLegacyPanelFeedback(this.element);
       this.grid.registerItem(this.panelSortItem);
       this.updateInlineBindings();
 

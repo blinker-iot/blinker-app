@@ -1,0 +1,110 @@
+// Smoke the packaged application as static bytes with all requests intercepted.
+// No app backend, paired device, user profile, native bridge or test account.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { readFileSync, existsSync } from 'node:fs';
+import { extname, join, relative, isAbsolute } from 'node:path';
+
+const root = fileURLToPath(new URL('../dist/webview80-candidate/browser/', import.meta.url));
+const require = createRequire(import.meta.url);
+const { WEBVIEW80_RUNTIME_CHECK, WEBVIEW80_DRIVER } = process.env;
+const types = {
+  '.html':'text/html; charset=utf-8', '.js':'application/javascript', '.css':'text/css',
+  '.json':'application/json', '.svg':'image/svg+xml', '.png':'image/png', '.webp':'image/webp',
+  '.ttf':'font/ttf', '.woff2':'font/woff2', '.woff':'font/woff',
+};
+
+test('real Chromium 80: the compiled app reaches the interactive login screen offline', {
+  skip: !WEBVIEW80_RUNTIME_CHECK || !WEBVIEW80_DRIVER ? 'Set WEBVIEW80_RUNTIME_CHECK and WEBVIEW80_DRIVER' : false,
+  timeout: 100000,
+}, async () => {
+  assert.ok(existsSync(join(root, 'index.html')), 'Build the WebView 80 target first');
+  const runtime = require(WEBVIEW80_RUNTIME_CHECK).assertRuntime();
+  const puppeteer = require(WEBVIEW80_DRIVER);
+  const browser = await puppeteer.launch({executablePath:runtime.executable, headless:true,
+    args:['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND']});
+  try {
+    assert.match(await browser.version(), /^HeadlessChrome\/80\./);
+    const page = await browser.newPage();
+    const errors = [], missing = [];
+    await page.setViewport({width:360, height:720, deviceScaleFactor:2, isMobile:true, hasTouch:true});
+    await page.setRequestInterception(true);
+    page.on('request', request => {
+      let file, body, mime;
+      try {
+        const url = new URL(request.url());
+        if (url.origin !== 'http://localhost' || request.method() !== 'GET') return request.abort();
+        file = join(root, url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname).slice(1));
+        const path = relative(root, file);
+        if (path.startsWith('..') || isAbsolute(path)) return request.abort();
+        mime = types[extname(file)];
+        if (!mime) return request.abort();
+        body = readFileSync(file);
+      } catch {
+        if (file && extname(file) === '.js') missing.push(relative(root, file));
+        return request.abort();
+      }
+      return request.respond({status:200, contentType:mime, body,
+        headers:{'Content-Security-Policy':"connect-src 'self' data: blob:"}});
+    });
+    page.on('pageerror', error => errors.push(error.message.slice(0,180)));
+    page.on('console', msg => {
+      if (msg.type() === 'error' && /\b(SyntaxError|TypeError|ReferenceError)\b/.test(msg.text())) {
+        errors.push(msg.text().slice(0,180));
+      }
+    });
+    await page.goto('http://localhost/', {waitUntil:'domcontentloaded', timeout:30000});
+    try {
+      await page.waitForSelector('app-root[ng-version] app-login form.form-box input[name=email]',
+        {visible:true, timeout:20000});
+    } catch (err) {
+      const state = await page.evaluate(() => ({path:location.pathname, hasAngular:!!document.querySelector('app-root[ng-version]'),
+        children:document.querySelector('app-root')?.childElementCount, services:document.querySelectorAll('ion-app').length}));
+      console.log({state, errors:errors.slice(0,6), missing:missing.slice(0,6)});
+      throw err;
+    }
+    assert.deepEqual(missing, []);
+    assert.deepEqual(errors, []);
+    const result = await page.evaluate(() => {
+      const input = document.querySelector('app-login input[name=email]');
+      input.focus();
+      return {focused:document.activeElement === input, supported:typeof AbortSignal.prototype.throwIfAborted === 'function',
+        base:location.pathname, overflow:document.documentElement.scrollWidth > window.innerWidth};
+    });
+    assert.deepEqual(result, {focused:true, supported:true, base:'/login', overflow:false});
+
+    // Run both sub-apps in clean documents. Parent shims must not leak into them.
+    await page.goto('http://localhost/device-template/index.html', {waitUntil:'load'});
+    const template = await page.evaluate(() => ({
+      rendered: !!document.getElementById('power-button'),
+      api: typeof Object.hasOwn === 'function' && typeof crypto.randomUUID === 'function',
+    }));
+
+    await page.goto('about:blank');
+    await page.setContent('<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"></head><body><div class="panel"><blinker-weather></blinker-weather></div></body></html>');
+    const panel = JSON.parse(readFileSync(join(root, 'custom-panel-runtime/runtime.json'), 'utf8'));
+    await page.evaluate(() => { window.__BLINKER_CHANNEL__ = 'offline-compat-probe'; });
+    await page.addStyleTag({content:panel.styles});
+    await page.addScriptTag({content:panel.script});
+    await page.waitForFunction(() => !!window.blinker, {timeout:5000});
+    await page.waitFor(350);
+    const details = await page.evaluate(() => {
+      const host = document.querySelector('.panel'), cell = host.firstElementChild;
+      return {
+        ready:typeof window.blinker.subscribe === 'function',
+        mounted:!!cell.firstElementChild,
+        width:host.dataset.legacyGrid || 'unset',
+        measured:parseFloat(host.style.getPropertyValue('--legacy-row-h')) > 0,
+        sized:cell.getBoundingClientRect().height > 0,
+        at:[1,2].at(-1), owns:Object.hasOwn({key:1}, 'key'),
+      };
+    });
+    assert.deepEqual({template, details, errors}, {
+      template:{rendered:true,api:true},
+      details:{ready:true,mounted:true,width:'compact',measured:true,sized:true,at:2,owns:true},
+      errors:[],
+    });
+  } finally { await browser.close(); }
+});

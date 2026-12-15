@@ -1,5 +1,5 @@
 // 红米 8A（Android 9 / WebView 80 == Chrome 80）实测：Angular 22 默认产物用到了
-// 一批 Chrome 80 没有的运行时 API。语法层面已由 tools/downlevel-chrome80.cjs 降级，
+// 一批 Chrome 80 没有的运行时 API。语法降级由 tools/build-webview80.mjs 单独执行，
 // 这里补齐 API，否则会在启动阶段抛 TypeError（同样导致白屏 + OTA 回滚）。
 // 每项都用 typeof 探测，已支持的环境零成本跳过。
 
@@ -146,7 +146,7 @@ if (typeof g['structuredClone'] !== 'function') {
 
 // crypto.randomUUID — Chrome 92+
 const cryptoObj = g['crypto'] as AnyRecord | undefined;
-if (cryptoObj && typeof cryptoObj['randomUUID'] !== 'function') {
+if (cryptoObj && typeof cryptoObj['getRandomValues'] === 'function' && typeof cryptoObj['randomUUID'] !== 'function') {
   Object.defineProperty(cryptoObj, 'randomUUID', {
     configurable: true,
     writable: true,

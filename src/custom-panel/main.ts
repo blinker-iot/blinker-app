@@ -191,7 +191,7 @@ async function start(): Promise<void> {
         this.classList.remove('atom-unavailable');
 
         if (!this.ref) {
-          this.replaceChildren();
+          this.textContent = '';
 
           this.mount = document.createElement('app-page-widget');
 
@@ -245,7 +245,7 @@ async function start(): Promise<void> {
       private ref?: ComponentRef<unknown>;
 
       connectedCallback(): void {
-        this.replaceChildren();
+        this.textContent = '';
 
         const mount = document.createElement('div');
 

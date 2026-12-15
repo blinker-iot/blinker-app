@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.app.json",
+  "compilerOptions": {
+    "paths": { "src/compat/panel-dnd": ["dist/webview80-stage/dnd/index.js"] }
+  },
+  "files": ["src/main.ts", "src/polyfills.webview80.ts"]
+}

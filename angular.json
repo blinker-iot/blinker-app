@@ -109,6 +109,15 @@
                 }
               ]
             },
+            "webview80": {
+              "polyfills": ["src/polyfills.webview80.ts"],
+              "tsConfig": "tsconfig.webview80.json",
+              "assets": [
+                { "glob": "**/*", "input": "public", "ignore": ["custom-panel-runtime/**"] },
+                { "glob": "**/*", "input": "dist/webview80-stage/template", "output": "device-template" },
+                { "glob": "**/*", "input": "dist/webview80-stage/runtime", "output": "custom-panel-runtime" }
+              ]
+            },
             "ble-priority-test": {
               "fileReplacements": [
                 {
