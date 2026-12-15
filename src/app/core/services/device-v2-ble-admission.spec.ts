@@ -53,7 +53,7 @@ beforeEach(() => { environment.deployment = localCapabilities; });
 afterEach(() => { environment.deployment = originalDeployment; });
 
 describe('production BLE service admission/cancellation boundary', () => {
-  it('ordinary route scopes reuse the same root BLE link while background still retires it', async () => {
+  it('overlapping ordinary route scopes reuse the same root BLE link while background still retires it', async () => {
     const f = fixture();
     vi.spyOn(f.data, 'getDevice').mockReturnValue({ deviceType: 'ble', cloudEnabled: true, gatewayRouted: false } as any);
     const cloud = { acquireStateInterest: vi.fn(async () => undefined), waitUntilReady: vi.fn(async () => undefined) };
@@ -63,10 +63,12 @@ describe('production BLE service admission/cancellation boundary', () => {
     await first.ready; await turn();
     expect(f.connect).toHaveBeenCalledOnce();
     expect(f.service.connectionSnapshot(id)).toBe('ready');
-    first.close(); await first.closed; await turn();
-    expect(f.session.close).not.toHaveBeenCalled();
+    // Establish the successor before releasing the last interest: the current
+    // DeviceUiPort contract intentionally retires an idle ordinary Direct link.
     const second = port.openConnection(id);
     await second.ready; await turn();
+    first.close(); await first.closed; await turn();
+    expect(f.session.close).not.toHaveBeenCalled();
     expect(f.connect).toHaveBeenCalledOnce();
     expect(f.session.synchronize).toHaveBeenCalledOnce();
     f.active.next(false); await second.closed; await turn();

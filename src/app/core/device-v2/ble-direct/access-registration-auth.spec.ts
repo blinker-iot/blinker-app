@@ -54,7 +54,7 @@ async function fixture() {
 }
 describe('cross-product purpose-specific Method 2 confirmation', () => {
   it('matches the Gateway shared canonical JSON-array confirmation fixture without treating its digest as attestation', async () => {
-    const shared = JSON.parse(readFileSync(new URL('./test-fixtures/access-registration-confirmation-v1.json', import.meta.url), 'utf8'));
+    const shared = JSON.parse(readFileSync(resolve(process.cwd(), 'src/app/core/device-v2/ble-direct/test-fixtures/access-registration-confirmation-v1.json'), 'utf8'));
     const gatewayPath = resolve(process.cwd(), '../aily-blinker-services/services/gateway/test-fixtures/access-registration-confirmation-v1.json');
     // Keep App-only checkouts independently testable; when both consumers are
     // present, also prove the public metadata vector is byte-for-byte equal.
