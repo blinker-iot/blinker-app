@@ -2,7 +2,9 @@ import { Routes, RouterStateSnapshot } from '@angular/router';
 import { deploymentGuard } from './core/injectable/deployment.guard';
 import { LayouterGuard } from './device/layouter2/layouter.guard';
 import { asHomeTabId } from './home/home-tab-state';
+import { esp8266LabEnabled } from './tools/esp8266-lab';
 
+declare const BLINKER_ESP8266_LAB: boolean | undefined;
 declare const BLINKER_BC5_SOURCE_DIAGNOSTIC: boolean | undefined;
 
 export const routes: Routes = [
@@ -256,6 +258,11 @@ export const routes: Routes = [
     path: 'tools/esp32-provision',
     loadComponent: () => import('./tools/esp32-provision/esp32-provision.page').then(m => m.Esp32ProvisionPage),
   },
+  ...(typeof BLINKER_ESP8266_LAB !== 'undefined' && BLINKER_ESP8266_LAB === true ? [{
+    path: 'tools/esp8266-provision',
+    canMatch: [esp8266LabEnabled],
+    loadComponent: () => import('./tools/esp8266-provision/esp8266-provision.page').then(m => m.Esp8266ProvisionPage),
+  }] : []),
   {
     path: 'tools/ble-debug',
     loadComponent: () => import('./tools/ble-debug/ble-debug.page').then(m => m.BleDebugPage),

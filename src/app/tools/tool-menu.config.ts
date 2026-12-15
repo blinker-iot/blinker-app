@@ -1,4 +1,5 @@
 import { MenuListItem } from '../core/components/menu-list/menu-list';
+import { esp8266LabEnabled } from './esp8266-lab';
 
 export interface ToolMenuGroup {
   title: string;
@@ -17,6 +18,13 @@ export const TOOL_MENU_GROUPS: readonly ToolMenuGroup[] = [
         description: 'TOOLS.ESP32_PROVISION_DESCRIPTION',
         route: '/tools/esp32-provision',
       },
+      ...(esp8266LabEnabled() ? [{
+        id: 'esp8266-provision',
+        icon: 'fa-wifi',
+        title: 'ESP8266 实验配网',
+        description: '仅用于带配网码的点灯实验固件',
+        route: '/tools/esp8266-provision',
+      }] : []),
       {
         id: 'ble-debug',
         icon: 'fa-signal-stream',
