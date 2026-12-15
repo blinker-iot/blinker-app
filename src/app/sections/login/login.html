@@ -84,10 +84,15 @@
       <div class="social-divider">
         <span>{{'ACCOUNT.OR_LOGIN_WITH' | translate}}</span>
       </div>
+      @if (socialMessage) {
+        <p role="status" aria-live="polite">{{socialMessage}}</p>
+      }
       <div class="social-buttons">
         <button
           type="button"
           class="social-btn github-btn"
+          aria-label="GitHub登录"
+          [disabled]="socialPending"
           (click)="loginWithGithub()"
         >
           <i class="fa-brands fa-github"></i>
@@ -95,6 +100,8 @@
         <button
           type="button"
           class="social-btn wechat-btn"
+          aria-label="微信登录"
+          [disabled]="socialPending"
           (click)="loginWithWechat()"
         >
           <i class="fa-brands fa-weixin"></i>

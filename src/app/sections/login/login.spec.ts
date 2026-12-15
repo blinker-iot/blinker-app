@@ -356,3 +356,27 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 });
+
+
+describe('social login page availability', () => {
+  afterEach(() => { TestBed.resetTestingModule(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
+  it('explains the unconfigured GitHub flow without sending legacy login HTTP', async () => {
+    const f = await render();
+    f.element.querySelector<HTMLButtonElement>('.github-btn')!.click(); await f.settle();
+    expect(f.page.socialMessage).toContain('尚未配置');
+    expect(f.element.querySelector('[role="status"]')?.textContent).toContain('邮箱');
+    f.http.expectNone(API.AUTH.GITHUB_LOGIN);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    f.fixture.destroy(); f.http.verify();
+  });
+  it('explains web WeChat unavailability without starting legacy login or blocking email', async () => {
+    const f = await render();
+    await f.page.loginWithWechat(); await f.settle();
+    expect(f.page.socialMessage).toContain('手机App');
+    expect(f.page.socialPending).toBe(false);
+    expect(f.button.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.WECHAT_LOGIN);
+    f.http.expectNone(API.AUTH.WECHAT_MOBILE_START);
+    f.fixture.destroy(); f.http.verify();
+  });
+});

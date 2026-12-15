@@ -1,3 +1,6 @@
+import { Capacitor } from '@capacitor/core';
+import { Wechat } from 'capacitor-wechat';
+import { wechatAvailability } from './social-login-availability';
 import { parseConsoleLink } from '../../core/services/device-console.service';
 import { isServiceRegion } from '../../configs/service-region.config';
 import { parseShareInvitation } from '../../core/device-v2/sharing/invitation-link';
@@ -64,6 +67,8 @@ export class LoginPage implements OnDestroy {
   private sendingCode = false;
   private destroyed = false;
 
+  socialPending = false;
+  socialMessage = '';
   showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
   PRIVACY_POLICY = CONFIG.PRIVACY_POLICY;
@@ -248,36 +253,48 @@ export class LoginPage implements OnDestroy {
   }
 
   async loginWithGithub() {
-    await this.noticeService.showLoading('login');
-
-    try {
-      if (await this.authService.loginWithGithub()) {
-        await this.userService.getAllInfo();
-        await this.noticeService.hideLoading();
-        this.returnAfterLogin();
-      } else {
-        await this.noticeService.hideLoading();
-      }
-    } catch (error) {
-      await this.noticeService.hideLoading();
-      this.noticeService.showToast('loginFailed');
-    }
+    // The current Gateway has no GitHub OAuth authorization/callback contract.
+    // Do not send the legacy token-producing GET or imply a configured provider.
+    this.socialMessage = 'GitHub登录尚未配置，请使用邮箱验证码登录。';
+    this.cd.markForCheck();
   }
 
   async loginWithWechat() {
-    await this.noticeService.showLoading('login');
-
+    if (!this.canPresent || this.socialPending) return;
+    this.socialPending = true;
+    this.socialMessage = '';
+    let loadingStarted = false;
     try {
-      if (await this.authService.loginWithWechat()) {
-        await this.userService.getAllInfo();
-        await this.noticeService.hideLoading();
-        this.returnAfterLogin();
-      } else {
-        await this.noticeService.hideLoading();
+      const unavailable = await wechatAvailability({
+        native: Capacitor.isNativePlatform(),
+        platform: Capacitor.getPlatform(),
+        pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
+        installed: () => Wechat.isInstalled(),
+      });
+      if (!this.canPresent) return;
+      if (unavailable) {
+        this.socialMessage = unavailable;
+        return;
       }
-    } catch (error) {
-      await this.noticeService.hideLoading();
-      this.noticeService.showToast('loginFailed');
+      loadingStarted = true;
+      await this.noticeService.showLoading('login');
+      if (!this.canPresent) return;
+      const success = await this.authService.loginWithWechat();
+      if (!this.canPresent) return;
+      if (success) {
+        await this.userService.getAllInfo();
+        if (this.canPresent) this.returnAfterLogin();
+      } else {
+        this.socialMessage = this.authService.wechatNeedsBinding
+          ? '微信尚未绑定邮箱，请使用邮箱验证码登录以完成绑定。'
+          : '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
+      }
+    } catch {
+      if (this.canPresent) this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
+    } finally {
+      if (loadingStarted) await this.noticeService.hideLoading();
+      this.socialPending = false;
+      if (!this.destroyed) this.cd.markForCheck();
     }
   }
 }
