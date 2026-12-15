@@ -8,10 +8,6 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
   setItem: vi.fn(async (key: string, value: string) => { values.set(key, value); }),
   removeItem: vi.fn(async (key: string) => { values.delete(key); }),
 } }));
-vi.mock('../../injectable/server.interceptor', async () => {
-  const { HttpContextToken } = await import('@angular/common/http');
-  return { GATEWAY_NO_AUTH_REPLAY: new HttpContextToken(() => false) };
-});
 import { API, isGatewayUrl } from '../../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../../injectable/server.interceptor';
 import { HttpAccessRegistrationApi } from './access-registration-api';

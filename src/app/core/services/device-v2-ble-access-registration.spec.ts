@@ -11,18 +11,14 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
   setItem: vi.fn(async (key: string, value: string) => { secureValues.set(key, value); }),
   removeItem: vi.fn(async (key: string) => { secureValues.delete(key); }),
 } }));
-vi.mock('../device-v2/ble-direct/transport', async original => {
-  const actual = await original<typeof import('../device-v2/ble-direct/transport')>();
-  return Object.assign({}, actual, { discoverBlinkerDevices: vi.fn() });
-});
-vi.mock('../injectable/server.interceptor', async () => {
-  const { HttpContextToken } = await import('@angular/common/http');
-  return { GATEWAY_NO_AUTH_REPLAY: new HttpContextToken(() => false) };
-});
+import { bleScanner } from '../bluetooth/scan';
+import { BleClient } from '@capacitor-community/bluetooth-le';
+import { BLINKER_BLE_SERVICE_UUID } from '../device-v2/ble-direct/wire';
+const scanResults = vi.fn<() => Promise<BleDirectTarget[]>>();
 import { API } from '../../configs/api.config';
 import { environment } from 'src/environments/environment';
 import { localCapabilities } from 'src/environments/deployment';
-import { BleApplicationMode, BleDirectClient, BleDirectCrypto, base64UrlEncode, discoverBlinkerDevices,
+import { BleApplicationMode, BleDirectClient, BleDirectCrypto, base64UrlEncode,
   CapacitorBleControllerCredentialStore, BleControllerCredential, BleDirectTarget } from '../device-v2/ble-direct';
 import { HttpAccessRegistrationApi } from '../device-v2/ble-direct/access-registration-api';
 import { SecureAccessRegistrationCheckpoints } from '../device-v2/ble-direct/access-registration-checkpoints';
@@ -41,7 +37,7 @@ const targetId = 'ble_AAECAwQFBgcICQoLDA0ODw';
 const bytes = (size: number, byte: number) => new Uint8Array(size).fill(byte);
 const b64 = (size: number, byte: number) => base64UrlEncode(bytes(size, byte));
 const target = (): BleDirectTarget => ({ device: { deviceId: 'synthetic-radio-handle' },
-  profile: { mode: BleApplicationMode.Direct, wireVersion: 3, modeLocator: bytes(4, 7) } as any });
+  profile: { mode: BleApplicationMode.Direct, wireVersion: 3, capabilities: 0x51, modeLocator: bytes(8, 7) } as any });
 const credential = (id = sourceId): BleControllerCredential => ({ source: 'wifiprov', state: 'active', logicalDeviceId: id,
   deviceInstanceId: bytes(16, 1), accessEpoch: 1, controllerId: bytes(16, 2), controllerSecret: bytes(32, 3),
   credentialVersion: 1, permissions: 15, cloudContext: { credentialVersion: 1, locator: b64(16, 8) },
@@ -53,7 +49,17 @@ const turn = async () => { for (let i = 0; i < 12; i++) await Promise.resolve();
 describe('original BleService preserving-root registration assembly', () => {
   const originalDeployment = environment.deployment;
   const services: DeviceV2BleService[] = [];
-  beforeEach(() => { environment.deployment = localCapabilities; secureValues.clear(); vi.clearAllMocks(); });
+  beforeEach(() => { environment.deployment = localCapabilities; secureValues.clear(); vi.clearAllMocks();
+    vi.spyOn(BleClient, 'initialize').mockResolvedValue();
+    vi.spyOn(bleScanner, 'run').mockImplementation(async (_services, _timeout, signal, receive) => {
+      signal?.throwIfAborted();
+      for (const item of await scanResults()) {
+        const wire = Uint8Array.of(1, item.profile.mode, item.profile.wireVersion,
+          item.profile.capabilities & 255, item.profile.capabilities >>> 8, ...item.profile.modeLocator);
+        receive({ device: item.device, serviceData: { [BLINKER_BLE_SERVICE_UUID]: new DataView(wire.buffer) } }, () => undefined);
+      }
+    });
+  });
   afterEach(() => { for (const service of services.splice(0)) service.ngOnDestroy();
     vi.restoreAllMocks(); vi.unstubAllGlobals(); secureValues.clear(); environment.deployment = originalDeployment; });
 
@@ -85,7 +91,7 @@ describe('original BleService preserving-root registration assembly', () => {
       subscribeClosed(fn: () => void) { closed.add(fn); return () => closed.delete(fn); } };
     const authenticate = vi.spyOn(BleDirectClient.prototype, 'authenticateAccessRegistration').mockResolvedValue({
       session: session as any, confirmationDigest: b64(32, 9) });
-    const observed = target(); vi.mocked(discoverBlinkerDevices).mockResolvedValue([observed]);
+    const observed = target(); vi.mocked(scanResults).mockResolvedValue([observed]);
     return { service, data, visibility, store, scope, prepare, commit, read, cancel, authenticate, session, observed,
       checkpoints: new SecureAccessRegistrationCheckpoints(() => scope), prepared: () => prepared };
   }
@@ -97,7 +103,7 @@ describe('original BleService preserving-root registration assembly', () => {
     const sources = await h.service.accessRegistrationSources();
     expect(sources).toEqual([{ logicalDeviceId: sourceId, displayName: 'Existing Cloud card' }]);
     expect(JSON.stringify(sources)).not.toContain('controller');
-    expect(h.prepare).not.toHaveBeenCalled(); expect(discoverBlinkerDevices).not.toHaveBeenCalled();
+    expect(h.prepare).not.toHaveBeenCalled(); expect(scanResults).not.toHaveBeenCalled();
   });
 
   it('requires explicit selection, then performs one fresh proof without requiring a presence key or copying scope', async () => {
@@ -107,7 +113,7 @@ describe('original BleService preserving-root registration assembly', () => {
     const result = await h.service.beginAccessRegistration(sourceId, 'New BLE card', abort.signal, candidates[0]);
     expect(result.intent.targetLogicalDeviceId).toBe(targetId); expect(result.localReferencePending).toBe(false);
     expect(h.prepare).toHaveBeenCalledOnce(); expect(h.commit).toHaveBeenCalledOnce(); expect(h.authenticate).toHaveBeenCalledOnce();
-    expect(h.authenticate.mock.calls[0][1]).toBe(h.observed); expect(h.session.close).toHaveBeenCalledOnce();
+    expect(h.authenticate.mock.calls[0][1]).toEqual(h.observed); expect(h.session.close).toHaveBeenCalledOnce();
     const original = await h.store.load(sourceId), added = await h.store.load(targetId);
     expect(original?.rootCredentialRef).toBe(added?.rootCredentialRef); expect(added?.source).toBe('access-registration');
     expect(added?.presenceKeys).toBeUndefined(); expect(added?.cloudContext).toBeUndefined();
@@ -127,7 +133,7 @@ describe('original BleService preserving-root registration assembly', () => {
     const h = await harness();
     await expect(h.service.beginAccessRegistration(sourceId, 'New BLE card', new AbortController().signal))
       .rejects.toThrow('PRESENCE_CREDENTIAL_NOT_FOUND');
-    expect(h.prepare).not.toHaveBeenCalled(); expect(discoverBlinkerDevices).not.toHaveBeenCalled();
+    expect(h.prepare).not.toHaveBeenCalled(); expect(scanResults).not.toHaveBeenCalled();
   });
 
   it('rejects a cached selection after its original page discovery owner was cancelled', async () => {
@@ -146,11 +152,11 @@ describe('original BleService preserving-root registration assembly', () => {
     const [pending] = await h.service.accessRegistrationCheckpoints(); expect(pending.phase).toBe('unknown');
     await expect(h.service.beginAccessRegistration(sourceId, 'Another name', signal, selected)).rejects.toThrow('RECOVERY_REQUIRED');
     expect(h.prepare).toHaveBeenCalledOnce();
-    const scans = vi.mocked(discoverBlinkerDevices).mock.calls.length;
+    const scans = vi.mocked(scanResults).mock.calls.length;
     const recovered = await h.service.recoverAccessRegistration(pending.request.requestId, signal);
     expect(recovered.intent.state).toBe('committed'); expect(h.read).toHaveBeenCalledOnce();
     expect(h.authenticate).toHaveBeenCalledOnce(); expect(h.commit).toHaveBeenCalledOnce();
-    expect(discoverBlinkerDevices).toHaveBeenCalledTimes(scans);
+    expect(scanResults).toHaveBeenCalledTimes(scans);
     await h.service.clearAccessRegistration(pending.request.requestId, signal);
     expect(await h.service.accessRegistrationCheckpoints()).toEqual([]);
   });
@@ -182,7 +188,9 @@ describe('original BleService preserving-root registration assembly', () => {
     const h = await harness(), controller = new AbortController(), key = bytes(16, 7);
     const digest = await new BleDirectCrypto().sha256(key);
     const source = credential(); source.presenceKeys = [{ state: 'current', accessEpoch: 1, version: 1, key: key.slice() }];
-    await h.store.save(source); (h.observed.profile as any).wireVersion = 2;
+    await h.store.save(source);
+    // A genuine legacy Direct advertisement: v2 has no authorized-presence locator.
+    Object.assign(h.observed.profile, { wireVersion: 2, capabilities: 0x11, modeLocator: new Uint8Array(8) });
     const bundle = (confirmed = false) => ({ logicalDeviceId: sourceId, replayed: true, previous: null,
       current: { accessEpoch: 1, version: 1, key: key.slice(), keyDigest: digest.slice(), deviceConfirmed: confirmed } });
     let confirmed = false;
@@ -362,7 +370,7 @@ describe('original BleService preserving-root registration assembly', () => {
     expect(load).toHaveBeenCalledOnce();
     expect(h.presenceRead.mock.calls.map(([id]) => id)).toEqual([h.bleSource]);
     expect(h.exact).not.toHaveBeenCalled(); expect(h.legacy).not.toHaveBeenCalled(); expect(cas).not.toHaveBeenCalled();
-    expect(discoverBlinkerDevices).not.toHaveBeenCalled();
+    expect(scanResults).not.toHaveBeenCalled();
   });
 
   it('refuses to diagnose without the original armed checkpoint', async () => {
@@ -381,7 +389,7 @@ describe('original BleService preserving-root registration assembly', () => {
     expect(await h.store.load(h.cloudTarget)).toBeUndefined();
     expect(await h.store.readBc5PresenceAlias(h.cloudTarget)).toMatchObject({ sourceLogicalDeviceId: h.bleSource });
     expect(h.prepare).not.toHaveBeenCalled(); expect(h.authenticate).not.toHaveBeenCalled();
-    expect(discoverBlinkerDevices).not.toHaveBeenCalled();
+    expect(scanResults).not.toHaveBeenCalled();
   });
 
   it('does not apply a late alias when the foreground operation is cancelled', async () => {
