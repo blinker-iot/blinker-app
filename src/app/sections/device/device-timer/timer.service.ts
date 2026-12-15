@@ -246,7 +246,7 @@ export class TimerService implements OnDestroy {
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
   async refresh(readback = false, deadline = performance.now() + OPERATION_BUDGET_MS): Promise<void> {
-    if (this.busy || !this.foreground) return;
+    if (this.busy || this.readbackBusy || !this.foreground) return;
     if (!this.controller) { if (this.id) await this.open(this.id, this.view); return; }
     const controller = this.controller, started = performance.now(), operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
@@ -417,7 +417,15 @@ export class TimerService implements OnDestroy {
       if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); return; }
       parent.signal.addEventListener('abort', onAbort, { once: true });
       timer = setTimeout(() => { reject(new Error(code)); child.abort(); }, Math.max(0, deadline - performance.now()));
-      try { child.signal.throwIfAborted(); run(child.signal).then(resolve, reject); } catch (error) { reject(error); }
+      try {
+        child.signal.throwIfAborted();
+        run(child.signal).then(value => {
+          // A settled Promise may run before an overdue timer callback when
+          // the event loop was busy. Completion still owns the original budget.
+          if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); }
+          else resolve(value);
+        }, reject);
+      } catch (error) { reject(error); }
     });
     return result.finally(() => { clearTimeout(timer); parent.signal.removeEventListener('abort', onAbort); });
   }

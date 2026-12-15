@@ -276,7 +276,7 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
     } finally { page.ngOnDestroy(); }
   });
-  it('feedback: a late readback error cannot overwrite a newer manual operation', async () => {
+  it('row13: ignores repeated refresh during readback without duplicate queries or TASK_BUSY', async () => {
     const f = fixture(), page = f.page(); await page.open(id);
     const execute = f.execute.getMockImplementation()!; let rejectOld!: (e: Error) => void;
     f.execute.mockImplementation((device, request, signal, onDispatch) => request.operation === 'create'
@@ -284,12 +284,59 @@ describe('V2 task page lifecycle and original intent', () => {
     try {
       await page.write({ operation: 'create', expectedRevision: 0, definition });
       await vi.waitFor(() => expect(rejectOld).toBeTypeOf('function'));
-      await page.refresh(); // Actual client's per-device slot rejects this newer read as busy.
-      const error = page.error; expect(error).toContain('繁忙');
+      const calls = f.execute.mock.calls.length;
+      await page.refresh();
+      expect(f.execute).toHaveBeenCalledTimes(calls);
+      expect(page.error).toBe(''); expect(page.readbackBusy).toBe(true);
       rejectOld(new Error('TASK_DEVICE_OFFLINE'));
-      await new Promise(resolve => setTimeout(resolve, 0));
-      expect(page.error).toBe(error); expect(page.readbackBusy).toBe(false); expect(page.busy).toBe(false);
+      await vi.waitFor(() => expect(page.readbackBusy).toBe(false));
+      expect(page.error).toContain('回读失败'); expect(page.readbackCode).toBe('TASK_DEVICE_OFFLINE');
+      expect(page.busy).toBe(false);
+      f.execute.mockImplementation(execute); await page.refresh();
+      expect(page.ready).toBe(true); expect(page.records).toHaveLength(1);
+      expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
     } finally { page.ngOnDestroy(); }
+  });
+  it.each([2999, 3000, 3001])('row13: checks the original deadline when the real snapshot completes after %i ms', async elapsed => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    const execute = f.execute.getMockImplementation()!; let now = 1000, observed!: AbortSignal;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      f.execute.mockClear();
+      f.execute.mockImplementation(async (device, request, signal, dispatch) => {
+        observed = signal; const result = await execute(device, request, signal, dispatch);
+        now = 1000 + elapsed; return result;
+      });
+      // Advance only the clock: a busy event loop may settle a Promise before
+      // its overdue timeout callback runs. The response must still meet the budget.
+      await page.refresh();
+      expect(page.ready).toBe(elapsed < 3000);
+      expect(page.canWrite).toBe(elapsed < 3000);
+      expect(observed.aborted).toBe(elapsed >= 3000);
+      expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['catalog']);
+      expect(page.error).toBe(elapsed < 3000 ? '' : '3 秒内未收到完整任务列表，请手动查询。');
+      expect(f.storage.size).toBe(0);
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it.each([2999, 3000, 3001])('row13: rejects late submission publication at %i ms without replaying a verified write', async elapsed => {
+    const f = fixture(), page = f.page(); await page.open(id);
+    const execute = f.execute.getMockImplementation()!; let now = 1000, observed!: AbortSignal;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      f.execute.mockClear();
+      f.execute.mockImplementation(async (device, request, signal, dispatch) => {
+        observed = signal; const result = await execute(device, request, signal, dispatch);
+        now = 1000 + elapsed; return result;
+      });
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition }, false)).toBe(elapsed < 3000);
+      expect(page.notice).toBe(elapsed < 3000 ? '下发成功' : '');
+      expect(observed.aborted).toBe(elapsed >= 3000);
+      expect(f.execute.mock.calls.map(([, r]) => r.operation)).toEqual(['create']);
+      // The real client already verified and settled this exact write. A late
+      // UI completion cannot manufacture a fresh intent or resend it.
+      expect(f.storage.size).toBe(0); expect(page.pending).toBeUndefined();
+      expect(page.canWrite).toBe(false);
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
   });
   it('feedback: a submission without confirmation stops at three seconds, retains intent and ignores a late result', async () => {
     vi.useFakeTimers(); const f = fixture(), page = f.page();
