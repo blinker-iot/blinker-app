@@ -437,9 +437,9 @@ describe('DeviceV2Page UI port lifecycle', () => {
   it('does not clear a layout-fetch failure just because another State arrives', async () => {
     const layouts = { get: vi.fn().mockRejectedValue(Error('LAYOUT_FETCH_FAILED')), saveCandidate: vi.fn() };
     const { page, state } = harness(snapshot(), layouts);
-    await vi.waitFor(() => expect(page.error).toBe('LAYOUT_FETCH_FAILED'));
+    await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
     state.next(snapshot(true));
-    expect(page.error).toBe('LAYOUT_FETCH_FAILED');
+    expect(page.error).toBe('页面布局同步失败');
     page.ngOnDestroy();
   });
   it.each([false, true])('recovers a corrupt schema preview without clearing unrelated errors (%s)', async unrelated => {
@@ -447,7 +447,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
     await vi.waitFor(() => expect((page as any).storedLayout).toBeDefined());
     const valid = snapshot();
     state.next({ ...valid, endpoints: valid.endpoints.map(f => f.id === 1 ? { ...f, key: 'corrupt' } : f) });
-    expect(page.error).toContain('incompatible');
+    expect(page.error).toBe('页面布局生成失败');
     if (unrelated) page.error = 'UNRELATED_FAILURE';
     state.next(valid);
     expect(page.layout?.widgets.some(w => w.endpointKey === 'power')).toBe(true);
@@ -750,13 +750,78 @@ describe('DeviceV2Page UI port lifecycle', () => {
     page.device = { ...device(), deviceName: logicalDeviceId.replace(/1/g, '2') };
 
     page.ngOnChanges(changed('device'));
-    await vi.waitFor(() => expect(page.error).toContain('connection lost'));
+    await vi.waitFor(() => expect(page.error).toBe('设备同步失败'));
     port.connectionState.next('ready');
 
     await vi.waitFor(() => {
       expect(port.connect).toHaveBeenCalledTimes(3);
       expect(page.error).toBe('');
     });
+  });
+
+  it('keeps cached controls visible and read-only, refreshes once and hands off to fresh state', async () => {
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const { page, state, port } = harness(cached, undefined, undefined, false, {
+      get: vi.fn().mockRejectedValue(new Error('HTTP_503 /private-path')),
+    });
+    const read = vi.fn().mockResolvedValue(cached);
+    Object.assign(port, { readStoredSnapshot: read });
+    page.viewActive = true;
+    try {
+      await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
+      expect(read).toHaveBeenCalledOnce();
+      expect(page.showingSavedPanel).toBe(true);
+      expect(page.panelCards.length).toBeGreaterThan(0);
+      expect(page.panelCards.every(c => !c.controlAvailable)).toBe(true);
+      expect(page.offlineHint).not.toMatch(/HTTP|private-path/);
+      await page.send(cached.endpoints[0], true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      state.next(snapshot(true));
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      expect(page.showingSavedPanel).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('offers retry after four seconds without cancelling a healthy route or replaying commands', async () => {
+    vi.useFakeTimers();
+    const { page, state, port } = harness(snapshot(), undefined, undefined, false);
+    try {
+      state.next({ manifestAccepted: false, manifestFingerprint: null, manifestRevision: null,
+        stateFresh: false, stateRevision: null, endpoints: [] });
+      port.connect.mockImplementationOnce(() => new Promise<void>(() => undefined));
+      page.viewActive = true;
+      expect(page.waitingForCapabilities).toBe(true);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.waitingForCapabilities).toBe(false);
+      page.retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(port.connect).toHaveBeenCalledTimes(2);
+      expect(port.connect.mock.calls[0][1].aborted).toBe(true);
+      state.next(snapshot());
+      expect(page.canControl).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('drops cached panels, pending layout results and events on access loss', async () => {
+    let complete!: (record: unknown) => void;
+    const { page, state, port, events } = harness(snapshot(), { get: () => new Promise(resolve => { complete = resolve; }) });
+    const field = snapshot().endpoints[0];
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      state.next({ accessInvalidated: true, manifestAccepted: false, manifestFingerprint: null,
+        manifestRevision: null, stateFresh: false, stateRevision: null, endpoints: [] });
+      complete(null);
+      events.next({ logicalDeviceId, values: { secret: 1 } });
+      await page.send(field, true);
+      expect(page.layout).toBeUndefined();
+      expect(page.lastEvent).toBeUndefined();
+      expect(page.panelCards).toEqual([]);
+      expect(page.canControl).toBe(false);
+      expect(page.canEdit).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
   });
 
   it('detaches page subscriptions without stopping the shared account connection', () => {

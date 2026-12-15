@@ -197,6 +197,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private panelLayoutReady = false;
   private layoutError = '';
   private storedCapabilitiesLoading = false;
+  private storedReadEpoch = 0;
+  private waitingTimer?: ReturnType<typeof setTimeout>;
+  private slowConnection = false;
   private consoleRevision?: number;
   private consoleConflict = false;
   private consoleSession?: number;
@@ -288,12 +291,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get customMode(): boolean { return readDevicePanelMode(this.device) === 'custom'; }
 
   get customPanel() {
+    if (this.snapshot.accessInvalidated) return undefined;
     const panel = this.device.config.customPanel;
 
     return this.customMode && panel?.html.trim() ? panel : undefined;
   }
 
-  get canEdit(): boolean { return canEditConsole(this.device); }
+  get canEdit(): boolean { return !this.snapshot.accessInvalidated && canEditConsole(this.device); }
   get readOnly(): boolean { return this.device.config.isShared === true && this.device.data.canCommand !== true; }
 
   private allowedEndpoint(field: DeviceUiEndpoint): boolean {
@@ -385,9 +389,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private get connectionStateLabel(): string {
+    if (this.snapshot.accessInvalidated) return '暂时无法访问';
     if (this.connectionReady) {
       return { ble: '蓝牙已连接', lan: '局域网已连接', cloud: '云端已连接' }[this.activeTransport];
     }
+    if (this.slowConnection) return '尚未连接';
     if (this.syncing) return '正在连接并同步';
     if (this.accountState === 'retrying') return '正在重连';
     if (this.accountState === 'connecting') return '正在连接';
@@ -410,13 +416,36 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     // Both signals are scoped to the selected carrier by DeviceUiPort. Its
     // fresh snapshot already fences offline/lost cloud presence and stale
     // manifests. Inventory presence is only a hint, not LAN readiness or ACL.
-    return this.accountState === 'ready' && this.snapshot.manifestAccepted && this.snapshot.stateFresh && this.synchronized
+    return !this.snapshot.fromCache && !this.snapshot.accessInvalidated
+      && this.accountState === 'ready' && this.snapshot.manifestAccepted && this.snapshot.stateFresh && this.synchronized
       && this.connection?.signal.aborted === false && this.pageVisible && this.appActive;
   }
 
   get waitingForCapabilities(): boolean {
-    return this.storedCapabilitiesLoading || (!this.snapshot.manifestAccepted
-      && (this.accountState === 'connecting' || this.accountState === 'retrying'));
+    return !this.snapshot.manifestAccepted && !this.snapshot.accessInvalidated && !this.slowConnection
+      && !this.error && (this.storedCapabilitiesLoading || !!this.syncing);
+  }
+
+  get showingSavedPanel(): boolean {
+    return !this.snapshot.accessInvalidated && !!(this.layout || this.customPanel)
+      && !this.connectionReady && (!this.telemetryActive || !!this.snapshot.fromCache);
+  }
+
+  get refreshingPanel(): boolean {
+    return !!this.syncing && !this.slowConnection && !this.error;
+  }
+
+  get offlineHint(): string {
+    if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
+    if (this.error && !['设备同步失败', '已保存的设备能力读取失败', '页面布局同步失败'].includes(this.error)) return this.error;
+    if (this.showingSavedPanel) return '可以查看已有面板，连接恢复后再操作。';
+    if (this.activeTransport === 'ble') return '请确认蓝牙已打开，并将手机靠近设备。';
+    return '请检查设备电源和网络，连接后会自动加载面板。';
+  }
+
+  private stopWaitingTimer(): void {
+    if (this.waitingTimer !== undefined) clearTimeout(this.waitingTimer);
+    this.waitingTimer = undefined;
   }
 
   value(field: DeviceUiEndpoint): DeviceUiValue | undefined {
@@ -516,6 +545,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   retry(): void {
+    if (this.snapshot.accessInvalidated || this.refreshingPanel) return;
+    // Retire only the pending observation. Never retry a command or tear down
+    // an established route merely because a replacement is slow.
+    this.syncAbort?.abort();
+    this.syncAbort = undefined;
+    this.syncing = undefined;
+    this.storedReadEpoch++;
+    this.storedCapabilitiesLoading = false;
     this.consoleConflict = false;
     if (cloudConsole(this.device)) { this.consoleRevision = undefined; this.consoleSession = undefined; }
     this.layoutLoadKey = '';
@@ -608,6 +645,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.panelLayoutReady = false;
     this.panelEditSession = undefined;
     this.storedCapabilitiesLoading = false;
+    this.storedReadEpoch++;
     this.layoutError = '';
     this.layoutLoadKey = '';
     this.layoutEpoch += 1;
@@ -687,6 +725,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
       this.deviceSubscriptions.add(this.deviceUi.watchEvents(nextId).subscribe(
         event => {
+          if (this.snapshot.accessInvalidated) return;
           this.lastEvent = event;
 
           // Every event is an occurrence of its own, so each one is kept.
@@ -708,6 +747,33 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private applySnapshot(snapshot: DeviceUiSnapshot): void {
+    if (snapshot.accessInvalidated) {
+      // Revocation is different from losing a connection. Purge stale content,
+      // including custom HTML, editor drafts and in-flight layout requests.
+      this.snapshot = snapshot;
+      this.cancelSynchronization();
+      this.cancelBleReconnect();
+      this.releaseTelemetry();
+      this.layoutEpoch++;
+      this.layoutLoadKey = '';
+      this.layout = this.storedLayout = this.layoutStale = undefined;
+      this.panelLayoutReady = false;
+      this.consoleRevision = this.consoleSession = undefined;
+      this.consoleDevice = undefined;
+      this.endpointsByKey.clear();
+      this.drafts.clear();
+      this.fieldErrors.clear();
+      this.lastEvent = undefined;
+      this.error = this.layoutError = this.telemetryError = '';
+      if (this.panelEditSession) {
+        this.panelEditSession = undefined;
+        this.panelEditChanged.emit();
+      }
+      this.requestRender();
+      return;
+    }
+    if (this.snapshot.accessInvalidated && !snapshot.manifestAccepted) return;
+    if (snapshot.fromCache && this.snapshot.stateFresh && this.snapshot.manifestAccepted) return;
     if (this.snapshot.stateFresh && !snapshot.stateFresh) this.holdEpoch += 1;
     if (this.snapshot.manifestFingerprint !== snapshot.manifestFingerprint) {
       this.retireCommands();
@@ -814,7 +880,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private async refreshConsole(): Promise<void> {
-    if (this.destroyed || !this.pageVisible || !this.appActive || !cloudConsole(this.device) || this.consoleRefreshing || this.consoleConflict) return;
+    if (this.destroyed || this.snapshot.accessInvalidated || !this.pageVisible || !this.appActive || !cloudConsole(this.device) || this.consoleRefreshing || this.consoleConflict) return;
 
     const id = this.logicalDeviceId;
 
@@ -828,7 +894,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     try {
       const source = await this.consoles.get(id);
 
-      if (this.destroyed || session !== this.host.sessionVersion || id !== this.logicalDeviceId || this.device !== device) return;
+      if (this.destroyed || this.snapshot.accessInvalidated || session !== this.host.sessionVersion || id !== this.logicalDeviceId || this.device !== device) return;
 
       installConsole(this.device, source);
       this.consoleSession = session; this.consoleDevice = device;
@@ -839,7 +905,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         this.applyStoredLayout(consoleLayout(source) ?? undefined, this.snapshot);
       }
     } catch (error) {
-      if (session !== this.host.sessionVersion || id !== this.logicalDeviceId) return;
+      if (this.destroyed || this.snapshot.accessInvalidated || this.device !== device || session !== this.host.sessionVersion || id !== this.logicalDeviceId) return;
 
       if (this.device.config.isShared) {
         this.device.data.canCommand = false;
@@ -960,7 +1026,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private telemetryConfiguration(): { endpointKeys: string[]; intervalMs: number } | undefined {
-    if (!this.logicalDeviceId || !this.snapshot.manifestAccepted || (!this.layout && !this.customPanel)) return undefined;
+    if (!this.logicalDeviceId || this.snapshot.fromCache || !this.snapshot.manifestAccepted || (!this.layout && !this.customPanel)) return undefined;
 
     const fields = new Map<string, DeviceUiEndpoint>();
 
@@ -1051,11 +1117,12 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private async loadStoredCapabilities(logicalDeviceId: string): Promise<void> {
-    if (this.storedCapabilitiesLoading || this.snapshot.manifestAccepted
+    if (this.storedCapabilitiesLoading || (this.snapshot.manifestAccepted && !this.snapshot.fromCache)
       || !cloudConsole(this.device) || this.device.config.isShared) return;
 
     const session = this.host.sessionVersion;
 
+    const readEpoch = ++this.storedReadEpoch;
     this.storedCapabilitiesLoading = true;
 
     this.requestRender();
@@ -1063,15 +1130,15 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     try {
       const snapshot = await this.deviceUi.readStoredSnapshot(logicalDeviceId);
 
-      if (this.destroyed || session !== this.host.sessionVersion || logicalDeviceId !== this.logicalDeviceId) return;
+      if (readEpoch !== this.storedReadEpoch || this.destroyed || session !== this.host.sessionVersion || logicalDeviceId !== this.logicalDeviceId) return;
       if (snapshot && !this.snapshot.manifestAccepted) this.applySnapshot(snapshot);
     } catch (error) {
-      if (!this.destroyed && session === this.host.sessionVersion && logicalDeviceId === this.logicalDeviceId
+      if (readEpoch === this.storedReadEpoch && !this.destroyed && session === this.host.sessionVersion && logicalDeviceId === this.logicalDeviceId
         && !this.snapshot.manifestAccepted) {
         this.error = this.messageOf(error, '已保存的设备能力读取失败');
       }
     } finally {
-      if (!this.destroyed && logicalDeviceId === this.logicalDeviceId) {
+      if (!this.destroyed && readEpoch === this.storedReadEpoch && logicalDeviceId === this.logicalDeviceId) {
         this.storedCapabilitiesLoading = false;
 
         this.requestRender();
@@ -1082,12 +1149,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private synchronize(): Promise<void> {
     const logicalDeviceId = this.logicalDeviceId;
 
-    if (!logicalDeviceId || this.destroyed || !this.pageVisible || !this.appActive) {
+    if (!logicalDeviceId || this.snapshot.accessInvalidated || this.destroyed || !this.pageVisible || !this.appActive) {
       return Promise.resolve();
     }
 
     if (this.syncing) return this.syncing;
 
+    this.stopWaitingTimer();
+    this.slowConnection = false;
+    this.waitingTimer = setTimeout(() => {
+      this.waitingTimer = undefined;
+      if (!this.connectionReady && (this.syncing || this.storedCapabilitiesLoading)) {
+        this.slowConnection = true;
+        this.requestRender();
+      }
+    }, 4000);
     void this.loadStoredCapabilities(logicalDeviceId);
 
     // Refresh through the existing connection group. The ready scope owns
@@ -1121,6 +1197,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         if (previous && previous !== connection) this.retireCommands();
         this.connection = connection;
         this.synchronized = true;
+        this.slowConnection = false;
 
         previous?.close();
       })
@@ -1154,6 +1231,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private cancelSynchronization(): void {
+    this.stopWaitingTimer();
+    this.slowConnection = false;
+    this.storedReadEpoch++;
+    this.storedCapabilitiesLoading = false;
     this.synchronized = false;
     this.retireCommands();
     this.history?.reset();
@@ -1367,14 +1448,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private messageOf(error: unknown, fallback: string): string {
-    const code = this.errorCode(error);
+    const message = error instanceof Error ? error.message : '';
+    const code = this.errorCode(error) || message;
 
     if (code === 'DEVICE_V2_READY_TIMEOUT') return '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
     if (code === 'DEVICE_V2_READY_RETIRED') return '连接已变化，请重新连接设备';
     if (code === 'DEVICE_V2_READY_CANCELLED') return '';
     if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return '操作结果尚未确认，请先检查设备状态，勿重复操作';
 
-    const message = error instanceof Error ? error.message : '';
     if (message === 'DEVICE_UI_COMMAND_PENDING') return '该控件的上一笔操作尚未结束，请等待结果';
     if (message === 'DEVICE_UI_COMMAND_CAPACITY') return '当前操作较多，请稍后手动重试';
     if (message === 'DIRECT_TELEMETRY_NOT_SUPPORTED') return '此设备固件暂不支持本地实时数据';
@@ -1385,7 +1466,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     if (message === 'BLE_DIRECT_CREDENTIAL_NOT_FOUND') return '本机没有该设备的蓝牙授权';
 
-    return message || fallback;
+    if (/AUTHENTICATION_REQUIRED|SESSION_EXPIRED|UNAUTHORIZED/.test(code)) return '登录已过期，请重新登录。';
+    if (/ACCESS_DENIED|FORBIDDEN|PERMISSION_DENIED/.test(code)) return '当前账号没有所需权限，请联系设备所有者。';
+    if (/BLE.*(DISABLED|POWERED_OFF)/.test(code)) return '请打开手机蓝牙后重试。';
+    // Keep protocol and network diagnostics out of normal UI copy.
+    return fallback;
   }
 
   private errorCode(error: unknown): string {

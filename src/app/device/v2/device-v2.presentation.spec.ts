@@ -81,6 +81,21 @@ describe('Default device control presentation preserves layout and telemetry own
     expect(f.saved).toEqual(f.before);
   });
 
+  it('shows a single reconnect action next to the offline panel, never raw transport errors', async () => {
+    const f = await render(false);
+    f.page.error = (f.page as any).messageOf(new Error('MQTT_ERROR HTTP 503 /device/private'), '设备同步失败');
+    f.page.telemetryError = '实时来源暂不可用';
+    f.fixture.detectChanges();
+    expect(f.element.querySelectorAll('.notice').length).toBe(1);
+    expect(f.element.querySelector('.notice[role="status"]')?.textContent).toContain('连接恢复后再操作');
+    expect(f.element.textContent).not.toMatch(/MQTT_ERROR|503|private|实时来源暂不可用/);
+    const retry = vi.spyOn(f.page, 'retry').mockImplementation(() => undefined);
+    f.element.querySelector<HTMLButtonElement>('.connection-note button')!.click();
+    expect(retry).toHaveBeenCalledOnce();
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+    expect(f.saved).toEqual(f.before);
+  });
+
   it('retains read-only gating and keeps degraded/error feedback outside the collapsed curves', async () => {
     const f = await render(true, true, true);
     const panel = f.fixture.debugElement.query(By.directive(PageLayoutPanelComponent)).componentInstance;

@@ -106,7 +106,7 @@ ion-content {
 }
 
 .client-timing {
-  display: block;
+  display: none;
   flex-shrink: 0;
   margin: 0 0 8px;
   color: var(--blinker-text-secondary);
@@ -116,7 +116,35 @@ ion-content {
   &:empty { display: none; }
 }
 
-.custom-panel-view > .client-timing { margin: 0 16px 8px; }
+.connection-note {
+  flex-wrap: nowrap;
+  gap: 10px;
+  padding: 10px 12px;
+  > i { color: var(--blinker-text-secondary); font-size: 18px; }
+  > div { flex: 1; min-width: 0; }
+  p { margin: 2px 0 0; color: var(--blinker-text-secondary); font-size: 13px; }
+  button {
+    min-height: 44px;
+    padding: 0 4px;
+    background: transparent;
+    color: var(--ion-color-primary);
+    font: inherit;
+    font-weight: 600;
+    &:disabled { color: var(--blinker-text-secondary); }
+  }
+}
+
+.empty.connection-empty {
+  display: flex;
+  align-items: center;
+  flex-direction: column;
+  padding: 48px 16px 24px;
+  text-align: center;
+  > i { font-size: 32px; margin-bottom: 18px; }
+  strong { font-size: 18px; color: var(--blinker-text-primary); }
+  p { max-width: 22em; line-height: 1.65; margin: 8px 0 16px; }
+  ion-button { min-height: 44px; }
+}
 
 .telemetry-freshness.stale {
   color: var(--ion-color-warning-shade);
