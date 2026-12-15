@@ -488,9 +488,7 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
         iconElement.style.color = 'var(--blinker-text-secondary)';
         iconElement.style.opacity = '0.6';
       },
-      onRefresh: () => {
-        this.refresh();
-      },
+      onRefresh: () => this.refresh(),
       shouldPullToRefresh: () => {
         return (
           !this.editing &&
@@ -504,8 +502,10 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
   }
 
   async refresh() {
-    if (this.editing || !this.dataService.auth) return;
-    await this.userService.getAllInfo();
+    if (this.destroyed || this.editing || !this.dataService.auth) return;
+    // The pull-to-refresh plugin resets on fulfillment. The inventory service
+    // publishes individual read errors to the tab, including timeouts.
+    try { await this.userService.getAllInfo(); } catch { /* Always release the gesture. */ }
   }
 
   destroyRefresh() {

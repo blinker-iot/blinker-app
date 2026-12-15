@@ -1,13 +1,12 @@
-@if (loaded && device) {
 <ion-header>
   <ion-toolbar>
     <ion-buttons slot="start">
-      <ion-back-button text="" [defaultHref]="'/device/' + id"></ion-back-button>
+      <ion-back-button text="" [defaultHref]="loaded ? '/device/' + id : '/home/device'"></ion-back-button>
     </ion-buttons>
     <ion-title>{{ 'DEVICE.SETTING' | translate }}</ion-title>
   </ion-toolbar>
 </ion-header>
-} @if (loaded && device) {
+@if (loaded && device) {
 <ion-content [fullscreen]="true">
   <main>
     <section class="device-card">
@@ -64,7 +63,8 @@
         <div class="section-heading"><p class="help">控制页面、自动化和定时共用的名称，不改变设备代码中的 key。</p>
           <button type="button" [disabled]="displayBusy" (click)="loadDisplayMetadata()">重新加载</button>
         </div>
-        <fieldset [disabled]="displayBusy">
+        @if (displayBusy) { <p class="help" role="status">正在同步名称…</p> }
+        <fieldset [disabled]="!canSaveDisplay">
         @for (row of displayRows; track row.key) {
           <div class="display-field"><label>{{ row.key }}<input maxlength="80" [(ngModel)]="row.displayName" placeholder="功能名称（留空使用原 key）" /></label>
             @if (row.type === 0) {
@@ -72,7 +72,9 @@
                 <label>关闭 / false<input maxlength="80" [(ngModel)]="row.falseLabel" placeholder="关" /></label></div>
             }
           </div>
-        } @empty { <p class="help">还没有设备能力缓存，请先打开控制页获取能力，再重新加载。</p> }
+        } @empty {
+          @if (!displayBusy && !displayError) { <p class="help">还没有设备能力缓存，请先打开控制页获取能力，再重新加载。</p> }
+        }
         </fieldset>
         <button class="display-save" type="button" [disabled]="!canSaveDisplay" (click)="saveDisplayMetadata()">保存功能名称</button>
       </div>
@@ -170,6 +172,12 @@
     </section>
     }
 
+  </main>
+</ion-content>
+} @else {
+<ion-content>
+  <main>
+    <p class="help" role="status">暂时无法显示设备设置。请返回设备列表，检查连接和访问权限。</p>
   </main>
 </ion-content>
 }

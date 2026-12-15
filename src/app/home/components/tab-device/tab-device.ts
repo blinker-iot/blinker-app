@@ -19,6 +19,7 @@ import { BehaviorSubject, combineLatest, distinctUntilChanged, filter, map, merg
 import { RoomListComponent } from '../room-list/room-list';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
+import { UserService } from '../../../core/services/user.service';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { BlePresenceRefresh } from '../../../core/device-v2/ble-direct/presence-refresh';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -82,6 +83,45 @@ export class TabDeviceComponent implements OnInit {
     return this.dataService.device?.list?.length || 0;
   }
 
+  retrying = false;
+  private retryFailed = false;
+
+  get inventoryNotice(): string {
+    const data = this.dataService;
+    if (!data.auth?.uuid || this.cardEditor.editing()) return '';
+    if (this.retrying) return '正在更新设备列表…';
+    const failure = data.userLoadError?.value ?? data.deviceLoadError?.value;
+    if (failure || this.retryFailed) {
+      const error = (failure ?? {}) as { httpStatus?: number; status?: number };
+      if ([401, 403].includes(error.httpStatus ?? error.status ?? 0)) {
+        return '暂时无法验证云端访问权限，请检查当前账号。';
+      }
+      return this.deviceNum ? '列表未能更新，仍可查看已有设备。' : '暂时无法获取设备列表，请检查网络后重试。';
+    }
+    if (data.configLoadError?.value) return '部分区域或共享信息未能更新。';
+    if (data.ownedDeviceCount === null) {
+      if (this.deviceNum) return '当前显示上次获取的设备列表。';
+      return '还未获取设备列表，请检查连接后重新加载。';
+    }
+    return '';
+  }
+
+  async retryInventory(): Promise<void> {
+    if (!this.users || !this.dataService.auth?.uuid || this.cardEditor.editing() || this.retrying) return;
+    const epoch = this.dataService.sessionEpoch;
+    this.retrying = true;
+    this.retryFailed = false;
+    this.cd.markForCheck();
+    try {
+      await this.users.getAllInfo();
+    } catch {
+      if (this.dataService.sessionEpoch === epoch) this.retryFailed = true;
+    } finally {
+      this.retrying = false;
+      this.cd.markForCheck();
+    }
+  }
+
   constructor(
     private dataService: DataService,
     private router: Router,
@@ -94,6 +134,7 @@ export class TabDeviceComponent implements OnInit {
     private readonly alerts: AlertController,
     platform: Platform,
     readonly cardControls?: DeviceCardControl,
+    private readonly users?: UserService,
   ) {
     this.presenceRefresh = new BlePresenceRefresh((ids, signal) => this.deviceUi.refreshBlePresence(ids, signal));
     this.destroyRef.onDestroy(() => {
@@ -152,7 +193,12 @@ export class TabDeviceComponent implements OnInit {
       .subscribe(() => {
         this.cardEditor.refresh();
         this.refreshPresenceDemand();
+        this.retryFailed = false;
+        this.cd.markForCheck();
       });
+    for (const source of [this.dataService.userLoadError, this.dataService.deviceLoadError, this.dataService.configLoadError]) {
+      source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.cd.markForCheck());
+    }
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(([home, active]) => {

@@ -43,6 +43,7 @@ describe('UserService API contracts', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     httpTesting.verify();
     vi.restoreAllMocks();
   });
@@ -79,6 +80,25 @@ describe('UserService API contracts', () => {
     await expect(old).resolves.toBe(false);
     expect(dataService.device.list).toEqual([]);
     expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })).toEqual([]);
+  });
+
+  it('cancels a stalled inventory refresh and keeps the current list until a verified empty replacement', async () => {
+    vi.useFakeTimers();
+    const initial = service.getAllInfo();
+    flushInventory(inventoryRequests(), true);
+    await initial;
+    const loading = service.getAllInfo(), pending = inventoryRequests();
+    pending.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await loading;
+    expect(pending.owned.cancelled && pending.shared.cancelled && pending.regions.cancelled).toBe(true);
+    expect(dataService.deviceLoadError.value).toMatchObject({ name: 'TimeoutError' });
+    expect(dataService.device.list).toEqual(['ble_one']);
+    const retry = service.getAllInfo();
+    flushInventory(inventoryRequests(), false);
+    await retry;
+    expect(dataService.device.list).toEqual([]);
+    expect(dataService.deviceLoadError.value).toBeNull();
   });
 
   it('keeps the device inventory usable when optional region metadata is unavailable', async () => {

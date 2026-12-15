@@ -281,6 +281,67 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled(); f.page.ngOnDestroy();
   });
 
+  it('renders matching catalog aliases immediately but only a current read enables saving', async () => {
+    const f = harness();
+    vi.useFakeTimers();
+    try {
+      const cached = { logicalDeviceId, revision: 1, name: 'Light', capabilities: [
+        { key: 'power', kind: 0, type: 0, displayName: '旧开关', trueLabel: '亮' }] };
+      f.device.displayMetadata = cached;
+      let finish!: (record: typeof cached) => void;
+      f.management.getDisplayMetadataV2.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const pending = f.page.loadDisplayMetadata();
+      expect(f.page.displayRows[0]).toMatchObject({ displayName: '旧开关', trueLabel: '亮' });
+      expect(f.page.canSaveDisplay).toBe(false);
+      await vi.advanceTimersByTimeAsync(5500);
+      await pending;
+      expect(f.page.displayBusy).toBe(false);
+      expect(f.page.displayError).toContain('仅供查看');
+      expect(f.page.displayError).not.toContain('保存');
+      await f.page.saveDisplayMetadata();
+      expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled();
+      f.management.getDisplayMetadataV2.mockResolvedValueOnce({ ...cached, revision: 3, capabilities: [
+        { key: 'power', kind: 0, type: 0, displayName: '新开关' }] });
+      await f.page.loadDisplayMetadata();
+      finish({ ...cached, revision: 2 });
+      await Promise.resolve();
+      expect(f.page.displayRows[0].displayName).toBe('新开关');
+      expect(f.page.canSaveDisplay).toBe(true);
+      expect(f.data.updateDeviceV2DisplayMetadata).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); f.page.ngOnDestroy(); }
+  });
+
+  it('does not expose an old catalog or a raw server message after access is denied', async () => {
+    const f = harness();
+    f.device.displayMetadata = { logicalDeviceId, revision: 1, name: 'Light', capabilities: [
+      { key: 'power', kind: 0, type: 0, displayName: '旧开关' }] };
+    f.management.getDisplayMetadataV2.mockRejectedValueOnce(new GatewayHttpError({
+      httpStatus: 403, code: 'FORBIDDEN', message: 'raw-device-error' }));
+    await f.page.loadDisplayMetadata();
+    expect(f.page.displayRows).toEqual([]);
+    expect(f.page.displayError).toContain('权限');
+    expect(f.page.displayError).not.toContain('raw-device-error');
+    f.management.getDisplayMetadataV2.mockRejectedValueOnce(new Error('offline'));
+    const retry = f.page.loadDisplayMetadata();
+    expect(f.page.displayRows).toEqual([]);
+    await retry;
+    expect(f.page.canSaveDisplay).toBe(false);
+    f.page.ngOnDestroy();
+  });
+
+  it('retires displayed aliases on removal and does not restore them on a late read', async () => {
+    const f = harness();
+    const pending = f.page.loadDisplayMetadata();
+    f.data.getDevice.mockReturnValue(undefined);
+    f.data.deviceDataLoader.next(true);
+    await pending;
+    expect(f.page.loaded).toBe(false);
+    expect(f.page.displayRows).toEqual([]);
+    expect(f.page.displayBusy).toBe(false);
+    expect(f.data.updateDeviceV2DisplayMetadata).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
   it('fences an old form load after leaving and returning to the same device, including the new busy state', async () => {
     const f = harness();
     let resolveOld!: (value: any) => void, resolveNew!: (value: any) => void;
@@ -352,6 +413,21 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
     expect(f.device).toEqual(original);
     expect((f.page as any).rotateIdempotencyKey).toBe(f.management.rotateDeviceKeyV2.mock.calls[0][1]);
+    f.page.ngOnDestroy();
+  });
+
+  it.each(['copyKey', 'showAuthKey'] as const)('does not apply a delayed %s after an account switch', async method => {
+    const f = harness();
+    const copy = vi.spyOn(f.page as any, 'writeClipboard').mockResolvedValue(undefined);
+    const pending = f.page[method]();
+    expect(f.management.revealDeviceKeyV2).toHaveBeenCalledOnce();
+    ++f.data.sessionEpoch;
+    f.data.authDataChanged.next();
+    await pending;
+    expect(f.page.secretKey).toBe('');
+    expect(f.page.displayedAuthKey).toBe('');
+    expect(f.page.keyVisible || f.page.showKey).toBe(false);
+    expect(copy).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
 

@@ -188,6 +188,29 @@ ion-popover.device-add-popover {
   background: var(--blinker-bg);
 }
 
+.inventory-notice {
+  margin: 0 0 12px;
+  padding: 4px 8px 4px 14px;
+  border-radius: 14px;
+  background: var(--blinker-surface);
+  color: var(--blinker-text-secondary);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.875rem;
+  line-height: 1.5;
+
+  button {
+    flex: none;
+    min-height: 44px;
+    padding: 0 6px;
+    color: var(--ion-color-primary);
+    background: transparent;
+    &:disabled { opacity: 0.55; }
+  }
+}
+
 .device-zone {
   min-height: 0;
   flex: 1;

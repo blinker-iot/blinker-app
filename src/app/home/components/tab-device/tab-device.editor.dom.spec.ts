@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
+import { UserService } from '../../../core/services/user.service';
 import { DeviceCardEditor } from '../../device-card-editor.service';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { RoomListComponent } from '../room-list/room-list';
@@ -51,6 +52,10 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     authDataChanged: Subject<void>;
     userDataLoader: BehaviorSubject<boolean>;
     deviceDataLoader: BehaviorSubject<boolean>;
+    userLoadError: BehaviorSubject<unknown>;
+    deviceLoadError: BehaviorSubject<unknown>;
+    configLoadError: BehaviorSubject<unknown>;
+    ownedDeviceCount: number | null;
   };
 
   beforeEach(async () => {
@@ -66,6 +71,8 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
       room: { list: ['客厅'], dict: { 客厅: ['device-a'] } },
       authDataChanged: new Subject<void>(), userDataLoader: new BehaviorSubject(true),
       deviceDataLoader: new BehaviorSubject(true),
+      userLoadError: new BehaviorSubject<unknown>(null), deviceLoadError: new BehaviorSubject<unknown>(null),
+      configLoadError: new BehaviorSubject<unknown>(null), ownedDeviceCount: 1,
     };
     alerts = { create: vi.fn(async () => ({ present: async () => undefined,
       onDidDismiss: async () => ({ role: 'destructive' }) })) };
@@ -76,6 +83,7 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     await TestBed.configureTestingModule({ imports: [TabDeviceComponent], providers: [
       provideRouter([{ path: 'home/device', component: RouteStub }]), provideIonicAngular({ animated: false }),
       { provide: DataService, useValue: data }, { provide: AlertController, useValue: alerts },
+      { provide: UserService, useValue: { getAllInfo: vi.fn(async () => true) } },
       { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
       { provide: DeviceUiPort, useValue: {
         watchBleAdapterEnabled: vi.fn(() => new BehaviorSubject(false)),
@@ -88,6 +96,28 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     editor = fixture.debugElement.injector.get(DeviceCardEditor);
     expect(fixture.componentInstance.cardEditor).toBe(editor);
     await settled();
+  });
+
+  it('keeps the last inventory readable on timeout and distinguishes rejected access from an empty list', async () => {
+    const root: HTMLElement = fixture.nativeElement;
+    data.deviceLoadError.next(new Error('DEVICE_INTERNAL_ERROR'));
+    await settled();
+    expect(root.querySelector('deviceblock-zone')).toBeTruthy();
+    expect(root.querySelector('.inventory-notice')?.textContent).toContain('已有设备');
+    expect(root.textContent).not.toContain('DEVICE_INTERNAL_ERROR');
+    data.device.list = [];
+    data.deviceLoadError.next({ httpStatus: 403 });
+    await settled();
+    expect(root.querySelector('.empty-devices')).toBeNull();
+    expect(root.querySelector('.inventory-notice')?.textContent).toContain('访问权限');
+    root.querySelector<HTMLButtonElement>('.inventory-notice button')!.click();
+    await settled();
+    expect(TestBed.inject(UserService).getAllInfo).toHaveBeenCalledOnce();
+    data.ownedDeviceCount = 0;
+    data.deviceLoadError.next(null);
+    await settled();
+    expect(root.querySelector('.inventory-notice')).toBeNull();
+    expect(root.querySelector('.empty-devices')).toBeTruthy();
   });
 
   afterEach(() => {

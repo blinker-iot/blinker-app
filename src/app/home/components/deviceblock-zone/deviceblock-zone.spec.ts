@@ -49,4 +49,13 @@ describe('device card editor room gesture boundary', () => {
     zone.editing = false; await zone.refresh();
     expect(zone.userService.getAllInfo).toHaveBeenCalledOnce();
   });
+
+  it('returns a promise to the pull gesture and releases it even on a rejected refresh', async () => {
+    const zone = harness();
+    zone.initRefresh();
+    const options = vi.mocked(PullToRefresh.init).mock.lastCall![0] as any;
+    vi.mocked(zone.userService.getAllInfo).mockRejectedValueOnce(new Error('offline'));
+    await expect(options.onRefresh()).resolves.toBeUndefined();
+    expect(zone.userService.getAllInfo).toHaveBeenCalledOnce();
+  });
 });

@@ -64,6 +64,17 @@ import {
 
 type KeyOperation = '' | 'reveal' | 'rotate';
 
+// Reads only. A lost write response is an unknown outcome and must never
+// trigger another mutation or supply an editable default revision.
+async function boundedSettingsRead<T>(read: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error('settings read expired')), 5_500);
+    })]);
+  } finally { clearTimeout(timer); }
+}
+
 type ManagedDevice = BlinkerDevice
   & Partial<DeviceKeyLogicalDevice>
   & Partial<DeviceKeyContext>;
@@ -108,6 +119,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   imageSaving = false;
   panelModeSaving = false;
   panelModeLoading = false;
+  private panelReadVersion = 0;
   panelModeSelectionOpen = false;
   panelModeError = '';
   private panelModeSelectionScope?: PanelModeSelectionScope;
@@ -128,10 +140,12 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   displayError = '';
   displayRows: (CapabilityDisplayMetadata & { displayName: string; trueLabel: string; falseLabel: string })[] = [];
   private displayMetadata?: DeviceDisplayMetadata;
+  private displayDenied = false;
   private displayGeneration = 0;
   showKey = false;
   revealingKey = false;
   private revealedAuthKey = '';
+  private secretGeneration = 0;
   private rotateIdempotencyKey = '';
   private confirmDialog?: HTMLIonAlertElement;
   private roomDialog?: HTMLIonAlertElement;
@@ -145,7 +159,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   get isOwner(): boolean {
     return this.loaded && !this.isSharedDevice;
   }
-  get canEditDisplay(): boolean { return this.isOwner && this.device.config.mode === 'bbp2'
+  get canEditDisplay(): boolean { return !this.destroyed && !!this.dataService.auth?.uuid && this.isOwner
+    && this.dataService.getDevice(this.logicalDeviceId) === this.device && this.device.config.mode === 'bbp2'
     && !this.device.config.disabled && !this.device.config.isPreview; }
 
   get canEditHomeCard(): boolean {
@@ -356,19 +371,22 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       if (this.id && nextId !== this.id) this.cardEditor?.cancel();
       this.id = nextId;
       this.logicalDeviceId = this.id;
-      ++this.displayGeneration; this.displayBusy = false;
-      this.displayOpen = false; this.displayMetadata = undefined; this.displayRows = []; this.displayError = '';
+      this.resetDisplay();
       this.clearSecret();
       this.bindDevice();
     }));
 
-    this.subscriptions.add(this.dataService.deviceDataLoader.subscribe(loaded => {
-      if (loaded) this.bindDevice();
+    this.subscriptions.add(this.dataService.deviceDataLoader.subscribe(() => this.bindDevice()));
+    this.subscriptions.add(this.manifests?.changes$?.subscribe(change => {
+      if (change.id !== this.logicalDeviceId || !change.invalidated) return;
+      this.resetDisplay();
+      this.clearSecret();
+      this.cd.markForCheck();
     }));
     this.subscriptions.add(this.dataService.authDataChanged?.subscribe(() => {
       this.closePanelModeSelector(true);
-      ++this.displayGeneration; this.displayBusy = false; this.displayOpen = false;
-      this.displayMetadata = undefined; this.displayRows = []; this.displayError = '';
+      this.resetDisplay();
+      this.clearSecret();
       this.bindDevice();
     }));
     this.subscriptions.add(this.dataService.userDataLoader?.subscribe(() => {
@@ -376,11 +394,27 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     }));
   }
 
+  private resetDisplay(): void {
+    ++this.displayGeneration;
+    this.displayBusy = this.displayOpen = false;
+    this.displayMetadata = undefined;
+    this.displayRows = [];
+    this.displayError = '';
+  }
+
   private bindDevice(): void {
     const previous = this.device;
 
     this.device = this.dataService.getDevice(this.logicalDeviceId) as ManagedDevice;
-    if (previous !== this.device) this.closePanelModeSelector(true);
+    if (previous !== this.device) {
+      this.closePanelModeSelector(true);
+      ++this.panelReadVersion;
+      this.panelModeLoading = false;
+    }
+    if (!this.canEditDisplay) {
+      this.resetDisplay();
+      this.clearSecret();
+    }
 
     this.supportsWifiProvisioning = environment.deployment.directAccess && this.isOwner
       && this.hasDeviceKeyContext
@@ -402,17 +436,19 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   private async loadPanelMode(): Promise<void> {
     const device = this.device;
+    const version = ++this.panelReadVersion;
+    const current = () => !this.destroyed && this.device === device && version === this.panelReadVersion;
 
     this.panelModeLoading = true;
 
     try {
-      const record = await this.panels!.get(device);
+      const record = await boundedSettingsRead(this.panels!.get(device));
 
-      if (record && !this.destroyed && this.device === device) this.panels!.install(device, record);
+      if (record && current()) this.panels!.install(device, record);
     } catch {
-      if (!this.destroyed) await this.noticeService.showToast('读取界面模式失败，请稍后重试');
+      if (current()) void this.noticeService.showToast('暂时无法读取显示模式，请检查连接后重试').catch(() => undefined);
     } finally {
-      if (this.device === device) this.panelModeLoading = false;
+      if (current()) this.panelModeLoading = false;
       if (!this.destroyed) this.cd.markForCheck();
     }
   }
@@ -555,6 +591,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     // Ionic may cache this page rather than destroy it on navigation.
+    this.clearSecret();
     this.cardEditor?.cancel();
     this.closePanelModeSelector(true);
   }
@@ -685,7 +722,9 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   async revealKey(): Promise<void> {
     const context = this.deviceKeyContext;
 
-    if (!context || this.keyBusy) return;
+    if (!context || !this.isOwner || this.keyBusy) return;
+    const current = this.revealGuard(context);
+    if (!current()) return;
 
     this.keyOperation = 'reveal';
     this.keyError = '';
@@ -695,16 +734,21 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     try {
       const response = await this.management.revealDeviceKeyV2(context);
 
+      if (!current()) return;
+      if (response.data.logicalDeviceId !== context.logicalDeviceId
+        || response.data.credentialVersion !== context.credentialVersion
+        || response.data.locator !== context.locator) throw Error('DEVICE_KEY_CONTEXT_CHANGED');
       this.secretKey = response.data.deviceKey;
       this.keyVisible = true;
     } catch (error) {
+      if (!current()) return;
       this.clearSecret();
 
       this.keyError = this.keyErrorMessage(error, '无法读取设备 Key，请稍后重试');
     } finally {
       this.keyOperation = '';
 
-      this.cd.markForCheck();
+      if (!this.destroyed) this.cd.markForCheck();
     }
   }
 
@@ -843,7 +887,24 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     };
   }
 
+  private revealGuard(context: DeviceKeyContext): () => boolean {
+    const generation = this.secretGeneration;
+    const account = this.dataService.auth?.uuid;
+    const epoch = this.dataService.sessionEpoch;
+    const authority = API.BASE_URL;
+    return () => {
+      const current = this.deviceKeyContext;
+      return !this.destroyed && generation === this.secretGeneration && !!account
+        && account === this.dataService.auth?.uuid && epoch === this.dataService.sessionEpoch
+        && authority === API.BASE_URL && this.isOwner && !this.device.config.disabled && !this.device.config.isPreview
+        && this.dataService.getDevice(context.logicalDeviceId) === this.device
+        && current?.logicalDeviceId === context.logicalDeviceId && current.credentialVersion === context.credentialVersion
+        && current.locator === context.locator;
+    };
+  }
+
   async showAuthKey(): Promise<void> {
+    if (!this.isOwner) return;
     if (this.device.config.authKey) {
       this.showKey = true;
 
@@ -853,15 +914,22 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     const context = this.deviceKeyContext;
 
     if (!context || this.revealingKey) return;
+    const current = this.revealGuard(context);
+    if (!current()) return;
 
     this.revealingKey = true;
 
     try {
       const response = await this.management.revealDeviceKeyV2(context);
 
+      if (!current()) return;
+      if (response.data.logicalDeviceId !== context.logicalDeviceId
+        || response.data.credentialVersion !== context.credentialVersion
+        || response.data.locator !== context.locator) throw Error('DEVICE_KEY_CONTEXT_CHANGED');
       this.revealedAuthKey = response.data.deviceKey;
       this.showKey = true;
     } catch (error) {
+      if (!current()) return;
       await this.noticeService.showToast(this.keyErrorMessage(error, '设备密钥读取失败，请稍后重试'));
     } finally {
       this.revealingKey = false;
@@ -874,7 +942,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     const generation = ++this.displayGeneration;
     this.displayBusy = true; this.displayError = ''; this.cd.markForCheck();
     try {
-      const baseline = await this.management.getDisplayMetadataV2(id);
+      const baseline = await boundedSettingsRead(this.management.getDisplayMetadataV2(id));
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(baseline);
       const dialog = await this.alertCtrl.create({
@@ -891,7 +959,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       this.confirmDialog = dialog;
       await dialog.present();
     } catch (error) {
-      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error);
+      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error, true);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
   }
 
@@ -899,14 +967,16 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     if (!this.canEditDisplay || this.displayBusy) return;
     const id = this.logicalDeviceId, account = captureDeviceV2AccountContext(this.dataService, API.BASE_URL);
     const generation = ++this.displayGeneration;
+    let writing = false;
     this.displayBusy = true; this.displayError = ''; this.cd.markForCheck();
     try {
       const name = displayText(customName);
       // The dialog freezes its base revision before editing. A direct caller
       // obtains its own baseline; neither path retries a CAS conflict.
-      const current = baseline ?? await this.management.getDisplayMetadataV2(id);
+      const current = baseline ?? await boundedSettingsRead(this.management.getDisplayMetadataV2(id));
       this.assertDisplayCurrent(id, account, generation);
       if (current.logicalDeviceId !== id) throw Error('DEVICE_V2_DISPLAY_INVALID');
+      writing = true;
       const saved = await this.management.saveDisplayMetadataV2({ ...current, name });
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved);
@@ -914,8 +984,17 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       this.displayMetadata = undefined;
       await this.noticeService.showToast('设备名称已保存');
     } catch (error) {
-      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error);
+      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error, !writing);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
+  }
+
+  private projectDisplay(id: string, metadata?: DeviceDisplayMetadata): void {
+    const labels = metadata?.logicalDeviceId === id ? metadata.capabilities : [];
+    this.displayRows = (this.manifests?.load(id)?.fields ?? []).map(field => {
+      const alias = labels.find(item => item.key === field.key && item.kind === field.kind && item.type === field.type);
+      return { key: field.key, kind: field.kind, type: field.type,
+        displayName: alias?.displayName ?? '', trueLabel: alias?.trueLabel ?? '', falseLabel: alias?.falseLabel ?? '' };
+    });
   }
 
   async loadDisplayMetadata(): Promise<void> {
@@ -923,19 +1002,25 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     const id = this.logicalDeviceId, account = captureDeviceV2AccountContext(this.dataService, API.BASE_URL);
     const generation = ++this.displayGeneration;
     this.displayOpen = true; this.displayBusy = true; this.displayError = ''; this.displayMetadata = undefined;
-    this.cd.markForCheck();
     try {
-      const current = await this.management.getDisplayMetadataV2(id);
+      // The catalog and Manifest are display data only. A successful read
+      // supplies the revision needed by the conditional write.
+      if (this.displayDenied) this.displayRows = [];
+      else this.projectDisplay(id, this.device.displayMetadata);
+      this.cd.markForCheck();
+      const current = await boundedSettingsRead(this.management.getDisplayMetadataV2(id));
       this.assertDisplayCurrent(id, account, generation);
+      if (current.logicalDeviceId !== id || (this.device.displayMetadata?.revision ?? -1) > current.revision) {
+        this.displayError = '功能名称已更新，请重新加载后确认。';
+        return;
+      }
       this.dataService.updateDeviceV2DisplayMetadata(current);
+      this.assertDisplayCurrent(id, account, generation);
+      this.displayDenied = false;
       this.displayMetadata = current;
-      this.displayRows = (this.manifests?.load(id)?.fields ?? []).map(field => {
-        const alias = current.capabilities.find(item => item.key === field.key && item.kind === field.kind && item.type === field.type);
-        return { key: field.key, kind: field.kind, type: field.type,
-          displayName: alias?.displayName ?? '', trueLabel: alias?.trueLabel ?? '', falseLabel: alias?.falseLabel ?? '' };
-      });
+      this.projectDisplay(id, current);
     } catch (error) {
-      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error);
+      if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error, true);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
   }
 
@@ -970,19 +1055,31 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   private assertDisplayCurrent(id: string, account: ReturnType<typeof captureDeviceV2AccountContext>, generation: number): void {
     assertDeviceV2AccountContext(this.dataService, account);
-    if (this.destroyed || generation !== this.displayGeneration || id !== this.logicalDeviceId || !this.canEditDisplay) throw Error('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
+    if (this.destroyed || account.authority !== API.BASE_URL || generation !== this.displayGeneration
+      || id !== this.logicalDeviceId || !this.canEditDisplay) throw Error('DEVICE_V2_ACCOUNT_CONTEXT_CHANGED');
   }
   private displayCurrent(id: string, account: ReturnType<typeof captureDeviceV2AccountContext>, generation: number): boolean {
     try { this.assertDisplayCurrent(id, account, generation); return true; } catch { return false; }
   }
-  private displayErrorMessage(error: unknown): string {
+  private displayErrorMessage(error: unknown, readOnly = false): string {
+    if (error instanceof GatewayHttpError && [401, 403, 404, 410].includes(error.httpStatus)) {
+      this.displayDenied = true;
+      this.displayMetadata = undefined;
+      this.displayRows = [];
+      this.displayOpen = false;
+      this.clearSecret();
+      return '无法访问此设备，请返回设备列表核对账号和权限。';
+    }
     if (error instanceof GatewayHttpError && error.httpStatus === 409) {
       this.displayMetadata = undefined;
       return '设备名称或功能名称已被修改，请重新加载后核对；不会自动覆盖。';
     }
-    return error instanceof Error && error.message === 'DEVICE_V2_DISPLAY_INVALID'
-      ? '名称过长或包含无效字符，请检查后再保存。'
-      : '尚未确认保存结果，请重新加载核对；不会自动重发。';
+    if (error instanceof Error && error.message === 'DEVICE_V2_DISPLAY_INVALID') return '名称过长或包含无效字符，请检查后再保存。';
+    if (readOnly) return this.displayOpen && this.displayRows.length && !this.displayMetadata
+      ? '暂时无法更新，当前内容仅供查看。请在网络恢复后重新加载。'
+      : '暂时无法读取名称，请检查网络后重试。';
+    this.displayMetadata = undefined;
+    return '尚未确认保存结果，请重新加载核对；不会自动重发。';
   }
 
   async selectIcon(): Promise<void> {
@@ -1146,6 +1243,9 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   private clearSecret(): void {
+    ++this.secretGeneration;
+    this.revealedAuthKey = '';
+    this.showKey = false;
     this.secretKey = '';
     this.keyVisible = false;
   }

@@ -1,7 +1,7 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import {
@@ -52,13 +52,14 @@ export class UserService {
     this.dataService.deviceLoadError.next(null);
     this.dataService.configLoadError.next(null);
 
+    // Each inventory read owns its timeout and unsubscribes from the HTTP request.
+    // A slow optional source must not discard the successful ones.
+    const read = <T>(url: string) => firstValueFrom(this.http.get<T>(url).pipe(timeout({ first: 8_000 })));
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([
-      firstValueFrom(this.http.get<AilyResponse<CurrentUser>>(API.AUTH.ME)),
-      firstValueFrom(this.http.get<DeviceKeyListResponse>(API.DEVICE_V2.LIST)),
-      firstValueFrom(this.http.get<DeviceV2ReceivedSharesResponse>(
-        API.DEVICE_V2.RECEIVED_SHARES,
-      )),
-      firstValueFrom(this.http.get<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS)),
+      read<AilyResponse<CurrentUser>>(API.AUTH.ME),
+      read<DeviceKeyListResponse>(API.DEVICE_V2.LIST),
+      read<DeviceV2ReceivedSharesResponse>(API.DEVICE_V2.RECEIVED_SHARES),
+      read<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS),
     ]);
     if (!this.sessionMatches(session) || request !== this.inventoryRequest) return false;
 

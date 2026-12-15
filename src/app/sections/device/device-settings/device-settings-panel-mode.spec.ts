@@ -57,6 +57,28 @@ describe('Device settings display-mode draft and existing persistence', () => {
   beforeEach(() => {
     localStorage.removeItem(preferenceKey());
   });
+  it('bounds legacy reads and retires the old spinner on a route change', async () => {
+    const f = setup();
+    vi.useFakeTimers();
+    try {
+      const old = { ...f.device, id: 'old', deviceName: 'old', config: { ...f.device.config, mode: 'legacy' } };
+      f.registry.set('old', old);
+      const pending = deferred<object>();
+      f.panels.get.mockReturnValueOnce(pending.promise);
+      f.route.paramMap.next({ get: () => 'old' });
+      expect(f.page.panelModeLoading).toBe(true);
+      f.route.paramMap.next({ get: () => deviceId });
+      expect(f.page.panelModeLoading).toBe(false);
+      pending.resolve({});
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.panels.install).not.toHaveBeenCalled();
+      f.panels.get.mockReturnValueOnce(new Promise(() => {}));
+      f.route.paramMap.next({ get: () => 'old' });
+      await vi.advanceTimersByTimeAsync(5500);
+      expect(f.page.panelModeLoading).toBe(false);
+      expect(f.notice.showToast).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
   afterEach(() => {
     for (const fixture of fixtures.splice(0)) fixture.page.ngOnDestroy();
     vi.restoreAllMocks();
