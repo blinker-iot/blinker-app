@@ -32,6 +32,10 @@
       (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
       (capacityChange)="cardEditor.setCapacity(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"
       (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"></deviceblock>
+    @if (registeredBle(deviceId); as alternate) {
+      <button type="button" class="registered-ble" [disabled]="!controlsEnabled"
+        (click)="openRegisteredBle(alternate, $event)">蓝牙接入</button>
+    }
   </div>
   }
 

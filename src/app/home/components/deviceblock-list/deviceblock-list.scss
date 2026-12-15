@@ -43,6 +43,15 @@
   }
 }
 
+.registered-ble {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  background: transparent;
+  color: var(--ion-color-primary);
+  font-size: 13px;
+}
+
 .device-count {
   grid-column: 1 / -1;
   padding: 9px 0 4px;

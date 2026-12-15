@@ -25,6 +25,7 @@ export interface BlinkerDevice {
     displayMetadata?: import('../device-v2/display-metadata').DeviceDisplayMetadata,
     deviceName: string,
     id?: string,
+    tenantId?: string,
     cloudEnabled?: boolean,
     gatewayRouted?: boolean,
     deviceType?: string,

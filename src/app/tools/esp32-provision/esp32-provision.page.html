@@ -9,6 +9,20 @@
 
 <ion-content class="tool-page-content" [fullscreen]="true">
   <main class="tool-page-shell" [attr.aria-busy]="phase === 'context' || isConnecting || isProvisioning">
+    @if (oppoBle; as observations) {
+      <details>
+        <summary>蓝牙连接诊断（仅本次页面可见）</summary>
+        @if (scanTimingSummary) { <p>扫描 · {{ scanTimingSummary }}</p> }
+        @for (row of observations.jsEvents; track $index) {
+          <p>应用连接 #{{ row.attemptId }} · {{ row.outcome === 'success' ? '成功' : '失败' }}
+            · {{ row.elapsedMs === null ? '耗时未知' : row.elapsedMs + ' ms' }} {{ row.code }}</p>
+        }
+        @for (row of observations.nativeEvents; track $index) {
+          <p>系统连接 #{{ row.attemptId }} · {{ row.outcome === 'started' ? '开始' : row.outcome === 'success' ? '成功' : '失败' }}
+            · {{ row.nativeElapsedMs === null ? '耗时未知' : row.nativeElapsedMs + ' ms' }} {{ row.code }}</p>
+        }
+      </details>
+    }
     @if (unknownRecoveryLoading || unknownRecoveryError) {
       <section class="notice warning" role="status" aria-live="polite" [attr.aria-busy]="unknownRecoveryLoading">
         <div>

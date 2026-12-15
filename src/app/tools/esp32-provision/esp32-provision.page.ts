@@ -24,6 +24,8 @@ import {
 import { ActivatedRoute } from '@angular/router';
 import { API } from 'src/app/configs/api.config';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
+import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
+import { OppoBleDiagnostics } from './oppo-ble-diagnostics';
 import { environment } from '../../../environments/environment';
 import { bleScanner } from 'src/app/core/bluetooth/scan';
 import { BleScanFeedback, bleScanFailureCode } from './ble-scan-feedback';
@@ -221,6 +223,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   capabilities?: PlatformCapabilities;
   readonly nativeSupported = Capacitor.isNativePlatform();
   readonly provisioningDiagnosticsEnabled = !environment.production;
+  readonly oppoBle = oppoLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
   handoffWaiting?: 'cloud' | 'local';
   acquisitionWaiting = false;
   wifiCloudState: 'idle' | 'checking' | WiFiProvCloudCheck | 'error' = 'idle';
@@ -555,6 +558,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       } else if (active && (this.acquisitionWaiting || this.phase === 'error')) this.cdr.detectChanges();
     }));
     this.subscriptions.add(this.dataService.authDataChanged.subscribe(() => {
+      this.oppoBle?.clear();
       const expected = this.accountContext ?? this.unknownHintsAccount ?? this.sealedHintsAccount;
       if (!expected) return;
       try { assertDeviceV2AccountContext(this.dataService, expected); }
@@ -623,6 +627,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private suspendPage(message: string, preserveHandoff = false): void {
+    this.oppoBle?.close();
     this.scanFeedback.end('cancelled');
     if (this.scanRetryTimer) clearTimeout(this.scanRetryTimer);
     this.scanRetryTimer = undefined;
@@ -1338,6 +1343,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.nearbySoftApScanning || this.phase === 'context') return;
     try { this.assertHandoffContext(); }
     catch { this.setError('原配网交接的账号或设备凭据上下文已变化，请退出后重新核对；不会重发。'); return; }
+    this.oppoBle?.close();
     const generation = ++this.generation;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
@@ -1427,14 +1433,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.phase = 'connecting';
     this.statusMessage = '正在建立安全配网会话…';
     const expected = owner ? account ?? this.currentAccount() : undefined;
-    const connect = () => this.localDiagnosticStep('connect', () => WiFiProv.connect({
+    const connect = (operationId?: string) => this.localDiagnosticStep('connect', () => WiFiProv.connect({
+      ...(operationId ? { operationId } : {}),
       softApPassword: transport === 'softap' && this.selectedSoftApMode !== 'system-connected'
         ? (this.softApSpec?.softApPassword ?? this.softApPassword) || undefined : undefined,
       ...(this.selectedSoftApMode === 'system-connected' ? { softApConnectionMode: 'system-connected' as const } : {}),
       ...(transport === 'softap' && this.softApSpec?.pop !== undefined ? { pop: this.softApSpec.pop } : {}),
       ...(transport === 'ble' && blePoP !== undefined ? { pop: blePoP } : {}),
     }));
-    const connected = owner ? await this.acquireSoftApConnection(owner, expected!, connect) : await connect();
+    const connected = owner ? await this.acquireSoftApConnection(owner, expected!, connect)
+      : transport === 'ble' && this.oppoBle ? await this.oppoBle.observe(connect) : await connect();
     if (!this.current(generation)) return;
     if (owner) {
       if (isolatedWiFiProvOwner(connected).session !== owner.session) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
@@ -2663,6 +2671,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       );
     } catch (error) {
       if (this.current(generation)) this.setError(this.errorMessage(error, '无法初始化 Wi-Fi Provisioning 插件'));
+    }
+    if (this.current(generation) && this.oppoBle) {
+      void this.oppoBle.listen(onEvent => WiFiProv.addListener('blePhaseDiagnostic', onEvent),
+        () => update(() => this.cdr.markForCheck()));
     }
   }
 

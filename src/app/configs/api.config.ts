@@ -1,5 +1,6 @@
 import { environment } from '../../environments/environment';
 import { isLogicalDeviceReferenceId } from '../core/protocol/device-v2/logical-device-reference';
+import { oppoLabEnabled } from './oppo-lab';
 
 const GATEWAY_BASE_URL = environment.gatewayBaseUrl.replace(/\/$/, '');
 const API_V1_URL = GATEWAY_BASE_URL + '/api/v1';
@@ -113,6 +114,7 @@ export const API = {
     ACCESS_REGISTRATION_COMMIT: (intentId: string) => API_V2_URL + '/access-registrations/intents/' + encodeURIComponent(intentId) + '/commit',
     ACCESS_REGISTRATION_CANCEL: (intentId: string) => API_V2_URL + '/access-registrations/intents/' + encodeURIComponent(intentId) + '/cancel',
     ACCESS_REGISTRATION_PRESENCE: (logicalDeviceId: string) => API_V2_URL + '/access-registrations/presence/' + encodeURIComponent(logicalDeviceId),
+    REGISTRATION_BINDING: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/registration-binding',
     EDGE_GATEWAY_ATTACHMENTS: API_V2_URL + '/edge-gateway/attachments',
     EDGE_GATEWAY_ATTACHMENT: (operationId: string) =>
       API_V2_URL + '/edge-gateway/attachments/' + encodeURIComponent(operationId),
@@ -252,6 +254,9 @@ function isDeviceKeyManagementUrl(url: string): boolean {
   if (parts.length === 1) return true;
 
   if (parts.length === 2) {
+    if (parts[1] === 'registration-binding') {
+      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');
+    }
     return parts[1] === 'manifest'
       || parts[1] === 'device-key:reveal'
       || parts[1] === 'tasks:execute'

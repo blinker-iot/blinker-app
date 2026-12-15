@@ -7,6 +7,7 @@ import {
   effect,
   ElementRef,
   EventEmitter,
+  inject,
   Input,
   OnDestroy,
   Output,
@@ -17,6 +18,8 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NavigationEnd, NavigationStart, Router } from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
+import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
+import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
 import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
 import { API } from 'src/app/configs/api.config';
 import { DeviceCardEditor } from '../../device-card-editor.service';
@@ -31,6 +34,7 @@ import { HomeCardControlIntent } from '../../device-card-control.models';
   styleUrls: ['deviceblock-list.scss'],
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
+  providers: [DeviceRegistrationDirectoryService],
   imports: [Deviceblock],
 })
 
@@ -50,6 +54,8 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
 
   private cardRead?: AbortController;
+  private readonly directory = oppoLabEnabled('labOppoRegistrationDirectory')
+    ? inject(DeviceRegistrationDirectoryService) : undefined;
   private appActive = true;
   private viewInitialized = false;
   private sortable?: Sortable;
@@ -115,6 +121,11 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   };
 
   get deviceDataList(): string[] {
+    const ids = this.unprojectedList;
+    return this.directory && !this.editing ? this.directory.project(ids) : ids;
+  }
+
+  private get unprojectedList(): string[] {
     const list: string[] = typeof this.roomName === 'undefined'
       ? this.dataService.device?.list || []
       : this.dataService.room?.dict?.[this.roomName] || [];
@@ -127,6 +138,19 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
 
   get deviceDataDict() {
     return this.dataService.device?.dict || {};
+  }
+
+  registeredBle(id: string): RegistrationAlternate | undefined {
+    const route = this.directory?.alternate(id);
+    if (!route || this.editing) return;
+    const visible = this.unprojectedList;
+    return visible.includes(route.cloud) && visible.includes(route.ble) ? route : undefined;
+  }
+
+  openRegisteredBle(route: RegistrationAlternate, event: Event): void {
+    event.stopPropagation();
+    if (!this.controlsEnabled || Date.now() < this.suppressNavigationUntil || this.registeredBle(route.cloud) !== route) return;
+    void this.router.navigate(getDeviceRoute(route.ble));
   }
 
   constructor(
@@ -172,7 +196,11 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.router.events
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(event => {
-        if (event instanceof NavigationStart) { this.cardRead?.abort(); this.cancelPress(); }
+        if (event instanceof NavigationStart) {
+          this.cardRead?.abort();
+          this.directory?.clear();
+          this.cancelPress();
+        }
         if (event instanceof NavigationEnd) this.refreshCardStates();
       });
   }
@@ -188,6 +216,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   ngOnDestroy() {
     this.cancelPress();
     this.cardRead?.abort();
+    this.directory?.clear();
     this.sortableGeneration++;
     this.sortable?.destroy();
 
@@ -244,7 +273,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     const timer = setTimeout(() => {
       this.press = undefined;
       if (epoch !== this.dataService.sessionEpoch || account !== this.dataService.auth?.uuid || authority !== API.BASE_URL) return;
-      if (this.cardEditor.begin(this.roomName, this.deviceDataList, deviceId)) {
+      if (this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId)) {
         this.suppressEditorClickUntil = Date.now() + 350;
         this.suppressNavigationUntil = Number.POSITIVE_INFINITY;
         this.syncInteraction();
@@ -267,7 +296,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   onContextMenu(deviceId: string, event: Event): void {
     event.preventDefault();
     this.cancelPress();
-    if (this.appActive && this.cardEditor.active()) this.cardEditor.begin(this.roomName, this.deviceDataList, deviceId);
+    if (this.appActive && this.cardEditor.active()) this.cardEditor.begin(this.roomName, this.unprojectedList, deviceId);
   }
 
   moveDevice(deviceId: string, delta: number, event: Event): void {
@@ -344,7 +373,11 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
 
     this.cardRead = controller;
 
-    void this.deviceUi.refreshCardStates(this.deviceDataList, controller.signal)
+    // Read both real cards independently. A room can fold only its own visible members.
+    const ids = this.unprojectedList;
+    const states = this.deviceUi.refreshCardStates(ids, controller.signal);
+    const directory = this.directory?.refresh(controller.signal, ids);
+    void (directory ? Promise.allSettled([states, directory]) : states)
       .finally(() => {
         if (this.cardRead === controller) this.cardRead = undefined;
       });
