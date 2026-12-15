@@ -1,10 +1,15 @@
-import { createCipheriv, createDecipheriv } from 'node:crypto';
+import { createCipheriv, createDecipheriv, webcrypto } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sendEsp8266Setup } from './esp8266-setup';
+import { exchangeEsp8266Setup, sendEsp8266Setup as nativeSetup } from './esp8266-setup';
 
 const { enabled, http } = vi.hoisted(() => ({ enabled: vi.fn(), http: vi.fn() }));
-vi.mock('../esp8266-lab', () => ({ esp8266LabEnabled: enabled }));
-vi.mock('@capacitor/core', () => ({ CapacitorHttp: { request: http } }));
+vi.mock('@capacitor/core', () => ({
+  Capacitor: { isNativePlatform: enabled, getPlatform: () => 'android' },
+  CapacitorHttp: { request: http },
+}));
+
+const sendEsp8266Setup = (...args: Parameters<typeof nativeSetup>) =>
+  exchangeEsp8266Setup({ request: http, enabled }, ...args);
 
 const key = Buffer.from(Array.from({ length: 32 }, (_, i) => i + 1));
 const code = key.toString('base64url');
@@ -44,8 +49,11 @@ function hello({ data }: { data: string }) {
 }
 
 describe('ESP8266 setup only on lab Android', () => {
-  beforeEach(() => { enabled.mockReturnValue(true); });
-  afterEach(() => { vi.resetAllMocks(); });
+  beforeEach(() => {
+    vi.stubGlobal('crypto', webcrypto);
+    enabled.mockReturnValue(true);
+  });
+  afterEach(() => { vi.restoreAllMocks(); vi.resetAllMocks(); vi.unstubAllGlobals(); });
 
   it('transports only compact JWE and preserves exact Android SetConfig bytes', async () => {
     http.mockImplementationOnce(hello).mockImplementationOnce(() => reply(4, phone));
@@ -60,6 +68,11 @@ describe('ESP8266 setup only on lab Android', () => {
       Buffer.of(3), challenge, Buffer.of(8, 2, 98, 99, 10, 32), Buffer.from(ssid),
       Buffer.of(18, 63), Buffer.from(password),
     ]));
+  });
+
+  it('preserves the real native gate on default builds', async () => {
+    expect(await nativeSetup(code, ssid, password, stay)).toBe('disabled');
+    expect(http).not.toHaveBeenCalled();
   });
 
   it('keeps unsupported builds and background pages off the network', async () => {
@@ -96,6 +109,31 @@ describe('ESP8266 setup only on lab Android', () => {
       expect(await sendEsp8266Setup(code, ssid, password, () => active)).toBe('unverified');
       expect(http).toHaveBeenCalledTimes(1);
     });
+
+  it.each(['hello', 'set'])('fences late %s responses without re-sending', async phase => {
+    let now = 100;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    http.mockImplementationOnce(call => {
+      const response = hello(call);
+      if (phase === 'hello') now += 15000;
+      return response;
+    }).mockImplementationOnce(() => {
+      now += 15000;
+      return reply(4, phone);
+    });
+    expect(await sendEsp8266Setup(code, ssid, password, stay)).toBe(phase === 'hello' ? 'unverified' : 'unknown');
+    expect(http).toHaveBeenCalledTimes(phase === 'hello' ? 1 : 2);
+  });
+
+  it('ignores a valid acknowledgement from a page the user left', async () => {
+    let visible = true;
+    http.mockImplementationOnce(hello).mockImplementationOnce(() => {
+      visible = false;
+      return reply(4, phone);
+    });
+    expect(await sendEsp8266Setup(code, ssid, password, () => visible)).toBe('unknown');
+    expect(http).toHaveBeenCalledTimes(2);
+  });
 
   it.each(['lost', 'foreign', 'wrongPhase'])('retains uncertainty after SET %s without retry', async fault => {
     http.mockImplementationOnce(hello).mockImplementationOnce(() => {

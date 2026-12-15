@@ -24,8 +24,12 @@ async function seal(key: CryptoKey, message: Uint8Array<ArrayBuffer>): Promise<s
     base64UrlEncode(sealed.subarray(-16))].join('.');
 }
 
-async function exchange(key: CryptoKey, body: string, type: number, phone: Uint8Array): Promise<Uint8Array> {
-  const reply = await CapacitorHttp.request({
+type SetupPort = Pick<typeof CapacitorHttp, 'request'> & { enabled: () => boolean };
+
+async function exchange(
+  port: SetupPort, key: CryptoKey, body: string, type: number, phone: Uint8Array,
+): Promise<Uint8Array> {
+  const reply = await port.request({
     url: endpoint, method: 'POST', data: body, responseType: 'text',
     headers: { 'Content-Type': 'application/jose', 'Cache-Control': 'no-store' },
     disableRedirects: true, connectTimeout: 3500, readTimeout: 3500,
@@ -65,15 +69,27 @@ function encodeSet(ssid: string, password: string): Uint8Array<ArrayBuffer> {
   return frame;
 }
 
-export async function sendEsp8266Setup(
+// The native entry point owns the build and Android checks. The protocol
+// below has no default transport, so offline tests can supply a local peer.
+export function sendEsp8266Setup(
   setupCode: string, ssid: string, password: string, stillHere: () => boolean,
 ): Promise<SetupOutcome> {
-  if (!esp8266LabEnabled() || !stillHere() || !globalThis.crypto?.subtle) return 'disabled';
+  return exchangeEsp8266Setup({
+    enabled: esp8266LabEnabled,
+    request: options => CapacitorHttp.request(options),
+  }, setupCode, ssid, password, stillHere);
+}
+
+export async function exchangeEsp8266Setup(
+  port: SetupPort,
+  setupCode: string, ssid: string, password: string, stillHere: () => boolean,
+): Promise<SetupOutcome> {
+  if (!port.enabled() || !stillHere() || !globalThis.crypto?.subtle) return 'disabled';
   let raw: Uint8Array<ArrayBuffer> | undefined;
   let frame: Uint8Array<ArrayBuffer> | undefined;
   let failure: SetupOutcome = 'invalid';
   const started = performance.now();
-  const allowed = () => esp8266LabEnabled() && stillHere() && performance.now() - started < 15000;
+  const allowed = () => port.enabled() && stillHere() && performance.now() - started < 15000;
   try {
     if (setupCode.length !== 43 || setupCode === password) return 'invalid';
     frame = encodeSet(ssid, password);
@@ -87,7 +103,7 @@ export async function sendEsp8266Setup(
     const phone = hello.subarray(1);
     const proof = await seal(key, hello);
     if (!allowed()) return 'unverified';
-    const challenge = await exchange(key, proof, 2, phone);
+    const challenge = await exchange(port, key, proof, 2, phone);
     if (!allowed()) return 'unverified';
     frame.set(challenge, 1);
     const request = await seal(key, frame);
@@ -95,8 +111,8 @@ export async function sendEsp8266Setup(
     if (!allowed()) return 'unverified';
     // Deliberately no retry. A lost response may mean the AP has already closed.
     failure = 'unknown';
-    const ack = await exchange(key, request, 4, phone);
-    return challenge.every((b, i) => b === ack[i]) ? 'received' : 'unknown';
+    const ack = await exchange(port, key, request, 4, phone);
+    return allowed() && challenge.every((b, i) => b === ack[i]) ? 'received' : 'unknown';
   } catch {
     return failure;
   } finally {
