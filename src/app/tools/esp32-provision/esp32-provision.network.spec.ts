@@ -88,7 +88,13 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     page.selectNetwork({ ...network, ssid }); page.password = password;
     // Identity is explicitly treated as already confirmed. This is an input
     // boundary test, not Bootstrap, authentication, GATT, or device acceptance.
-    const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
+    const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+      (page as any).confirmedIdentityContext = {
+        logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111', credentialVersion: 1,
+        locator: 'AgICAgICAgICAgICAgICAg',
+      };
+      (page as any).allocation = { deviceInstanceId: new Uint8Array(16).fill(1) };
+    });
     const open = vi.spyOn(page, 'openProvisionedDevice');
     expect(page.canProvision).toBe(true);
     await page.provision();
@@ -96,6 +102,15 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({ ssid, password });
     expect(open).not.toHaveBeenCalled(); expect(user.getAllInfo).not.toHaveBeenCalled();
     expect(page.phase).toBe('error'); // Explicit device failure; never infer Cloud success.
+  });
+
+  it('does not send WiFi when identity work returns without confirmed completion context', async () => {
+    const { page } = setup();
+    vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
+    await page.provision();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    expect(page.phase).toBe('error');
+    expect(page.result).toBeUndefined();
   });
 
   it('remembers WiFi only after an explicit click when the operation is no longer busy', () => {

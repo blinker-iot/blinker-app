@@ -121,7 +121,7 @@ describe('UI6 production provisioning templates and retained gates', () => {
     environment.deployment = originalDeployment;
   });
 
-  it('AR-4n exposes a negotiated labelled masked PoP entry without upgrading the ordinary read-only action', async () => {
+  it('AR-4n retains the shared masked PoP entry and gates manual first-install by negotiated capability', async () => {
     const f = await render(Esp32ProvisionPage); f.page.transport = 'softap';
     Object.defineProperty(f.page, 'nativeSupported', { value: true });
     f.page.capabilities = { platform: 'android', softApProvisioning: true, softApSystemConnectedReadOnly: true,
@@ -134,6 +134,11 @@ describe('UI6 production provisioning templates and retained gates', () => {
     expect(input.getAttribute('aria-describedby')).toBe('provisioning-pop-help');
     expect(f.element.querySelector('#provisioning-pop-help')?.textContent).toContain('不是热点密码');
     f.page.validateProvisioningPoP(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(input.getAttribute('aria-invalid')).not.toBe('true');
+    expect(f.element.querySelector('#provisioning-pop-error')).toBeNull();
+    // Automatic connection permits an unconfigured PoP; the manual first-install
+    // action uses the required validation branch before any native call.
+    f.page.validateProvisioningPoP(true); f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
     expect(input.getAttribute('aria-invalid')).toBe('true');
     expect(f.element.querySelector('#provisioning-pop-error')?.getAttribute('role')).toBe('alert');
     f.page.provisioningPoP = 'fixture-only';
@@ -143,8 +148,13 @@ describe('UI6 production provisioning templates and retained gates', () => {
     expect(connect).toHaveBeenCalledOnce(); expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(f.element.querySelector('.manual-connection > .system-connected-button')?.textContent).toContain('只读');
     f.page.capabilities = { ...f.page.capabilities, softApSystemConnectedFirstInstall: false } as any;
-    f.fixture.detectChanges(); await f.fixture.whenStable();
-    expect(f.element.querySelector('#provisioning-pop')).toBeNull(); expect(f.element.querySelector('#first-install-connect')).toBeNull();
+    f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
+    // SDK-managed SoftAP still accepts a PoP independently of the manual-write
+    // capability. Removing that capability must remove only its writable action.
+    expect(f.element.querySelector('#provisioning-pop')).toBe(input);
+    expect(f.element.querySelector('#first-install-connect')).toBeNull();
+    expect(f.element.querySelector('.manual-connection > .system-connected-button')?.textContent).toContain('只读');
+    expect(connect).toHaveBeenCalledOnce();
   });
 
   it('AR-4n clears temporary PoP on suspension without clearing retained request references', async () => {
