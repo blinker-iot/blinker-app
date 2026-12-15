@@ -49,6 +49,11 @@ import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-pane
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext, DeviceV2AccountSource } from '../../../core/device-v2/account-scope';
 type EditorMode = 'edit' | 'layout' | 'preview';
 
+function accessRevoked(error: unknown): boolean {
+  const status = (error as { httpStatus?: number })?.httpStatus;
+  return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
 @Component({
   selector: 'app-panel-editor', standalone: true,
   imports: [
@@ -126,6 +131,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private deviceSubscription?: Subscription;
   private destroyed = false;
   private loadVersion = 0;
+  private finishRead?: () => void;
+  private accessLost = false;
   private dragOrigin?: { items: PageLayoutWidget[]; widgets: PageLayoutWidget[] };
   private savedState = '';
   private legacyRecord?: DevicePanelRecord | null;
@@ -174,7 +181,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         || this.device.data?.state === 'connected' || this.devices.islocalDevice(this.device));
     }
 
-    return this.connectionReady && this.connectionState === 'ready' && this.connection?.signal.aborted === false
+    return !this.snapshot?.fromCache && !this.snapshot?.accessInvalidated
+      && this.connectionReady && this.connectionState === 'ready' && this.connection?.signal.aborted === false
       && this.snapshot?.manifestAccepted === true && this.snapshot.stateFresh;
   }
 
@@ -187,12 +195,14 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   }
 
   get editingAllowed(): boolean {
+    if (this.accessLost) return false;
     if (!this.embedded) return !this.saving && !this.stale && !this.consoleConflict;
     return this.editingActive && this.appActive && !this.saving && !this.editBlockedReason;
   }
 
   get editBlockedReason(): string {
     if (!this.embedded) return '';
+    if (this.accessLost) return this.error;
     if (this.consoleConflict) return '界面已在其他位置更新，当前草稿已保留。请取消当前编辑，再重新进入读取后确认。';
     let reason = '';
     try { this.assertEditContext(); }
@@ -256,7 +266,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   }
 
   ngOnInit(): void {
-    if (this.embeddedSession) this.startEmbedded(this.embeddedSession);
+    if (this.embeddedSession && (this.liveSnapshot ?? this.embeddedSession.snapshot)?.accessInvalidated) this.invalidatePanel();
+    else if (this.embeddedSession) this.startEmbedded(this.embeddedSession);
     else void this.load();
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
@@ -270,14 +281,21 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       this.refreshCards();
     }));
 
-    this.subscriptions.add(this.data.userDataLoader.subscribe(loaded => {
-      if (loaded && !this.device) void this.load();
-    }));
+    if (!this.embedded) {
+      this.subscriptions.add(this.data.userDataLoader.subscribe(loaded => {
+        if (loaded && !this.device && !this.accessLost) void this.load();
+      }));
+      const epoch = this.data.sessionEpoch;
+      this.subscriptions.add(this.data.authDataChanged?.subscribe(() => {
+        if (this.device && epoch !== this.data.sessionEpoch) this.invalidatePanel();
+      }));
+    }
   }
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (!this.embedded) return;
+    if (!this.embedded || this.accessLost) return;
     if (changes['liveSnapshot'] && this.liveSnapshot) {
+      if (this.liveSnapshot.accessInvalidated) return this.invalidatePanel();
       this.snapshot = this.liveSnapshot;
       this.refreshCards();
     }
@@ -320,6 +338,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.finishRead?.();
     if (this.discardAlert) void this.closeDiscardAlert(this.discardAlert);
     this.releasePropertyContext();
 
@@ -330,51 +349,109 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscription?.unsubscribe();
   }
 
+  private resetPanel(): void {
+    this.loadVersion++;
+    this.finishRead?.();
+    this.stateSubscription?.unsubscribe();
+    this.deviceSubscription?.unsubscribe();
+    this.disconnect();
+    this.releasePropertyContext();
+    this.propertySession++;
+    this.libraryOpen = false;
+    this.propertyCard = undefined;
+    this.device = undefined;
+    this.snapshot = undefined;
+    this.document = undefined;
+    this.record = undefined;
+    this.legacyRecord = undefined;
+    this.consoleRevision = undefined;
+    this.consoleConflict = false;
+    this.editContext = undefined;
+    this.loadedFingerprint = '';
+    this.message = this.error = this.savedState = this.fieldKey = this.newKey = this.choices = '';
+    this.dirty = this.saving = this.loading = false;
+    this.dragOrigin = undefined;
+    this.previous = [];
+    this.bindings = {};
+    this.cards.clear();
+    this.items = [];
+    this.fieldErrors.clear();
+    this.drafts.clear();
+  }
+
+  private invalidatePanel(): void {
+    if (this.destroyed || this.accessLost) return;
+    this.accessLost = true;
+    this.resetPanel();
+    if (this.discardAlert) void this.closeDiscardAlert(this.discardAlert);
+    this.error = '设备已移除或访问权限已改变，请返回设备列表。';
+    this.cd.markForCheck();
+    this.changed.emit();
+  }
+
   async load(): Promise<void> {
+    if (this.destroyed || this.embedded) return;
+    this.resetPanel();
+    this.accessLost = false;
     const device = this.data.device?.dict?.[this.id];
 
     if (!device) { this.loading = false; this.error = '未找到设备，请等待设备列表加载后重试。'; return; }
     if (device.config.isShared && !cloudConsole(device)) { this.loading = false; this.error = '此设备不支持共享编辑。'; return; }
 
-    const version = ++this.loadVersion;
+    const version = this.loadVersion;
 
     this.device = device;
     this.loading = true;
-    this.error = '';
-    this.document = undefined;
-    this.record = undefined;
-    this.consoleRevision = undefined;
-    this.consoleConflict = false;
-    this.previous = [];
-    this.fieldErrors.clear();
-    this.drafts.clear();
-
-    this.stateSubscription?.unsubscribe();
-    this.deviceSubscription?.unsubscribe();
+    // The editor may be waiting for the document, the manifest, or both.
+    // Never synthesize a zero-revision layout from an unavailable server.
+    const deadline = new Promise<never>((_, reject) => {
+      const timer = setTimeout(() => {
+        if (this.destroyed || version !== this.loadVersion || this.document) return;
+        this.loading = false;
+        this.error = this.record === undefined ? '暂时无法读取布局，请检查网络后重新读取。'
+          : '设备暂未连接，还没有可用的设备功能。请连接后重新读取。';
+        this.cd.markForCheck();
+        reject(new Error('layout read expired'));
+      }, 5500);
+      this.finishRead = () => {
+        clearTimeout(timer);
+        this.finishRead = undefined;
+        reject(new Error('layout read ended'));
+      };
+    });
+    // A synchronous access denial can retire this load before its first await.
+    void deadline.catch(() => undefined);
 
     try {
       if (this.isV2) {
         this.stateSubscription = this.deviceUi.watchState(device.deviceName).subscribe(snapshot => {
+          if (version !== this.loadVersion || this.destroyed) return;
+          if (snapshot.accessInvalidated) return this.invalidatePanel();
           this.snapshot = snapshot;
-
+          this.message = snapshot.fromCache ? '正在显示上次读取的设备功能，连接后才能控制设备。' : '';
           this.initialize();
           this.refreshCards();
         });
 
+        if (version !== this.loadVersion) { this.stateSubscription.unsubscribe(); return; }
         this.connect();
 
         const epoch = this.data.sessionEpoch;
         const context = cloudConsole(device) ? captureDeviceV2AccountContext(this.data, API.BASE_URL) : undefined;
-        const source = cloudConsole(device) ? await this.consoles.get(device.deviceName) : undefined;
+        if (context && !device.config.isShared) {
+          // watchState publishes both the local result and verified refreshes.
+          void this.deviceUi.readStoredSnapshot(device.deviceName).catch(() => undefined);
+        }
+        const source = context ? await Promise.race([this.consoles.get(device.deviceName), deadline]) : undefined;
         if (epoch !== this.data.sessionEpoch || this.destroyed || version !== this.loadVersion) return;
-        if (source && !source.capabilities.canEditConsole) throw new Error('你没有编辑此控制台的权限。');
+        if (source && !source.capabilities.canEditConsole) return this.invalidatePanel();
         if (source) {
           assertDeviceV2AccountContext(this.data, context!);
           this.editContext = context;
           this.consoleRevision = source.revision;
           installConsole(device, source);
         }
-        const record = source ? consoleLayout(source) : await this.layouts.get(device.deviceName);
+        const record = source ? consoleLayout(source) : await Promise.race([this.layouts.get(device.deviceName), deadline]);
 
         if (this.destroyed || version !== this.loadVersion) return;
 
@@ -382,9 +459,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
         this.initialize();
       } else {
-        this.legacyRecord = await this.panels.get(device);
-
+        const record = await Promise.race([this.panels.get(device), deadline]);
         if (this.destroyed || version !== this.loadVersion) return;
+        this.legacyRecord = record;
         if (this.legacyRecord) this.panels.install(device, this.legacyRecord);
 
         const panel = readLegacyPanel(device);
@@ -397,9 +474,13 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
         this.deviceSubscription = device.subject.subscribe(() => this.refreshCards());
       }
-    } catch {
+    } catch (error) {
+      if (version !== this.loadVersion || this.destroyed) return;
+      this.finishRead?.();
+      if (accessRevoked(error)) return this.invalidatePanel();
       this.loading = false;
-      this.error = '无法读取已保存的布局，请重试。原布局未修改。';
+      this.error ||= '无法读取已保存的布局，请检查网络后重新读取。原布局未修改。';
+      this.cd.markForCheck();
     }
   }
 
@@ -456,7 +537,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   }
 
   private ready(): void {
+    this.finishRead?.();
     this.loading = false;
+    this.error = '';
     this.dirty = false;
     this.savedState = this.serialize();
 
@@ -552,7 +635,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       this.commit([...this.document.widgets, widget], bindings);
 
       this.libraryOpen = false;
-    } catch (error) { this.error = error instanceof Error ? error.message : '无法添加部件'; }
+    } catch { this.error = '无法添加部件，请检查所选字段和部件参数。'; }
   }
 
   updateWidget(widget: PageLayoutWidget): void {
@@ -643,12 +726,12 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       await this.deviceUi.sendCommand(this.device.deviceName, field.key, value);
     } catch (error) {
       if (this.pending === pending && !this.destroyed) {
-        const code = (error as { code?: string })?.code;
+        const code = (error as { code?: string })?.code ?? (error instanceof Error ? error.message : '');
         const message = code === 'DEVICE_V2_READY_CANCELLED' ? ''
-          : code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' ? '操作结果尚未确认，请先检查设备状态，勿重复操作'
+          : code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' || code === 'UNKNOWN_OUTCOME' ? '操作结果尚未确认，请先检查设备状态，勿重复操作'
             : code === 'DEVICE_V2_READY_TIMEOUT' ? '设备尚未就绪，本次未发送控制指令'
               : code === 'DEVICE_V2_READY_RETIRED' ? '连接已变化，请重新连接设备'
-                : error instanceof Error ? error.message : '指令发送失败';
+                : '暂时无法控制设备，请检查连接和设备状态。';
 
         this.fieldErrors.set(field.key, message);
       }
@@ -684,8 +767,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       } else {
         this.devices.sendData(this.device, JSON.stringify({ [binding.field.key]: value }));
       }
-    } catch (error) {
-      this.fieldErrors.set(binding.field.key, error instanceof Error ? error.message : '指令发送失败');
+    } catch {
+      this.fieldErrors.set(binding.field.key, '暂时无法控制设备，请检查连接和设备状态。');
     }
 
     this.refreshCards();
@@ -693,6 +776,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   async save(returnToDevice = true): Promise<boolean> {
     if (!this.document || !this.device || this.saving || !canEditConsole(this.device)) return false;
+    const version = this.loadVersion;
+    const retired = () => this.destroyed || version !== this.loadVersion;
     if (this.consoleConflict) {
       this.error = '界面已在其他位置更新，请重新读取后确认。当前草稿已保留。';
       return false;
@@ -728,6 +813,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
           const epoch = this.data.sessionEpoch;
           const source = await this.consoles.save(this.device.deviceName,
             { layout: candidate, uiConfig: { panelMode: 'normal' } }, this.consoleRevision!);
+          if (retired()) return false;
           if (epoch !== this.data.sessionEpoch) throw new Error('账号已切换');
           this.assertEditContext();
           this.record = consoleLayout(source);
@@ -736,6 +822,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
           installConsole(this.device, source);
         } else {
           const record = await this.layouts.saveCandidate(this.device.deviceName, candidate, this.snapshot!.endpoints, revision);
+          if (retired()) return false;
           if (this.embedded) this.assertEditContext();
           this.record = record;
         }
@@ -743,6 +830,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         layoutSaved = true;
       } else {
         const record = await this.panels.save(this.device, this.document, this.bindings, this.legacyRecord?.revision ?? 0);
+        if (retired()) return false;
         if (this.embedded) this.assertEditContext();
         this.legacyRecord = record;
 
@@ -750,6 +838,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       }
 
       if (this.isV2 && !cloudConsole(this.device) && !this.device.config.isPreview && !await this.devices.saveDeviceConfig(this.device, config)) throw new Error('config-save-failed');
+      if (retired()) return false;
       if (this.embedded) this.assertEditContext();
 
       Object.assign(this.device.config, config);
@@ -759,6 +848,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       this.savedState = this.serialize();
 
       await this.notice.showToast('组件面板已保存');
+      if (retired()) return false;
 
       this.saving = false;
 
@@ -767,6 +857,11 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
       return true;
     } catch (error) {
+      if (retired()) return false;
+      if (accessRevoked(error)) {
+        this.invalidatePanel();
+        return false;
+      }
       const code = (error as { code?: string })?.code;
       if (consoleWriteConflict(error)) this.consoleConflict = true;
 
@@ -775,7 +870,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         : layoutSaved ? '布局已保存，但面板切换失败。请重试保存以完成切换。' : '保存失败，当前草稿已保留，请重试。';
 
       return false;
-    } finally { this.saving = false; this.changed.emit(); }
+    } finally { if (!retired()) { this.saving = false; this.changed.emit(); } }
   }
 
   applyProperty(widget: PageLayoutWidget): void {
@@ -805,6 +900,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   }
 
   private async saveWidgetChange(change: () => void): Promise<boolean> {
+    const version = this.loadVersion;
     const before = {
       document: this.document, bindings: this.bindings, previous: [...this.previous],
       dirty: this.dirty, savedState: this.savedState,
@@ -818,7 +914,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
       return saved;
     } finally {
-      if (!saved) {
+      if (!saved && !this.destroyed && version === this.loadVersion) {
         this.document = before.document;
         this.bindings = before.bindings;
         this.previous = before.previous;
@@ -834,6 +930,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   }
 
   async canDeactivate(nextUrl?: string): Promise<boolean> {
+    if (this.accessLost) return true;
     if (this.saving) return false;
     if (this.propertyContext && nextUrl?.split('?')[0] === this.widgetUrl(this.propertyContext.widgetId)) return true;
     if (!this.dirty && !this.propertyEditor?.hasUnappliedChanges) {
@@ -935,7 +1032,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         return extra ? [{ field: extra, value: extra.value }] : [];
       }), error: this.fieldErrors.get(field.key) ?? '',
       disabled: this.mode === 'preview' && (this.pending.has(field.key) || !this.canControl
-        || (this.device?.config.isShared && this.device.data.commandEndpointKeys !== null
+        || (this.device?.config.isShared === true && this.device.data.commandEndpointKeys !== null
           && !this.device.data.commandEndpointKeys?.includes(field.key))) };
   }
 

@@ -12,6 +12,10 @@ import { DeviceV2Page } from './v2/device-v2.page';
 
 interface V2SeedOwner {
   logicalDeviceId: string;
+  consoleRevision?: number;
+  consoleSession?: number;
+  consoleDevice?: BlinkerDevice;
+  consoleConflict: boolean;
   panelLayoutReady: boolean;
   storedLayout?: DeviceV2PageLayoutRecord;
   connection?: DeviceUiConnection;
@@ -48,6 +52,11 @@ describe('device detail inline editing ownership', () => {
     page.device = device; page.snapshot = snapshot;
     const owner = page as unknown as V2SeedOwner;
     owner.logicalDeviceId = id;
+    // Match loadLayout's successful cloud read. Console CAS revision and
+    // layout revision are distinct, and the read belongs to this host/device.
+    owner.consoleRevision = 100;
+    owner.consoleSession = host.sessionVersion;
+    owner.consoleDevice = device;
     owner.applyStoredLayout(record, snapshot);
     owner.pageVisible = true;
     const close = vi.fn(), controller = new AbortController();
@@ -91,12 +100,25 @@ describe('device detail inline editing ownership', () => {
     const f = v2Harness(), before = structuredClone(f.page.layout);
     expect(f.page.beginPanelEdit()).toBe(true);
     expect(f.page.panelEditSession).toMatchObject({ device: f.device, document: before, record: { revision: 7 } });
+    expect(f.page.panelEditSession?.consoleRevision).toBe(100);
     expect(f.page.panelRevision).toBe(7); expect(f.owner.connection).toBe(f.connection);
     expect(f.port.openConnection).not.toHaveBeenCalled(); expect(f.close).not.toHaveBeenCalled();
     f.page.endPanelEdit();
     expect(f.page.panelEditSession).toBeUndefined(); expect(f.page.layout).toEqual(before);
     expect(f.owner.connection).toBe(f.connection); expect(f.port.openConnection).not.toHaveBeenCalled();
   });
+
+  it.each(['missing', 'old session', 'different device object', 'conflict'] as const)(
+    'does not borrow a cloud console with %s', reason => {
+      const f = v2Harness();
+      if (reason === 'missing') f.owner.consoleRevision = undefined;
+      if (reason === 'old session') f.owner.consoleSession = 0;
+      if (reason === 'different device object') f.owner.consoleDevice = { ...f.device };
+      if (reason === 'conflict') f.owner.consoleConflict = true;
+      expect(f.page.beginPanelEdit()).toBe(false);
+      expect(f.page.panelEditSession).toBeUndefined();
+      expect(f.port.openConnection).not.toHaveBeenCalled();
+    });
 
   it('accepts the confirmed record into the existing V2 object without a component event or connection replacement', () => {
     const f = v2Harness(), events = vi.fn(); f.device.subject.subscribe(events);

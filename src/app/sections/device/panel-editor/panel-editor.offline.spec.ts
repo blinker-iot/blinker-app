@@ -1,0 +1,166 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { BehaviorSubject, Subject } from 'rxjs';
+import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { PanelEditorPage } from './panel-editor.page';
+import { PanelWidgetEditorContextService } from './panel-widget-editor-context.service';
+
+describe('panel editor offline and permission boundaries', () => {
+  const id = 'device_11111111-1111-4111-8111-111111111111';
+  const cached: DeviceUiSnapshot = {
+    manifestAccepted: true, manifestRevision: 2, manifestFingerprint: 'ab'.repeat(32),
+    fromCache: true, stateFresh: false, stateRevision: null,
+    endpoints: [{ id: 1, key: 'power', role: 'property', valueType: 'boolean',
+      readable: true, writable: true, notifies: true }],
+  };
+  const online: DeviceUiSnapshot = { ...cached, fromCache: false, stateFresh: true, stateRevision: 4 };
+  const invalid: DeviceUiSnapshot = { accessInvalidated: true, manifestAccepted: false,
+    manifestFingerprint: null, manifestRevision: null, stateFresh: false, stateRevision: null, endpoints: [] };
+  const empty = { ...invalid, accessInvalidated: false };
+  const pages: PanelEditorPage[] = [];
+  afterEach(() => { for (const page of pages.splice(0)) page.ngOnDestroy(); vi.useRealTimers(); });
+
+  function setup(snapshot = cached) {
+    const device = { id, deviceName: id, cloudEnabled: true, config: { mode:'bbp2', canEditConsole:true },
+      data:{}, subject: new Subject() };
+    const data = { auth:{uuid:'owner'}, sessionEpoch:1, device:{dict:{[id]:device}},
+      authDataChanged:new Subject(), userDataLoader:new BehaviorSubject(true) };
+    const state = new BehaviorSubject<DeviceUiSnapshot>(snapshot);
+    const connection = {signal:new AbortController().signal, close:vi.fn(), ready:Promise.resolve()};
+    const port = { appActive:new BehaviorSubject(true), watchState:() => state, openConnection:vi.fn(() => connection),
+      watchConnection: () => new BehaviorSubject('ready'), sendCommand:vi.fn(), readStoredSnapshot:vi.fn(async () => snapshot) };
+    const source = {logicalDeviceId:id, revision:7, uiConfig:{panelMode:'normal'}, layout:null,
+      capabilities:{canEditConsole:true, canRead:true, canCommand:true, commandEndpointKeys:null}};
+    const consoles = {get:vi.fn(async () => source), save:vi.fn(async () => source)};
+    const page = new PanelEditorPage({snapshot:{paramMap:{get:()=>id}}} as never, data as never, {} as never,
+      port as never, {} as never, {} as never, {} as never, {showToast:vi.fn()} as never,
+      {} as never, {markForCheck:vi.fn()} as never, {} as never, new PanelWidgetEditorContextService(), consoles as never);
+    pages.push(page);
+    return { page, state, source, port, data, device, consoles, connection };
+  }
+
+  it('renders cached controls without sending, then accepts live control and sanitizes errors', async () => {
+    const {page, state, port} = setup();
+    await page.load();
+    page.ionViewWillEnter();
+    await Promise.resolve();
+    page.setMode('preview');
+    expect(page.loading).toBe(false);
+    expect(page.message).toContain('上次');
+    expect(page.document?.widgets[0].type).toBe('switch');
+    const card = () => page.cards.get(page.items[0].widgetId)!;
+    expect(card().disabled).toBe(true);
+    const send = () => (page as any).sendPreview(cached.endpoints[0], true);
+    await send();
+    expect(port.sendCommand).not.toHaveBeenCalled();
+    state.next(online);
+    expect(card().disabled).toBe(false);
+    port.sendCommand.mockRejectedValueOnce(new Error('DEVICE_ERROR raw internal details'));
+    await send();
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    expect(card().error).toMatch(/连接/);
+    expect(card().error).not.toContain('DEVICE_ERROR');
+    port.sendCommand.mockRejectedValueOnce(new Error('DEVICE_V2_COMMAND_OUTCOME_UNKNOWN'));
+    await send();
+    expect(card().error).toContain('勿重复操作');
+  });
+
+  it('stops the spinner when capability synchronization stalls, then recovers on a live snapshot', async () => {
+    vi.useFakeTimers();
+    const {page,state,port} = setup(empty);
+    await page.load();
+    expect(port.readStoredSnapshot).toHaveBeenCalledWith(id);
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(page.loading).toBe(false);
+    expect(page.error).toContain('连接');
+    state.next(online);
+    expect(page.error).toBe('');
+    expect(page.document?.widgets).toHaveLength(1);
+  });
+
+  it('bounds a stalled layout read and ignores a late document instead of seeding a zero-revision write', async () => {
+    vi.useFakeTimers();
+    const {page,consoles,source,device} = setup();
+    let finish!: (value: typeof source) => void;
+    consoles.get.mockReturnValueOnce(new Promise(resolve => {finish=resolve;}));
+    const pending = page.load();
+    await vi.advanceTimersByTimeAsync(5500);
+    await pending;
+    expect(page.loading).toBe(false);
+    expect(page.error).toContain('布局');
+    finish({...source,uiConfig:{panelMode:'custom'}});
+    await Promise.resolve();
+    expect(device.config).not.toHaveProperty('panelMode');
+    expect(page.document).toBeUndefined();
+    expect(await page.save(false)).toBe(false);
+    expect(consoles.save).not.toHaveBeenCalled();
+    await page.load();
+    expect(page.document?.widgets).toHaveLength(1);
+  });
+
+  it('retires the draft, undo stack and delayed save when access is revoked', async () => {
+    const {page,state,source,consoles,device,connection} = setup(online);
+    await page.load();
+    page.ionViewWillEnter();
+    page.updateWidget({...page.document!.widgets[0],title:'测试'});
+    expect(page.dirty).toBe(true);
+    let finish!: (value:typeof source) => void;
+    consoles.save.mockReturnValueOnce(new Promise(resolve => {finish=resolve;}));
+    const pending = page.save(false);
+    expect(page.saving).toBe(true);
+    state.next(invalid);
+    finish({...source,uiConfig:{panelMode:'custom'}});
+    expect(await pending).toBe(false);
+    expect(page.editingAllowed).toBe(false);
+    expect(page.cards.size).toBe(0);
+    expect(page.items).toHaveLength(0);
+    expect(page.canUndo).toBe(false);
+    expect(page.document).toBeUndefined();
+    expect(device.config).toMatchObject({panelMode:'normal'});
+    expect(connection.close).toHaveBeenCalled();
+    expect(page.error).toContain('权限');
+    expect(await page.canDeactivate()).toBe(true);
+  });
+
+  it('does not restore a revoked panel from an older load', async () => {
+    const {page,state,consoles,source,device} = setup();
+    let finish!: (value: typeof source) => void;
+    consoles.get.mockReturnValueOnce(new Promise(resolve => {finish=resolve;}));
+    const pending=page.load();
+    state.next(invalid);
+    await pending;
+    finish(source);
+    await Promise.resolve();
+    expect(page.error).toContain('权限');
+    expect(page.document).toBeUndefined();
+    expect(device.config).not.toHaveProperty('panelMode');
+  });
+
+  it('does not restore the previous property draft on a rejected write after revocation', async () => {
+    const {page, consoles} = setup(online);
+    await page.load();
+    consoles.save.mockRejectedValueOnce({httpStatus:403, code:'DEVICE_CONSOLE_EDIT_FORBIDDEN'});
+    const edit = (page as any).saveWidgetChange(() => page.updateWidget({...page.document!.widgets[0], title:'临时'}));
+    expect(await edit).toBe(false);
+    expect(page.document).toBeUndefined();
+    expect(page.cards.size).toBe(0);
+    expect(page.error).toContain('权限');
+    expect(page.saving).toBe(false);
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it('retires inline property and undo state on explicit invalidation without acquiring another connection', () => {
+    const {page, device, port} = setup();
+    page.embeddedSession = { device, document: { schemaVersion:1, columns:8, widgets:[] }, record:null, snapshot:online } as any;
+    page.liveSnapshot = online;
+    page.ngOnInit();
+    expect(page.document).toBeDefined();
+    page.openLibrary();
+    page.liveSnapshot = invalid;
+    page.ngOnChanges({liveSnapshot:{} as any});
+    expect(page.document).toBeUndefined();
+    expect(page.libraryOpen).toBe(false);
+    expect(page.editingAllowed).toBe(false);
+    expect(page.editBlockedReason).toContain('权限');
+    expect(port.openConnection).not.toHaveBeenCalled();
+  });
+});
