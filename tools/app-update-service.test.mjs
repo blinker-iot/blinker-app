@@ -292,3 +292,33 @@ register('a malformed feed response does not consume the next explicit check',as
  h.native.getLatest=async()=>({kind:'up_to_date'});
  await h.service.checkUpdate();assert.equal(h.service.state.phase,'current');
 });
+register('a second foreground visit during a status read gets one fresh snapshot',async()=>{
+ const h=harness({nativeAuto:true}),gate=deferred();await h.service.init();
+ let reads=0;
+ h.native.current=async()=>++reads===1?gate.promise:{bundle:{...h.active,version:'2.0'}};
+ h.pause();h.resume();await turn();
+ h.pause();h.resume();h.pause();h.resume();
+ gate.resolve({bundle:h.active});await turn();
+ assert.equal(reads,2);assert.equal(h.service.state.currentVersion,'2.0');
+ assert.equal(h.calls.length,0);
+});
+for (const outcome of ['match','changed','foreign','duplicate','missing']) {
+ register('a late download needs a fresh unique native receipt before reuse: '+outcome,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness(),stall=deferred(),receipt={...h.candidate,checksum:'1'.repeat(64)};
+  h.native.download=()=>{h.calls.push(['download']);return stall.promise;};
+  await h.service.checkUpdate();const request=h.service.downloadUpdate();await turn();
+  t.mock.timers.tick(120000);await turn();await request;
+  const copies=outcome==='missing'?[]:outcome==='duplicate'?[receipt,receipt]:
+   [outcome==='foreign'?{...receipt,checksum:'2'.repeat(64)}:receipt];
+  h.native.list=async()=>({bundles:[h.active,...copies]});
+  if(outcome==='changed')h.native.current=async()=>({bundle:{...h.active,id:'another'}});
+  stall.resolve(receipt);await turn();
+  if(outcome==='match'){
+   assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'2.0');
+   await h.service.checkUpdate(true);await h.service.downloadUpdate(true);
+  } else assert.notEqual(h.service.state.phase,'ready');
+  assert.equal(h.calls.filter(c=>c[0]==='download').length,1);
+  assert.equal(h.calls.some(c=>c[0]==='next'||c[0]==='reload'),false);
+ });
+}

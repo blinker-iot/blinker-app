@@ -28,12 +28,14 @@ export class UpdateService implements OnDestroy {
   private preferenceOperation?: Promise<boolean>;
   private latest?: AppLatest;
   private selected?: AppBundle;
+  private lateDownload?: AppBundle;
   private queryRetired = false;
   private active = false;
   private foregroundVisit = 0;
   private destroyed = false;
   private nativeWorking = false;
   private pendingNative?: NativeOperation;
+  private refreshQueued = false;
   private nativeAutomatic = true;
   private automaticAttempted = false;
   private automaticQueued = false;
@@ -83,7 +85,7 @@ export class UpdateService implements OnDestroy {
           this.active = active;
           if (!active) { this.foregroundVisit++; this.cancelCheck(); }
           else if (this.initialized) {
-            if (this.nativeAutomatic) void this.refreshStatus();
+            if (this.nativeAutomatic || this.lateDownload) this.requestNativeRefresh();
             else this.maybeAutomatic();
           }
         }));
@@ -167,6 +169,16 @@ export class UpdateService implements OnDestroy {
     // getLatest has no abort contract. Never claim Worker cancellation or enqueue a replacement.
   }
   refreshStatus(): Promise<void> { return this.operation ?? this.run(() => this.snapshot(), 'read'); }
+  private requestNativeRefresh(): void {
+    if (this.destroyed || !this.active || this.refreshQueued) return;
+    if (!this.operation) { void this.refreshStatus(); return; }
+    // One fresh read after the current operation covers all missed resumes.
+    this.refreshQueued = true;
+    void this.operation.then(() => {
+      this.refreshQueued = false;
+      this.requestNativeRefresh();
+    });
+  }
   downloadUpdate(retryFailed = false): Promise<void> {
     return this.download(retryFailed);
   }
@@ -183,10 +195,17 @@ export class UpdateService implements OnDestroy {
       const copies = before.filter(bundle => bundle.version === latest.version);
       if (copies.length > 1 || copies.some(bundle => !['pending', 'success', ...(retryFailed ? ['error'] : [])].includes(bundle.status))) throw new Error('CACHE_UNRESOLVED');
       this.patch({ phase: 'downloading', progress: 0, error: null });
+      const base = this.currentId;
+      const remember = (value: AppBundle) => {
+        if (this.currentId !== base || this.latest !== latest || this.nativeAutomatic || this.destroyed) return;
+        const receipt = this.bundle(value);
+        if (receipt.version === latest.version && receipt.id !== base && receipt.checksum
+          && ['pending', 'success'].includes(receipt.status)) this.lateDownload = receipt;
+      };
       const bundle = this.bundle(await this.observe(this.native.download({ version: latest.version, url: latest.url,
         ...(latest.checksum ? { checksum: latest.checksum } : {}),
         ...(latest.sessionKey ? { sessionKey: latest.sessionKey } : {}),
-        ...(latest.manifest ? { manifest: latest.manifest } : {}) }), DOWNLOAD_WAIT_MS, 'download'));
+        ...(latest.manifest ? { manifest: latest.manifest } : {}) }), DOWNLOAD_WAIT_MS, 'download', remember));
       if (bundle.version !== latest.version || !['pending', 'success'].includes(bundle.status)) throw new Error('DOWNLOAD_UNRESOLVED');
       this.nativeWorking = false;
       this.selected = bundle;
@@ -222,7 +241,7 @@ export class UpdateService implements OnDestroy {
   }
   // A timeout ends the UI wait only. A dispatched job keeps its reservation
   // until the actual native promise settles. Never resume the expired chain.
-  private async observe<T>(reply: Promise<T>, limit: number, kind?: NativeOperation): Promise<T> {
+  private async observe<T>(reply: Promise<T>, limit: number, kind?: NativeOperation, onLate?: (value: T) => void): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -233,9 +252,12 @@ export class UpdateService implements OnDestroy {
             if (this.destroyed) return;
             this.patch({ phase: this.nativeWorking ? 'waiting' : 'idle', nativeWorking: this.nativeWorking,
               progress: null, availableVersion: '', error: null });
-            if (kind !== 'check' && this.active) void this.refreshStatus();
+            if (kind !== 'check') this.requestNativeRefresh();
           };
-          void reply.then(settled, settled);
+          void reply.then(value => {
+            try { onLate?.(value); } catch { /* Ignore malformed late receipts. */ }
+            settled();
+          }, settled);
         }
         reject(new Error('UPDATE_WAIT_EXPIRED'));
       }, limit);
@@ -266,6 +288,7 @@ export class UpdateService implements OnDestroy {
       && (actual.checksum ?? '') === (expected.checksum ?? '') && ['pending', 'success'].includes(actual.status);
   }
   private async snapshot(): Promise<AppBundle[]> {
+    const receipt = this.lateDownload;
     const [current, list, auto, next] = await this.observe(Promise.all([
       this.native.current(), this.native.list({ raw: true }), this.native.isAutoUpdateEnabled(), this.native.getNextBundle(),
     ]), STATE_WAIT_MS);
@@ -285,6 +308,15 @@ export class UpdateService implements OnDestroy {
     this.currentId = active.id;
     if (changed) { this.latest = undefined; this.queryComplete = false; }
     this.nativeWorking = bundles.some(bundle => bundle.status === 'downloading' || bundle.status === 'deleting');
+    if (receipt && this.lateDownload === receipt && !this.nativeWorking) {
+      // A completed manual download is not necessarily scheduled as next.
+      // Reconcile the exact returned ID, never infer ownership from version.
+      this.lateDownload = undefined;
+      const copies = bundles.filter(b => b.id === receipt.id || b.version === receipt.version);
+      if (next == null && !changed && !auto.enabled && copies.length === 1
+        && this.sameCandidate(receipt, copies[0])) this.selected = copies[0];
+    }
+    if (changed || auto.enabled) this.lateDownload = undefined;
     if (this.selected?.id === active.id) this.selected = undefined;
     const phase = this.pendingNative || bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
       : this.nativeWorking ? 'downloading' : this.selected ? 'ready'
@@ -307,7 +339,7 @@ export class UpdateService implements OnDestroy {
       if (typeof event?.percent === 'number' && Number.isFinite(event.percent)) this.patch({ progress: Math.max(0, Math.min(100, event.percent)) });
     } else {
       // Failure events lack a guaranteed job ID. Only a fresh snapshot or our settled download releases the guard.
-      if (name === 'downloadComplete' && this.nativeAutomatic && this.active && !this.operation) void this.refreshStatus();
+      if (name === 'downloadComplete' && this.nativeAutomatic) this.requestNativeRefresh();
       if (name === 'downloadFailed' || name === 'updateFailed') this.patch({ phase: 'error', error: name === 'updateFailed' ? 'apply' : 'download' });
     }
   }
