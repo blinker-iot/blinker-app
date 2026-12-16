@@ -26,14 +26,16 @@ async function seal(key: CryptoKey, message: Uint8Array<ArrayBuffer>): Promise<s
 
 type SetupPort = Pick<typeof CapacitorHttp, 'request'> & { enabled: () => boolean };
 
+type WaitForStep = <T>(step: Promise<T>) => Promise<T>;
+
 async function exchange(
-  port: SetupPort, key: CryptoKey, body: string, type: number, phone: Uint8Array,
+  port: SetupPort, key: CryptoKey, body: string, type: number, phone: Uint8Array, wait: WaitForStep,
 ): Promise<Uint8Array> {
-  const reply = await port.request({
+  const reply = await wait(port.request({
     url: endpoint, method: 'POST', data: body, responseType: 'text',
     headers: { 'Content-Type': 'application/jose', 'Cache-Control': 'no-store' },
     disableRedirects: true, connectTimeout: 3500, readTimeout: 3500,
-  });
+  }));
   if (reply.status !== 200 || reply.url !== endpoint || typeof reply.data !== 'string' ||
       reply.data.length > 280) throw new Error('response');
   const parts = reply.data.split('.');
@@ -41,9 +43,9 @@ async function exchange(
   const encrypted = new Uint8Array(49);
   encrypted.set(base64UrlDecode(parts[3], 33));
   encrypted.set(base64UrlDecode(parts[4], 16), 33);
-  const message = new Uint8Array(await crypto.subtle.decrypt({
+  const message = new Uint8Array(await wait(crypto.subtle.decrypt({
     name: 'AES-GCM', iv: base64UrlDecode(parts[2], 12).slice(), additionalData: aad, tagLength: 128,
-  }, key, encrypted));
+  }, key, encrypted)));
   try {
     if (message[0] !== type || !phone.every((b, i) => b === message[1 + i]) ||
         !message.subarray(17).some(Boolean)) throw new Error('binding');
@@ -72,50 +74,60 @@ function encodeSet(ssid: string, password: string): Uint8Array<ArrayBuffer> {
 // The native entry point owns the build and Android checks. The protocol
 // below has no default transport, so offline tests can supply a local peer.
 export function sendEsp8266Setup(
-  setupCode: string, ssid: string, password: string, stillHere: () => boolean,
+  setupCode: string, ssid: string, password: string, stillHere: () => boolean, signal?: AbortSignal,
 ): Promise<SetupOutcome> {
   return exchangeEsp8266Setup({
     enabled: esp8266LabEnabled,
     request: options => CapacitorHttp.request(options),
-  }, setupCode, ssid, password, stillHere);
+  }, setupCode, ssid, password, stillHere, signal);
 }
 
 export async function exchangeEsp8266Setup(
   port: SetupPort,
-  setupCode: string, ssid: string, password: string, stillHere: () => boolean,
+  setupCode: string, ssid: string, password: string, stillHere: () => boolean, signal?: AbortSignal,
 ): Promise<SetupOutcome> {
-  if (!port.enabled() || !stillHere() || !globalThis.crypto?.subtle) return 'disabled';
+  if (!port.enabled() || !stillHere() || signal?.aborted || !globalThis.crypto?.subtle) return 'disabled';
   let raw: Uint8Array<ArrayBuffer> | undefined;
   let frame: Uint8Array<ArrayBuffer> | undefined;
   let failure: SetupOutcome = 'invalid';
   const started = performance.now();
-  const allowed = () => port.enabled() && stillHere() && performance.now() - started < 15000;
+  // Android connect/read timeouts do not guarantee a bridge callback. End the
+  // wait even on pause or a wedged bridge, without claiming a sent POST was cancelled.
+  const budgetMs = 15000;
+  let stop!: () => void;
+  const stopped = new Promise<never>((_, reject) => { stop = () => reject(new Error('interrupted')); });
+  const deadline = setTimeout(stop, budgetMs);
+  signal?.addEventListener('abort', stop, { once: true });
+  const wait: WaitForStep = step => Promise.race([step, stopped]);
+  const allowed = () => !signal?.aborted && port.enabled() && stillHere() && performance.now() - started < budgetMs;
   try {
     if (setupCode.length !== 43 || setupCode === password) return 'invalid';
     frame = encodeSet(ssid, password);
     raw = base64UrlDecode(setupCode, 32) as Uint8Array<ArrayBuffer>;
     setupCode = password = ssid = '';
     failure = 'unverified';
-    const key = await crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const key = await wait(crypto.subtle.importKey('raw', raw, 'AES-GCM', false, ['encrypt', 'decrypt']));
     raw.fill(0);
     const hello = random(17);
     hello[0] = 1;
     const phone = hello.subarray(1);
-    const proof = await seal(key, hello);
+    const proof = await wait(seal(key, hello));
     if (!allowed()) return 'unverified';
-    const challenge = await exchange(port, key, proof, 2, phone);
+    const challenge = await exchange(port, key, proof, 2, phone, wait);
     if (!allowed()) return 'unverified';
     frame.set(challenge, 1);
-    const request = await seal(key, frame);
+    const request = await wait(seal(key, frame));
     frame.fill(0);
     if (!allowed()) return 'unverified';
     // Deliberately no retry. A lost response may mean the AP has already closed.
     failure = 'unknown';
-    const ack = await exchange(port, key, request, 4, phone);
+    const ack = await exchange(port, key, request, 4, phone, wait);
     return allowed() && challenge.every((b, i) => b === ack[i]) ? 'received' : 'unknown';
   } catch {
     return failure;
   } finally {
+    clearTimeout(deadline);
+    signal?.removeEventListener('abort', stop);
     frame?.fill(0);
     raw?.fill(0);
   }

@@ -125,6 +125,34 @@ describe('ESP8266 setup only on lab Android', () => {
     expect(http).toHaveBeenCalledTimes(phase === 'hello' ? 1 : 2);
   });
 
+  it.each(['hello', 'set'])('bounds a missing native %s callback, including a late valid reply', async phase => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      let dispatch!: () => void;
+      let release!: () => void;
+      const requested = new Promise<void>(resolve => { dispatch = resolve; });
+      if (phase === 'set') http.mockImplementationOnce(hello);
+      http.mockImplementationOnce(call => new Promise(resolve => {
+        const response = phase === 'hello' ? hello(call) : reply(4, phone);
+        release = () => resolve(response);
+        dispatch();
+      }));
+      let outcome: string | undefined;
+      const pending = sendEsp8266Setup(code, ssid, password, stay).then(value => { outcome = value; });
+      await requested;
+      await vi.advanceTimersByTimeAsync(15000);
+      const onDeadline = outcome;
+      release();
+      await pending;
+      expect(onDeadline).toBe(phase === 'hello' ? 'unverified' : 'unknown');
+      expect(outcome).toBe(onDeadline);
+      expect(http).toHaveBeenCalledTimes(phase === 'hello' ? 1 : 2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('ignores a valid acknowledgement from a page the user left', async () => {
     let visible = true;
     http.mockImplementationOnce(hello).mockImplementationOnce(() => {
