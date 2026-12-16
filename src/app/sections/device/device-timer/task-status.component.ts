@@ -30,9 +30,9 @@ import { taskOperationText } from './device-timer.models';
       </details>
       }
       </section>
-    @if ((!timer.busy && !timer.ready) || timer.canInitialize) {
+    @if ((timer.canRefresh && !timer.ready) || timer.canInitialize) {
       <div class="workflow-actions task-recovery-actions">
-        @if (!timer.busy && !timer.ready) { <ion-button fill="outline" (click)="timer.refresh()">重新查询</ion-button> }
+        @if (timer.canRefresh && !timer.ready) { <ion-button fill="outline" (click)="timer.refresh()">重新查询</ion-button> }
         @if (timer.canInitialize) { <ion-button (click)="initialize()">{{ timer.journal.authority ? '恢复原授权同步' : '启用/同步本机任务授权' }}</ion-button> }
       </div>
     }
@@ -49,7 +49,7 @@ import { taskOperationText } from './device-timer.models';
         </details>
         <div class="workflow-actions">
         <ion-button fill="outline" [disabled]="!timer.canRetry" (click)="retry()">恢复原请求</ion-button>
-        <ion-button fill="outline" [disabled]="timer.busy" (click)="timer.refresh()">查询当前任务</ion-button>
+        <ion-button fill="outline" [disabled]="!timer.canRefresh" (click)="timer.refresh()">查询当前任务</ion-button>
         <ion-button fill="clear" [disabled]="!timer.canReviewPending" (click)="forget()">已核对，停止追踪原请求</ion-button>
         </div>
       </section>

@@ -124,19 +124,25 @@ export class TimerService implements OnDestroy {
     private readonly data: DataService, private readonly manifests: DeviceV2ManifestCache,
     @Inject(AppVisibilityService) private readonly visibility: AppVisibilityService | null = null) {
     this.subscription = data.authDataChanged.subscribe(() => {
-      if (this.account && (data.auth?.uuid !== this.account.accountId || data.sessionEpoch !== this.account.sessionEpoch)) {
-        this.close(); this.error = taskErrorText(new Error('TASK_ACCOUNT_CHANGED'));
+      if (!this.account && (this.controller || this.resumeId) && data.auth?.uuid) {
+        // Cold start may restore a user before inventory is ready.
+        this.account = context(data);
       }
+      if (this.account && !this.sameAccount) this.accountChanged();
     });
     if (visibility) this.subscription.add(visibility.active.subscribe(active => {
       if (!active && (this.controller || this.readFailed)) {
-        const id = this.id;
+        const id = this.id, account = this.account;
         // Preserve a failed read as a manual recovery state, not a foreground
         // retry trigger. Still abort and release all work while hidden.
         if (this.readFailed) this.stopView(); else this.close();
+        // Keep the owner of a suspended view. It cannot be reopened by a
+        // different login, even if the route and logical id stayed the same.
+        this.account = account;
         this.resumeId = id;
       } else if (active && this.resumeId) {
         const id = this.resumeId; this.resumeId = undefined;
+        if (this.account && !this.sameAccount) { this.accountChanged(); return; }
         if (this.readFailed) {
           // Retained display evidence still belongs to the original account
           // and owner view, even if a hidden-page change emitted no event.
@@ -166,8 +172,26 @@ export class TimerService implements OnDestroy {
       && field.kind === 0 && types[field.type] === expected);
   }
   private get foreground(): boolean { return this.visibility?.active.value ?? true; }
+  private get sameAccount(): boolean {
+    return !!this.account && this.account.authority === API.BASE_URL &&
+      this.account.accountId === this.data.auth?.uuid && this.account.sessionEpoch === this.data.sessionEpoch;
+  }
+  private accountChanged(): void {
+    this.close();
+    this.error = taskErrorText(new Error('TASK_ACCOUNT_CHANGED'));
+  }
+  private get entryAvailable(): boolean {
+    const carrier = this.displayedCarrier();
+    return carrier !== null && taskEntryState(this.data.device?.dict?.[this.id], carrier === 'ble-typed-v3').available;
+  }
+  private get canAct(): boolean {
+    return this.canRefresh && !!this.controller && this.sameAccount && this.entryAvailable;
+  }
+  get canRefresh(): boolean {
+    return this.foreground && !this.busy && !this.readbackBusy && (!!this.controller || this.readFailed);
+  }
   private get usedSlots(): number { return this.state().creationCount ?? this.records.length; }
-  get canWrite(): boolean { return this.foreground && this.ready && !this.busy && !this.readbackBusy && !this.pending; }
+  get canWrite(): boolean { return this.canAct && this.ready && !this.pending; }
   get canCreate(): boolean {
     return this.canWrite && this.targets.length > 0 && this.capacity !== null && this.usedSlots < this.capacity;
   }
@@ -192,14 +216,15 @@ export class TimerService implements OnDestroy {
       : '设备本地执行，通过云端查询和管理。查询与管理需要设备云端连接。';
   }
   get canInitialize(): boolean {
-    return this.foreground && !this.busy && !this.readbackBusy && !!this.controller && !this.recoveryUnsupported
+    return this.canAct && !this.recoveryUnsupported
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
-  get canRetry(): boolean { return this.foreground && !!this.controller && !!this.pending && !this.busy && !this.readbackBusy && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
+  get canRetry(): boolean { return this.canAct && !!this.pending && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
   private get recoveryUnsupported(): boolean { return this.lastCode === 'TASK_AUTHORITY_RECOVERY_UNSUPPORTED'; }
   private lastCode = '';
   async open(id: string, view: TaskView = 'table'): Promise<void> {
     this.close(); this.id = id; this.view = view; this.notice = '';
+    if (this.data.auth?.uuid) this.account = context(this.data);
     if (!this.foreground) { this.resumeId = id; return; }
     const generation = this.viewGeneration, deadline = performance.now() + OPERATION_BUDGET_MS;
     const started = performance.now(), timing = clientTimings.begin('timer', 'open');
@@ -222,7 +247,8 @@ export class TimerService implements OnDestroy {
         controller.signal.throwIfAborted();
         if (this.controller !== controller) return;
       }
-      this.account = context(this.data);
+      if (this.account) this.assertAccount();
+      else this.account = context(this.data);
       const carrier = this.client.carrierFor(id);
       if (!taskEntryState(this.data.device?.dict?.[id], carrier === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
       this.displayedCarrier.set(carrier);
@@ -268,8 +294,15 @@ export class TimerService implements OnDestroy {
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
   async refresh(readback = false, deadline = performance.now() + OPERATION_BUDGET_MS): Promise<void> {
-    if (this.busy || this.readbackBusy || !this.foreground) return;
-    if (!this.controller) { if (this.id) await this.open(this.id, this.view); return; }
+    // A rejected open may have a controller without a validated carrier. A
+    // manual retry must go through bootstrap and admission again. A closed
+    // route (including logout) cannot be revived by a late refresh click.
+    if (!this.canRefresh) return;
+    if (this.account && !this.sameAccount) { this.accountChanged(); return; }
+    if (!this.controller || !this.displayedCarrier()) {
+      if (this.id) await this.open(this.id, this.view);
+      return;
+    }
     const controller = this.controller, started = performance.now(), operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
     this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
@@ -278,6 +311,7 @@ export class TimerService implements OnDestroy {
     this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
     this.timings = { ...this.timings, refreshMs: null };
     try {
+      this.assertCurrent(controller);
       const observeCapacity = (capacity: number) => {
         this.assertOperation(controller, operation);
         this.state.update(s => ({ ...s, observedCapacity: capacity }));
@@ -358,7 +392,7 @@ export class TimerService implements OnDestroy {
       this.notice = '仅停止追踪原请求；设备上可能已安装/执行的任务没有被取消。';
     } finally { if (this.controller === controller) this.busy = false; }
   }
-  get canReviewPending(): boolean { return this.ready && this.state().creationCount === null && !!this.pending && !this.busy; }
+  get canReviewPending(): boolean { return this.canAct && this.ready && this.state().creationCount === null && !!this.pending; }
   private async mutate(send: (signal: AbortSignal, onDispatch: () => void) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
     const controller = this.controller; if (!controller) return false;
     const started = performance.now(), operation = ++this.operation;
@@ -399,6 +433,9 @@ export class TimerService implements OnDestroy {
         notice: this.notice, expires: performance.now() + OPERATION_BUDGET_MS });
     } catch (error) {
       if (this.controller === controller && this.operation === operation) {
+        // A late error cannot authorize inspection of a replacement account's
+        // journal. The old intent remains owned by its original client scope.
+        try { this.assertCurrent(controller); } catch (changed) { this.fail(changed); return false; }
         this.fail(error);
         if (['TASK_ATTEMPT_WRITE_BUDGET', 'TASK_ATTEMPT_START_COOLDOWN'].includes(taskErrorCode(error))) {
           this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
@@ -456,15 +493,21 @@ export class TimerService implements OnDestroy {
     controller.signal.throwIfAborted();
     if (this.controller !== controller) throw new Error('TASK_ACCOUNT_CHANGED');
     this.assertAccount();
+    if (!this.entryAvailable) throw new Error('TASK_PAGE_UNAVAILABLE');
   }
   private assertAccount(): void {
-    if (!this.account || this.account.accountId !== this.data.auth?.uuid
-      || this.account.sessionEpoch !== this.data.sessionEpoch) throw new Error('TASK_ACCOUNT_CHANGED');
+    if (!this.sameAccount) throw new Error('TASK_ACCOUNT_CHANGED');
   }
   private fail(error: unknown, preserveObservation = false): void {
+    if (this.account && !this.sameAccount) { this.accountChanged(); return; }
     this.clearTable(preserveObservation);
     this.lastCode = taskErrorCode(error);
     const entry = taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3');
+    if (!entry.available) {
+      this.displayedCarrier.set(null);
+      this.journal = { held: false };
+      this.notice = '';
+    }
     this.error = this.lastCode === 'TASK_PAGE_UNAVAILABLE' && !entry.available
       ? entry.description : taskErrorText(error);
   }

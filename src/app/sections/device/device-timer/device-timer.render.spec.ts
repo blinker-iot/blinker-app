@@ -16,6 +16,7 @@ function timerState() {
     records: structuredClone([record]), targets: [{ key: 'power', valueType: 'boolean' }],
     deviceName: '客厅灯', error: '', notice: '', statusText: '', timingText: '', pending: undefined as any, journal: { held: false } as any,
     canInitialize: false, canRetry: false, canReviewPending: false,
+    get canRefresh() { return !this.busy; },
     get canWrite() { return this.ready && !this.busy && !this.pending; },
     get canCreate() { return this.canWrite && this.capacity !== null && this.targets.length > 0 && this.records.length < this.capacity; },
     get capacityText() { return this.ready && this.capacity !== null ? `已用 ${this.records.length} / ${this.capacity} 条` : '容量尚未确认'; },
