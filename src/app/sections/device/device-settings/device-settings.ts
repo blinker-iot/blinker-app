@@ -891,6 +891,19 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     }
   }
 
+  async verifyProvisioningSwitch(mode: ProvisioningSwitch): Promise<void> {
+    if (mode !== this.provisioningSwitch) return;
+    await mode.openVerification(preferredTransport =>
+      this.navCtrl.navigateForward('/tools/esp32-provision', {
+        queryParams: {
+          mode: 'reconfigure',
+          logicalDeviceId: this.logicalDeviceId,
+          verifySwitch: '1',
+          ...(preferredTransport ? { preferredTransport } : {}),
+        },
+      }));
+  }
+
   async startReconfigure(): Promise<void> {
     if (!this.isOwner || !this.supportsWifiProvisioning || this.keyBusy
       || this.provisioningSwitch?.selection || this.provisioningSwitch?.pending) return;

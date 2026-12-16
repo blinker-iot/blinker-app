@@ -190,7 +190,11 @@
             }
             @if (mode.message) { <p role="status" aria-live="polite">{{ mode.message }}</p> }
             @if (mode.pending) {
-              <button type="button" [disabled]="keyBusy" (click)="mode.check()">核对上次结果</button>
+              <p>原蓝牙连接已断开时，请保持手机联网，点“连接设备核对”，再按提示连接原设备。只核对上次切换，不会重新发送。</p>
+              <div class="switch-actions">
+                <button type="button" [disabled]="keyBusy" (click)="mode.check()">核对上次结果</button>
+                <button type="button" [disabled]="keyBusy" (click)="verifyProvisioningSwitch(mode)">连接设备核对</button>
+              </div>
             }
           </div>
         }

@@ -18,6 +18,7 @@ const feedback: Record<Outcome, string> = {
 export class ProvisioningSwitch {
   private watcher?: Subscription;
   private operation?: AbortController;
+  private openingVerification = false;
   private closed = false;
   private availability: 'available' | 'pending' | 'unavailable' = 'unavailable';
   private unresolved = false;
@@ -46,7 +47,7 @@ export class ProvisioningSwitch {
   }
 
   get current(): boolean { return !this.closed && this.valid(); }
-  get busy(): boolean { return !!this.operation; }
+  get busy(): boolean { return !!this.operation || this.openingVerification; }
   get pending(): boolean { return this.unresolved; }
   get ready(): boolean { return this.outcome === 'ready'; }
   get readyTarget(): Target | undefined { return this.ready && this.current ? this.acknowledgedTarget : undefined; }
@@ -72,6 +73,24 @@ export class ProvisioningSwitch {
   async check(): Promise<void> {
     if (!this.current || !this.pending || this.busy || this.blocked()) return;
     await this.run();
+  }
+
+  async openVerification(navigate: (target?: Target) => Promise<boolean>): Promise<void> {
+    if (!this.current || !this.pending || this.busy || this.blocked()) return;
+    this.openingVerification = true;
+    let opened = false;
+    try {
+      // Navigation does not resolve this receipt or initiate another change.
+      opened = await navigate(this.acknowledgedTarget);
+    } catch {
+      // Router errors can contain identifiers. Keep the original check available.
+    } finally {
+      this.openingVerification = false;
+      if (this.current) {
+        if (!opened && this.pending) this.message = '暂时无法打开核对页面，切换结果仍待确认。';
+        this.changed();
+      }
+    }
   }
 
   close(): void {

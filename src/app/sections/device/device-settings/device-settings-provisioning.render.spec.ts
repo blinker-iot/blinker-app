@@ -116,6 +116,80 @@ describe('authorized network mode in device settings', () => {
     });
   });
 
+  it('offers an explicit check on the new bearer after a signed acknowledgement and Direct disconnect', async () => {
+    const f = await render();
+    expect(f.button('连接设备核对')).toBeUndefined();
+    f.click('切换到热点配网'); f.click('确认切换'); await f.settle();
+    f.state.next('unavailable'); await f.settle();
+    expect(f.text()).toContain('保持手机联网');
+    expect(f.nav).not.toHaveBeenCalled();
+    f.nav.mockResolvedValueOnce(true);
+    const check = f.button('连接设备核对')!;
+    check.click(); check.click();
+    f.click('核对上次结果');
+    await f.settle();
+    expect(f.nav).toHaveBeenCalledExactlyOnceWith('/tools/esp32-provision', {
+      queryParams: { mode: 'reconfigure', logicalDeviceId: id, verifySwitch: '1', preferredTransport: 'softap' },
+    });
+    expect(f.query).not.toHaveBeenCalled();
+    expect(f.request).toHaveBeenCalledOnce();
+    expect(f.button('开始')?.disabled).toBe(true);
+    expect(f.button('继续配网')).toBeUndefined();
+  });
+
+  it('reads the live journal state on return from a verification that cleared the receipt', async () => {
+    const f = await render('pending');
+    f.nav.mockResolvedValueOnce(true);
+    f.click('连接设备核对'); await f.settle();
+    f.fixture.componentInstance.ionViewWillLeave();
+    expect(f.state.observed).toBe(false);
+    f.state.next('available');
+    f.fixture.componentInstance.ionViewWillEnter();
+    await f.settle();
+    expect(f.watch).toHaveBeenCalledTimes(2);
+    expect(f.button('连接设备核对')).toBeUndefined();
+    expect(f.button('核对上次结果')).toBeUndefined();
+    expect(f.button('切换到热点配网')?.disabled).toBe(false);
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
+  it('keeps restored receipts pending when the verification route fails, without guessing a target', async () => {
+    const f = await render('pending');
+    f.nav.mockRejectedValueOnce(Error('INTERNAL_ROUTE_FAILURE'));
+    f.click('连接设备核对'); await f.settle();
+    expect(f.nav).toHaveBeenCalledExactlyOnceWith('/tools/esp32-provision', {
+      queryParams: { mode: 'reconfigure', logicalDeviceId: id, verifySwitch: '1' },
+    });
+    expect(f.text()).toContain('仍待确认');
+    expect(f.text()).not.toContain('INTERNAL_ROUTE_FAILURE');
+    expect(f.button('连接设备核对')?.disabled).toBe(false);
+    expect(f.button('开始')?.disabled).toBe(true);
+    expect(f.query).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it('never uses an unacknowledged selection as the target of a check', async () => {
+    const f = await render();
+    f.request.mockResolvedValueOnce('unknown');
+    f.click('切换到蓝牙配网'); f.click('确认切换'); await f.settle();
+    f.click('连接设备核对'); await f.settle();
+    expect(f.nav).toHaveBeenCalledExactlyOnceWith('/tools/esp32-provision', {
+      queryParams: { mode: 'reconfigure', logicalDeviceId: id, verifySwitch: '1' },
+    });
+    expect(f.request).toHaveBeenCalledOnce();
+  });
+
+  it('does not navigate on a stale check button after owner access was revoked', async () => {
+    const f = await render('pending');
+    const check = f.button('连接设备核对')!;
+    f.device.config.isShared = true;
+    check.click(); await f.settle();
+    expect(f.nav).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
   it('restores only manual status checks for a pending action and never retries a lost query', async () => {
     const f = await render('pending');
     f.query.mockRejectedValueOnce(Error('RAW_FAILURE_PRIVATE'));
