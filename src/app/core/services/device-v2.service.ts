@@ -29,6 +29,7 @@ import {
 import { DataService } from './data.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
+import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
 export type { DeviceV2AccountState } from '../device-v2/account-client';
 
@@ -54,6 +55,11 @@ export class DeviceV2Service implements OnDestroy {
   private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
   private readonly cancelReads = new Subject<void>();
   private readonly unsubscribeAccess: () => void;
+  // Only the two display fields accepted by the store, scoped to the current
+  // account epoch and grant. A null entry marks a late, unowned Store update.
+  private readonly inventoryPresence = new Map<string, {
+    scope: object; device: object; cloudReachable: boolean | null; cloudLastSeenAt: number | null;
+  } | null>();
 
   constructor(
     private readonly http: HttpClient,
@@ -69,7 +75,14 @@ export class DeviceV2Service implements OnDestroy {
     // The account store outlives individual device grants. Presence updates
     // otherwise re-publish the old accepted schema and values after a re-bind.
     const access = manifestCache.changes$?.subscribe(change => {
-      if (change.invalidated) this.store.clear(change.id);
+      if (!change.invalidated) return;
+      const previous = this.inventoryPresence.get(change.id);
+      this.inventoryPresence.delete(change.id);
+      this.store.clear(change.id);
+      // A fresh inventory may already have installed a different grant.
+      if (previous && previous.device === data.getDevice(change.id)) {
+        data.updateDeviceV2Presence(change.id, null, null);
+      }
     });
     this.unsubscribeAccess = () => access?.unsubscribe();
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
@@ -80,11 +93,21 @@ export class DeviceV2Service implements OnDestroy {
       if (snapshot.manifestAccepted && snapshot.manifest) {
         manifestCache.save(logicalDeviceId, snapshot.manifest);
       }
-      data.updateDeviceV2Presence(
-        logicalDeviceId,
-        snapshot.cloudReachable,
-        snapshot.cloudLastSeenAt,
-      );
+      const current = this.inventoryPresence.get(logicalDeviceId);
+      if (!current) {
+        // An old subscription can still publish between removal and re-grant.
+        // Its timestamp must not reject the new grant's first inventory row.
+        if (snapshot.cloudReachable !== null || snapshot.cloudLastSeenAt !== null || snapshot.cloudPresenceLost) {
+          this.inventoryPresence.set(logicalDeviceId, null);
+        } else {
+          this.inventoryPresence.delete(logicalDeviceId);
+        }
+        return;
+      }
+      if (current.device !== data.getDevice(logicalDeviceId)) return;
+      current.cloudReachable = snapshot.cloudReachable;
+      current.cloudLastSeenAt = snapshot.cloudLastSeenAt;
+      data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
     }));
     data.deviceDataLoader.subscribe(loaded => {
       if (loaded) this.watchInventoryPresence(data);
@@ -372,23 +395,46 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   private watchInventoryPresence(data: DataService): void {
-    const logicalDeviceIds = data.device.list.filter(logicalDeviceId => {
+    const logicalDeviceIds: string[] = [];
+    for (const logicalDeviceId of data.device.list) {
       const device = data.device.dict[logicalDeviceId];
-      return device?.config?.mode === 'bbp2'
-        && device.config.disabled !== true
-        && device.cloudEnabled === true;
-    });
-    for (const logicalDeviceId of logicalDeviceIds) {
+      if (device?.config?.mode !== 'bbp2' || device.config.disabled === true
+        || device.cloudEnabled !== true || !isLogicalDeviceReferenceId(logicalDeviceId)) {
+        if (this.inventoryPresence.delete(logicalDeviceId)) this.store.clear(logicalDeviceId);
+        continue;
+      }
       // Track the grant even before the first Manifest transfer finishes.
-      this.manifestCache.scope?.(logicalDeviceId);
-      const presence = data.device.dict[logicalDeviceId]?.data;
+      const scope = this.manifestCache.scope(logicalDeviceId);
+      if (!scope || !this.manifestCache.canDisplay(logicalDeviceId)) {
+        data.updateDeviceV2Presence(logicalDeviceId, null, null);
+        continue;
+      }
+      logicalDeviceIds.push(logicalDeviceId);
+      const previous = this.inventoryPresence.get(logicalDeviceId);
+      if (previous === null) this.store.clear(logicalDeviceId);
+      const current = previous?.scope === scope ? previous
+        : { scope, device, cloudReachable: null, cloudLastSeenAt: null };
+      current.device = device;
+      this.inventoryPresence.set(logicalDeviceId, current);
+      const presence = device.data;
+      const seen = presence?.cloudLastSeenAt;
+      // A conflicting timestamp is not a new fact. Do not let one bad
+      // inventory item interrupt the remaining targets or their subscriptions.
       if (typeof presence?.cloudReachable === 'boolean'
-        && (presence.cloudLastSeenAt === null
-          || Number.isSafeInteger(presence.cloudLastSeenAt))) {
+        && ((seen === null && !presence.cloudReachable) || (Number.isSafeInteger(seen) && seen >= 0))
+        && !(seen !== null && seen === current.cloudLastSeenAt && current.cloudReachable !== null
+          && presence.cloudReachable !== current.cloudReachable)) {
         this.store.applyPresence(logicalDeviceId, {
           cloudReachable: presence.cloudReachable,
-          cloudLastSeenAt: presence.cloudLastSeenAt,
+          cloudLastSeenAt: seen,
         });
+      }
+      // Store notifications are synchronous, but stale/repeated inventory
+      // produces no notification. Repair only the row that started this read.
+      if (this.inventoryPresence.get(logicalDeviceId) === current && data.getDevice(logicalDeviceId) === device
+        && (device.data.cloudReachable !== current.cloudReachable
+          || device.data.cloudLastSeenAt !== current.cloudLastSeenAt)) {
+        data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
       }
     }
     void this.client.watchPresence(logicalDeviceIds).catch(() => undefined);

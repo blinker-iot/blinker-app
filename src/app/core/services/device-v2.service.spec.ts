@@ -15,7 +15,7 @@ import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { DataService } from './data.service';
 import { DeviceV2Service } from './device-v2.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
-import { GatewayHttpError } from '../model/response.model';
+import { GatewayHttpError, type DeviceV2PresenceMetadata } from '../model/response.model';
 import { decodeCachedManifest } from '../protocol/device-v2';
 import { throwError } from 'rxjs';
 import { HttpClient } from '@angular/common/http';
@@ -47,6 +47,99 @@ describe('DeviceV2Service connection contract', () => {
     await service.stop();
     await localLease?.retire(async () => undefined);
     localLease = undefined;
+  });
+
+  describe('inventory and subscribed presence', () => {
+    const id = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    const other = 'device_11111111-1111-4111-8111-111111111111';
+    const device = { logicalDeviceId: id, name: 'Lamp', deviceType: 'esp', cloudEnabled: true, state: 'active' };
+    const offline = { cloudReachable: false, cloudLastSeenAt: 100 };
+    const online = { cloudReachable: true, cloudLastSeenAt: 200 };
+    const unknown = { cloudReachable: null, cloudLastSeenAt: null };
+    const user = () => ({ id: data.auth!.uuid! } as any);
+    const load = (presence: DeviceV2PresenceMetadata = {}) => data.loadGatewayData(user(), [{ ...device, ...presence } as any]);
+    const share = (shareId: string, role: 'viewer' | 'operator', presence: DeviceV2PresenceMetadata = {}) =>
+      data.loadGatewayData(user(), [], [{ ...device, ...presence, share: { shareId, role, state: 'active' } } as any]);
+    const expectPresence = (expected: DeviceV2PresenceMetadata) => {
+      expect(data.getDevice(id)?.data).toMatchObject(expected);
+      expect(service.snapshot(id)).toMatchObject(expected);
+    };
+
+    beforeEach(() => {
+      // Exercise the real DataService, grant cache and Store, with no broker connection.
+      localLease = wiFiProvCloudBoundary.enter();
+    });
+
+    it('keeps the accepted subscription across missing, stale and contradictory directory values', () => {
+      load();
+      const cached = data.getDevice(id);
+      service.store.applyPresence(id, online, true);
+      for (const late of [{}, offline, { cloudReachable: false, cloudLastSeenAt: null }]) {
+        load(late);
+        expect(data.getDevice(id)).not.toBe(cached);
+        expectPresence(online);
+      }
+      data.loadGatewayData(user(), [
+        { ...device, ...online, cloudReachable: false } as any,
+        { ...device, logicalDeviceId: other, ...offline } as any,
+      ]);
+      expectPresence(online);
+      expect(service.snapshot(other)).toMatchObject(offline);
+      const newer = { cloudReachable: false, cloudLastSeenAt: 300 };
+      load(newer);
+      expectPresence(newer);
+      load(online);
+      expectPresence(newer);
+      expect(service.snapshot(id).stateFresh).toBe(false);
+    });
+
+    it('does not use inventory as confirmation after losing the subscription', () => {
+      load(offline);
+      service.store.losePresence(id);
+      load(online);
+      expectPresence({ cloudReachable: null, cloudLastSeenAt: offline.cloudLastSeenAt });
+      expect(service.snapshot(id).cloudPresenceLost).toBe(true);
+      service.store.applyPresence(id, online, true);
+      expectPresence(online);
+    });
+
+    it('retires presence on a replacement share, role change, removal and account switch', () => {
+      share('one', 'operator');
+      service.store.applyPresence(id, online, true);
+      share('two', 'operator');
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      share('two', 'viewer', offline);
+      expectPresence(offline);
+      expect(data.getDevice(id)?.data.canCommand).toBe(false);
+      data.loadGatewayData(user(), []);
+      load();
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      data.auth = { ...data.auth!, uuid: 'user-b' };
+      load();
+      expectPresence(unknown);
+    });
+
+    it('never republishes denied presence from a late notification or a directory refresh', () => {
+      load(online);
+      const cache = TestBed.inject(DeviceV2ManifestCache);
+      cache.deny(id);
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      load(online);
+      expect(cache.canDisplay(id)).toBe(false);
+      expect(data.getDevice(id)?.data).toMatchObject(unknown);
+    });
+
+    it('does not let a late notification during removal poison the next grant timestamp', () => {
+      share('retired', 'operator');
+      data.loadGatewayData(user(), []);
+      service.store.applyPresence(id, online, true);
+      share('replacement', 'viewer', offline);
+      expectPresence(offline);
+      expect(data.getDevice(id)?.data.canCommand).toBe(false);
+    });
   });
 
   describe('stored capabilities', () => {
