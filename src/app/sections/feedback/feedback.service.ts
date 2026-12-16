@@ -8,7 +8,18 @@ import {
   GatewayHttpError,
 } from 'src/app/core/model/response.model';
 import { firstValueFrom } from 'rxjs';
-import { collectFeedbackDiagnostics, renderFeedbackDiagnosticSnapshot, type FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
+import {
+  collectFeedbackDiagnostics, collectFeedbackDiagnosticSnapshot, recordFeedbackAction,
+  renderFeedbackDiagnosticSnapshot, type FeedbackDiagnosticSnapshot,
+} from './feedback-diagnostics';
+
+@Injectable({ providedIn: 'root' })
+export class FeedbackDiagnostics {
+  readonly collect = collectFeedbackDiagnosticSnapshot;
+  readonly legacy = collectFeedbackDiagnostics;
+  readonly record = recordFeedbackAction;
+  readonly render = renderFeedbackDiagnosticSnapshot;
+}
 
 export const FEEDBACK_IMAGE_ACCEPT = [
   'image/jpeg',
@@ -59,7 +70,7 @@ export interface FeedbackSubmitResult {
   providedIn: 'root'
 })
 export class FeedbackService {
-  constructor(private http: HttpClient) { }
+  constructor(private http: HttpClient, private diagnostics: FeedbackDiagnostics) { }
 
   async newFeedback(feedback: FeedbackRequest, options?: FeedbackSubmitOptions): Promise<FeedbackSubmitResult> {
     const originalContent = feedback.content.trim();
@@ -68,9 +79,9 @@ export class FeedbackService {
       : this.legacyTitle(originalContent);
     // Existing content contract preserves diagnostics even on older backends.
     const snapshot = options?.diagnosticsSnapshot;
-    const diagnostics = snapshot == null ? undefined : renderFeedbackDiagnosticSnapshot(snapshot);
+    const diagnostics = snapshot == null ? undefined : this.diagnostics.render(snapshot);
     const content = snapshot === undefined
-      ? originalContent + await collectFeedbackDiagnostics().catch(() => '') : originalContent;
+      ? originalContent + await this.diagnostics.legacy().catch(() => '') : originalContent;
     let expected: { sha: string; bytes: number; events: number } | undefined;
     if (diagnostics !== undefined) {
       let digestTimer: ReturnType<typeof setTimeout> | undefined;

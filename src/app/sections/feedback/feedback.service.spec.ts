@@ -1,8 +1,7 @@
 import { vi } from 'vitest';
 let webcrypto: Crypto;
 beforeAll(async () => { ({ webcrypto } = await vi.importActual<{ webcrypto: Crypto }>('node:crypto')); });
-const mocks = vi.hoisted(() => ({ legacy: vi.fn(), render: vi.fn(), collect: vi.fn() }));
-vi.mock('./feedback-diagnostics', async importOriginal => ({ ...await importOriginal<typeof import('./feedback-diagnostics')>(), collectFeedbackDiagnostics: mocks.legacy, renderFeedbackDiagnosticSnapshot: mocks.render, collectFeedbackDiagnosticSnapshot: mocks.collect }));
+const mocks = { legacy: vi.fn(), render: vi.fn(), collect: vi.fn(), record: vi.fn() };
 import { renderFeedbackDiagnosticSnapshot as actualRender, validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { HttpClient, HttpErrorResponse, provideHttpClient } from '@angular/common/http';
@@ -37,11 +36,12 @@ describe('FeedbackService', () => {
       ],
     });
 
-    service = new FeedbackService(TestBed.inject(HttpClient));
+    service = new FeedbackService(TestBed.inject(HttpClient), mocks);
     httpTesting = TestBed.inject(HttpTestingController);
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     httpTesting.verify();
   });
 
@@ -139,7 +139,7 @@ describe('FeedbackService', () => {
         data: { feedbackId: 'feedback-1', issueStatus: 'failed' },
       })),
     };
-    const normalizedService = new FeedbackService(http as any);
+    const normalizedService = new FeedbackService(http as any, mocks);
 
     await expect(normalizedService.newFeedback({
       title: '反馈',

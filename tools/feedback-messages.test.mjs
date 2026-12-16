@@ -70,5 +70,5 @@ test('message presentation retains every existing action, retry and deployment g
  // Opening a real unread detail has side effects. UI fixtures may not pretend
  // this existing write is a safe read-only native acceptance path.
  assert.match(read(messages+'.ts'),/await this\.messageService\.markRead\(detail\.id\)/);
- assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return this\.toResult\('partial', data\)/);
+ assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

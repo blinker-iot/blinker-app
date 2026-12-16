@@ -2,14 +2,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
+import {createHash, webcrypto} from 'node:crypto';
+import {Readable} from 'node:stream';
 import ts from 'typescript';
 import * as rx from 'rxjs';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const {normalizeFeedback}=require('../../aily-blinker-services/services/gateway/src/feedback-client.js');
-function fixture({fail=false,hang=false}={}) {
+const {appendFeedbackDiagnostics,parseFeedbackBody}=require('../../aily-blinker-services/services/gateway/src/feedback-diagnostics-upload.js');
+function fixture({fail=false,hang=false, gateway=false}={}) {
  const listeners={},sent=[];const cache={};
- const context=vm.createContext({setTimeout,clearTimeout,URL,navigator:{userAgent:'Android 14 secret-token password location=123.456'},
+ const context=vm.createContext({setTimeout,clearTimeout,URL,TextEncoder,crypto:webcrypto,
+ location:{origin:'https://private.invalid',href:'https://private.invalid/device/secret/settings?token=secret'},
+ navigator:{userAgent:'Android 14 secret-token password location=123.456'},
  window:{addEventListener:(name,fn)=>listeners[name]=fn}});
  function load(file){if(cache[file])return cache[file];const module={exports:{}};
  const source=fs.readFileSync(file,'utf8');const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,experimentalDecorators:true}}).outputText;
@@ -19,8 +24,20 @@ function fixture({fail=false,hang=false}={}) {
  name==='./feedback-diagnostics-contract.js'?load('src/app/sections/feedback/feedback-diagnostics-contract.js'):
  name.endsWith('api.config')?{API:{FEEDBACK:{SUBMIT:'/feedback/submit'}}}:{GatewayHttpError:class{},HttpErrorResponse:class{}};
  vm.runInContext('(function(require,module,exports){'+code+'})',context)(require,module,module.exports);return cache[file]=module.exports;}
- const diag=load('src/app/sections/feedback/feedback-diagnostics.ts');const {FeedbackService}=load('src/app/sections/feedback/feedback.service.ts');
- const service=new FeedbackService({post:(url,body)=>{sent.push({url,body});return rx.of({status:201,data:{feedbackId:1}});}});
+ const diag=load('src/app/sections/feedback/feedback-diagnostics.ts');const {FeedbackService, FeedbackDiagnostics}=load('src/app/sections/feedback/feedback.service.ts');
+ const service=new FeedbackService({post:(url,body)=>{
+   const request={url,body}; sent.push(request);
+   if (!gateway) return rx.of({status:201,data:{feedbackId:1}});
+   // Only call the Gateway's real bounded reader, normalizer and receipt builder.
+   // No network, account lookup, database writes, or issue creation.
+   return rx.from((async () => {
+     const stream=Readable.from([Buffer.from(JSON.stringify(body))]);
+     const decoded=await parseFeedbackBody(stream,1024);
+     request.parsed=appendFeedbackDiagnostics(decoded,normalizeFeedback(decoded));
+     const {diagnostics}=request.parsed;
+     return {status:201,data:{feedbackId:1,...(diagnostics?{diagnosticsAccepted:true,...diagnostics}:{})}};
+   })());
+ }}, new FeedbackDiagnostics());
  return {diag,service,sent,listeners};
 }
 test('actual feedback request includes only bounded sanitized diagnostics in the existing content contract',async()=>{
@@ -38,4 +55,43 @@ test('metadata rejection does not block or change original text submission',asyn
 });
 test('metadata timeout remains bounded and text still submits once',async()=>{
  const h=fixture({hang:true});await h.service.newFeedback({title:'Report',content:'Original text'});assert.equal(h.sent.length,1);assert.ok(h.sent[0].body.content.startsWith('Original text'));
+});
+
+test('preview survives real Gateway parsing once and the app verifies the matching v2 receipt',async()=>{
+ const h=fixture({gateway:true});
+ for (let i=0;i<30;i++) h.diag.recordFeedbackHttpEvent({
+   url:'https://secret.invalid/api/v2/devices/private-id/tasks?token=secret',method:'GET',status:503,durationMs:100,outcome:'error',
+ });
+ h.listeners.error({message:'password',filename:'https://external.invalid/main.js?token=secret',error:{name:'secret'}});
+ const snapshot=await h.diag.collectFeedbackDiagnosticSnapshot();
+ const preview=h.diag.renderFeedbackDiagnosticSnapshot(snapshot);
+ h.listeners.offline();
+ const result=await h.service.newFeedback({title:'Report',content:'原始文字',label:'bug'},{diagnosticsSnapshot:snapshot});
+ assert.equal(result.diagnosticsStatus,'CONFIRMED');
+ assert.equal(h.sent.length,1);
+ const {body,parsed}=h.sent[0];
+ assert.equal(body.content,'原始文字');
+ assert.equal(body.diagnostics,preview);
+ assert.equal(parsed.feedback.content,'原始文字\n\n'+preview);
+ assert.deepEqual(parsed.diagnostics,{
+   diagnosticsSha256:createHash('sha256').update(preview).digest('hex'),
+   diagnosticsBytes:Buffer.byteLength(preview), diagnosticsEvents:snapshot.events.length,
+ });
+ assert.ok(preview.includes('"endpoint": "tasks"'));
+ assert.ok(preview.includes('"route": "device-settings"'));
+ assert.doesNotMatch(preview,/private|secret|password|invalid|123\.456|NETWORK_OFFLINE|https?:/i);
+ for(const invalid of [{...body,content:parsed.feedback.content},{...body,diagnostics:preview+' '}]) {
+   assert.throws(()=>appendFeedbackDiagnostics(invalid,normalizeFeedback(invalid)),/FEEDBACK_DIAGNOSTICS_INVALID/);
+ }
+});
+
+test('opting out omits both legacy and new logs at the Gateway',async()=>{
+ const h=fixture({gateway:true});
+ h.listeners.offline();
+ const result=await h.service.newFeedback({title:'Report',content:'Original text'},{diagnosticsSnapshot:null});
+ assert.equal(result.diagnosticsStatus,'NOT_INCLUDED');
+ assert.equal(h.sent.length,1);
+ assert.equal(Object.hasOwn(h.sent[0].body,'diagnostics'),false);
+ assert.equal(h.sent[0].parsed.diagnostics,null);
+ assert.equal(h.sent[0].parsed.feedback.content,'Original text');
 });

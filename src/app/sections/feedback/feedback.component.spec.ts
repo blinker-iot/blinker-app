@@ -1,7 +1,6 @@
 import { renderFeedbackDiagnosticSnapshot as renderContractSnapshot } from './feedback-diagnostics-contract.js';
 import { vi } from 'vitest';
-const diagnosticsMock = vi.hoisted(() => ({ collect: vi.fn(), render: vi.fn(), record: vi.fn() }));
-vi.mock('./feedback-diagnostics', () => ({collectFeedbackDiagnosticSnapshot: diagnosticsMock.collect, renderFeedbackDiagnosticSnapshot: diagnosticsMock.render, recordFeedbackAction: diagnosticsMock.record}));
+const diagnosticsMock = { collect: vi.fn(), render: vi.fn(), record: vi.fn() };
 import 'zone.js';
 import {
   ApplicationRef,
@@ -15,6 +14,7 @@ import { provideTranslateService } from '@ngx-translate/core';
 import { DataService } from 'src/app/core/services/data.service';
 import { FeedbackPage } from './feedback.component';
 import {
+  FeedbackDiagnostics,
   FeedbackService,
   FeedbackSubmitResult,
 } from './feedback.service';
@@ -56,6 +56,7 @@ describe('FeedbackPage', () => {
         provideIonicAngular(),
         provideTranslateService(),
         { provide: FeedbackService, useValue: feedbackService },
+        { provide: FeedbackDiagnostics, useValue: diagnosticsMock },
         { provide: DataService, useValue: {} },
         {
           provide: NavController,
@@ -185,12 +186,55 @@ describe('FeedbackPage', () => {
     expect(page.title).not.toBe('');
   });
 
-  it('collection failure does not block text and keeps the unconfirmed draft', async () => {
+  it('collection failure submits text once and does not claim an absent snapshot was saved', async () => {
     page.includeDiagnostics = true; diagnosticsMock.collect.mockRejectedValue(Error('metadata failed'));
     await page.refreshDiagnostics();
     feedbackService.newFeedback.mockResolvedValue({status:'complete',feedbackId:3,diagnosticsStatus:'NOT_INCLUDED'});
     await page.submit(); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
-    expect(page.isDone).toBe(false); expect(page.diagnosticsNotice).toContain('未确认接收');
+    expect(page.isDone).toBe(false); expect(page.diagnosticsNotice).toContain('本次只提交了文字');
+    expect(page.diagnosticsReceipt).toBe('NOT_INCLUDED');
+    fixture.destroy(); fixture=TestBed.createComponent(FeedbackPage); page=fixture.componentInstance; fixture.detectChanges();
+    expect(page.diagnosticsNotice).toContain('本次只提交了文字');
+    expect(page.diagnosticsSnapshot).toBeNull();
+    await page.submit(); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the local preview on opt out, including a refresh finishing after opt out', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    expect(page.diagnosticsSnapshot).not.toBeNull();
+    const delayed = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValue(delayed.promise);
+    const refreshing = page.refreshDiagnostics();
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    delayed.resolve(diagnosticFixture('3.0'));
+    await refreshing;
+    expect(page.diagnosticsSnapshot).toBeNull();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+    feedbackService.newFeedback.mockResolvedValue({status:'partial',feedbackId:5,diagnosticsStatus:'NOT_INCLUDED'});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][1]).toEqual({diagnosticsSnapshot:null});
+    expect(page.errorMessage).toContain('反馈已保存');
+    expect(page.errorMessage).not.toContain('未确认接收');
+    expect(page.diagnosticsNotice).toContain('未附带');
+  });
+
+  it('never logs raw request errors or rejected draft content', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      feedbackService.newFeedback.mockRejectedValue(Error('PRIVATE_TOKEN_AND_URL'));
+      await page.submit();
+      expect(page.errorMessage).toContain('网络连接异常');
+      fixture.destroy();
+      localStorage.setItem('blinker_feedback_draft', 'PRIVATE_INVALID_DRAFT');
+      fixture=TestBed.createComponent(FeedbackPage); page=fixture.componentInstance; fixture.detectChanges();
+      expect(warning).toHaveBeenCalledWith('加载反馈草稿失败');
+      expect(warning.mock.calls.flat().map(String).join(' ')).not.toContain('PRIVATE_');
+    } finally {
+      warning.mockRestore();
+    }
   });
 
   it('keeps original snapshot after a network failure and locks parallel submissions', async () => {
