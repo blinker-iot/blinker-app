@@ -1,4 +1,5 @@
 import { Inject } from '@angular/core';
+import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
 import { formatValue } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, canEditConsole } from '../../core/services/device-console.service';
@@ -146,8 +147,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   acceptPanelEdit(saved: SavedPanelEdit): void {
     if (!this.panelEditSession) return;
-    this.applyStoredLayout(saved.record ?? undefined, this.snapshot);
     if (saved.consoleRevision !== undefined) this.consoleRevision = saved.consoleRevision;
+    this.applyStoredLayout(saved.record ?? undefined, this.snapshot);
     this.endPanelEdit();
   }
   @Input({ required: true }) device!: BlinkerDevice;
@@ -203,6 +204,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private waitingTimer?: ReturnType<typeof setTimeout>;
   private slowConnection = false;
   private consoleRevision?: number;
+  private previewFallback?: 'last' | 'automatic';
   private consoleConflict = false;
   private consoleSession?: number;
   private consoleDevice?: BlinkerDevice;
@@ -248,6 +250,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     @Inject(DEVICE_CONSOLE_HOST) private readonly host: DeviceConsoleHost,
     private readonly changeDetector: ChangeDetectorRef = { detectChanges: () => undefined,
       markForCheck: () => undefined } as ChangeDetectorRef,
+    private readonly previews?: SessionLayoutPreviews,
   ) {}
 
   ngOnInit(): void {
@@ -440,6 +443,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get offlineHint(): string {
     if (this.snapshot.accessInvalidated) return '请返回设备列表，检查登录状态和设备访问权限。';
     if (this.error && !['设备同步失败', '已保存的设备能力读取失败', CONSOLE_SYNC_ERROR, READY_TIMEOUT_MESSAGE].includes(this.error)) return this.error;
+    if (this.showingSavedPanel && this.previewFallback === 'last') return '正在显示上次同步的布局，仅供查看。';
+    if (this.showingSavedPanel && this.previewFallback === 'automatic') return '未能同步布局，暂用默认布局，仅供查看。';
     if (this.showingSavedPanel) return this.readOnly
       ? '当前面板仅供查看，设备状态可能已变化。'
       : '当前面板仅供查看，连接恢复后再操作。';
@@ -643,6 +648,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.layoutStale = undefined;
     this.layoutUpdating = false;
     this.storedLayout = undefined;
+    this.previewFallback = undefined;
     this.consoleRevision = undefined;
     this.consoleConflict = false;
     this.consoleSession = undefined;
@@ -765,6 +771,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.releaseTelemetry();
       this.layoutEpoch++;
       this.layoutLoadKey = '';
+      this.previews?.forget(this.logicalDeviceId);
+      this.previewFallback = undefined;
       this.layout = this.storedLayout = this.layoutStale = undefined;
       this.layoutUpdating = false;
       this.panelLayoutReady = false;
@@ -811,11 +819,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     }
 
     try {
-      if (this.storedLayout?.layout.widgets.length) {
+      const preview = this.previewFallback === 'last' && !snapshot.stateFresh
+        ? this.previews?.read(this.device, this.host, snapshot) : undefined;
+      if (preview) {
+        this.layout = preview.layout;
+      } else if (this.storedLayout?.layout.widgets.length) {
         this.layout = this.storedLayout.manifestFingerprint === snapshot.manifestFingerprint
           ? parsePageLayout(this.storedLayout.layout, snapshot.endpoints)
           : migratePageLayout(this.storedLayout.layout, snapshot);
       } else {
+        if (this.previewFallback === 'last') this.previewFallback = 'automatic';
         this.layout = {
           ...generateAutomaticPageLayout(snapshot, this.storedLayout?.layout.style ?? 'natural',
             this.device.config.hiddenEndpointKeys),
@@ -858,7 +871,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
       if (!current()) return;
       if (source) {
-        if (this.consoleRevision !== undefined && source.revision < this.consoleRevision) return;
+        if (this.olderConsole(source.revision)) return;
         installConsole(this.device, source); this.consoleRevision = source.revision;
         this.consoleSession = session; this.consoleDevice = device;
       }
@@ -875,6 +888,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     } catch (error) {
       if (current()) {
         if (cloudConsole(device) && this.retireDeniedConsole(error)) return;
+        if (!validatingRecord) this.previewUnavailableConsole(error);
         this.error = this.messageOf(error, CONSOLE_SYNC_ERROR);
 
         if (validatingRecord) this.layoutError = this.error;
@@ -882,6 +896,34 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     } finally {
       this.requestRender();
     }
+  }
+
+  private olderConsole(revision: number): boolean {
+    if (this.consoleRevision !== undefined) return revision < this.consoleRevision;
+    const preview = this.previews?.read(this.device, this.host, this.snapshot);
+    if (!preview || revision >= preview.revision) return false;
+    if (!this.snapshot.stateFresh) {
+      this.layout = preview.layout;
+      this.previewFallback = 'last';
+    }
+    return true;
+  }
+
+  private previewUnavailableConsole(error: unknown): void {
+    if (this.panelLayoutReady || !cloudConsole(this.device) || this.customMode
+      || this.snapshot.accessInvalidated || !this.snapshot.manifestAccepted) return;
+    const failure = error as { status?: number; httpStatus?: number; name?: string };
+    const status = failure?.httpStatus ?? failure?.status;
+    // No authorization, session, edit revision or write state comes from a preview.
+    const temporary = [0, 408, 429, 500, 502, 503, 504].includes(status ?? -1) || failure?.name === 'TimeoutError';
+    const saved = temporary && !this.snapshot.stateFresh
+      ? this.previews?.read(this.device, this.host, this.snapshot) : undefined;
+    if (saved) {
+      this.layout = saved.layout;
+    } else if (this.previewFallback === 'last') {
+      this.layout = generateAutomaticPageLayout(this.snapshot, 'natural', this.device.config.hiddenEndpointKeys);
+    }
+    this.previewFallback = saved ? 'last' : 'automatic';
   }
 
   private retireDeniedConsole(error: unknown): boolean {
@@ -922,7 +964,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       const source = await this.consoles.get(id);
 
       if (this.destroyed || this.snapshot.accessInvalidated || session !== this.host.sessionVersion || id !== this.logicalDeviceId || this.device !== device) return;
-      if (this.consoleRevision !== undefined && source.revision < this.consoleRevision) return;
+      if (this.olderConsole(source.revision)) return;
 
       installConsole(this.device, source);
       this.consoleSession = session; this.consoleDevice = device;
@@ -936,6 +978,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     } catch (error) {
       if (this.destroyed || this.snapshot.accessInvalidated || this.device !== device || session !== this.host.sessionVersion || id !== this.logicalDeviceId) return;
       if (this.retireDeniedConsole(error)) return;
+      this.previewUnavailableConsole(error);
 
       if (this.device.config.isShared) {
         this.device.data.canCommand = false;
@@ -950,6 +993,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   private applyStoredLayout(record: DeviceV2PageLayoutRecord | undefined, snapshot: DeviceUiSnapshot): void {
     this.panelLayoutReady = true;
+    this.previewFallback = undefined;
     this.storedLayout = record;
 
     if (!record || !record.layout.widgets.length) {
@@ -967,6 +1011,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.layout = migratePageLayout(record.layout, snapshot);
     }
 
+    if (this.consoleRevision !== undefined && this.consoleSession === this.host.sessionVersion && this.consoleDevice === this.device) {
+      this.previews?.remember(this.device, this.host, snapshot, this.consoleRevision, record?.layout);
+    }
     this.clearLayoutError();
     this.refreshTelemetry();
     this.requestRender();

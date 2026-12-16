@@ -89,6 +89,14 @@
   white-space: nowrap;
 }
 
+// Chromium 80 ignores both inset and flex gap. Without a right edge
+// the name grows to its intrinsic width and pushes both indicators off-card.
+@supports not (inset: 0) {
+  .device-heading { top: 8px; left: 14px; right: 8px; }
+  .device-nearby, .device-status { margin-left: 6px; }
+  .device-nearby > span { margin-left: 3px; }
+}
+
 .device-card.status-reachable .device-status {
   color: var(--ion-color-primary);
 }

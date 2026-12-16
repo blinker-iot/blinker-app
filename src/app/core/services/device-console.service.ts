@@ -96,6 +96,13 @@ export function consoleLayout(record: DeviceConsole): DeviceV2PageLayoutRecord |
     : null;
 }
 
+// A settings/editor write can supersede a previously rendered layout even
+// when the control page has closed. Never put the revision in persisted config.
+const installedRevisions = new WeakMap<BlinkerDevice, number>();
+export function installedConsoleRevision(device: BlinkerDevice): number | undefined {
+  return installedRevisions.get(device);
+}
+
 export function installConsole(device: BlinkerDevice, record: DeviceConsole): void {
   if ((device.id || device.deviceName) !== record.logicalDeviceId) throw new Error('控制台设备不匹配');
 
@@ -107,6 +114,7 @@ export function installConsole(device: BlinkerDevice, record: DeviceConsole): vo
   device.config.hiddenEndpointKeys = record.uiConfig.hiddenEndpointKeys ?? [];
   device.data.canCommand = record.capabilities.canCommand;
   device.data.commandEndpointKeys = record.capabilities.commandEndpointKeys;
+  installedRevisions.set(device, record.revision);
 }
 
 @Injectable({ providedIn: 'root' })

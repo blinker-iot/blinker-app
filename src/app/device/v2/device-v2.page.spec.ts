@@ -19,6 +19,8 @@ import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
+import { SessionLayoutPreviews } from './session-layout-previews';
+import { installConsole } from '../../core/services/device-console.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
 import { DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 
@@ -88,12 +90,26 @@ function device(): BlinkerDevice {
   };
 }
 
+function previewContext() {
+  const owner = device();
+  Object.assign(owner.config, { mode: 'bbp2', isShared: false });
+  owner.cloudEnabled = true;
+  const host = { sessionVersion: 7, authenticated: true };
+  const changes = new Subject<{ id: string; invalidated: boolean }>();
+  const grant = { scope: {}, allowed: true };
+  const previews = new SessionLayoutPreviews({
+    changes$: changes, canDisplay: () => grant.allowed, scope: () => grant.scope,
+  } as never, { sessionEpoch: 7, getDevice: () => owner } as never);
+  return { owner, host, previews, changes, grant };
+}
+
 function harness(
   initial = snapshot(),
   pageLayouts?: any,
   openTelemetry?: () => Promise<DeviceUiTelemetryLease>,
   viewActive = true,
   consoles?: any,
+  context?: ReturnType<typeof previewContext>,
 ) {
   const state = new BehaviorSubject(initial);
   const events = new Subject<DeviceUiEvent>();
@@ -177,9 +193,9 @@ function harness(
     })),
   };
 
-  const page = new DeviceV2Page(port as any, localPageLayouts, consoles ?? {} as never, { sessionVersion: 0 } as never);
+  const page = new DeviceV2Page(port as any, localPageLayouts, consoles ?? {} as never, (context?.host ?? { sessionVersion: 0 }) as never, undefined, context?.previews);
 
-  page.device = device();
+  page.device = context?.owner ?? device();
   if (consoles) { page.device.config.mode = 'bbp2'; page.device.cloudEnabled = true; }
   page.viewActive = viewActive;
 
@@ -870,6 +886,69 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it('reopens the last verified owner layout read-only on a temporary outage and replaces it after sync', async () => {
+    vi.useFakeTimers();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const source = (revision: number, title: string) => {
+      const layout = generateDefaultPageLayout(cached);
+      layout.revision = revision;
+      layout.widgets[0].title = title;
+      return { logicalDeviceId, revision, layout, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+    };
+    const get = vi.fn().mockResolvedValueOnce(source(3, '客厅灯'))
+      .mockRejectedValueOnce({ httpStatus: 503 }).mockResolvedValueOnce(source(2, '陈旧布局'))
+      .mockResolvedValue(source(4, '门厅灯'));
+    const context = previewContext();
+    const first = harness(cached, undefined, undefined, true, { get }, context);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.page.layout?.widgets[0].title).toBe('客厅灯');
+    first.page.ngOnDestroy();
+    const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('客厅灯');
+      expect(page.offlineHint).toContain('上次');
+      expect(page.canControl).toBe(false);
+      expect(page.beginPanelEdit()).toBe(false);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('客厅灯');
+      expect(page.beginPanelEdit()).toBe(false);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('门厅灯');
+      expect(page.offlineHint).not.toContain('上次');
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['role', 'revoked', 'removed', 'logout', 'session', 'account', 'fingerprint', 'version', 'new layout', 'html'])(
+    'never revives a prior owner layout on %s', change => {
+      const { owner, host, previews, grant, changes } = previewContext();
+      const current = snapshot();
+      const layout = generateDefaultPageLayout(current);
+      const source = { logicalDeviceId, revision: 3, layout, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+      installConsole(owner, source as never);
+      previews.remember(owner, host as never, current, 3, layout);
+      expect(previews.read(owner, host as never, current)?.layout.widgets).toHaveLength(layout.widgets.length);
+      switch (change) {
+        case 'role': owner.config.isShared = true; break;
+        case 'revoked': grant.allowed = false; break;
+        case 'removed': changes.next({ id: logicalDeviceId, invalidated: true }); break;
+        case 'logout': host.authenticated = false; break;
+        case 'session': host.sessionVersion++; break;
+        case 'account': grant.scope = {}; break;
+        case 'fingerprint': current.manifestFingerprint = 'ff'.repeat(32); break;
+        case 'version': current.manifestRevision = 5; break;
+        case 'new layout': installConsole(owner, { ...source, revision: 4 } as never); break;
+        case 'html': owner.config.panelMode = 'custom'; break;
+      }
+      expect(previews.read(owner, host as never, current)).toBeUndefined();
+      previews.ngOnDestroy();
+    },
+  );
+
   it('keeps an offline preview after temporary console failure without exposing diagnostics', async () => {
     const consoles = { get: vi.fn().mockRejectedValue({ httpStatus: 503, message: 'private diagnostic' }) };
     const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);
@@ -878,6 +957,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
       expect(page.snapshot.accessInvalidated).not.toBe(true);
       expect(page.showingSavedPanel).toBe(true);
       expect(page.offlineHint).not.toContain('private');
+      expect(page.offlineHint).toContain('默认布局');
       expect(page.canControl).toBe(false);
       expect(port.sendCommand).not.toHaveBeenCalled();
     } finally { page.ngOnDestroy(); }
