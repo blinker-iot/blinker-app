@@ -577,7 +577,8 @@ export class TimerService implements OnDestroy {
           else resolve(value);
         }, error => {
           // The BLE deadline check may win the race against our timeout.
-          if (error instanceof Error && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
+          if (this.displayedCarrier() === 'ble-typed-v3' && error instanceof Error
+              && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
             reject(new Error(code)); child.abort();
           } else reject(error);
         });

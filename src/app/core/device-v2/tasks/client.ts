@@ -213,9 +213,14 @@ export class DeviceTaskClient {
         const state=await this.storageWithin(selectedKey,deadline,signal,()=>this.load(selectedKey));this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);
         if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
       },initial);
-      try{assertTaskOperation(deadline,signal);
-      const result=await routed!.snapshotCarrier(selected,signal,onTiming);this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);onCapacity?.(result.catalog.capacity);this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);return result;}
-      finally{selected.nonceReservation?.release();}
+      try {
+        assertTaskOperation(deadline, signal);
+        const result = await routed!.snapshotCarrier(selected, signal, onTiming);
+        this.assertAccount(selectedAccount); assertTaskOperation(deadline, signal);
+        onCapacity?.(result.catalog.capacity);
+        this.assertAccount(selectedAccount); assertTaskOperation(deadline, signal);
+        return result;
+      } finally { selected.nonceReservation?.release(); }
     });
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
     signal.throwIfAborted(); this.assertAccount(account);
