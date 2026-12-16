@@ -1,0 +1,261 @@
+// @vitest-environment jsdom
+import '@angular/compiler';
+import { HttpClient, HttpErrorResponse, HttpEvent, HttpRequest, HttpResponse } from '@angular/common/http';
+import { convertToParamMap } from '@angular/router';
+import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
+import { API } from 'src/app/configs/api.config';
+import { localCapabilities } from 'src/environments/deployment';
+import { environment } from 'src/environments/environment';
+import { MessageItem } from './message.model';
+import { MessagePage } from './message.page';
+import { MessageService } from './message.service';
+
+const api = API.MESSAGE;
+const deployment = environment.deployment;
+beforeEach(() => { environment.deployment = localCapabilities; });
+afterEach(() => { environment.deployment = deployment; });
+
+const item = (id: string): MessageItem => ({
+  id, type: 'test', category: 'system', title: '站内消息 ' + id, body: '测试内容',
+  unread: true, readAt: null, createdAt: 1000, visibleAt: 1000, expiresAt: null,
+});
+const response = (data: unknown) => new HttpResponse({ body: { status: 200, data } });
+const tick = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+
+// A real HttpClient with an in-process terminal handler: no platform, account,
+// HTTP transport or push subscriber is created by this fixture.
+function inbox() {
+  const session = { auth: {} as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
+    authRestoreCompleted: new BehaviorSubject(true), userDataLoader: new BehaviorSubject(true) };
+  const active = new BehaviorSubject(true), messageIds$ = new Subject<string>();
+  const server = { items: [item('first')], online: true,
+    override: (_: HttpRequest<unknown>): Observable<HttpEvent<unknown>> | undefined => undefined };
+  const calls: Array<{method: string; url: string; epoch: number; body: unknown}> = [];
+  const client = new HttpClient({
+    handle(req) {
+      const { method, url, body } = req;
+      calls.push({ method, url, epoch: session.sessionEpoch, body });
+      const override = server.override(req);
+      if (override) return override;
+      if (!server.online) return throwError(() => new HttpErrorResponse({ status: 0 }));
+      if (method === 'GET' && url === api.COLLECTION) return of(response({items: server.items, nextCursor: null}));
+      if (method === 'GET' && url === api.UNREAD_SUMMARY) {
+        const total = server.items.filter(x => x.unread).length;
+        return of(response({ total, categories: { system: total }, beforeCursor: total ? 'before' : null }));
+      }
+      for (const entry of server.items) {
+        if (method === 'GET' && url === api.DETAIL(entry.id)) return of(response(entry));
+        if (method === 'POST' && url === api.READ(entry.id)) {
+          server.items = server.items.map(m => m === entry ? {...entry, unread: false, readAt: 2000} : m);
+          return of(response({ id: entry.id, readAt: 2000 }));
+        }
+      }
+      return throwError(() => new Error('unexpected fixture request'));
+    },
+  });
+  const service = new MessageService(client, session as never, {active} as never,
+    { messageIds$, confirmationPending: () => false } as never);
+  const queryParamMap = new BehaviorSubject(convertToParamMap({}));
+  const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
+  const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
+  const enter = () => {
+    const page = new MessagePage(service, {queryParamMap} as never, router as never, {} as never);
+    page.ngOnInit();
+    page.ionViewWillEnter();
+    return page;
+  };
+  const changeAccount = () => {
+    session.sessionEpoch++;
+    session.authDataExpire.next(true);
+    server.items = [item('other')];
+  };
+  return { enter, calls, session, active, messageIds$, server, service, routeTo, changeAccount, router };
+}
+
+describe('MessagePage with MessageService', () => {
+  it('receives new messages on foreground, opens the requested detail, reads once and reopens it', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    expect(page.unreadTotal).toBe(1);
+    f.active.next(false);
+    f.server.items.unshift(item('second'));
+    f.messageIds$.next('second');
+    await tick();
+    expect(page.messages.map(m => m.id)).toEqual(['first']);
+    f.active.next(true);
+    f.messageIds$.next('second');
+    await tick();
+    expect(page.unreadTotal).toBe(2);
+    f.routeTo('second');
+    await tick();
+    expect(page.detailItem).toMatchObject({id: 'second', unread: false});
+    expect(page.unreadTotal).toBe(1);
+    page.closeDetail();
+    expect(f.router.navigate).toHaveBeenCalledWith([], expect.objectContaining({queryParams: { messageId: null }, replaceUrl: true}));
+    page.ngOnDestroy();
+    const reopened = f.enter();
+    await tick();
+    await reopened.openMessage(reopened.messages[0]);
+    expect(reopened.detailItem).toMatchObject({id: 'second', unread: false});
+    expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ('second')]);
+  });
+
+  it('keeps the loaded list readable and unread through an outage until explicitly retried', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.messageIds$.next('first');
+    await tick();
+    expect(page.messages).toHaveLength(1);
+    expect(page.pageError).toContain('网络');
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem?.unread).toBe(true);
+    expect(page.detailLoading).toBe(false);
+    expect(page.detailError).toContain('网络');
+    expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    f.server.online = true;
+    page.retryDetail();
+    await tick();
+    expect(page.detailItem?.unread).toBe(false);
+    expect(page.unreadTotal).toBe(0);
+  });
+
+  it('does not open an earlier account link after an in-flight initial list settles', async () => {
+    const f = inbox(), wait = new Subject<HttpEvent<unknown>>();
+    f.server.override = req => req.url === api.COLLECTION ? wait : undefined;
+    f.routeTo('other');
+    const page = f.enter();
+    f.changeAccount();
+    f.server.override = () => undefined;
+    wait.next(response({items: [item('first')], nextCursor:null}));
+    await tick();
+    expect(f.calls.filter(c => c.url.includes('/other'))).toEqual([]);
+    expect(page.detailItem).toBeNull();
+    expect(page.messages.every(m => m.id === 'other')).toBe(true);
+    f.routeTo('missing');
+    f.routeTo('other');
+    await tick();
+    expect(page.detailItem?.id).toBe('other');
+  });
+
+  it('allows a cold link after session restore, but only for that restored account', async () => {
+    const f = inbox();
+    f.session.auth = null;
+    f.session.authRestoreCompleted.next(false);
+    f.routeTo('first');
+    const page = f.enter();
+    await tick();
+    expect(f.calls).toEqual([]);
+    f.session.auth = {};
+    f.session.sessionEpoch++;
+    f.session.authRestoreCompleted.next(true);
+    await tick();
+    expect(page.detailItem).toMatchObject({ id: 'first', unread: false });
+  });
+
+  it('does not transfer a cold link between restore completion and the next microtask', async () => {
+    const f = inbox();
+    f.session.auth = null;
+    f.session.authRestoreCompleted.next(false);
+    f.routeTo('other');
+    const page = f.enter();
+    f.session.auth = {};
+    f.session.sessionEpoch++;
+    f.session.authRestoreCompleted.next(true);
+    f.changeAccount();
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.filter(c => c.url.includes('/other'))).toEqual([]);
+  });
+
+  it('rejects stale card events and late delete results even if the new account uses the same id', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    const old = page.messages[0], wait = new Subject<HttpEvent<unknown>>();
+    f.server.override = req => req.method === 'DELETE' ? wait : undefined;
+    const deleting = page.deleteMessage(old);
+    f.changeAccount();
+    f.server.items = [{ ...item('first'), title: '当前账号消息' }];
+    await page.loadFirst();
+    const current = page.messages[0];
+    await page.openMessage(old);
+    expect(page.detailItem).toBeNull();
+    await page.openMessage(current);
+    wait.next(response({ id: 'first', deletedAt: 2222 }));
+    await deleting;
+    expect(page.detailItem?.title).toBe('当前账号消息');
+    expect(page.actionError).toBe('');
+    const calls = f.calls.length;
+    await page.deleteMessage(old);
+    expect(f.calls).toHaveLength(calls);
+  });
+
+  it('refreshes a reopened inbox without relying on push and never preempts a pending refresh', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    const lists = () => f.calls.filter(c => c.url === api.COLLECTION);
+    expect(lists()).toHaveLength(1);
+    page.ionViewWillLeave();
+    f.server.items = [item('later'), item('first')];
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.messages.map(m => m.id)).toEqual(['later', 'first']);
+    expect(lists()).toHaveLength(2);
+    page.ionViewWillLeave();
+    const wait = new Subject<HttpEvent<unknown>>();
+    f.server.override = req => req.url === api.COLLECTION ? wait : undefined;
+    const loading = f.service.refresh();
+    page.ionViewWillEnter();
+    await tick();
+    expect(lists()).toHaveLength(3);
+    wait.next(response({ items: f.server.items, nextCursor: null }));
+    await loading;
+  });
+
+  it('does not mark a linked item read when its detail arrives after the Ionic page is hidden', async () => {
+    const f = inbox(), page = f.enter(), wait = new Subject<HttpEvent<unknown>>();
+    await tick();
+    f.server.override = req => req.url === api.DETAIL('first') ? wait : undefined;
+    f.routeTo('first');
+    await tick();
+    expect(page.detailLoading).toBe(true);
+    page.ionViewWillLeave();
+    wait.next(response(item('first')));
+    await tick();
+    expect(f.calls.filter(c => c.method === 'POST')).toEqual([]);
+    expect(page.detailLoading).toBe(false);
+    expect(page.unreadTotal).toBe(1);
+    f.server.override = () => undefined;
+    page.ionViewWillEnter();
+    await tick();
+    expect(f.calls.filter(c => c.method === 'POST')).toEqual([]);
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem).toMatchObject({id: 'first', unread: false});
+  });
+
+  it('ties the snapshot and mark-all request to the same account even across microtasks', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    const marking = page.markAllRead();
+    await Promise.resolve();
+    f.changeAccount();
+    await marking;
+    expect(f.calls.filter(c => c.url === api.MARK_ALL_READ)).toEqual([]);
+    expect(page.actionError).toBe('');
+    expect(page.unreadTotal).toBe(0);
+  });
+
+  it('retries a linked message missing from the loaded page after an offline detail failure', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.routeTo('remote');
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(page.pageError).toContain('网络');
+    f.server.online = true;
+    f.server.items.push(item('remote'));
+    await page.loadFirst();
+    expect(page.detailItem).toMatchObject({id: 'remote', unread: false});
+  });
+});

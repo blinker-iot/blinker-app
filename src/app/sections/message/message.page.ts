@@ -53,6 +53,8 @@ export class MessagePage implements OnInit, OnDestroy {
   private currentDetail: MessageItem | null = null;
   private detailEpoch = -1;
   private destroyed = false;
+  private visible = true;
+  private refreshOnEnter = false;
   private restoreFailed = false;
   openingInvitation = false;
   get detailItem(): MessageItem | null {
@@ -70,6 +72,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   private detailRequestId = 0;
   private routeMessageId: string | null = null;
+  private routeEpoch: number | null = null;
   private routeSubscription: Subscription | null = null;
 
   constructor(
@@ -99,22 +102,57 @@ export class MessagePage implements OnInit, OnDestroy {
     return this.messageService.errorMessage || this.actionError;
   }
 
+  private get currentLink(): string | null {
+    const epoch = this.routeEpoch ?? this.messageService.restoredSessionEpoch;
+    return !this.destroyed && this.visible && epoch === this.messageService.sessionEpoch ? this.routeMessageId : null;
+  }
+
   ngOnInit(): void {
+    this.refreshOnEnter = this.messageService.hasLoaded;
     const initialization = this.initialize();
     this.routeSubscription = this.route.queryParamMap.subscribe(params => {
       const messageId = normalizeMessageId(params.get('messageId'));
       if (messageId === this.routeMessageId) return;
 
       const previousMessageId = this.routeMessageId;
+      this.routeEpoch = this.messageService.restoringSession ? null : this.messageService.sessionEpoch;
       this.routeMessageId = messageId;
       if (!messageId) {
         if (previousMessageId) this.resetDetail();
         return;
       }
-      void initialization.then(ready => {
-        if (ready && !this.destroyed && this.routeMessageId === messageId) return this.openMessageById(messageId);
+      const request = ++this.detailRequestId;
+      void initialization.then(() => {
+        if (!this.restoreFailed && this.detailRequestId === request && this.currentLink === messageId) {
+          return this.openMessageById(messageId);
+        }
       });
     });
+  }
+
+  ionViewWillEnter(): void {
+    this.visible = true;
+    const refresh = this.refreshOnEnter;
+    this.refreshOnEnter = true;
+    // Push is optional. Reconcile an existing list on return, without
+    // competing with initial load, pagination or notification detail reads.
+    if (refresh && !this.destroyed && !this.routeMessageId && !this.detailItem
+      && !this.messageService.loading && !this.messageService.loadingMore
+      && !this.markingAllRead && !this.deletingMessageId) {
+      void this.messageService.refresh().catch(() => undefined);
+    }
+  }
+
+  ionViewWillLeave(): void {
+    this.visible = false;
+    // Ionic may retain this component. A pending GET must never turn into an
+    // automatic read receipt after its destination has been left.
+    if (this.detailLoading || !this.detailItem) {
+      this.routeMessageId = null;
+      this.resetDetail();
+    } else {
+      this.detailRequestId++;
+    }
   }
 
   ngOnDestroy(): void {
@@ -123,18 +161,17 @@ export class MessagePage implements OnInit, OnDestroy {
     this.routeSubscription?.unsubscribe();
   }
 
-  private async initialize(): Promise<boolean> {
+  private async initialize(): Promise<void> {
     try {
       await this.messageService.init();
     } catch (error) {
       // The service exposes a stable UI-safe error; the page renders it below.
       this.restoreFailed = error instanceof Error && error.message === 'MESSAGE_AUTH_RESTORE_UNAVAILABLE';
-      return !this.restoreFailed;
+      return;
     }
-    if (!this.messageService.hasLoaded && !this.messageService.loading) {
+    if (!this.destroyed && this.visible && !this.messageService.hasLoaded && !this.messageService.loading) {
       await this.loadFirst();
     }
-    return !this.destroyed;
   }
 
   async loadFirst(): Promise<void> {
@@ -144,11 +181,17 @@ export class MessagePage implements OnInit, OnDestroy {
         await this.messageService.init();
         if (this.destroyed) return;
         this.restoreFailed = false;
-        if (this.routeMessageId) {
-          await this.openMessageById(this.routeMessageId);
+        if (this.currentLink) {
+          await this.openMessageById(this.currentLink);
           return;
         }
         if (this.messageService.hasLoaded) return;
+      }
+      // A linked item can live outside the loaded page. Retry that detail,
+      // not just the first page, and only after a user-initiated retry.
+      if (this.currentLink && this.detailError && !this.detailItem && !this.detailLoading) {
+        await this.openMessageById(this.currentLink);
+        return;
       }
       await this.messageService.loadFirst();
     } catch {
@@ -190,7 +233,13 @@ export class MessagePage implements OnInit, OnDestroy {
     }
   }
 
+  private currentItem(message: MessageItem): boolean {
+    // Old DOM events can outlive a session. Matching only the ID is insufficient.
+    return !this.destroyed && this.visible && (this.detailItem === message || this.messages.includes(message));
+  }
+
   async openMessage(message: MessageItem): Promise<void> {
+    if (!this.currentItem(message)) return;
     await this.openMessageDetail(message.id, message);
   }
 
@@ -203,7 +252,7 @@ export class MessagePage implements OnInit, OnDestroy {
     messageId: string,
     initialItem: MessageItem | null,
   ): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || !this.visible) return;
     const epoch = this.messageService.sessionEpoch;
     const requestId = ++this.detailRequestId;
     this.detailItem = initialItem;
@@ -274,7 +323,7 @@ export class MessagePage implements OnInit, OnDestroy {
   }
 
   private currentRequest(request: number, epoch: number): boolean {
-    return !this.destroyed && request === this.detailRequestId && epoch === this.messageService.sessionEpoch;
+    return !this.destroyed && this.visible && request === this.detailRequestId && epoch === this.messageService.sessionEpoch;
   }
 
   closeDetail(): void {
@@ -299,13 +348,15 @@ export class MessagePage implements OnInit, OnDestroy {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.markingAllRead || this.unreadTotal === 0) return;
+    if (this.destroyed || !this.visible || this.markingAllRead || this.unreadTotal === 0) return;
 
+    const epoch = this.messageService.sessionEpoch;
     this.markingAllRead = true;
     this.actionError = '';
     try {
       await this.messageService.markAllRead();
     } catch {
+      if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       this.actionError =
         this.messageService.errorMessage ||
         '全部已读操作失败，请稍后重试';
@@ -316,17 +367,20 @@ export class MessagePage implements OnInit, OnDestroy {
 
   async deleteMessage(message: MessageItem, event?: Event): Promise<void> {
     event?.stopPropagation();
-    if (this.deletingMessageId) return;
+    if (this.deletingMessageId || !this.currentItem(message)) return;
 
+    const epoch = this.messageService.sessionEpoch;
     this.deletingMessageId = message.id;
     this.actionError = '';
     try {
       const result = await this.messageService.deleteMessage(message.id);
+      if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       if (this.detailItem?.id === message.id) this.closeDetail();
       if (!result) {
         this.actionError = '该消息已不可用，列表已更新';
       }
     } catch {
+      if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       const errorMessage =
         this.messageService.errorMessage ||
         '删除失败，请稍后重试';

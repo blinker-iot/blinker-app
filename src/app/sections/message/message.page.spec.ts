@@ -213,6 +213,7 @@ describe('MessagePage', () => {
     const item = message({ type: 'share.invitation', unread: false, readAt: 100,
       action: { type: 'share_invitation', invitationId } });
     service.getMessage.mockResolvedValue(item);
+    service.items = [item];
     createFixture(); await page.openMessage(item);
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
     const flow = TestBed.inject(DeviceV2ShareInvitationService);

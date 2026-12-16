@@ -1,6 +1,6 @@
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { filter, firstValueFrom, take, timeout } from 'rxjs';
+import { filter, firstValueFrom, take, tap, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
   AilyResponse,
@@ -44,6 +44,7 @@ export class MessageService {
   private listRequestId = 0;
   private summaryRequestId = 0;
   private initialized = false;
+  private restoredEpoch?: number | null;
   private lifecycleRefreshQueued = false;
 
   constructor(
@@ -62,6 +63,16 @@ export class MessageService {
   }
 
   get sessionEpoch(): number { return this.dataService.sessionEpoch; }
+  get restoringSession(): boolean {
+    return !this.dataService.auth && this.dataService.authRestoreCompleted?.value === false;
+  }
+  get restoredSessionEpoch(): number | null | undefined { return this.restoredEpoch; }
+
+  private captureInitialSession(): void {
+    if (this.restoredEpoch === undefined) {
+      this.restoredEpoch = this.dataService.auth ? this.sessionEpoch : null;
+    }
+  }
 
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
@@ -107,7 +118,9 @@ export class MessageService {
     const restored = this.dataService.authRestoreCompleted;
     if (restored?.value === false) {
       try {
-        await firstValueFrom(restored.pipe(filter(done => done), take(1), timeout(15000)));
+        // Bind a cold link at restore, before a subsequent account can replace it.
+        await firstValueFrom(restored.pipe(filter(done => done), take(1),
+          tap(() => this.captureInitialSession()), timeout(15000)));
       } catch {
         this.currentErrorMessage = '登录状态恢复超时，请稍后重试。';
         throw new Error('MESSAGE_AUTH_RESTORE_UNAVAILABLE');
@@ -115,6 +128,7 @@ export class MessageService {
     }
     this.syncSession();
     if (this.initialized) return;
+    this.captureInitialSession();
     this.initialized = true;
     if (!this.canRefreshInBackground()) return;
     await this.loadFirst();
@@ -277,15 +291,15 @@ export class MessageService {
   async markAllRead(): Promise<MessageMarkAllReadResult | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
+    const context = this.requestContext();
     const snapshot = await this.refreshUnreadSummary();
-    if (!snapshot) return null;
+    if (!snapshot || !this.isCurrent(context) || !this.dataService.auth) return null;
     const beforeCursor = snapshot.beforeCursor;
     if (!beforeCursor) {
       if (this.loaded) await this.refresh();
       return null;
     }
 
-    const context = this.requestContext();
     this.currentErrorMessage = null;
     try {
       const response = await firstValueFrom(
