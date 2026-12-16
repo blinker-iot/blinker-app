@@ -409,14 +409,14 @@ export class TimerService implements OnDestroy {
       };
       if (this.view === 'create') {
         const { catalog, revision, count, records, journal } =
-          await this.bounded(controller, signal => this.client.creationSnapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+          await this.bounded(controller, signal => this.client.creationSnapshot(this.id, signal, observeCapacity, deadline), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
         if (count > catalog.capacity || records && records.length !== count) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = records !== undefined;
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision, records: records ?? [],
           creationCount: fullTable ? null : count, targets: taskTargets(catalog, this.manifests.load(this.id)), journal, ready: true }));
       } else {
-        const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+        const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity, undefined, deadline), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
         const journal = await this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
@@ -465,13 +465,13 @@ export class TimerService implements OnDestroy {
       throw new Error('TASK_TARGET_UNAVAILABLE');
     const expected = this.journal;
     const authorityRecovery = intent.operation === 'initialize' && !!expected.pending;
-    return this.mutate((signal, onDispatch) => authorityRecovery
-      ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch)
-      : this.client.submit(this.id, intent, signal, onDispatch), refreshAfter, authorityRecovery, intent.operation);
+    return this.mutate((signal, onDispatch, deadline) => authorityRecovery
+      ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch, undefined, deadline)
+      : this.client.submit(this.id, intent, signal, onDispatch, undefined, deadline), refreshAfter, authorityRecovery, intent.operation);
   }
   async retry(): Promise<boolean> {
     if (!this.canRetry) return false;
-    return this.mutate((signal, onDispatch) => this.client.retry(this.id, signal, onDispatch), true, false, 'retry');
+    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline), true, false, 'retry');
   }
   // UI must first show the fresh table and explicitly explain that this is NOT
   // a device cancellation. Exact request comparison prevents clearing a new intent.
@@ -484,7 +484,7 @@ export class TimerService implements OnDestroy {
     } finally { if (this.controller === controller) this.busy = false; }
   }
   get canReviewPending(): boolean { return this.canAct && this.ready && this.state().creationCount === null && !!this.pending; }
-  private async mutate(send: (signal: AbortSignal, onDispatch: () => void) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
+  private async mutate(send: (signal: AbortSignal, onDispatch: () => void, deadline: number) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
     const controller = this.controller; if (!controller) return false;
     const started = performance.now(), operation = ++this.operation;
     const deadline = started + OPERATION_BUDGET_MS;
@@ -504,7 +504,7 @@ export class TimerService implements OnDestroy {
         dispatched = performance.now(); this.phase = 'confirming';
         this.timings = { ...this.timings, dispatchWaitMs: Math.max(0, dispatched - started) };
         timing.update({ dispatchWaitMs: this.timings.dispatchWaitMs });
-      }), deadline, 'TASK_SUBMISSION_TIMEOUT');
+      }, deadline), deadline, 'TASK_SUBMISSION_TIMEOUT');
       this.assertOperation(controller, operation);
       confirmed = true;
       const now = performance.now();
@@ -575,7 +575,12 @@ export class TimerService implements OnDestroy {
           // the event loop was busy. Completion still owns the original budget.
           if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); }
           else resolve(value);
-        }, reject);
+        }, error => {
+          // The BLE deadline check may win the race against our timeout.
+          if (error instanceof Error && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
+            reject(new Error(code)); child.abort();
+          } else reject(error);
+        });
       } catch (error) { reject(error); }
     });
     return result.finally(() => { clearTimeout(timer); parent.signal.removeEventListener('abort', onAbort); });

@@ -50,8 +50,15 @@ export function taskCarrierBinding(profile:TaskCarrierProfile,account:DeviceV2Ac
  return profile.contract==='admin-ble-tasks/3'?profile.bindings.find(b=>b.authority===account.authority&&b.accountId===account.accountId&&b.deviceId===id):undefined;
 }
 export interface TaskOperationDeadline { readonly wall:number; readonly monotonic:number; }
-export function taskOperationDeadline(): TaskOperationDeadline {
-  return Object.freeze({wall:Date.now()+15000,monotonic:performance.now()+15000});
+// A page can shorten, never extend, the carrier's own budget. Keep the exact
+// monotonic cutoff even when the corresponding wall clock is millisecond-only.
+export function taskOperationDeadline(limitMonotonic?: number): TaskOperationDeadline {
+  if (limitMonotonic === undefined) return Object.freeze({wall:Date.now()+15000,monotonic:performance.now()+15000});
+  const now = performance.now();
+  return Object.freeze({
+    wall: Date.now() + Math.min(15000, Math.ceil(limitMonotonic - now)),
+    monotonic: Math.min(now + 15000, limitMonotonic),
+  });
 }
 export function assertTaskOperation(deadline:TaskOperationDeadline,signal:AbortSignal) {
   signal.throwIfAborted();

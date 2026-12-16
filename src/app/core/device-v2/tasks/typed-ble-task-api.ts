@@ -130,7 +130,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     const lane=authorityRecovery?'authority':'pending';await checkpoint.update({...checkpoint.original,checkpoints:{...checkpoint.original.checkpoints,[lane]:checkpointValue}});}
     check();};
   const send=async(input:DigestRequest)=>{check();const start=performance.now();try{if(input.action==='begin'){try{onDispatch?.();}catch{}}
-    const out=await this.issuer.request(c.deviceId,input,signal,c.deadline);check();this.emit(onTiming,request,'http',start,'ok');return out;}
+    check();const out=await this.issuer.request(c.deviceId,input,signal,c.deadline);check();this.emit(onTiming,request,'http',start,'ok');return out;}
     catch(error){this.emit(onTiming,request,'http',start,'error');throw error;}};
   try{
    if(request.operation!=='read'&&request.operation!=='catalog')need(checkpoint,'TASK_JOURNAL_REQUIRED');
@@ -145,9 +145,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     const expected=digestBytes(auth.expectedRoot,32,false),replacement=digestBytes(auth.replacementRoot,32),scope=digestBytes(auth.taskScope,16);
     const prepare=a([u(1),b(base64UrlDecode(request.requestId,16)),b(base64UrlDecode(peer.deviceInstanceId,16)),b(scope),b(tag===1?new Uint8Array():expected),b(replacement)]);
     await save({attemptId:begin.attemptId,expiresAt:begin.expiresAt!,phase:'prepared'});
+    check();assertTaskOperation(authorityDeadline,signal);
     prepareAttempted=true;challenge=await lease.prepare({operation:0,prepare,authority:{deviceInstanceId:base64UrlDecode(peer.deviceInstanceId,16),taskScope:scope,rootDigest:replacement}},signal,authorityDeadline);prepare.fill(0);
    }else{
     need(lease.prepareTask,'TASK_BLE_CAPABILITY_REQUIRED');const local=prepared??localTaskPrepare(request);
+    check();
     prepareAttempted=true;const result=await lease.prepareTask({operation:local.operation,prepare:local.prepare},signal,c.deadline);challenge=result.challenge;
     need(result.operationClass===tag);
     // Device cooldown starts before challenge transmission. Its validated

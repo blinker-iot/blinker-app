@@ -8,6 +8,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { environment } from '../../../../environments/environment';
 import { API } from '../../../configs/api.config';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
+import { base64UrlEncode } from '../../../core/device-v2/base64url';
+import { snapshotDigestPeer } from '../../../core/device-v2/ble-direct/admin-task-digest-contract';
+import { DeviceTaskClient } from '../../../core/device-v2/tasks/client';
+import { newTaskCarrierJournal } from '../../../core/device-v2/tasks/task-carrier-journal';
+import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
 import { TASK_BLE_CARRIER_PROFILE, readTaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 import { ADMITTED_ADMIN_BLE_TYPED_TASKS, admittedTypedBleTasksFactory } from '../../../core/services/device-v2-ble.service';
 import { TimerService } from './timer.service';
@@ -75,6 +80,155 @@ async function saveInEditor(f: ReturnType<typeof fixture>) {
 }
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
+
+// Let the original promise chain settle before the browser can run any
+// overdue timeout callback. Only storage, issuer and radio I/O are simulated.
+function deadlineRoute() {
+  const f = fixture();
+  let now = 1000, stored: string | null = null, nonce = 10;
+  vi.spyOn(performance, 'now').mockImplementation(() => now);
+  const token = (n: number) => base64UrlEncode(new Uint8Array(16).fill(n));
+  const account = () => ({ authority: API.BASE_URL, accountId: 'owner', sessionEpoch: 1 });
+  const peer = snapshotDigestPeer({ deviceInstanceId: token(1), controllerId: token(2), transportId: token(3), sessionId: token(4),
+    domain: 2, accessEpoch: 1, credentialVersion: 1, permissions: 15, generation: 1 });
+  const initial = { peer, assertCurrent: vi.fn() };
+  const release = vi.fn(), prepareTask = vi.fn(async () => { throw Error('unexpected Prepare'); });
+  const issuer = vi.fn(async () => { throw Error('unexpected digest'); });
+  const cloud = vi.fn(async () => { throw Error('unexpected Cloud'); });
+  const bootstrap = vi.fn(async () => ({ scopeStatus: 'ACTIVE', proofStatus: 'CURRENT_SESSION' } as const));
+  const prepare = vi.fn(async (_id, _count, _deadline, _signal, renewable) => {
+    await renewable();
+    return { ...initial, reservation: { release } };
+  });
+  const api = new TypedBleTaskApi({ execute: cloud }, { request: issuer }, {
+    captureAdminTaskPrivateContext: () => initial,
+    prepareAdminTaskConnection: prepare,
+    captureAdminTaskPrivateLease: () => ({ ...initial, prepareTask, retireConnection: vi.fn() }),
+  } as any, { contract: 'admin-ble-tasks/3', sealed: true,
+    bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: id, authorityOperation: 1 }] },
+    account, () => new Uint8Array(16).fill(++nonce), { request: bootstrap });
+  const storage = {
+    getItem: vi.fn(async () => stored), setItem: vi.fn(), removeItem: vi.fn(),
+    compareAndSet: vi.fn(async (_key: string, previous: string | null, next: string | null) => {
+      if (stored !== previous) return false;
+      stored = next; return true;
+    }),
+  };
+  const client = new DeviceTaskClient(api, storage, account, () => new Uint8Array(16).fill(++nonce));
+  const timer = new TimerService(client, f.data as any, f.manifests as any, f.visibility as any, f.route);
+  const intent = { operation: 'start', expectedRevision: 3, taskId: 1 } as const;
+  const seed = (authority: boolean) => {
+    const record = newTaskCarrierJournal({ ...intent, contract: 'device-tasks/1', requestId: token(5) });
+    const receipt = { peer, operationClass: 7, operationDigest: base64UrlEncode(new Uint8Array(32).fill(1)),
+      phase: 'reserved' as const, attemptId: null, expiresAt: null, resultDigest: null };
+    record.checkpoints.pending = receipt;
+    if (authority) {
+      record.authority = { operation: 'initialize', contract: 'device-tasks/1', requestId: token(6) };
+      record.checkpoints.authority = { ...receipt, operationClass: 1, operationDigest: null };
+    }
+    return stored = JSON.stringify(record);
+  };
+  const openForWrite = async () => {
+    // Existing table is outside the mutation being measured.
+    prepare.mockImplementationOnce(async () => ({ ...initial, reservation: { release } }));
+    vi.spyOn(api, 'snapshotCarrier').mockResolvedValueOnce({
+      catalog: { targets: [], capacity: 2, fingerprint: 'fixture' }, table: { revision: 3, records: [] },
+    });
+    await timer.open(id);
+    expect(timer.ready).toBe(true);
+    prepare.mockClear(); release.mockClear();
+  };
+  const lateRead = async () => { now += 3000; return stored; };
+  return { timer, client, intent, prepare, release, prepareTask, bootstrap, issuer, cloud, storage, seed,
+    advance: (ms: number) => { now += ms; }, now: () => now, stored: () => stored,
+    openForWrite, lateRead, close() { timer.ngOnDestroy(); f.timer.ngOnDestroy(); } };
+}
+
+describe('Timer route BLE deadline before delayed timer delivery', () => {
+  it.each(['table', 'create'] as const)('keeps initial journal time in the original %s read budget', async view => {
+    const f = deadlineRoute();
+    try {
+      f.storage.getItem.mockImplementationOnce(async () => { f.advance(1000); return null; })
+        .mockImplementationOnce(async () => { f.advance(2000); return null; });
+      await f.timer.open(id, view);
+      expect(f.prepare).toHaveBeenCalledOnce();
+      expect(f.bootstrap).not.toHaveBeenCalled(); expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.timer.error).toContain('3 秒'); expect(f.timer.ready).toBe(false);
+      expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it.each(['initial read', 'pending read'])('does not send after a late %s or remove a reserved intent', async stage => {
+    const f = deadlineRoute();
+    try {
+      await f.openForWrite();
+      if (stage === 'pending read') {
+        f.storage.getItem.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+      }
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      expect(await f.timer.write(f.intent, false)).toBe(false);
+      if (stage === 'initial read') {
+        expect(f.prepare).not.toHaveBeenCalled(); expect(f.stored()).toBeNull();
+      } else {
+        expect(f.release).toHaveBeenCalledOnce();
+        expect(JSON.parse(f.stored()!).pending.operation).toBe('start');
+      }
+      expect(f.bootstrap).not.toHaveBeenCalled(); expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.issuer).not.toHaveBeenCalled(); expect(f.cloud).not.toHaveBeenCalled();
+      expect(f.timer.error).toContain('3 秒'); expect(f.timer.notice).toBe('');
+    } finally { f.close(); }
+  });
+
+  it('does not restart the budget when reading an existing authority recovery', async () => {
+    const f = deadlineRoute();
+    try {
+      const original = f.seed(true);
+      await f.openForWrite(); expect(f.timer.canInitialize).toBe(true);
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      expect(await f.timer.write({ operation: 'initialize' }, false)).toBe(false);
+      expect(f.issuer).not.toHaveBeenCalled(); expect(f.cloud).not.toHaveBeenCalled();
+      expect(f.stored()).toBe(original); expect(f.timer.error).toContain('3 秒');
+    } finally { f.close(); }
+  });
+
+  it('bounds a caller-limited receipt lookup without making a held BLE intent retryable', async () => {
+    const f = deadlineRoute();
+    try {
+      const original = f.seed(false);
+      await f.openForWrite(); expect(f.timer.canRetry).toBe(false); expect(await f.timer.retry()).toBe(false);
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      await expect(f.client.retry(id, new AbortController().signal, undefined, undefined, f.now() + 3000))
+        .rejects.toThrow('TASK_DEADLINE_EXPIRED');
+      expect(f.stored()).toBe(original); expect(f.issuer).not.toHaveBeenCalled();
+      expect(f.prepareTask).not.toHaveBeenCalled(); expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it('keeps the default non-page operation budget', async () => {
+    const f = deadlineRoute();
+    try {
+      const started = f.now();
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('unexpected Prepare');
+      expect(f.prepare.mock.calls[0][2].monotonic).toBe(started + 15000);
+      expect(f.prepareTask).toHaveBeenCalledOnce(); expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it.each(['pace', 'dispatch'])('rechecks the deadline after the %s observer and before sending', async stage => {
+    const f = deadlineRoute();
+    try {
+      const intent = stage === 'pace' ? f.intent : { operation: 'initialize' as const };
+      await expect(f.client.submit(id, intent, new AbortController().signal,
+        () => { if (stage === 'dispatch') f.advance(3000); },
+        timing => { if (stage === 'pace' && timing.phase === 'pace') f.advance(3000); }, f.now() + 3000))
+        .rejects.toThrow('TASK_DEADLINE_EXPIRED');
+      expect(f.bootstrap).toHaveBeenCalledOnce(); expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.issuer).not.toHaveBeenCalled(); expect(f.cloud).not.toHaveBeenCalled();
+      expect(JSON.parse(f.stored()!).pending.operation).toBe(intent.operation);
+    } finally { f.close(); }
+  });
+});
 
 describe('Timer route BLE ownership', () => {
   it('only admits native app routes matching a sealed authority, owner and device', () => {
