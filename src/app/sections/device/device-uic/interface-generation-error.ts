@@ -1,7 +1,13 @@
+// Stream events carry codes that also occur at HTTP admission. The workflow
+// can fail on a later model call, after an earlier one consumed credits.
+class GenerationStreamError extends Error {
+  constructor(readonly code: string) { super(code); }
+}
+
 export function interfaceGenerationError(code: unknown): Error & { code: string } {
   const value = typeof code === 'string' ? code : 'INTERFACE_AI_GENERATION_FAILED';
 
-  return Object.assign(new Error(value), { code: value });
+  return new GenerationStreamError(value);
 }
 
 const networkMessage = '网络连接中断，生成结果尚未确认。请勿重复生成。';
@@ -11,6 +17,7 @@ const unavailableMessage = 'AI 服务暂不可用，请稍后再试或联系服�
 export function interfaceGenerationErrorMessage(error: unknown): string {
   const failure = error as { code?: string; name?: string; httpStatus?: number; status?: number } | null;
   const code = failure?.name === 'TimeoutError' ? 'INTERFACE_AI_TIMEOUT' : failure?.code;
+  const usageWarning = error instanceof GenerationStreamError ? '本次生成可能已消耗额度，请勿重复生成。' : '';
 
   // Only HTTP responses from the gateway's identity check establish that
   // generation never started. A stream error could follow a billable call.
@@ -31,37 +38,37 @@ export function interfaceGenerationErrorMessage(error: unknown): string {
 
   switch (code) {
     case 'INTERFACE_AI_AUTH_EXPIRED':
-      return '登录已失效，请在当前服务区域重新登录后再生成。';
+      return '登录已失效，请在当前服务区域重新登录。' + usageWarning;
     case 'INTERFACE_AI_REGION_MISMATCH':
     case 'SERVICE_REGION_MISMATCH':
-      return '当前服务区域与登录环境不一致，请切换到对应区域并重新登录。';
+      return '当前服务区域与登录环境不一致，请切换到对应区域并重新登录。' + usageWarning;
     case 'INTERFACE_AI_ACCESS_DENIED':
-      return '当前账号无法使用 AI 生成，请核对账号状态和模型使用权限。';
+      return '当前账号无法使用 AI 生成，请核对账号状态和模型使用权限。' + usageWarning;
     case 'INTERFACE_AI_QUOTA_EXCEEDED':
-      return '当前账号的 AI 额度不足。此前已完成的模型调用可能已消耗额度。';
+      return '当前账号的 AI 额度不足。' + usageWarning;
     case 'INTERFACE_AI_REQUEST_PENDING':
       return '本次生成结果尚未确认，请勿重复生成，以免重复消耗额度。';
     case 'INTERFACE_AI_REQUEST_COMPLETED':
       return '本次生成已完成，但无法再次获取结果。重新生成可能会再次消耗额度。';
     case 'INTERFACE_AI_REQUEST_CONFLICT':
-      return '生成请求标识与内容不一致，请刷新后重新发起。';
+      return usageWarning ? '生成请求标识与内容不一致。' + usageWarning : '生成请求标识与内容不一致，请刷新后重新发起。';
     case 'INTERFACE_AI_UNAVAILABLE':
-      return unavailableMessage;
+      return usageWarning ? 'AI 服务暂不可用。' + usageWarning : unavailableMessage;
     case 'INTERFACE_AI_BUSY':
-      return 'AI 服务正忙，请稍后再试。';
+      return usageWarning ? 'AI 服务正忙。' + usageWarning : 'AI 服务正忙，请稍后再试。';
     case 'INTERFACE_AI_RATE_LIMIT':
-      return '生成请求过于频繁，请稍后再试。';
+      return usageWarning ? '生成请求过于频繁。' + usageWarning : '生成请求过于频繁，请稍后再试。';
     case 'INTERFACE_AI_TIMEOUT':
     case 'GATEWAY_TIMEOUT':
       return timeoutMessage;
     case 'INTERFACE_AI_INCOMPLETE':
       return '生成结果未完整返回，本次调用可能已消耗额度。请勿重复生成。';
     case 'INTERFACE_AI_OUTPUT_TOO_LARGE':
-      return '生成内容过长，请简化需求后重试。';
+      return usageWarning ? '生成内容过长。' + usageWarning : '生成内容过长，请简化需求后重试。';
     case 'INTERFACE_AI_INVALID_RESPONSE':
       return '生成结果未通过校验，本次调用可能已消耗额度。请勿重复生成。';
     case 'INTERFACE_AI_INVALID_REQUEST':
-      return '生成请求未通过校验，请检查输入。若仍失败，请联系服务管理员。';
+      return '生成请求未通过校验，请检查输入。' + (usageWarning || '若仍失败，请联系服务管理员。');
     case 'NETWORK_ERROR':
       return networkMessage;
     default:

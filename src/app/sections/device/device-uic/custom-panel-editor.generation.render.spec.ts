@@ -140,6 +140,7 @@ describe('QA5 custom editor generation owner and cancellation production templat
     ['INTERFACE_AI_BUSY', '正忙'],
     ['INTERFACE_AI_RATE_LIMIT', '频繁'],
     ['INTERFACE_AI_UNAVAILABLE', '暂不可用'],
+    ['INTERFACE_AI_OUTPUT_TOO_LARGE', '过长'],
     ['INTERFACE_AI_REQUEST_PENDING', '尚未确认'],
     ['INTERFACE_AI_TIMEOUT', '超时'],
     ['INTERFACE_AI_INCOMPLETE', '未完整返回'],
@@ -160,6 +161,11 @@ describe('QA5 custom editor generation owner and cancellation production templat
     const notice = t.f.nativeElement.querySelector('[role="alert"]')?.textContent;
     expect(notice).toContain(expected);
     expect(notice).not.toMatch(/PRIVATE_DIAGNOSTIC|INTERFACE_AI_|请重试/);
+    if (['INTERFACE_AI_RATE_LIMIT', 'INTERFACE_AI_UNAVAILABLE', 'INTERFACE_AI_OUTPUT_TOO_LARGE',
+      'INTERFACE_AI_QUOTA_EXCEEDED', 'INTERFACE_AI_ACCESS_DENIED', 'INTERFACE_AI_AUTH_EXPIRED'].includes(code)) {
+      expect(notice).toContain('消耗额度');
+      expect(notice).not.toMatch(/请稍后再试|简化需求后重试/);
+    }
     if (['INTERFACE_AI_REQUEST_PENDING', 'INTERFACE_AI_TIMEOUT', 'INTERFACE_AI_INCOMPLETE'].includes(code)) {
       expect(notice).toContain('请勿重复生成');
       expect(t.f.nativeElement.querySelector('.generate-button').disabled).toBe(false);
@@ -178,6 +184,7 @@ describe('QA5 custom editor generation owner and cancellation production templat
     [403, 'INTERFACE_AI_GENERATION_FAILED', '具体原因尚未确认'],
     [403, '', '具体原因尚未确认'],
     [429, 'INTERFACE_AI_BUSY', '正忙'],
+    [429, 'INTERFACE_AI_RATE_LIMIT', '频繁'],
     [503, 'INTERFACE_AI_UNAVAILABLE', '暂不可用'],
     [504, 'AILY_TIMEOUT', '账号验证超时'],
     [502, 'AILY_UNAVAILABLE', '账号验证服务暂不可用'],
@@ -196,6 +203,9 @@ describe('QA5 custom editor generation owner and cancellation production templat
     expect(notice).toContain(expected);
     expect(notice).not.toMatch(/PRIVATE_DIAGNOSTIC|INTERFACE_AI_/);
     if (errorCode !== 'INTERFACE_AI_ACCESS_DENIED') expect(notice).not.toContain('权限');
+    if (status === 429 || status === 503 || errorCode === 'INTERFACE_AI_QUOTA_EXCEEDED') {
+      expect(notice).not.toMatch(/消耗额度|请勿重复/);
+    }
     if (errorCode.startsWith('AILY_')) {
       expect(notice).toContain('本次生成尚未开始');
       expect(notice).not.toMatch(/额度|请勿重复|AILY_/);
