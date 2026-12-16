@@ -36,6 +36,7 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
+type LoginRequest = { provider: 'email' | 'wechat'; epoch: number };
 
 @Component({
   selector: 'app-login',
@@ -67,7 +68,9 @@ export class LoginPage implements OnDestroy {
   private sendingCode = false;
   private destroyed = false;
 
-  socialPending = false;
+  private loginRequest?: LoginRequest;
+  private loadingRequest?: LoginRequest;
+  get socialPending(): boolean { return !!this.loginRequest; }
   socialMessage = '';
   showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
@@ -96,11 +99,13 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillLeave(): void {
     this.pageVisible = false;
+    this.loginRequest = undefined;
     this.stopCountdownTimer();
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.loginRequest = undefined;
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }
@@ -207,6 +212,7 @@ export class LoginPage implements OnDestroy {
   }
 
   async login() {
+    if (!this.canPresent || this.loginRequest?.provider === 'email') return;
     if (!this.email || !this.isValidEmail(this.email)) {
       this.noticeService.showToast('needValidEmail');
 
@@ -219,16 +225,8 @@ export class LoginPage implements OnDestroy {
       return;
     }
 
-    await this.noticeService.showLoading('login');
-
-    // 使用邮箱+验证码登录，如果账号不存在会自动创建
-    if (await this.authService.loginWithEmailCode(this.email, this.code)) {
-      await this.userService.getAllInfo();
-      await this.noticeService.hideLoading();
-      this.returnAfterLogin();
-    } else {
-      await this.noticeService.hideLoading();
-    }
+    // A deliberate email fallback supersedes a pending provider preflight.
+    await this.submitLogin('email');
   }
 
   onFocus() {
@@ -261,40 +259,62 @@ export class LoginPage implements OnDestroy {
 
   async loginWithWechat() {
     if (!this.canPresent || this.socialPending) return;
-    this.socialPending = true;
+    await this.submitLogin('wechat');
+  }
+
+  private async submitLogin(provider: LoginRequest['provider']): Promise<void> {
+    const request = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };
+    // AuthService commits exactly one new epoch. A cached Ionic page may
+    // become visible again while a previous provider or profile read settles.
+    const current = (committed = false) => this.loginRequest === request && this.canPresent
+      && this.dataService.sessionEpoch === (committed ? request.epoch + 1 : request.epoch)
+      && (!committed || this.authService.isLogin());
     this.socialMessage = '';
-    let loadingStarted = false;
     try {
-      const unavailable = await wechatAvailability({
-        native: Capacitor.isNativePlatform(),
-        platform: Capacitor.getPlatform(),
-        pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
-        installed: () => Wechat.isInstalled(),
-      });
-      if (!this.canPresent) return;
-      if (unavailable) {
-        this.socialMessage = unavailable;
-        return;
+      if (provider === 'wechat') {
+        const unavailable = await wechatAvailability({
+          native: Capacitor.isNativePlatform(),
+          platform: Capacitor.getPlatform(),
+          pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
+          installed: () => Wechat.isInstalled(),
+        });
+        if (!current()) return;
+        if (unavailable) {
+          this.socialMessage = unavailable;
+          return;
+        }
       }
-      loadingStarted = true;
+      this.loadingRequest = request;
       await this.noticeService.showLoading('login');
-      if (!this.canPresent) return;
-      const success = await this.authService.loginWithWechat();
-      if (!this.canPresent) return;
+      if (!current()) return;
+      const success = provider === 'wechat' ? await this.authService.loginWithWechat()
+        : await this.authService.loginWithEmailCode(this.email, this.code);
       if (success) {
+        if (!current(true)) return;
         await this.userService.getAllInfo();
-        if (this.canPresent) this.returnAfterLogin();
-      } else {
+        await this.dismissLogin(request);
+        if (current(true)) this.returnAfterLogin();
+      } else if (current() && provider === 'wechat') {
         this.socialMessage = this.authService.wechatNeedsBinding
           ? '微信尚未绑定邮箱，请使用邮箱验证码登录以完成绑定。'
           : '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
       }
     } catch {
-      if (this.canPresent) this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
+      if (current()) this.socialMessage = provider === 'wechat'
+        ? '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。' : '邮箱登录暂不可用，请稍后重试。';
     } finally {
-      if (loadingStarted) await this.noticeService.hideLoading();
-      this.socialPending = false;
-      if (!this.destroyed) this.cd.markForCheck();
+      await this.dismissLogin(request);
+      if (this.loginRequest === request) {
+        this.loginRequest = undefined;
+        if (!this.destroyed) this.cd.markForCheck();
+      }
     }
+  }
+
+  private async dismissLogin(request: LoginRequest): Promise<void> {
+    if (this.loadingRequest !== request) return;
+    this.loadingRequest = undefined;
+    // A dismissed overlay should never lock the page or consume a new attempt.
+    try { await this.noticeService.hideLoading(); } catch { /* already dismissed */ }
   }
 }
