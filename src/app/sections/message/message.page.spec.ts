@@ -71,6 +71,21 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.textContent).not.toContain('通知订阅状态待确认');
   });
 
+  it('explains disabled system alerts without offering to replace a working subscription', () => {
+    service.notificationPermissionRequired = true;
+    service.items = [message()];
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(banner?.textContent).toContain('系统设置');
+    expect(banner?.textContent).toContain('站内消息');
+    expect(banner.querySelector('button')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
+    expect(prepareRecovery).not.toHaveBeenCalled();
+    service.notificationPermissionRequired = false;
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toContain('系统设置');
+  });
+
   it('offers an account review before a single explicit notification request', async () => {
     service.notificationPending = true;
     const confirm = vi.fn().mockResolvedValue('正在等待连接。');
@@ -475,6 +490,7 @@ function createMessageService() {
     hasMore: false,
     hasLoaded: true,
     notificationPending: false,
+    notificationPermissionRequired: false,
     loading: false,
     loadingMore: false,
     errorMessage: null as string | null,

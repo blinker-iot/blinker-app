@@ -181,6 +181,45 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  it.each(['denied', 'prompt'] as const)('keeps inbox delivery while Android permission is %s and rechecks on return', async permission => {
+    inherit();
+    const ids: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    await service.init();
+    active.next(false);
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, notificationPermission: permission });
+    active.next(true); await settle();
+    messageListener?.(message('a', { sequence_id: 'inbox-only' }));
+    expect(ids).toEqual(['inbox-only']);
+    expect(service.confirmationPending()).toBe(false);
+    expect(service.notificationPermissionRequired()).toBe(true);
+    active.next(false); active.next(true); await settle();
+    expect(service.notificationPermissionRequired()).toBe(false);
+    expect(service.confirmationPending()).toBe(false);
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+    expect(Ntfy.getNotificationPermission).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it('only shows a permission hint for an owned live stream, never a mismatched snapshot or stale event', async () => {
+    inherit();
+    const denied = { ...running, notificationPermission: 'denied' as const };
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...denied, topics: ['other'] });
+    await service.init();
+    expect(service.confirmationPending()).toBe(true);
+    expect(service.notificationPermissionRequired()).toBe(false);
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(denied);
+    statusListener?.(running); await settle();
+    expect(service.notificationPermissionRequired()).toBe(true);
+    statusListener?.(disconnected);
+    expect(service.notificationPermissionRequired()).toBe(false);
+    expect(service.confirmationPending()).toBe(true);
+    statusListener?.(denied); await settle();
+    expect(service.notificationPermissionRequired()).toBe(false);
+    expect(service.confirmationPending()).toBe(false);
+    assertUntouched();
+  });
+
   it('recovers an existing stream on native reconnect without changing foreground or re-registering', async () => {
     inherit();
     vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
@@ -835,6 +874,7 @@ describe('NtfyService backend installation', () => {
   it('requests notification permission only for the initial prompt state', async () => {
     vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'prompt' });
     vi.mocked(Ntfy.requestNotificationPermission).mockResolvedValue({ state: 'denied' });
+    vi.mocked(Ntfy.start).mockResolvedValue({ ...running, notificationPermission: 'denied' });
     const result = service.ensureInstallation(); await settle();
     const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
     request.flush(installationEnvelope(200, request.request.body.installationId,
@@ -842,6 +882,8 @@ describe('NtfyService backend installation', () => {
     await expect(result).resolves.toBe(true);
     expect(Ntfy.requestNotificationPermission).toHaveBeenCalledTimes(1);
     expect(Ntfy.start).toHaveBeenCalledTimes(1);
+    expect(service.confirmationPending()).toBe(false);
+    expect(service.notificationPermissionRequired()).toBe(true);
   });
 
   it('retires a hung permission prompt without starting on its late completion', async () => {

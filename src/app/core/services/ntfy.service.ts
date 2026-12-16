@@ -105,6 +105,8 @@ export class NtfyService {
   private statusRevision = 0;
   private readonly pending = signal(false);
   readonly confirmationPending = this.pending.asReadonly();
+  private readonly permissionRequired = signal(false);
+  readonly notificationPermissionRequired = this.permissionRequired.asReadonly();
   private permissionInFlight: Promise<void> | null = null;
   private nativeStartInFlight: Promise<void> | null = null;
   private disabledStop?: Promise<void>;
@@ -210,7 +212,7 @@ export class NtfyService {
     if (reading && reading.epoch === epoch && this.storedInstallation?.ntfy === reading.credentials
       && this.storedInstallation.ownerAccountId === accountId && this.matchesScope(this.storedInstallation)) return;
     const revision = ++this.statusRevision;
-    if (!accountId) { this.pending.set(true); return; }
+    if (!accountId) { this.permissionRequired.set(false); this.pending.set(true); return; }
     const current = () => revision === this.statusRevision && this.visibility.active.value
       && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
       && !this.sessionCleanupInFlight && !this.nativeStartInFlight;
@@ -220,7 +222,7 @@ export class NtfyService {
       if (!current()) return;
     }
     const record = this.storedInstallation;
-    this.verifiedStream = null;
+    this.clearVerifiedStream();
     this.pending.set(true);
     if (record && (record.ownerAccountId !== accountId || !this.matchesScope(record))) return;
     if (record?.state === 'revoked' || record?.state === 'revoke_pending') return;
@@ -255,6 +257,19 @@ export class NtfyService {
     } catch { return false; }
   }
 
+  // A verified stream can still refresh the inbox when Android blocks alerts.
+  // Only an owned native reply can update this hint, never an unsolicited event.
+  private confirmStream(credentials: NtfyCredentials, epoch: number, status: NtfyStatus): void {
+    this.verifiedStream = { credentials, epoch };
+    this.permissionRequired.set(status.notificationPermission === 'denied' || status.notificationPermission === 'prompt');
+    this.pending.set(false);
+  }
+
+  private clearVerifiedStream(): void {
+    this.verifiedStream = null;
+    this.permissionRequired.set(false);
+  }
+
   // An Android stream can reconnect without a new foreground or login event.
   // Never use an event as proof of ownership or as permission to provision.
   private nativeStateChanged(status: NtfyStatus | null, message?: NtfyMessage): void {
@@ -269,7 +284,7 @@ export class NtfyService {
     } else if (!status || !this.connectedTo(status, credentials)) {
       this.statusRevision++;
       this.opening = null;
-      this.verifiedStream = null;
+      this.clearVerifiedStream();
       this.pending.set(true);
       return;
     }
@@ -288,8 +303,7 @@ export class NtfyService {
     try {
       const snapshot = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
       if (!current() || !this.connectedTo(snapshot, credentials)) return;
-      this.verifiedStream = { credentials, epoch };
-      this.pending.set(false);
+      this.confirmStream(credentials, epoch, snapshot);
       // An open and its first message can arrive in the same native dispatch.
       for (const id of opening.ids) {
         if (!current()) return;
@@ -963,7 +977,7 @@ export class NtfyService {
       };
       if (this.nativeStartInFlight) return false;
       const revision = ++this.statusRevision;
-      this.verifiedStream = null;
+      this.clearVerifiedStream();
       this.opening = null;
       this.pending.set(true);
       let retired = false;
@@ -980,8 +994,7 @@ export class NtfyService {
           this.pending.set(true);
         } else if (owned && revision === this.statusRevision && this.visibility.active.value
           && this.connectedTo(status, credentials)) {
-          this.verifiedStream = { credentials, epoch: sessionEpoch };
-          this.pending.set(false);
+          this.confirmStream(credentials, sessionEpoch, status);
         }
       })();
       const tracked = work.finally(() => {
@@ -1051,7 +1064,7 @@ export class NtfyService {
   private async stopSubscription(clearMessages: boolean): Promise<void> {
     this.statusRevision++;
     this.opening = null;
-    this.verifiedStream = null;
+    this.clearVerifiedStream();
     try {
       await Ntfy.stop();
     } catch {

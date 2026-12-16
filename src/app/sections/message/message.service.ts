@@ -30,6 +30,7 @@ interface RequestContext {
 export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
   get notificationPending(): boolean { return this.ntfyService.confirmationPending(); }
+  get notificationPermissionRequired(): boolean { return this.ntfyService.notificationPermissionRequired(); }
   private currentItems: MessageItem[] = [];
   private currentSummary: UnreadSummary = this.emptySummary();
   private currentNextCursor: string | null = null;
