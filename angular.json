@@ -159,6 +159,17 @@
                 }
               ]
             },
+            "phone-qa-honor-timer": {
+              "outputPath": { "base": "dist/phone-qa/honor-timer", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.tmp.honor-timer.ts"
+                }
+              ]
+            },
             "phone-qa-oppo": {
               "outputPath": { "base": "dist/phone-qa/oppo", "browser": "browser" },
               "browser": "src/main.phone-qa.ts",

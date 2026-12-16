@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { withHonorTimerEnvironment } from './honor-timer-profile.mjs';
 
 export const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const require = createRequire(import.meta.url);
@@ -78,9 +79,9 @@ export function buildPlan(args = [], parent = process.env) {
   // retains its original polyfills and custom-panel entry.
   // Each QA variant owns its full profile and output. Never combine a phone
   // with another environment or append a hardware pilot to a regular build.
-  const phone = /^production,phone-qa-(redmi|honor|oppo|redmi-8266|redmi-8266-lab195)$/.exec(configuration)?.[1];
+  const phone = /^production,phone-qa-(redmi|honor|honor-timer|oppo|redmi-8266|redmi-8266-lab195)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
-    throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, oppo, redmi-8266 or redmi-8266-lab195)');
+    throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, honor-timer, oppo, redmi-8266 or redmi-8266-lab195)');
   }
   const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
   configuration = phone ? 'production,webview80,phone-qa-' + phone
@@ -91,7 +92,7 @@ export function buildPlan(args = [], parent = process.env) {
   const tsc = resolve(dirname(require.resolve('typescript/package.json')), 'bin/tsc');
   const vite = resolve(dirname(templateRequire.resolve('vite/package.json')), 'bin/vite.js');
   return {
-    checkOnly, env: candidateEnvironment(parent), command: process.execPath,
+    checkOnly, honorTimer: phone === 'honor-timer', env: candidateEnvironment(parent), command: process.execPath,
     steps: [
       { name: 'pinned dnd compatibility', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/prepare-webview80-dnd.mjs')] },
@@ -117,6 +118,11 @@ export function buildPlan(args = [], parent = process.env) {
 }
 
 export function executePlan(plan, spawn = spawnSync) {
+  const run = () => executeSteps(plan, spawn);
+  return plan.honorTimer ? withHonorTimerEnvironment(plan.env, run) : run();
+}
+
+function executeSteps(plan, spawn) {
   for (const step of plan.steps) {
     console.log(`[webview80] ${step.name}`);
     const result = spawn(plan.command, step.args, { cwd: step.cwd, env: plan.env, stdio: 'inherit' });

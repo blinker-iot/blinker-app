@@ -83,3 +83,18 @@ node tools/verify-phone-qa.mjs redmi
 ~~~
 
 最后一条可换为 honor 或 oppo。它会从编译脚本语法树检查环境字段，按相对路径排序并输出 browser 文件树 SHA-256。摘要输入为每个文件小写 SHA-256、两个空格、以斜杠分隔的相对路径和 LF 的 UTF-8 拼接。构建流程也会运行此检查。旧内核离线运行测试另设 WEBVIEW80_QA_PHONE 为对应小写机型后运行 tools/webview80-startup-real80.test.mjs，运行时路径按上文设置。测试使用独立浏览器，验证登录页、已有区域保留、屏幕保护暂停恢复、模板和面板，无法证明真机已更新。
+
+## 荣耀单设备蓝牙定时构建
+
+仅用于本地四槽定时测试。独立配置为 `production,phone-qa-honor-timer`，网关沿用荣耀测试环境。普通荣耀、OPPO、红米配置不会读取或接受这个绑定。此入口只生成和核验网页资源，不分配 OTA 版本、签名、投递或操作设备。
+
+先核对当前测试账号、本人持有的纯蓝牙逻辑卡、固件可定时功能数和网关授权模式。云卡编号、串口号和 MAC 均不能代替纯蓝牙卡号。把以下**合成样例**替换为已核对的测试数据，存为仓库外单行紧凑 UTF-8 JSON。不要加入密码、令牌、设备密钥或配对材料。账号和设备标识会进入构建文件，仅在本地保留，不提交。
+
+```json
+{"contract":"admin-ble-tasks/3","sealed":true,"bindings":[{"authority":"http://192.168.0.195:17000","accountId":"synthetic-owner","deviceId":"ble_AAAAAAAAAAAAAAAAAAAAAA","authorityOperation":1,"snapshotBudget":{"maxTargets":2,"maxRecords":4}}]}
+```
+
+- 将进程环境变量 `BLINKER_HONOR_TIMER_PROFILE` 指向已核对文件的绝对路径。`BLINKER_HONOR_TIMER_SHA256` 填核对时锁定的文件 SHA-256，使用小写十六进制。换文件或更改内容后须重新核对，不在构建中自动接受新摘要。
+- 只接收单一绑定和 `authorityOperation=1`。网关明确采用预热锚点时，才给这条绑定添加 `"offlineAnchor":"warm"`。目标上限、四个定时槽、三次固定读取及可选的一次元数据请求之和不得超过 32。运行时仍使用正常的凭据检查和逐操作授权。
+- 在 App 仓库执行 `node tools/build-webview80.mjs --configuration production,phone-qa-honor-timer`。构建复用荣耀环境，临时生成 Git 已忽略的 `src/environments/environment.tmp.honor-timer.ts`，退出时只清理本次生成且内容和文件身份均未改变的文件。遇到同名遗留文件时先检查归属。
+- 输出位于 `dist/phone-qa/honor-timer`。在同一环境可用 `node tools/verify-phone-qa.mjs honor-timer` 复核最终 JS 中的精确绑定和文件树摘要。用合成配置通过构建只代表配置链可用。真机投递前需另行核对原生壳、上一安装版本、目标固件、网关状态及单机签名计划。
