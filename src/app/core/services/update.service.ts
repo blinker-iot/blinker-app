@@ -3,6 +3,11 @@ import type { PluginListenerHandle } from '@capacitor/core';
 import { BehaviorSubject } from 'rxjs';
 import { APP_UPDATER, APP_UPDATE_HOST, AppBundle, AppLatest, AppUpdaterPort, AppUpdateHost } from './app-updater.port';
 
+const STATE_WAIT_MS = 8_000;
+const OPERATION_WAIT_MS = 15_000;
+const DOWNLOAD_WAIT_MS = 120_000;
+type NativeOperation = 'check' | 'download' | 'apply';
+
 export type AppUpdatePhase = 'idle' | 'unsupported' | 'checking' | 'waiting' | 'current'
   | 'available' | 'downloading' | 'ready' | 'applying' | 'error';
 export interface AppUpdateState {
@@ -25,8 +30,10 @@ export class UpdateService implements OnDestroy {
   private selected?: AppBundle;
   private queryRetired = false;
   private active = false;
+  private foregroundVisit = 0;
   private destroyed = false;
   private nativeWorking = false;
+  private pendingNative?: NativeOperation;
   private nativeAutomatic = true;
   private automaticAttempted = false;
   private automaticQueued = false;
@@ -60,19 +67,33 @@ export class UpdateService implements OnDestroy {
     this.patch({ automatic: this.nativeAutomatic ? null : (preference ?? false) });
     if (!this.listeners.length) {
       const added: PluginListenerHandle[] = [];
+      let listening = true;
+      const add = async (request: Promise<PluginListenerHandle>) => {
+        try { added.push(await this.observe(request, STATE_WAIT_MS)); }
+        catch (error) {
+          // A registration can finish after the next init. Remove just its
+          // own handle and ignore callbacks from this abandoned attempt.
+          void request.then(handle => handle.remove()).catch(() => undefined);
+          throw error;
+        }
+      };
       try {
-        added.push(await this.host.onActive(active => {
+        await add(this.host.onActive(active => {
+          if (!listening || this.destroyed) return;
           this.active = active;
-          if (!active) this.cancelCheck();
-          else if (this.initialized) this.maybeAutomatic();
+          if (!active) { this.foregroundVisit++; this.cancelCheck(); }
+          else if (this.initialized) {
+            if (this.nativeAutomatic) void this.refreshStatus();
+            else this.maybeAutomatic();
+          }
         }));
         for (const name of ['download', 'downloadComplete', 'downloadFailed', 'updateFailed']) {
           if (this.destroyed) break;
-          added.push(await this.native.addListener(name, event => this.nativeEvent(name, event)));
+          await add(this.native.addListener(name, event => { if (listening) this.nativeEvent(name, event); }));
         }
-        if (this.destroyed) await Promise.allSettled(added.map(listener => listener.remove()));
+        if (this.destroyed) this.removeListeners(added);
         else this.listeners.push(...added);
-      } catch (error) { await Promise.allSettled(added.map(listener => listener.remove())); throw error; }
+      } catch (error) { listening = false; this.removeListeners(added); throw error; }
     }
     this.initialized = true;
   }
@@ -95,7 +116,7 @@ export class UpdateService implements OnDestroy {
     return this.preferenceOperation;
   }
   private maybeAutomatic(): void {
-    if (this.destroyed || this.nativeAutomatic || !this.active || !this.state.automatic || this.automaticAttempted || this.automaticQueued) return;
+    if (this.destroyed || this.pendingNative || this.nativeAutomatic || !this.active || !this.state.automatic || this.automaticAttempted || this.automaticQueued) return;
     if (this.operation && this.operationKind !== 'check') {
       void this.operation.then(() => this.maybeAutomatic()); return;
     }
@@ -113,27 +134,28 @@ export class UpdateService implements OnDestroy {
   checkUpdate(force = false): Promise<void> {
     if (this.operation) return this.operation;
     if (this.queryComplete && !force) return Promise.resolve();
+    const visit = this.foregroundVisit;
     return this.run(async () => {
       this.queryDispatched = false;
       if (!this.active || this.nativeWorking || this.nativeAutomatic || this.state.phase === 'applying') return;
       await this.snapshot();
-      if (!this.active || this.nativeAutomatic || this.nativeWorking || this.selected) return;
+      if (!this.active || this.destroyed || visit !== this.foregroundVisit || this.nativeAutomatic || this.nativeWorking || this.selected) return;
       this.queryRetired = false;
       this.queryComplete = false;
       this.latest = undefined;
       this.patch({ phase: 'checking', availableVersion: '', error: null });
       this.queryDispatched = true;
-      const latest = await this.native.getLatest();
+      const latest = await this.observe(this.native.getLatest(), OPERATION_WAIT_MS, 'check');
       if (this.queryRetired || !this.active || this.destroyed) return;
       if (latest?.kind === 'up_to_date') { this.queryComplete = true; this.latest = undefined; this.patch({ phase: 'current', availableVersion: '' }); return; }
       if (latest?.kind === 'blocked') throw new Error('UPDATE_BLOCKED');
       if (latest?.kind !== undefined) throw new Error('UPDATE_CLASSIFICATION_FAILED');
       if (!latest || latest.error || typeof latest.version !== 'string' || !latest.version.trim()) throw new Error('INVALID_LATEST');
-      this.queryComplete = true;
       if (latest.version === this.state.currentVersion) {
-        this.latest = undefined; this.patch({ phase: 'current', availableVersion: '' }); return;
+        this.queryComplete = true; this.latest = undefined; this.patch({ phase: 'current', availableVersion: '' }); return;
       }
       if (typeof latest.url !== 'string' || !/^https?:\/\//.test(latest.url)) throw new Error('INVALID_DOWNLOAD');
+      this.queryComplete = true;
       this.latest = latest;
       this.patch({ phase: 'available', availableVersion: latest.version });
     }, 'check');
@@ -150,20 +172,21 @@ export class UpdateService implements OnDestroy {
   }
   private download(retryFailed: boolean, automaticGeneration?: number): Promise<void> {
     if (this.operation) return this.operation;
+    const visit = this.foregroundVisit;
     return this.run(async () => {
       const latest = this.latest;
-      const allowed = () => this.active && !this.destroyed && !this.nativeWorking && !this.nativeAutomatic
+      const allowed = () => this.active && visit === this.foregroundVisit && !this.destroyed && !this.nativeWorking && !this.nativeAutomatic
         && (automaticGeneration === undefined || (automaticGeneration === this.automaticGeneration && this.state.automatic === true));
       if (!allowed() || !latest?.version || !latest.url) return;
       const before = await this.snapshot();
-      if (!allowed() || this.selected) return;
+      if (!allowed() || this.selected || this.latest !== latest) return;
       const copies = before.filter(bundle => bundle.version === latest.version);
       if (copies.length > 1 || copies.some(bundle => !['pending', 'success', ...(retryFailed ? ['error'] : [])].includes(bundle.status))) throw new Error('CACHE_UNRESOLVED');
       this.patch({ phase: 'downloading', progress: 0, error: null });
-      const bundle = this.bundle(await this.native.download({ version: latest.version, url: latest.url,
+      const bundle = this.bundle(await this.observe(this.native.download({ version: latest.version, url: latest.url,
         ...(latest.checksum ? { checksum: latest.checksum } : {}),
         ...(latest.sessionKey ? { sessionKey: latest.sessionKey } : {}),
-        ...(latest.manifest ? { manifest: latest.manifest } : {}) }));
+        ...(latest.manifest ? { manifest: latest.manifest } : {}) }), DOWNLOAD_WAIT_MS, 'download'));
       if (bundle.version !== latest.version || !['pending', 'success'].includes(bundle.status)) throw new Error('DOWNLOAD_UNRESOLVED');
       this.nativeWorking = false;
       this.selected = bundle;
@@ -173,65 +196,107 @@ export class UpdateService implements OnDestroy {
   }
   applyUpdate(): Promise<void> {
     if (this.operation) return this.operation;
+    const visit = this.foregroundVisit;
+    const allowed = () => this.active && visit === this.foregroundVisit && !this.nativeAutomatic && !this.nativeWorking && !this.destroyed;
     return this.run(async () => {
       const selected = this.selected;
-      if (!selected || !this.active || this.nativeWorking || this.nativeAutomatic) return;
+      if (!selected || !allowed()) return;
+      const currentId = this.currentId;
+      const currentVersion = this.currentVersion;
       const bundles = await this.snapshot();
-      if (!this.active || this.nativeAutomatic || this.nativeWorking || this.destroyed) return;
+      if (!allowed()) return;
       if (this.currentId === selected.id) { this.patch({ phase: 'current', availableVersion: '' }); return; }
-      const matches = bundles.filter(bundle => bundle.id === selected.id && bundle.version === selected.version
-        && ['pending', 'success'].includes(bundle.status));
-      if (matches.length !== 1) throw new Error('CACHE_CHANGED');
-      const next = await this.native.getNextBundle();
-      if (!this.active || this.nativeAutomatic || this.nativeWorking || this.destroyed) return;
-      if (next != null && this.bundle(next).id !== selected.id) throw new Error('OTHER_UPDATE_PENDING');
+      if (this.currentId !== currentId || this.currentVersion !== currentVersion) throw new Error('ACTIVE_BUNDLE_CHANGED');
+      const matches = bundles.filter(bundle => bundle.id === selected.id);
+      if (matches.length !== 1 || !this.sameCandidate(selected, matches[0])
+        || !this.selected || !this.sameCandidate(selected, this.selected)) throw new Error('CACHE_CHANGED');
+      const next = await this.observe(this.native.getNextBundle(), STATE_WAIT_MS);
+      if (!allowed()) return;
+      if (next != null && !this.sameCandidate(selected, this.bundle(next))) throw new Error('OTHER_UPDATE_PENDING');
       this.patch({ phase: 'applying', error: null });
-      if (next == null) await this.native.next({ id: selected.id });
-      if (!this.active || this.nativeWorking || this.destroyed) { this.patch({ phase: this.nativeWorking ? 'waiting' : 'ready' }); return; }
-      await this.native.reload();
+      if (next == null) await this.observe(this.native.next({ id: selected.id }), OPERATION_WAIT_MS, 'apply');
+      if (!allowed()) { this.patch({ phase: this.nativeWorking ? 'waiting' : 'ready' }); return; }
+      await this.observe(this.native.reload(), OPERATION_WAIT_MS, 'apply');
       // notifyAppReady belongs to the normal app bootstrap; never ACK content from Settings.
     }, 'apply');
   }
+  // A timeout ends the UI wait only. A dispatched job keeps its reservation
+  // until the actual native promise settles. Never resume the expired chain.
+  private async observe<T>(reply: Promise<T>, limit: number, kind?: NativeOperation): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        if (kind && !this.destroyed) {
+          this.pendingNative = kind;
+          const settled = () => {
+            this.pendingNative = undefined;
+            if (this.destroyed) return;
+            this.patch({ phase: this.nativeWorking ? 'waiting' : 'idle', nativeWorking: this.nativeWorking,
+              progress: null, availableVersion: '', error: null });
+            if (kind !== 'check' && this.active) void this.refreshStatus();
+          };
+          void reply.then(settled, settled);
+        }
+        reject(new Error('UPDATE_WAIT_EXPIRED'));
+      }, limit);
+    });
+    try { return await Promise.race([reply, deadline]); }
+    finally { if (timer !== undefined) clearTimeout(timer); }
+  }
   private run(work: () => Promise<unknown>, error: NonNullable<AppUpdateState['error']>): Promise<void> {
+    if (this.pendingNative && error !== 'read') return Promise.resolve();
     const operation = (async () => {
       await this.init();
       if (!this.initialized || !this.state.supported || this.destroyed) return;
       this.patch({ busy: true });
       try { await work(); }
-      catch { this.patch({ phase: 'error', error }); }
+      catch {
+        if (this.pendingNative) this.patch({ phase: 'waiting', error: null, nativeWorking: true, progress: null });
+        else this.patch({ phase: 'error', error });
+      }
       finally {
-        if (this.state.phase === 'waiting' && !this.nativeWorking) this.patch({ phase: 'idle' });
+        if (this.state.phase === 'waiting' && !this.nativeWorking && !this.pendingNative) this.patch({ phase: 'idle' });
         this.patch({ busy: false });
       }
     })().finally(() => { if (this.operation === operation) { this.operation = undefined; this.operationKind = undefined; } });
     this.operation = operation; this.operationKind = error; return operation;
   }
+  private sameCandidate(expected: AppBundle, actual: AppBundle): boolean {
+    return actual.id === expected.id && actual.version === expected.version
+      && (actual.checksum ?? '') === (expected.checksum ?? '') && ['pending', 'success'].includes(actual.status);
+  }
   private async snapshot(): Promise<AppBundle[]> {
-    const [current, list, auto, next] = await Promise.all([
+    const [current, list, auto, next] = await this.observe(Promise.all([
       this.native.current(), this.native.list({ raw: true }), this.native.isAutoUpdateEnabled(), this.native.getNextBundle(),
-    ]);
+    ]), STATE_WAIT_MS);
     const active = this.bundle(current?.bundle);
-    this.currentId = active.id;
     if (!Array.isArray(list?.bundles) || typeof auto?.enabled !== 'boolean') throw new Error('INVALID_UPDATE_STATE');
     const bundles = list.bundles.map(value => this.bundle(value));
     const previousSelectedId = this.selected?.id;
-    this.nativeWorking = bundles.some(bundle => bundle.status === 'downloading' || bundle.status === 'deleting');
+    const changed = !!this.currentId && (this.currentId !== active.id || this.state.currentVersion !== active.version);
+    const offeredNowActive = this.latest?.version === active.version;
     if (next != null) {
       const pending = this.bundle(next);
-      if (!bundles.some(bundle => bundle.id === pending.id && bundle.version === pending.version
-        && ['pending', 'success'].includes(bundle.status))) throw new Error('NEXT_UNRESOLVED');
+      const matches = bundles.filter(bundle => bundle.id === pending.id);
+      if (!['pending', 'success'].includes(pending.status) || matches.length !== 1 || !this.sameCandidate(pending, matches[0]))
+        throw new Error('NEXT_UNRESOLVED');
       this.selected = pending;
-    } else if (this.selected && !bundles.some(bundle => bundle.id === this.selected.id && bundle.version === this.selected.version
-      && ['pending', 'success'].includes(bundle.status))) this.selected = undefined;
+    } else if (this.selected && (changed || !bundles.some(bundle => this.sameCandidate(this.selected, bundle)))) this.selected = undefined;
+    this.currentId = active.id;
+    if (changed) { this.latest = undefined; this.queryComplete = false; }
+    this.nativeWorking = bundles.some(bundle => bundle.status === 'downloading' || bundle.status === 'deleting');
     if (this.selected?.id === active.id) this.selected = undefined;
-    const phase = bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
+    const phase = this.pendingNative || bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
       : this.nativeWorking ? 'downloading' : this.selected ? 'ready'
-      : previousSelectedId === active.id ? 'current'
-      : ['downloading', 'ready', 'applying'].includes(this.state.phase) ? 'idle' : this.state.phase;
+      : previousSelectedId === active.id || (changed && offeredNowActive) ? 'current'
+      : changed ? 'idle'
+      : this.state.error === 'read' || ['waiting', 'downloading', 'ready', 'applying'].includes(this.state.phase) ? 'idle' : this.state.phase;
     this.nativeAutomatic = auto.enabled;
-    this.patch({ currentVersion: active.version, phase, nativeWorking: this.nativeWorking,
+    this.patch({ currentVersion: active.version, phase, nativeWorking: this.nativeWorking || !!this.pendingNative,
       nativeAutomatic: auto.enabled, automatic: auto.enabled ? null : (this.state.preference ?? false),
-      ...(this.selected ? { availableVersion: this.selected.version } : {}) });
+      ...(phase !== 'error' ? { error: null } : {}),
+      ...(this.selected ? { availableVersion: this.selected.version }
+        : previousSelectedId || changed ? { availableVersion: '', cached: false, progress: null } : {}) });
     return bundles;
   }
   private nativeEvent(name: string, event: any): void {
@@ -242,6 +307,7 @@ export class UpdateService implements OnDestroy {
       if (typeof event?.percent === 'number' && Number.isFinite(event.percent)) this.patch({ progress: Math.max(0, Math.min(100, event.percent)) });
     } else {
       // Failure events lack a guaranteed job ID. Only a fresh snapshot or our settled download releases the guard.
+      if (name === 'downloadComplete' && this.nativeAutomatic && this.active && !this.operation) void this.refreshStatus();
       if (name === 'downloadFailed' || name === 'updateFailed') this.patch({ phase: 'error', error: name === 'updateFailed' ? 'apply' : 'download' });
     }
   }
@@ -252,5 +318,11 @@ export class UpdateService implements OnDestroy {
       ...(typeof value.checksum === 'string' ? { checksum: value.checksum } : {}) };
   }
   private patch(value: Partial<AppUpdateState>): void { if (!this.destroyed) this.state$.next({ ...this.state, ...value }); }
-  ngOnDestroy(): void { this.destroyed = true; this.queryRetired = true; for (const listener of this.listeners.splice(0)) void listener.remove(); this.state$.complete(); }
+  private removeListeners(handles: PluginListenerHandle[]): void {
+    for (const handle of handles) {
+      try { void handle.remove().catch(() => undefined); }
+      catch { /* Already retired by the native bridge. */ }
+    }
+  }
+  ngOnDestroy(): void { this.destroyed = true; this.queryRetired = true; this.removeListeners(this.listeners.splice(0)); this.state$.complete(); }
 }

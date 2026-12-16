@@ -113,6 +113,18 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(f.auth.logout).not.toHaveBeenCalled();
   });
 
+  it('only offers a status refresh when the native shell owns a pending automatic update', async () => {
+    const f = await render();
+    f.updates.state$.next({ ...f.updates.state$.value, nativeAutomatic: true, phase: 'ready', availableVersion: '2.0' });
+    f.fixture.detectChanges();
+    const buttons = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.update-actions button'));
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['刷新状态']);
+    expect(f.element.querySelector('.update-choice')).toBeNull();
+    buttons[0].click();
+    expect(f.updates.refreshStatus).toHaveBeenCalledOnce();
+    expect(f.updates.applyUpdate).not.toHaveBeenCalled();
+  });
+
   it('keeps controls locked while the native request settles and never offers fake download cancellation', async () => {
     const f = await render();
     f.updates.state$.next({ ...f.updates.state$.value, phase: 'checking', busy: true });

@@ -165,3 +165,130 @@ register('a selected cache cannot overwrite the waiting state of another deletin
  const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();h.native.list=async()=>({bundles:[h.active,h.candidate,{id:'removing',version:'3',status:'deleting'}]});
  await h.service.refreshStatus();assert.equal(h.service.state.phase,'waiting');assert.equal(h.service.state.nativeWorking,true);
 });
+register('stalled native state reads leave settings usable and a late read cannot downgrade the current version',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness(),stall=deferred();
+ h.native.current=()=>stall.promise;
+ const init=h.service.init();await turn();t.mock.timers.tick(8000);await turn();
+ assert.equal(h.service.state.error,'read');await init;
+ h.native.current=async()=>({bundle:{...h.active,version:'3.0'}});
+ await h.service.refreshStatus();
+ assert.equal(h.service.state.currentVersion,'3.0');assert.equal(h.service.state.error,null);
+ assert.equal(h.service.state.phase,'idle');
+ stall.resolve({bundle:h.active});await turn();assert.equal(h.service.state.currentVersion,'3.0');
+});
+register('a timed out native listener cannot publish through a later successful initialization',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness(),stall=deferred(),add=h.native.addListener;let obsolete,removed=0;
+ h.native.addListener=(name,cb)=>{obsolete=cb;return stall.promise;};
+ const init=h.service.init();await turn();t.mock.timers.tick(8000);await turn();
+ assert.equal(h.service.state.error,'read');await init;
+ h.native.addListener=add;await h.service.init();
+ obsolete({percent:75});stall.resolve({remove:async()=>{removed++;}});await turn();
+ assert.equal(removed,1);assert.equal(h.service.state.nativeWorking,false);assert.equal(h.service.state.error,null);
+});
+register('a stalled check stops blocking the UI but cannot enqueue another check or auto-download a late offer',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness({saved:true}),stall=deferred();
+ h.native.getLatest=()=>{h.calls.push(['getLatest']);return stall.promise;};
+ await h.service.init();await turn();t.mock.timers.tick(15000);await turn();
+ assert.equal(h.service.state.busy,false);assert.equal(h.service.state.phase,'waiting');
+ await h.service.refreshStatus();assert.equal(h.service.state.phase,'waiting');
+ await h.service.checkUpdate(true);assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);
+ stall.resolve({version:'2.0',url:'https://updates.example.invalid/late'});await turn();
+ assert.equal(h.service.state.phase,'idle');assert.equal(h.service.state.availableVersion,'');
+ assert.equal(h.calls.some(c=>c[0]==='download'),false);
+ h.native.getLatest=async()=>({kind:'up_to_date'});await h.service.checkUpdate(true);
+ assert.equal(h.service.state.phase,'current');
+});
+for (const operation of ['download','next','reload']) {
+ register('a stalled '+operation+' keeps native ownership after the UI deadline, with no late reload or replay',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness(),gate=deferred();await h.service.checkUpdate();
+  h.native[operation]=()=>{h.calls.push([operation]);return gate.promise;};
+  if(operation!=='download'){
+   await h.service.downloadUpdate();h.native.list=async()=>({bundles:[h.active,h.candidate]});
+  }
+  const waiting=operation==='download'?h.service.downloadUpdate():h.service.applyUpdate();await turn();
+  t.mock.timers.tick(operation==='download'?120000:15000);await turn();
+  assert.equal(h.service.state.busy,false);assert.equal(h.service.state.phase,'waiting');await waiting;
+  await h.service.refreshStatus();assert.equal(h.service.state.phase,'waiting');
+  await h.service.downloadUpdate(true);await h.service.applyUpdate();await h.service.checkUpdate(true);
+  assert.equal(h.calls.filter(c=>c[0]===operation).length,1);
+  gate.resolve(operation==='download'?h.candidate:undefined);await turn();
+  assert.equal(h.calls.filter(c=>c[0]==='reload').length,operation==='reload'?1:0);
+  assert.equal(h.calls.filter(c=>c[0]==='download').length,1);
+  assert.notEqual(h.service.state.phase,'applying');
+  assert.equal(h.service.state.busy,false);
+ });
+}
+register('foreground refreshes the actual pending bundle in native automatic mode without issuing a second updater job',async()=>{
+ const h=harness({nativeAuto:true});await h.service.init();h.pause();
+ h.native.list=async()=>({bundles:[h.active,h.candidate]});
+ h.native.getNextBundle=async()=>h.candidate;h.resume();await turn();
+ assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'2.0');
+ h.pause();h.native.getNextBundle=async()=>null;
+ h.native.current=async()=>({bundle:{...h.candidate,status:'success'}});h.resume();await turn();
+ assert.equal(h.service.state.phase,'current');assert.equal(h.service.state.availableVersion,'');
+ assert.equal(h.calls.length,0);
+});
+register('rejects the same next ID with a changed version or failed state at final apply',async()=>{
+ for(const change of [{version:'different'},{status:'error'}]){
+  const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();
+  h.native.list=async()=>({bundles:[h.active,h.candidate]});
+  let reads=0;h.native.getNextBundle=async()=>++reads===1?null:{...h.candidate,...change};
+  await h.service.applyUpdate();
+  assert.equal(h.service.state.error,'apply');assert.equal(h.calls.some(c=>['next','reload'].includes(c[0])),false);
+ }
+});
+register('a late next returning after a background visit does not reload the foreground session',async()=>{
+ const h=harness(),d=deferred();await h.service.checkUpdate();await h.service.downloadUpdate();
+ h.native.list=async()=>({bundles:[h.active,h.candidate]});h.native.next=()=>d.promise;
+ const applying=h.service.applyUpdate();await turn();assert.equal(h.service.state.phase,'applying');
+ h.pause();h.resume();d.resolve();await applying;
+ assert.equal(h.calls.some(c=>c[0]==='reload'),false);
+ assert.equal(h.service.state.phase,'ready');
+});
+register('a check approved against a previous active bundle is discarded before download',async()=>{
+ for(const version of ['2.0','3.0']){
+  const h=harness();await h.service.checkUpdate();
+  h.native.current=async()=>({bundle:{id:'now-active',version,status:'success'}});
+  await h.service.downloadUpdate();
+  assert.equal(h.calls.some(c=>c[0]==='download'),false);
+  assert.equal(h.service.state.availableVersion,'');
+  assert.equal(h.service.state.phase,version==='2.0'?'current':'idle');
+ }
+});
+register('a late download status event cannot replay a stale percentage into the next download',async()=>{
+ const h=harness({nativeAuto:true});await h.service.init();
+ h.events.get('download')({percent:91});
+ h.native.list=async()=>({bundles:[h.active,h.candidate]});
+ h.native.getNextBundle=async()=>h.candidate;
+ h.events.get('downloadComplete')({bundle:h.candidate});await turn();
+ assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.nativeWorking,false);
+ h.native.getNextBundle=async()=>undefined;
+ h.native.list=async()=>({bundles:[h.active,{id:'different',version:'4.0',status:'downloading'}]});
+ await h.service.refreshStatus();assert.equal(h.service.state.progress,null);
+ assert.equal(h.service.state.availableVersion,'');
+});
+register('a changed checksum for the selected cached ID cannot trigger a restart',async()=>{
+ const h=harness();h.candidate.checksum='a'.repeat(64);await h.service.checkUpdate();await h.service.downloadUpdate();
+ h.native.list=async()=>({bundles:[h.active,{...h.candidate,checksum:'b'.repeat(64)}]});
+ await h.service.applyUpdate();assert.equal(h.service.state.error,'apply');
+ assert.equal(h.calls.some(c=>['next','reload'].includes(c[0])),false);
+});
+register('switching the current bundle invalidates the previous approval even when next still points at the selected ID',async()=>{
+ const h=harness();await h.service.checkUpdate();await h.service.downloadUpdate();
+ h.native.current=async()=>({bundle:{...h.active,id:'installed-elsewhere',version:'3.1'}});
+ h.native.list=async()=>({bundles:[h.candidate]});
+ h.native.getNextBundle=async()=>h.candidate;
+ await h.service.applyUpdate();
+ assert.equal(h.service.state.error,'apply');
+ assert.equal(h.calls.some(c=>['next','reload'].includes(c[0])),false);
+});
+register('a malformed feed response does not consume the next explicit check',async()=>{
+ const h=harness();h.native.getLatest=async()=>({version:'2.0'});
+ await h.service.checkUpdate();assert.equal(h.service.state.error,'check');
+ h.native.getLatest=async()=>({kind:'up_to_date'});
+ await h.service.checkUpdate();assert.equal(h.service.state.phase,'current');
+});
