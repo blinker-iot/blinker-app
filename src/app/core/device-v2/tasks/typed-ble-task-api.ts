@@ -80,11 +80,16 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  private req(intent:TaskIntent,requestId=base64UrlEncode(this.random())){return taskRequest({...intent,contract:'device-tasks/1',requestId});}
  private peerContext(c:TaskCarrierChoice,signal:AbortSignal){this.check(c,signal);const context=this.ble.captureAdminTaskPrivateContext(c.deviceId);need(context&&c.peer,'TASK_BLE_CONNECTION_REQUIRED');context.assertCurrent();
   need(JSON.stringify(snapshotDigestPeer(context.peer))===JSON.stringify(c.peer),'TASK_CONNECTION_CHANGED');return context;}
- private async wait(c:TaskCarrierChoice,signal:AbortSignal,ms:number){
-  this.check(c,signal);if(ms<=0)return;
-  await new Promise<void>((resolve,reject)=>{const stop=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);reject(Error('TASK_CANCELLED'));};
-   const timer=setTimeout(()=>{signal.removeEventListener('abort',stop);resolve();},Math.min(ms,Math.max(1,c.deadline.monotonic-performance.now())));signal.addEventListener('abort',stop,{once:true});if(signal.aborted)stop();});
+ private async wait(c:TaskCarrierChoice,signal:AbortSignal,until:number){
   this.check(c,signal);
+  // Timers can truncate fractions or wake early. Never admit Prepare until the
+  // monotonic boundary has actually passed on this session.
+  while(performance.now()<until){
+   const ms=Math.max(1,Math.ceil(Math.min(until,c.deadline.monotonic)-performance.now()));
+   await new Promise<void>((resolve,reject)=>{const stop=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);reject(Error('TASK_CANCELLED'));};
+    const timer=setTimeout(()=>{signal.removeEventListener('abort',stop);resolve();},ms);signal.addEventListener('abort',stop,{once:true});if(signal.aborted)stop();});
+   this.check(c,signal);
+  }
  }
  private emit(observer:TaskTimingObserver|undefined,request:TaskRequest,phase:'pace'|'http'|'validate',start:number,status:'ok'|'error'){
   try{observer?.({operation:request.operation,phase,durationMs:Math.max(0,performance.now()-start),status});}catch{}
@@ -129,7 +134,8 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     catch(error){this.emit(onTiming,request,'http',start,'error');throw error;}};
   try{
    if(request.operation!=='read'&&request.operation!=='catalog')need(checkpoint,'TASK_JOURNAL_REQUIRED');
-   await save({});const pace=performance.now();await this.wait(c,signal,(this.nextChallenge.get(peer.sessionId)??0)-performance.now());this.emit(onTiming,request,'pace',pace,'ok');
+   await save({});const pace=performance.now();await this.wait(c,signal,this.nextChallenge.get(peer.sessionId)??0);this.emit(onTiming,request,'pace',pace,'ok');
+   let taskChallengeAt:number|undefined;
    if(request.operation==='initialize'){
     begin=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'begin',operationClass:tag,peer,requestId:request.requestId});
     need(begin.authority&&begin.expiresAt!>Date.now());const auth=begin.authority;
@@ -143,11 +149,17 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    }else{
     need(lease.prepareTask,'TASK_BLE_CAPABILITY_REQUIRED');const local=prepared??localTaskPrepare(request);
     prepareAttempted=true;const result=await lease.prepareTask({operation:local.operation,prepare:local.prepare},signal,c.deadline);challenge=result.challenge;
-    need(result.operationClass===tag);await save({operationDigest:result.operationDigest});
+    need(result.operationClass===tag);
+    // Device cooldown starts before challenge transmission. Its validated
+    // receipt is a conservative anchor; saves and begin already consume time.
+    taskChallengeAt=performance.now();
+    await save({operationDigest:result.operationDigest});
     begin=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'begin',operationClass:tag,peer,requestId:request.requestId,operationDigest:result.operationDigest});
     await save({attemptId:begin.attemptId,expiresAt:begin.expiresAt!,phase:'prepared'});local.prepare.fill(0);
    }
-   this.nextChallenge.set(peer.sessionId,performance.now()+250);
+   // Publish only after the existing checkpoints. Authority begins before its
+   // own challenge, so keep its original timestamp here.
+   this.nextChallenge.set(peer.sessionId,(taskChallengeAt??performance.now())+250);
    need(begin.expiresAt!>Date.now()&&begin.expiresAt!<=Date.now()+15000);const wall=Math.min(publicationDeadline.wall,begin.expiresAt!);
    lease.restrictDeadline?.({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});check();
    const issued=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'issue',operationClass:tag,peer,attemptId:begin.attemptId,exactChallenge:base64UrlEncode(challenge)});
