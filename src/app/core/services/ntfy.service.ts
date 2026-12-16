@@ -55,6 +55,7 @@ interface StoredInstallation {
   serverInstallationId?: string;
   state: InstallationState;
   ntfy?: NtfyCredentials;
+  manualReviewRequired?: true;
 }
 
 interface LegacyStoredInstallation extends StoredInstallation {
@@ -62,6 +63,7 @@ interface LegacyStoredInstallation extends StoredInstallation {
 }
 
 interface PendingCleanup {
+  manualReviewRequired?: true;
   scope?: AuthSessionScope;
   ownerAccountId: string;
   installationId: string;
@@ -82,6 +84,8 @@ interface ErrorInfo {
 }
 
 const NOTIFICATION_IO_TIMEOUT_MS = 10_000;
+const NOTIFICATION_REVIEW_TIMEOUT_MS = 20_000;
+const REVIEW_UNCONFIRMED = '通知设置结果未确认，请稍后查看。站内消息仍可使用。';
 const REVIEW_AGAIN = '账号或通知状态已变化，请重新确认。';
 const CHECK_LATER = '暂时无法确认通知状态，请稍后再试。';
 const PERMISSION_REQUIRED = '请先在系统设置中允许点灯发送通知，再回来确认。';
@@ -119,6 +123,8 @@ export class NtfyService {
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
+  private readonly unsubmitted = new WeakSet<StoredInstallation>();
+  private manualReviewOwner?: { account: string; epoch: number };
   private provisionInFlight: Promise<boolean> | null = null;
   private provisionAccountId: string | null = null;
   private provisionSessionEpoch: number | null = null;
@@ -226,6 +232,8 @@ export class NtfyService {
     this.pending.set(true);
     if (record && (record.ownerAccountId !== accountId || !this.matchesScope(record))) return;
     if (record?.state === 'revoked' || record?.state === 'revoke_pending') return;
+    if (record?.state !== 'active' && (record?.manualReviewRequired
+      || (this.manualReviewOwner?.epoch === epoch && this.manualReviewOwner.account === accountId))) return;
     if (record?.state === 'active' && record.ntfy) {
       // Android exposes neither the secret nor an explicit disabled bit.
       // Never replay an inherited token or restart a possibly disabled stream.
@@ -379,10 +387,12 @@ export class NtfyService {
     const region = { China: '中国区', Global: '国际区', Development: '开发环境' }[scope.region];
     const label = `账号尾号 ${account.length > 4 ? account.slice(-4) : '••••'} · ${region}（${new URL(scope.authority).host}）`;
     let used = false;
-    const confirm = async (signal: AbortSignal) => {
-      const valid = () => !signal.aborted && current();
-      if (used || !valid() || this.provisionInFlight) return REVIEW_AGAIN;
-      used = true;
+    const performReview = async (signal: AbortSignal, expired: () => boolean) => {
+      const valid = () => !expired() && !signal.aborted && current();
+      if (!valid() || this.provisionInFlight) return REVIEW_AGAIN;
+      // A failed first write or a completed cleanup can leave no record.
+      // Returning to the foreground is not confirmation to register.
+      this.manualReviewOwner = { account, epoch };
       const recheck = async () => {
         const fresh = await this.readStoppedSubscription();
         if (typeof fresh === 'string') return fresh;
@@ -411,19 +421,23 @@ export class NtfyService {
         if (!record) {
           await this.mutateStorage(async () => {
             if (!valid()) return;
-            record = this.storedInstallation = this.newRecord(account);
-            await this.writeStorage();
+            record = await this.saveCurrent({ ...this.newRecord(account), manualReviewRequired: true });
+            this.unsubmitted.add(record);
           });
         }
         if (!valid() || !record) return false;
+        this.unsubmitted.delete(record);
         const response = await this.postInstallation(record, new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true));
-        if (!valid() || (record.serverInstallationId && response.installation.id !== record.serverInstallationId)) return false;
+        if (record.serverInstallationId && response.installation.id !== record.serverInstallationId) return false;
+        if (!valid()) {
+          await this.rememberManualReceipt(record, response.installation.id);
+          return false;
+        }
         if (response.installation.state === 'provisioning') {
           if (!record.serverInstallationId) {
             await this.mutateStorage(async () => {
               if (!valid()) return;
-              record = this.storedInstallation = { ...record!, serverInstallationId: response.installation.id };
-              await this.writeStorage();
+              record = await this.saveCurrent({ ...record!, serverInstallationId: response.installation.id });
             });
           }
           reason = valid() ? '正在创建订阅，请稍后再点“启用通知”确认进度。' : REVIEW_AGAIN;
@@ -441,16 +455,32 @@ export class NtfyService {
         // An account switch or a system permission change during HTTP must
         // not replace a stopped destination with an unstarted local record.
         const changed = await recheck();
-        if (changed || !valid()) { reason = changed ?? REVIEW_AGAIN; return false; }
+        if (changed || !valid()) {
+          await this.rememberManualReceipt(record, response.installation.id);
+          reason = changed ?? REVIEW_AGAIN;
+          return false;
+        }
+        const intent = record;
         await this.mutateStorage(async () => {
           if (!valid()) return;
-          record = this.storedInstallation = { ...record!, serverInstallationId: response.installation.id,
-            state: 'active', ntfy: credentials };
-          await this.writeStorage();
+          record = await this.saveCurrent({ ...intent, serverInstallationId: response.installation.id,
+            state: 'active', ntfy: credentials });
         });
-        if (!valid()) return false;
-        const beforeStart = await recheck();
-        if (beforeStart || !valid()) { reason = beforeStart ?? REVIEW_AGAIN; return false; }
+        const beforeStart = valid() ? await recheck().catch(() => CHECK_LATER) : REVIEW_AGAIN;
+        if (beforeStart || !valid()) {
+          reason = beforeStart ?? REVIEW_AGAIN;
+          // A completed write is not an Android start. Keep the same server
+          // identity for explicit review, without binding a new topic to a
+          // stopped native destination that has never received these credentials.
+          if (record !== intent && intent.state === 'provisioning') {
+            await this.mutateStorage(async () => {
+              if (this.storedInstallation !== record) return;
+              record = await this.saveCurrent({ ...intent, serverInstallationId: response.installation.id,
+                manualReviewRequired: true });
+            });
+          }
+          return false;
+        }
         return this.startSubscription(credentials, account, epoch, true);
       };
       const started = await this.trackProvision(account, epoch, perform().catch(() => false));
@@ -459,8 +489,45 @@ export class NtfyService {
     return {
       label: cleanup && !cleanup.scope ? label + '（旧记录未保存服务区）' : label,
       cleanupOnly: !!cleanup,
-      confirm,
+      confirm: async signal => {
+        if (used) return REVIEW_AGAIN;
+        used = true;
+        if (signal.aborted) return REVIEW_AGAIN;
+        // Stop waiting in the message page without releasing the serialized
+        // storage/provision operation or allowing its next network/native step.
+        const deadline = performance.now() + NOTIFICATION_REVIEW_TIMEOUT_MS;
+        const wall = Date.now() + NOTIFICATION_REVIEW_TIMEOUT_MS;
+        let retired = false;
+        const expired = () => retired || performance.now() >= deadline || Date.now() >= wall;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const limit = new Promise<string>(resolve => {
+          timer = setTimeout(() => {
+            retired = true;
+            resolve(REVIEW_UNCONFIRMED);
+          }, NOTIFICATION_REVIEW_TIMEOUT_MS);
+        });
+        try {
+          const outcome = await Promise.race([performReview(signal, expired), limit]);
+          return expired() ? REVIEW_UNCONFIRMED : outcome;
+        } finally { clearTimeout(timer); }
+      },
     };
+  }
+
+  // An authenticated installation reply can arrive after logout. Keep only
+  // the server ID for the exact existing operation, never resurrect an old one.
+  private rememberManualReceipt(sent: StoredInstallation, serverId: string): Promise<void> {
+    return this.mutateStorage(async () => {
+      const current = this.storedInstallation;
+      if (current && this.sameInstallation(current, sent)) {
+        if (!current.serverInstallationId) await this.saveCurrent({ ...current, serverInstallationId: serverId });
+        return;
+      }
+      const pending = this.pendingCleanup.find(item => this.sameInstallation(item, sent));
+      if (!pending || pending.serverInstallationId) return;
+      this.upsertPendingCleanup({ ...pending, serverInstallationId: serverId });
+      await this.writeStorage();
+    });
   }
 
   private async retireStoppedSubscription(
@@ -515,6 +582,10 @@ export class NtfyService {
       return this.provisionInFlight.then(() => this.ensureInstallation());
     }
 
+    if (this.storedInstallation?.manualReviewRequired
+      || (this.manualReviewOwner?.epoch === sessionEpoch && this.manualReviewOwner.account === accountId)) {
+      return Promise.resolve(false);
+    }
     return this.trackProvision(accountId, sessionEpoch, this.provision(accountId, sessionEpoch).catch(() => false));
   }
 
@@ -728,6 +799,13 @@ export class NtfyService {
     const sessionEpoch = this.dataService.sessionEpoch;
     if (!accountId || accountId !== record.ownerAccountId || !this.matchesScope(record)) return false;
 
+    if (!record.serverInstallationId && record.manualReviewRequired) {
+      // A manual POST with no reply has an unknown outcome. Only a record
+      // proven never dispatched in this process can be discarded locally.
+      if (!this.unsubmitted.has(record)) return false;
+      await this.removeInstallation(record);
+      return true;
+    }
     if (!record.serverInstallationId) {
       for (
         let attempt = 0;
@@ -824,6 +902,7 @@ export class NtfyService {
     sessionEpoch: number,
   ): Promise<boolean> {
     let record = initialRecord;
+    if (!record.serverInstallationId && record.manualReviewRequired) return false;
     if (!record.serverInstallationId) {
       for (
         let attempt = 0;
@@ -908,8 +987,14 @@ export class NtfyService {
 
   private async preserveCurrentInstallationForCleanup(): Promise<void> {
     await this.loadStoredInstallation();
-    const record = this.storedInstallation;
-    if (record) await this.preserveForCleanup(record, false);
+    // Capture inside the queue, after an earlier set has acknowledged.
+    await this.mutateStorage(async () => {
+      const current = this.storedInstallation;
+      if (!current) return;
+      if (!this.unsubmitted.has(current)) this.upsertPendingCleanup(this.toPendingCleanup(current));
+      this.storedInstallation = null;
+      await this.writeStorage();
+    });
   }
 
   private async recordForAccount(
@@ -1156,9 +1241,7 @@ export class NtfyService {
       const cleanup = (previousCleanup ?? Promise.resolve())
         .then(async () => {
           await this.stopSubscription(true);
-          await this.loadStoredInstallation();
-          const record = this.storedInstallation;
-          if (record) await this.preserveForCleanup(record, false);
+          await this.preserveCurrentInstallationForCleanup();
         })
         .finally(() => {
           if (this.sessionCleanupInFlight === cleanup) {
@@ -1403,10 +1486,15 @@ export class NtfyService {
 
   private async persist(record: StoredInstallation): Promise<void> {
     await this.loadStoredInstallation();
-    await this.mutateStorage(async () => {
-      this.storedInstallation = record;
-      await this.writeStorage();
-    });
+    await this.mutateStorage(() => this.saveCurrent(record));
+  }
+
+  // Only publish an installation after the secure store has acknowledged it.
+  // A rejected first write must not leave a usable in-memory identity.
+  private async saveCurrent(record: StoredInstallation): Promise<StoredInstallation> {
+    await this.writeStorage(record);
+    this.storedInstallation = record;
+    return record;
   }
 
   private async storePendingCleanup(record: PendingCleanup): Promise<void> {
@@ -1440,17 +1528,23 @@ export class NtfyService {
     });
   }
 
-  private async writeStorage(): Promise<void> {
+  private async removeStoredKey(key: string): Promise<void> {
+    if (!await SecureStorage.remove(key) && await SecureStorage.get(key) !== null) {
+      throw new Error('Notification storage removal unconfirmed.');
+    }
+  }
+
+  private async writeStorage(current = this.storedInstallation): Promise<void> {
     await this.configureSecureStorage();
-    if (!this.storedInstallation && this.pendingCleanup.length === 0) {
-      if (this.removeLegacyAfterWrite) await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
+    if (!current && this.pendingCleanup.length === 0) {
+      if (this.removeLegacyAfterWrite) await this.removeStoredKey(NTFY_CONFIG.legacySecureStorageKey);
       this.removeLegacyAfterWrite = false;
-      await SecureStorage.remove(NTFY_CONFIG.secureStorageKey);
+      await this.removeStoredKey(NTFY_CONFIG.secureStorageKey);
       return;
     }
     const value: StoredInstallationState = {
       version: 2,
-      current: this.storedInstallation,
+      current,
       pendingCleanup: this.pendingCleanup,
     };
     await SecureStorage.set(
@@ -1458,7 +1552,7 @@ export class NtfyService {
       value as unknown as Record<string, unknown>,
     );
     if (this.removeLegacyAfterWrite) {
-      await SecureStorage.remove(NTFY_CONFIG.legacySecureStorageKey);
+      await this.removeStoredKey(NTFY_CONFIG.legacySecureStorageKey);
       this.removeLegacyAfterWrite = false;
     }
   }
@@ -1487,6 +1581,7 @@ export class NtfyService {
     const ntfy = stored['ntfy'];
     return !!(
       validState && this.validScope(stored['scope'])
+      && (stored['manualReviewRequired'] === undefined || stored['manualReviewRequired'] === true)
       && this.text(stored['ownerAccountId'], 128)
       && this.text(stored['installationId'], 128)
       && this.text(stored['idempotencyKey'], 128)
@@ -1528,6 +1623,7 @@ export class NtfyService {
     const stored = this.record(value);
     return !!(
       stored && this.validScope(stored['scope'])
+      && (stored['manualReviewRequired'] === undefined || stored['manualReviewRequired'] === true)
       && this.text(stored['ownerAccountId'], 128)
       && this.text(stored['installationId'], 128)
       && this.text(stored['idempotencyKey'], 128)
@@ -1549,9 +1645,10 @@ export class NtfyService {
 
   private copyPendingCleanup(
     record: Pick<PendingCleanup, 'scope' | 'ownerAccountId' | 'installationId'
-      | 'idempotencyKey' | 'serverInstallationId'>,
+      | 'idempotencyKey' | 'serverInstallationId' | 'manualReviewRequired'>,
   ): PendingCleanup {
     return {
+      ...(record.manualReviewRequired ? { manualReviewRequired: true as const } : {}),
       ...(record.scope ? { scope: { authority: record.scope.authority, region: record.scope.region } } : {}),
       ownerAccountId: record.ownerAccountId,
       installationId: record.installationId,

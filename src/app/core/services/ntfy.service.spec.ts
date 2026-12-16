@@ -630,6 +630,223 @@ describe('NtfyService backend installation', () => {
   };
   const localStopped = { ...stopped, baseUrl: 'https://' + new URL(API.BASE_URL).hostname + ':29443' };
 
+  it('keeps a rejected secure write from authorizing a POST on a second confirmation', async () => {
+    await stoppedAfterLogout();
+    vi.mocked(SecureStorage.set).mockClear().mockRejectedValue(new Error('unavailable'));
+    const signal = new AbortController().signal;
+    await (await reviewRecovery()).confirm(signal);
+    httpTesting.expectNone(() => true);
+    const again = (await reviewRecovery()).confirm(signal);
+    await settle();
+    const sent = httpTesting.match(() => true);
+    for (const request of sent) request.flush({}, { status: 503, statusText: 'Unavailable' });
+    await again;
+    expect(sent).toHaveLength(0);
+    expect(SecureStorage.set).toHaveBeenCalledTimes(2);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+  });
+
+  it.each(['intent', 'active', 'cleanup'] as const)(
+    'returns an uncertain outcome while the original %s write remains serialized', async phase => {
+      vi.useFakeTimers();
+      let release!: () => void;
+      const wait = new Promise<void>(resolve => { release = resolve; });
+      if (phase === 'cleanup') {
+        inherit(storedState(null, [legacyCleanup]));
+        vi.mocked(Ntfy.getStatus).mockResolvedValue(localStopped);
+        await service.init();
+        vi.mocked(SecureStorage.remove).mockImplementationOnce(async () => { await wait; return true; });
+      } else {
+        await stoppedAfterLogout();
+        if (phase === 'intent') vi.mocked(SecureStorage.set).mockReturnValueOnce(wait);
+      }
+      const signal = new AbortController().signal;
+      const action = (await reviewRecovery()).confirm(signal);
+      await settle();
+      if (phase === 'cleanup') {
+        const req = httpTesting.expectOne({ method: 'DELETE', url: API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server') });
+        req.flush(installationEnvelope(200, 'old-client', 'old-server', 'revoked'), noStoreResponse(200, 'OK'));
+      } else if (phase === 'active') {
+        vi.mocked(SecureStorage.set).mockReturnValueOnce(wait);
+        const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+        req.flush(installationEnvelope(201, req.request.body.installationId, 'new-id', 'active',
+          { ...credentials, topic: 'new-topic' }), noStoreResponse(201, 'Created'));
+      }
+      await vi.advanceTimersByTimeAsync(20_001);
+      const result = await Promise.race([action, Promise.resolve('NOT_SETTLED')]);
+      const blocked = await service.prepareNotificationRecovery();
+      release();
+      await settle();
+      // A late native acknowledgement must never trigger registration or start.
+      expect(result).toContain('未确认');
+      expect(typeof blocked).toBe('string');
+      httpTesting.expectNone(() => true);
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      expect(service.confirmationPending()).toBe(true);
+      expect(typeof await service.prepareNotificationRecovery()).toBe('object');
+    },
+  );
+
+  it('does not resume a manual registration on foreground after its initial write missed the deadline', async () => {
+    vi.useFakeTimers();
+    await stoppedAfterLogout();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...stopped, topics: undefined, baseUrl: undefined });
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const action = (await reviewRecovery()).confirm(new AbortController().signal);
+    await vi.advanceTimersByTimeAsync(20_001);
+    release();
+    await settle();
+    expect(await action).toContain('未确认');
+    active.next(false);
+    active.next(true);
+    await settle();
+    httpTesting.expectNone(() => true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    expect(typeof await service.prepareNotificationRecovery()).toBe('object');
+  });
+
+  it('requires another review with the same identity after a late active write', async () => {
+    vi.useFakeTimers();
+    await stoppedAfterLogout();
+    const signal = new AbortController().signal;
+    const work = (await reviewRecovery()).confirm(signal);
+    await settle();
+    const first = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    const id = first.request.body.installationId;
+    const auth = { ...credentials, topic: 'new-destination' };
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    first.flush(installationEnvelope(201, id, 'new-id', 'active', auth), noStoreResponse(201, 'Created'));
+    await vi.advanceTimersByTimeAsync(20_001);
+    expect(await work).toContain('未确认');
+    release();
+    await settle();
+    httpTesting.expectNone(() => true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    const retry = (await reviewRecovery()).confirm(signal);
+    await settle();
+    const second = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(second.request.body.installationId).toBe(id);
+    expect(second.request.headers.get('Idempotency-Key')).toEqual(first.request.headers.get('Idempotency-Key'));
+    second.flush(installationEnvelope(200, id, 'new-id', 'active', auth), noStoreResponse(200, 'OK'));
+    await retry;
+    expect(Ntfy.start).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['switch', 'logout', 'reject'] as const)(
+    'does not let a timed-out first secure write create a subscription during %s', async kind => {
+      vi.useFakeTimers();
+      await stoppedAfterLogout();
+      let release!: () => void;
+      vi.mocked(SecureStorage.set).mockReturnValueOnce(new Promise<void>((resolve, reject) => {
+        release = kind === 'reject' ? () => reject(new Error('storage refused')) : resolve;
+      }));
+      const work = (await reviewRecovery()).confirm(new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(20_001);
+      expect(await work).toContain('未确认');
+      if (kind === 'switch') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'new', uuid: 'account-c' };
+        dataService.authDataChanged.next();
+        await settle();
+      }
+      release();
+      await settle();
+      if (kind === 'logout') {
+        const exit = service.revokeForLogout();
+        await settle();
+        httpTesting.expectNone(() => true);
+        expect(await exit).toBe(true);
+      } else {
+        if (kind === 'reject') {
+          vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...stopped, topics: undefined, baseUrl: undefined });
+          active.next(false); active.next(true);
+          await settle();
+        }
+        httpTesting.expectNone(() => true);
+        const next = await reviewRecovery();
+        expect(next.cleanupOnly).toBe(false);
+      }
+      expect(Ntfy.start).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['active', 'provisioning', 'unknown'] as const)(
+    'keeps only the old manual installation identity on a late %s reply after an account switch', async state => {
+      await stoppedAfterLogout();
+      const result = (await reviewRecovery()).confirm(new AbortController().signal);
+      await settle();
+      const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+      dataService.sessionEpoch++;
+      dataService.auth = { accessToken: 'new', uuid: 'account-c' };
+      dataService.authDataChanged.next();
+      await settle();
+      if (state === 'unknown') request.flush({}, { status: 503, statusText: 'Unavailable' });
+      else {
+        const code = state === 'active' ? 201 : 202;
+        request.flush(installationEnvelope(code, request.request.body.installationId, 'old-srv', state,
+          state === 'active' ? { ...credentials, topic: 'other-private' } : undefined),
+          noStoreResponse(code, state === 'active' ? 'Created' : 'Accepted'));
+      }
+      await result;
+      await settle();
+      const value = vi.mocked(SecureStorage.set).mock.calls.at(-1)?.[1] as {
+        current: unknown; pendingCleanup: Array<{ ownerAccountId: string; installationId: string; serverInstallationId?: string; ntfy?: unknown }>;
+      };
+      expect(value.current).toBeNull();
+      expect(value.pendingCleanup).toHaveLength(1);
+      const [saved] = value.pendingCleanup;
+      expect(saved.ownerAccountId).toBe('account-b');
+      expect(saved.installationId).toBe(request.request.body.installationId);
+      expect(saved.serverInstallationId).toBe(state === 'unknown' ? undefined : 'old-srv');
+      expect(saved.ntfy).toBeUndefined();
+      expect(JSON.stringify(value)).not.toContain('other-private');
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      dataService.sessionEpoch++;
+      dataService.auth = { accessToken: 'return', uuid: 'account-b' };
+      dataService.authDataChanged.next();
+      await settle();
+      if (state === 'unknown') {
+        const cleanup = service.ensureInstallation();
+        await settle();
+        httpTesting.expectNone(() => true);
+        expect(await cleanup).toBe(false);
+      } else expect((await reviewRecovery()).cleanupOnly).toBe(true);
+      httpTesting.expectNone(() => true);
+    },
+  );
+
+  it('does not report a cleared legacy subscription if storage refused removal and still returns it', async () => {
+    inherit(storedState(null, [legacyCleanup]));
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(localStopped);
+    await service.init();
+    vi.mocked(SecureStorage.remove).mockResolvedValueOnce(false);
+    const result = (await reviewRecovery()).confirm(new AbortController().signal);
+    await settle();
+    httpTesting.expectOne({ method: 'DELETE', url: API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server') })
+      .flush(installationEnvelope(200, 'old-client', 'old-server', 'revoked'), noStoreResponse(200, 'OK'));
+    expect(await result).toContain('未确认');
+    expect((await reviewRecovery()).cleanupOnly).toBe(true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    httpTesting.expectNone(() => true);
+  });
+
+  it('cannot dispatch on a delayed microtask that beats the overdue confirmation timer', async () => {
+    await stoppedAfterLogout();
+    const now = vi.spyOn(performance, 'now').mockReturnValue(100);
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const action = (await reviewRecovery()).confirm(new AbortController().signal);
+    await settle();
+    now.mockReturnValue(20_101);
+    release();
+    await settle();
+    httpTesting.expectNone(() => true);
+    expect(await action).toContain('未确认');
+    expect(Ntfy.start).not.toHaveBeenCalled();
+  });
+
   it('requires a separate decision for each legacy revoke and another for registration', async () => {
     const other = { ...legacyCleanup, ownerAccountId: 'account-b', serverInstallationId: 'other-id' };
     inherit(storedState(null, [legacyCleanup, other]));
