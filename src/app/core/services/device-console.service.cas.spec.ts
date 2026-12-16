@@ -1,4 +1,4 @@
-import { of, throwError } from 'rxjs';
+import { NEVER, TimeoutError, finalize, of, throwError } from 'rxjs';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { DeviceConsole, DeviceConsoleService } from './device-console.service';
 
@@ -24,6 +24,20 @@ describe('Console aggregate revision write boundary', () => {
     const service = new DeviceConsoleService(http as any, 'https://gateway.example');
     await expect(service.save(id, { uiConfig: { panelMode: 'normal' } }, value as number)).rejects.toThrow('DEVICE_CONSOLE_REVISION_REQUIRED');
     expect(http.put).not.toHaveBeenCalled(); expect(http.get).not.toHaveBeenCalled();
+  });
+
+  it('unsubscribes from a stalled save without assuming the write failed or resending it', async () => {
+    vi.useFakeTimers();
+    try {
+      const closed = vi.fn();
+      const put = vi.fn(() => NEVER.pipe(finalize(closed)));
+      const service = new DeviceConsoleService({ put } as any, 'https://gateway.example');
+      const result = service.save(id, {}, 101).catch(error => error);
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(closed).toHaveBeenCalledOnce();
+      expect(await result).toBeInstanceOf(TimeoutError);
+      expect(put).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
   });
 
   it('permits an explicitly read initial zero revision', async () => {

@@ -137,7 +137,8 @@ export class DeviceConsoleService {
       throw new Error('DEVICE_CONSOLE_REVISION_REQUIRED');
     }
     const response = await firstValueFrom(this.http.put<{ data: DeviceConsole }>(this.consoleUrl(id),
-      { ...change, expectedRevision }, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) }));
+      { ...change, expectedRevision }, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
+      .pipe(timeout({ first: 8000 })));
 
     return this.record(response.data, id);
   }
