@@ -554,7 +554,7 @@ export class ServerInterceptor implements HttpInterceptor {
     if (this.dataService.sessionEpoch !== expectedEpoch || !this.bindingMatchesCurrentSession(binding)) {
       throw this.sessionChangedError();
     }
-    await this.dataService.removeAuthData();
+    await this.dataService.removeAuthData('expired');
     if (!this.isBindingCurrent(binding)) throw this.sessionChangedError();
     if (
       this.dataService.sessionEpoch === expectedEpoch + 1 &&

@@ -62,6 +62,9 @@
           }
         </button>
       </div>
+      @if (loginStatus) {
+        <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
+      }
       <div class="login-tip">{{'ACCOUNT.LOGIN_TIP' | translate}}</div>
       <div class="login-consent">
         {{'ACCOUNT.LOGIN_AGREEMENT_PREFIX' | translate}}

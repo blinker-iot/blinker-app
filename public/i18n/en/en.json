@@ -21,6 +21,8 @@
     "EMAIL": "Email",
     "VERIFY_CODE": "Verification Code",
     "SEND_CODE": "Send Code",
+    "SESSION_ENDED": "Your session has ended. Sign in again.",
+    "EMAIL_LOGIN_FAILED": "Couldn’t sign in. Check your connection, email and verification code, then try again.",
     "LOGIN_TIP": "Unregistered email will automatically create an account",
     "LOGIN_AGREEMENT_PREFIX": "By logging in, you agree to the",
     "OR_LOGIN_WITH": "Or login with"

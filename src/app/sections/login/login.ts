@@ -36,7 +36,7 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
-type LoginRequest = { provider: 'email' | 'wechat'; epoch: number };
+type LoginRequest = { provider: 'email' | 'wechat'; epoch: number; resume?: () => void };
 
 @Component({
   selector: 'app-login',
@@ -72,6 +72,7 @@ export class LoginPage implements OnDestroy {
   private loadingRequest?: LoginRequest;
   get socialPending(): boolean { return !!this.loginRequest; }
   socialMessage = '';
+  loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED' = '';
   showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
   PRIVACY_POLICY = CONFIG.PRIVACY_POLICY;
@@ -88,24 +89,35 @@ export class LoginPage implements OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
   ) {
-    this.visibilitySubscription = visibility.active.subscribe(() => this.syncCountdown());
+    this.visibilitySubscription = visibility.active.subscribe(active => {
+      this.syncCountdown();
+      if (active) this.loginRequest?.resume?.();
+    });
   }
 
   ionViewWillEnter(): void {
     if (this.destroyed) return;
+    if (!this.pageVisible) {
+      this.loginStatus = this.dataService.takeSessionExpiryNotice() ? 'ACCOUNT.SESSION_ENDED' : '';
+      if (this.loginStatus) {
+        this.email = '';
+        this.code = '';
+        this.socialMessage = '';
+      }
+    }
     this.pageVisible = true;
     this.syncCountdown();
   }
 
   ionViewWillLeave(): void {
     this.pageVisible = false;
-    this.loginRequest = undefined;
+    this.cancelPendingLogin();
     this.stopCountdownTimer();
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
-    this.loginRequest = undefined;
+    this.cancelPendingLogin();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }
@@ -262,14 +274,32 @@ export class LoginPage implements OnDestroy {
     await this.submitLogin('wechat');
   }
 
+  private cancelPendingLogin(): void {
+    const previous = this.loginRequest;
+    this.loginRequest = undefined;
+    previous?.resume?.();
+  }
+
+  // Native auth and profile reads may finish while the WebView is paused.
+  // Resume only the original continuation. Never resubmit a code or OAuth request.
+  private async waitForForeground(request: LoginRequest): Promise<void> {
+    while (this.loginRequest === request && !this.visibility.active.value) {
+      await new Promise<void>(resolve => { request.resume = resolve; });
+      request.resume = undefined;
+    }
+  }
+
   private async submitLogin(provider: LoginRequest['provider']): Promise<void> {
-    const request = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };
+    this.cancelPendingLogin();
+    this.loginStatus = '';
+    const request: LoginRequest = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };
     // AuthService commits exactly one new epoch. A cached Ionic page may
     // become visible again while a previous provider or profile read settles.
     const current = (committed = false) => this.loginRequest === request && this.canPresent
       && this.dataService.sessionEpoch === (committed ? request.epoch + 1 : request.epoch)
       && (!committed || this.authService.isLogin());
     this.socialMessage = '';
+    this.cd.markForCheck();
     try {
       if (provider === 'wechat') {
         const unavailable = await wechatAvailability({
@@ -289,19 +319,23 @@ export class LoginPage implements OnDestroy {
       if (!current()) return;
       const success = provider === 'wechat' ? await this.authService.loginWithWechat()
         : await this.authService.loginWithEmailCode(this.email, this.code);
+      if (!this.visibility.active.value) await this.waitForForeground(request);
       if (success) {
         if (!current(true)) return;
         await this.userService.getAllInfo();
         await this.dismissLogin(request);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
         if (current(true)) this.returnAfterLogin();
+      } else if (current() && provider === 'email') {
+        this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
       } else if (current() && provider === 'wechat') {
         this.socialMessage = this.authService.wechatNeedsBinding
           ? '微信尚未绑定邮箱，请使用邮箱验证码登录以完成绑定。'
           : '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
       }
     } catch {
-      if (current()) this.socialMessage = provider === 'wechat'
-        ? '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。' : '邮箱登录暂不可用，请稍后重试。';
+      if (current() && provider === 'email') this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
+      if (current() && provider === 'wechat') this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
     } finally {
       await this.dismissLogin(request);
       if (this.loginRequest === request) {

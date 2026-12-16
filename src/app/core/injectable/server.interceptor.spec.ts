@@ -337,6 +337,8 @@ describe('ServerInterceptor', () => {
     expect(diagnostics().map(row => row.event)).toEqual([
       'request-error', 'refresh-start', 'refresh-rejected', status === 503 ? 'session-retained' : 'logout-triggered',
     ]);
+    expect(dataService.takeSessionExpiryNotice()).toBe(status !== 503);
+    expect(dataService.takeSessionExpiryNotice()).toBe(false);
     expect(diagnostics()[0]).toMatchObject({ httpStatus: 401, code: 'HTTP_401', logoutTriggered: false });
     expect(diagnostics()[2]).toMatchObject({ httpStatus: status, code: 'AUTH_REFRESH_TOKEN_EXPIRED', logoutTriggered: false });
     expect(diagnostics().at(-1)).toMatchObject({ httpStatus: status === 503 ? status : null, logoutTriggered: status !== 503 });

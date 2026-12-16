@@ -21,6 +21,8 @@
     "EMAIL": "E-mail",
     "VERIFY_CODE": "Código de verificação",
     "SEND_CODE": "Enviar código",
+    "SESSION_ENDED": "A sessão terminou. Entre novamente.",
+    "EMAIL_LOGIN_FAILED": "Não foi possível entrar. Verifique a ligação, o e-mail e o código de verificação e tente novamente.",
     "LOGIN_TIP": "Será criada automaticamente uma conta para um e-mail não registado",
     "LOGIN_AGREEMENT_PREFIX": "Ao iniciar sessão, aceita:",
     "OR_LOGIN_WITH": "Ou iniciar sessão com"

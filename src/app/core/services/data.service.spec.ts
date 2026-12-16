@@ -43,6 +43,29 @@ describe('DataService', () => {
   const item = { device: { logicalDeviceId: 'ble_one', name: 'Sensor', deviceType: 'ble', cloudEnabled: true },
     state: 'active', shared: true, access: { shareId: 'share-1', role: 'viewer' as const } };
 
+  it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    expect(service.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+    expect(service.takeSessionExpiryNotice()).toBe(true);
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    expect(new DataService().takeSessionExpiryNotice()).toBe(false);
+    service.auth = auth;
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
+  it('cannot carry an old expiry notice into a replacement login or logout', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    await service.setAuthData({ ...auth, uuid: 'other' });
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    await service.removeAuthData('expired');
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
   it('restores directory only after native auth; no fake user, online state, values or credential', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.mocked(SecureStorage.get).mockResolvedValue(auth);

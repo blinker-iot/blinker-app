@@ -38,7 +38,8 @@ async function render() {
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
       provideHttpClient(), provideHttpClientTesting(), AuthService,
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap({}) } } },
-      { provide: DataService, useValue: { auth: null } },
+      { provide: DataService, useValue: { auth: null, sessionEpoch: 0,
+        takeSessionExpiryNotice: vi.fn(() => false), getInstallationId: () => 'fixture-installation' } },
       { provide: UserService, useValue: { getAllInfo: vi.fn() } },
       { provide: NoticeService, useValue: notice },
       { provide: NtfyService, useValue: { revoke: vi.fn() } },
@@ -89,6 +90,47 @@ describe('Login email-code production template and lifecycle', () => {
       if (vi.isFakeTimers()) vi.clearAllTimers();
       vi.useRealTimers(); vi.restoreAllMocks();
     }
+  });
+
+  it('shows a local, actionable message when the real email login rejects, then accepts a fresh retry', async () => {
+    const f = await render();
+    f.page.code = '123456';
+    const send = async () => {
+      const pending = f.page.login();
+      await f.settle();
+      const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+      expect(request.request.method).toBe('POST');
+      request.flush({ errorCode: 'AUTH_VERIFICATION_FAILED', message: 'private detail' },
+        { status: 401, statusText: 'Unauthorized' });
+      await pending;
+      await f.settle();
+    };
+    await send();
+    const msg = f.element.querySelector('.login-status[role="status"]');
+    expect(msg?.textContent).toContain('ACCOUNT.EMAIL_LOGIN_FAILED');
+    expect(msg?.textContent).not.toMatch(/private|123456|AUTH_VERIFICATION|offline@/);
+    expect(f.page.socialPending).toBe(false);
+    await send();
+    expect(f.notice.hideLoading).toHaveBeenCalledTimes(2);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  it('announces a forced sign-out once on entry without retaining old form details', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    f.page.ionViewWillLeave();
+    f.page.code = '123456';
+    vi.mocked(data.takeSessionExpiryNotice).mockReturnValueOnce(true);
+    f.page.ionViewWillEnter();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.SESSION_ENDED');
+    expect(f.page.code).toBe('');
+    expect(f.page.email).toBe('');
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
   });
 
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {

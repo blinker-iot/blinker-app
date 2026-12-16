@@ -28,7 +28,7 @@ $text-muted: var(--blinker-text-tertiary);
     &::part(scroll) {
       display: flex;
       flex-direction: column;
-      justify-content: center;
+      justify-content: flex-start;
       min-height: 100%;
     }
   }
@@ -59,9 +59,9 @@ $text-muted: var(--blinker-text-tertiary);
 // Background glow orbs
 .login-container {
   box-sizing: border-box;
-  height: 100%;
+  flex: 0 0 auto;
+  min-height: 100%;
   position: relative;
-  overflow: hidden;
   padding: var(--login-header-offset) 0 20px;
   background: transparent;
 }
@@ -212,6 +212,20 @@ i {
     transform: scale(0.98);
     box-shadow: 0 2px 12px $accent-glow;
   }
+}
+
+.login-status {
+  margin: 12px 0 0;
+  width: 100%;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: $text-primary;
+}
+
+.login-status + .login-tip {
+  margin-top: 8px;
 }
 
 // Tip text

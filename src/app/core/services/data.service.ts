@@ -47,6 +47,7 @@ export class DataService {
   private authScope: AuthSessionScope | null = null;
   private readonly committedAuth = new WeakSet<AuthData>();
   private _sessionEpoch = 0;
+  private expiryNoticeEpoch: number | undefined;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
   /** Only a complete owned-device response, never the merged/shared or cached catalog. */
@@ -287,12 +288,21 @@ export class DataService {
     }
   }
 
-  async removeAuthData(): Promise<void> {
+  takeSessionExpiryNotice(): boolean {
+    // The durable invalidation marker is shared with explicit logout. It does
+    // not tell us why a previous session ended and must never drive this hint.
+    const show = !this._auth && this.expiryNoticeEpoch === this._sessionEpoch;
+    this.expiryNoticeEpoch = undefined;
+    return show;
+  }
+
+  async removeAuthData(reason: 'logout' | 'expired' = 'logout'): Promise<void> {
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
     if (scope) removeDeviceCatalog(scope);
 
     this._sessionEpoch += 1;
+    this.expiryNoticeEpoch = reason === 'expired' && this._auth ? this._sessionEpoch : undefined;
     this._auth = null;
     this.authScope = null;
 

@@ -21,6 +21,8 @@
     "EMAIL": "E-mail",
     "VERIFY_CODE": "Code de vérification",
     "SEND_CODE": "Envoyer le code",
+    "SESSION_ENDED": "Votre session a pris fin. Reconnectez-vous.",
+    "EMAIL_LOGIN_FAILED": "Connexion impossible. Vérifiez votre réseau, votre adresse e-mail et votre code de vérification, puis réessayez.",
     "LOGIN_TIP": "Un compte sera créé automatiquement pour une adresse e-mail non inscrite",
     "LOGIN_AGREEMENT_PREFIX": "En vous connectant, vous acceptez :",
     "OR_LOGIN_WITH": "Ou se connecter avec"

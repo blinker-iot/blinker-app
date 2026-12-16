@@ -21,6 +21,8 @@
     "EMAIL": "邮箱",
     "VERIFY_CODE": "验证码",
     "SEND_CODE": "发送验证码",
+    "SESSION_ENDED": "登录状态已失效，请重新登录。",
+    "EMAIL_LOGIN_FAILED": "登录未成功，请检查网络、邮箱和验证码后重试。",
     "LOGIN_TIP": "使用未注册的邮箱将自动创建账号",
     "LOGIN_AGREEMENT_PREFIX": "登录即表示同意",
     "OR_LOGIN_WITH": "或使用以下方式登录"
