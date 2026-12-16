@@ -27,7 +27,8 @@ describe('QA5 AI component generation original template ownership', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
   async function mount(cloud = false) {
-    const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false), sessionEpoch: 1 };
+    const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
+      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1 };
     model.cloudEnabled = cloud;
     const appActive = new BehaviorSubject(true), state = new BehaviorSubject(snapshot);
     const writes = { saveDeviceConfig: vi.fn(), saveCandidate: vi.fn(), save: vi.fn(), sendCommand: vi.fn() };
@@ -39,7 +40,7 @@ describe('QA5 AI component generation original template ownership', () => {
     writes.save.mockImplementation(async (_id, change) => ({ ...consoleRecord(), revision: consoleRevision += 2,
       layout: change.layout ? { ...change.layout, revision: 1 } : null }));
     const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn(), navigateBack: vi.fn() };
-    const calls: { options: InterfaceGenerationOptions; resolve: (result: { summary: string; tiles: InterfaceTile[] }) => void;
+    const calls: { options: InterfaceGenerationOptions; resolve: (result: { summary: string; tiles: InterfaceTile[]; warning?: string }) => void;
       reject: (error: unknown) => void }[] = [];
     const generate = vi.fn((_prompt: string, _tiles: InterfaceTile[], _style: string, options: InterfaceGenerationOptions) =>
       new Promise((resolve, reject) => calls.push({ options, resolve, reject })));
@@ -111,6 +112,128 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.writes.saveCandidate).not.toHaveBeenCalled();
   });
 
+  it('leaves a stalled generation from the header and restores the previous preview without resending', async () => {
+    const t = await mount();
+    t.page.prompt = '布局要求';
+    await t.complete(t.click());
+    const good = t.page.tiles;
+    t.page.adjustment = '保留微调要求';
+    const call = t.click();
+    call.options.onPreview?.({ summary: 'partial', tiles: [] });
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('ion-back-button').disabled).not.toBe(true);
+    t.page.ionViewDidLeave();
+    expect(call.options.signal?.aborted).toBe(true);
+    t.page.ionViewWillEnter();
+    await t.complete(call, 'late');
+    expect(t.page.tiles).toEqual(good);
+    expect(t.page.prompt).toBe('布局要求');
+    expect(t.page.adjustment).toBe('保留微调要求');
+    expect(t.generate).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops both instructions, streaming state and the old device when a session changes before inventory', async () => {
+    const t = await mount();
+    t.page.prompt = '旧会话要求';
+    await t.complete(t.click(), '旧会话结果');
+    t.page.adjustment = '旧会话微调';
+    const call = t.click();
+    call.options.onProgress?.('旧会话进度');
+    call.options.onPreview?.(t.result('旧会话预览'));
+    t.data.sessionEpoch++;
+    t.data.authDataChanged.next();
+    t.fixture.detectChanges();
+    expect(call.options.signal?.aborted).toBe(true);
+    expect(t.page.device).toBeUndefined();
+    expect(t.page.prompt).toBe('');
+    expect(t.page.adjustment).toBe('');
+    expect(t.page.progressMessage).toBe('');
+    expect(t.page.previewCount).toBe(0);
+    await t.complete(call, '迟到的旧会话结果');
+    t.data.device.dict['device-a'] = device('B');
+    t.data.deviceDataLoader.next(true);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.device?.config.customName).toBe('B'); });
+    expect(t.page.generated).toBe(false);
+    expect(t.page.summary).toBe('');
+    expect(t.generate).toHaveBeenCalledTimes(2);
+    expect(t.fixture.nativeElement.querySelector('#interface-prompt').value).toBe('');
+  });
+
+  it('keeps the completed preview through a normal owner inventory refresh and still rechecks revision', async () => {
+    const t = await mount(true);
+    const old = t.data.device.dict['device-a'];
+    old.tenantId = 'fixture-tenant';
+    old.config.isShared = false;
+    t.page.prompt = '保留我的输入';
+    await t.complete(t.click());
+    t.page.adjustment = '继续调整';
+    t.setConsoleRevision(105);
+    t.data.device.dict['device-a'] = { ...old };
+    t.data.deviceDataLoader.next(true);
+    expect(t.page.canApply).toBe(false);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.canApply).toBe(true); });
+    expect(t.page.prompt).toBe('保留我的输入');
+    expect(t.page.adjustment).toBe('继续调整');
+    expect(t.page.summary).toBe('good');
+    expect(t.page.consoleRevision).toBe(105);
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it('shows a brief network notice and never displays diagnostic details from a workflow warning', async () => {
+    const t = await mount();
+    const call = t.click();
+    call.resolve({ ...t.result(), warning: 'INTERFACE_AI_UPSTREAM_502 unrelated diagnostic' });
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.generated).toBe(true); });
+    expect(t.fixture.nativeElement.querySelector('.generation-summary').textContent).not.toContain('INTERFACE_AI');
+    t.page.prompt = '保留的生成要求';
+    const next = t.click();
+    next.reject({ httpStatus: 0, code: 'NETWORK_ERROR', message: 'internal-only' });
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.generating).toBe(false); });
+    expect(t.page.error).toContain('网络');
+    expect(t.page.error).toContain('保留');
+    expect(t.page.prompt).toBe('保留的生成要求');
+    expect(t.fixture.nativeElement.textContent).not.toMatch(/NETWORK_ERROR|internal-only|INTERFACE_AI/);
+    expect(t.page.generated).toBe(true);
+  });
+
+  it('blocks another AI write after a lost reply until a fresh layout is read, while retaining the draft', async () => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    const good = t.page.tiles;
+    t.writes.save.mockRejectedValueOnce({ httpStatus: 0, code: 'NETWORK_ERROR' });
+    await t.page.apply();
+    t.fixture.detectChanges();
+    expect(t.page.canDeactivate()).toBe(true);
+    expect(t.page.error).toContain('尚未确认');
+    expect(t.page.canApply).toBe(false);
+    await t.page.apply();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.page.tiles).toBe(good);
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    t.setConsoleRevision(105);
+    t.fixture.nativeElement.querySelector('.generate-feedback button').click();
+    await vi.waitFor(() => expect(t.page.canApply).toBe(true));
+    expect(t.page.consoleRevision).toBe(105);
+    expect(t.page.tiles).toBe(good);
+    expect(t.writes.save).toHaveBeenCalledOnce();
+  });
+
+  it('never switches configuration when a previous session layout save completes late', async () => {
+    const t = await mount();
+    await t.complete(t.click());
+    let finish!: (result: { revision: number }) => void;
+    t.writes.saveCandidate.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = t.page.apply();
+    t.data.sessionEpoch++;
+    t.data.device.dict['device-a'] = device('B');
+    t.data.userDataLoader.next(true);
+    finish({ revision: 12 });
+    await pending;
+    expect(t.writes.saveDeviceConfig).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
   it('Cloud AI adopts through one Console write with aggregate CAS and its actual returned version', async () => {
     const t = await mount(true); await t.complete(t.click());
     const apply = [...t.fixture.nativeElement.querySelectorAll('button.apply-button')].find((button: any) => button.textContent.includes('应用这个界面')) as HTMLButtonElement;
@@ -157,6 +280,9 @@ describe('QA5 AI component generation original template ownership', () => {
     t.writes.save.mockReturnValueOnce(new Promise((_resolve, reject) => { rejectOld = reject; }));
     const oldSave = t.page.apply(); expect(t.page.saving).toBe(true);
     t.data.sessionEpoch++; t.data.userDataLoader.next(false); t.fixture.detectChanges();
+    expect(t.page.device).toBeUndefined();
+    t.data.device.dict['device-a'] = { ...device('New'), cloudEnabled: true };
+    t.data.deviceDataLoader.next(true);
     await vi.waitFor(() => expect(t.page.loading).toBe(false));
     await t.complete(t.click(), 'new-owner'); const good = t.page.tiles;
     expect(t.page.canApply).toBe(true);

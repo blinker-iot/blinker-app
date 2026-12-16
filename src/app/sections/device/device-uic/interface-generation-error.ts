@@ -5,7 +5,7 @@ export function interfaceGenerationError(code: unknown): Error & { code: string 
 }
 
 export function interfaceGenerationErrorMessage(error: unknown): string {
-  const failure = error as { code?: string; name?: string } | null;
+  const failure = error as { code?: string; name?: string; httpStatus?: number; status?: number } | null;
   const code = failure?.name === 'TimeoutError' ? 'INTERFACE_AI_TIMEOUT' : failure?.code;
 
   switch (code) {
@@ -39,7 +39,14 @@ export function interfaceGenerationErrorMessage(error: unknown): string {
       return '生成结果未通过校验，请重试。';
     case 'INTERFACE_AI_INVALID_REQUEST':
       return '生成请求未通过校验，请刷新后重试；若仍失败，请联系服务管理员。';
+    case 'NETWORK_ERROR':
+      return '网络连接中断，生成结果尚未确认。';
     default:
-      return '生成未完成，请稍后重试。';
+      switch (failure?.httpStatus ?? failure?.status) {
+        case 0: return '网络连接中断，生成结果尚未确认。';
+        case 401: return '登录已失效，请重新登录后再生成。';
+        case 403: return '当前账号无法使用 AI 生成，请检查账号权限。';
+        default: return '生成未完成，请稍后重试。';
+      }
   }
 }

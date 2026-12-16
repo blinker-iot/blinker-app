@@ -1,6 +1,7 @@
 import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
 import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
+import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
@@ -140,6 +141,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private readonly previewHistory = new Map<string, HistoryPoint[]>();
   private destroyed = false;
   private deviceSession?: number;
+  private readonly retiredDevices = new WeakSet<BlinkerDevice>();
   private legacyRecord?: DevicePanelRecord | null;
 
   @ViewChild(CustomPanelEditorComponent) private customEditor?: CustomPanelEditorComponent;
@@ -148,6 +150,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   get generationActive(): boolean { return !this.destroyed && this.pageVisible && this.appActive; }
   private get generationOwner(): string {
     return interfaceGenerationOwner(this.device, this.data.sessionEpoch, this.fingerprint);
+  }
+
+  // The editor's busy event also covers generation. Cancelling an HTTP
+  // generation is safe on exit; a save still needs to settle first.
+  get backDisabled(): boolean {
+    return this.selected === 'custom' ? !!this.customEditor?.saving : this.saving;
   }
 
   canDeactivate(): Promise<boolean> | boolean { return this.customEditor?.canDeactivate() ?? !this.saving; }
@@ -227,6 +235,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     // Account reset emits false before restored inventory. Retire the previous
     // generation then, not only when the new account finishes loading.
     this.subscriptions.add(this.data.userDataLoader.subscribe(() => this.bindDevice()));
+    this.subscriptions.add(this.data.authDataChanged?.subscribe(() => this.bindDevice()));
+    this.subscriptions.add(this.data.deviceDataLoader?.subscribe(() => this.bindDevice()));
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
       this.appActive = active;
@@ -488,7 +498,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   private scrollToPreview(): void {
-    this.previewPanel?.nativeElement.scrollIntoView({
+    this.previewPanel?.nativeElement.scrollIntoView?.({
       behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start',
     });
   }
@@ -542,6 +552,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         } else {
           const record = await this.pageLayouts.saveCandidate(device.deviceName, candidate, this.snapshot!.endpoints, this.revision);
 
+          if (!current()) return;
           this.revision = record.revision;
         }
 
@@ -550,10 +561,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         const legacy = readLegacyPanel(device);
         const widgets = this.panelCards.map(card => card.widget);
 
-        this.legacyRecord = await this.panels.save(device,
+        const record = await this.panels.save(device,
           { schemaVersion: 1, columns: 8, widgets, style: this.style }, legacy.bindings, this.legacyRecord?.revision ?? 0);
 
-        this.panels.install(device, this.legacyRecord);
+        if (!current()) return;
+        this.legacyRecord = record;
+        this.panels.install(device, record);
       }
 
       const saved = !this.isV2 || cloudConsole(device) || device.config.isPreview || await this.devices.saveDeviceConfig(device, config);
@@ -570,7 +583,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       if (!current()) return;
       const code = (error as { code?: string })?.code;
 
-      if (consoleWriteConflict(error) || code === 'DEVICE_V2_PAGE_LAYOUT_CONFLICT' || code === 'DEVICE_PANEL_CONFLICT') {
+      if (panelWriteUnconfirmed(error) && !layoutSaved) {
+        this.layoutReady = false;
+        this.consoleRevision = undefined;
+        this.consoleRefreshRequired = true;
+        this.error = '保存结果尚未确认。当前预览已保留，请恢复连接后重新读取。';
+      } else if (consoleWriteConflict(error) || code === 'DEVICE_V2_PAGE_LAYOUT_CONFLICT' || code === 'DEVICE_PANEL_CONFLICT') {
         this.layoutReady = false;
         this.consoleRevision = undefined;
         this.consoleRefreshRequired = true;
@@ -580,9 +598,22 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   private bindDevice(): void {
-    const device = this.data.device?.dict?.[this.id];
-
+    // A logout may publish the new session before replacing its inventory.
+    // Never load the prior account's object, even for the same logical ID.
+    if (this.device && this.deviceSession !== this.data.sessionEpoch) this.retiredDevices.add(this.device);
+    const candidate = this.data.device?.dict?.[this.id];
+    const device = candidate && !this.retiredDevices.has(candidate) ? candidate : undefined;
     if (device === this.device && this.deviceSession === this.data.sessionEpoch) return;
+
+    // Inventory refresh replaces the device object, retaining config and
+    // event stream for the same owner. Keep only this in-page draft. A new
+    // manifest still invalidates generated widgets, and save needs a fresh read.
+    const old = this.device;
+    const keepDraft = this.selected === 'ai' && this.isV2 && !!old && !!device
+      && this.deviceSession === this.data.sessionEpoch && !!old.tenantId && old.tenantId === device.tenantId
+      && old.id === device.id && old.deviceName === device.deviceName && old.cloudEnabled === device.cloudEnabled
+      && old.subject === device.subject && old.config === device.config && device.config.isShared === false
+      && !device.config.disabled && !device.config.isPreview;
     this.deviceSession = this.data.sessionEpoch;
     this.saveEpoch++;
     this.saving = false;
@@ -603,12 +634,21 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previewHistory.clear();
 
     this.device = device;
+    if (!keepDraft) {
+      this.prompt = '';
+      this.adjustment = '';
+      this.style = 'natural';
+      this.fingerprint = '';
+      this.summary = '';
+      this.generated = false;
+      this.generationWarning = undefined;
+    }
+    this.previousDraft = undefined;
+    this.legacyRecord = undefined;
+    this.progressMessage = '';
+    this.previewCount = 0;
     this.snapshot = undefined;
-    this.fingerprint = '';
-    this.summary = '';
     this.error = '';
-    this.generated = false;
-    this.generationWarning = undefined;
     this.layoutReady = false;
     this.revision = 0;
     this.consoleRevision = undefined;
@@ -617,7 +657,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.loading = false;
     this.generating = false;
     this.sourceTiles = device ? capabilityTiles(device) : [];
-    this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
+    if (!this.generated) this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
 
     if (device && !this.isV2) void this.loadLegacyPanel();
     if (device && this.isV2 && !device.config.component && !this.selected) void this.readLayout();
@@ -799,7 +839,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       this.sourceTiles = capabilityTiles(device);
       this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
       this.layoutReady = true;
-    } catch { this.error = '无法读取已保存的组件面板，请稍后重试。'; }
+    } catch {
+      if (!this.destroyed && epoch === this.epoch) this.error = '无法读取已保存的组件面板，请稍后重试。';
+    }
 
     finally { if (epoch === this.epoch) { this.loading = false; this.render(); } }
   }

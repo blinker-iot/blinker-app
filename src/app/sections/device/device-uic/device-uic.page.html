@@ -3,12 +3,12 @@
     <ion-buttons slot="start">
 
       @if (returnToDevice) {
-        <ion-button class="header-back" aria-label="返回控制台" [disabled]="saving || generating" (click)="backToDevice()">
+        <ion-button class="header-back" aria-label="返回控制台" [disabled]="backDisabled" (click)="backToDevice()">
           <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
         </ion-button>
       } @else {
         <ion-back-button [defaultHref]="selected ? configurationHref : backHref" text=""
-          [disabled]="saving || generating"></ion-back-button>
+          [disabled]="backDisabled"></ion-back-button>
       }
 
     </ion-buttons>
@@ -112,7 +112,7 @@
           </div>
 
           @if (generationWarning && !generating) {
-            <p class="generation-summary" role="status">{{ generationWarning }}</p>
+            <p class="generation-summary" role="status">预览已生成，应用前请核对组件和布局。</p>
           }
 
           @if (generated && isV2 && !generating) {
