@@ -560,6 +560,100 @@ describe('NtfyService backend installation', () => {
     },
   );
 
+
+  const legacyCleanup = {
+    ownerAccountId: 'account-a', installationId: 'old-client',
+    idempotencyKey: 'old-operation', serverInstallationId: 'old-server',
+  };
+  const localStopped = { ...stopped, baseUrl: 'https://' + new URL(API.BASE_URL).hostname + ':29443' };
+
+  it('requires a separate decision for each legacy revoke and another for registration', async () => {
+    const other = { ...legacyCleanup, ownerAccountId: 'account-b', serverInstallationId: 'other-id' };
+    inherit(storedState(null, [legacyCleanup, other]));
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(localStopped);
+    await service.init();
+    const review = await reviewRecovery();
+    expect(review.cleanupOnly).toBe(true);
+    expect(review.label).toContain('旧记录未保存服务区');
+    expect(review.label).not.toContain('old-server');
+    const concurrent = await reviewRecovery();
+    const signal = new AbortController().signal;
+    assertUntouched();
+    const first = review.confirm(signal);
+    const auto = service.ensureInstallation();
+    await concurrent.confirm(signal);
+    await settle();
+    const path = API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server');
+    httpTesting.expectOne({ method: 'DELETE', url: path })
+      .flush(installationEnvelope(202, 'old-client', 'old-server', 'revoke_pending'), noStoreResponse(202, 'Accepted'));
+    expect(await first).toContain('正在撤销');
+    expect(await auto).toBe(false);
+    await review.confirm(signal);
+    assertUntouched();
+    const second = (await reviewRecovery()).confirm(signal);
+    await settle();
+    httpTesting.expectOne({ method: 'DELETE', url: path })
+      .flush(installationEnvelope(200, 'old-client', 'old-server', 'revoked'), noStoreResponse(200, 'OK'));
+    expect(await second).toContain('已撤销');
+    expect(SecureStorage.set).toHaveBeenCalledWith(NTFY_CONFIG.secureStorageKey, storedState(null, [other]));
+    expect((await reviewRecovery()).cleanupOnly).toBe(false);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    expect(Ntfy.stop).not.toHaveBeenCalled();
+    expect(Ntfy.clearMessages).not.toHaveBeenCalled();
+    httpTesting.expectNone(() => true);
+  });
+
+  it.each(['ambiguous', 'missing-id', 'other-host', 'empty-target', 'bad-id', 'live'] as const)(
+    'does not retire an ambiguous or active legacy subscription (%s)', async kind => {
+      const entry = { ...legacyCleanup, serverInstallationId: kind === 'missing-id' ? undefined
+        : kind === 'bad-id' ? '../wrong' : 'old-server' };
+      inherit(storedState(null, kind === 'ambiguous' ? [entry, { ...entry, installationId: 'other' }] : [entry]));
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(kind === 'live' ? disconnected
+        : kind === 'other-host' ? stopped
+        : kind === 'empty-target' ? { ...stopped, baseUrl: undefined, topics: undefined } : localStopped);
+      await service.init();
+      const result = await service.prepareNotificationRecovery();
+      expect(typeof result).toBe('string');
+      if (kind === 'live') expect(result).toContain('等待通知服务连接');
+      assertUntouched();
+    },
+  );
+
+  it.each(['wrong-server', 'wrong-client', 'cacheable', '404', 'timeout', 'abort', 'native', 'logout', 'disk'] as const)(
+    'retains pending cleanup after %s without a retry or a new registration', async kind => {
+      if (kind === 'timeout') vi.useFakeTimers();
+      const scoped = { ...legacyCleanup, scope: captureAuthSessionScope() };
+      inherit(storedState(null, [scoped]));
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+      await service.init();
+      const grant = await reviewRecovery();
+      const controller = new AbortController();
+      const work = grant.confirm(controller.signal);
+      await settle();
+      const req = httpTesting.expectOne({ method: 'DELETE', url: API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server') });
+      if (kind === 'abort') controller.abort();
+      if (kind === 'native') vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+      if (kind === 'logout') dataService.sessionEpoch++;
+      if (kind === 'disk') vi.mocked(SecureStorage.remove).mockRejectedValueOnce(new Error('storage'));
+      if (kind === 'timeout') {
+        await vi.advanceTimersByTimeAsync(10001);
+        expect(req.cancelled).toBe(true);
+      } else if (kind === '404') {
+        req.flush({}, { status: 404, statusText: 'Not Found' });
+      } else {
+        req.flush(installationEnvelope(200, kind === 'wrong-client' ? 'other' : 'old-client',
+          kind === 'wrong-server' ? 'other' : 'old-server', 'revoked'),
+          kind === 'cacheable' ? { status: 200, statusText: 'OK' } : noStoreResponse(200, 'OK'));
+      }
+      expect(await work).not.toContain('已撤销');
+      if (kind === 'native') vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+      if (kind !== 'logout') expect((await reviewRecovery()).cleanupOnly).toBe(true);
+      if (kind !== 'disk') assertUntouched();
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      httpTesting.expectNone(() => true);
+    },
+  );
+
   it('does not reuse an old notification cursor or display cached permission as consent', async () => {
     inherit();
     vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...stopped, lastMessageId: 'old-position' });

@@ -61,10 +61,16 @@
       @if (notificationRecovery?.confirmation; as review) {
       <div class="notification-review">
         <strong>{{ review.label }}</strong>
+        @if (review.cleanupOnly) {
+        <span>仅撤销此账号的旧通知订阅，不会删除站内消息。撤销后，请再点“启用通知”。</span>
+        } @else {
         <span>为此账号启用通知会替换本机已停用的订阅，不会导入历史通知。</span>
+        }
         <div>
           <button type="button" class="cancel-review" (click)="cancelNotificationReview()">取消</button>
-          <button type="button" (click)="reviewNotifications(review)">确认启用</button>
+          <button type="button" (click)="reviewNotifications(review)">
+            {{ review.cleanupOnly ? '确认撤销旧订阅' : '确认启用' }}
+          </button>
         </div>
       </div>
       } @else {

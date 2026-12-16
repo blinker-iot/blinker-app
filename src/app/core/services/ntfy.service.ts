@@ -86,6 +86,7 @@ const PERMISSION_REQUIRED = '请先在系统设置中允许点灯发送通知，
 
 export interface NotificationRecovery {
   readonly label: string;
+  readonly cleanupOnly?: boolean;
   confirm(signal: AbortSignal): Promise<string>;
 }
 
@@ -234,6 +235,8 @@ export class NtfyService {
       // responses are not evidence of an empty installation.
       if (status.running !== false || status.connected !== false || status.state !== 'stopped'
         || status.notificationPermission === 'denied' || status.baseUrl !== undefined || status.topics !== undefined) return;
+      // A missing native destination does not authorize replaying legacy cleanup.
+      if (this.pendingCleanup.some(item => !item.scope && item.ownerAccountId === accountId)) return;
       // Installation is not a connection. Android normally returns "starting".
       await this.ensureInstallation();
     } catch { /* A status timeout or an older bridge leaves native state intact. */ }
@@ -303,7 +306,9 @@ export class NtfyService {
     ])).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
     if (permission.state !== 'granted' || status.notificationPermission !== 'granted') return PERMISSION_REQUIRED;
     if (status.state !== 'stopped' || status.running !== false || status.connected !== false) {
-      return '订阅尚未停止，请等待连接状态更新。';
+      return status.running === true && status.connected === false
+        ? '正在等待通知服务连接，您可以先查看站内消息。'
+        : '通知状态正在更新，您可以先查看站内消息。';
     }
     if (status.baseUrl === undefined && status.topics === undefined && status.lastMessageId === undefined) {
       return { origin: '', topic: '' };
@@ -324,24 +329,41 @@ export class NtfyService {
     if (!this.initialized || !this.storageLoaded || !account) return CHECK_LATER;
     const scope = captureAuthSessionScope();
     let record = this.storedInstallation;
-    const current = () => this.pending() && this.isAndroid() && this.visibility.active.value
+    const pendingForAccount = () => this.pendingCleanup.filter(
+      item => item.ownerAccountId === account && this.matchesScope(item),
+    );
+    const queued = pendingForAccount();
+    const cleanup = queued[0];
+    const unchanged = () => {
+      const items = pendingForAccount();
+      return items.length === queued.length && items.every((item, i) => item === queued[i]);
+    };
+    const current = () => unchanged() && this.pending() && this.isAndroid() && this.visibility.active.value
       && this.statusRevision === revision && this.isCurrentSession(account, epoch)
       && isAuthSessionScopeCurrent(scope) && this.storedInstallation === record
       && !this.revokeInFlight && !this.sessionCleanupInFlight && !this.nativeStartInFlight && !this.permissionInFlight;
     if (!current() || this.provisionInFlight || this.opening
-      || this.pendingCleanup.some(item => item.ownerAccountId === account && this.matchesScope(item))
       || (record && (!record.scope || !this.matchesScope(record) || record.ownerAccountId !== account
         || !['active', 'provisioning'].includes(record.state)))) return CHECK_LATER;
     const previous = await this.readStoppedSubscription().catch(() => CHECK_LATER);
     if (typeof previous === 'string') return previous;
     if (!current() || this.provisionInFlight) return REVIEW_AGAIN;
+    // An older installation may have no saved authority. Require a stopped
+    // destination on this host and a separate, explicit decision to retire it.
+    // Never guess a server id by POSTing the old idempotency key.
+    if (cleanup && (queued.length !== 1 || record || !cleanup.serverInstallationId
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(cleanup.serverInstallationId)
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(cleanup.installationId)
+      || (!cleanup.scope && (!previous.origin || new URL(previous.origin).hostname !== new URL(scope.authority).hostname)))) {
+      return '无法核对旧订阅的归属，请在原登录环境中处理。站内消息仍可使用。';
+    }
     if (record?.ntfy && previous.origin && (previous.origin !== new URL(record.ntfy.baseUrl).origin
       || previous.topic !== record.ntfy.topic)) return CHECK_LATER;
     if (record?.ntfy && previous.cursor !== undefined) return '此订阅仍关联旧消息，请先使用站内消息。';
     const region = { China: '中国区', Global: '国际区', Development: '开发环境' }[scope.region];
     const label = `账号尾号 ${account.length > 4 ? account.slice(-4) : '••••'} · ${region}（${new URL(scope.authority).host}）`;
     let used = false;
-    return { label, confirm: async signal => {
+    const confirm = async (signal: AbortSignal) => {
       const valid = () => !signal.aborted && current();
       if (used || !valid() || this.provisionInFlight) return REVIEW_AGAIN;
       used = true;
@@ -352,6 +374,18 @@ export class NtfyService {
           || previous.cursor !== fresh.cursor) return REVIEW_AGAIN;
         return null;
       };
+      if (cleanup?.serverInstallationId) {
+        const serverId = cleanup.serverInstallationId;
+        const retire = async () => {
+          const blocked = await recheck();
+          if (blocked || !valid()) return blocked ?? REVIEW_AGAIN;
+          return this.retireStoppedSubscription(cleanup, serverId, valid, recheck);
+        };
+        // A cleanup must never count as a successful concurrent registration.
+        const result = retire().catch(() => '旧订阅撤销结果未确认，已保留记录。请稍后再确认。');
+        await this.trackProvision(account, epoch, result.then(() => false));
+        return result;
+      }
       let reason = CHECK_LATER;
       const perform = async () => {
         const blocked = await recheck();
@@ -394,7 +428,39 @@ export class NtfyService {
       };
       const started = await this.trackProvision(account, epoch, perform().catch(() => false));
       return started ? '已请求启用通知，正在等待连接。' : reason;
-    }};
+    };
+    return {
+      label: cleanup && !cleanup.scope ? label + '（旧记录未保存服务区）' : label,
+      cleanupOnly: !!cleanup,
+      confirm,
+    };
+  }
+
+  private async retireStoppedSubscription(
+    cleanup: PendingCleanup, serverId: string, valid: () => boolean, recheck: () => Promise<string | null>,
+  ): Promise<string> {
+    const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
+      API.NOTIFICATION_INSTALLATIONS.DETAIL(serverId), { observe: 'response' },
+    ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+    if (!valid()) return REVIEW_AGAIN;
+    this.requireNoStore(response);
+    const { installation } = this.revocationData(response, serverId);
+    if (installation.installationId !== cleanup.installationId) return '旧订阅信息不一致，已保留记录。';
+    if (installation.state !== 'revoked') return '旧订阅正在撤销，请稍后再点“启用通知”确认进度。';
+    const changed = await recheck();
+    if (changed) return changed;
+    return this.mutateStorage(async () => {
+      if (!valid()) return REVIEW_AGAIN;
+      const pending = this.pendingCleanup;
+      this.pendingCleanup = pending.filter(item => item !== cleanup);
+      try {
+        await this.writeStorage();
+      } catch (error) {
+        this.pendingCleanup = pending;
+        throw error;
+      }
+      return '旧订阅已撤销，请再点“启用通知”设置新订阅。';
+    });
   }
 
   ensureInstallation(): Promise<boolean> {

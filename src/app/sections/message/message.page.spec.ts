@@ -89,12 +89,54 @@ describe('MessagePage', () => {
     await page.reviewNotifications();
     fixture.detectChanges();
     const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    expect(button.textContent?.trim()).toBe('确认启用');
     button.click();
     button.click();
     expect(confirm).toHaveBeenCalledOnce();
     await Promise.resolve();
     fixture.detectChanges();
     expect(banner.textContent).toContain('正在等待连接');
+  });
+
+  it('reviews old subscription removal separately and waits for a fresh enable request', async () => {
+    service.notificationPending = true;
+    const label = '账号尾号 1234 · 中国区';
+    const revoke = vi.fn().mockResolvedValue('已撤销旧通知订阅。');
+    const enable = vi.fn();
+    prepareRecovery.mockResolvedValue({label, cleanupOnly: true, confirm: revoke});
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    const confirmButton = () => banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain(label);
+    expect(banner.textContent).toContain('仅撤销此账号的旧通知订阅');
+    expect(banner.textContent).toContain('不会删除站内消息');
+    expect(banner.textContent).toContain('请再点“启用通知”');
+    expect(confirmButton().textContent?.trim()).toBe('确认撤销旧订阅');
+    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
+    fixture.detectChanges();
+    expect(banner.querySelector('.notification-review')).toBeNull();
+    expect(revoke).not.toHaveBeenCalled();
+
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    prepareRecovery.mockResolvedValue({label, cleanupOnly: false, confirm: enable});
+    confirmButton().click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(prepareRecovery).toHaveBeenCalledTimes(2);
+    expect(banner.textContent).toContain('已撤销旧通知订阅');
+    const retry = banner.querySelector('button')!;
+    expect(retry.textContent?.trim()).toBe('启用通知');
+    retry.click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(confirmButton().textContent?.trim()).toBe('确认启用');
+    expect(banner.textContent).toContain('不会导入历史通知');
+    expect(banner.textContent).not.toContain('撤销');
+    expect(enable).not.toHaveBeenCalled();
   });
 
   it('retires confirmation on session change and cancels in-flight work when leaving', async () => {

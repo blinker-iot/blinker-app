@@ -43,10 +43,11 @@ main::before { display: none !important; }
 }
 .notification-review {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   strong { color: var(--blinker-text-primary); }
   > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
-  button { margin-inline-start: 0; }
+  button { max-width: 100%; margin-inline-start: 0; white-space: normal; }
   .cancel-review { background: var(--blinker-surface); color: var(--blinker-text-primary); }
 }
 .message-summary {
