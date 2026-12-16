@@ -582,7 +582,7 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
 
       expect(reloaded.page.phase).toBe('error');
       if (root === 'empty') {
-        expect(reloaded.page.statusMessage).toBe('WIFIPROV_IDENTITY_UNCONFIRMED');
+        expect(reloaded.page.statusMessage).toBe('设备身份尚未确认，请核对原设备。不会自动重发配置。');
         expect(reloaded.store.load).toHaveBeenCalledWith(new Uint8Array(16).fill(1));
       } else {
         expect(reloaded.page.statusMessage).toContain('配网回执未知');

@@ -182,4 +182,43 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(f.buttons()[1].disabled).toBe(true);
     expect(f.restart()?.disabled).toBe(false);
   });
+
+  it('keeps the rendered form usable and explains a failed save without leaking storage details', async () => {
+    const f = await render('ble');
+    (await f.read()).flush({status:200, data:context},{headers});
+    await f.settle();
+    Object.assign(f.page, { phase:'ready', ssid:'fixture', password:'private-password', rememberNetwork:false,
+      selectedDevice:{security:1,connected:true,transport:'ble'} });
+    await f.settle();
+    vi.spyOn(localStorage,'setItem').mockImplementation(() => {
+      throw new DOMException('private-storage-failure', 'QuotaExceededError');
+    });
+    const toggle = f.element.querySelector<HTMLButtonElement>('.remember-row')!;
+    toggle.click(); await f.settle();
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
+    expect(f.element.textContent).toContain('未能保存');
+    expect(f.element.textContent).not.toMatch(/QuotaExceeded|private-/);
+    expect(f.element.querySelector<HTMLButtonElement>('.provision-button')?.disabled).toBe(false);
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it('shows actionable scan and connection failures instead of raw bridge output', async () => {
+    const f = await render('ble');
+    (await f.read()).flush({status:200,data:context},{headers});
+    await f.settle();
+    const events = new Map(bridge.addListener.mock.calls as unknown as [string, (event:unknown) => void][]);
+    Object.assign(f.page, {phase:'scanning'});
+    f.page.scanFeedback.begin();
+    events.get('error')!({ operation:'startBleScan', code:'BLE_SCAN_BUSY', message:'BLE_SCAN_BUSY private-native-data' });
+    await f.settle();
+    const status = () => f.element.querySelector('.status-head strong')?.textContent;
+    expect(status()).toContain('占用');
+    expect(status()).not.toMatch(/BLE_SCAN|private-/);
+    expect(f.page.scanTimingsJson).toContain('BLE_SCAN_BUSY');
+    events.get('connectionState')!({state:'failed', message:'private-network-name: exception WIFIPROV_UNKNOWN'});
+    await f.settle();
+    expect(status()).toContain('连接');
+    expect(status()).not.toMatch(/WIFIPROV_|private-/);
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
 });

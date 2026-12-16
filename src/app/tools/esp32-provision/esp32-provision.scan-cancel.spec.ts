@@ -1,4 +1,5 @@
 import '@angular/compiler';
+import { BleScanCooldown, BleScanFeedback } from './ble-scan-feedback';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BehaviorSubject } from 'rxjs';
 import { Esp32ProvisionPage } from './esp32-provision.page';
@@ -26,6 +27,8 @@ async function fixture() {
     { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any, {} as any,
     { active: new BehaviorSubject(true) } as any);
   Object.defineProperty(page, 'nativeSupported', { value: true });
+  // A deliberately throttled scan must not cool down unrelated test cases.
+  Object.defineProperty(page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown()) });
   vi.spyOn(page as any, 'acquireDiscovery').mockResolvedValue(undefined);
   const errors = vi.spyOn(page as any, 'setError');
   await (page as any).bindPluginEvents();
@@ -113,17 +116,23 @@ describe('normal discovery cancellation', () => {
     cancel(); expect(page.phase).toBe('ready'); expect(page.statusMessage).toBe(status);
     expect(errors).not.toHaveBeenCalled();
   });
-  it.each(['BLE_SCAN_PERMISSION', 'BLE_SCAN_BUSY', 'BLE_SCAN_THROTTLED', 'BLE_SCAN_CLOSE_FAILED'])(
-    'preserves real failure %s', async message => {
-      const { page, errors } = await fixture(); page.phase = 'scanning';
-      events.get('error')!({ operation: 'startBleScan', message });
-      expect(errors).toHaveBeenCalledExactlyOnceWith(message); expect(page.phase).toBe('error');
-    },
-  );
+  it.each([
+    ['BLE_SCAN_PERMISSION', '权限'], ['BLE_SCAN_BUSY', '占用'],
+    ['BLE_SCAN_THROTTLED', '频繁'], ['BLE_SCAN_CLOSE_FAILED', '关闭未确认'],
+  ])('keeps %s in diagnostics and shows actionable copy', async (message, hint) => {
+    const { page, errors } = await fixture(); page.phase = 'scanning';
+    page.scanFeedback.begin();
+    events.get('error')!({ operation: 'startBleScan', message });
+    expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(hint));
+    expect(page.statusMessage).not.toContain(message);
+    expect(page.scanTimingSummary).not.toContain(message);
+    expect(page.scanTimingsJson).toContain(message);
+    expect(page.phase).toBe('error');
+  });
   it('surfaces a failed terminal event even without a separate error event', async () => {
     const { page, errors } = await fixture(); await page.startBleScan();
     events.get('bleScanState')!({ state: 'failed', message: 'Bluetooth disabled' });
-    expect(errors).toHaveBeenCalledExactlyOnceWith('Bluetooth disabled'); expect(vi.getTimerCount()).toBe(0);
+    expect(errors).toHaveBeenCalledExactlyOnceWith('请打开手机蓝牙后重新扫描。'); expect(vi.getTimerCount()).toBe(0);
   });
   it.each([
     { operation: 'connect', message: 'BLE_SCAN_CANCELLED' },

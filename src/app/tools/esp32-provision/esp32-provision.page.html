@@ -151,7 +151,9 @@
           @if (scanRetrySeconds > 0) {
             <p class="scan-timing" role="status" [attr.data-ble-scan-retry-seconds]="scanRetrySeconds">扫描频率受限，{{ scanRetrySeconds }} 秒后可重试。</p>
           }
-          @if (scanFailureHint) { <p class="scan-timing">{{ scanFailureHint }}</p> }
+          @if (phase === 'error' && scanFailureHint && scanFailureHint !== statusMessage) {
+            <p class="scan-timing">{{ scanFailureHint }}</p>
+          }
           @if (provisioningDiagnosticsEnabled && scanTimingSummary) {
             <p class="scan-timing" [attr.data-ble-scan-timings]="scanTimingsJson">{{ scanTimingSummary }}</p>
           }
@@ -337,6 +339,14 @@
           <span class="checkbox"><i class="fa-solid fa-check" aria-hidden="true"></i></span>
           <span>记住此 Wi-Fi</span>
         </button>
+
+        @if (networkStorageNotice) {
+          <p class="readonly-note" role="status">{{ networkStorageNotice }}</p>
+          @if (networkClearPending) {
+            <button type="button" class="retry-button" [disabled]="!canOperate || operationBusy"
+              (click)="retryForgetNetwork()">清除本 App 保存的 Wi-Fi 记录</button>
+          }
+        }
 
         <button type="button" class="primary-button provision-button" [disabled]="!canProvision" (click)="provision()">
           <i [class]="isProvisioning ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-paper-plane-top'" aria-hidden="true"></i>
