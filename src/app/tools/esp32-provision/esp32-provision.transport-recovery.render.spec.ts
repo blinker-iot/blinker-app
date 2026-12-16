@@ -12,6 +12,7 @@ import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 import { provisioningJournal } from '../../core/device-v2/ble-direct/provisioning-journal';
+import { WiFiProvCloudBoundary, wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 
 const bridge = vi.hoisted(() => ({
   getCapabilities: vi.fn(async () => ({
@@ -19,6 +20,7 @@ const bridge = vi.hoisted(() => ({
     softApSystemConnectedConfigInfoRead: true, softApSystemConnectedWifiReconfigure: true,
   })),
   getProvisioningNetworkState: vi.fn(async () => ({ softApAttempted: false })),
+  requestPermissions: vi.fn(async () => ({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' })),
   addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
   stopBleScan: vi.fn(async () => undefined), clearState: vi.fn(async () => undefined),
   startBleScan: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), provision: vi.fn(), provisionBlinkerWifiOnly: vi.fn(),
@@ -169,6 +171,82 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     for (const op of [bridge.startBleScan, bridge.createDevice, bridge.connect, bridge.provision, bridge.provisionBlinkerWifiOnly]) {
       expect(op).not.toHaveBeenCalled();
     }
+  });
+
+  it.each([
+    ['device-name', '热'.repeat(11), '32'],
+    ['softap-password', 'p'.repeat(65), '64'],
+  ])('reports an oversized %s in the form, preserves BLE and does not start a native call', async (id, value, max) => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    const input = f.element.querySelector<HTMLInputElement>('#' + id)!;
+    input.value = value; input.dispatchEvent(new Event('input')); await f.settle();
+    const button = [...f.element.querySelectorAll<HTMLButtonElement>('button.primary-button')]
+      .find(item => item.textContent?.includes('连接 ESP32 热点'))!;
+    const initialCloses = bridge.clearState.mock.calls.length;
+    expect(button.disabled).toBe(false);
+    button.click(); await f.settle();
+    const notice = f.element.querySelector('.field-error[role="alert"]')?.textContent;
+    expect(notice).toContain(max + ' 字节');
+    expect(notice).not.toContain(value);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    input.value = 'short'; input.dispatchEvent(new Event('input')); await f.settle();
+    expect(input.getAttribute('aria-invalid')).toBeNull();
+    f.buttons()[0].click(); await f.settle();
+    expect(f.page.transport).toBe('ble');
+    expect(f.page.canOperate).toBe(true);
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses);
+    f.http.expectNone(() => true);
+  });
+
+  it('keeps an unknown native create fenced even after a successful clear', async () => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    // An unresolved owner is deliberately not released. Use an isolated
+    // boundary so this test cannot affect another page in the same process.
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementation(() => boundary.enter());
+    bridge.createDevice.mockRejectedValueOnce({ code: 'WIFIPROV_WORKER_UNAVAILABLE' });
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    const initialCloses = bridge.clearState.mock.calls.length;
+    await f.page.connectSoftAp();
+    expect(boundary.blocked).toBe(true);
+    await f.page.startOver();
+    expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses + 1);
+    expect(boundary.blocked).toBe(true);
+    expect(f.page.canOperate).toBe(false);
+    expect(f.page.statusMessage).toContain('关闭尚未确认');
+    expect(bridge.connect).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
+  it.each([false, true])('keeps the automatic hotspot capability independent of missing manual support (%s)', async supported => {
+    bridge.getCapabilities.mockResolvedValueOnce({
+      platform: 'android', bleProvisioning: true, softApProvisioning: supported, softApSystemConnectedReadOnly: false,
+      softApSystemConnectedConfigInfoRead: false, softApSystemConnectedWifiReconfigure: false,
+    });
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    const button = [...f.element.querySelectorAll<HTMLButtonElement>('button.primary-button')]
+      .find(item => item.textContent?.includes('连接 ESP32 热点'))!;
+    expect(button.disabled).toBe(!supported);
+    if (!supported) {
+      expect(f.element.textContent).toContain('不支持自动连接热点');
+      const enter = vi.spyOn(wiFiProvCloudBoundary, 'enter');
+      button.click(); await f.page.connectSoftAp();
+      expect(enter).not.toHaveBeenCalled();
+      expect(bridge.requestPermissions).not.toHaveBeenCalled();
+      expect(bridge.createDevice).not.toHaveBeenCalled();
+    }
+    f.buttons()[0].click(); await f.settle();
+    expect(f.page.transport).toBe('ble');
+    expect(f.page.canOperate).toBe(true);
+    f.http.expectNone(() => true);
   });
 
   it('does not expose a rejected context response or allow either transport without the original owner context', async () => {

@@ -208,8 +208,11 @@
               <i class="fa-light fa-router" aria-hidden="true"></i>
               <input id="device-name" type="text" placeholder="例如 BLINKER_123456789ABC" [ngModel]="deviceName"
                 (focus)="beginSoftApNameEdit()" (ngModelChange)="editSoftApName($event)"
+                [attr.aria-invalid]="softApNameError ? 'true' : null"
+                [attr.aria-describedby]="softApNameError ? 'device-name-error' : null"
                 [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy" />
             </div>
+            @if (softApNameError) { <p id="device-name-error" class="field-error" role="alert">{{ softApNameError }}</p> }
             @if (!offersNearbySoftAp && nearbySoftApMessage) {
               <p role="status">{{ nearbySoftApMessage }}</p>
             }
@@ -218,13 +221,18 @@
             <label for="softap-password">热点密码 <span>无密码可留空</span></label>
             <div class="input-shell">
               <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
-              <input id="softap-password" type="password" placeholder="ESP32 SoftAP 密码" [(ngModel)]="softApPassword" [disabled]="!canOperate || operationBusy" />
+              <input id="softap-password" type="password" placeholder="ESP32 SoftAP 密码" [(ngModel)]="softApPassword"
+                (ngModelChange)="softApPasswordError = ''" [attr.aria-invalid]="softApPasswordError ? 'true' : null"
+                [attr.aria-describedby]="softApPasswordError ? 'softap-password-error' : null"
+                [disabled]="!canOperate || operationBusy" />
             </div>
+            @if (softApPasswordError) { <p id="softap-password-error" class="field-error" role="alert">{{ softApPasswordError }}</p> }
           </div>
-          <button type="button" class="primary-button" [disabled]="!canOperate || operationBusy || !nativeSupported" (click)="connectSoftAp()">
+          <button type="button" class="primary-button" [disabled]="!canOperate || operationBusy || !nativeSupported || automaticSoftApUnavailable" (click)="connectSoftAp()">
             <i [class]="isConnecting ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-link'" aria-hidden="true"></i>
             {{ isConnecting ? '正在连接…' : '连接 ESP32 热点' }}
           </button>
+          @if (automaticSoftApUnavailable) { <p role="status">{{ automaticSoftApNotice }}</p> }
           @if (!reconfiguring || canUseWifiReconfigure) {
             <div class="manual-connection">
               @if (!reconfiguring) {

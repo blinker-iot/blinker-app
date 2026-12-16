@@ -24,6 +24,23 @@ const device = (session = '11111111-1111-4111-8111-111111111111', connected = tr
 });
 
 describe('AR-4j Page fixed manual GetInfo', () => {
+  it('checks the exact manual SSID before retiring the page and ignores a non-transmitted hotspot password', async () => {
+    const f = await setup();
+    const name = ' ' + '热'.repeat(10) + ' ';
+    f.page.deviceName = name + ' ';
+    f.page.softApPassword = 'x'.repeat(65);
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.clearState).not.toHaveBeenCalled();
+    expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(f.page.phase).toBe('idle');
+    f.page.deviceName = name;
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name, softApPassword: undefined }));
+    expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith({ softApConnectionMode: 'system-connected', softApPassword: undefined });
+    expect(f.page.phase).toBe('ready');
+  });
+
   const info = () => {
     const bytes = new Uint8Array(24); bytes.set([2, 1, 0, 2]); bytes.fill(1, 4, 20);
     return { base64: btoa(String.fromCharCode(...bytes)), localOwner: device().localOwner };

@@ -5,6 +5,7 @@ import { WiFiProv } from 'capacitor-wifiprov';
 import { BLINKER_CONFIG_ENDPOINT, BlinkerConfigOperation, encodeBlinkerConfigInfoRequest }
   from '../../core/device-v2/provisioning/esp32-wifiprov';
 import { AppVisibilityTransition } from '../../core/services/app-visibility.service';
+import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -84,6 +85,66 @@ afterEach(async () => {
 });
 
 describe('AR-4 real Page pause-only SoftAP acquisition wiring', () => {
+  it.each([
+    ['name', '热'.repeat(11)], ['name', 'a\0b'], ['name', '\u0001'],
+    ['password', '界'.repeat(21) + 'ab'], ['password', 'a\0b'],
+  ])('rejects invalid managed %s %j before entering Local and allows same-page correction', async (field, input) => {
+    const f = setup(); await f.page.ngOnInit();
+    const enter = vi.spyOn(wiFiProvCloudBoundary, 'enter');
+    if (field === 'name') f.page.deviceName = input;
+    else f.page.softApPassword = input;
+    await f.page.connectSoftAp();
+    expect(enter).not.toHaveBeenCalled();
+    expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(WiFiProv.clearState).not.toHaveBeenCalled();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.canOperate).toBe(true);
+    f.page.deviceName = 'BLINKER_FIXTURE'; f.page.softApPassword = '';
+    await f.page.connectSoftAp();
+    expect(enter).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(f.page.sessionReady).toBe(true);
+  });
+
+  it('validates the trimmed managed SSID and the untrimmed password at their exact native byte limits', async () => {
+    const f = setup(); await f.page.ngOnInit();
+    const name = '热'.repeat(10) + 'AB', softApPassword = '界'.repeat(21) + ' ';
+    f.page.deviceName = '  ' + name + '  ';
+    f.page.softApPassword = softApPassword;
+    await f.page.connectSoftAp();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name, softApPassword }));
+    expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ softApPassword }));
+  });
+
+  it('honors explicit Android automatic hotspot unavailability arriving during the permission request', async () => {
+    const f = setup(), permission = deferred<{ bluetooth: 'granted'; location: 'granted'; nearbyWifi: 'granted' }>();
+    await f.page.ngOnInit();
+    const enter = vi.spyOn(wiFiProvCloudBoundary, 'enter');
+    vi.mocked(WiFiProv.requestPermissions).mockReturnValueOnce(permission.promise);
+    const work = tracked(f.page.connectSoftAp()); await turn();
+    f.page.capabilities = { ...f.page.capabilities!, softApProvisioning: false };
+    permission.resolve({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+    await work;
+    expect(enter).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(f.page.operationBusy).toBe(false);
+    f.page.setTransport('ble');
+    expect(f.page.transport).toBe('ble');
+  });
+
+  it('does not replace a captured open-network password with a later form value after permission', async () => {
+    const f = setup(), permission = deferred<{ bluetooth: 'granted'; location: 'granted'; nearbyWifi: 'granted' }>();
+    await f.page.ngOnInit();
+    vi.mocked(WiFiProv.requestPermissions).mockReturnValueOnce(permission.promise);
+    const work = tracked(f.page.connectSoftAp()); await turn();
+    f.page.softApPassword = 'late'.repeat(20);
+    permission.resolve({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+    await work;
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ softApPassword: undefined }));
+    expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ softApPassword: undefined }));
+  });
+
   it('OEM managed captures optional PoP before permission waits and passes the same original value to create and connect', async () => {
     const f = setup(), permission = deferred<{ bluetooth: 'granted'; location: 'granted'; nearbyWifi: 'granted' }>();
     await f.page.ngOnInit(); f.page.provisioningPoP = ' factory PoP ';

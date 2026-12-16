@@ -204,6 +204,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   nearbySoftApScanning = false;
   nearbySoftApMessage = '';
   softApPassword = '';
+  softApNameError = '';
+  softApPasswordError = '';
   provisioningPoP = '';
   provisioningPoPVisible = false;
   provisioningPoPError = '';
@@ -455,6 +457,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get offersNearbySoftAp(): boolean {
     return this.nativeSupported && supportsNearbySoftAp(this.capabilities);
   }
+
+  get automaticSoftApUnavailable(): boolean {
+    return this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false;
+  }
+
+  readonly automaticSoftApNotice = '当前手机不支持自动连接热点，请改用蓝牙配网或支持此功能的手机。';
 
   get canDiscoverNearbySoftAp(): boolean {
     return this.offersNearbySoftAp && this.transport === 'softap' && this.phase === 'idle'
@@ -768,6 +776,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private retireSoftApDraft(keepNamedPassword: boolean): void {
     this.softApNameAtFocus = undefined;
+    this.softApNameError = this.softApPasswordError = '';
     // Returning from Android settings can continue a named draft. An unbound
     // password must never follow the next device across editing sessions.
     if (!keepNamedPassword || !this.hasSoftApName(this.deviceName)) this.softApPassword = '';
@@ -775,11 +784,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private replaceSoftApName(ssid: string, previousName: string): void {
     this.deviceName = ssid;
+    this.softApNameError = '';
     if (!this.hasSoftApName(previousName) || previousName.trim() === ssid.trim()) return;
     if (this.softApPassword || this.provisioningPoP) {
       this.nearbySoftApMessage = '已更换热点名，已清除上一台设备的热点密码和配网码。请核对后再连接。';
     }
     this.softApPassword = '';
+    this.softApPasswordError = '';
     this.clearProvisioningPoP();
   }
 
@@ -930,19 +941,35 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       : '配网码须为 1～64 字节且不含空字符；未配置的设备可留空。'; }
   }
 
+  // Match the Android worker's createDevice arguments before asking for
+  // permissions or suspending Cloud. A rejected create has no owner to retire.
+  private validHotspotInputs(name: string, password?: string): boolean {
+    const encoder = new TextEncoder();
+    this.softApNameError = !name.trim() || !Array.from(name).some(c => c.charCodeAt(0) > 0x20)
+      ? '请输入 ESP32 临时热点名称。'
+      : name.includes('\0') ? '热点名称含有无效字符，请重新输入。'
+      : encoder.encode(name).length > 32 ? '热点名称最多 32 字节，一个汉字通常占 3 字节。' : '';
+    this.softApPasswordError = password?.includes('\0') ? '热点密码含有无效字符，请重新输入。'
+      : password && encoder.encode(password).length > 64 ? '热点密码最多 64 字节，请核对密码。' : '';
+    if (!this.softApNameError && !this.softApPasswordError) return true;
+    document.getElementById(this.softApNameError ? 'device-name' : 'softap-password')?.focus();
+    return false;
+  }
+
   async connectSoftAp(mode: SoftApConnectionMode = 'sdk-managed', purpose?: SoftApPurpose): Promise<void> {
     if (this.verifySwitch && (mode !== 'sdk-managed' || purpose)) return;
     if (this.usesRekeyPilot) return;
     const wifiReconfigure = purpose === 'blinker-wifi-reconfigure';
     if ((!this.canOperate && !(wifiReconfigure && this.canBeginWifiReconfigure))
       || this.operationBusy || this.isScanning || this.sessionReady) return;
-    if (!this.deviceName.trim()) {
-      await this.showToast('请输入 ESP32 临时热点名称');
-      return;
-    }
     if (mode !== 'sdk-managed' && mode !== 'system-connected') return;
     if (purpose !== undefined && (mode !== 'system-connected'
       || (purpose !== 'blinker-first-install' && purpose !== 'blinker-wifi-reconfigure'))) return;
+    const manual = mode === 'system-connected';
+    if (!manual && this.automaticSoftApUnavailable) return;
+    const name = manual ? this.deviceName : this.deviceName.trim();
+    const softApPassword = manual ? undefined : this.softApPassword || undefined;
+    if (!this.validHotspotInputs(name, softApPassword)) return;
     const firstInstall = purpose === 'blinker-first-install';
     const manualWrite = firstInstall || wifiReconfigure;
     let pop: string | undefined;
@@ -961,15 +988,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (this.provisioningPoPError) { document.getElementById('provisioning-pop')?.focus(); return; }
       pop = readWiFiProvPoP(this.provisioningPoP);
     }
-    const manual = mode === 'system-connected';
     if (manual) {
       if ((this.reconfiguring && !wifiReconfigure) || (this.phase !== 'idle' && !wifiReconfigure)) return;
       try { assertSystemConnectedReadOnly(this.capabilities); }
       catch (error) { this.setError(this.errorMessage(error, '手动只读连接不可用')); return; }
     }
     let generation = this.generation;
-    const name = manual ? this.deviceName : this.deviceName.trim();
-    const softApPassword = manual ? undefined : this.softApPassword || undefined;
     const preparation = {};
     this.manualPreparation = preparation;
     this.manualPreparing = manual;
@@ -998,6 +1022,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.ensurePermissions('softap', mode);
       if (!this.current(generation)) return;
       this.checkAccount(expected);
+      // Capabilities may arrive while Android's permission dialog is visible.
+      if (!manual && this.automaticSoftApUnavailable) throw new ProvisioningNotice(this.automaticSoftApNotice);
       this.phase = 'selecting';
       this.statusMessage = '正在创建 SoftAP 配网设备…';
       const spec = {
@@ -1513,7 +1539,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const connect = (operationId?: string) => this.localDiagnosticStep('connect', () => WiFiProv.connect({
       ...(operationId ? { operationId } : {}),
       softApPassword: transport === 'softap' && this.selectedSoftApMode !== 'system-connected'
-        ? (this.softApSpec?.softApPassword ?? this.softApPassword) || undefined : undefined,
+        ? this.softApSpec?.softApPassword : undefined,
       ...(this.selectedSoftApMode === 'system-connected' ? { softApConnectionMode: 'system-connected' as const } : {}),
       ...(transport === 'softap' && this.softApSpec?.pop !== undefined ? { pop: this.softApSpec.pop } : {}),
       ...(transport === 'ble' && blePoP !== undefined ? { pop: blePoP } : {}),
@@ -1719,6 +1745,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.softApSpec) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
     await this.ensurePermissions('softap', this.selectedSoftApMode);
     this.checkAccount(expected);
+    if (this.selectedSoftApMode === 'sdk-managed' && this.automaticSoftApUnavailable) {
+      throw new ProvisioningNotice(this.automaticSoftApNotice);
+    }
     // The previous close was proven. New work needs its own close on cancellation.
     this.stageClosing = undefined;
     const lease = this.enterSoftApLocal();
