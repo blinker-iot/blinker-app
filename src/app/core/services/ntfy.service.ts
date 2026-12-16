@@ -80,6 +80,20 @@ interface ErrorInfo {
 }
 
 const NOTIFICATION_IO_TIMEOUT_MS = 10_000;
+const REVIEW_AGAIN = '账号或通知状态已变化，请重新确认。';
+const CHECK_LATER = '暂时无法确认通知状态，请稍后再试。';
+const PERMISSION_REQUIRED = '请先在系统设置中允许点灯发送通知，再回来确认。';
+
+export interface NotificationRecovery {
+  readonly label: string;
+  confirm(signal: AbortSignal): Promise<string>;
+}
+
+interface StoppedSubscription {
+  origin: string;
+  topic: string;
+  cursor?: string;
+}
 
 @Injectable({ providedIn: 'root' })
 export class NtfyService {
@@ -281,6 +295,108 @@ export class NtfyService {
     finally { if (this.opening === opening) this.opening = null; }
   }
 
+  // Reviewing the stopped destination is read-only. Android retains its old
+  // address after stop(), including on logout and after a manual stop.
+  private async readStoppedSubscription(): Promise<StoppedSubscription | string> {
+    const [status, permission] = await firstValueFrom(from(Promise.all([
+      Ntfy.getStatus(), Ntfy.getNotificationPermission(),
+    ])).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+    if (permission.state !== 'granted' || status.notificationPermission !== 'granted') return PERMISSION_REQUIRED;
+    if (status.state !== 'stopped' || status.running !== false || status.connected !== false) {
+      return '订阅尚未停止，请等待连接状态更新。';
+    }
+    if (status.baseUrl === undefined && status.topics === undefined && status.lastMessageId === undefined) {
+      return { origin: '', topic: '' };
+    }
+    if (typeof status.baseUrl !== 'string' || !Array.isArray(status.topics) || status.topics.length !== 1
+      || typeof status.topics[0] !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(status.topics[0])) return CHECK_LATER;
+    const url = new URL(status.baseUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+      return CHECK_LATER;
+    }
+    return { origin: url.origin, topic: status.topics[0], cursor: status.lastMessageId };
+  }
+
+  async prepareNotificationRecovery(): Promise<NotificationRecovery | string> {
+    const account = this.currentAccountId();
+    const epoch = this.dataService.sessionEpoch;
+    const revision = this.statusRevision;
+    if (!this.initialized || !this.storageLoaded || !account) return CHECK_LATER;
+    const scope = captureAuthSessionScope();
+    let record = this.storedInstallation;
+    const current = () => this.pending() && this.isAndroid() && this.visibility.active.value
+      && this.statusRevision === revision && this.isCurrentSession(account, epoch)
+      && isAuthSessionScopeCurrent(scope) && this.storedInstallation === record
+      && !this.revokeInFlight && !this.sessionCleanupInFlight && !this.nativeStartInFlight && !this.permissionInFlight;
+    if (!current() || this.provisionInFlight || this.opening
+      || this.pendingCleanup.some(item => item.ownerAccountId === account && this.matchesScope(item))
+      || (record && (!record.scope || !this.matchesScope(record) || record.ownerAccountId !== account
+        || !['active', 'provisioning'].includes(record.state)))) return CHECK_LATER;
+    const previous = await this.readStoppedSubscription().catch(() => CHECK_LATER);
+    if (typeof previous === 'string') return previous;
+    if (!current() || this.provisionInFlight) return REVIEW_AGAIN;
+    if (record?.ntfy && previous.origin && (previous.origin !== new URL(record.ntfy.baseUrl).origin
+      || previous.topic !== record.ntfy.topic)) return CHECK_LATER;
+    if (record?.ntfy && previous.cursor !== undefined) return '此订阅仍关联旧消息，请先使用站内消息。';
+    const region = { China: '中国区', Global: '国际区', Development: '开发环境' }[scope.region];
+    const label = `账号尾号 ${account.length > 4 ? account.slice(-4) : '••••'} · ${region}（${new URL(scope.authority).host}）`;
+    let used = false;
+    return { label, confirm: async signal => {
+      const valid = () => !signal.aborted && current();
+      if (used || !valid() || this.provisionInFlight) return REVIEW_AGAIN;
+      used = true;
+      const recheck = async () => {
+        const fresh = await this.readStoppedSubscription();
+        if (typeof fresh === 'string') return fresh;
+        if (!valid() || previous.origin !== fresh.origin || previous.topic !== fresh.topic
+          || previous.cursor !== fresh.cursor) return REVIEW_AGAIN;
+        return null;
+      };
+      let reason = CHECK_LATER;
+      const perform = async () => {
+        const blocked = await recheck();
+        if (blocked || !valid()) { reason = blocked ?? REVIEW_AGAIN; return false; }
+        // Keep this exact installation/idempotency key for any later explicit
+        // retry. Never rotate, delete or post another account's installation.
+        if (!record) {
+          await this.mutateStorage(async () => {
+            if (!valid()) return;
+            record = this.storedInstallation = this.newRecord(account);
+            await this.writeStorage();
+          });
+        }
+        if (!valid() || !record) return false;
+        const response = await this.postInstallation(record);
+        if (!valid() || response.installation.state !== 'active' || !response.ntfy) return false;
+        const credentials = response.ntfy;
+        if (record.serverInstallationId && response.installation.id !== record.serverInstallationId) return false;
+        if (previous.origin && new URL(credentials.baseUrl).origin !== previous.origin) return false;
+        // Android uses its saved cursor before initialSince. Never resume a
+        // foreign or previously read stream under the new account.
+        if (credentials.topic === previous.topic && !record.ntfy) {
+          reason = '此订阅仍关联旧消息，请先使用站内消息。';
+          return false;
+        }
+        // An account switch or a system permission change during HTTP must
+        // not replace a stopped destination with an unstarted local record.
+        const changed = await recheck();
+        if (changed || !valid()) { reason = changed ?? REVIEW_AGAIN; return false; }
+        await this.mutateStorage(async () => {
+          if (!valid()) return;
+          record = this.storedInstallation = { ...record!, serverInstallationId: response.installation.id,
+            state: 'active', ntfy: credentials };
+          await this.writeStorage();
+        });
+        if (!valid()) return false;
+        const beforeStart = await recheck();
+        if (beforeStart || !valid()) { reason = beforeStart ?? REVIEW_AGAIN; return false; }
+        return this.startSubscription(credentials, account, epoch, true);
+      };
+      const started = await this.trackProvision(account, epoch, perform().catch(() => false));
+      return started ? '已请求启用通知，正在等待连接。' : reason;
+    }};
+  }
+
   ensureInstallation(): Promise<boolean> {
     if (!this.isAndroid() || !this.visibility.active.value || this.nativeStartInFlight || !this.dataService.auth?.accessToken) {
       return Promise.resolve(false);
@@ -305,7 +421,10 @@ export class NtfyService {
       return this.provisionInFlight.then(() => this.ensureInstallation());
     }
 
-    const task = this.provision(accountId, sessionEpoch).catch(() => false);
+    return this.trackProvision(accountId, sessionEpoch, this.provision(accountId, sessionEpoch).catch(() => false));
+  }
+
+  private trackProvision(accountId: string, sessionEpoch: number, task: Promise<boolean>): Promise<boolean> {
     const tracked = task.finally(() => {
       if (this.provisionInFlight === tracked) {
         this.provisionInFlight = null;
@@ -738,17 +857,18 @@ export class NtfyService {
     credentials: NtfyCredentials,
     accountId: string,
     sessionEpoch: number,
+    manual = false,
   ): Promise<boolean> {
     try {
       if (!this.visibility.active.value || !this.isCurrentSession(accountId, sessionEpoch)) return false;
-      if (!await this.preparePermission(accountId, sessionEpoch)) return false;
+      if (!manual && !await this.preparePermission(accountId, sessionEpoch)) return false;
       if (!this.visibility.active.value || !this.isCurrentSession(accountId, sessionEpoch)) return false;
       const options: NtfyStartOptions = {
         baseUrl: credentials.baseUrl,
         topics: [credentials.topic],
         username: credentials.username,
         token: credentials.token,
-        initialSince: NTFY_CONFIG.initialSince,
+        initialSince: manual ? '0s' : NTFY_CONFIG.initialSince,
         autoStartOnBoot: NTFY_CONFIG.autoStartOnBoot,
         showNotifications: NTFY_CONFIG.showNotifications,
         historyLimit: NTFY_CONFIG.historyLimit,
@@ -803,7 +923,7 @@ export class NtfyService {
       // Native storage is shared across subscriptions. Do not import history
       // unless this exact connection is still verified after the bridge call.
       const stream = this.verifiedStream;
-      if (!stream) return true;
+      if (!stream || manual) return true;
       try {
         const history = await firstValueFrom(from(Ntfy.getMessages({ limit: NTFY_CONFIG.historyLimit }))
           .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));

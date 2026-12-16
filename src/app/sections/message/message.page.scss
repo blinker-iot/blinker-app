@@ -36,6 +36,19 @@ main::before { display: none !important; }
   button { @include settings.button; margin-inline-start: auto; }
 }
 .status-banner--error > i { color: var(--ion-color-danger); }
+.status-banner .notification-hint, .notification-review {
+  flex: 1 1 100%;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.notification-review {
+  display: grid;
+  gap: 8px;
+  strong { color: var(--blinker-text-primary); }
+  > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  button { margin-inline-start: 0; }
+  .cancel-review { background: var(--blinker-surface); color: var(--blinker-text-primary); }
+}
 .message-summary {
   display: flex;
   flex-wrap: wrap;

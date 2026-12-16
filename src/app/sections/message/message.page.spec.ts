@@ -19,6 +19,7 @@ import { BehaviorSubject, EMPTY } from 'rxjs';
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
 import { MessageService } from './message.service';
+import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { TabProfileComponent } from '../../home/components/tab-profile/tab-profile';
 
@@ -27,9 +28,11 @@ describe('MessagePage', () => {
   let page: MessagePage;
   let service: ReturnType<typeof createMessageService>;
   let queryParamMap: BehaviorSubject<ParamMap>;
+  let prepareRecovery: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     service = createMessageService();
+    prepareRecovery = vi.fn();
     queryParamMap = new BehaviorSubject(convertToParamMap({}));
 
     await TestBed.configureTestingModule({
@@ -43,6 +46,7 @@ describe('MessagePage', () => {
           useValue: { queryParamMap },
         },
         { provide: MessageService, useValue: service },
+        { provide: NtfyService, useValue: { prepareNotificationRecovery: prepareRecovery } },
         { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
       ],
     }).compileComponents();
@@ -65,6 +69,51 @@ describe('MessagePage', () => {
     service.notificationPending = false;
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).not.toContain('通知订阅状态待确认');
+  });
+
+  it('offers an account review before a single explicit notification request', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', confirm});
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(prepareRecovery).not.toHaveBeenCalled();
+    banner.querySelector('button')!.click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain('账号尾号 1234');
+    expect(confirm).not.toHaveBeenCalled();
+    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
+    fixture.detectChanges();
+    expect(banner.textContent).not.toContain('账号尾号');
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    button.click();
+    button.click();
+    expect(confirm).toHaveBeenCalledOnce();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain('正在等待连接');
+  });
+
+  it('retires confirmation on session change and cancels in-flight work when leaving', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    const review = {label: '账号尾号 1234', confirm};
+    prepareRecovery.mockResolvedValue(review);
+    createFixture();
+    await page.reviewNotifications();
+    service.sessionEpoch++;
+    await page.reviewNotifications(review);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(page.notificationRecovery).toBeUndefined();
+    await page.reviewNotifications();
+    const action = page.reviewNotifications(review);
+    page.ionViewWillLeave();
+    expect(confirm.mock.calls[0][0].aborted).toBe(true);
+    await action;
+    expect(page.notificationRecovery).toBeUndefined();
   });
 
   it('loads the first page after initializing an empty state', async () => {

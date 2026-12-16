@@ -440,6 +440,160 @@ describe('NtfyService backend installation', () => {
     },
   );
 
+  const stopped = { ...running, state: 'stopped' as const, running: false, connected: false };
+
+  async function stoppedAfterLogout(nextAccount = 'account-b') {
+    inherit();
+    await service.init();
+    vi.mocked(Ntfy.stop).mockImplementation(async () => {
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+      statusListener?.(stopped);
+      return stopped;
+    });
+    const logout = service.revokeForLogout();
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'))
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    expect(await logout).toBe(true);
+    dataService.sessionEpoch++;
+    dataService.auth = null;
+    dataService.authDataChanged.next();
+    await settle();
+    dataService.sessionEpoch++;
+    dataService.auth = { accessToken: 'next', uuid: nextAccount };
+    dataService.authDataChanged.next();
+    await settle();
+    expect(service.confirmationPending()).toBe(true);
+    httpTesting.expectNone(() => true);
+    vi.mocked(Ntfy.consumeNotificationAction).mockClear();
+  }
+
+  async function reviewRecovery() {
+    const review = await service.prepareNotificationRecovery();
+    if (typeof review === 'string') throw new Error(review);
+    return review;
+  }
+
+  it.each(['account-a', 'account-b'])('recovers only after explicit confirmation following logout into %s', async id => {
+    await stoppedAfterLogout(id);
+    const review = await reviewRecovery();
+    expect(review.label).not.toContain(id);
+    expect(review.label).not.toContain(credentials.topic);
+    httpTesting.expectNone(() => true);
+    const action = review.confirm(new AbortController().signal);
+    await review.confirm(new AbortController().signal);
+    await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(request.request.body.installationId).not.toBe('client-installation');
+    const fresh = { ...credentials, topic: 'new-topic', token: 'new-token' };
+    request.flush(installationEnvelope(201, request.request.body.installationId,
+      'new-installation', 'active', fresh), noStoreResponse(201, 'Created'));
+    await action;
+    expect(Ntfy.start).toHaveBeenCalledTimes(1);
+    expect(Ntfy.start).toHaveBeenCalledWith(expect.objectContaining({
+      topics: [fresh.topic], token: fresh.token, initialSince: '0s',
+    }));
+    expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+    expect(Ntfy.getMessages).not.toHaveBeenCalled();
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+  });
+
+  it.each(['denied', 'prompt', 'changed', 'hidden', 'account', 'source', 'aborted'] as const)(
+    'does not provision from a stale or unauthorized notification confirmation: %s', async kind => {
+      await stoppedAfterLogout();
+      const grant = await reviewRecovery();
+      const controller = new AbortController();
+      if (kind === 'aborted') controller.abort();
+      if (kind === 'denied' || kind === 'prompt') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({state: kind});
+      if (kind === 'changed') vi.mocked(Ntfy.getStatus).mockResolvedValue({...stopped, topics: ['replacement']});
+      if (kind === 'hidden') { active.next(false); active.next(true); }
+      if (kind === 'account') dataService.sessionEpoch++;
+      if (kind === 'source') bindAuthSessionScope(dataService.auth as AuthData,
+        {...captureAuthSessionScope(), authority: 'https://elsewhere.example'}, () => true);
+      await grant.confirm(controller.signal);
+      httpTesting.expectNone(() => true);
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['denied', 'scope', 'account', 'abort', 'native', 'destination', 'old-topic'] as const)(
+    'does not start an unsafe subscription after a manual POST: %s', async kind => {
+      await stoppedAfterLogout();
+      const controller = new AbortController();
+      const review = await reviewRecovery();
+      const work = review.confirm(controller.signal);
+      await settle();
+      const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+      if (kind === 'denied') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({state: 'denied'});
+      if (kind === 'scope') bindAuthSessionScope(dataService.auth as AuthData,
+        { ...captureAuthSessionScope(), authority: 'https://elsewhere.example' }, () => true);
+      if (kind === 'account') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'another', uuid: 'account-c' };
+        dataService.authDataChanged.next();
+      }
+      if (kind === 'abort') controller.abort();
+      if (kind === 'native') vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+      const next = { ...credentials, token: 'fresh', topic: kind === 'old-topic' ? credentials.topic : 'new-topic',
+        baseUrl: kind === 'destination' ? 'https://elsewhere.example' : credentials.baseUrl };
+      req.flush(installationEnvelope(201, req.request.body.installationId, 'next', 'active', next),
+        noStoreResponse(201, 'Created'));
+      await work;
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+      expect(Ntfy.getMessages).not.toHaveBeenCalled();
+      if (kind === 'denied') {
+        vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({state: 'granted'});
+        const retry = await reviewRecovery();
+        const again = retry.confirm(controller.signal);
+        await settle();
+        const retried = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+        expect(retried.request.body.installationId).toBe(req.request.body.installationId);
+        expect(retried.request.headers.get('Idempotency-Key')).toBe(req.request.headers.get('Idempotency-Key'));
+        retried.flush(installationEnvelope(200, req.request.body.installationId, 'next', 'active', next),
+          noStoreResponse(200, 'OK'));
+        await again;
+        expect(Ntfy.start).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it('does not reuse an old notification cursor or display cached permission as consent', async () => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...stopped, lastMessageId: 'old-position' });
+    await service.init();
+    expect(typeof await service.prepareNotificationRecovery()).toBe('string');
+    expect(service.confirmationPending()).toBe(true);
+    assertUntouched();
+    httpTesting.expectNone(() => true);
+  });
+
+  it('cannot review a replacement while a logout stop is still owned by the old account', async () => {
+    vi.useFakeTimers();
+    inherit();
+    await service.init();
+    let resolve!: (status: NtfyStatus) => void;
+    vi.mocked(Ntfy.stop).mockImplementationOnce(() => new Promise(done => { resolve = done; }));
+    const logout = service.revokeForLogout();
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'))
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    await vi.advanceTimersByTimeAsync(2001);
+    expect(await logout).toBe(false);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+    dataService.auth = { accessToken: 'another', uuid: 'account-b' };
+    dataService.sessionEpoch++;
+    dataService.authDataChanged.next();
+    await settle();
+    expect(typeof await service.prepareNotificationRecovery()).toBe('string');
+    resolve(stopped);
+    await settle();
+    httpTesting.expectNone(() => true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+  });
+
   it('does not auto-register when the native status reports an explicit denial', async () => {
     vi.mocked(Ntfy.getStatus).mockResolvedValue({
       ...connectedStatus, state: 'stopped', running: false, connected: false, notificationPermission: 'denied',
