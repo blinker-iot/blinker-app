@@ -1,6 +1,6 @@
 import { environment } from '../../environments/environment';
 import { isLogicalDeviceReferenceId } from '../core/protocol/device-v2/logical-device-reference';
-import { oppoLabEnabled } from './oppo-lab';
+import { androidLabEnabled } from './android-lab';
 
 const GATEWAY_BASE_URL = environment.gatewayBaseUrl.replace(/\/$/, '');
 const API_V1_URL = GATEWAY_BASE_URL + '/api/v1';
@@ -256,7 +256,7 @@ function isDeviceKeyManagementUrl(url: string): boolean {
 
   if (parts.length === 2) {
     if (parts[1] === 'registration-binding') {
-      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');
+      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && androidLabEnabled('labRegistrationDirectory');
     }
     return parts[1] === 'manifest'
       || (parts[1] === 'state' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))

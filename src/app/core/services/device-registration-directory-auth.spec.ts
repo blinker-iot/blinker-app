@@ -9,7 +9,7 @@ import { HttpRegistrationBindingApi } from '../device-v2/registration-binding-ap
 import { DataService } from './data.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 
-vi.mock('../../configs/oppo-lab', () => ({ oppoLabEnabled: () => true }));
+vi.mock('../../configs/android-lab', () => ({ androidLabEnabled: () => true }));
 
 const id = 'device_11111111-1111-4111-8111-111111111111';
 function fixture(unauthorized = false, cacheControl = 'private, no-store') {

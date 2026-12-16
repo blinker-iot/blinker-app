@@ -25,7 +25,7 @@ import { ActivatedRoute } from '@angular/router';
 import { API } from 'src/app/configs/api.config';
 import { queryOnProvisioningTransport } from 'src/app/core/device-v2/provisioning/wifiprov-switch-query';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
-import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
+import { androidLabEnabled } from 'src/app/configs/android-lab';
 import { OppoBleDiagnostics } from './oppo-ble-diagnostics';
 import { environment } from '../../../environments/environment';
 import { bleScanner } from 'src/app/core/bluetooth/scan';
@@ -227,7 +227,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   capabilities?: PlatformCapabilities;
   readonly nativeSupported = Capacitor.isNativePlatform();
   readonly provisioningDiagnosticsEnabled = !environment.production;
-  readonly oppoBle = oppoLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
+  readonly oppoBle = androidLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
   handoffWaiting?: 'cloud' | 'local';
   acquisitionWaiting = false;
   wifiCloudState: 'idle' | 'checking' | WiFiProvCloudCheck | 'error' = 'idle';

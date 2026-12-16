@@ -1,10 +1,10 @@
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../environments/environment';
 
-type Option = 'labOppoRegistrationDirectory' | 'labOppoBleAttemptDiagnostics';
+type Option = 'labRegistrationDirectory' | 'labOppoBleAttemptDiagnostics';
 
 /** Two independent build-time options. No query, persisted or development overrides. */
-export function oppoLabEnabled(key: Option, build: object = environment, platform = Capacitor): boolean {
+export function androidLabEnabled(key: Option, build: object = environment, platform = Capacitor): boolean {
   try {
     const get = (field: string) => Object.getOwnPropertyDescriptor(build, field)?.value;
     return get(key) === true && get('labOtaEnabled') === true && get('production') === true

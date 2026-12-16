@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable, OnDestroy, signal } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
-import { oppoLabEnabled } from '../../configs/oppo-lab';
+import { androidLabEnabled } from '../../configs/android-lab';
 import { deviceV2AccountCacheScope } from '../device-v2/account-scope';
 import { bleControllerCredentialChanges } from '../device-v2/ble-direct/credential-store';
 import { isGatewayRoutedDevice } from '../device-v2/device-routing';
@@ -53,7 +53,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
   }
 
   private scope(): RegistrationDeviceScope | undefined {
-    if (this.destroyed || !this.visibility.active.value || !oppoLabEnabled('labOppoRegistrationDirectory')
+    if (this.destroyed || !this.visibility.active.value || !androidLabEnabled('labRegistrationDirectory')
       || !this.data.auth?.accessToken || this.data.deviceLoadError.value) return;
     const binding = getAuthSessionBinding(this.data.auth);
     const scope = deviceV2AccountCacheScope(this.data, API.BASE_URL);

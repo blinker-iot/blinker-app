@@ -5,6 +5,7 @@ export const environment = {
   production: true,
   labScreenGuard: true,
   labOtaEnabled: true,
+  labRegistrationDirectory: true,
   deviceV2LanEnabled: false,
   deviceV2BleBootstrapPriorityEnabled: false,
   consoleWebBaseUrl: '',

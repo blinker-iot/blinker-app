@@ -8,7 +8,7 @@ import { DeviceRegistrationDirectoryService } from './device-registration-direct
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 
 const gate = vi.hoisted(() => ({ enabled: true }));
-vi.mock('../../configs/oppo-lab', () => ({ oppoLabEnabled: () => gate.enabled }));
+vi.mock('../../configs/android-lab', () => ({ androidLabEnabled: () => gate.enabled }));
 const cloud = 'device_11111111-1111-4111-8111-111111111111', ble = 'ble_AgICAgICAgICAgICAgICAg';
 const ids = [ble, cloud];
 const card = (id: string) => ({ id, tenantId: 'same', cloudEnabled: id === cloud, config: { mode: 'bbp2', isShared: false } });
@@ -33,7 +33,7 @@ function fixture() {
   return { get, data, active, directory, refresh: () => directory.refresh(new AbortController().signal) };
 }
 
-describe('foreground OPPO registration directory', () => {
+describe('foreground Android lab registration directory', () => {
   beforeEach(() => {
     gate.enabled = true;
     vi.stubGlobal('localStorage', { getItem: () => null });

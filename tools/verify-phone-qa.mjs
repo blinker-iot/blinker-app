@@ -13,10 +13,10 @@ const profiles = {
   redmi,
   'redmi-8266': redmi,
   'redmi-8266-lab195': { production: false, gatewayBaseUrl: 'http://192.168.0.195:17000' },
-  honor: { production: true, gatewayBaseUrl: 'http://192.168.0.195:17000' },
+  honor: { production: true, gatewayBaseUrl: 'http://192.168.0.195:17000', labRegistrationDirectory: true },
   oppo: {
     production: true, gatewayBaseUrl: 'http://192.168.0.195:17000',
-    labOppoRegistrationDirectory: true, labOppoBleAttemptDiagnostics: true,
+    labRegistrationDirectory: true, labOppoBleAttemptDiagnostics: true,
   },
 };
 
