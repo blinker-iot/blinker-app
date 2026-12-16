@@ -1,10 +1,11 @@
 import '@angular/compiler';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { BehaviorSubject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 const bridge = vi.hoisted(() => ({
   discoverNearbySoftAp: vi.fn<() => Promise<unknown>>(),
+  stopBleScan: vi.fn(async () => undefined), clearState: vi.fn(async () => undefined),
   requestPermissions: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), provision: vi.fn(),
 }));
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: bridge }));
@@ -13,12 +14,15 @@ const first = 'BLINKER_111111111111';
 const next = 'BLINKER_222222222222';
 const results = (ssid: string) => ({ hotspots: [{ ssid, rssi: -50 }] });
 
-function fixture() {
+function fixture(active = new BehaviorSubject(true)) {
   const page = new Esp32ProvisionPage({ run: (cb: () => void) => cb() } as any,
-    { detectChanges: vi.fn() } as any, {} as any, {} as any, {} as any, {} as any, {} as any,
+    { detectChanges: vi.fn() } as any, {} as any, {} as any, {} as any,
+    { authDataChanged: new Subject<void>() } as any, {} as any,
     { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any, {} as any,
-    { active: new BehaviorSubject(true) } as any);
+    { active } as any);
   Object.defineProperty(page, 'nativeSupported', { value: true });
+  vi.spyOn(page as any, 'preparePage').mockResolvedValue(undefined);
+  vi.spyOn(page as any, 'restoreNetwork').mockImplementation(() => undefined);
   page.capabilities = Object.assign({
     platform: 'android' as const, bleProvisioning: true, softApProvisioning: true, customEndpoints: true,
     qrPayloadImport: true, nativeQrScanner: false, notes: [],
@@ -31,7 +35,7 @@ function fixture() {
 describe('SoftAP discovery before connection', () => {
   beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); });
   afterEach(() => {
-    vi.clearAllTimers(); vi.useRealTimers();
+    vi.restoreAllMocks(); vi.clearAllTimers(); vi.useRealTimers();
     expect(bridge.requestPermissions).not.toHaveBeenCalled();
     expect(bridge.createDevice).not.toHaveBeenCalled();
     expect(bridge.connect).not.toHaveBeenCalled();
@@ -90,10 +94,12 @@ describe('SoftAP discovery before connection', () => {
     const page = fixture();
     page.deviceName = 'BLINKER_';
     page.provisioningPoP = 'fixture-pop';
+    page.softApPassword = 'fixture-ap';
     page.beginSoftApNameEdit();
     page.editSoftApName('BLINKER_1');
     page.editSoftApName(first);
     expect(page.provisioningPoP).toBe('fixture-pop');
+    expect(page.softApPassword).toBe('fixture-ap');
     bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(first));
     await page.discoverNearbySoftAp();
     page.chooseNearbySoftAp(first);
@@ -104,5 +110,59 @@ describe('SoftAP discovery before connection', () => {
     expect(page.softApPassword).toBe('');
     expect(page.provisioningPoP).toBe('');
     expect(page.nearbySoftApMessage).toContain('已清除');
+  });
+
+  it.each(['leave', 'background', 'transport', 'restart'])('does not carry an unbound AP password across %s', async action => {
+    const active = new BehaviorSubject(true);
+    const page = fixture(active);
+    await page.ngOnInit();
+    page.deviceName = action === 'restart' ? '' : 'BLINKER_';
+    page.beginSoftApNameEdit();
+    page.softApPassword = 'fixture-ap';
+    page.password = 'fixture-router';
+    if (action === 'transport') {
+      page.setTransport('ble');
+      page.setTransport('softap');
+    } else if (action === 'restart') {
+      await page.startOver();
+    } else {
+      let late!: (value: unknown) => void;
+      bridge.discoverNearbySoftAp.mockReturnValueOnce(new Promise(resolve => { late = resolve; }));
+      const old = page.discoverNearbySoftAp();
+      if (action === 'leave') {
+        page.ionViewWillLeave();
+        await page.ionViewWillEnter();
+      } else {
+        active.next(false);
+        active.next(true);
+        await page.startOver();
+      }
+      late(results(first));
+      await old;
+      expect(page.nearbySoftAp).toEqual([]);
+    }
+    expect(page.operationBusy).toBe(false);
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(next));
+    await page.discoverNearbySoftAp();
+    page.chooseNearbySoftAp(next);
+    expect(page.deviceName).toBe(next);
+    expect(page.softApPassword).toBe('');
+    expect(page.password).toBe('fixture-router');
+  });
+
+  it('keeps a named draft on a settings round trip but clears it on explicit device replacement', async () => {
+    const active = new BehaviorSubject(true);
+    const page = fixture(active);
+    await page.ngOnInit();
+    page.softApPassword = 'fixture-ap';
+    active.next(false);
+    active.next(true);
+    await page.startOver();
+    expect(page.deviceName).toBe(first);
+    expect(page.softApPassword).toBe('fixture-ap');
+    page.selectedDevice = { name: first, transport: 'softap', connected: true, security: 1, capabilities: [] };
+    await page.startOver();
+    expect(page.softApPassword).toBe('');
+    expect(page.sessionReady).toBe(false);
   });
 });

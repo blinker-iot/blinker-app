@@ -651,6 +651,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.suspendedHandoff = preserveHandoff ? this.captureHandoff() : undefined;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
+    this.retireSoftApDraft(preserveHandoff);
     this.clearProvisioningPoP();
     const uncertain = this.isProvisioning;
     ++this.generation;
@@ -682,6 +683,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.usesRekeyPilot && transport !== 'ble') return;
     if ((!this.canOperate && !(transport === 'softap' && this.canBeginWifiReconfigure))
       || this.isScanning || this.operationBusy || this.sessionReady) return;
+    if (transport !== this.transport) this.retireSoftApDraft(false);
     this.transport = transport;
     this.clearNearbySoftAp();
     this.clearProvisioningPoP();
@@ -739,10 +741,20 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.replaceSoftApName(name, this.softApNameAtFocus ?? this.deviceName);
   }
 
+  private hasSoftApName(name: string): boolean {
+    return !!name.trim() && name.trim() !== 'BLINKER_';
+  }
+
+  private retireSoftApDraft(keepNamedPassword: boolean): void {
+    this.softApNameAtFocus = undefined;
+    // Returning from Android settings can continue a named draft. An unbound
+    // password must never follow the next device across editing sessions.
+    if (!keepNamedPassword || !this.hasSoftApName(this.deviceName)) this.softApPassword = '';
+  }
+
   private replaceSoftApName(ssid: string, previousName: string): void {
-    const previous = previousName.trim();
     this.deviceName = ssid;
-    if (!previous || previous === 'BLINKER_' || previous === ssid.trim()) return;
+    if (!this.hasSoftApName(previousName) || previousName.trim() === ssid.trim()) return;
     if (this.softApPassword || this.provisioningPoP) {
       this.nearbySoftApMessage = '已更换热点名，已清除上一台设备的热点密码和配网码。请核对后再连接。';
     }
@@ -1381,6 +1393,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const generation = ++this.generation;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
+    this.retireSoftApDraft(!this.sessionReady);
     this.clearProvisioningPoP();
     this.softApStages?.cancel();
     this.handoffWaiting = undefined;
