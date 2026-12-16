@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Capacitor } from '@capacitor/core';
 import { NavController } from '@ionic/angular/standalone';
-import { firstValueFrom, timeout } from 'rxjs';
+import { firstValueFrom, fromEvent, takeUntil, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
@@ -22,6 +22,12 @@ import { AuthData } from '../model/data.model';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
+
+export interface EmailCodeGuard {
+  readonly signal: AbortSignal;
+  readonly canSend: () => boolean;
+  readonly onSending: () => void;
+}
 
 export interface LoginGuard {
   readonly isCurrent: () => boolean;
@@ -54,7 +60,11 @@ interface PendingWechatBind {
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
-  private emailCodeRequest: Promise<boolean> | null = null;
+  private emailCodeRequest?: {
+    email: string;
+    guard?: EmailCodeGuard;
+    result: Promise<boolean>;
+  };
   private pendingWechatBind: PendingWechatBind | null = null;
   private loginSequence = 0;
 
@@ -179,12 +189,17 @@ export class AuthService {
     }
   }
 
-  sendEmailCode(email: string): Promise<boolean> {
-    if (this.emailCodeRequest) return this.emailCodeRequest;
-    this.emailCodeRequest = this.sendEmailCodeOnce(email).finally(() => {
-      this.emailCodeRequest = null;
+  sendEmailCode(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+    const pending = this.emailCodeRequest;
+    if (pending && !pending.guard?.signal.aborted) {
+      // A different page or address must not inherit the original receipt.
+      return pending.email === email && pending.guard === guard ? pending.result : Promise.resolve(false);
+    }
+    const result = this.sendEmailCodeOnce(email, guard).finally(() => {
+      if (this.emailCodeRequest?.result === result) this.emailCodeRequest = undefined;
     });
-    return this.emailCodeRequest;
+    this.emailCodeRequest = { email, guard, result };
+    return result;
   }
 
   async loginWithEmailCode(email: string, code: string, guard?: LoginGuard): Promise<boolean> {
@@ -366,19 +381,27 @@ export class AuthService {
     }
   }
 
-  private async sendEmailCodeOnce(email: string): Promise<boolean> {
+  private async sendEmailCodeOnce(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+    const scope = captureAuthSessionScope();
+    const eligible = () => isAuthSessionScopeCurrent(scope)
+      && (!guard || (!guard.signal.aborted && guard.canSend()));
     try {
+      if (!eligible()) return false;
+      const source = this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE);
       const challenge = await firstValueFrom(
-        this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE),
+        guard ? source.pipe(takeUntil(fromEvent(guard.signal, 'abort'))) : source,
       );
-      if (!this.isValidChallenge(challenge)) return false;
-      const solution = await solveChallenge(
+      if (!eligible() || !this.isValidChallenge(challenge)) return false;
+      const work = solveChallenge(
         challenge.challenge,
         challenge.salt,
         challenge.algorithm,
         challenge.maxnumber,
-      ).promise;
-      if (!solution) return false;
+      );
+      const cancel = () => work.controller.abort();
+      guard?.signal.addEventListener('abort', cancel, { once: true });
+      const solution = await work.promise.finally(() => guard?.signal.removeEventListener('abort', cancel));
+      if (!solution || !eligible()) return false;
 
       const altcha = this.encodeAltchaPayload({
         algorithm: challenge.algorithm,
@@ -387,6 +410,8 @@ export class AuthService {
         salt: challenge.salt,
         signature: challenge.signature,
       });
+      // After dispatch, wait for one authoritative response even if hidden.
+      guard?.onSending();
       const response = await firstValueFrom(
         this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { email, altcha }),
       );

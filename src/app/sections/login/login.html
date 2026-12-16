@@ -35,6 +35,8 @@
         <input
           type="email"
           [(ngModel)]="email"
+          (ngModelChange)="cancelCodePreparation()"
+          [readOnly]="sendingCode"
           name="email"
           placeholder="{{'ACCOUNT.EMAIL' | translate}}"
           (focus)="onFocus()"
@@ -57,7 +59,7 @@
         <button
           type="button"
           class="send-code-btn"
-          [disabled]="countdown > 0"
+          [disabled]="countdown > 0 || preparingCode || sendingCode || socialPending"
           (click)="sendCode($event)"
         >
           @if (countdown === 0) {
@@ -67,6 +69,14 @@
           }
         </button>
       </div>
+      @if (preparingCode || sendingCode) {
+        <div class="code-progress">
+          <span role="status">{{ (preparingCode ? 'ACCOUNT.CODE_PREPARING' : 'ACCOUNT.CODE_SENDING') | translate }}</span>
+          @if (preparingCode) {
+            <button type="button" (click)="cancelCodePreparation()">{{ 'ACCOUNT.CODE_CANCEL' | translate }}</button>
+          }
+        </div>
+      }
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }

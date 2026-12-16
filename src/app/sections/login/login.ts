@@ -66,7 +66,9 @@ export class LoginPage implements OnDestroy {
   private countdownUntil = 0;
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
-  private sendingCode = false;
+  private codePreparation?: AbortController;
+  get preparingCode(): boolean { return !!this.codePreparation; }
+  sendingCode = false;
   private destroyed = false;
 
   private loginRequest?: LoginRequest;
@@ -117,12 +119,14 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillLeave(): void {
     this.pageVisible = false;
+    this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.stopCountdownTimer();
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
@@ -162,7 +166,7 @@ export class LoginPage implements OnDestroy {
   // 发送验证码
   async sendCode(event: Event) {
     event.preventDefault();
-    if (!this.canPresent || this.sendingCode) return;
+    if (!this.canPresent || this.sendingCode || this.preparingCode || this.socialPending) return;
     this.syncCountdown();
     if (this.countdown > 0) return;
 
@@ -172,30 +176,45 @@ export class LoginPage implements OnDestroy {
       return;
     }
 
-    this.sendingCode = true;
+    const email = this.email;
+    const epoch = this.dataService.sessionEpoch;
+    const scope = captureAuthSessionScope();
+    const task = this.codePreparation = new AbortController();
+    const current = () => !task.signal.aborted && this.pageVisible && !this.destroyed
+      && this.email === email && this.dataService.sessionEpoch === epoch && isAuthSessionScopeCurrent(scope);
+    this.cd.markForCheck();
     try {
-      await this.noticeService.showLoading('sendingCode');
-      if (!this.canPresent) {
-        await this.noticeService.hideLoading();
-        return;
-      }
-
-      const success = await this.authService.sendEmailCode(this.email);
-      // Accepted response starts the UI cooldown, not a delayed overlay close.
-      // A hidden page retains the deadline without owning a ticking resource.
-      if (success) this.startCountdown();
-
-      await this.noticeService.hideLoading();
-      if (!this.canPresent) return;
-
-      if (success) {
-        this.noticeService.showToast('codeSent');
-      } else {
-        this.noticeService.showToast('sendCodeFailed');
+      // Give a same-turn leave/destroy time to retire this request before HTTP.
+      await Promise.resolve();
+      if (!this.canPresent || !current()) return;
+      const success = await this.authService.sendEmailCode(email, {
+        signal: task.signal,
+        canSend: () => current() && this.canPresent && !this.socialPending,
+        onSending: () => {
+          this.codePreparation = undefined;
+          this.sendingCode = true;
+          this.cd.markForCheck();
+        },
+      });
+      // The server may have accepted the POST while this page was hidden.
+      if (success && !this.destroyed && this.dataService.sessionEpoch === epoch
+        && this.email === email && isAuthSessionScopeCurrent(scope)) this.startCountdown();
+      if (current() && this.canPresent && !this.socialPending) {
+        this.noticeService.showToast(success ? 'codeSent' : 'sendCodeFailed');
       }
     } finally {
-      this.sendingCode = false;
+      if (this.codePreparation === task) this.codePreparation = undefined;
+      if (!task.signal.aborted) this.sendingCode = false;
+      if (!this.destroyed) this.cd.markForCheck();
     }
+  }
+
+  cancelCodePreparation(): void {
+    const task = this.codePreparation;
+    if (!task) return;
+    this.codePreparation = undefined;
+    task.abort();
+    if (!this.destroyed) this.cd.markForCheck();
   }
 
   private get canPresent(): boolean {
@@ -305,6 +324,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private async submitLogin(provider: LoginRequest['provider']): Promise<void> {
+    this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.loginStatus = '';
     const request: LoginRequest = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };

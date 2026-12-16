@@ -227,6 +227,27 @@ i {
   font-size: 14px;
 }
 
+.code-progress {
+  display: flex;
+  align-items: center;
+  margin-top: 6px;
+  width: 100%;
+  color: $text-primary;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+
+  span { flex: 1; min-width: 0; }
+  button {
+    min-width: 48px;
+    min-height: 44px;
+    margin-inline-start: 8px;
+    background: transparent;
+    color: $accent;
+    font: inherit;
+  }
+}
+
 .login-status {
   margin: 12px 0 0;
   width: 100%;
