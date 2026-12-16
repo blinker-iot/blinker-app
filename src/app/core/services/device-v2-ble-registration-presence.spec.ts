@@ -199,6 +199,39 @@ describe('IP-3 original service presence consumers', () => {
     expect((await second).logicalDeviceId).toBe(aliasId);
     expect(h.read.mock.calls.map(call => call[0])).toEqual([aliasId, sourceId]);
   });
+  it('detaches the last cancelled reader before a same-card retry and ignores a late reply', async () => {
+    const h = await harness(), internal = h.instance as any;
+    let finishOld!: (value: RegistrationPresenceBinding) => void;
+    let finishNew!: (value: RegistrationPresenceBinding) => void;
+    h.read.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve; }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishNew = resolve; }));
+    const scope = internal.accountContext();
+    const read = (signal?: AbortSignal): Promise<RegistrationPresenceBinding> =>
+      internal.readRegistrationPresence(aliasId, scope, signal);
+    const cancel = new AbortController();
+    const first = read(cancel.signal);
+    const retired = [...internal.registrationPresenceReads.values()][0].promise;
+    cancel.abort();
+    await expect(first).rejects.toThrow();
+    expect(h.read.mock.calls[0][1].aborted).toBe(true);
+    expect(h.read).toHaveBeenCalledTimes(1); // Cancellation must not retry automatically.
+
+    const retry = Promise.allSettled([read()]);
+    finishOld(h.binding(aliasId));
+    await expect(retired).rejects.toThrow();
+    expect(h.read).toHaveBeenCalledTimes(2);
+    expect((await h.store.load(aliasId))?.presenceBinding).toBeUndefined();
+    expect(h.read.mock.calls[1][1].aborted).toBe(false);
+
+    const joined = read();
+    expect(h.read).toHaveBeenCalledTimes(2); // The old finally did not evict the new read.
+    finishNew(h.binding(aliasId));
+    expect((await joined).logicalDeviceId).toBe(aliasId);
+    expect((await retry)[0].status).toBe('fulfilled');
+    expect(h.read.mock.calls.map(call => call[0])).toEqual([aliasId, aliasId, sourceId]);
+    expect((await h.store.load(aliasId))?.presenceBinding?.canWritePresence).toBe(false);
+    for (const method of Object.values(h.original)) expect(method).not.toHaveBeenCalled();
+  });
   it('uses the writer-only pending key for an explicit authenticated connection, not nearby evidence', async () => {
     const h = await harness(); await h.store.applyRegistrationPresence(h.binding(sourceId, false));
     await h.store.saveRegistrationPresenceCandidate(sourceId,

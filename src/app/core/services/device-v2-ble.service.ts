@@ -1469,7 +1469,12 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       check(); return value;
     } finally {
       if (cancelled) signal?.removeEventListener('abort', cancelled);
-      if (--reading.waiters === 0 && this.registrationPresenceReads.get(key) === reading) reading.abort.abort();
+      if (--reading.waiters === 0 && this.registrationPresenceReads.get(key) === reading) {
+        // Detach before abort: a same-card retry must not join a cancelled
+        // read while its transport or validation is still unwinding.
+        this.registrationPresenceReads.delete(key);
+        reading.abort.abort();
+      }
     }
   }
 
