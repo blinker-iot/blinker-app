@@ -10,7 +10,7 @@ import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   requestPermissions: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), scanWifiNetworks: vi.fn(),
-  provision: vi.fn(), stopBleScan: vi.fn(), clearState: vi.fn(), disconnect: vi.fn(),
+  provision: vi.fn(), stopBleScan: vi.fn(), clearState: vi.fn(), disconnect: vi.fn(), addListener: vi.fn(),
   getProvisioningNetworkState: vi.fn(), getInternetState: vi.fn(),
 } }));
 
@@ -203,6 +203,47 @@ describe('AR-4l isolated access identity preflight, not a manual write capabilit
 });
 
 describe('AR-3f real Page and original allocation chain with explicit SoftAP stages', () => {
+  it('sends only the SSID and password confirmed before the Cloud and SoftAP handoffs', async () => {
+    const f = setup(); await f.connect();
+    f.page.ssid = ' original network '; f.page.password = ' original password ';
+    const pending = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud'); f.page.ssid = 'unconfirmed network';
+    f.page.continueHandoff(); await turn();
+    expect(f.state()).toBe('await-local'); f.page.password = '';
+    f.page.continueHandoff(); await pending;
+    expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({
+      ssid: ' original network ', password: ' original password ',
+    });
+  });
+
+  it('ignores progress during handoff and never treats out-of-order broadcasts as a Wi-Fi receipt', async () => {
+    const f = setup(), terminal = deferred<{ success: boolean }>();
+    let progress!: (event: { step: string }) => void;
+    vi.mocked(WiFiProv.addListener).mockImplementation(async (name: any, callback: any) => {
+      if (name === 'provisioningProgress') progress = callback;
+      return { remove: vi.fn(async () => undefined) };
+    });
+    await f.page['bindPluginEvents'](); await f.connect();
+    vi.mocked(WiFiProv.provision).mockReturnValueOnce(terminal.promise);
+    const pending = tracked(f.page.provision()); await turn();
+    try {
+      expect(f.state()).toBe('await-cloud');
+      const prompt = f.page.statusMessage;
+      progress({ step: 'success' });
+      expect.soft(f.page.statusMessage).toBe(prompt); expect(WiFiProv.provision).not.toHaveBeenCalled();
+      f.page.continueHandoff(); await turn(); f.page.continueHandoff(); await turn();
+      expect(WiFiProv.provision).toHaveBeenCalledOnce();
+      progress({ step: 'config-applied' }); expect(f.page.progress).toBe(68);
+      progress({ step: 'config-sent' }); expect.soft(f.page.progress).toBe(68);
+      progress({ step: 'success' });
+      expect.soft(f.page.statusMessage).not.toContain('已连接'); expect(f.page.result).toBeUndefined();
+      terminal.resolve({ success: false }); await pending;
+      expect(f.page.completion?.officialReceipt).toBe('rejected');
+      const final = f.page.statusMessage;
+      progress({ step: 'success' }); expect(f.page.statusMessage).toBe(final);
+    } finally { terminal.resolve({ success: false }); }
+  });
+
   it('preserves manual SSID entry after an explicit device scan failure without repeating the scan', async () => {
     const f = setup();
     vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('fixture-explicit-scan-failure'), { code: 'WIFIPROV_SCAN_FAILED' }));

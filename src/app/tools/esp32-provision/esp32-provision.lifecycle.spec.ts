@@ -162,6 +162,45 @@ describe('WiFiProv bounded page lifecycle and operation gates', () => {
     expect(WiFiProv.startBleScan).toHaveBeenCalledTimes(2); expect(WiFiProv.connect).not.toHaveBeenCalled();
     expect(WiFiProv.provision).not.toHaveBeenCalled(); f.page.ngOnDestroy();
   });
+  it('keeps the active SoftAP through retired BLE disconnects but still handles a bare disconnect', async () => {
+    const f = setup();
+    try {
+      const { device, connection } = await readySoftAp(f);
+      connection({ state: 'disconnected', device: { connected: false, name: 'old', transport: 'ble' } });
+      await turn();
+      expect(f.page.selectedDevice).toBe(device); expect(f.page.phase).toBe('ready');
+      expect(WiFiProv.clearState).not.toHaveBeenCalled(); expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      connection({ state: 'disconnected' }); await f.page['releasePlugin']();
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce(); expect(wiFiProvCloudBoundary.blocked).toBe(false);
+    } finally {
+      f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
+  it('never revives or replaces the selected SoftAP from a late connection broadcast', async () => {
+    const f = setup();
+    try {
+      await readySoftAp(f);
+      const previous = f.callbacks.get('connectionState')!;
+      const late = { state: 'connected', device: {
+        connected: true, name: 'previous-device', transport: 'ble', security: 1, capabilities: [],
+      } };
+      const current = f.page.selectedDevice;
+      previous(late);
+      expect.soft(f.page.selectedDevice).toBe(current);
+      previous({ state: 'disconnected' }); await f.page['releasePlugin']();
+      await f.page.startOver(); f.page.setTransport('softap');
+      f.page.ssid = 'fixture-target'; f.page.blinkerDeviceName = 'fixture-name';
+      // A queued broadcast may reach the fresh listener, not just the removed one.
+      const fresh = f.callbacks.get('connectionState')!;
+      expect(fresh).not.toBe(previous);
+      fresh(late);
+      fresh({ state: 'connected', device: current });
+      expect.soft(f.page.sessionReady).toBe(false); expect(f.page.canProvision).toBe(false);
+      expect(WiFiProv.connect).toHaveBeenCalledOnce(); expect(WiFiProv.provision).not.toHaveBeenCalled();
+    } finally {
+      f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
   it('retires a disconnected ready SoftAP once and permits BLE only after confirmed close and manual restart', async () => {
     const f = setup(), close = deferred<void>();
     try {

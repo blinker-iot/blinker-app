@@ -1078,6 +1078,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   async provision(): Promise<void> {
     if (!this.canProvision) return;
     if (this.usesRekeyPilot) { await this.provisionRekeyPilot(); return; }
+    // Keep the pair the user submitted across both manual network handoffs.
+    const options = { ssid: this.ssid, password: this.password || undefined };
     const generation = this.generation;
     this.provisioningGeneration = generation;
     this.provisionTransport = this.selectedDevice?.transport;
@@ -1101,7 +1103,6 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.progress = 28;
       this.statusMessage = '设备身份已核对，正在发送 Wi-Fi 凭据…';
       const result = await this.accountStep(() => this.localStep<ProvisionResult>(() => {
-        const options = { ssid: this.ssid, password: this.password || undefined };
         const identity = this.confirmedIdentityContext ?? this.reconfigureContext;
         if (!this.allocation || !identity) throw Error('WIFIPROV_COMPLETION_CONTEXT_REQUIRED');
         const { authority, accountId, sessionEpoch } = this.currentAccount();
@@ -2779,6 +2780,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           update(() => {
             if (this.completion) return;
             if (this.localAcquisition || (this.softApStages && this.isProvisioning)) return; // Awaited owner results govern phase handoff.
+            // An isolated hotspot reports a bare disconnect. Only discard
+            // events explicitly attributed to a different transport.
+            if (this.softApCloudLease && event.device?.transport === 'ble') return;
             // clearState can broadcast the preceding session's disconnect.
             // A new permission request or scan has no connection to lose.
             if (event.state === 'disconnected' && (!this.selectedDevice || this.isScanning || this.phase === 'permissions')) return;
@@ -2787,7 +2791,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.suspendPage('与设备热点的连接已断开，请确认热点后手动重新开始。');
               return;
             }
-            if (event.device) this.selectedDevice = event.device;
+            // Only the awaited select/connect calls own the selected device.
+            // A broadcast queued by a retired session can reach a new listener.
             if (event.state === 'failed')
               this.setError(this.errorMessage(event, '设备连接失败，请检查设备是否处于配网模式。'));
             if (
@@ -2805,7 +2810,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.listeners.push(
         await WiFiProv.addListener('provisioningProgress', (event) => {
           update(() => {
-            if (this.completion) return;
+            // Progress has no attempt ID. Keep the handoff prompt until dispatch
+            // and wait for the exact native result before claiming a connection.
+            if (this.completion || !this.isProvisioning || (!this.pendingWiFi && !this.usesRekeyPilot)) return;
             const states: Record<
               typeof event.step,
               { progress: number; message: string }
@@ -2820,10 +2827,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
                 progress: 86,
                 message: '正在检查 ESP32 联网状态',
               },
-              success: { progress: 90, message: 'Wi-Fi 已连接，正在确认设备可用' },
+              success: { progress: 90, message: '正在确认设备报告的连接结果' },
               failed: { progress: 90, message: '正在确认设备报告的连接结果' },
             };
-            if (!Object.prototype.hasOwnProperty.call(states, event.step)) return;
+            if (!Object.prototype.hasOwnProperty.call(states, event.step) || states[event.step].progress < this.progress) return;
             this.progress = states[event.step].progress;
             this.statusMessage = states[event.step].message;
           });
