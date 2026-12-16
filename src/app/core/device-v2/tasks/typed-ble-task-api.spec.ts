@@ -96,6 +96,7 @@ function rowBytes(r:any){return a([u(r.taskId),u(r.definitionRevision),u(r.consu
 
 export interface Stage2IssuerTransportReply {status:number;headers:Record<string,string>;body:unknown;}
 export interface Stage2FixtureOptions {
+ additionalTarget?:boolean;
  count?:number;sealed?:boolean;selected?:boolean;listEnabled?:boolean;loseComplete?:boolean;mutateAfterFirstList?:boolean;wideRecords?:boolean;
  issuerTransport?:(id:string,body:DigestRequest)=>Promise<Stage2IssuerTransportReply>;
  syntheticKeys?:{adminSecret:Uint8Array;deviceKey:Uint8Array;privateKey?:any;publicKey:any};
@@ -124,7 +125,13 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const signer=options.issuerTransport?undefined:createTypedTaskGrantSigner({keys:[{keyId:1,algorithm:2,privateKey:pair.privateKey}]});
  const wireRows=Array.from({length:options.count??4},(_,i)=>({taskId:(options.wideRecords?65536:1)+i,definitionRevision:options.wideRecords?65536:1,consumedUtcMillis:0,startSequence:0,progress:0,
   definition:{timingKind:0,utcMillis:0,durationMillis:1000+i,minuteOfDay:0,utcOffsetMinutes:0,weekdays:0,enabled:false,key:'power',valueType:0,encodedValue:bool(false)}}));
- const targets=[{key:'power',valueType:'boolean' as const}],fingerprint=await crypto.sha256(encodeTaskCatalogCandidate(4,targets));
+ const targets=[{key:'power',valueType:'boolean' as const}];
+ if(options.additionalTarget)targets.push({key:'fan',valueType:'boolean'});
+ let fingerprint=await crypto.sha256(encodeTaskCatalogCandidate(4,targets)),changeOnList:string|undefined;
+ async function renameLastTarget(key:string){
+  targets[targets.length-1].key=key;
+  fingerprint=await crypto.sha256(encodeTaskCatalogCandidate(4,targets));
+ }
  let revision=cold?0:options.wideRecords?65536:1,serial=0,authCount=0,available=true,listPages=0,loseComplete=options.loseComplete??false;
  let physicalState=options.physicalState??'Bound',physicalWrites=0;
  let nativeCloseAttempts=0,nativeCloseComplete=0;
@@ -300,6 +307,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
      const revisionExtra=revision<24?0:revision<=255?1:revision<=65535?2:4,rows:Uint8Array[]=[];
      for(let i=offset;i<snapshot.records.length;i++){const candidate=rowBytes(snapshot.records[i]);if(a([...rows,candidate]).length>121-revisionExtra)break;rows.push(candidate);}
      expect(rows.length>0||snapshot.records.length===0).toBe(true);detail=a([b(snapshot.id),u(offset),a(rows)]);listPages++;
+     if(changeOnList){await renameLastTarget(changeOnList);changeOnList=undefined;}
      if(options.mutateAfterFirstList&&listPages===1)queueMicrotask(()=>{revision++;});
     }
     const fields=a([u(1),u(2),u(kind),b(req.requestId),u(revision),u(wireRows.length),detail]);
@@ -334,6 +342,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const client=runInInjectionContext(injector,normalTimerTaskClientFactory),api=(client as any).api as TaskCarrierApi;
  const timer=new TimerService(client,data,manifests,visibility as any);
  return {deviceId,client,api,timer,service,profile,data,db,trace,contextSpy,wireRows,attempts,backendErrors,syntheticKeys:pair,
+  renameLastTarget,changeOnList:(key:string)=>{changeOnList=key;},
   get physical(){return {state:physicalState,writes:physicalWrites,scope:base64UrlEncode(scope),root:base64UrlEncode(root),revision};},
   get nativeRetirement(){return {attempts:nativeCloseAttempts,completed:nativeCloseComplete};},
   get authCount(){return authCount;},get listPages(){return listPages;},get session(){return session;},
@@ -364,6 +373,8 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
    await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:6000});
    expect(f.timer.records).toHaveLength(3);expect(f.authCount).toBe(1);
+   expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===11)).toHaveLength(1);
+   expect(f.timer.timings.refreshMs).toBeLessThan(3000);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
   }finally{await f.close();}
   expect(f.nativePortStats).toMatchObject({nativeOwnerCount:0,releases:1});
@@ -383,6 +394,8 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
    await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:12000});
    expect(f.timer.records).toHaveLength(0);expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();expect(f.authCount).toBe(1);
+   expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===11)).toHaveLength(1);
+   expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===12)).toHaveLength(3);
   }finally{await f.close();}
  },20000);
  it('snapshot rejection before/after active acquisition never latches TASK_BUSY',async()=>{
@@ -423,6 +436,77 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.listPages).toBe(1);expect(f.trace.http.every(x=>x.contract==='admin-ble-tasks/3')).toBe(true);
   }finally{await f.close();}
  });
+ it('revalidates the same connection directory and reads every live List page including new values',async()=>{
+  const f=await createNormalTimerBleFixture({count:4,wideRecords:true});
+  try{
+   const read=async()=>{
+    const start=f.trace.ble.length,http=f.trace.http.length,pages=f.listPages;
+    const result=await f.client.snapshot(f.deviceId);
+    const tags=f.trace.ble.slice(start).filter(r=>r.op!==3).map(r=>r.tag);
+    expect(f.trace.http.length-http).toBe(3*tags.length);
+    expect(tags.filter(tag=>tag===12)).toHaveLength(f.listPages-pages);
+    return {result,tags};
+   };
+   const cold=await read();
+   const pages=cold.tags.filter(tag=>tag===12);
+   expect(pages.length).toBeGreaterThanOrEqual(2);
+   expect(cold.tags).toEqual([10,11,...pages,8,10]);
+   expect(cold.result.table.records[0].definition.value).toBe(false);
+   f.wireRows[0].definition.encodedValue=bool(true);
+   const warm=await read();
+   expect(warm.result.table.records[0].definition.value).toBe(true);
+   expect(warm.tags).toEqual([10,...pages,8,10]);
+   expect(warm.result.catalog).toEqual(cold.result.catalog);
+   expect(Object.isFrozen(warm.result.catalog.targets[0])).toBe(true);
+   await f.reconnect();
+   const renewed=await read();
+   expect(renewed.tags).toEqual(cold.tags);
+   expect(f.authCount).toBe(2);
+  }finally{await f.close();}
+ },20000);
+ it('reloads all targets on a new fingerprint and rejects changed closing evidence without keeping a candidate',async()=>{
+  const f=await createNormalTimerBleFixture({count:0,additionalTarget:true});
+  try{
+   const read=()=>f.client.snapshot(f.deviceId);
+   const targets=()=>f.trace.ble.filter(r=>r.op!==3&&r.tag===11).length;
+   await read();expect(targets()).toBe(2);
+   await f.renameLastTarget('light');
+   const changed=await read();
+   expect(changed.catalog.targets.map(t=>t.key)).toEqual(['power','light']);
+   expect(targets()).toBe(4);
+   f.changeOnList('volume');
+   await expect(read()).rejects.toThrow('TASK_CATALOG_CHANGED');
+   expect(targets()).toBe(4);
+   await f.renameLastTarget('light');
+   await read();expect(targets()).toBe(6);
+  }finally{await f.close();}
+ },20000);
+ it('falls back to authenticated Target pages on a transient rehash failure and stops on cancellation',async()=>{
+  const f=await createNormalTimerBleFixture({count:0,additionalTarget:true});
+  try{
+   const cold=await f.client.snapshot(f.deviceId);
+   const bytes=encodeTaskCatalogCandidate(cold.catalog.capacity,cold.catalog.targets);
+   const subtle=globalThis.crypto.subtle,digest=subtle.digest.bind(subtle),control=new AbortController();
+   const cancelled=Error('cancelled while hashing');let hits=0;
+   vi.spyOn(subtle,'digest').mockImplementation(async(algorithm,input)=>{
+    if(input instanceof Uint8Array&&input.length===bytes.length&&input.every((v,i)=>v===bytes[i])){
+     hits++;
+     if(hits===1)throw Error('temporary digest failure');
+     if(hits===3)control.abort(cancelled);
+    }
+    return digest(algorithm,input);
+   });
+   const start=f.trace.ble.length;
+   const read=await f.client.snapshot(f.deviceId);
+   expect(read.catalog).toEqual(cold.catalog);
+   expect(f.trace.ble.slice(start).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,11,12,8,10]);
+   expect(hits).toBe(2);
+   const mark=f.trace.ble.length;
+   await expect(f.client.snapshot(f.deviceId,control.signal)).rejects.toBe(cancelled);
+   expect(f.trace.ble.slice(mark).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10]);
+   expect(hits).toBe(3);
+  }finally{await f.close();}
+ },15000);
  it('Cloud selection and empty allowlist never capture a BLE context',async()=>{
   const f=await createNormalTimerBleFixture({selected:false});try{
    f.contextSpy.mockClear();expect(f.client.carrierFor(f.deviceId)).toBe('cloud-v1');

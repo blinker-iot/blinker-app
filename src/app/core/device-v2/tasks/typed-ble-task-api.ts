@@ -1,5 +1,6 @@
 import type {TaskApi,TaskTimingObserver} from './client';
-import {TaskRequest,TaskResponse,TaskIntent,taskRequest,taskDeviceId} from './contract';
+import {TaskRequest,TaskResponse,TaskIntent,taskRequest,taskDeviceId,type TaskCatalog} from './contract';
+import {verifyTaskCatalogCandidates} from './catalog-candidate';
 import {TaskCarrierApi,TaskCarrierChoice,TaskCarrierProfile,TaskCarrierCheckpoint,TaskOperationDeadline,taskCarrierBinding,taskOperationDeadline,assertTaskOperation,snapshotNonceBudget} from './task-carrier-context';
 import {TaskCarrierJournalRecord,TaskCarrierReceipt} from './task-carrier-journal';
 import {DeviceV2AccountContext} from '../account-scope';
@@ -23,6 +24,9 @@ interface RamEvidence {lease:AdminTaskPrivateLease;pair:Evidence;challenge:Uint8
 
 export class TypedBleTaskApi implements TaskCarrierApi {
  private readonly nextChallenge=new Map<string,number>();private readonly active=new Set<string>();private readonly ram=new Map<string,RamEvidence>();
+ // One complete directory only. A new private holder has a distinct frozen peer,
+ // even when reconnecting to the same device. No table, grant or status is cached.
+ private directory=new WeakMap<Readonly<DigestPeer>,{scope:string;catalog:TaskCatalog}>();
  private readonly budgets=new WeakMap<TaskCarrierChoice,{metadata:number}>();
  constructor(private readonly cloud:TaskApi,private readonly issuer:DigestIssuer,private readonly ble:BlePorts,private readonly profile:TaskCarrierProfile,
   private readonly account:()=>DeviceV2AccountContext,private readonly random:()=>Uint8Array=()=>crypto.getRandomValues(new Uint8Array(16)),private readonly bootstrap?:BootstrapStatusPort){}
@@ -103,6 +107,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  private async run(c:TaskCarrierChoice,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,
   checkpoint?:TaskCarrierCheckpoint,prepared?:ReturnType<typeof localTaskPrepare>,expectedPeer?:Readonly<DigestPeer>,authorityRecovery=false,statusChecked=false):Promise<TaskWireResult>{
   this.check(c,signal);const connection=this.peerContext(c,signal),peer=snapshotDigestPeer(connection.peer);
+  if(request.operation==='initialize')this.directory.delete(connection.peer);
   if(expectedPeer)need(JSON.stringify(peer)===JSON.stringify(expectedPeer),'TASK_CONNECTION_CHANGED');
   if(!statusChecked){
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
@@ -215,6 +220,9 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   this.check(c,signal);const key=this.key(c);need(!this.active.has(key),'TASK_BUSY');this.active.add(key);
   try{
   const connection=this.peerContext(c,signal),peer=snapshotDigestPeer(connection.peer);
+  const scope=JSON.stringify([c.account.authority,c.account.accountId,c.account.sessionEpoch,c.deviceId]);
+  const previous=this.directory.get(connection.peer);
+  this.directory.delete(connection.peer); // Republish only after complete verification, including nonce accounting.
   const snapshot=snapshotRequest({contract:'device-task-snapshot/1',requestId:base64UrlEncode(this.random()),catalogRequestId:base64UrlEncode(this.random()),listRequestId:base64UrlEncode(this.random()),catalogCandidates:[]});
   // Only this one snapshot invocation shares its pre-Prepare observation. No
   // persistent status cache: every later Grant still performs real fresh checks.
@@ -227,8 +235,12 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    const catalog=localTaskResponse(await read(catalogRequest),c.deviceId,catalogRequest);need(catalog.result?.kind==='catalog','TASK_CATALOG_INVALID');const header=catalog.result;
    if(c.snapshotBudget)need(header.total<=c.snapshotBudget.maxTargets&&header.count<=c.snapshotBudget.maxRecords,'TASK_NONCE_BUDGET_EXCEEDED');
    need(header.total+Math.max(1,header.count)+3+(this.budgets.get(c)?.metadata??0)<=32,'TASK_NONCE_BUDGET_EXCEEDED');
-   const targets:Array<{key:string;valueType:any}>=[];
-   for(let index=0;index<header.total;index++){
+   const candidate=previous?.scope===scope?previous.catalog:undefined;
+   const verified=candidate&&candidate.capacity===header.capacity&&candidate.targets.length===header.total
+    &&candidate.fingerprint===header.fingerprint?await verifyTaskCatalogCandidates([candidate.targets],header):undefined;
+   this.check(c,signal);connection.assertCurrent();
+   const targets:Array<TaskCatalog['targets'][number]>=verified?[...verified]:[];
+   for(let index=0;!verified&&index<header.total;index++){
     const request=this.req({operation:'catalog',fingerprint:header.fingerprint,index});const row=localTaskResponse(await read(request),c.deviceId,request).result;
     need(row?.kind==='target'&&row.tableRevision===header.tableRevision&&row.count===header.count&&row.capacity===header.capacity&&row.total===header.total&&row.fingerprint===header.fingerprint
       &&!targets.some(t=>t.key===row.key),'TASK_CATALOG_CHANGED');targets.push({key:row.key,valueType:row.valueType});
@@ -254,6 +266,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     table:{contract:'device-tasks/1',logicalDeviceId:c.deviceId,requestId:snapshot.listRequestId,state:'verified',evidence:'fresh',result:{kind:'list',tableRevision:revision,count,records}}},c.deviceId,snapshot);
    this.check(c,signal);connection.assertCurrent();
    if(c.nonceReservation)need(c.nonceReservation.used()===reads+(this.budgets.get(c)?.metadata??0),'TASK_NONCE_BUDGET_MISMATCH');
+   this.directory=new WeakMap([[connection.peer,{scope,catalog:out.catalog}]]);
    return out;
   }finally{this.active.delete(key);c.nonceReservation?.release();}
  }

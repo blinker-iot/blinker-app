@@ -12,7 +12,13 @@ SecureChannel 将 TaskManagement 与0x3D证明分流给私有 holder。lease 绑
 
 正常 HTTP 只传授权元数据、摘要和证明；初始化/重绑定另按原服务合同处理 authority。任务 Prepare、Record 和完整 Result 不上传普通任务 HTTP API。冷态先请求只读 bootstrap-status，ABSENT 只引导明确 Init，不证明设备物理 Empty。
 
-持久意图增加 carrier/checkpoint，并使用真实 IndexedDB readwrite/CAS/oncomplete。UNKNOWN 不自动重发；显式恢复只查原 attempt/receipt。缺 RAM Result 不伪造历史 TaskResponse。完整 snapshot 来自新 Catalog、全部 Target、冻结 List 所有页、最终 Metadata/Catalog，并核 table revision 与完整记录集合；不使用缓存记录代替读取。nonce32 不清零、不续旧意图；不足时只允许原普通 owner 正常关闭并在原15秒授权窗内重新连接，未知关闭继续占位。
+持久意图增加 carrier/checkpoint，并使用真实 IndexedDB readwrite/CAS/oncomplete。UNKNOWN 不自动重发；显式恢复只查原 attempt/receipt。缺 RAM Result 不伪造历史 TaskResponse。每次 snapshot 都读取新 Catalog、冻结 List 所有页和最终 Metadata/Catalog，核对整表版本与完整记录集合。首次读取逐项获取全部 Target。同一认证连接重复读取时，按下文校验目录。nonce32 不清零、不续旧意图；不足时只允许原普通 owner 正常关闭并在原15秒授权窗内重新连接，未知关闭继续占位。
+
+## 2026-12-17 同一连接的目录校验
+
+只在内存保留最近一次完整核验的功能目录，按认证连接对象、服务地址、账号、登录代次和设备限定范围。每次都先取设备的真实 Catalog。容量、目标数和指纹一致时，按设备原顺序重新编码目标名与类型，并用 SHA-256 与本次指纹比对。全部匹配可省去逐项 Target 往返。重新连接、初始化、校验失败或目录更新时走完整查询。
+
+候选在本次读取开始时取出，只有最终目录和整表校验、连接及 nonce 核账全部通过才重新保留。定时数据、修订号、授权和状态都要重新获取。每个目标减少一轮 BLE 操作和三次授权 HTTP 请求。预留预算、最小请求间隔和页面三秒上限保持不变。没有具体目标预算时，原有预留可能触发重新连接，此时重新获取完整目录。
 
 ## 验证与边界
 
@@ -24,7 +30,7 @@ SecureChannel 将 TaskManagement 与0x3D证明分流给私有 holder。lease 绑
 - TypeScript noEmit：新增组合入口及传递生产依赖零诊断。Node 类型使用现有锁定依赖路径，未安装或修改依赖。
 - HTTP/CJS 协议组合用 Node 环境，模拟 JSON 传输和字节复制边界；jsdom 的跨 realm 类型失败保留在阶段材料中，没有为测试放宽生产 parser、签名器或原型检查。
 
-当前普通构建配置没有新增实际设备白名单。真实手机/SDK、服务部署、权限域与≤3秒验收仍由主控安排；这些受控结果不证明真实 RF、PG、公司部署或手机性能。本次不修改 DeviceUiPort、manifest cache、设备设置页、依赖或构建产物。设备设置页的两处 BLE 固定禁用判断仍需主控协调，用同一设备配置结果接入；不能把服务能力存在写成普通菜单已开放。
+当前普通构建配置没有新增实际设备白名单。真实手机/SDK、服务部署、权限域与≤3秒验收仍由主控安排；这些受控结果不证明真实 RF、PG、公司部署或手机性能。本次不修改 DeviceUiPort、manifest cache、设备设置页、依赖或构建产物。后续设备设置菜单与定时路由已接入同一设备配置。进入真实蓝牙定时仍需匹配的账号、设备、能力与授权。
 
 ## 实机一次窗口所需指标
 
