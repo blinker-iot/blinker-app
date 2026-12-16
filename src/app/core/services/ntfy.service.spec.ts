@@ -1129,6 +1129,53 @@ describe('NtfyService backend installation', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each(['stop', 'clearMessages'] as const)('bounds logout while native %s hangs without letting a late stop affect a new login', async method => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
+    let release!: () => void;
+    const pause = new Promise<void>(resolve => { release = resolve; });
+    if (method === 'stop') vi.mocked(Ntfy.stop).mockImplementationOnce(async () => {
+      await pause;
+      return { ...connectedStatus, state: 'stopped', running: false, connected: false };
+    });
+    else vi.mocked(Ntfy.clearMessages).mockImplementationOnce(() => pause);
+    let result: boolean | undefined;
+    service.revokeForLogout().then(value => { result = value; });
+    await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'));
+    request.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result).toBe(false);
+    expect(Ntfy.stop).toHaveBeenCalledOnce();
+    dataService.sessionEpoch++;
+    dataService.auth = { accessToken: 'new-token', uuid: 'account-b' };
+    const next = service.ensureInstallation();
+    await settle();
+    httpTesting.expectNone(() => true);
+    release();
+    await settle();
+    expect(Ntfy.clearMessages).toHaveBeenCalledOnce();
+    const provision = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    provision.flush(installationEnvelope(201, provision.request.body.installationId, 'next-server-id', 'active',
+      { ...credentials, topic:'b-topic' }), noStoreResponse(201, 'Created'));
+    await expect(next).resolves.toBe(true);
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not start another storage read or hang logout if the first read stalls', async () => {
+    vi.useFakeTimers();
+    vi.mocked(SecureStorage.get).mockImplementationOnce(() => new Promise(() => {}));
+    let result: boolean | undefined;
+    service.revokeForLogout().then(value => { result = value; });
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    expect(Ntfy.stop).toHaveBeenCalledOnce();
+    expect(vi.getTimerCount()).toBe(0);
+    httpTesting.expectNone(() => true);
+  });
+
   it('bounds logout during retriable DELETE failures and persists credential-free cleanup intent', async () => {
     vi.useFakeTimers();
     vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());

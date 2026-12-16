@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Capacitor } from '@capacitor/core';
 import { NavController } from '@ionic/angular/standalone';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
@@ -304,7 +304,9 @@ export class AuthService {
     if (this.dataService.sessionEpoch !== expectedEpoch) return;
     try {
       if (this.dataService.auth?.accessToken) {
-        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}));
+        // Offline logout must still retire the local session. Never retry a
+        // timed out request against a later account.
+        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}).pipe(timeout(8_000)));
       }
     } catch {
       // Local cleanup is required even when the server session is unavailable.

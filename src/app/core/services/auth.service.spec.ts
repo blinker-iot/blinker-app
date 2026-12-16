@@ -470,6 +470,23 @@ describe('AuthService Gateway authentication', () => {
     expect(dataService.auth).toBeNull(); expect(navigateRoot).toHaveBeenCalledWith('/login');
   });
 
+  it.each([false, true])('cancels a stalled logout without clearing a replacement session (replaced=%s)', async replaced => {
+    vi.useFakeTimers();
+    try {
+      await dataService.setAuthData({ accessToken: 'old', refreshToken: 'refresh', tokenType: 'bearer' });
+      const logout = service.logout();
+      await Promise.resolve();
+      const request = httpTesting.expectOne(API.AUTH.LOGOUT);
+      if (replaced) await dataService.setAuthData({ accessToken: 'new', refreshToken: 'next', tokenType: 'bearer' });
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(request.cancelled).toBe(true);
+      await logout;
+      expect(dataService.auth?.accessToken).toBe(replaced ? 'new' : undefined);
+      if (replaced) expect(navigateRoot).not.toHaveBeenCalled();
+      else expect(navigateRoot).toHaveBeenCalledWith('/login');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not let a late logout clear a newer login session', async () => {
     await dataService.setAuthData({
       accessToken: 'old-access',

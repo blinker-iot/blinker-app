@@ -319,9 +319,8 @@ export class NtfyService {
     this.logoutEpoch = epoch;
     // Fence provisioning immediately, but keep the serialized revocation job
     // alive so a late response cannot become a different account's record.
-    const revocation = this.revoke().catch(() => false);
+    const revocation = this.queueRevocation(true).catch(() => false);
     const task = (async () => {
-      await this.stopSubscription(true);
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const revoked = await Promise.race([
@@ -330,12 +329,11 @@ export class NtfyService {
             timer = setTimeout(() => resolve(false), NtfyService.LOGOUT_REVOKE_WAIT_MS);
           }),
         ]);
-        if (!revoked) {
-          await this.loadStoredInstallation();
-          const record = this.storedInstallation;
-          if (record && (this.dataService.sessionEpoch === epoch || record.ownerAccountId === accountId)) {
-            await this.preserveForCleanup(record, false);
-          }
+        // A stalled storage read/write must not extend the logout deadline.
+        // The original revocation still owns any load that hasn't completed.
+        const record = this.storedInstallation;
+        if (!revoked && record && (this.dataService.sessionEpoch === epoch || record.ownerAccountId === accountId)) {
+          void this.preserveForCleanup(record, false).catch(() => undefined);
         }
         return revoked;
       } finally { if (timer !== undefined) clearTimeout(timer); }
@@ -348,18 +346,28 @@ export class NtfyService {
   }
 
   revoke(): Promise<boolean> {
+    return this.queueRevocation(false);
+  }
+
+  private queueRevocation(logout: boolean): Promise<boolean> {
     if (!this.isAndroid()) return Promise.resolve(true);
     if (this.revokeInFlight) return this.revokeInFlight;
     this.statusRevision++;
 
+    // Stop local delivery immediately on logout. The server can revoke even
+    // if a native call stalls, but a new login must wait for the old clear.
+    const immediateStop = logout ? this.stopSubscription(true) : null;
     const pendingProvision = this.provisionInFlight;
     const task = (pendingProvision
       ? pendingProvision.then(() => undefined)
       : Promise.resolve()
     ).then(async () => {
-      const revoked = await this.revokeCurrentInstallation().catch(() => false);
-      if (!revoked) await this.preserveCurrentInstallationForCleanup();
-      return revoked;
+      const stop = immediateStop ?? this.stopSubscription(true);
+      try {
+        const revoked = await this.revokeCurrentInstallation().catch(() => false);
+        if (!revoked) await this.preserveCurrentInstallationForCleanup();
+        return revoked;
+      } finally { await stop; }
     }).catch(() => false);
     const tracked = task.finally(() => {
       if (this.revokeInFlight === tracked) this.revokeInFlight = null;
@@ -488,7 +496,6 @@ export class NtfyService {
 
   private async revokeCurrentInstallation(): Promise<boolean> {
     await this.loadStoredInstallation();
-    await this.stopSubscription(true);
     let record = this.storedInstallation;
     if (!record) return true;
 
@@ -679,7 +686,7 @@ export class NtfyService {
   private async preserveCurrentInstallationForCleanup(): Promise<void> {
     await this.loadStoredInstallation();
     const record = this.storedInstallation;
-    if (record) await this.preserveForCleanup(record);
+    if (record) await this.preserveForCleanup(record, false);
   }
 
   private async recordForAccount(
