@@ -44,6 +44,9 @@ import { TASK_BLE_CARRIER_PROFILE, taskCarrierBinding, type TaskCarrierProfile }
 import { readDevicePanelMode, saveSharedDevicePanelMode } from 'src/app/device/device-panel-mode';
 import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ManagementService } from 'src/app/core/services/device-v2-management.service';
+import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
+import { ProvisioningSwitch } from './provisioning-switch';
 import { DeviceV2ManifestCache } from 'src/app/core/services/device-v2-manifest-cache.service';
 import { CapabilityDisplayMetadata, DeviceDisplayMetadata, displayText } from 'src/app/core/device-v2/display-metadata';
 import { API } from 'src/app/configs/api.config';
@@ -135,6 +138,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   keyOperation: KeyOperation = '';
   keyError = '';
   supportsWifiProvisioning = false;
+  provisioningSwitch?: ProvisioningSwitch;
+  private settingsActive = true;
   supportsGatewayEnrollment = false;
   displayOpen = false;
   displayBusy = false;
@@ -180,7 +185,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   get keyBusy(): boolean {
-    return this.keyOperation !== '';
+    return this.keyOperation !== '' || !!this.provisioningSwitch?.busy;
   }
 
   get hasDeviceKeyContext(): boolean {
@@ -376,9 +381,12 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     private readonly roomService?: RoomService,
     readonly cardEditor?: DeviceCardEditor,
     @Inject(TASK_BLE_CARRIER_PROFILE) private readonly taskProfile?: TaskCarrierProfile,
+    private readonly ble?: DeviceV2BleService,
+    private readonly visibility?: AppVisibilityService,
   ) {}
 
   ngOnInit(): void {
+    this.subscriptions.add(this.visibility?.active.subscribe(() => this.bindProvisioningSwitch()));
     this.subscriptions.add(this.activatedRoute.paramMap.subscribe(params => {
       const nextId = params.get('id') ?? '';
       if (nextId !== this.id) this.closePanelModeSelector(true);
@@ -434,6 +442,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       && this.hasDeviceKeyContext
       && this.device.state === 'active'
       && this.device.cloudEnabled === true;
+
+    this.bindProvisioningSwitch();
 
     this.supportsGatewayEnrollment = environment.deployment.directAccess && this.isOwner
       && this.hasDeviceKeyContext
@@ -603,7 +613,39 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     }
   }
 
+  private bindProvisioningSwitch(): void {
+    if (this.provisioningSwitch?.current) return;
+    if (this.provisioningSwitch) {
+      this.provisioningSwitch.close();
+      this.provisioningSwitch = undefined;
+      this.cd.markForCheck();
+    }
+    const device = this.device, context = this.deviceKeyContext;
+    if (!this.ble || !context || !this.visibility) return;
+    const authority = API.BASE_URL, account = this.dataService.auth?.uuid, epoch = this.dataService.sessionEpoch;
+    const current = () => {
+      const key = this.deviceKeyContext;
+      return this.settingsActive && this.visibility?.active.value === true
+        && this.canEditDisplay && device === this.device && this.supportsWifiProvisioning
+        && environment.deployment.directAccess && device.state === 'active' && device.cloudEnabled === true
+        && API.BASE_URL === authority && account === this.dataService.auth?.uuid && epoch === this.dataService.sessionEpoch
+        && key?.logicalDeviceId === context.logicalDeviceId && key.credentialVersion === context.credentialVersion
+        && key.locator === context.locator;
+    };
+    if (current()) {
+      this.provisioningSwitch = new ProvisioningSwitch(this.ble, context.logicalDeviceId, current,
+        () => this.keyOperation !== '' || !!this.confirmDialog, () => this.cd.markForCheck());
+    }
+  }
+
+  ionViewWillEnter(): void {
+    this.settingsActive = true;
+    this.bindProvisioningSwitch();
+  }
+
   ionViewWillLeave(): void {
+    this.settingsActive = false;
+    this.bindProvisioningSwitch();
     // Ionic may cache this page rather than destroy it on navigation.
     this.clearSecret();
     this.cardEditor?.cancel();
@@ -612,6 +654,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.provisioningSwitch?.close();
+    this.provisioningSwitch = undefined;
     this.closePanelModeSelector(true);
     this.cardEditor?.cancel();
     ++this.displayGeneration;
@@ -848,20 +892,26 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   async startReconfigure(): Promise<void> {
-    if (!this.isOwner || !this.supportsWifiProvisioning || this.keyBusy) return;
-
-    const confirmed = await this.confirmAction(
+    if (!this.isOwner || !this.supportsWifiProvisioning || this.keyBusy
+      || this.provisioningSwitch?.selection || this.provisioningSwitch?.pending) return;
+    const context = this.deviceKeyContext;
+    if (!context) return;
+    const current = this.revealGuard(context);
+    const confirmed = (this.provisioningSwitch?.current && this.provisioningSwitch.ready) || await this.confirmAction(
       '先重置设备网络',
       '请先在设备上触发 Blinker.resetNetwork()（或产品定义的网络重置操作），并确认设备开始广播 BLINKER_。仅重置网络时保留 Key 与 BLE 控制权；若清除了全部接入信息，重新配网将刷新 Key 并重建本地权限，仍保留原设备和控制页面。',
       '我已重置网络',
     );
 
-    if (!confirmed) return;
+    if (!confirmed || !current() || !this.settingsActive || this.keyBusy
+      || this.provisioningSwitch?.selection || this.provisioningSwitch?.pending) return;
 
+    const preferredTransport = this.provisioningSwitch?.readyTarget;
     await this.navCtrl.navigateForward('/tools/esp32-provision', {
       queryParams: {
         mode: 'reconfigure',
         logicalDeviceId: this.logicalDeviceId,
+        ...(preferredTransport ? { preferredTransport } : {}),
       },
     });
   }
@@ -1254,6 +1304,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   private applyContext(context: DeviceKeyContext): void {
     this.device.credentialVersion = context.credentialVersion;
     this.device.locator = context.locator;
+    this.bindProvisioningSwitch();
   }
 
   private clearSecret(): void {

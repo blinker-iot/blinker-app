@@ -28,10 +28,11 @@ const id = 'device_11111111-1111-4111-8111-111111111111';
 const context = { logicalDeviceId: id, credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ', state: 'active', cloudEnabled: true };
 const headers = { 'Cache-Control': 'private, no-store' };
 
-async function render() {
+async function render(preferredTransport?: string) {
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   const active = new BehaviorSubject(true);
   const query = new Map([['mode', 'reconfigure'], ['logicalDeviceId', id]]);
+  if (preferredTransport) query.set('preferredTransport', preferredTransport);
   await TestBed.configureTestingModule({ imports: [Esp32ProvisionPage], providers: [
     provideRouter([]), provideIonicAngular({ animated: false }), provideHttpClient(), provideHttpClientTesting(),
     { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: query } } },
@@ -65,6 +66,25 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
   });
+
+  it.each([['softap', 'softap'], ['ble', 'ble'], ['other', 'ble']])(
+    'treats %s as a tab hint only after reading the original device', async (hint, expected) => {
+      const f = await render(hint);
+      const request = await f.read();
+      expect(f.page.transport).toBe('ble');
+      request.flush({ status: 200, data: context }, { headers });
+      await f.settle();
+      expect(f.page.transport).toBe(expected);
+      expect(f.buttons()[expected === 'softap' ? 1 : 0].getAttribute('aria-pressed')).toBe('true');
+      if (expected === 'softap') {
+        expect(f.page.statusMessage).toContain('热点配网');
+        f.buttons()[0].click(); await f.settle();
+        expect(f.page.transport).toBe('ble');
+      }
+      for (const fn of [bridge.startBleScan, bridge.createDevice, bridge.connect, bridge.provision, bridge.provisionBlinkerWifiOnly]) {
+        expect(fn).not.toHaveBeenCalled();
+      }
+    });
 
   it('keeps an explicit way back to BLE after switching to the local-only hotspot form on resume', async () => {
     const f = await render();

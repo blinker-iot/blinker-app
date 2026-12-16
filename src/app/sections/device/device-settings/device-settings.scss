@@ -146,6 +146,17 @@ main {
   > button { @include settings.button; margin-inline-start: auto; }
   > button i { margin-inline-start: 8px; }
 }
+.reconfigure-card > .provisioning-switch {
+  flex: 1 1 100%;
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--blinker-divider);
+  h3 { margin: 0; font-size: .9375rem; font-weight: 600; }
+  p { margin: 0; font-size: .875rem; overflow-wrap: anywhere; }
+  .switch-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr)); gap: 8px; }
+  button { @include settings.button; }
+}
 .debug-entry {
   display: flex;
   align-items: center;

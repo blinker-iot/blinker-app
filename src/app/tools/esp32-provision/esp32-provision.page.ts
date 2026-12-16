@@ -2512,10 +2512,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (this.reconfigureContext && !sameAllocationContext(this.reconfigureContext, context)) {
         throw new Error('原设备凭据上下文已变化，请返回原设备核对；不会重发未确认请求');
       }
+      // A navigation hint can only preselect the initial tab after the original
+      // device is verified. It never authorizes a connection, scan or write.
+      if (!this.reconfigureContext && !this.usesRekeyPilot && context.logicalDeviceId === this.reconfigureTarget) {
+        const hint = this.route.snapshot.queryParamMap.get('preferredTransport');
+        if (hint === 'softap' || hint === 'ble') this.transport = hint;
+      }
       this.reconfigureContext ??= context;
       this.reconfigureReady = true;
       this.phase = 'idle';
-      this.statusMessage = '请确认原设备已进入配网模式，再扫描 BLINKER_ 配网设备';
+      this.statusMessage = this.transport === 'softap'
+        ? '请确认原设备已进入热点配网模式，再选择或填写设备热点。'
+        : '请确认原设备已进入配网模式，再扫描 BLINKER_ 配网设备';
       return true;
     } catch (error) {
       if (this.current(generation)) this.setError(controller.signal.aborted
