@@ -6,6 +6,7 @@ import { TaskDefinition, TaskRecord, TaskSchedule, taskDefinition } from '../../
 import { TaskTarget, taskErrorText, taskValue } from '../device-timer.models';
 import { TaskStatusComponent } from '../task-status.component';
 import { TimerService } from '../timer.service';
+import { timerBleRouteProvider } from '../timer-ble-route';
 import { NoticeService } from '../../../../core/services/notice.service';
 
 function countdownMillis(seconds: number): number {
@@ -19,7 +20,8 @@ function countdownMillis(seconds: number): number {
 
 @Component({
   selector: 'app-timing-edit', templateUrl: 'timing-edit.html', styleUrls: ['timing-edit.scss'],
-  imports: [IonBackButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, FormsModule, TaskStatusComponent], providers: [TimerService],
+  imports: [IonBackButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, FormsModule, TaskStatusComponent],
+  providers: [TimerService, timerBleRouteProvider],
 })
 export class TimingEditPage implements OnDestroy {
   id = ''; taskId?: number; invalidRoute = false;
