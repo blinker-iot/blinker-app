@@ -228,8 +228,12 @@ button:active:not(:disabled) { filter: brightness(0.94); }
 .missing { padding: 16px; color: var(--ui-muted); }
 
 ion-modal {
-  --width: 880px;
-  --height: min(84dvh, 900px);
+  --width: 100%;
+  --max-width: 880px;
+  --height: 84vh;
+  --max-height: 900px;
+  // An unsupported unit inside a custom property invalidates Ionic's height at use time.
+  @supports (height: 100dvh) { --height: 84dvh; }
   --border-radius: 24px;
   --backdrop-opacity: 0.4;
 }
@@ -289,7 +293,12 @@ ion-modal {
   .mode-switch { flex: 1 0 100%; box-sizing: border-box; }
   .mode-switch button { flex: 1; min-width: 0; padding-inline: 8px; }
   .tools-right { width: 100%; justify-content: flex-end; gap: 8px; }
-  ion-modal { --width: 100%; --height: 88dvh; --border-radius: 24px 24px 0 0; align-items: flex-end; }
+  ion-modal {
+    --height: 88vh;
+    --border-radius: 24px 24px 0 0;
+    align-items: flex-end;
+    @supports (height: 100dvh) { --height: 88dvh; }
+  }
   .sheet {
     padding: 18px max(16px, var(--ion-safe-area-right, 0px))
       calc(18px + var(--ion-safe-area-bottom, 0px)) max(16px, var(--ion-safe-area-left, 0px));
