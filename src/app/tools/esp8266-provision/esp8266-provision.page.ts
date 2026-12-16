@@ -18,9 +18,9 @@ export const ESP8266_SETUP = new InjectionToken('ESP8266 setup', {
 const feedback: Record<SetupOutcome, string> = {
   disabled: '当前环境无法进行实验配网，请使用支持此功能的 Android 实验版。',
   invalid: '请核对 43 位配网码、Wi-Fi 名称（最多 32 字节）和密码（8 至 63 个半角字母、数字、符号或空格）。',
-  unverified: '尚未发送 Wi-Fi 密码。请核对配网码和热点，重新按住配网键开机后再试。',
-  unknown: '已尝试发送，未收到有效回执。请先查看指示灯，切勿重复发送。',
-  received: '板子已收到配置。请查看指示灯，再切回常用网络。设备上线和定时需另行确认。',
+  unverified: '尚未发送 Wi-Fi 密码。请确认手机仍连着这块板的热点，核对配网码和剩余时间。',
+  unknown: '已尝试发送，未收到有效回执。请先确认板子是否已连上目标网络，切勿重复发送。',
+  received: '板子已收到配置，正在尝试连接 Wi-Fi。请切回常用网络。设备上线和定时需另行确认。',
 };
 
 @Component({
@@ -42,9 +42,9 @@ const feedback: Record<SetupOutcome, string> = {
             <h2>首次连接 Wi-Fi</h2>
             <p>仅适用于已写入点灯 ESP8266 实验固件、尚未配网的板子。</p>
             <ol>
-              <li>开机时按住配网键 3 秒，指示灯慢闪后松开。</li>
-              <li>用系统设置连接板卡标签上以 BL8266- 开头的热点，即使提示无互联网也请保持连接。若手机自动切网，请暂时关闭移动数据。</li>
-              <li>2 分钟内手动填入标签配网码和目标 2.4 GHz 网络，无需扫码。请勿输入 DeviceKey。</li>
+              <li>免按键版首次上电会自动开启热点，持续 2 分钟。按键版请在开机时按住配网键 3 秒，指示灯慢闪后松开。</li>
+              <li>在系统设置中连接本板的 BL8266- 热点，提示无互联网时仍保持连接。热点密码和下方的配网码不同。</li>
+              <li>在热点关闭前，输入本板配网码和要连接的 2.4 GHz Wi-Fi 信息。请勿输入 DeviceKey。</li>
             </ol>
             <div #fields (input)="status = ''">
               <label>板卡配网码<input #code type="password" autocomplete="off" maxlength="64"
@@ -61,7 +61,7 @@ const feedback: Record<SetupOutcome, string> = {
         }
         <p role="status" aria-live="polite">{{ status }}</p>
         @if (enabled) {
-          <p class="hint">快闪时可能还在试连，请先等 25 秒。常亮表示已连上 Wi-Fi。持续快闪请排查网络和密码。</p>
+          <p class="hint">发送后请先等 25 秒。免按键版不使用指示灯，请在路由器的在线设备中核对。按键版指示灯常亮表示已连上 Wi-Fi。</p>
           @if (review) {
             <ion-button expand="block" fill="outline" (click)="review = false; status = ''">已核对，返回配网表单</ion-button>
           }

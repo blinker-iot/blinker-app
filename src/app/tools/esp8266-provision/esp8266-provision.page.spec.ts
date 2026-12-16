@@ -81,6 +81,19 @@ describe('ESP8266 manual hotspot page', () => {
     expect(f.navigateBack).toHaveBeenCalledWith('/home/tools', expect.anything());
   });
 
+  it('distinguishes automatic first boot from button-based firmware without assuming a status LED', async () => {
+    const f = await render();
+    const steps = Array.from(f.root.querySelectorAll('li'), item => item.textContent);
+    expect(steps[0]).toContain('免按键');
+    expect(steps[0]).toContain('上电');
+    expect(steps[0]).toContain('2 分钟');
+    expect(steps[0]).toContain('按键版');
+    expect(steps[0]).toContain('3 秒');
+    expect(steps[1]).toContain('热点密码');
+    expect(steps[1]).toContain('配网码');
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
   it('rejects scanned links locally, then works on a hotspot without Internet and distinguishes receipt from online', async () => {
     vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     const f = await render();
@@ -93,6 +106,8 @@ describe('ESP8266 manual hotspot page', () => {
     expect(f.request).toHaveBeenCalledTimes(2);
     expect(f.status()).toContain('已收到配置');
     expect(f.status()).toContain('需另行确认');
+    expect(f.status()).not.toContain('查看指示灯');
+    expect(f.root.textContent).toContain('免按键版不使用指示灯');
     expect(f.root.textContent).toContain('先等 25 秒');
     expect(f.root.textContent).not.toContain('开机时按住配网键');
     expect(f.inputs()).toHaveLength(0);
@@ -109,6 +124,7 @@ describe('ESP8266 manual hotspot page', () => {
     await f.start();
     f.fixture.detectChanges();
     expect(f.status()).toContain('尚未发送 Wi-Fi 密码');
+    expect(f.status()).not.toContain('重新按住');
     expect(f.root.textContent).not.toMatch(/403|FORBIDDEN_BOARD/);
     expect(f.request).toHaveBeenCalledTimes(1);
     expect(f.inputs().every(input => !input.disabled && !input.value)).toBe(true);
@@ -171,6 +187,7 @@ describe('ESP8266 manual hotspot page', () => {
     window.dispatchEvent(new Event('online'));
     f.fixture.detectChanges();
     expect(f.status()).toContain('切勿重复发送');
+    expect(f.status()).not.toContain('查看指示灯');
     expect(f.root.textContent).not.toContain('开机时按住配网键');
     expect(f.root.textContent).not.toMatch(/ERR_|192\.168|fixture-passphrase/);
     expect(f.inputs()).toHaveLength(0);
