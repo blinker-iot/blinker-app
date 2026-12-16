@@ -177,9 +177,10 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
 
   generate(): void {
     this.checkSession();
-    if (this.generating || this.saving || !this.generationReady || !canEditConsole(this.device)) return;
+    if (this.generating || this.saving || !this.generationReady || this.device.config.isShared) return;
 
     if (this.device.config.isPreview) { this.error = '请登录并选择自己的设备后使用 AI 生成。'; return; }
+    if (!this.host.authenticated) { this.error = '请先登录后使用 AI 生成。'; return; }
 
     this.generating = true;
     this.error = '';

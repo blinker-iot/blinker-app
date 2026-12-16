@@ -4,6 +4,10 @@ export function interfaceGenerationError(code: unknown): Error & { code: string 
   return Object.assign(new Error(value), { code: value });
 }
 
+const networkMessage = '网络连接中断，生成结果尚未确认。请勿重复生成。';
+const timeoutMessage = '等待生成超时，结果尚未确认。请勿重复生成，以免重复消耗额度。';
+const unavailableMessage = 'AI 服务暂不可用，请稍后再试或联系服务管理员。';
+
 export function interfaceGenerationErrorMessage(error: unknown): string {
   const failure = error as { code?: string; name?: string; httpStatus?: number; status?: number } | null;
   const code = failure?.name === 'TimeoutError' ? 'INTERFACE_AI_TIMEOUT' : failure?.code;
@@ -15,38 +19,45 @@ export function interfaceGenerationErrorMessage(error: unknown): string {
     case 'SERVICE_REGION_MISMATCH':
       return '当前服务区域与登录环境不一致，请切换到对应区域并重新登录。';
     case 'INTERFACE_AI_ACCESS_DENIED':
-      return '当前账号无法使用 AI 生成，请检查账号状态与权限。';
+      return '当前账号无法使用 AI 生成，请核对账号状态和模型使用权限。';
     case 'INTERFACE_AI_QUOTA_EXCEEDED':
       return '当前账号的 AI 额度不足。此前已完成的模型调用可能已消耗额度。';
     case 'INTERFACE_AI_REQUEST_PENDING':
-      return '本次模型调用状态尚未确认，请稍后查看，不要重复生成。';
+      return '本次生成结果尚未确认，请勿重复生成，以免重复消耗额度。';
     case 'INTERFACE_AI_REQUEST_COMPLETED':
-      return '本次模型调用已完成，但结果无法重新获取。再次生成会发起新的收费调用。';
+      return '本次生成已完成，但无法再次获取结果。重新生成可能会再次消耗额度。';
     case 'INTERFACE_AI_REQUEST_CONFLICT':
       return '生成请求标识与内容不一致，请刷新后重新发起。';
     case 'INTERFACE_AI_UNAVAILABLE':
-      return 'AI 服务暂不可用，请稍后重试或联系服务管理员。';
+      return unavailableMessage;
+    case 'INTERFACE_AI_BUSY':
+      return 'AI 服务正忙，请稍后再试。';
     case 'INTERFACE_AI_RATE_LIMIT':
-      return '生成请求较多，请稍后重试。';
+      return '生成请求过于频繁，请稍后再试。';
     case 'INTERFACE_AI_TIMEOUT':
     case 'GATEWAY_TIMEOUT':
-      return '生成超时，请重试。';
+      return timeoutMessage;
     case 'INTERFACE_AI_INCOMPLETE':
-      return '生成结果未完整返回，请重试。';
+      return '生成结果未完整返回，本次调用可能已消耗额度。请勿重复生成。';
     case 'INTERFACE_AI_OUTPUT_TOO_LARGE':
       return '生成内容过长，请简化需求后重试。';
     case 'INTERFACE_AI_INVALID_RESPONSE':
-      return '生成结果未通过校验，请重试。';
+      return '生成结果未通过校验，本次调用可能已消耗额度。请勿重复生成。';
     case 'INTERFACE_AI_INVALID_REQUEST':
-      return '生成请求未通过校验，请刷新后重试；若仍失败，请联系服务管理员。';
+      return '生成请求未通过校验，请检查输入。若仍失败，请联系服务管理员。';
     case 'NETWORK_ERROR':
-      return '网络连接中断，生成结果尚未确认。';
+      return networkMessage;
     default:
+      // Only a structured ACCESS_DENIED establishes an account or model restriction.
       switch (failure?.httpStatus ?? failure?.status) {
-        case 0: return '网络连接中断，生成结果尚未确认。';
+        case 0: return networkMessage;
         case 401: return '登录已失效，请重新登录后再生成。';
-        case 403: return '当前账号无法使用 AI 生成，请检查账号权限。';
-        default: return '生成未完成，请稍后重试。';
+        case 403: return 'AI 生成请求被拒绝，具体原因尚未确认。请联系服务管理员核查。';
+        case 408:
+        case 504: return timeoutMessage;
+        case 429: return '生成请求较多，请稍后再试。';
+        case 503: return unavailableMessage;
+        default: return '生成未完成，本次调用可能已消耗额度。请勿重复生成。';
       }
   }
 }

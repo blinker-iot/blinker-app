@@ -28,7 +28,8 @@ describe('QA5 AI component generation original template ownership', () => {
 
   async function mount(cloud = false) {
     const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
-      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1 };
+      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1,
+      auth: { accessToken: 'fixture' } };
     model.cloudEnabled = cloud;
     const appActive = new BehaviorSubject(true), state = new BehaviorSubject(snapshot);
     const writes = { saveDeviceConfig: vi.fn(), saveCandidate: vi.fn(), save: vi.fn(), sendCommand: vi.fn() };
@@ -178,6 +179,26 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.consoleRevision).toBe(105);
     expect(t.generate).toHaveBeenCalledOnce();
     expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last draft when the session is no longer authenticated and starts no additional generation', async () => {
+    const t = await mount();
+    await t.complete(t.click());
+    t.data.auth.accessToken = '';
+    t.page.prompt = '保留我的输入';
+    t.click();
+    expect(t.page.error).toContain('登录');
+    expect(t.page.generated).toBe(true);
+    expect(t.page.prompt).toBe('保留我的输入');
+    expect(t.generate).toHaveBeenCalledOnce();
+  });
+
+  it('allows an authenticated member with console editing permission to generate a component draft', async () => {
+    const t = await mount();
+    Object.assign(t.page.device!.config, { isShared: true, canEditConsole: true });
+    await t.complete(t.click());
+    expect(t.page.generated).toBe(true);
+    expect(t.generate).toHaveBeenCalledOnce();
   });
 
   it('shows a brief network notice and never displays diagnostic details from a workflow warning', async () => {

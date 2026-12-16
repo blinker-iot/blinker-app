@@ -391,6 +391,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     if (!this.generationActive || this.selected !== 'ai' || !this.device || !this.canEdit) return;
     if (this.generating || this.saving) return;
+    if (this.device.config.isPreview) { this.error = '体验设备可预览布局，请登录并选择自己的设备后使用 AI 生成。'; return; }
+    if (!this.data.auth?.accessToken) { this.error = '请先登录后使用 AI 生成。'; return; }
 
     if (!this.sourceTiles.length) {
       this.error = this.missingCapabilityMessage;
@@ -402,7 +404,6 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     if (!prompt || prompt.length > 1200) return;
     if (this.sourceTiles.length > 64) { this.error = 'AI 生成最多支持 64 个组件，请使用自动适配或经典编辑器。'; return; }
-    if (this.device?.config.isPreview) { this.error = '体验设备可预览布局；请登录并选择自己的设备后使用 AI 生成。'; return; }
 
     const epoch = ++this.epoch;
     const owner = this.generationOwner;
