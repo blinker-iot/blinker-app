@@ -23,7 +23,13 @@ import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
+export interface LoginGuard {
+  readonly isCurrent: () => boolean;
+  readonly onPersistenceError: () => void;
+}
+
 interface LoginAttempt {
+  readonly guard?: LoginGuard;
   readonly sequence: number;
   readonly epoch: number;
   readonly scope: AuthSessionScope;
@@ -181,8 +187,8 @@ export class AuthService {
     return this.emailCodeRequest;
   }
 
-  async loginWithEmailCode(email: string, code: string): Promise<boolean> {
-    const attempt = this.beginLogin();
+  async loginWithEmailCode(email: string, code: string, guard?: LoginGuard): Promise<boolean> {
+    const attempt = this.beginLogin(guard);
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<AuthTokenResponseData>>(
@@ -227,8 +233,8 @@ export class AuthService {
     }
   }
 
-  async loginWithWechat(): Promise<boolean> {
-    const attempt = this.beginLogin();
+  async loginWithWechat(guard?: LoginGuard): Promise<boolean> {
+    const attempt = this.beginLogin(guard);
     const platform = Capacitor.getPlatform();
     if (
       !Capacitor.isNativePlatform() ||
@@ -423,30 +429,42 @@ export class AuthService {
     };
   }
 
-  private beginLogin(): LoginAttempt {
+  private beginLogin(guard?: LoginGuard): LoginAttempt {
     return {
+      guard,
       sequence: ++this.loginSequence,
       epoch: this.dataService.sessionEpoch,
       scope: captureAuthSessionScope(),
     };
   }
 
-  private isLoginAttemptCurrent(attempt: LoginAttempt): boolean {
+  private ownsLogin(attempt: LoginAttempt): boolean {
     return this.loginSequence === attempt.sequence
-      && this.dataService.sessionEpoch === attempt.epoch
-      && isAuthSessionScopeCurrent(attempt.scope);
+      && isAuthSessionScopeCurrent(attempt.scope)
+      && (!attempt.guard || attempt.guard.isCurrent());
+  }
+
+  private isLoginAttemptCurrent(attempt: LoginAttempt): boolean {
+    return this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch;
   }
 
   private async storeLoginAuth(auth: AuthData, attempt: LoginAttempt): Promise<boolean> {
     if (!this.isLoginAttemptCurrent(attempt)) return false;
-    bindAuthSessionScope(auth, attempt.scope, () => this.loginSequence === attempt.sequence);
-    return await this.dataService.setAuthData(auth) && this.isLoginCommitCurrent(attempt);
+    bindAuthSessionScope(auth, attempt.scope, () => this.ownsLogin(attempt));
+    try {
+      return await this.dataService.setAuthData(auth) && this.isLoginCommitCurrent(attempt);
+    } catch (error) {
+      // A failed write rolls back the account but still consumes its epoch.
+      if (this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch + 1) {
+        attempt.guard?.onPersistenceError();
+      }
+      throw error;
+    }
   }
 
   private isLoginCommitCurrent(attempt: LoginAttempt): boolean {
-    return this.loginSequence === attempt.sequence
-      && this.dataService.sessionEpoch === attempt.epoch + 1
-      && isAuthSessionScopeCurrent(attempt.scope) && this.isLogin();
+    return this.ownsLogin(attempt)
+      && this.dataService.sessionEpoch === attempt.epoch + 1 && this.isLogin();
   }
 
   private async storeLegacyAuth(response: BlinkerResponse, attempt: LoginAttempt): Promise<boolean> {

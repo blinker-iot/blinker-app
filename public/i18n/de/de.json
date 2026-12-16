@@ -23,6 +23,8 @@
     "SEND_CODE": "Code senden",
     "SESSION_ENDED": "Deine Sitzung ist abgelaufen. Melde dich erneut an.",
     "RETRY_SESSION": "Sitzung konnte nicht geladen werden. Tippe zum Wiederholen.",
+    "SESSION_SAVE_FAILED": "Anmeldung konnte nicht gespeichert werden. Entsperre dein Gerät und melde dich erneut an.",
+    "SESSION_RESTORE_FAILED": "Gespeicherte Anmeldung konnte nicht gelesen werden. Entsperre dein Gerät und versuche es erneut.",
     "EMAIL_LOGIN_FAILED": "Anmeldung fehlgeschlagen. Prüfe deine Verbindung, E-Mail-Adresse und den Bestätigungscode und versuche es erneut.",
     "LOGIN_TIP": "Für eine nicht registrierte E-Mail-Adresse wird automatisch ein Konto erstellt",
     "LOGIN_AGREEMENT_PREFIX": "Mit der Anmeldung akzeptieren Sie:",

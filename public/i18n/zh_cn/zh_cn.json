@@ -23,6 +23,8 @@
     "SEND_CODE": "发送验证码",
     "SESSION_ENDED": "登录状态已失效，请重新登录。",
     "RETRY_SESSION": "暂时无法读取登录信息，点此重试",
+    "SESSION_SAVE_FAILED": "手机未能保存登录信息，请解锁手机后重新登录。",
+    "SESSION_RESTORE_FAILED": "暂时无法读取登录信息，请解锁手机后重试。",
     "EMAIL_LOGIN_FAILED": "登录未成功，请检查网络、邮箱和验证码后重试。",
     "LOGIN_TIP": "使用未注册的邮箱将自动创建账号",
     "LOGIN_AGREEMENT_PREFIX": "登录即表示同意",

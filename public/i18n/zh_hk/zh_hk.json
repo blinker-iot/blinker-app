@@ -23,6 +23,8 @@
     "SEND_CODE": "發送驗證碼",
     "SESSION_ENDED": "登入狀態已失效，請重新登入。",
     "RETRY_SESSION": "暫時無法讀取登入資料，點此重試",
+    "SESSION_SAVE_FAILED": "手機未能儲存登入資料，請解鎖手機後重新登入。",
+    "SESSION_RESTORE_FAILED": "暫時無法讀取登入資料，請解鎖手機後重試。",
     "EMAIL_LOGIN_FAILED": "登入未成功，請檢查網絡、電郵地址和驗證碼後再試。",
     "LOGIN_TIP": "使用未註冊的電子郵箱將自動建立帳號",
     "LOGIN_AGREEMENT_PREFIX": "登入即表示同意",

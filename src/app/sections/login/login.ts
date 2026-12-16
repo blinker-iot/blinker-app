@@ -25,7 +25,8 @@ import {
 } from '@ionic/angular/standalone';
 
 import { UserService } from 'src/app/core/services/user.service';
-import { AuthService } from 'src/app/core/services/auth.service';
+import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
+import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { CONFIG } from 'src/app/configs/app.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -72,7 +73,8 @@ export class LoginPage implements OnDestroy {
   private loadingRequest?: LoginRequest;
   get socialPending(): boolean { return !!this.loginRequest; }
   socialMessage = '';
-  loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED' = '';
+  loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED'
+    | 'ACCOUNT.SESSION_SAVE_FAILED' | 'ACCOUNT.SESSION_RESTORE_FAILED' = '';
   showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
   PRIVACY_POLICY = CONFIG.PRIVACY_POLICY;
@@ -98,15 +100,19 @@ export class LoginPage implements OnDestroy {
   ionViewWillEnter(): void {
     if (this.destroyed) return;
     if (!this.pageVisible) {
-      this.loginStatus = this.dataService.takeSessionExpiryNotice() ? 'ACCOUNT.SESSION_ENDED' : '';
-      if (this.loginStatus) {
-        this.email = '';
-        this.code = '';
-        this.socialMessage = '';
-      }
+      this.loginStatus = '';
+      this.showExpiryIfNeeded();
     }
     this.pageVisible = true;
     this.syncCountdown();
+  }
+
+  private showExpiryIfNeeded(): void {
+    if (!this.dataService.takeSessionExpiryNotice()) return;
+    this.loginStatus = 'ACCOUNT.SESSION_ENDED';
+    this.email = '';
+    this.code = '';
+    this.socialMessage = '';
   }
 
   ionViewWillLeave(): void {
@@ -302,9 +308,14 @@ export class LoginPage implements OnDestroy {
     this.cancelPendingLogin();
     this.loginStatus = '';
     const request: LoginRequest = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };
-    // AuthService commits exactly one new epoch. A cached Ionic page may
-    // become visible again while a previous provider or profile read settles.
-    const current = (committed = false) => this.loginRequest === request && this.canPresent
+    // Backgrounding leaves this attempt in charge of its storage work. Leaving
+    // the route, changing region or starting a new attempt revokes that right.
+    const scope = captureAuthSessionScope();
+    const owns = () => this.loginRequest === request && this.pageVisible && !this.destroyed
+      && isAuthSessionScopeCurrent(scope);
+    let saveFailed = false;
+    const guard: LoginGuard = { isCurrent: owns, onPersistenceError: () => { saveFailed = true; } };
+    const current = (committed = false) => owns() && this.visibility.active.value
       && this.dataService.sessionEpoch === (committed ? request.epoch + 1 : request.epoch)
       && (!committed || this.authService.isLogin());
     this.socialMessage = '';
@@ -326,9 +337,9 @@ export class LoginPage implements OnDestroy {
       this.loadingRequest = request;
       await this.noticeService.showLoading('login');
       if (!current()) return;
-      const success = provider === 'restore' ? await this.dataService.retryAuthRestore(current)
-        : provider === 'wechat' ? await this.authService.loginWithWechat()
-        : await this.authService.loginWithEmailCode(this.email, this.code);
+      const success = provider === 'restore' ? await this.dataService.retryAuthRestore(owns)
+        : provider === 'wechat' ? await this.authService.loginWithWechat(guard)
+        : await this.authService.loginWithEmailCode(this.email, this.code, guard);
       if (!this.visibility.active.value) await this.waitForForeground(request);
       if (success) {
         if (!current(true)) return;
@@ -336,6 +347,10 @@ export class LoginPage implements OnDestroy {
         await this.dismissLogin(request);
         if (!this.visibility.active.value) await this.waitForForeground(request);
         if (current(true)) this.returnAfterLogin();
+      } else if (owns() && this.dataService.sessionEpoch === request.epoch + 1 && saveFailed) {
+        this.loginStatus = 'ACCOUNT.SESSION_SAVE_FAILED';
+      } else if (owns() && provider === 'restore' && this.canRestoreSession) {
+        this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
       } else if (current() && provider === 'email') {
         this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
       } else if (current() && provider === 'wechat') {
@@ -348,6 +363,10 @@ export class LoginPage implements OnDestroy {
       if (current() && provider === 'wechat') this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
     } finally {
       await this.dismissLogin(request);
+      // A rejected restored session may stay on /login without a new Ionic entry.
+      if (owns() && this.dataService.sessionEpoch === request.epoch + 2 && !this.authService.isLogin()) {
+        this.showExpiryIfNeeded();
+      }
       if (this.loginRequest === request) {
         this.loginRequest = undefined;
         if (!this.destroyed) this.cd.markForCheck();

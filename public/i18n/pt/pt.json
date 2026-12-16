@@ -23,6 +23,8 @@
     "SEND_CODE": "Enviar código",
     "SESSION_ENDED": "A sessão terminou. Entre novamente.",
     "RETRY_SESSION": "Não foi possível carregar a sessão. Toque para tentar novamente.",
+    "SESSION_SAVE_FAILED": "Não foi possível salvar a sessão. Desbloqueie o celular e entre novamente.",
+    "SESSION_RESTORE_FAILED": "Não foi possível ler a sessão salva. Desbloqueie o celular e tente novamente.",
     "EMAIL_LOGIN_FAILED": "Não foi possível entrar. Verifique a ligação, o e-mail e o código de verificação e tente novamente.",
     "LOGIN_TIP": "Será criada automaticamente uma conta para um e-mail não registado",
     "LOGIN_AGREEMENT_PREFIX": "Ao iniciar sessão, aceita:",

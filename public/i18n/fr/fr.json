@@ -23,6 +23,8 @@
     "SEND_CODE": "Envoyer le code",
     "SESSION_ENDED": "Votre session a pris fin. Reconnectez-vous.",
     "RETRY_SESSION": "Session indisponible. Appuyez pour réessayer.",
+    "SESSION_SAVE_FAILED": "Impossible d’enregistrer la session. Déverrouillez votre téléphone et reconnectez-vous.",
+    "SESSION_RESTORE_FAILED": "Impossible de lire la session enregistrée. Déverrouillez votre téléphone et réessayez.",
     "EMAIL_LOGIN_FAILED": "Connexion impossible. Vérifiez votre réseau, votre adresse e-mail et votre code de vérification, puis réessayez.",
     "LOGIN_TIP": "Un compte sera créé automatiquement pour une adresse e-mail non inscrite",
     "LOGIN_AGREEMENT_PREFIX": "En vous connectant, vous acceptez :",
