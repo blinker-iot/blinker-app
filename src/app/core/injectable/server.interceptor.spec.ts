@@ -1550,6 +1550,22 @@ describe('ServerInterceptor', () => {
     expect(navigateRoot).not.toHaveBeenCalled();
   });
 
+  it.each([404, 405, 413, 422, 429, 502])(
+    'keeps the account but never replays the write when refresh fails with HTTP %s', async status => {
+      const original = dataService.auth;
+      let received: unknown;
+      http.post(API.DEVICE_V2.LIST, { fixture: true }).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.DEVICE_V2.LIST).flush({}, { status: 401, statusText: 'Unauthorized' });
+      httpTesting.expectOne(API.AUTH.REFRESH).flush(
+        { errorCode: 'REQUEST_FAILED' }, { status, statusText: 'Request failed' });
+      await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+      expect(received).toMatchObject({ httpStatus: status, code: 'REQUEST_FAILED' });
+      expect(dataService.auth).toBe(original);
+      expect(navigateRoot).not.toHaveBeenCalled();
+      httpTesting.expectNone(API.DEVICE_V2.LIST);
+      httpTesting.expectNone(API.AUTH.REFRESH);
+    });
+
   it.each([401, 403])('clears the session when refresh credentials are rejected with HTTP %s', async status => {
     let received: unknown;
     http.get(API.AUTH.ME).subscribe({ error: (error) => (received = error) });

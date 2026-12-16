@@ -199,7 +199,7 @@ export class ServerInterceptor implements HttpInterceptor {
               const joinedCurrentSession = joinedRefresh && prepared.method === 'GET' &&
                 this.dataService.sessionEpoch === requestEpoch &&
                 prepared.headers.get('x-region') === getServiceRegion();
-              if ((matchesCurrent || joinedCurrentSession) && this.isTransientRefreshFailure(normalized)) {
+              if ((matchesCurrent || joinedCurrentSession) && !this.isRefreshRejection(normalized)) {
                 authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
                 return throwError(() => normalized);
               }
@@ -524,9 +524,10 @@ export class ServerInterceptor implements HttpInterceptor {
       this.refreshSource.refreshToken === tokens.refreshToken;
   }
 
-  private isTransientRefreshFailure(error: GatewayHttpError): boolean {
-    return [0, 408, 425, 429].includes(error.httpStatus) ||
-      (error.httpStatus >= 500 && error.httpStatus <= 599);
+  private isRefreshRejection(error: GatewayHttpError): boolean {
+    // Routing, parsing and request errors cannot establish revocation. Fail
+    // this operation without replay. An incomplete pair is already a 401.
+    return error.httpStatus === 401 || error.httpStatus === 403;
   }
 
   private expireSessionAndThrow(
