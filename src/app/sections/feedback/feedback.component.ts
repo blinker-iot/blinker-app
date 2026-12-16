@@ -18,6 +18,8 @@ import {
 } from '@ionic/angular/standalone';
 import { TranslatePipe } from '@ngx-translate/core';
 import { FeedbackService } from './feedback.service';
+import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
+import { recordFeedbackAction, collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot, type FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -34,6 +36,11 @@ interface FeedbackDraft {
   title: string;
   content: string;
   email: string;
+  includeDiagnostics?: boolean;
+  diagnosticsSnapshot?: FeedbackDiagnosticSnapshot | null;
+  submissionRecorded?: boolean;
+  submissionStatus?: 'complete' | 'partial';
+  diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
 }
 
 @Component({
@@ -91,6 +98,17 @@ export class FeedbackPage implements OnInit, OnDestroy {
   title = '';
   content = '';
   email = '';
+  includeDiagnostics = true;
+  diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
+  diagnosticsPreview = '';
+  diagnosticsLoading = false;
+  diagnosticsNotice = '';
+  submittedDiagnosticsPreview = '';
+  submissionRecorded = false;
+  submissionStatus?: 'complete' | 'partial';
+  diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
+  private diagnosticsCollection?: Promise<void>;
+  private destroyed = false;
   isSubmitting = false;
   isDone = false;
   errorMessage = '';
@@ -109,10 +127,13 @@ export class FeedbackPage implements OnInit, OnDestroy {
   ) {}
 
   ngOnInit() {
+    this.recordAction('FEEDBACK_OPENED');
     this.loadDraft();
+    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.submissionRecorded) void this.refreshDiagnostics();
   }
 
   ngOnDestroy(): void {
+    this.destroyed = true;
     if (!this.isDone) {
       this.saveDraft();
     }
@@ -131,6 +152,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   async submit(): Promise<void> {
+    if (this.isSubmitting || this.submissionRecorded) return;
     const title = this.title.trim();
     const content = this.content.trim();
     const email = this.email.trim();
@@ -159,26 +181,100 @@ export class FeedbackPage implements OnInit, OnDestroy {
       const selectedType = this.feedbackTypes.find(
         (type) => type.value === this.feedbackType
       );
+      if (this.includeDiagnostics && this.diagnosticsCollection) await this.diagnosticsCollection;
+      if (this.destroyed) return;
+      const snapshot = this.includeDiagnostics ? this.diagnosticsSnapshot : null;
+      this.submittedDiagnosticsPreview = snapshot ? this.diagnosticsPreview : '';
+      this.recordAction('FEEDBACK_SUBMIT_STARTED');
       const result = await this.feedbackService.newFeedback({
         title,
         content,
         label: selectedType?.gatewayLabel ?? 'other',
         email: email || undefined,
-      });
+      }, { diagnosticsSnapshot: snapshot });
 
+      if (this.destroyed) return;
       if (!result) {
         this.errorMessage = '提交失败，请稍后重试';
         return;
       }
 
+      this.recordAction(result.status === 'partial' ? 'FEEDBACK_SUBMIT_PARTIAL' : 'FEEDBACK_SUBMIT_COMPLETE');
+      this.submissionRecorded = true;
+      this.submissionStatus = result.status;
+      this.diagnosticsReceipt = result.diagnosticsStatus ?? (snapshot ? 'UNCONFIRMED' : 'NOT_INCLUDED');
+      this.diagnosticsNotice = this.includeDiagnostics
+        ? result.diagnosticsStatus === 'CONFIRMED' ? '本次诊断日志已确认接收。' : '本次诊断日志未确认接收，原快照已保留。'
+        : '本次未附带诊断日志。';
+      const diagnosticsUnconfirmed = this.includeDiagnostics && (!snapshot || result.diagnosticsStatus !== 'CONFIRMED');
+      if (result.status === 'partial' || diagnosticsUnconfirmed) {
+        this.errorMessage = result.status === 'partial'
+          ? result.diagnosticsStatus === 'CONFIRMED'
+            ? '反馈和诊断日志已保存，后续处理尚未完成。草稿已保留，请勿重复提交。'
+            : '反馈已保存，后续处理尚未完成，诊断日志未确认接收。草稿已保留，请勿重复提交。'
+          : '反馈已保存，诊断日志尚未确认接收。草稿与本次日志已保留，请勿重复提交。';
+        this.saveDraft();
+        return;
+      }
       this.isDone = true;
       this.clearDraft();
     } catch (error) {
+      this.recordAction('FEEDBACK_SUBMIT_FAILED');
       console.warn('提交反馈失败:', error);
       this.errorMessage = '网络连接异常，请稍后重试';
     } finally {
       this.isSubmitting = false;
     }
+  }
+
+  onDiagnosticsChange(): void {
+    if (this.isSubmitting || this.submissionRecorded) return;
+    this.saveDraft();
+    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.diagnosticsCollection) void this.refreshDiagnostics();
+  }
+
+  refreshDiagnostics(): Promise<void> {
+    if (this.destroyed || this.isSubmitting || this.submissionRecorded || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
+    this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
+    this.diagnosticsLoading = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const operation = (async () => {
+      try {
+        const snapshot = await Promise.race([
+          Promise.resolve().then(() => collectFeedbackDiagnosticSnapshot()),
+          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+        ]);
+        if (this.destroyed) return;
+        if (!snapshot) { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
+        const owned = validateFeedbackDiagnosticSnapshot(snapshot);
+        const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
+        const preview = renderFeedbackDiagnosticSnapshot(owned);
+        freeze(owned);
+        this.diagnosticsSnapshot = owned;
+        this.diagnosticsPreview = preview;
+        this.diagnosticsNotice = '以下为本次将发送的脱敏日志；新错误不会自动加入。';
+        this.saveDraft();
+      } catch {
+        if (!this.destroyed) { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; }
+      } finally { clearTimeout(timer); this.diagnosticsCollection = undefined; if (!this.destroyed) this.diagnosticsLoading = false; }
+    })();
+    this.diagnosticsCollection = operation;
+    return operation;
+  }
+
+  private recordAction(code: Parameters<typeof recordFeedbackAction>[0]): void {
+    try { recordFeedbackAction(code); } catch { /* Logging cannot prevent feedback. */ }
+  }
+
+  writeNewFeedback(): void {
+    if (this.isSubmitting || !this.submissionRecorded) return;
+    this.clearDraft();
+    this.title = ''; this.content = ''; this.email = ''; this.feedbackType = 'device';
+    this.submissionRecorded = false; this.submissionStatus = undefined; this.diagnosticsReceipt = undefined;
+    this.errorMessage = ''; this.isDone = false; this.includeDiagnostics = true;
+    this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.submittedDiagnosticsPreview = ''; this.diagnosticsNotice = '';
+    this.saveDraft();
+    void this.refreshDiagnostics();
   }
 
   returnToProfile(): void {
@@ -204,6 +300,25 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.title = typeof draft.title === 'string' ? draft.title : '';
       this.content = typeof draft.content === 'string' ? draft.content : '';
       this.email = typeof draft.email === 'string' ? draft.email : '';
+      this.includeDiagnostics = draft.includeDiagnostics !== false;
+      this.submissionRecorded = draft.submissionRecorded === true;
+      if (this.submissionRecorded) {
+        this.submissionStatus = draft.submissionStatus === 'partial' ? 'partial' : 'complete';
+        this.diagnosticsReceipt = ['CONFIRMED','UNCONFIRMED','NOT_INCLUDED'].includes(draft.diagnosticsReceipt ?? '') ? draft.diagnosticsReceipt : 'UNCONFIRMED';
+        this.errorMessage = this.diagnosticsReceipt === 'CONFIRMED' ? '反馈和诊断日志已保存，后续处理尚未完成。请勿重复提交。' : '反馈已保存，诊断日志未确认接收。请勿重复提交。';
+      }
+      if (draft.diagnosticsSnapshot) {
+        try {
+          const validated = validateFeedbackDiagnosticSnapshot(draft.diagnosticsSnapshot);
+          this.diagnosticsPreview = renderFeedbackDiagnosticSnapshot(validated);
+          const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
+          freeze(validated);
+          this.diagnosticsSnapshot = validated;
+          this.diagnosticsNotice = this.submissionRecorded
+            ? this.diagnosticsReceipt === 'CONFIRMED' ? '本次诊断日志已确认接收。' : '本次诊断日志未确认接收，原快照已保留。'
+            : '保留的本次脱敏日志；如需更换，请明确刷新。';
+        } catch { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; }
+      }
     } catch (error) {
       console.warn('加载反馈草稿失败:', error);
     }
@@ -216,6 +331,11 @@ export class FeedbackPage implements OnInit, OnDestroy {
         title: this.title,
         content: this.content,
         email: this.email,
+        includeDiagnostics: this.includeDiagnostics,
+        diagnosticsSnapshot: this.diagnosticsSnapshot,
+        submissionRecorded: this.submissionRecorded,
+        submissionStatus: this.submissionStatus,
+        diagnosticsReceipt: this.diagnosticsReceipt,
       };
       localStorage.setItem(this.draftStorageKey, JSON.stringify(draft));
     } catch (error) {

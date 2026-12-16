@@ -1,5 +1,6 @@
 import {
   HTTP_INTERCEPTORS,
+  HttpBackend,
   HttpEventType,
   HttpHandler,
   HttpClient,
@@ -26,6 +27,8 @@ import { authDiagnostics } from './auth-diagnostics';
 import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
 import { HttpAutomationApi } from '../device-v2/automation/http';
 
+import { collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
+
 describe('ServerInterceptor', () => {
   let http: HttpClient;
   let httpTesting: HttpTestingController;
@@ -35,6 +38,10 @@ describe('ServerInterceptor', () => {
   const diagnostics = () => authDiagnostics.read().records.filter(row => row.id > diagnosticStart);
 
   beforeEach(() => {
+    // The standalone Vite runner does not emit Angular constructor metadata.
+    (ServerInterceptor as any).ctorParameters = () => [
+      { type: HttpBackend }, { type: NavController }, { type: DataService },
+    ];
     diagnosticStart = authDiagnostics.read().records.at(-1)?.id || 0;
     localStorage.clear();
     sessionStorage.clear();
@@ -65,6 +72,50 @@ describe('ServerInterceptor', () => {
   afterEach(() => {
     httpTesting.verify();
     vi.restoreAllMocks();
+  });
+
+  it('records the actual HTTP outcome without storing URL, credentials or response body', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/PRIVATE_DEVICE/tasks?token=PRIVATE_QUERY';
+    http.post(url, { secret: 'PRIVATE_BODY' }).subscribe();
+    httpTesting.expectOne(url).flush({ private: 'PRIVATE_RESPONSE' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    expect(snapshot.events.at(-1)).toMatchObject({ kind: 'http', endpoint: 'tasks', method: 'POST', status: 200, code: 'HTTP_RESPONSE' });
+    const text = renderFeedbackDiagnosticSnapshot(snapshot);
+    for (const secret of ['PRIVATE_', 'old-access', 'old-refresh', API.BASE_URL]) expect(text).not.toContain(secret);
+  });
+
+  it('records cancellation separately from a completed response', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/private-id/tasks';
+    const subscription = http.get(url).subscribe();
+    const request = httpTesting.expectOne(url);
+    subscription.unsubscribe();
+    expect(request.cancelled).toBe(true);
+    expect((await collectFeedbackDiagnosticSnapshot()).events.at(-1)).toMatchObject({ code: 'HTTP_CANCELLED', status: null });
+  });
+
+  it('records a single final event for an authorized request recovered through token rotation', async () => {
+    const before = (await collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
+    http.get(API.AUTH.ME).subscribe();
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({
+      data: { access_token: 'PRIVATE_ACCESS', refresh_token: 'PRIVATE_REFRESH' },
+    });
+    await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+    httpTesting.expectOne(API.AUTH.ME).flush({ account: 'PRIVATE_ACCOUNT' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    const observed = snapshot.events.filter(row => row.sequence > before && row.kind === 'http');
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({ code: 'HTTP_RESPONSE', status: 200, method: 'GET' });
+    expect(renderFeedbackDiagnosticSnapshot(snapshot)).not.toContain('PRIVATE_');
+  });
+
+  it('keeps the HTTP status after Gateway error normalization', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/private-id/tasks';
+    http.get(url).subscribe({ error: () => {} });
+    httpTesting.expectOne(url).flush({ errorCode: 'TASK_UNAVAILABLE', message: 'PRIVATE_ERROR' }, { status: 503, statusText: 'Unavailable' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    expect(snapshot.events.at(-1)).toMatchObject({ code: 'HTTP_ERROR', status: 503 });
+    expect(renderFeedbackDiagnosticSnapshot(snapshot)).not.toContain('PRIVATE_ERROR');
   });
 
   describe('bound authority and region fences', () => {

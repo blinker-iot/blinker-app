@@ -9,13 +9,14 @@ const require=createRequire(import.meta.url);
 const {normalizeFeedback}=require('../../aily-blinker-services/services/gateway/src/feedback-client.js');
 function fixture({fail=false,hang=false}={}) {
  const listeners={},sent=[];const cache={};
- const context=vm.createContext({setTimeout,clearTimeout,navigator:{userAgent:'Android 14 secret-token password location=123.456'},
+ const context=vm.createContext({setTimeout,clearTimeout,URL,navigator:{userAgent:'Android 14 secret-token password location=123.456'},
  window:{addEventListener:(name,fn)=>listeners[name]=fn}});
  function load(file){if(cache[file])return cache[file];const module={exports:{}};
  const source=fs.readFileSync(file,'utf8');const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022,experimentalDecorators:true}}).outputText;
  const require=name=>name==='@capacitor/app'?{App:{getInfo:()=>hang?new Promise(()=>{}):fail?Promise.reject(Error('secret')):Promise.resolve({version:'3.2.1-lab',id:'secret'})}}:
  name==='@capacitor/core'?{Capacitor:{isNativePlatform:()=>true}}:name==='@angular/core'?{Injectable:()=>x=>x}:
  name==='rxjs'?rx:name==='./feedback-diagnostics'?load('src/app/sections/feedback/feedback-diagnostics.ts'):
+ name==='./feedback-diagnostics-contract.js'?load('src/app/sections/feedback/feedback-diagnostics-contract.js'):
  name.endsWith('api.config')?{API:{FEEDBACK:{SUBMIT:'/feedback/submit'}}}:{GatewayHttpError:class{},HttpErrorResponse:class{}};
  vm.runInContext('(function(require,module,exports){'+code+'})',context)(require,module,module.exports);return cache[file]=module.exports;}
  const diag=load('src/app/sections/feedback/feedback-diagnostics.ts');const {FeedbackService}=load('src/app/sections/feedback/feedback.service.ts');

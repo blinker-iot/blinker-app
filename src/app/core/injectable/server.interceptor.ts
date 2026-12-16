@@ -8,6 +8,7 @@ import {
   HttpHandler,
   HttpInterceptor,
   HttpRequest,
+  HttpResponse,
 } from '@angular/common/http';
 import { NavController } from '@ionic/angular/standalone';
 import {
@@ -38,7 +39,7 @@ import {
 import { DataService } from '../services/data.service';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../services/auth-session-scope';
 import { authDiagnostics } from './auth-diagnostics';
-import { recordFeedbackFailure } from '../../sections/feedback/feedback-diagnostics';
+import { recordFeedbackFailure, recordFeedbackHttpEvent } from '../../sections/feedback/feedback-diagnostics';
 
 type AuthSessionBinding = NonNullable<ReturnType<typeof getAuthSessionBinding>>;
 const REQUEST_RETRIED = new HttpContextToken<boolean>(() => false);
@@ -118,6 +119,32 @@ export class ServerInterceptor implements HttpInterceptor {
   }
 
   intercept(
+    request: HttpRequest<unknown>,
+    next: HttpHandler,
+  ): Observable<HttpEvent<unknown>> {
+    // Keep admission and session capture synchronous; do not move them into defer.
+    const source = this.interceptOwned(request, next);
+    return defer(() => {
+      const started = performance.now();
+      let status: number | null = null;
+      let outcome: 'response' | 'error' | 'cancelled' = 'cancelled';
+      return source.pipe(
+        tap({
+          next: result => { if (result instanceof HttpResponse) { status = result.status; outcome = 'response'; } },
+          error: error => {
+            outcome = 'error';
+            try {
+              status = error instanceof GatewayHttpError ? error.httpStatus : typeof error?.status === 'number' ? error.status : null;
+            } catch { status = null; }
+          },
+        }),
+        finalize(() => recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
+          durationMs: performance.now() - started, outcome })),
+      );
+    });
+  }
+
+  private interceptOwned(
     request: HttpRequest<unknown>,
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
