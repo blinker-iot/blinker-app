@@ -26,6 +26,7 @@ import {
 import { placeWidget } from '../../../core/device-v2/panel-document';
 import type { UiTheme } from '../../../core/device-v2/ui-theme';
 import { BlinkerDevice } from '../../../core/model/device.model';
+import { AuthSessionScope, captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceService } from '../../../core/services/device.service';
 import { cloudConsole, consoleLayout, consoleWriteConflict, DeviceConsole, DeviceConsoleService, installConsole } from '../../../core/services/device-console.service';
@@ -33,6 +34,13 @@ import { DeviceV2PageLayoutRecord, DeviceV2PageLayoutService } from '../../../co
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageLayoutPanelComponent, PanelCard } from '../../../device/v2/panel/page-layout-panel';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
+
+interface AliasSession {
+  device: BlinkerDevice;
+  account: DeviceV2AccountContext;
+  scope: AuthSessionScope;
+  manifest: string;
+}
 
 @Component({
   selector: 'app-device-components',
@@ -59,53 +67,117 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   aliases?: DeviceDisplayMetadata;
   aliasBusy = false;
   aliasError = '';
+  aliasSaved = false;
   private aliasGeneration = 0;
+  private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
+  private pageActive = true;
+
   get canEditAliases(): boolean {
-    return this.writable && !!this.device && !this.device.config.isShared
-      && !this.device.config.disabled && !this.device.config.isPreview;
+    return this.pageActive && !this.destroyed && !this.loading && this.writable && !!this.snapshot?.manifestFingerprint
+      && !!this.device && this.data.getDevice(this.id) === this.device && this.device.config.mode === 'bbp2'
+      && !this.device.config.isShared && !this.device.config.disabled && !this.device.config.isPreview;
   }
+
+  private aliasCurrent(session: AliasSession): boolean {
+    if (!this.canEditAliases || this.device !== session.device
+      || this.snapshot?.manifestFingerprint !== session.manifest) return false;
+    try {
+      assertDeviceV2AccountContext(this.data, session.account);
+      return isAuthSessionScopeCurrent(session.scope);
+    } catch { return false; }
+  }
+
+  private resetAliases(): void {
+    ++this.aliasGeneration;
+    this.aliasBusy = false;
+    this.aliasSaved = false;
+    this.aliasError = '';
+    this.aliases = undefined;
+    this.aliasEditor = undefined;
+  }
+
+  cancelAliases(): void {
+    if (!this.aliasBusy) this.resetAliases();
+  }
+
+  // The stored list is sparse. An old field may reuse the same key as a new
+  // one with a different type. Preserve it until the user explicitly renames
+  // the replacement, but never project its title or boolean labels onto it.
+  private installAliases(session: AliasSession, original: DeviceDisplayMetadata): void {
+    if (original.logicalDeviceId !== this.id || (session.device.displayMetadata?.revision ?? -1) > original.revision) {
+      throw new Error('stale-display-metadata');
+    }
+    this.data.updateDeviceV2DisplayMetadata(original);
+    if (!this.aliasCurrent(session)) return;
+    const draft = structuredClone(original);
+    const rows = new Map(draft.capabilities.map(row => [row.key, row]));
+    for (const { key, manifestKind: kind, manifestType: type } of this.snapshot!.endpoints) {
+      if (kind === undefined || type === undefined) continue;
+      const old = rows.get(key);
+      if (old?.kind !== kind || old.type !== type) rows.set(key, { key, kind, type });
+    }
+    draft.capabilities = [...rows.values()];
+    this.aliasEditor = { session, original };
+    this.aliases = draft;
+  }
+
   async loadAliases(): Promise<void> {
     if (!this.canEditAliases || this.aliasBusy) return;
+    if (this.aliasEditor && !this.aliasCurrent(this.aliasEditor.session)) this.resetAliases();
     const generation = ++this.aliasGeneration;
-    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-    this.aliasBusy = true; this.aliasError = '';
+    this.aliasBusy = true;
+    this.aliasSaved = false;
+    this.aliasError = '';
     try {
+      const session = { device: this.device!, manifest: this.snapshot!.manifestFingerprint!,
+        account: captureDeviceV2AccountContext(this.data, API.BASE_URL), scope: captureAuthSessionScope() };
       const result = await this.management.getDisplayMetadataV2(this.id);
-      assertDeviceV2AccountContext(this.data, context);
-      if (generation !== this.aliasGeneration || !this.canEditAliases || this.destroyed) return;
-      this.aliases = structuredClone(result);
-      for (const endpoint of this.snapshot?.endpoints ?? []) {
-        if (endpoint.manifestKind === undefined || endpoint.manifestType === undefined) continue;
-        if (!this.aliases.capabilities.some(row => row.key === endpoint.key)) {
-          this.aliases.capabilities.push({ key: endpoint.key, kind: endpoint.manifestKind, type: endpoint.manifestType });
+      if (generation !== this.aliasGeneration) return;
+      if (!this.aliasCurrent(session)) return this.resetAliases();
+      this.installAliases(session, result);
+    } catch {
+      if (generation === this.aliasGeneration) this.aliasError = '功能名称读取失败或已更新，请重新读取。';
+    } finally {
+      if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
+    }
+  }
+
+  async saveAliases(): Promise<void> {
+    if (this.aliasBusy || this.aliasSaved || !this.aliases || !this.aliasEditor) return;
+    const { session, original } = this.aliasEditor;
+    if (!this.aliasCurrent(session)) return this.resetAliases();
+    const generation = ++this.aliasGeneration;
+    this.aliasBusy = true;
+    this.aliasError = '';
+    try {
+      if ((session.device.displayMetadata?.revision ?? -1) > original.revision) throw new Error('stale-display-metadata');
+      const rows = new Map(original.capabilities.map(row => [row.key, row]));
+      for (const { key, kind, type, displayName } of this.aliases.capabilities) {
+        const old = rows.get(key);
+        const compatible = old?.kind === kind && old.type === type;
+        if (displayName?.trim()) {
+          rows.set(key, { ...(compatible ? old : { key, kind, type }), displayName: displayText(displayName, true) });
+        } else if (compatible) {
+          const row = { ...old };
+          delete row.displayName;
+          if (row.trueLabel || row.falseLabel) rows.set(key, row);
+          else rows.delete(key);
         }
       }
-    } catch { if (generation === this.aliasGeneration) this.aliasError = '功能名称读取失败，请重试。'; }
-    finally { this.aliasBusy = false; this.cd.markForCheck(); }
+      const saved = await this.management.saveDisplayMetadataV2({ ...original, capabilities: [...rows.values()] });
+      if (generation !== this.aliasGeneration) return;
+      if (!this.aliasCurrent(session)) return this.resetAliases();
+      this.installAliases(session, saved);
+      this.aliasSaved = this.aliasEditor?.original === saved;
+    } catch {
+      if (generation !== this.aliasGeneration) return;
+      if (!this.aliasCurrent(session)) return this.resetAliases();
+      this.aliasError = '功能名称保存失败或版本已变化，请重新读取后核对。';
+    } finally {
+      if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
+    }
   }
-  async saveAliases(): Promise<void> {
-    if (!this.canEditAliases || this.aliasBusy || !this.aliases) return;
-    const generation = this.aliasGeneration;
-    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-    this.aliasBusy = true; this.aliasError = '';
-    try {
-      const candidate = structuredClone(this.aliases);
-      candidate.capabilities = candidate.capabilities.map(row => {
-        const result = { ...row };
-        for (const key of ['displayName', 'trueLabel', 'falseLabel'] as const) {
-          if (row[key]?.trim()) result[key] = displayText(row[key], true);
-          else delete result[key];
-        }
-        return result;
-      });
-      const saved = await this.management.saveDisplayMetadataV2(candidate);
-      assertDeviceV2AccountContext(this.data, context);
-      if (generation !== this.aliasGeneration || !this.canEditAliases || this.destroyed) return;
-      this.data.updateDeviceV2DisplayMetadata(saved);
-      this.aliases = structuredClone(saved);
-    } catch { if (generation === this.aliasGeneration) this.aliasError = '功能名称保存失败或版本已变化，请重新读取后核对。'; }
-    finally { this.aliasBusy = false; this.cd.markForCheck(); }
-  }
+
   readonly id: string;
   device?: BlinkerDevice;
   snapshot?: DeviceUiSnapshot;
@@ -231,6 +303,25 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   ngOnInit(): void {
     this.subscriptions.add(this.data.deviceDataLoader.subscribe(loaded => {
       if (loaded && !this.device) void this.load();
+      else if (this.device) {
+        const current = this.data.getDevice(this.id);
+        // A catalog refresh replaces the wrapper but normally shares the
+        // owner's config and event stream. Rebind only that same device.
+        if (current && current !== this.device && current.config === this.device.config
+          && current.subject === this.device.subject) {
+          this.device = current;
+          if (this.aliasEditor) this.aliasEditor.session.device = current;
+        }
+        if (!loaded || !this.canEditAliases || (this.aliasEditor && !this.aliasCurrent(this.aliasEditor.session))) {
+          this.resetAliases();
+        }
+      }
+    }));
+    this.subscriptions.add(this.data.authDataChanged?.subscribe(() => {
+      if (this.aliasEditor && !this.aliasCurrent(this.aliasEditor.session)) {
+        this.resetAliases();
+        this.cd.markForCheck();
+      }
     }));
   }
 
@@ -253,10 +344,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       if (!this.connection) {
         this.stateSubscription?.unsubscribe();
         this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
+          const changed = this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint;
           this.snapshot = snapshot;
+          if (changed || !this.writable) this.resetAliases();
           if (snapshot.accessInvalidated) {
-            this.aliasGeneration++;
-            this.aliases = undefined;
             this.editing = undefined;
             this.layout = undefined;
             this.configReady = false;
@@ -525,16 +616,20 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   ionViewWillEnter(): void {
+    this.pageActive = true;
     if (this.device && !this.loading) void this.load();
   }
 
   ionViewDidLeave(): void {
+    this.pageActive = false;
+    this.resetAliases();
     this.connection?.close();
     this.connection = undefined;
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.resetAliases();
     this.releaseEditorViewport?.();
     this.subscriptions.unsubscribe();
     this.stateSubscription?.unsubscribe();

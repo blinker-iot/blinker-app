@@ -35,12 +35,12 @@ main {
   gap: 8px;
   .hint { min-width: 0; line-height: 1.4; }
 }
-.edit-names, .save-names {
+.edit-names, .cancel-names, .save-names {
   @include settings.button;
   font-size: 0.875rem;
   padding: 8px 12px;
 }
-.edit-names { flex: 0 0 auto; max-width: 56%; }
+.edit-names, .cancel-names { flex: 0 0 auto; max-width: 56%; }
 .save-names { width: 100%; }
 .names > p { margin-top: 8px; }
 .alias {

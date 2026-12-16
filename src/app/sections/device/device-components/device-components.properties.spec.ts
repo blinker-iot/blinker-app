@@ -75,8 +75,14 @@ describe('UI4 existing component settings persistence boundary', () => {
     const candidate = { logicalDeviceId: 'test-device', revision: 3, name: '设备', capabilities: [{ key: 'temperature', kind: 0, type: 2, displayName: '室温' }] };
     const save = vi.fn().mockRejectedValue(new Error('conflict'));
     const update = vi.fn();
-    Object.assign(page, { management: { saveDisplayMetadataV2: save }, data: { auth: { uuid: 'test-account' }, sessionEpoch: 1, updateDeviceV2DisplayMetadata: update } });
-    page.aliases = structuredClone(candidate);
+    Object.assign(page, {
+      management: { getDisplayMetadataV2: async () => structuredClone(candidate), saveDisplayMetadataV2: save },
+      data: { auth: { uuid: 'test-account' }, sessionEpoch: 1, getDevice: () => page.device, updateDeviceV2DisplayMetadata: update },
+    });
+    page.loading = false;
+    page.snapshot!.manifestFingerprint = 'ab'.repeat(32);
+    await page.loadAliases();
+    update.mockClear();
     await page.saveAliases();
     expect(save).toHaveBeenCalledWith(candidate);
     expect(update).not.toHaveBeenCalled();

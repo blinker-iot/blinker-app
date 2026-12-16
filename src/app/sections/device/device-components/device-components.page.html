@@ -18,7 +18,7 @@
       @if (aliases) {
         <p class="hint">控制、自动化和定时共用功能名称。面板标题可在「改样式」中单独设置。</p>
       }
-      @if (aliasError) { <p class="error" role="alert">{{ aliasError }}</p> }
+      @if (aliasError && !aliases) { <p class="error" role="alert">{{ aliasError }}</p> }
     </section>
     @if (saving && !editing) {
       <p class="save-status" role="status">正在保存组件显示设置…</p>
@@ -51,7 +51,8 @@
             @if (row.alias; as alias) {
               <label class="alias">
                 <span>功能名称 · {{ alias.key }}</span>
-                <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName" placeholder="功能名称" />
+                <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName"
+                  (ngModelChange)="aliasSaved = false" placeholder="功能名称" />
               </label>
             }
           </div>
@@ -63,11 +64,18 @@
         @for (alias of otherAliases(componentRows); track alias.key) {
           <label class="alias other-alias">
             <span>功能名称 · {{ alias.key }}</span>
-            <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName" placeholder="功能名称" />
+            <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName"
+              (ngModelChange)="aliasSaved = false" placeholder="功能名称" />
           </label>
         }
-        <button type="button" class="save-names" [disabled]="!canEditAliases || aliasBusy"
-          (click)="saveAliases()">保存功能名称</button>
+        @if (aliasError) { <p class="error" role="alert">{{ aliasError }}</p> }
+        @if (aliasSaved) { <p class="hint" role="status">功能名称已保存。</p> }
+        <div class="name-actions">
+          <button type="button" class="cancel-names" [disabled]="aliasBusy"
+            (click)="cancelAliases()">{{ aliasSaved ? '完成' : '取消改名' }}</button>
+          <button type="button" class="save-names" [disabled]="!canEditAliases || aliasBusy || aliasSaved"
+            (click)="saveAliases()">保存功能名称</button>
+        </div>
       }
     }
   </main>
