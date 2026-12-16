@@ -31,7 +31,8 @@ class CardStub {}
 
 const deployment = environment.deployment;
 const id = 'device_11111111-1111-4111-8111-111111111111';
-async function render(initial: 'available' | 'pending' | 'unavailable' = 'available', shared = false) {
+type Availability = 'available' | 'pending' | 'connectable' | 'unavailable';
+async function render(initial: Availability = 'available', shared = false) {
   environment.deployment = localCapabilities;
   const device = {
     logicalDeviceId: id, id, deviceName: id, deviceType: 'wifi', state: 'active', cloudEnabled: true,
@@ -39,8 +40,12 @@ async function render(initial: 'available' | 'pending' | 'unavailable' = 'availa
     config: { customName: '测试灯', mode: 'bbp2', isShared: shared, disabled: false }, data: {}, storage: {},
   };
   const active = new BehaviorSubject(true);
-  const state = new BehaviorSubject<'available' | 'pending' | 'unavailable'>(initial);
+  const state = new BehaviorSubject<Availability>(initial);
   const watch = vi.fn(() => state.asObservable());
+  const connect = vi.fn().mockImplementation(async () => {
+    state.next('available');
+    return 'available';
+  });
   const request = vi.fn().mockResolvedValue('accepted'), query = vi.fn().mockResolvedValue('ready');
   const nav = vi.fn(), alert = vi.fn();
   const route = new BehaviorSubject(convertToParamMap({ id }));
@@ -53,7 +58,8 @@ async function render(initial: 'available' | 'pending' | 'unavailable' = 'availa
     { provide: ActivatedRoute, useValue: { paramMap: route } },
     { provide: DataService, useValue: data }, { provide: AppVisibilityService, useValue: { active } },
     { provide: DeviceV2BleService, useValue: {
-      watchProvisioningSwitch: watch, requestProvisioningSwitch: request, queryProvisioningSwitch: query,
+      watchProvisioningSwitch: watch, connectProvisioningSwitch: connect,
+      requestProvisioningSwitch: request, queryProvisioningSwitch: query,
     } },
     { provide: TASK_BLE_CARRIER_PROFILE, useValue: null },
     { provide: NavController, useValue: { navigateForward: nav } },
@@ -78,11 +84,96 @@ async function render(initial: 'available' | 'pending' | 'unavailable' = 'availa
   // once more with the measured insets. Drain both reads before tearing down.
   await fixture.whenStable();
   for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
-  return { device, active, state, data, watch, request, query, nav, alert, route, fixture, button, text, click, settle };
+  return { device, active, state, data, watch, connect, request, query, nav, alert, route, fixture, button, text, click, settle };
 }
 
 describe('authorized network mode in device settings', () => {
   afterEach(() => { TestBed.resetTestingModule(); environment.deployment = deployment; });
+
+  it('acquires Direct only on tap and holds it after negotiation until the settings page leaves', async () => {
+    const f = await render('connectable');
+    expect(f.connect).not.toHaveBeenCalled();
+    expect(f.button('切换到热点配网')).toBeUndefined();
+    const button = f.button('连接设备蓝牙')!;
+    button.click(); button.click(); await f.settle();
+    expect(f.connect).toHaveBeenCalledExactlyOnceWith(id, expect.any(AbortSignal));
+    const signal = f.connect.mock.calls[0][1] as AbortSignal;
+    expect(signal.aborted).toBe(false);
+    expect(f.button('连接设备蓝牙')).toBeUndefined();
+    f.click('切换到热点配网');
+    expect(f.button('确认切换')).toBeDefined();
+    expect(f.request).not.toHaveBeenCalled();
+    f.fixture.componentInstance.ionViewWillLeave();
+    expect(signal.aborted).toBe(true);
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
+  it.each(['unavailable', 'unsupported', 'throw'])('offers manual setup on %s without revealing internal details', async outcome => {
+    const f = await render('connectable');
+    if (outcome === 'throw') f.connect.mockRejectedValueOnce(Error('RAW_PRIVATE_FAILURE'));
+    else f.connect.mockResolvedValueOnce(outcome);
+    f.click('连接设备蓝牙'); await f.settle();
+    expect(f.connect.mock.calls[0][1].aborted).toBe(true);
+    expect(f.text()).not.toContain('RAW_PRIVATE_FAILURE');
+    expect(f.button('手动配网')?.disabled).toBe(false);
+    expect(f.text()).toContain(outcome === 'unsupported' ? '请使用手动配网' : '暂时无法连接');
+    expect(!!f.button('连接设备蓝牙')).toBe(outcome !== 'unsupported');
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
+  it('does not trust a late available promise when the owner already disconnected', async () => {
+    const f = await render('connectable');
+    f.connect.mockImplementationOnce(async () => {
+      f.state.next('available'); f.state.next('connectable');
+      return 'available';
+    });
+    f.click('连接设备蓝牙'); await f.settle();
+    expect(f.connect.mock.calls[0][1].aborted).toBe(true);
+    expect(f.button('切换到热点配网')).toBeUndefined();
+    expect(f.button('连接设备蓝牙')?.disabled).toBe(false);
+    expect(f.request).not.toHaveBeenCalled();
+  });
+
+  it.each(['background', 'account', 'key', 'route', 'revoked', 'destroy'])(
+    'retires the settings connection on %s and ignores late negotiation', async change => {
+      const f = await render('connectable');
+      let resolve!: (result: string) => void;
+      f.connect.mockImplementationOnce(() => new Promise<string>(done => resolve = done));
+      f.click('连接设备蓝牙');
+      const signal = f.connect.mock.calls[0][1] as AbortSignal;
+      expect(f.text()).toContain('正在连接');
+      if (change === 'background') f.active.next(false);
+      if (change === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+      if (change === 'key') { f.device.credentialVersion++; f.data.deviceDataLoader.next(true); }
+      if (change === 'route') f.route.next(convertToParamMap({ id: 'other' }));
+      if (change === 'revoked') { f.device.config.isShared = true; f.data.deviceDataLoader.next(true); }
+      if (change === 'destroy') f.fixture.destroy();
+      expect(signal.aborted).toBe(true);
+      resolve('available');
+      if (change !== 'destroy') {
+        await f.settle();
+        expect(f.button('切换到热点配网')).toBeUndefined();
+      }
+      expect(f.connect).toHaveBeenCalledOnce();
+      expect(f.query).not.toHaveBeenCalled();
+      expect(f.request).not.toHaveBeenCalled();
+    });
+
+  it('gives a concurrent pending receipt priority over connection or switch controls', async () => {
+    const f = await render('connectable');
+    f.connect.mockImplementationOnce(async () => {
+      f.state.next('pending');
+      return 'unavailable';
+    });
+    f.click('连接设备蓝牙'); await f.settle();
+    expect(f.button('连接设备蓝牙')).toBeUndefined();
+    expect(f.button('切换到热点配网')).toBeUndefined();
+    expect(f.button('核对上次结果')?.disabled).toBe(false);
+    expect(f.button('连接设备核对')?.disabled).toBe(false);
+    expect(f.query).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+  });
 
   it.each([['蓝牙', 'ble'], ['热点', 'softap']])('confirms %s explicitly, suppresses duplicates and checks only on tap', async (name, target) => {
     const f = await render();

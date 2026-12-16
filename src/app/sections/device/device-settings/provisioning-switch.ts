@@ -1,7 +1,9 @@
 import type { Subscription } from 'rxjs';
 import type { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 
-type Port = Pick<DeviceV2BleService, 'watchProvisioningSwitch' | 'requestProvisioningSwitch' | 'queryProvisioningSwitch'>;
+type Port = Pick<DeviceV2BleService, 'watchProvisioningSwitch' | 'connectProvisioningSwitch'
+  | 'requestProvisioningSwitch' | 'queryProvisioningSwitch'>;
+type Availability = 'available' | 'connectable' | 'pending' | 'unavailable';
 type Target = 'ble' | 'softap';
 type Outcome = Awaited<ReturnType<Port['requestProvisioningSwitch']>>;
 
@@ -18,9 +20,12 @@ const feedback: Record<Outcome, string> = {
 export class ProvisioningSwitch {
   private watcher?: Subscription;
   private operation?: AbortController;
+  private connection?: AbortController;
+  private connecting = false;
+  private unsupported = false;
   private openingVerification = false;
   private closed = false;
-  private availability: 'available' | 'pending' | 'unavailable' = 'unavailable';
+  private availability: Availability = 'unavailable';
   private unresolved = false;
   private outcome?: Outcome;
   private acknowledgedTarget?: Target;
@@ -47,12 +52,49 @@ export class ProvisioningSwitch {
   }
 
   get current(): boolean { return !this.closed && this.valid(); }
-  get busy(): boolean { return !!this.operation || this.openingVerification; }
+  get busy(): boolean { return this.connecting || !!this.operation || this.openingVerification; }
   get pending(): boolean { return this.unresolved; }
   get ready(): boolean { return this.outcome === 'ready'; }
   get readyTarget(): Target | undefined { return this.ready && this.current ? this.acknowledgedTarget : undefined; }
   get canSelect(): boolean {
-    return this.current && !this.busy && !this.pending && !this.ready && this.availability === 'available';
+    return this.current && !this.busy && !this.pending && !this.ready && !this.unsupported && this.availability === 'available';
+  }
+  get canConnect(): boolean {
+    return this.current && !this.busy && !this.pending && !this.ready && !this.unsupported && this.availability === 'connectable';
+  }
+  get showManualLabel(): boolean { return this.canSelect || this.canConnect || this.unsupported; }
+
+  async connect(): Promise<void> {
+    if (!this.canConnect || this.blocked() || this.connection) return;
+    const controller = this.connection = new AbortController();
+    this.connecting = true;
+    this.message = '正在连接设备蓝牙…';
+    let result: Awaited<ReturnType<Port['connectProvisioningSwitch']>>;
+    try {
+      result = await this.port.connectProvisioningSwitch(this.id, controller.signal);
+    } catch {
+      result = 'unavailable';
+    }
+    this.connecting = false;
+    if (!this.current || controller.signal.aborted) {
+      this.releaseConnection();
+      return;
+    }
+    // A resolved promise is not a live session. A concurrent disconnect,
+    // permission change or pending operation takes precedence over that result.
+    this.unsupported = result === 'unsupported' && !this.pending;
+    if (this.pending) this.message = feedback.pending;
+    else if (this.unsupported) this.message = '当前设备不支持蓝牙切换，请使用手动配网。';
+    else if (result === 'available' && this.availability === 'available') this.message = '';
+    else this.message = '暂时无法连接，请确认设备在附近，并打开手机蓝牙。';
+    if (result !== 'available' || (this.availability !== 'available' && !this.pending)) this.releaseConnection();
+    this.changed();
+  }
+
+  private releaseConnection(): void {
+    const connection = this.connection;
+    this.connection = undefined;
+    connection?.abort();
   }
 
   select(target: Target): void {
@@ -97,23 +139,29 @@ export class ProvisioningSwitch {
     this.closed = true;
     this.watcher?.unsubscribe();
     this.operation?.abort();
+    this.releaseConnection();
     this.selection = undefined;
     this.message = '';
     this.acknowledgedTarget = undefined;
   }
 
-  private update(value: 'available' | 'pending' | 'unavailable'): void {
+  private update(value: Availability): void {
     if (!this.current) return;
     this.availability = value;
+    if (value === 'available' && !this.connecting) {
+      if (this.unsupported) this.message = '';
+      this.unsupported = false;
+    }
     if (value === 'pending') {
       this.outcome = undefined;
       this.unresolved = true;
       if (!this.busy) this.message = feedback.pending;
-    } else if (value === 'unavailable' && !this.busy) {
+    } else if ((value === 'unavailable' || value === 'connectable') && !this.busy) {
       if (this.pending) this.message = feedback.unknown;
       else if (this.selection) this.message = feedback.unavailable;
     }
     if (value !== 'available') this.selection = undefined;
+    if (!this.connecting && (value === 'unavailable' || value === 'connectable')) this.releaseConnection();
     this.changed();
   }
 

@@ -168,11 +168,15 @@
       </div>
       <button type="button" [disabled]="keyBusy || !!provisioningSwitch?.pending || !!provisioningSwitch?.selection"
               (click)="startReconfigure()">
-        {{ provisioningSwitch?.ready ? '继续配网' : provisioningSwitch?.canSelect ? '手动配网' : '开始' }}<i class="fa-light fa-chevron-right"></i>
+        {{ provisioningSwitch?.ready ? '继续配网' : provisioningSwitch?.showManualLabel ? '手动配网' : '开始' }}<i class="fa-light fa-chevron-right"></i>
       </button>
       @if (provisioningSwitch; as mode) {
-        @if (mode.current && (mode.canSelect || mode.message)) {
+        @if (mode.current && (mode.canConnect || mode.canSelect || mode.message)) {
           <div class="provisioning-switch" role="group" aria-label="设备配网方式">
+            @if (mode.canConnect) {
+              <p>连接原设备后，可选择切换到蓝牙或热点配网。连接本身不会改变设备的网络。</p>
+              <button type="button" [disabled]="keyBusy" (click)="mode.connect()">连接设备蓝牙</button>
+            }
             @if (mode.canSelect) {
               <h3>切换设备配网方式</h3>
               <p>通过当前蓝牙连接通知设备进入配网模式。此操作不会发送 Wi-Fi 密码。</p>
