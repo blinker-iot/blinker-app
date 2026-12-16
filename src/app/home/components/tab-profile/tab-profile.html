@@ -61,16 +61,26 @@
       <p class="account-hint">{{ 'PROFILE.ACCOUNT_QUOTA_HINT' | translate }}</p>
     </section>
 
-    @for (menuGroup of menuGroups; track menuGroup.id) {
-      @if (menuGroup.id === 'support') {
-        <div class="profile-support">
-          <div class="support-links">
-          @for (item of menuGroup.items; track item.id) {
+    @let groups = menuGroups;
+    @for (group of groups; track group.id) {
+      @if (group.id === 'support') {
+        <div class="support-links">
+          @for (item of group.items; track item.id) {
             @if (!item.danger) {
-              <button type="button" [class.feedback-entry]="item.id === 'feedback'" (click)="selectMenuItem(item)">{{ item.title }}</button>
+              <button type="button" [class.feedback-entry]="item.id === 'feedback'" (click)="selectMenuItem(item)">
+                <i class="fa-light" [class.fa-comment-lines]="item.id === 'feedback'"
+                  [class.fa-circle-info]="item.id === 'about'" aria-hidden="true"></i>
+                <span>{{ item.title }}</span>
+              </button>
             }
           }
-          </div>
+        </div>
+      }
+    }
+
+    @for (menuGroup of groups; track menuGroup.id) {
+      @if (menuGroup.id === 'support') {
+        <div class="profile-support">
           @for (item of menuGroup.items; track item.id) {
             @if (item.danger) {
               <button type="button" class="support-logout" (click)="selectMenuItem(item)">{{ item.title }}</button>

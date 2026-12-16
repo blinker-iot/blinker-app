@@ -162,22 +162,31 @@ app-menu-list { display: block; }
 
 .profile-support { text-align: center; }
 
-.support-links {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0 8px;
-}
-
 .support-links button,
 .support-logout {
   @include settings.icon-button;
 
   flex: 0 1 auto;
   padding: 12px 8px;
-  font-size: 0.8125rem;
+  font-size: 0.9375rem;
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+.support-links {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+
+  button {
+    grid-template-columns: auto minmax(0, max-content);
+    justify-content: center;
+    column-gap: 8px;
+    background: var(--blinker-surface);
+  }
+
+  span { min-width: 0; }
+  i { font-size: 1rem; }
 }
 
 .support-logout { margin-top: 8px; color: var(--ion-color-danger); }
@@ -233,9 +242,8 @@ app-menu-list { display: block; }
 
 // Give the feedback entry its own visible touch target without changing navigation.
 .support-links button.feedback-entry {
-  min-inline-size: 120px;
   min-block-size: 48px;
-  padding: 12px 20px;
+  padding: 12px 8px;
   font-size: 1rem;
   font-weight: 600;
   color: var(--ion-color-primary);

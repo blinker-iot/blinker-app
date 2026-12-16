@@ -122,6 +122,15 @@ describe('profile entitlement production template', () => {
     const h = await render('Free', 2, 1);
     const links = h.element.querySelectorAll<HTMLButtonElement>('.support-links button');
     expect(Array.from(links, button => button.textContent?.trim())).toEqual(['反馈', '关于我们']);
+    const account = h.element.querySelector('.account-card')!;
+    const menu = h.element.querySelector('.profile-menu-group')!;
+    const logout = h.element.querySelector('.support-logout')!;
+    expect(account.nextElementSibling).toBe(links[0].parentElement);
+    expect(links[0].classList.contains('feedback-entry')).toBe(true);
+    expect(h.element.querySelectorAll('.feedback-entry')).toHaveLength(1);
+    expect(links[0].compareDocumentPosition(menu) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(menu.compareDocumentPosition(logout) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(links[0].querySelector('i')?.getAttribute('aria-hidden')).toBe('true');
     links[0].click(); links[1].click();
     h.element.querySelector<HTMLButtonElement>('.support-logout')!.click();
     expect(h.navigation.navigateForward.mock.calls).toEqual([['/feedback'], ['/about']]);
