@@ -205,6 +205,61 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  it('rechecks the first valid live message after a failed open without another native open event', async () => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+    const ids: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    await service.init();
+    vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'));
+    statusListener?.(running);
+    await settle();
+    messageListener?.({ ...message('other', { sequence_id: 'other' }), topic: 'unrelated' });
+    messageListener?.(message('invalid', {}));
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+    for (const sequence_id of ['live1', 'live2', 'live2']) messageListener?.(message('m', { sequence_id }));
+    expect(ids).toEqual([]);
+    await settle();
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+    expect(ids).toEqual(['live1', 'live2']);
+    expect(service.confirmationPending()).toBe(false);
+    assertUntouched();
+  });
+
+  it.each(['auth', 'user'])('keeps the first message and a consumed tap during a same-account %s refresh', async source => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+    const ids: string[] = [], taps: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    service.notificationActions$.subscribe(id => taps.push(id));
+    await service.init();
+    const refresh = () => {
+      if (source === 'auth') {
+        dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+        dataService.authDataChanged.next();
+      } else dataService.userDataLoader.next(true);
+    };
+    let resume!: (status: NtfyStatus) => void;
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.getStatus).mockImplementationOnce(() => new Promise(resolve => { resume = resolve; }));
+    vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    statusListener?.(running);
+    const first = message('first', { sequence_id: 'first' });
+    messageListener?.(first);
+    refresh();
+    resume(running);
+    await settle();
+    expect(ids).toEqual(['first']);
+    refresh();
+    await settle();
+    finish({ message: first });
+    await settle();
+    expect(taps).toEqual(['first']);
+    expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
   it('retires a connected stream immediately and ignores a delayed open from the previous connection', async () => {
     inherit();
     const ids: string[] = [];
@@ -631,6 +686,27 @@ describe('NtfyService backend installation', () => {
     actionListener?.(); await settle();
     expect(actions).toEqual(['message-1', 'message-1']);
     expect(received).toEqual(['message-1']);
+  });
+
+  it.each(['renew', 'disconnect'])('delivers a pending warm tap only on the same live connection (%s)', async mode => {
+    const actions: string[] = [];
+    service.notificationActions$.subscribe(id => actions.push(id));
+    await startWithStoredInstallation();
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    actionListener?.();
+    if (mode === 'disconnect') {
+      statusListener?.(disconnected);
+      statusListener?.(running);
+    } else {
+      dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+      dataService.authDataChanged.next();
+    }
+    await settle();
+    finish({ message: message('t', { sequence_id: 'warm' }) });
+    await settle();
+    expect(actions).toEqual(mode === 'renew' ? ['warm'] : []);
+    assertUntouched();
   });
 
   it('ignores consumed taps for another topic, invalid business IDs, or a changed account session', async () => {

@@ -96,6 +96,7 @@ export class NtfyService {
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string> } | null = null;
+  private readonly tapReads = new Set<{ revision: number }>();
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
@@ -183,9 +184,15 @@ export class NtfyService {
   // An inherited Android stream belongs to the native shell. start() writes
   // configuration and disconnects a running stream. Inspect before acting.
   private async resumeSubscription(): Promise<void> {
-    const revision = ++this.statusRevision;
     const accountId = this.currentAccountId();
     const epoch = this.dataService.sessionEpoch;
+    // Token renewal and user-data refresh can both fire during the same
+    // native open. Keep its buffered IDs and one-shot tap in that case.
+    const reading = this.opening?.revision === this.statusRevision ? this.opening :
+      Array.from(this.tapReads).some(tap => tap.revision === this.statusRevision) ? this.verifiedStream : null;
+    if (reading && reading.epoch === epoch && this.storedInstallation?.ntfy === reading.credentials
+      && this.storedInstallation.ownerAccountId === accountId && this.matchesScope(this.storedInstallation)) return;
+    const revision = ++this.statusRevision;
     if (!accountId) { this.pending.set(true); return; }
     const current = () => revision === this.statusRevision && this.visibility.active.value
       && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
@@ -200,18 +207,15 @@ export class NtfyService {
     this.pending.set(true);
     if (record && (record.ownerAccountId !== accountId || !this.matchesScope(record))) return;
     if (record?.state === 'revoked' || record?.state === 'revoke_pending') return;
+    if (record?.state === 'active' && record.ntfy) {
+      // Android exposes neither the secret nor an explicit disabled bit.
+      // Never replay an inherited token or restart a possibly disabled stream.
+      if (record.scope) await this.verifyNativeStream(record, record.ntfy, epoch);
+      return;
+    }
     try {
       const status = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
       if (!current() || record !== this.storedInstallation) return;
-      if (record?.state === 'active' && record.ntfy) {
-        // Android exposes neither the secret nor an explicit disabled bit.
-        // Never replay an inherited token or restart a possibly disabled stream.
-        if (!record.scope || !this.connectedTo(status, record.ntfy)) return;
-        this.pending.set(false);
-        this.verifiedStream = { credentials: record.ntfy, epoch };
-        await this.consumeNotificationAction();
-        return;
-      }
       // A fresh install has no previous native destination. Old/unknown plugin
       // responses are not evidence of an empty installation.
       if (status.running !== false || status.connected !== false || status.state !== 'stopped'
@@ -234,14 +238,16 @@ export class NtfyService {
 
   // An Android stream can reconnect without a new foreground or login event.
   // Never use an event as proof of ownership or as permission to provision.
-  private nativeStateChanged(status: NtfyStatus): void {
+  private nativeStateChanged(status: NtfyStatus | null, message?: NtfyMessage): void {
     const record = this.storedInstallation;
     const epoch = this.dataService.sessionEpoch;
     if (!this.initialized || !this.isAndroid() || this.sessionCleanupInFlight || this.revokeInFlight
       || record?.state !== 'active' || !record.scope || !record.ntfy
       || !this.isCurrentSession(record.ownerAccountId, epoch) || !this.matchesScope(record)) return;
     const credentials = record.ntfy;
-    if (!this.connectedTo(status, credentials)) {
+    if (message) {
+      if (!this.currentMessageId(message, { credentials, epoch })) return;
+    } else if (!status || !this.connectedTo(status, credentials)) {
       this.statusRevision++;
       this.opening = null;
       this.verifiedStream = null;
@@ -250,27 +256,29 @@ export class NtfyService {
     }
     if (!this.visibility.active.value || (this.verifiedStream?.epoch === epoch && this.verifiedStream.credentials === credentials)
       || (this.opening?.revision === this.statusRevision && this.opening.credentials === credentials && this.opening.epoch === epoch)) return;
+    void this.verifyNativeStream(record, credentials, epoch);
+  }
+
+  private async verifyNativeStream(record: StoredInstallation, credentials: NtfyCredentials, epoch: number): Promise<void> {
     const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>() };
     this.opening = opening;
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
       && this.visibility.active.value && this.isCurrentSession(record.ownerAccountId, epoch)
       && !this.sessionCleanupInFlight && !this.revokeInFlight && record.state === 'active'
       && !!record.scope && this.matchesScope(record) && record.ntfy === credentials;
-    void (async () => {
-      try {
-        const snapshot = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
-        if (!current() || !this.connectedTo(snapshot, credentials)) return;
-        this.verifiedStream = { credentials, epoch };
-        this.pending.set(false);
-        // An open and its first message can arrive in the same native dispatch.
-        for (const id of opening.ids) {
-          if (!current()) return;
-          this.emitMessageId(id);
-        }
-        if (current()) await this.consumeNotificationAction();
-      } catch { /* Keep the installation pending for the next native open or foreground. */ }
-      finally { if (this.opening === opening) this.opening = null; }
-    })();
+    try {
+      const snapshot = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      if (!current() || !this.connectedTo(snapshot, credentials)) return;
+      this.verifiedStream = { credentials, epoch };
+      this.pending.set(false);
+      // An open and its first message can arrive in the same native dispatch.
+      for (const id of opening.ids) {
+        if (!current()) return;
+        this.emitMessageId(id);
+      }
+      if (current()) await this.consumeNotificationAction();
+    } catch { /* Keep pending until another native event or foreground. */ }
+    finally { if (this.opening === opening) this.opening = null; }
   }
 
   ensureInstallation(): Promise<boolean> {
@@ -874,6 +882,8 @@ export class NtfyService {
     if (!this.visibility.active.value || !accountId || !installationId || record?.ownerAccountId !== accountId || !record.scope
       || !this.matchesScope(record) || !this.isCurrentSession(accountId, epoch)
       || this.verifiedStream?.epoch !== epoch || this.verifiedStream.credentials !== record.ntfy) return;
+    const tap = { revision: this.statusRevision };
+    this.tapReads.add(tap);
     try {
       const stream = this.verifiedStream;
       const { message } = await firstValueFrom(from(Ntfy.consumeNotificationAction())
@@ -885,10 +895,13 @@ export class NtfyService {
     } catch {
       // Old native builds or evicted/retired notifications still open the app.
       // Authenticated inbox remains available; never route from arbitrary raw/click.
-    }
+    } finally { this.tapReads.delete(tap); }
   }
 
   private handleMessage(message: NtfyMessage): void {
+    // Android emits just one open event. A scoped message can request a
+    // fresh read after a transient bridge failure, never establish trust.
+    if (!this.verifiedStream) this.nativeStateChanged(null, message);
     const opening = this.opening;
     if (!this.verifiedStream && opening && opening.revision === this.statusRevision) {
       const id = this.currentMessageId(message, opening);
@@ -917,10 +930,10 @@ export class NtfyService {
   }
 
   private handleAuthDataChanged(): void {
-    this.statusRevision++;
-    if (!this.dataService.authRestoreCompleted.value) return;
+    if (!this.dataService.authRestoreCompleted.value) { this.statusRevision++; return; }
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
+      this.statusRevision++;
       this.observedSessionEpoch = sessionEpoch;
       this.userDataReadyEpoch = null;
       this.userDataResetEpoch = null;
