@@ -1,5 +1,6 @@
 import {
   HttpClient,
+  HttpContext,
   HttpErrorResponse,
   type HttpResponse,
 } from '@angular/common/http';
@@ -10,6 +11,7 @@ import { Ntfy, type NtfyMessage, type NtfyStartOptions, type NtfyStatus } from '
 import { Subject, Subscription, firstValueFrom, from, skip, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { GatewayHttpError } from '../model/response.model';
 import { AppVisibilityService } from './app-visibility.service';
@@ -235,8 +237,8 @@ export class NtfyService {
       // responses are not evidence of an empty installation.
       if (status.running !== false || status.connected !== false || status.state !== 'stopped'
         || status.notificationPermission === 'denied' || status.baseUrl !== undefined || status.topics !== undefined) return;
-      // A missing native destination does not authorize replaying legacy cleanup.
-      if (this.pendingCleanup.some(item => !item.scope && item.ownerAccountId === accountId)) return;
+      // A missing native destination does not authorize replaying pending cleanup.
+      if (this.pendingCleanup.some(item => item.ownerAccountId === accountId && this.matchesScope(item))) return;
       // Installation is not a connection. Android normally returns "starting".
       await this.ensureInstallation();
     } catch { /* A status timeout or an older bridge leaves native state intact. */ }
@@ -400,10 +402,21 @@ export class NtfyService {
           });
         }
         if (!valid() || !record) return false;
-        const response = await this.postInstallation(record);
-        if (!valid() || response.installation.state !== 'active' || !response.ntfy) return false;
+        const response = await this.postInstallation(record, new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true));
+        if (!valid() || (record.serverInstallationId && response.installation.id !== record.serverInstallationId)) return false;
+        if (response.installation.state === 'provisioning') {
+          if (!record.serverInstallationId) {
+            await this.mutateStorage(async () => {
+              if (!valid()) return;
+              record = this.storedInstallation = { ...record!, serverInstallationId: response.installation.id };
+              await this.writeStorage();
+            });
+          }
+          reason = valid() ? '正在创建订阅，请稍后再点“启用通知”确认进度。' : REVIEW_AGAIN;
+          return false;
+        }
+        if (response.installation.state !== 'active' || !response.ntfy) return false;
         const credentials = response.ntfy;
-        if (record.serverInstallationId && response.installation.id !== record.serverInstallationId) return false;
         if (previous.origin && new URL(credentials.baseUrl).origin !== previous.origin) return false;
         // Android uses its saved cursor before initialSince. Never resume a
         // foreign or previously read stream under the new account.
@@ -440,7 +453,8 @@ export class NtfyService {
     cleanup: PendingCleanup, serverId: string, valid: () => boolean, recheck: () => Promise<string | null>,
   ): Promise<string> {
     const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
-      API.NOTIFICATION_INSTALLATIONS.DETAIL(serverId), { observe: 'response' },
+      API.NOTIFICATION_INSTALLATIONS.DETAIL(serverId),
+      { observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
     ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
     if (!valid()) return REVIEW_AGAIN;
     this.requireNoStore(response);
@@ -674,11 +688,13 @@ export class NtfyService {
 
   private async postInstallation(
     record: Pick<StoredInstallation, 'installationId' | 'idempotencyKey'>,
+    context?: HttpContext,
   ): Promise<InstallationData> {
     const response = await firstValueFrom(this.http.post<InstallationEnvelope>(
       API.NOTIFICATION_INSTALLATIONS.COLLECTION,
       { installationId: record.installationId, platform: 'android' },
       {
+        context,
         headers: { 'Idempotency-Key': record.idempotencyKey },
         observe: 'response',
       },

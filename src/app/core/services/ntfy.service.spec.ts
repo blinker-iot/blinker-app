@@ -17,6 +17,7 @@ import { Ntfy, type NtfyMessage, type NtfyStatus } from 'capacitor-ntfy';
 import { BehaviorSubject, Subject } from 'rxjs';
 
 import { API } from '../../configs/api.config';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
@@ -561,6 +562,29 @@ describe('NtfyService backend installation', () => {
   );
 
 
+  it('requires fresh confirmation for the same registration after a pending response', async () => {
+    await stoppedAfterLogout();
+    const signal = new AbortController().signal;
+    const first = (await reviewRecovery()).confirm(signal);
+    await settle();
+    const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(req.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    const id = req.request.body.installationId;
+    req.flush(installationEnvelope(202, id, 'pending-id', 'provisioning'), noStoreResponse(202, 'Accepted'));
+    expect(await first).toContain('正在创建订阅');
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    httpTesting.expectNone(() => true);
+    const next = (await reviewRecovery()).confirm(signal);
+    await settle();
+    const follow = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(follow.request.body.installationId).toBe(id);
+    expect(follow.request.headers.get('Idempotency-Key')).toBe(req.request.headers.get('Idempotency-Key'));
+    follow.flush(installationEnvelope(200, id, 'wrong-id', 'active', { ...credentials, topic: 'new' }),
+      noStoreResponse(200, 'OK'));
+    await next;
+    expect(Ntfy.start).not.toHaveBeenCalled();
+  });
+
   const legacyCleanup = {
     ownerAccountId: 'account-a', installationId: 'old-client',
     idempotencyKey: 'old-operation', serverInstallationId: 'old-server',
@@ -631,6 +655,7 @@ describe('NtfyService backend installation', () => {
       const work = grant.confirm(controller.signal);
       await settle();
       const req = httpTesting.expectOne({ method: 'DELETE', url: API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server') });
+      expect(req.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
       if (kind === 'abort') controller.abort();
       if (kind === 'native') vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
       if (kind === 'logout') dataService.sessionEpoch++;

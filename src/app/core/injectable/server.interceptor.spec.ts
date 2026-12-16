@@ -1600,9 +1600,13 @@ describe('ServerInterceptor', () => {
     httpTesting.expectNone(API.AUTH.ME);
   });
 
-  it.each(['GET', 'POST'])('does not refresh or replay an opt-out management %s after 401', async method => {
+  it.each([
+    ['GET', API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a')],
+    ['POST', API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a')],
+    ['DELETE', API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server')],
+    ['POST', API.NOTIFICATION_INSTALLATIONS.COLLECTION],
+  ])('does not refresh or replay an opt-out management %s %s after 401', async (method, url) => {
     let received: unknown;
-    const url = API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a');
     http.request(method, url, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
       .subscribe({ error: error => received = error });
     httpTesting.expectOne(url).flush({}, { status: 401, statusText: 'Unauthorized' });
