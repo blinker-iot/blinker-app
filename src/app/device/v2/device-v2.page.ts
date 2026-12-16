@@ -390,6 +390,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   get stateLabel(): string {
+    // A background account reconnect is not an active sync of the saved panel.
+    if (this.snapshot.fromCache && this.showingSavedPanel && !this.refreshingPanel) {
+      return '未连接 · 仅查看';
+    }
     return this.readOnly ? `${this.connectionStateLabel} · 仅查看` : this.connectionStateLabel;
   }
 

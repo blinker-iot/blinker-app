@@ -64,6 +64,36 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelectorAll('.device-metric').length).toBe(0);
   });
 
+  it('keeps status visible on empty touch cards without replacing readings or editor actions', () => {
+    const label = () => card().querySelector('.device-empty-status')?.textContent?.trim();
+    const device = { ...source(), data: { cloudReachable: null as boolean | null } };
+    fixture.componentRef.setInput('device', device);
+    fixture.componentRef.setInput('bindings', []);
+    fixture.detectChanges();
+    expect(label()).toBe('状态未知');
+    connectivity.next({ ...connectivity.value, bleNearby: true });
+    fixture.detectChanges();
+    expect(label()).toBe('状态未知');
+    expect(card().querySelector('.device-nearby')?.textContent).toContain('附近');
+    device.data.cloudReachable = false;
+    device.subject.next({ cloudReachable: false });
+    fixture.detectChanges();
+    expect(label()).toBe('离线');
+    device.data.cloudReachable = true;
+    device.subject.next({ cloudReachable: true });
+    fixture.detectChanges();
+    expect(label()).toBe('云端已同步');
+    fixture.componentRef.setInput('editing', true);
+    fixture.detectChanges();
+    expect(label()).toBeUndefined();
+    expect(card().querySelector('.device-metric-empty')).not.toBeNull();
+    fixture.componentRef.setInput('editing', false);
+    fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);
+    fixture.detectChanges();
+    expect(label()).toBeUndefined();
+    expect(card().querySelector('.device-metric')).not.toBeNull();
+  });
+
   it('keeps a single reading in one base column rather than stretching it across the footer', () => {
     fixture.componentRef.setInput('wide', true);
     fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);

@@ -133,7 +133,9 @@
 
 .device-metrics {
   position: absolute;
-  inset: auto 12px 8px;
+  left: 12px;
+  right: 12px;
+  bottom: 8px;
   min-width: 0;
   height: var(--device-card-footer-height);
   display: grid;
@@ -144,6 +146,19 @@
   &.stale .device-metric {
     color: var(--blinker-text-secondary);
   }
+}
+
+.device-empty-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--blinker-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.4;
 }
 
 .device-data-hint {
@@ -271,7 +286,9 @@
 
 .device-range-info {
   position: absolute;
-  inset: 2px 0 auto;
+  top: 2px;
+  left: 0;
+  right: 0;
   z-index: 1;
   display: flex;
   align-items: baseline;
@@ -283,7 +300,8 @@
 
 .device-range input {
   position: absolute;
-  inset: 0;
+  left: 0;
+  top: 0;
   box-sizing: border-box;
   width: 100%;
   height: 100%;

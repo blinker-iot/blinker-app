@@ -110,6 +110,9 @@
         <span class="device-metric-visual" aria-hidden="true"><strong>···</strong></span>
       </span>
     }
+    @if (!editing && !visibleMetrics.length && !hasMore) {
+      <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
+    }
     @if (editing && metrics.length === 0 && !hasMore) {
       <span class="device-metric device-metric-empty" role="button" tabindex="0" aria-label="设置卡片显示内容"
         (click)="configureMetric($event)" (keydown.enter)="configureMetric($event)" (keydown.space)="configureMetric($event)">

@@ -54,8 +54,11 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     fixture.autoDetectChanges();
     const root: HTMLElement = fixture.nativeElement;
     const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
+    fixture.componentInstance.child.set(child);
     const retry = () => root.querySelector<HTMLButtonElement>('.connection-note button');
     await vi.waitFor(() => expect(retry()?.disabled).toBe(false));
+    connection.next('retrying');
+    await vi.waitFor(() => expect(root.querySelector('.shell-state')?.textContent).toBe('未连接 · 仅查看'));
     expect(root.querySelectorAll('.notice')).toHaveLength(1);
     expect(root.querySelector('.notice')?.textContent).toContain('仅供查看');
     expect(root.textContent).not.toMatch(/HTTP|DEVICE_V2|private|控制指令/);
@@ -69,6 +72,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     state.next({ ...cached, accessInvalidated: true, endpoints: [] });
     state.next({ ...cached, stateFresh: true, fromCache: false });
     await vi.waitFor(() => expect(root.querySelector('.connection-empty')?.textContent).toContain('返回设备列表'));
+    expect(root.querySelector('.shell-state')?.textContent).toContain('暂时无法访问');
     expect(root.querySelector('app-page-layout-panel')).toBeNull();
     expect(retry()).toBeNull();
     expect(sendCommand).not.toHaveBeenCalled();
