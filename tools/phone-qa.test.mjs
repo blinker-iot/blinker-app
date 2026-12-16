@@ -9,7 +9,7 @@ import { verifyEnvironment } from './verify-phone-qa.mjs';
 
 const build = createRequire(import.meta.url)('../angular.json').projects.app.architect.build;
 test('phone environments never mix with one another, production or hardware pilots', () => {
-  for (const phone of ['redmi', 'honor', 'oppo']) {
+  for (const phone of ['redmi', 'honor', 'oppo', 'redmi-8266-lab195']) {
     const name = 'phone-qa-' + phone;
     const profile = build.configurations[name];
     assert.equal(profile.browser, 'src/main.phone-qa.ts');
@@ -34,14 +34,14 @@ test('phone environments never mix with one another, production or hardware pilo
 });
 
 test('only the OPPO source profile opts in to both Android integrations', () => {
-  for (const phone of ['redmi', 'honor', 'oppo']) {
+  for (const phone of ['redmi', 'honor', 'oppo', 'redmi-8266-lab195']) {
     const file = build.configurations['phone-qa-' + phone].fileReplacements[0].with;
     const source = ts.createSourceFile(file, readFileSync(join(projectRoot, file), 'utf8'), ts.ScriptTarget.Latest);
     assert.equal(source.parseDiagnostics.length, 0);
     const env = source.statements.find(ts.isVariableStatement).declarationList.declarations[0].initializer;
     const values = Object.fromEntries(env.properties.map(p => [p.name.text, p.initializer.getText(source)]));
     assert.equal(values.gatewayBaseUrl, phone === 'redmi' ? "'http://192.168.1.154:17000'" : "'http://192.168.0.195:17000'");
-    assert.equal(values.production, phone === 'redmi' ? 'false' : 'true');
+    assert.equal(values.production, phone.startsWith('redmi') ? 'false' : 'true');
     assert.equal(values.labScreenGuard, 'true');
     assert.equal(values.labOtaEnabled, 'true');
     assert.equal(values.labOppoRegistrationDirectory, phone === 'oppo' ? 'true' : undefined);
@@ -57,12 +57,20 @@ test('reject foreign authority, changed flags, inherited settings and unapproved
     + 'wifiProvSealedFirstInstall:!1,deployment:d};';
   verifyEnvironment('redmi', js);
   verifyEnvironment('redmi-8266', js);
+  const dedicated = 'redmi-8266-lab195';
+  const dedicatedJs = js.replace('1.154:17000', '0.195:17000');
+  verifyEnvironment(dedicated, dedicatedJs);
+  assert.throws(() => verifyEnvironment(dedicated, js));
+  assert.throws(() => verifyEnvironment('redmi-8266', dedicatedJs));
+  assert.equal(build.configurations['phone-qa-' + dedicated].define.BLINKER_ESP8266_LAB, 'true');
   assert.throws(() => verifyEnvironment('honor', js));
   const honor = js.replace('production:!1', 'production:!0').replace('1.154:17000', '0.195:17000');
   const oppo = honor.replace('deployment:d', 'labOppoRegistrationDirectory:!0,labOppoBleAttemptDiagnostics:!0,deployment:d');
   verifyEnvironment('honor', honor);
   assert.throws(() => verifyEnvironment('redmi-8266', honor));
   assert.throws(() => verifyEnvironment('redmi-8266', oppo));
+  assert.throws(() => verifyEnvironment(dedicated, honor));
+  assert.throws(() => verifyEnvironment(dedicated, oppo));
   verifyEnvironment('oppo', oppo);
   assert.throws(() => verifyEnvironment('oppo', honor));
   assert.throws(() => verifyEnvironment('honor', oppo));

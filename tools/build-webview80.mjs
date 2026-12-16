@@ -78,9 +78,9 @@ export function buildPlan(args = [], parent = process.env) {
   // retains its original polyfills and custom-panel entry.
   // Each QA variant owns its full profile and output. Never combine a phone
   // with another environment or append a hardware pilot to a regular build.
-  const phone = /^production,phone-qa-(redmi|honor|oppo|redmi-8266)$/.exec(configuration)?.[1];
+  const phone = /^production,phone-qa-(redmi|honor|oppo|redmi-8266|redmi-8266-lab195)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
-    throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, oppo or redmi-8266)');
+    throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, oppo, redmi-8266 or redmi-8266-lab195)');
   }
   const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
   configuration = phone ? 'production,webview80,phone-qa-' + phone

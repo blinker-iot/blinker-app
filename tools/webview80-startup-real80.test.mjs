@@ -8,7 +8,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, relative, isAbsolute } from 'node:path';
 
 const phone = process.env.WEBVIEW80_QA_PHONE;
-if (phone && !['redmi', 'honor', 'oppo', 'redmi-8266'].includes(phone)) throw new Error('Unknown QA phone');
+if (phone && !['redmi', 'honor', 'oppo', 'redmi-8266', 'redmi-8266-lab195'].includes(phone)) throw new Error('Unknown QA phone');
 const root = fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
   : '../dist/webview80-candidate/browser/', import.meta.url));
 const require = createRequire(import.meta.url);
@@ -60,6 +60,25 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
     });
     if (phone) await page.evaluateOnNewDocument(() => {
       if (location.origin === 'http://localhost') localStorage.setItem('service-region', 'Global');
+    });
+    if (phone === 'redmi-8266-lab195') await page.evaluateOnNewDocument(() => {
+      // Observe request construction only. The page CSP and request interceptor
+      // independently prevent any login from reaching a real service.
+      window.__testLoginDestinations = [];
+      const observe = raw => {
+        const u = new URL(raw, location.href);
+        if (u.pathname.endsWith('/auth/email/login')) window.__testLoginDestinations.push(u.origin);
+      };
+      const open = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url, ...args) {
+        observe(url);
+        return open.call(this, method, url, ...args);
+      };
+      const send = window.fetch;
+      window.fetch = function(resource, options) {
+        observe(typeof resource === 'string' ? resource : resource.url);
+        return send.call(this, resource, options);
+      };
     });
     await page.goto('http://localhost/', {waitUntil:'domcontentloaded', timeout:30000});
     try {
@@ -116,6 +135,10 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
         path:location.pathname};
     });
     assert.deepEqual(failed, {usable:true, translated:true, fits:true, path:'/login'});
+
+    if (phone === 'redmi-8266-lab195') {
+      assert.deepEqual(await page.evaluate(() => window.__testLoginDestinations), ['http://192.168.0.195:17000']);
+    }
 
     // Run both sub-apps in clean documents. Parent shims must not leak into them.
     await page.goto('http://localhost/device-template/index.html', {waitUntil:'load'});

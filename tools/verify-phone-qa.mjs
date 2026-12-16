@@ -12,6 +12,7 @@ const redmi = { production: false, gatewayBaseUrl: 'http://192.168.1.154:17000' 
 const profiles = {
   redmi,
   'redmi-8266': redmi,
+  'redmi-8266-lab195': { production: false, gatewayBaseUrl: 'http://192.168.0.195:17000' },
   honor: { production: true, gatewayBaseUrl: 'http://192.168.0.195:17000' },
   oppo: {
     production: true, gatewayBaseUrl: 'http://192.168.0.195:17000',
@@ -89,6 +90,7 @@ export function verifyPhone(phone) {
   assert.ok(files.includes('index.html'));
   let environments = 0, guards = 0;
   const experiment = [];
+  const esp8266 = phone === 'redmi-8266' || phone === 'redmi-8266-lab195';
   for (const file of files.sort()) {
     const data = readFileSync(join(root, file));
     digest.update(sha(data) + '  ' + file + '\n');
@@ -96,12 +98,12 @@ export function verifyPhone(phone) {
       const source = data.toString('utf8');
       if (source.includes('gatewayBaseUrl:')) { verifyEnvironment(phone, source); environments++; }
       if (source.includes('__BLINKER_LAB_SCREEN_GUARD__')) guards++;
-      if (phone === 'redmi-8266' && /esp8266|application\/jose/.test(source)) experiment.push(source);
+      if (esp8266 && /esp8266|application\/jose/.test(source)) experiment.push(source);
     }
   }
   assert.equal(environments, 1);
   assert.equal(guards, 1);
-  if (phone === 'redmi-8266') verifyEsp8266Surface(experiment);
+  if (esp8266) verifyEsp8266Surface(experiment);
   return { phone, files: files.length, sha256: digest.digest('hex') };
 }
 
