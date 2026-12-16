@@ -30,6 +30,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   private numberStart = '';
   private sentTimer?: ReturnType<typeof setTimeout>;
   private binding?: string;
+  sendKeys: { id: string }[] = [];
 
   get hold(): boolean { return this.options.longPress !== false; }
   get showRange(): boolean { return this.options.showRange !== false; }
@@ -42,6 +43,10 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   override ngOnChanges(): void {
     const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rows, this.unit]);
     const rebound = this.binding !== undefined && this.binding !== binding;
+    // Retire the pressed button with its listener when a target or control
+    // window changes. Fresh keyboard and assistive clicks need no pointerdown.
+    const sendKey = (this.inputBlocked ? 'blocked/' : 'ready/') + binding;
+    if (this.sendKeys[0]?.id !== sendKey) this.sendKeys = [{ id: sendKey }];
     // A pending command can briefly disable the card. Keep its feedback,
     // but stop active gestures and discard input when control is revoked.
     if (rebound || this.inputBlocked) this.cancelNumber();

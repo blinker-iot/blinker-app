@@ -11,9 +11,11 @@
 </ng-template>
 
 <ng-template #go>
-  <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="inputBlocked"
-    (pointerdown)="numberEditing && $event.preventDefault()" (click)="send()">
-    <app-ui-icon [name]="sent() ? 'check' : 'arrow'" /></button>
+  @for (key of sendKeys; track key.id) {
+    <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="inputBlocked"
+      (pointerdown)="numberEditing && $event.preventDefault()" (click)="send()">
+      <app-ui-icon [name]="sent() ? 'check' : 'arrow'" /></button>
+  }
 </ng-template>
 
 <ng-template #numberReading let-compact="compact">
