@@ -684,13 +684,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   setTransport(transport: WiFiProvTransport): void {
     if (this.usesRekeyPilot && transport !== 'ble') return;
-    if ((!this.canOperate && !(transport === 'softap' && this.canBeginWifiReconfigure))
+    const localOnly = !this.canOperate;
+    if ((localOnly && !(transport === 'softap' && this.canBeginWifiReconfigure))
       || this.isScanning || this.operationBusy || this.sessionReady) return;
     if (transport !== this.transport) this.retireSoftApDraft(false);
     this.transport = transport;
     this.clearNearbySoftAp();
     this.clearProvisioningPoP();
     this.devices = [];
+    // After returning from system WLAN settings the prior context permits
+    // local reads only. Keep the paused/error card and its explicit restart
+    // until a fresh owner read can re-enable BLE and managed SoftAP.
+    if (localOnly) return;
     this.phase = 'idle';
     this.statusMessage =
       transport === 'ble'
@@ -2492,7 +2497,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.assertProvisioningCloudNetwork(controller.signal);
       this.checkAccount(account);
       if (controller.signal.aborted) throw new Error('配网读取已取消');
-      const context = await this.deviceManagement.readDeviceContextV2(this.reconfigureTarget, controller.signal);
+      const context = await this.deviceManagement.readDeviceContextV2(this.reconfigureTarget, controller.signal)
+        .catch((error: unknown) => {
+          const status = error instanceof GatewayHttpError ? error.httpStatus : (error as { status?: number } | null)?.status;
+          throw new Error(status === 0
+            ? '暂时无法连接服务。请先恢复网络，再点“重新开始”核对原设备。'
+            : '暂时无法核对原设备。请确认账号和设备权限，再从原设备卡重新进入。');
+        });
       if (controller.signal.aborted) throw new Error('配网读取已取消');
       this.checkAccount(account);
       await this.assertProvisioningCloudNetwork(controller.signal);

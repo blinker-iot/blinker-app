@@ -106,6 +106,10 @@
           </button>
         </div>
 
+        @if (transport === 'softap' && !canOperate && canBeginWifiReconfigure) {
+          <p class="scan-timing" role="note">已连接原设备热点时，可在下方选择“保留身份重新配网”。要改用 BLE，请先恢复网络，再点“重新开始”。</p>
+        }
+
         <div class="field-group">
           <label for="provisioning-pop">设备配网码（PoP）<span>{{ requiresBlePoP ? '必填' : transport === 'ble' ? '按固件配置填写' : '自动选填 · 手动必填' }}</span></label>
           <div class="input-shell">
