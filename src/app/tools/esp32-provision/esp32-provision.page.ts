@@ -355,6 +355,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private sealedInstallingGeneration?: number;
   private recoveryBlocked = false;
   private manualPreparing = false;
+  private permissionRequest?: ReturnType<typeof WiFiProv.requestPermissions>;
+  private cancelPermissionWait?: () => void;
   private manualPreparation?: object;
   private pluginRelease?: Promise<void>;
   private discoveryLease?: Promise<() => void>;
@@ -655,6 +657,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearProvisioningPoP();
     const uncertain = this.isProvisioning;
     ++this.generation;
+    this.cancelPermissionWait?.();
     this.localAcquisition?.cancel();
     this.acquisitionWaiting = false;
     this.pauseRetained = false;
@@ -2611,6 +2614,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private async ensurePermissions(transport: WiFiProvTransport, mode: SoftApConnectionMode = 'sdk-managed'): Promise<void> {
+    if (this.permissionRequest) throw new Error('上一次权限确认尚未结束，请先处理手机的权限提示，再手动重试。');
     this.phase = 'permissions';
     this.statusMessage = transport === 'ble' ? '正在确认蓝牙配网所需权限…' : '正在确认热点配网所需权限…';
     // Keep the operation snapshot even before a native device has been selected.
@@ -2618,8 +2622,22 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     // runtime acceptance still requires the matching native plugin.
     const client: { requestPermissions(options: { transport: WiFiProvTransport; softApConnectionMode?: SoftApConnectionMode }):
       ReturnType<typeof WiFiProv.requestPermissions> } = WiFiProv;
-    const permissions = await client.requestPermissions({ transport,
-      ...(mode === 'system-connected' ? { softApConnectionMode: mode } : {}) });
+    // Retiring the page releases the UI, not the Android prompt. A late
+    // answer may release the slot but never start a scan or local session.
+    const request = client.requestPermissions({ transport,
+      ...(mode === 'system-connected' ? { softApConnectionMode: mode } : {}) }).finally(() => {
+      if (this.permissionRequest === request) this.permissionRequest = undefined;
+    });
+    this.permissionRequest = request;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const wait = new Promise<never>((_, reject) => {
+      this.cancelPermissionWait = () => reject(new Error('权限确认已暂停，请手动重试。'));
+      timer = setTimeout(() => reject(new Error('权限确认超时，请检查手机的权限提示后手动重试。')), 15_000);
+    });
+    const permissions = await Promise.race([request, wait]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+      this.cancelPermissionWait = undefined;
+    });
     if (!(['bluetooth', 'location', 'nearbyWifi'] as const).every(key => permissions?.[key] === 'granted')) {
       throw new Error('配网所需权限尚未完整授权，请在系统设置中确认后手动重试');
     }

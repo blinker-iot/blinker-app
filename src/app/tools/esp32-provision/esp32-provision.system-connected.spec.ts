@@ -157,6 +157,40 @@ afterEach(async () => {
 });
 
 describe('AR-4g explicit system-connected read-only Page', () => {
+  it.each(['timeout', 'background'])('releases a stalled permission check on %s and never connects from its late reply', async mode => {
+    const f = await setup();
+    let grant!: (value: typeof permissions) => void;
+    vi.mocked(WiFiProv.requestPermissions).mockReturnValueOnce(new Promise(resolve => { grant = resolve; }));
+    let done = false;
+    const original = f.page.connectSoftAp('system-connected').then(() => { done = true; });
+    await turn();
+    expect(f.page.phase).toBe('permissions');
+    if (mode === 'timeout') {
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.page.statusMessage).toContain('权限');
+      expect(f.page.statusMessage).toContain('重试');
+    } else {
+      f.visibility.active.next(false); await turn(); f.visibility.active.next(true);
+    }
+    await turn();
+    expect(done).toBe(true);
+    await original;
+    await f.page.startOver();
+    expect(f.page.operationBusy).toBe(false);
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledOnce();
+    expect(f.page.operationBusy).toBe(false);
+    expect(f.page.statusMessage).toContain('权限');
+    grant(permissions); await turn();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(WiFiProv.connect).not.toHaveBeenCalled();
+    await f.page.startOver();
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
   it.each([undefined, false, 'true'])('refuses old/false/malformed capability %j before native selection', async flag => {
     const f = await setup(); f.page.capabilities = { ...cap, softApSystemConnectedReadOnly: flag } as any;
     await f.page.connectSoftAp('system-connected');
