@@ -287,6 +287,11 @@
     "OLD_DEVICE_API_PENDING": "迁移服务尚未接入，请稍后再试。"
   },
   "COMMUNITY": {
+    "HUB_WAIT": "正在加载…",
+    "HUB_SLOW": "仍在等待？",
+    "HUB_BLANK": "页面空白？",
+    "HUB_OPEN": "独立打开",
+    "HUB_DISMISS": "关闭提示",
     "PROJECT_HUB": "aily 项目社区",
     "OPEN_HUB": "在浏览器中打开项目社区",
     "LOCAL_EXAMPLES": "本地示例",

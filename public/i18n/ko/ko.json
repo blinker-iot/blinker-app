@@ -142,6 +142,11 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "이 기기에는 이미 클라우드 연결 기록이 있습니다. 기존 기기 기록을 확인하고 사용하세요. 자동으로 병합하거나 초기화하지 않습니다."
   },
   "COMMUNITY": {
+    "HUB_WAIT": "불러오는 중…",
+    "HUB_SLOW": "아직 기다리고 계신가요?",
+    "HUB_BLANK": "빈 페이지인가요?",
+    "HUB_OPEN": "따로 열기",
+    "HUB_DISMISS": "안내 닫기",
     "PROJECT_HUB": "aily 프로젝트",
     "OPEN_HUB": "브라우저에서 aily 프로젝트 열기",
     "LOCAL_EXAMPLES": "로컬 예제",

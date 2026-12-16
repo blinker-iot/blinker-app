@@ -7,6 +7,8 @@ import { supportsProjectFrame, TabCommunityComponent } from './tab-community';
 const labels: Record<string, string> = {
   PROJECT_HUB: 'aily Project', OPEN_HUB: 'Open in a browser', LOCAL_EXAMPLES: 'Local examples',
   HUB_OFFLINE: 'Offline',
+  HUB_WAIT: 'Loading…', HUB_SLOW: 'Still waiting?', HUB_BLANK: 'Blank page?',
+  HUB_OPEN: 'Open separately', HUB_DISMISS: 'Dismiss tip',
   SEARCH: 'Search content', CLOSE_SEARCH: 'Close search', CATEGORY_FILTER: 'Filter content',
   SEARCH_PLACEHOLDER: 'Search ideas, products, and tips',
   CATEGORY_RECOMMENDED: 'Recommended', CATEGORY_INSPIRATION: 'Smart ideas',
@@ -115,6 +117,77 @@ describe('discover production template', () => {
     fixture.componentInstance.ionViewWillEnter();
     await fixture.whenStable();
     expect(element.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('keeps slow and blank-page help outside the frame without retrying or claiming success', async () => {
+    const {element, fixture} = await render();
+    const scheduled = vi.spyOn(window, 'setTimeout');
+    try {
+      element.querySelector<HTMLElement>('.hub-switch')!.click();
+      await fixture.whenStable();
+      const frame = element.querySelector<HTMLIFrameElement>('iframe')!;
+      const status = () => element.querySelector('.hub-help [role="status"]')?.textContent?.trim();
+      expect(status()).toBe('Loading…');
+      const waits = () => scheduled.mock.calls.filter(call => call[1] === 8000);
+      expect(waits()).toHaveLength(1);
+      const expire = waits()[0][0];
+      if (typeof expire !== 'function') throw new Error('Expected a bounded wait callback');
+      expire();
+      await fixture.whenStable();
+      expect(status()).toBe('Still waiting?');
+      const open = element.querySelector<HTMLAnchorElement>('.hub-help a')!;
+      expect([open.href, open.target, open.rel]).toEqual([frame.src, '_blank', 'noopener noreferrer']);
+      frame.dispatchEvent(new Event('load'));
+      await fixture.whenStable();
+      expect(status()).toBe('Blank page?');
+      expect(waits()).toHaveLength(1);
+      expect(element.querySelector('iframe')).toBe(frame);
+      element.querySelector<HTMLButtonElement>('.hub-dismiss')!.click();
+      frame.dispatchEvent(new Event('load'));
+      await fixture.whenStable();
+      expect(element.querySelector('.hub-help')).toBeNull();
+      expect(element.querySelector('iframe')).toBe(frame);
+      expect(element.querySelector('.hub-external')).not.toBeNull();
+    } finally {
+      scheduled.mockRestore();
+    }
+  });
+
+  it('clears each outstanding wait when switching to examples, leaving or destroying the tab', async () => {
+    const {element, fixture} = await render();
+    const scheduled = vi.spyOn(window, 'setTimeout');
+    const cancelled = vi.spyOn(window, 'clearTimeout');
+    const lastWait = () => {
+      const index = scheduled.mock.calls.map(call => call[1]).lastIndexOf(8000);
+      expect(index).toBeGreaterThanOrEqual(0);
+      return scheduled.mock.results[index].value;
+    };
+    try {
+      element.querySelector<HTMLElement>('.hub-switch')!.click();
+      await fixture.whenStable();
+      const first = lastWait();
+      element.querySelector<HTMLButtonElement>('.hub-help button')!.click();
+      await fixture.whenStable();
+      expect(element.querySelector('iframe')).toBeNull();
+      expect(element.querySelector('.category-tabs')).not.toBeNull();
+      expect(cancelled).toHaveBeenCalledWith(first);
+      element.querySelector<HTMLElement>('.hub-switch')!.click();
+      await fixture.whenStable();
+      const second = lastWait();
+      expect(second).not.toBe(first);
+      fixture.componentInstance.ionViewDidLeave();
+      await fixture.whenStable();
+      expect(cancelled).toHaveBeenCalledWith(second);
+      fixture.componentInstance.ionViewWillEnter();
+      await fixture.whenStable();
+      const third = lastWait();
+      expect(third).not.toBe(second);
+      fixture.destroy();
+      expect(cancelled).toHaveBeenCalledWith(third);
+    } finally {
+      scheduled.mockRestore();
+      cancelled.mockRestore();
+    }
   });
 
   it('offers local examples offline and does not replace them on reconnect', async () => {
