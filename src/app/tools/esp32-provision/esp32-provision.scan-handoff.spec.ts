@@ -50,6 +50,25 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('DA-3 WiFiProv scan start -> stop -> selection handoff', () => {
+  it('a cancelled pending start cannot overwrite selection but still requires a confirmed stop', async () => {
+    const started = deferred<{ started: boolean }>(), stopped = deferred<void>(), f = setup();
+    vi.mocked(WiFiProv.startBleScan).mockReturnValueOnce(started.promise);
+    vi.mocked(WiFiProv.stopBleScan).mockReturnValueOnce(stopped.promise);
+    const start = f.page.startBleScan(); await turn();
+    f.page.devices = [device];
+    const selection = f.page.selectBleDevice(device);
+    try {
+      started.reject(Error('BLE_SCAN_CANCELLED')); await turn();
+      expect(f.page.phase).toBe('selecting');
+      expect(WiFiProv.stopBleScan).toHaveBeenCalledOnce();
+      expect(WiFiProv.selectDevice).not.toHaveBeenCalled();
+      stopped.resolve(); await Promise.all([start, selection]);
+      expect(WiFiProv.selectDevice).toHaveBeenCalledOnce();
+      expect(f.connectSession).toHaveBeenCalledOnce();
+    } finally {
+      stopped.resolve(); await Promise.allSettled([start, selection]); await dispose(f.page);
+    }
+  });
   it('drains the exact pending start and confirms stop before selecting or connecting once', async () => {
     const started = deferred<{ started: boolean }>(), stopped = deferred<void>(), f = setup();
     vi.mocked(WiFiProv.startBleScan).mockReturnValueOnce(started.promise);

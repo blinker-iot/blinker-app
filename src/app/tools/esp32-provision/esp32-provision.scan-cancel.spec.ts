@@ -38,6 +38,55 @@ function cancel() {
 }
 
 describe('normal discovery cancellation', () => {
+  it('still fences an explicit close failure even if the rejected start message says cancelled', async () => {
+    const { page, errors } = await fixture();
+    plugin.startBleScan.mockRejectedValueOnce(Object.assign(Error('BLE_SCAN_CANCELLED'), { code: 'BLE_SCAN_CLOSE_FAILED' }));
+    await page.startBleScan();
+    expect(page.phase).toBe('error');
+    expect(page.canOperate).toBe(false);
+    expect(errors).toHaveBeenCalledOnce();
+    expect(page.scanFeedback.events.at(-1)).toMatchObject({ outcome: 'failure', code: 'BLE_SCAN_CLOSE_FAILED' });
+  });
+  it('does not turn an event followed by the same rejected start into a second failure', async () => {
+    const { page, errors } = await fixture();
+    plugin.startBleScan.mockImplementationOnce(async () => {
+      cancel();
+      throw Error('BLE_SCAN_CANCELLED');
+    });
+    await page.startBleScan();
+    expect(page.phase).toBe('idle');
+    expect(page.statusMessage).toBe('扫描已停止');
+    expect(errors).not.toHaveBeenCalled();
+    expect(page.scanFeedback.events.filter(e => e.outcome === 'failure')).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it('leaves a candidate available after a bridge-only cancellation but ignores queued later results', async () => {
+    const { page, errors } = await fixture();
+    const candidate = { id: 'chosen', name: 'In range', transport: 'ble' };
+    plugin.startBleScan.mockImplementationOnce(async () => {
+      events.get('bleScanResult')!(candidate);
+      throw Object.assign(Error('cancelled'), { code: 'BLE_SCAN_CANCELLED' });
+    });
+    await page.startBleScan();
+    events.get('bleScanResult')!({ ...candidate, id: 'late' });
+    expect(page.devices).toEqual([candidate]);
+    expect(page.phase).toBe('idle');
+    expect(page.statusMessage).toContain('已发现 1 台设备');
+    expect(errors).not.toHaveBeenCalled();
+  });
+  it('does not amend the candidate list after a native stop until a new scan starts', async () => {
+    const { page } = await fixture();
+    await page.startBleScan();
+    const candidate = { id: 'chosen', name: 'In range', transport: 'ble' };
+    events.get('bleScanResult')!(candidate);
+    await page.stopBleScan();
+    events.get('bleScanResult')!({ ...candidate, name: 'Late rename' });
+    events.get('bleScanResult')!({ ...candidate, id: 'late' });
+    expect(page.devices).toEqual([candidate]);
+    await page.startBleScan();
+    events.get('bleScanResult')!({ ...candidate, id: 'next' });
+    expect(page.devices.map(item => item.id)).toEqual(['next']);
+  });
   it('keeps the native error/failed/stopped sequence neutral', async () => {
     const { page, errors } = await fixture();
     await page.startBleScan();

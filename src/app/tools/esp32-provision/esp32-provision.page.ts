@@ -746,6 +746,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const generation = this.generation;
     this.scanRequestPending = true;
     this.scanFeedback.begin();
+    let nativeStart = false;
     try {
       await this.ensurePermissions('ble');
       if (!this.current(generation)) return;
@@ -756,6 +757,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.devices = [];
       this.phase = 'scanning';
       this.statusMessage = '正在扫描附近的 ESP32 配网设备…';
+      nativeStart = true;
       const starting = this.discoveryStarting = WiFiProv.startBleScan({
         prefix: this.devicePrefix.trim() || undefined,
         security: this.security,
@@ -767,7 +769,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.clearScanTimer();
       this.scanTimer = setTimeout(() => void this.stopBleScan(), 12000);
     } catch (error) {
-      if (this.current(generation)) this.scanFailed(error, 'BLE 扫描启动失败');
+      if (!this.current(generation)) return;
+      // The bridge may report one cancellation through both its event and
+      // rejected start. Selection still owns the separate stop confirmation.
+      if (nativeStart && bleScanFailureCode(error) === 'BLE_SCAN_CANCELLED') {
+        this.finishDiscovery('stopped', '扫描已停止');
+      } else this.scanFailed(error, 'BLE 扫描启动失败');
     } finally {
       this.scanRequestPending = false;
     }
@@ -803,14 +810,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       return false;
     }
     if (!this.current(generation)) return false;
-    this.scanFeedback.end('stopped');
-    if (this.phase === 'scanning') {
-      this.phase = 'idle';
-      this.statusMessage = this.devices.length
-        ? `已发现 ${this.devices.length} 台设备，请选择一台连接`
-        : '未发现设备，请确认 ESP32 已进入配网模式';
-    }
+    if (this.isScanning) this.finishDiscovery('stopped', '未发现设备，请确认 ESP32 已进入配网模式');
+    else this.scanFeedback.end('stopped'); // Selection keeps its own phase and message.
     return true;
+  }
+
+  private finishDiscovery(outcome: 'stopped' | 'completed', emptyMessage: string): void {
+    if (!this.isScanning) return;
+    this.clearScanTimer();
+    this.scanFeedback.end(outcome);
+    this.phase = 'idle';
+    this.statusMessage = this.devices.length
+      ? `已发现 ${this.devices.length} 台设备，请选择一台连接`
+      : emptyMessage;
   }
 
   async selectBleDevice(device: BleDevice): Promise<void> {
@@ -2586,24 +2598,24 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try {
       this.listeners.push(
         await WiFiProv.addListener('bleScanResult', (device) => {
-          update(() => { this.scanFeedback.firstResult(); this.upsertDevice(device); });
+          update(() => {
+            if (!this.isScanning || this.discoveryStopping) return;
+            this.scanFeedback.firstResult();
+            this.upsertDevice(device);
+          });
         })
       );
       this.listeners.push(
         await WiFiProv.addListener('bleScanState', (event) => {
           update(() => {
             if (event.state !== 'started' && this.phase === 'scanning') {
-              this.clearScanTimer();
               const cancelled = this.isScanCancellation(event.message);
               if (event.state === 'failed' && !cancelled) {
                 this.scanFailed(event.message, 'BLE 扫描失败');
                 return;
               }
-              this.scanFeedback.end(cancelled || event.state === 'stopped' ? 'stopped' : 'completed');
-              this.phase = 'idle';
-              this.statusMessage = this.devices.length
-                ? `已发现 ${this.devices.length} 台设备，请选择一台连接`
-                : cancelled ? '扫描已停止' : event.message || '扫描已结束，未发现设备';
+              this.finishDiscovery(cancelled || event.state === 'stopped' ? 'stopped' : 'completed',
+                cancelled ? '扫描已停止' : event.message || '扫描已结束，未发现设备');
             }
           });
         })
