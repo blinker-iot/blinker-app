@@ -457,6 +457,107 @@ describe('device card production template (state/connectivity/image doubles)', (
     return element;
   }
 
+  it.each([
+    ['retrying', '云端重连中'], ['stopped', '云端未连接'],
+  ] as const)('keeps old readings as cache during a %s cloud session without switching to nearby BLE', (cloudSessionState, text) => {
+    const emitted = vi.fn();
+    controlFixture();
+    fixture.componentInstance.control.subscribe(emitted);
+    connectivity.next({ ...connectivity.value, cloudSessionState, bleNearby: true });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe(text);
+    expect(card().querySelector('.device-status .fa-wifi')).not.toBeNull();
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+    expect(card().matches('.status-offline,.status-reachable,.status-ready')).toBe(false);
+    expect(card().querySelector('.device-data-hint')?.textContent).toContain('缓存');
+    expect(card().querySelector('input[type=range]')).toBeNull();
+    for (const control of card().querySelectorAll<HTMLButtonElement>('button.device-control,.device-range-prepare')) {
+      control.click();
+    }
+    expect(emitted.mock.calls.map(([intent]) => [intent.binding.key, intent.stateFresh, intent.value]))
+      .toEqual(controls.map(binding => [binding.key, false, undefined]));
+    state.next({ ...state.value, stateFresh: false });
+    connectivity.next({ ...connectivity.value, cloudSessionState: 'ready' });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('云端在线');
+    expect(card().querySelector('.device-data-hint')).not.toBeNull();
+    state.next({ ...state.value, stateFresh: true });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-data-hint')).toBeNull();
+    expect(card().querySelector('input[type=range]')).not.toBeNull();
+  });
+
+  it('marks a delayed reading as cached on presence loss, but honors the selected local route', () => {
+    const device = fixture.componentInstance.device;
+    device.data.cloudReachable = false;
+    device.subject.next({ cloudReachable: false });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-status')?.getAttribute('title')).toBe('离线');
+    expect(card().querySelector('.device-data-hint')?.textContent).toContain('缓存');
+    connectivity.next({ ...connectivity.value, activeTransport: 'lan', cloudSessionState: 'stopped' });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-status')?.getAttribute('title')).toBe('局域网已同步');
+    expect(card().querySelector('.device-data-hint')).toBeNull();
+  });
+
+  it('does not present a missing boolean reading as a confirmed off switch', () => {
+    controlFixture(false);
+    state.next({ ...state.value, fromCache: true, endpoints: state.value.endpoints.map(field => ({ ...field, value: undefined })) });
+    fixture.detectChanges();
+    const toggle = card().querySelector('button.device-control') as HTMLButtonElement;
+    expect(toggle.hasAttribute('aria-checked')).toBe(false);
+    expect(toggle.querySelector('.device-switch-track')).toBeNull();
+    expect(toggle.textContent?.trim()).toBe('待同步');
+    expect(card().querySelector('.device-data-hint')).toBeNull();
+    const emitted = vi.fn();
+    fixture.componentInstance.control.subscribe(emitted);
+    toggle.click();
+    expect(emitted).toHaveBeenCalledWith(expect.objectContaining({ binding: controls[0], stateFresh: false }));
+  });
+
+  it.each(['ble', 'lan', 'cloud-retry', 'presence-lost'] as const)(
+    'retires an in-progress range on %s even when manifest and state revision are unchanged', cause => {
+      controlFixture();
+      const emitted = vi.fn(), interaction = vi.fn();
+      fixture.componentInstance.control.subscribe(emitted);
+      fixture.componentInstance.interactionChange.subscribe(interaction);
+      const slider = card().querySelector('input[type=range]') as HTMLInputElement;
+      pointer(slider, 'pointerdown'); input(30);
+      if (cause === 'presence-lost') {
+        const device = fixture.componentInstance.device;
+        for (const cloudReachable of [false, true]) {
+          device.data.cloudReachable = cloudReachable;
+          device.subject.next({ cloudReachable });
+        }
+      } else if (cause === 'cloud-retry') {
+        connectivity.next({ ...connectivity.value, cloudSessionState: 'retrying' });
+        connectivity.next({ ...connectivity.value, cloudSessionState: 'ready' });
+      } else {
+        connectivity.next({ ...connectivity.value, activeTransport: cause, bleState: 'ready' });
+      }
+      pointer(slider, 'pointerup');
+      slider.dispatchEvent(new Event('change', { bubbles: true }));
+      expect(emitted).not.toHaveBeenCalled();
+      expect(interaction.mock.calls).toEqual([[true], [false]]);
+      pointer(slider, 'pointerdown'); input(30); pointer(slider, 'pointerup');
+      expect(emitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ value: 30, stateFresh: true }));
+    });
+
+  it('does not interrupt a local drag on unrelated nearby or cloud changes', () => {
+    controlFixture();
+    connectivity.next({ ...connectivity.value, activeTransport: 'lan' });
+    const emitted = vi.fn();
+    fixture.componentInstance.control.subscribe(emitted);
+    const slider = card().querySelector('input[type=range]') as HTMLInputElement;
+    pointer(slider, 'pointerdown'); input(35);
+    connectivity.next({ ...connectivity.value, bleNearbyOnly: true, cloudSessionState: 'retrying' });
+    const device = fixture.componentInstance.device;
+    device.data.cloudReachable = false;
+    device.subject.next({ cloudReachable: false });
+    pointer(slider, 'pointerup');
+    expect(emitted).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ value: 35, stateFresh: true }));
+  });
+
   it('retains two-column ranges and uses actual visible spans for a mixed row and its More fallback', () => {
     controlFixture();
     fixture.componentRef.setInput('bindings', [controls[0], controls[2]]); fixture.detectChanges();

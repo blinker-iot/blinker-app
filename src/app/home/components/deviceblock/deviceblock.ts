@@ -97,6 +97,7 @@ export class Deviceblock implements AfterViewInit {
 
     this.deviceChanges = device.subject.subscribe(event => {
       if (event.key === 'customName' || event.key === 'image') device.config[event.key] = event.value;
+      if (this.rangeInteraction && !this.canControl) this.cancelRange();
 
       this.cd.markForCheck();
     });
@@ -116,7 +117,11 @@ export class Deviceblock implements AfterViewInit {
     this.unsubscribe = () => subscription.unsubscribe();
 
     this.connection = this.deviceUi.watchConnectivity(id).subscribe(state => {
+      const routeChanged = this.connectivity.activeTransport !== state.activeTransport;
       this.connectivity = state;
+      // A new transport can report the same manifest and revision. A drag
+      // started on the previous route must not become a write on this one.
+      if (this.rangeInteraction && (routeChanged || !this.canControl)) this.cancelRange();
 
       this.cd.markForCheck();
     });
@@ -183,8 +188,8 @@ export class Deviceblock implements AfterViewInit {
       : this.current?.data?.cloudReachable === true
         && this.connectivity.cloudSessionState === 'ready');
 
-    return routeReady
-      && this.snapshot?.stateFresh === true;
+    return routeReady && this.snapshot?.stateFresh === true
+      && !this.snapshot.fromCache && !this.snapshot.accessInvalidated;
   }
 
   get status(): DeviceCardStatus {
@@ -195,9 +200,9 @@ export class Deviceblock implements AfterViewInit {
       return this.connectivity.bleNearby === true ? 'reachable' : 'unknown';
     }
 
-    if (this.current?.data?.cloudReachable !== true) {
-      return this.current?.data?.cloudReachable === false ? 'offline' : 'unknown';
-    }
+    if (this.current?.data?.cloudReachable === false) return 'offline';
+    if (this.connectivity.cloudSessionState !== 'ready'
+      || this.current?.data?.cloudReachable !== true) return 'unknown';
 
     return this.canControl ? 'ready' : 'reachable';
   }
@@ -231,7 +236,11 @@ export class Deviceblock implements AfterViewInit {
       if (['connecting', 'retrying'].includes(this.connectivity.bleState)) return '正在连接蓝牙';
       return '蓝牙未发现';
     }
-    return this.status === 'unknown' ? '状态未知' : '离线';
+    if (this.status === 'offline') return '离线';
+    if (this.connectivity.cloudSessionState === 'retrying') return '云端重连中';
+    if (this.connectivity.cloudSessionState === 'connecting') return '云端连接中';
+    if (this.connectivity.cloudSessionState === 'stopped') return '云端未连接';
+    return '状态未知';
   }
 
   get metrics() { return deviceCardMetrics(this.current, this.snapshot, this.bindings); }
@@ -255,7 +264,9 @@ export class Deviceblock implements AfterViewInit {
       ? row.visible.reduce((total, metric) => total + metric.span, more) : this.columns;
   }
 
-  get stale(): boolean { return this.snapshot?.stateFresh !== true; }
+  // Presence and state arrive separately. A last reading may still be in
+  // memory after the active connection disappears.
+  get stale(): boolean { return !this.canControl; }
 
   get cachedReadings(): boolean { return this.stale && this.visibleMetrics.some(metric => metric.mode !== 'action' && metric.display !== '—'); }
 
@@ -266,12 +277,17 @@ export class Deviceblock implements AfterViewInit {
     this.configure.emit(key);
   }
 
+  hasToggleValue(metric: DeviceCardMetric): boolean {
+    return metric.mode === 'toggle' && typeof metric.field?.value === 'boolean';
+  }
+
   controlMessage(metric: DeviceCardMetric): string { return metric.unavailable ?? this.controlStates[metric.key]?.message ?? ''; }
   controlFeedback(metric: DeviceCardMetric): string {
     if (metric.unavailable) return '不可用';
     const phase = this.controlStates[metric.key]?.phase;
     return phase === 'connecting' ? '连接中' : phase === 'pending' ? '待确认'
-      : phase === 'accepted' ? '已接受' : phase === 'unknown' ? '未确认' : phase === 'rejected' ? '请检查' : '';
+      : phase === 'accepted' ? '已接受' : phase === 'unknown' ? '未确认' : phase === 'rejected' ? '请检查'
+      : metric.mode === 'toggle' && !this.hasToggleValue(metric) ? '待同步' : '';
   }
   controlDescription(metric: DeviceCardMetric): string {
     const message = this.controlMessage(metric);
@@ -290,12 +306,13 @@ export class Deviceblock implements AfterViewInit {
     if (this.editing) { this.configure.emit(metric.key); return; }
     if (!this.canInteract(metric)) return;
     this.control.emit({ binding: { ...metric.binding }, manifestFingerprint: this.snapshot?.manifestFingerprint ?? null,
-      stateRevision: this.snapshot?.stateRevision ?? null, stateFresh: this.snapshot?.stateFresh === true });
+      stateRevision: this.snapshot?.stateRevision ?? null,
+      stateFresh: this.canControl && (metric.mode !== 'toggle' || this.hasToggleValue(metric)) });
   }
 
   rangeLimits(metric: DeviceCardMetric) { return metric.field ? deviceUiRange(metric.field) : undefined; }
   rangeReady(metric: DeviceCardMetric): boolean {
-    return this.snapshot?.stateFresh === true && this.rangeNumber(metric) !== undefined;
+    return this.canControl && this.rangeNumber(metric) !== undefined;
   }
   rangeValue(metric: DeviceCardMetric): number {
     return this.rangeInteraction?.binding.key === metric.key ? this.rangeInteraction.value : this.rangeNumber(metric) ?? 0;
@@ -394,7 +411,7 @@ export class Deviceblock implements AfterViewInit {
   private commitRange(metric: DeviceCardMetric, event: Event): void {
     const interaction = this.rangeInteraction, value = this.inputValue(metric, event);
     if (!interaction || interaction.binding.key !== metric.key) return;
-    const current = this.canInteract(metric) && this.snapshot?.stateFresh === true
+    const current = this.canInteract(metric) && this.canControl && !!this.snapshot
       && interaction.fingerprint === this.snapshot.manifestFingerprint && interaction.revision === this.snapshot.stateRevision;
     this.cancelRange();
     if (!current || value === undefined || value === interaction.start) return;
