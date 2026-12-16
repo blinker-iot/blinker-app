@@ -1,0 +1,42 @@
+<div class="examples">
+  <button type="button" class="disclosure" [disabled]="busy()" [attr.aria-expanded]="expanded()"
+    (click)="expanded.set(!expanded())">
+    <i class="fa-light fa-code" aria-hidden="true"></i>
+    <span><strong>基础测试固件</strong><small>按芯片查看 Arduino 示例 · 仅联网和串口日志</small></span>
+    <i aria-hidden="true" [class]="expanded() ? 'fa-light fa-chevron-up' : 'fa-light fa-chevron-down'"></i>
+  </button>
+  @if (expanded()) {
+    <div class="body">
+      <p>选择实际芯片，将代码复制到 Arduino IDE 或 aily Coder。示例不控制 GPIO。</p>
+      <div class="chips" role="group" aria-label="芯片型号">
+        @for (board of boards(); track board.chip) {
+          <button type="button" [attr.aria-pressed]="selected() === board" [disabled]="busy()"
+            (click)="select(board)">{{ board.chip }}</button>
+        }
+      </div>
+      <p class="board">参考板型 · {{ selected().board }}</p>
+      <ol>
+        <li>替换 Wi-Fi 名称和密码，使用 2.4 GHz 网络。每次测试修改版本号，如 test-02。</li>
+        <li>选择匹配的开发板、闪存和 OTA 分区，导出应用程序的 .bin。请勿分享写入真实密码的固件。</li>
+        <li>在串口监视器选择 115200。启动后每 3 秒输出芯片、版本和运行时间，联网后显示 IP 和信号强度。</li>
+      </ol>
+      <div class="notice">
+        <strong>刷入前请保留 USB 恢复方式</strong>
+        @if (transport() === 'ble') {
+          <p>设备原固件须支持本页的 BLE OTA 服务。选择「应用固件」，勿写入文件系统。</p>
+        } @else {
+          <p>设备原固件须支持本页的 HTTP 固件上传协议。设备库的签名升级窗口请使用配套工具。</p>
+        }
+        <p>这份示例不含 OTA 接收功能。首次可用 USB 上传，刷入后再次远程升级前，需用 USB 恢复兼容的接收程序。</p>
+      </div>
+      <div class="code-actions">
+        <span>{{ selected().chip }} · .ino</span>
+        <button type="button" [disabled]="busy() || copying()" (click)="copy()">
+          <i class="fa-light fa-copy" aria-hidden="true"></i>复制代码
+        </button>
+      </div>
+      <p class="message" role="status">{{ copyMessage() }}</p>
+      <pre tabindex="0" [attr.aria-label]="selected().chip + ' 基础测试代码'"><code>{{ sketch() }}</code></pre>
+    </div>
+  }
+</div>

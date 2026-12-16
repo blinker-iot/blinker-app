@@ -7,6 +7,7 @@ import {
   OnInit,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { OtaExamples } from '../ota/ota-examples';
 import {
   Capacitor,
   CapacitorHttp,
@@ -71,6 +72,7 @@ const TARGET_STORAGE_KEY = 'wifiOtaTarget';
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
+    OtaExamples,
     FormsModule,
     IonBackButton,
     IonButtons,
