@@ -1,27 +1,38 @@
 import {HttpClient,HttpContext,HttpErrorResponse} from '@angular/common/http';
 import {firstValueFrom,fromEvent,takeUntil,timeout} from 'rxjs';
 import {API} from '../../../configs/api.config';
-import {GATEWAY_NO_AUTH_REPLAY} from '../../injectable/server.interceptor';
+import {GATEWAY_NO_AUTH_REPLAY,GATEWAY_PRESERVE_CONFLICT} from '../../injectable/server.interceptor';
 import {GatewayHttpError} from '../../model/response.model';
 import {DigestRequest,DigestResponse,snapshotDigestRequest,checkDigestRequestProof,parseDigestResponse} from './admin-task-digest-contract';
 import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-context';
 export interface DigestIssuer {request(id:string,input:DigestRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<DigestResponse>>;}
-function requiresTaskScope(error:unknown):boolean {
- try {
-  if(error instanceof GatewayHttpError){
-   const fields=['httpStatus','code','data'].map(k=>Object.getOwnPropertyDescriptor(error,k));
-   return fields.every(d=>d&&'value'in d)&&fields[0]!.value===409
-    &&fields[1]!.value==='ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED'&&fields[2]!.value===null;
-  }
-  if(!(error instanceof HttpErrorResponse)||error.status!==409)return false;
-  const payload=Object.getOwnPropertyDescriptor(error,'error');
-  if(!payload||!('value'in payload)||!payload.value||typeof payload.value!=='object')return false;
-  const body=payload.value,keys=Reflect.ownKeys(body);
-  if(keys.length!==3||!['status','errorCode','data'].every(k=>keys.includes(k)))return false;
-  const values=['status','errorCode','data'].map(k=>Object.getOwnPropertyDescriptor(body,k));
-  return values.every(d=>d&&'value'in d)&&values[0]!.value===409
-   &&values[1]!.value==='ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED'&&values[2]!.value===null;
- }catch{return false;}
+function ownField(value: object, key: string): unknown {
+  const field = Object.getOwnPropertyDescriptor(value, key);
+  return field?.enumerable && Object.prototype.hasOwnProperty.call(field, 'value') ? field.value : undefined;
+}
+function digestErrorCode(error: unknown): string {
+  const unavailable = 'TASK_ISSUER_UNAVAILABLE';
+  try {
+    let code: unknown;
+    if (error instanceof GatewayHttpError) {
+      if (ownField(error, 'httpStatus') !== 409 || ownField(error, 'data') !== null) return unavailable;
+      code = ownField(error, 'code');
+    } else {
+      if (!(error instanceof HttpErrorResponse) || ownField(error, 'status') !== 409) return unavailable;
+      const body = ownField(error, 'error');
+      if (!body || typeof body !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(body))
+        || Reflect.ownKeys(body).length !== 3 || ownField(body, 'status') !== 409 || ownField(body, 'data') !== null) return unavailable;
+      code = ownField(body, 'errorCode');
+    }
+    // Only the explicit absence of an active scope may offer initialization.
+    switch (code) {
+      case 'ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED': return 'TASK_SCOPE_REQUIRED';
+      case 'ADMIN_BLE_DIGEST_REQUEST_CONFLICT': return 'TASK_REQUEST_CONFLICT';
+      case 'ADMIN_BLE_DIGEST_AUTHORITY_CHANGED': return 'TASK_BLE_AUTHORITY_CHANGED';
+      case 'ADMIN_BLE_DIGEST_IN_FLIGHT': return 'TASK_IN_FLIGHT';
+      default: return unavailable;
+    }
+  } catch { return unavailable; }
 }
 export class HttpAdminTaskDigestIssuer implements DigestIssuer {
  constructor(private readonly http:HttpClient){}
@@ -31,10 +42,10 @@ export class HttpAdminTaskDigestIssuer implements DigestIssuer {
   try{
    const ms=Math.max(1,Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now()));
    const reply=await firstValueFrom(this.http.post<unknown>(API.BASE_URL+'/api/v2/devices/'+encodeURIComponent(id)+'/tasks:admin-ble-digest',owned,
-    {observe:'response',context:new HttpContext().set(GATEWAY_NO_AUTH_REPLAY,true)}).pipe(timeout(ms),takeUntil(fromEvent(signal,'abort'))));
+    {observe:'response',context:new HttpContext().set(GATEWAY_NO_AUTH_REPLAY,true).set(GATEWAY_PRESERVE_CONFLICT,true)}).pipe(timeout(ms),takeUntil(fromEvent(signal,'abort'))));
    assertTaskOperation(deadline,signal);
    if(reply.status!==200||!/(?:^|,)\s*no-store\s*(?:,|$)/i.test(reply.headers.get('Cache-Control')??''))throw Error('TASK_DIGEST_CONTRACT_INVALID');
    return parseDigestResponse(reply.body,owned,id);
-  }catch(error){assertTaskOperation(deadline,signal);throw Error(requiresTaskScope(error)?'TASK_SCOPE_REQUIRED':'TASK_ISSUER_UNAVAILABLE');}
+  }catch(error){assertTaskOperation(deadline,signal);throw Error(digestErrorCode(error));}
  }
 }

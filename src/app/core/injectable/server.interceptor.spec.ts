@@ -25,6 +25,9 @@ import { environment } from '../../../environments/environment';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from './server.interceptor';
 import { authDiagnostics } from './auth-diagnostics';
 import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
+import { HttpAdminTaskDigestIssuer } from '../device-v2/ble-direct/http-admin-task-digest-issuer';
+import { taskOperationDeadline } from '../device-v2/tasks/task-carrier-context';
+import { base64UrlEncode } from '../device-v2/base64url';
 import { HttpAutomationApi } from '../device-v2/automation/http';
 
 import { collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
@@ -72,6 +75,41 @@ describe('ServerInterceptor', () => {
   afterEach(() => {
     httpTesting.verify();
     vi.restoreAllMocks();
+  });
+
+  it('does not turn malformed BLE conflict bodies into permission to initialize tasks', async () => {
+    const issuer = new HttpAdminTaskDigestIssuer(http);
+    const code = 'ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED';
+    const valid = {status:409, errorCode:code, data:null};
+    const cases = [
+      [valid, 'TASK_SCOPE_REQUIRED'],
+      [{...valid, errorCode:'ADMIN_BLE_DIGEST_REQUEST_CONFLICT'}, 'TASK_REQUEST_CONFLICT'],
+      [{...valid, status:503}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{...valid, reason:'unexpected'}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{...valid, errorCode:[code]}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{status:409, code, data:null}, 'TASK_ISSUER_UNAVAILABLE'],
+    ] as const;
+    const id = (n: number) => base64UrlEncode(new Uint8Array(16).fill(n));
+    const url = API.BASE_URL + '/api/v2/devices/fixture_device/tasks:admin-ble-digest';
+    for (const [body, message] of cases) {
+      const result = issuer.request('fixture_device', {
+        contract:'admin-ble-tasks/3', action:'begin', operationClass:1, requestId:id(1),
+        peer:{deviceInstanceId:id(2),controllerId:id(3),transportId:id(4),sessionId:id(5),
+          domain:2,accessEpoch:1,credentialVersion:1,permissions:15,generation:1},
+      },new AbortController().signal,taskOperationDeadline());
+      const checked = expect(result).rejects.toMatchObject({message});
+      await Promise.resolve();
+      const request = httpTesting.expectOne(url);
+      expect(request.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      request.flush(body, {status:409, statusText:'Conflict'});
+      await checked;
+      httpTesting.expectNone(url);
+    }
+    // Ordinary API clients retain the common GatewayHttpError shape.
+    const normal = firstValueFrom(http.post(url, {}));
+    httpTesting.expectOne(url).flush(valid, {status:409, statusText:'Conflict'});
+    await expect(normal).rejects.toBeInstanceOf(GatewayHttpError);
+    expect(navigateRoot).not.toHaveBeenCalled();
   });
 
   it('records the actual HTTP outcome without storing URL, credentials or response body', async () => {

@@ -48,6 +48,9 @@ const REQUEST_AUTH_BINDING = new HttpContextToken<AuthSessionBinding | null>(() 
 const REQUEST_AUTH_EPOCH = new HttpContextToken<number>(() => -1);
 // Opt-in for management operations whose caller must reconcile explicitly.
 export const GATEWAY_NO_AUTH_REPLAY = new HttpContextToken<boolean>(() => false);
+// A typed caller may need the original wire fields to validate a conflict.
+// Normalization drops extra fields, aliases "code" and coerces values to strings.
+export const GATEWAY_PRESERVE_CONFLICT = new HttpContextToken<boolean>(() => false);
 const GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const GATEWAY_UPLOAD_TIMEOUT_MS = 120_000;
 let requestSequence = 0;
@@ -258,6 +261,10 @@ export class ServerInterceptor implements HttpInterceptor {
         }
         authDiagnostics.record('session-retained', error instanceof HttpErrorResponse ? error.status : 0,
           'AUTH_RECOVERY_SKIPPED');
+        if (error instanceof HttpErrorResponse && error.status === 409 &&
+            prepared.context.get(GATEWAY_NO_AUTH_REPLAY) && prepared.context.get(GATEWAY_PRESERVE_CONFLICT)) {
+          return throwError(() => error);
+        }
         return throwError(() => this.normalizeError(error));
       }),
     );
