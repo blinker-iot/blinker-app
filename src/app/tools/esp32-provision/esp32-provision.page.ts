@@ -198,6 +198,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   readonly security = 1;
   devicePrefix = 'BLINKER_';
   deviceName = 'BLINKER_';
+  private softApNameAtFocus?: string;
   nearbySoftAp: NearbySoftAp[] = [];
   nearbySoftApScanning = false;
   nearbySoftApMessage = '';
@@ -724,8 +725,29 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   chooseNearbySoftAp(ssid: string): void {
     if (!this.canDiscoverNearbySoftAp || !this.nearbySoftAp.some(hotspot => hotspot.ssid === ssid)) return;
-    this.deviceName = ssid;
+    this.softApNameAtFocus = undefined;
     this.nearbySoftApMessage = '已填写热点名。核对后，可手动连接。';
+    this.replaceSoftApName(ssid, this.deviceName);
+  }
+
+  beginSoftApNameEdit(): void {
+    // A code may be entered above the SSID field before the first name is typed.
+    this.softApNameAtFocus = this.deviceName;
+  }
+
+  editSoftApName(name: string): void {
+    this.replaceSoftApName(name, this.softApNameAtFocus ?? this.deviceName);
+  }
+
+  private replaceSoftApName(ssid: string, previousName: string): void {
+    const previous = previousName.trim();
+    this.deviceName = ssid;
+    if (!previous || previous === 'BLINKER_' || previous === ssid.trim()) return;
+    if (this.softApPassword || this.provisioningPoP) {
+      this.nearbySoftApMessage = '已更换热点名，已清除上一台设备的热点密码和配网码。请核对后再连接。';
+    }
+    this.softApPassword = '';
+    this.clearProvisioningPoP();
   }
 
   private clearNearbySoftAp(): void {

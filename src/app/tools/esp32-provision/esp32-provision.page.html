@@ -197,8 +197,13 @@
             <label for="device-name">ESP32 临时热点名称</label>
             <div class="input-shell">
               <i class="fa-light fa-router" aria-hidden="true"></i>
-              <input id="device-name" type="text" placeholder="例如 BLINKER_123456789ABC" [(ngModel)]="deviceName" [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy" />
+              <input id="device-name" type="text" placeholder="例如 BLINKER_123456789ABC" [ngModel]="deviceName"
+                (focus)="beginSoftApNameEdit()" (ngModelChange)="editSoftApName($event)"
+                [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy" />
             </div>
+            @if (!offersNearbySoftAp && nearbySoftApMessage) {
+              <p role="status">{{ nearbySoftApMessage }}</p>
+            }
           </div>
           <div class="field-group">
             <label for="softap-password">热点密码 <span>无密码可留空</span></label>

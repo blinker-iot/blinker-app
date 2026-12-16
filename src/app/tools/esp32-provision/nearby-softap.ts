@@ -13,7 +13,20 @@ export function supportsNearbySoftAp(capabilities: PlatformCapabilities | undefi
 export async function readNearbySoftAp(plugin: object): Promise<NearbySoftAp[]> {
   const bridge = plugin as { discoverNearbySoftAp?: () => Promise<unknown> };
   if (typeof bridge.discoverNearbySoftAp !== 'function') throw Error('SOFTAP_DISCOVERY_UNSUPPORTED');
-  const response = await bridge.discoverNearbySoftAp();
+  // Android times out the radio scan at 12s. Also bound the read-only bridge
+  // wait in case the result never reaches the WebView. Do not retry or connect.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let response: unknown;
+  try {
+    response = await Promise.race([
+      bridge.discoverNearbySoftAp(),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('SOFTAP_DISCOVERY_TIMEOUT')), 15000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
   const hotspots = (response as { hotspots?: unknown } | null)?.hotspots;
   if (!Array.isArray(hotspots) || hotspots.length > 20) throw Error('SOFTAP_DISCOVERY_SCAN_FAILED');
   const results = new Map<string, NearbySoftAp>();
