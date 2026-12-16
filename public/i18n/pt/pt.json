@@ -142,6 +142,10 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "Este dispositivo já tem um registro de conexão à nuvem. Verifique e use o registro original do dispositivo; não haverá mesclagem nem redefinição automática."
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily Project",
+    "OPEN_HUB": "Abrir aily Project no navegador",
+    "LOCAL_EXAMPLES": "Exemplos locais",
+    "HUB_OFFLINE": "Sem conexão. Os projetos serão carregados quando você se reconectar.",
     "PRODUCT_PREVIEW": "Prévia de produtos",
     "PREVIOUS_PAGE": "Página anterior",
     "NEXT_PAGE": "Próxima página",

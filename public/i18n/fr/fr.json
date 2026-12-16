@@ -142,6 +142,10 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "Cet appareil possède déjà un enregistrement de connexion au cloud. Vérifiez et utilisez l’enregistrement d’origine de l’appareil ; aucune fusion ni réinitialisation automatique ne sera effectuée."
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily Project",
+    "OPEN_HUB": "Ouvrir aily Project dans le navigateur",
+    "LOCAL_EXAMPLES": "Exemples locaux",
+    "HUB_OFFLINE": "Hors connexion. Les projets se chargeront à la reconnexion.",
     "PRODUCT_PREVIEW": "Aperçu des produits",
     "PREVIOUS_PAGE": "Page précédente",
     "NEXT_PAGE": "Page suivante",

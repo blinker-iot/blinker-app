@@ -142,6 +142,10 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "このデバイスには既にクラウド接続の登録があります。元のデバイス登録を確認して使用してください。自動的な統合やリセットは行われません。"
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily プロジェクト",
+    "OPEN_HUB": "ブラウザで aily プロジェクトを開く",
+    "LOCAL_EXAMPLES": "ローカルのサンプル",
+    "HUB_OFFLINE": "オフラインです。再接続するとプロジェクトが自動的に読み込まれます。",
     "PRODUCT_PREVIEW": "製品プレビュー",
     "PREVIOUS_PAGE": "前のページ",
     "NEXT_PAGE": "次のページ",

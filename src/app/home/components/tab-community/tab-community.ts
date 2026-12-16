@@ -1,6 +1,7 @@
-import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, ViewChild } from '@angular/core';
+import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { IonButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar } from '@ionic/angular/standalone';
+import { Capacitor } from '@capacitor/core';
+import { IonButtons, IonContent, IonHeader, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 
 import {
@@ -8,13 +9,30 @@ import {
   filterCommunityStories, matchesTranslatedContent, pageCommunityItems,
 } from '../../community-content';
 
+// Capacitor's Android WebMessageListener filters subframes and exposes event
+// methods. The legacy addJavascriptInterface bridge only exposes postMessage
+// and injects it into every frame. Never load a remote page in that WebView
+// or in a native runtime for which subframe isolation is not established.
+export function supportsProjectFrame(platform: string, origin: string, bridge?: {
+  postMessage?: unknown; addEventListener?: unknown; removeEventListener?: unknown;
+}): boolean {
+  if (origin === 'https://hub.yiyu.pro') return false;
+  if (platform === 'web') return !bridge;
+  return platform === 'android' && typeof bridge?.postMessage === 'function'
+    && typeof bridge.addEventListener === 'function' && typeof bridge.removeEventListener === 'function';
+}
+
 @Component({
   selector: 'app-tab-community',
   templateUrl: 'tab-community.html',
   styleUrls: ['tab-community.scss'],
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonButton, IonContent, TranslatePipe],
+  host: {
+    '(window:offline)': 'online.set(false)',
+    '(window:online)': 'online.set(true)',
+  },
+  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonContent, TranslatePipe],
 })
 export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   @ViewChild(IonContent) private content?: IonContent;
@@ -22,6 +40,11 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   readonly categories = COMMUNITY_CATEGORIES;
   readonly inspirationCards = COMMUNITY_STORIES;
   readonly products = COMMUNITY_PRODUCTS;
+  readonly online = signal(navigator.onLine !== false);
+  readonly tabActive = signal(true);
+  readonly supportsFrame = supportsProjectFrame(Capacitor.getPlatform(), location.origin,
+    (window as Window & { androidBridge?: Parameters<typeof supportsProjectFrame>[2] }).androidBridge);
+  showProjects = true;
   activeCategory: CommunityCategoryId = 'recommended';
   searchVisible = false;
   private keyword = '';
@@ -63,6 +86,17 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   get pagination() { return this.activeCategory === 'products' ? this.productPage : this.storyPage; }
 
   constructor(private translate: TranslateService) {}
+
+  ionViewWillEnter() { this.tabActive.set(true); }
+  ionViewDidLeave() { this.tabActive.set(false); }
+
+  toggleProjects() {
+    if (!this.showProjects) this.rememberScroll();
+    this.showProjects = !this.showProjects;
+    this.scrollRevision++;
+    this.scrollElement = undefined;
+    this.restorePending = !this.showProjects;
+  }
 
   selectCategory(category: CommunityCategoryId) {
     if (category === this.activeCategory) return;

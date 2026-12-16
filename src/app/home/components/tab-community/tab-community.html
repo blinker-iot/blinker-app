@@ -1,22 +1,36 @@
 <ion-header
   class="main-tab-header home-tab-header discover-header"
-  [class.search-visible]="searchVisible"
+  [class.search-visible]="!showProjects && searchVisible"
 >
   <ion-toolbar>
     <ion-title>{{ 'NAVIGATION.COMMUNITY' | translate }}</ion-title>
     <ion-buttons slot="end">
-      <ion-button
-        class="header-action"
-        [class.active]="searchVisible"
-        [attr.aria-label]="(searchVisible ? 'COMMUNITY.CLOSE_SEARCH' : 'COMMUNITY.SEARCH') | translate"
-        [attr.aria-expanded]="searchVisible"
-        aria-controls="community-search-field"
-        (click)="toggleSearch()"
-      >
-        <i [class]="searchVisible ? 'fa-light fa-xmark' : 'fa-light fa-magnifying-glass'" aria-hidden="true"></i>
-      </ion-button>
+      @if (showProjects) {
+        <a class="hub-external" href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer"
+          [attr.aria-label]="'COMMUNITY.OPEN_HUB' | translate" [title]="'COMMUNITY.OPEN_HUB' | translate">
+          <i class="fa-light fa-arrow-up-right-from-square" aria-hidden="true"></i>
+        </a>
+      } @else {
+        <button type="button" class="header-action"
+          [class.active]="searchVisible"
+          [attr.aria-label]="(searchVisible ? 'COMMUNITY.CLOSE_SEARCH' : 'COMMUNITY.SEARCH') | translate"
+          [attr.aria-expanded]="searchVisible"
+          aria-controls="community-search-field"
+          (click)="toggleSearch()">
+          <i [class]="searchVisible ? 'fa-light fa-xmark' : 'fa-light fa-magnifying-glass'" aria-hidden="true"></i>
+        </button>
+      }
+      @if (!searchVisible) {
+        <button type="button" class="hub-switch"
+          [attr.aria-label]="(showProjects ? 'COMMUNITY.LOCAL_EXAMPLES' : 'COMMUNITY.PROJECT_HUB') | translate"
+          [title]="(showProjects ? 'COMMUNITY.LOCAL_EXAMPLES' : 'COMMUNITY.PROJECT_HUB') | translate"
+          (click)="toggleProjects()">
+          <i [class]="showProjects ? 'fa-light fa-book-open' : 'fa-light fa-compass'" aria-hidden="true"></i>
+        </button>
+      }
     </ion-buttons>
   </ion-toolbar>
+  @if (!showProjects) {
   <div id="community-search-field">
     @if (searchVisible) {
       <div class="search-field">
@@ -51,9 +65,34 @@
       </button>
     }
   </div>
+  }
 </ion-header>
 
-<ion-content fullscreen="true" [scrollEvents]="true" (ionScroll)="rememberScroll($event)">
+<ion-content fullscreen="true" [scrollY]="!showProjects" [scrollEvents]="!showProjects" (ionScroll)="rememberScroll($event)">
+  @if (showProjects) {
+    <section slot="fixed" class="project-hub" [attr.aria-label]="'COMMUNITY.PROJECT_HUB' | translate">
+      @if (supportsFrame && online()) {
+        @if (tabActive()) {
+          <iframe src="https://hub.yiyu.pro/" [title]="'COMMUNITY.PROJECT_HUB' | translate"
+            sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"
+            allow="camera 'none'; microphone 'none'; geolocation 'none'; bluetooth 'none'; usb 'none'; serial 'none'; clipboard-read 'none'; clipboard-write 'none'">
+          </iframe>
+        }
+      } @else {
+        <div class="hub-fallback">
+          <h2>{{ 'COMMUNITY.PROJECT_HUB' | translate }}</h2>
+          @if (!online()) {
+            <p role="status">{{ 'COMMUNITY.HUB_OFFLINE' | translate }}</p>
+          } @else {
+            <a href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer">
+              {{ 'COMMUNITY.OPEN_HUB' | translate }}
+            </a>
+          }
+          <button type="button" (click)="toggleProjects()">{{ 'COMMUNITY.LOCAL_EXAMPLES' | translate }}</button>
+        </div>
+      }
+    </section>
+  } @else {
   <div slot="fixed" class="top-scroll-mask" aria-hidden="true"></div>
 
   <div class="discover-content">
@@ -146,4 +185,5 @@
       }
     </div>
   </div>
+  }
 </ion-content>

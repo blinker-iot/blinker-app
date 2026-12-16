@@ -142,6 +142,10 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "此設備已有雲端接入記錄，請核對並使用原有設備記錄；不會自動合併或重設。"
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily 專案社群",
+    "OPEN_HUB": "在瀏覽器中開啟專案社群",
+    "LOCAL_EXAMPLES": "本機範例",
+    "HUB_OFFLINE": "目前沒有網絡連接，連線後將自動載入專案。",
     "PRODUCT_PREVIEW": "產品預覽",
     "PREVIOUS_PAGE": "上一頁",
     "NEXT_PAGE": "下一頁",

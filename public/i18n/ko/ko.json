@@ -142,6 +142,10 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "이 기기에는 이미 클라우드 연결 기록이 있습니다. 기존 기기 기록을 확인하고 사용하세요. 자동으로 병합하거나 초기화하지 않습니다."
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily 프로젝트",
+    "OPEN_HUB": "브라우저에서 aily 프로젝트 열기",
+    "LOCAL_EXAMPLES": "로컬 예제",
+    "HUB_OFFLINE": "오프라인 상태입니다. 다시 연결되면 프로젝트가 자동으로 로드됩니다.",
     "PRODUCT_PREVIEW": "제품 미리보기",
     "PREVIOUS_PAGE": "이전 페이지",
     "NEXT_PAGE": "다음 페이지",

@@ -287,6 +287,10 @@
     "OLD_DEVICE_API_PENDING": "The migration service is not connected yet. Please try again later."
   },
   "COMMUNITY": {
+    "PROJECT_HUB": "aily Project",
+    "OPEN_HUB": "Open aily Project in a browser",
+    "LOCAL_EXAMPLES": "Local examples",
+    "HUB_OFFLINE": "You’re offline. Projects will load when you reconnect.",
     "PRODUCT_PREVIEW": "Product preview",
     "PREVIOUS_PAGE": "Previous page",
     "NEXT_PAGE": "Next page",
