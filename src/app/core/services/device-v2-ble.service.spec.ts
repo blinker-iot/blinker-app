@@ -25,6 +25,86 @@ function createService(http: any, cache: any, data: any): DeviceV2BleService {
   return new DeviceV2BleService(http, cache, data, { active: new BehaviorSubject(true) } as any);
 }
 
+describe('owner-only provisioning connection from settings', () => {
+  const id = 'provision-test';
+  function setup() {
+    const device = {cloudEnabled:true, config:{isShared:false}};
+    const data = {authDataChanged:new Subject(),sessionEpoch:1,auth:{uuid:'owner'},getDevice:()=>device};
+    const service = createService({}, {}, data);
+    const load = vi.fn(async () => ({logicalDeviceId:id,state:'active',permissions:15,accessEpoch:1,credentialVersion:1,
+      presenceKeys:[{accessEpoch:1,version:1,key:new Uint8Array(16).fill(4)}],
+      controllerId:new Uint8Array(16).fill(1),deviceInstanceId:new Uint8Array(16).fill(2),controllerSecret:new Uint8Array(32).fill(3)}));
+    vi.spyOn(service as any,'credentialStore').mockReturnValue({load,captureScope:()=>()=>{}});
+    return {service,device,load};
+  }
+  it.each([true,false])('acquires on tap and releases just the page owner (supported=%s)', async supported => {
+    const {service} = setup(), page = new AbortController(), seen: string[] = [];
+    const disconnect = vi.spyOn(service,'disconnect').mockResolvedValue();
+    const internal = service as any;
+    const acquire = vi.spyOn(service,'ensureReady').mockImplementation(async (logicalDeviceId,_,context,admission)=>{
+      const session = { state:'ready',subscribeClosed:vi.fn() };
+      internal.active={logicalDeviceId,context,session,admission};
+      internal.taskClients.set(session,{canSwitchProvisioning:()=>supported});
+    });
+    const watch = service.watchProvisioningSwitch(id).subscribe(v=>seen.push(v));
+    await vi.waitFor(()=>expect(seen.at(-1)).toBe('connectable'));
+    expect(acquire).not.toHaveBeenCalled();
+    const status = await service.connectProvisioningSwitch(id,page.signal);
+    expect(status).toBe(supported?'available':'unsupported');
+    const admission = acquire.mock.calls[0][3]!;
+    expect(admission).toBeDefined();
+    if (supported) {
+      expect(seen.at(-1)).toBe('available');
+      expect(disconnect).not.toHaveBeenCalled();
+    }
+    page.abort();
+    expect(admission.signal.aborted).toBe(true);
+    expect(disconnect).toHaveBeenCalledExactlyOnceWith(id,admission);
+    watch.unsubscribe();
+    internal.active=undefined;
+    service.ngOnDestroy();
+  });
+  it('never takes over another connection or starts discovery without owner access', async () => {
+    const {service,device,load} = setup();
+    const connect = vi.spyOn(service,'ensureReady'), page = new AbortController();
+    device.config.isShared=true;
+    expect(await service.connectProvisioningSwitch(id,page.signal)).toBe('unavailable');
+    device.config.isShared=false;
+    (service as any).opening = {logicalDeviceId:'another'};
+    expect(await service.connectProvisioningSwitch(id,page.signal)).toBe('unavailable');
+    expect(connect).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    (service as any).opening=undefined;
+    service.ngOnDestroy();
+  });
+  it('does not start a scan when the authorized presence key is missing',async()=>{
+    const {service,load} = setup();
+    const admin = await load();
+    load.mockResolvedValue({...admin,presenceKeys:[]});
+    const acquire = vi.spyOn(service,'ensureReady');
+    expect(await service.connectProvisioningSwitch(id,new AbortController().signal)).toBe('unavailable');
+    expect(acquire).not.toHaveBeenCalled();
+    service.ngOnDestroy();
+  });
+  it('bounds stalled credential reads and never opens a late link',async()=>{
+    const {service,load} = setup();
+    vi.useFakeTimers();
+    try {
+      let settle!:()=>void;
+      const admin = await load();
+      load.mockImplementationOnce(()=>new Promise(resolve=>{settle=()=>resolve(admin);}));
+      const connect = vi.spyOn(service,'ensureReady');
+      const result = service.connectProvisioningSwitch(id,new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(15001);
+      expect(await result).toBe('unavailable');
+      settle();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connect).not.toHaveBeenCalled();
+      expect(admin.controllerSecret.some(Boolean)).toBe(false);
+    } finally { vi.useRealTimers(); service.ngOnDestroy(); }
+  });
+});
+
 it('keeps closed deployment presence and adapter monitoring inert without reading credentials', async () => {
   environment.deployment = cloudBetaCapabilities;
   const initialize = vi.spyOn(BleClient, 'initialize');

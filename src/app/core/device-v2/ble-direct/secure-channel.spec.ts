@@ -6,6 +6,17 @@ import { BleDirectSecureChannel } from './secure-channel';
 import { BleDirectRecordLink, BleDirectTarget } from './transport';
 import { BleApplicationMode } from './wire';
 
+it('checks the current provisioning grant both before and after asynchronous encryption', async () => {
+  const link = new ConcurrentProbeLink();
+  const check = vi.fn().mockImplementationOnce(() => {}).mockImplementation(() => { throw Error('expired'); });
+  const channel = new BleDirectSecureChannel('dev',link,new ConcurrentProbeSecure() as unknown as DirectSecureInitiator,
+    512,1,undefined,undefined,undefined,check);
+  const frame = channel.createFrame(Bbp2MessageKind.NetworkMaintenance,Bbp2FrameFlag.AckRequired,Uint8Array.of(1,2));
+  await expect(channel.send(frame)).rejects.toThrow('expired');
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(link.sent).toBe(0);
+});
+
 class ConcurrentProbeSecure {
   active = 0;
   maximumConcurrent = 0;

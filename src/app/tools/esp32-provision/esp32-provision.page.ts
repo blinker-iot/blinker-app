@@ -23,6 +23,7 @@ import {
 } from '@ionic/angular/standalone';
 import { ActivatedRoute } from '@angular/router';
 import { API } from 'src/app/configs/api.config';
+import { queryOnProvisioningTransport } from 'src/app/core/device-v2/provisioning/wifiprov-switch-query';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
 import { OppoBleDiagnostics } from './oppo-ble-diagnostics';
@@ -312,6 +313,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private accountContext?: ProvisionAccountContext;
   private reconfigureContext?: DeviceKeyContext;
   private readonly reconfigureTarget: string | null;
+  verifySwitch: boolean;
+  private verifiedSwitchSession?: { selected: ProvisioningDevice; generation: number };
+  switchCheckMessage = '';
+  private switchChecking?: object;
   private reconfigureReady = false;
   private reconfigureAbort?: AbortController;
   // clearState is not proof that SDK callbacks can no longer rebind the process.
@@ -392,6 +397,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   ) {
     this.reconfigureTarget = this.route.snapshot.queryParamMap.get('mode') === 'reconfigure'
       ? this.route.snapshot.queryParamMap.get('logicalDeviceId') ?? '' : null;
+    this.verifySwitch = !!this.reconfigureTarget && this.route.snapshot.queryParamMap.get('verifySwitch') === '1';
     this.controllerCredentials = new CapacitorBleControllerCredentialStore(
       () => captureDeviceV2AccountContext(this.dataService, API.BASE_URL),
     );
@@ -435,7 +441,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get operationBusy(): boolean {
-    return this.unknownRecoveryLoading || this.recoveryBusy || this.manualPreparing || !!this.localAcquisition || !!this.discoveryStopping
+    return !!this.switchChecking || this.unknownRecoveryLoading || this.recoveryBusy || this.manualPreparing || !!this.localAcquisition || !!this.discoveryStopping
       || this.phase === 'context' || this.isConnecting || this.isProvisioning || this.scanningNetworks
       || this.completionChecking || this.completionOpening || this.nearbySoftApScanning;
   }
@@ -454,7 +460,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get canProvision(): boolean {
-    return !this.unknownWiFi && !this.readOnlySoftAp && this.canOperate && this.sessionReady
+    return !this.verifySwitch && !this.unknownWiFi && !this.readOnlySoftAp && this.canOperate && this.sessionReady
       && !this.operationBusy && !this.isScanning
       && !!this.ssid.trim()
       && (!this.usesRekeyPilot || (this.rekeyPilotReady && this.selectedDevice?.transport === 'ble'))
@@ -525,7 +531,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get readOnlySoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && !this.manualWritableSoftAp; }
   get canUseFirstInstall(): boolean { return !this.reconfiguring && supportsFirstInstall(this.capabilities); }
   get canUseWifiReconfigure(): boolean {
-    return !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
+    return !this.verifySwitch && !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
   }
   get canBeginWifiReconfigure(): boolean {
     return !this.nativeRestartRequired && this.canUseWifiReconfigure && this.current(this.generation) && !this.completion && !this.unknownWiFi
@@ -666,6 +672,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.cloudNetworkAbort.abort();
     this.reconfigureAbort?.abort();
     this.reconfigureReady = false;
+    this.verifiedSwitchSession = undefined;
     this.clearScanTimer();
     this.clearNearbySoftAp();
     this.selectedDevice = undefined;
@@ -914,6 +921,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   async connectSoftAp(mode: SoftApConnectionMode = 'sdk-managed', purpose?: SoftApPurpose): Promise<void> {
+    if (this.verifySwitch && (mode !== 'sdk-managed' || purpose)) return;
     if (this.usesRekeyPilot) return;
     const wifiReconfigure = purpose === 'blinker-wifi-reconfigure';
     if ((!this.canOperate && !(wifiReconfigure && this.canBeginWifiReconfigure))
@@ -1015,6 +1023,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   async scanWifiNetworks(): Promise<void> {
+    if (this.verifySwitch) return;
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
     this.scanningNetworks = true;
@@ -1545,7 +1554,68 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
     this.selectedDevice = connected;
     this.phase = 'ready';
+    if (this.verifySwitch) {
+      this.verifiedSwitchSession = undefined;
+      this.switchCheckMessage = '请确认连接的是原设备，再核对上次切换。';
+      this.statusMessage = this.switchCheckMessage;
+      return;
+    }
     this.statusMessage = '设备已连接，可以选择目标 Wi-Fi';
+    await this.scanWifiNetworks();
+  }
+
+  async verifyProvisioningSwitch(): Promise<void> {
+    const selected = this.selectedDevice, expected = this.reconfigureContext;
+    if (!this.verifySwitch || this.switchVerified || this.usesRekeyPilot || !expected || !this.reconfigureContextCurrent()
+      || !this.canOperate || this.operationBusy || this.phase !== 'ready' || !selected?.connected
+      || selected.security !== 1 || !['softap', 'ble'].includes(selected.transport)
+      || this.readOnlySoftAp || this.manualWritableSoftAp || (selected.transport === 'softap' && !this.softApStages)) return;
+    const generation = this.generation, controller = this.cloudNetworkAbort, stages = this.softApStages;
+    const ticket = this.switchChecking = {};
+    const fallback = '还没确认切换结果。请核对原设备和连接方式，不要重复发送切换请求。';
+    this.switchCheckMessage = '正在核对上次切换…';
+    try {
+      const account = this.currentAccount();
+      const check = () => {
+        this.checkAccount(account);
+        if (this.switchChecking !== ticket || !this.current(generation) || !this.canOperate
+          || this.selectedDevice !== selected || !selected.connected || this.reconfigureContext !== expected
+          || !this.reconfigureContextCurrent() || stages !== this.softApStages || (stages && stages.state !== 'local'))
+          throw Error('WIFIPROV_DEVICE_CONTEXT_CHANGED');
+      };
+      const outcome = await queryOnProvisioningTransport(account, expected, selected.transport, this.controllerCredentials,
+        controller.signal, check, () => {
+          if (this.current(generation) && this.selectedDevice === selected && !controller.signal.aborted)
+            this.suspendPage('核对超时。请重新连接原设备，切换请求不会重发。');
+        }, async () => decodeBlinkerConfigInfo(await this.provisioningTransport.request(
+          BLINKER_CONFIG_ENDPOINT, encodeBlinkerConfigInfoRequest()), true),
+        body => this.localStep(() => {
+          check();
+          return this.rawProvisioningTransport.request('blinker-maint-v1', body);
+        }, true));
+      if (!this.current(generation) || this.switchChecking !== ticket) return;
+      check();
+      if (outcome === 'ready') this.verifiedSwitchSession = {selected, generation};
+      this.switchCheckMessage = outcome === 'ready' ? '已确认原设备进入配网模式，可以继续选择 Wi-Fi。'
+        : outcome === 'rejected' ? '设备未接受切换。请返回原设备设置核对权限。' : fallback;
+    } catch {
+      if (this.current(generation)) this.switchCheckMessage = fallback;
+    } finally {
+      if (this.switchChecking === ticket) this.switchChecking = undefined;
+      if (this.current(generation)) this.cdr.markForCheck();
+    }
+  }
+
+  get switchVerified(): boolean {
+    const match = this.verifiedSwitchSession;
+    return !!match && this.verifySwitch && this.current(match.generation) && this.selectedDevice === match.selected
+      && match.selected.connected && this.reconfigureContextCurrent() && this.phase === 'ready' && this.canOperate;
+  }
+
+  async continueVerifiedSwitch(): Promise<void> {
+    if (!this.switchVerified || this.operationBusy) return;
+    this.verifiedSwitchSession = undefined;
+    this.verifySwitch = false;
     await this.scanWifiNetworks();
   }
 

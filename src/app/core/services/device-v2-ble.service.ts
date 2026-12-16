@@ -7,7 +7,10 @@ export function admittedTypedBleTasksFactory() { const p=inject(TASK_BLE_CARRIER
 export const ADMITTED_ADMIN_BLE_TYPED_TASKS = new InjectionToken<boolean>('admitted typed BLE task channel', {providedIn:'root',factory:admittedTypedBleTasksFactory});
 import { BleClient } from '@capacitor-community/bluetooth-le';
 import { WiFiProv, type ProvisionOptions } from 'capacitor-wifiprov';
-import { BehaviorSubject, Observable, Subject, Subscription, distinctUntilChanged, filter, map } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, Subscription, distinctUntilChanged, filter, map, merge, switchMap } from 'rxjs';
+import { eligibleAdmin } from '../device-v2/ble-direct/network-maintenance';
+import { provisioningJournal, provisioningChanges, provisioningKey } from '../device-v2/ble-direct/provisioning-journal';
+import type { ProvisioningBearer, ProvisioningSwitchResult } from '../device-v2/ble-direct/network-maintenance';
 
 import { API } from '../../configs/api.config';
 import {
@@ -197,6 +200,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   private readonly accountLinks = new Set<BleDirectRecordLink>();
   private readonly accountSessions = new Set<BleDirectSession>();
   private readonly taskClients = new WeakMap<BleDirectSession, BleDirectClient>();
+  private readonly modeChanged = new Subject<void>();
   private taskPreparing = false;
   private taskRenewalUnknown = false;
   private active?: ActiveBleSession;
@@ -251,6 +255,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       if (this.accountSessionEpoch === data.sessionEpoch) return;
       this.accountSessionEpoch = data.sessionEpoch;
       this.resetAccountSession();
+      this.modeChanged.next();
     }));
 
     this.subscriptions.add(appVisibility.transitions?.subscribe(({ reason }) => {
@@ -311,6 +316,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     this.subscriptions.unsubscribe();
     this.resetAccountSession();
     this.credentialChanges.complete();
+    this.modeChanged.complete();
   }
 
   async accessRegistrationSources(): Promise<DeviceV2AccessRegistrationSource[]> {
@@ -1194,6 +1200,136 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     return this.connectionState(logicalDeviceId).asObservable();
   }
 
+  watchProvisioningSwitch(id: string): Observable<'available' | 'connectable' | 'pending' | 'unavailable'> {
+    return merge(this.watchConnection(id), this.watchCredentialChanges(id), this.modeChanged, provisioningChanges).pipe(
+      switchMap(async () => {
+        try {
+          const context = this.accountContext();
+          this.assertProvisioningOwner(id, context);
+          if (provisioningJournal.pending(provisioningKey(context, id))) return 'pending' as const;
+          if (!this.active) {
+            if (!this.opening && await this.hasProvisioningAdmin(id,context)) return 'connectable' as const;
+            return 'unavailable' as const;
+          }
+          this.provisioningAccess(id, context);
+          return 'available' as const;
+        } catch { return 'unavailable' as const; }
+      }), distinctUntilChanged());
+  }
+
+  private assertProvisioningOwner(id: string, context: DeviceV2AccountContext) {
+    this.assertAccount(context);
+    const device = this.data.getDevice(id);
+    if (!environment.deployment.directAccess || !this.appActive || !id || !device || !device.cloudEnabled ||
+      device.gatewayRouted || device.config?.isShared || device.config?.disabled || this.data.auth?.uuid !== context.accountId)
+      throw Error('NETWORK_MAINTENANCE_UNAVAILABLE');
+  }
+
+  private async hasProvisioningAdmin(id: string, context: DeviceV2AccountContext) {
+    this.assertProvisioningOwner(id,context);
+    const store = this.credentialStore(context), scope = store.captureScope(id);
+    const admin = await store.load(id);
+    try {
+      scope();
+      this.assertProvisioningOwner(id,context);
+      return !!admin && admin.logicalDeviceId === id && eligibleAdmin(admin)
+        && authorizedPresenceCandidates(id,admin).some(candidate => candidate.accessEpoch === admin.accessEpoch
+          && candidate.version > 0 && candidate.key.length === 16 && candidate.key.some(Boolean));
+    } finally { if (admin) clearBleControllerCredentialSecrets(admin); }
+  }
+
+  // Settings outlives the ordinary device page. Acquire a separate connection
+  // only on tap and retire this exact admission on leave or failed negotiation.
+  async connectProvisioningSwitch(id: string, signal: AbortSignal): Promise<'available' | 'unsupported' | 'unavailable'> {
+    if (signal.aborted || this.active || this.opening) return 'unavailable';
+    const abort = new AbortController();
+    const cancel = () => abort.abort();
+    const timer = setTimeout(cancel,15000);
+    const deadline = performance.now() + 15000, wall = Date.now() + 15000;
+    let attached = false;
+    signal.addEventListener('abort',cancel,{once:true});
+    try {
+      const context = this.accountContext();
+      const check = () => {
+        this.assertProvisioningOwner(id,context);
+        if (abort.signal.aborted || signal.aborted || (!attached && (performance.now() >= deadline || Date.now() >= wall)))
+          throw Error('NETWORK_MAINTENANCE_EXPIRED');
+      };
+      const admission: BleDirectConnectionAdmission = {signal:abort.signal,assertActive:check,assertAcquire:check};
+      const release = () => {
+        void this.disconnect(id,admission).catch(() => undefined).finally(() => this.modeChanged.next());
+      };
+      abort.signal.addEventListener('abort',release,{once:true});
+      const acquisition = async () => {
+        check();
+        if (provisioningJournal.pending(provisioningKey(context,id)) || !await this.hasProvisioningAdmin(id,context))
+          return 'unavailable' as const;
+        check();
+        if (this.active || this.opening || provisioningJournal.pending(provisioningKey(context,id))) return 'unavailable' as const;
+        await this.ensureReady(id,12000,context,admission);
+        check();
+        const active = this.active as ActiveBleSession | undefined;
+        if (!active || active.admission !== admission) return 'unavailable' as const;
+        if (!this.taskClients.get(active.session)?.canSwitchProvisioning(active.session)) return 'unsupported' as const;
+        this.provisioningAccess(id,context);
+        attached = true;
+        active.session.subscribeClosed(() => {
+          signal.removeEventListener('abort',cancel);
+          if (this.active === active) cancel();
+        });
+        this.modeChanged.next();
+        return 'available' as const;
+      };
+      return await Promise.race([acquisition(),new Promise<'unavailable'>(resolve => {
+        if (abort.signal.aborted) resolve('unavailable');
+        else abort.signal.addEventListener('abort',()=>resolve('unavailable'),{once:true});
+      })]);
+    } catch { return 'unavailable'; }
+    finally {
+      clearTimeout(timer);
+      if (!attached) {
+        signal.removeEventListener('abort',cancel);
+        cancel();
+      }
+    }
+  }
+
+  requestProvisioningSwitch(id: string, target: ProvisioningBearer, signal: AbortSignal): Promise<ProvisioningSwitchResult> {
+    if (target !== 'ble' && target !== 'softap') return Promise.resolve('unavailable');
+    return this.runProvisioningSwitch(id, target, signal);
+  }
+
+  queryProvisioningSwitch(id: string, signal: AbortSignal): Promise<ProvisioningSwitchResult> {
+    return this.runProvisioningSwitch(id, undefined, signal);
+  }
+
+  private provisioningAccess(id: string, context: DeviceV2AccountContext) {
+    this.assertProvisioningOwner(id,context);
+    const active = this.active;
+    const client = active && this.taskClients.get(active.session);
+    if (!id || !active || !this.appActive || active.logicalDeviceId !== id || !sameAccountContext(active.context, context)
+      || !client?.canSwitchProvisioning(active.session)) throw Error('NETWORK_MAINTENANCE_UNAVAILABLE');
+    active.admission?.signal.throwIfAborted();
+    active.admission?.assertActive();
+    return {active, client};
+  }
+
+  private async runProvisioningSwitch(id: string, target: ProvisioningBearer | undefined,
+    signal: AbortSignal): Promise<ProvisioningSwitchResult> {
+    try {
+      const context = this.accountContext();
+      const {active, client} = this.provisioningAccess(id, context);
+      const generation = this.generation;
+      const guard = () => {
+        if (generation !== this.generation || this.provisioningAccess(id, context).active !== active)
+          throw Error('NETWORK_MAINTENANCE_RETIRED');
+      };
+      return await this.useOrdinaryDirect(id, context, () => provisioningJournal.execute(provisioningKey(context, id),
+        target, signal, guard, () => { void active.session.close().catch(() => undefined); },
+        (window, prior, remember) => client.switchProvisioning(active.session, prior?.target ?? target!, prior, window, remember)));
+    } catch { return 'unavailable'; }
+  }
+
   watchAdapterEnabled(): Observable<boolean | null> {
     void this.ensureAdapterMonitoring();
     return this.adapterEnabled.asObservable();
@@ -1653,6 +1789,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     link: BleDirectRecordLink = new CapacitorBleDirectRecordLink(),
     context: DeviceV2AccountContext = this.accountContext(),
     normalActive = false,
+    maintenanceEnabled = false,
   ): BleDirectClient {
     return new BleDirectClient(
       link, this.accountBoundApi(context), this.credentialStore(context),
@@ -1662,6 +1799,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
       },
       this.admittedTypedTasks === true && normalActive,
       () => { this.assertAccount(context); if (!this.appActive) throw Error('ADMIN_TASK_PRIVATE_RETIRED'); },
+      maintenanceEnabled,
     );
   }
 
@@ -2156,7 +2294,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         const cancelLink = () => { void link.disconnect().catch(() => undefined); };
         signal.addEventListener('abort', cancelLink, { once: true });
         try {
-          const client = this.client(link, context, this.typedDeviceAllowed(logicalDeviceId, context));
+          const client = this.client(link, context, this.typedDeviceAllowed(logicalDeviceId, context), !taskBootstrap);
           session = await client.connect(logicalDeviceId, target, taskBootstrap);
           this.taskClients.set(session, client);
           this.trackSession(session, link);

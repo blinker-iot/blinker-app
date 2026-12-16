@@ -3,7 +3,7 @@
     <ion-buttons slot="start">
       <ion-back-button defaultHref="/home/tools" text=""></ion-back-button>
     </ion-buttons>
-    <ion-title>{{ reconfiguring ? '设备重新配网' : 'ESP32 配网' }}</ion-title>
+    <ion-title>{{ verifySwitch ? '核对配网方式' : reconfiguring ? '设备重新配网' : 'ESP32 配网' }}</ion-title>
   </ion-toolbar>
 </ion-header>
 
@@ -97,6 +97,9 @@
           <span class="protocol-chip">Security {{ security }}</span>
         </div>
 
+        @if (verifySwitch) {
+          <p class="scan-timing" role="note">请选择设备切换后的连接方式。此页只核对原请求，不发送 Wi-Fi 配置。</p>
+        }
         <div class="transport-switch" role="group" aria-label="配网传输方式">
           <button type="button" [class.active]="transport === 'ble'" [attr.aria-pressed]="transport === 'ble'" [disabled]="!canOperate || operationBusy || isScanning" (click)="setTransport('ble')">
             <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>BLE
@@ -265,6 +268,18 @@
         <button type="button" [disabled]="!canOperate || operationBusy" (click)="startOver()">更换</button>
       </section>
 
+      @if (verifySwitch) {
+        <section class="form-card">
+          <p role="status">{{ switchCheckMessage }}</p>
+          @if (switchVerified) {
+            <button type="button" class="primary-button" id="continue-mode" [disabled]="operationBusy"
+              (click)="continueVerifiedSwitch()">继续配网</button>
+          } @else {
+            <button type="button" class="primary-button" id="check-mode" [disabled]="!canOperate || operationBusy"
+              (click)="verifyProvisioningSwitch()">核对上次切换</button>
+          }
+        </section>
+      } @else {
       <section class="form-card wifi-card">
         <div class="section-title">
           <div><span>步骤 2</span><h2>{{ readOnlySoftAp ? '设备扫描结果（只读）' : '选择目标 Wi-Fi' }}</h2></div>
@@ -329,6 +344,7 @@
         </button>
         }
       </section>
+      }
     }
 
     @if (completion; as completed) {

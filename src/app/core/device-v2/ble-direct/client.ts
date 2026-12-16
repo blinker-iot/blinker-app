@@ -1,4 +1,5 @@
-import { decodeDirectDeviceHelloBody, encodeDirectAppHelloBody } from '../../protocol/device-v2/direct-hello';
+import { decodeDirectDeviceHelloBody, encodeDirectAppHelloBody, DIRECT_FEATURE_NETWORK_MAINTENANCE } from '../../protocol/device-v2/direct-hello';
+import { eligibleAdmin, MaintenanceWindow, ProvisioningBearer, ProvisioningOperation } from './network-maintenance';
 import {
   Bbp2FrameFlag,
   Bbp2MessageKind,
@@ -142,6 +143,9 @@ class InitialCloudRegistrationSession extends BleDirectSession {
 import { createAdminTaskPrivateHolder, AdminTaskPrivateLease, AdminTaskNonceReservation, AdminTaskDeadline } from './admin-task-private-holder';
 
 export class BleDirectClient {
+  private readonly maintenance = new WeakMap<BleDirectSession, {
+    check(): void; current?: () => void; controller: Uint8Array; instance: Uint8Array; epoch: number; version: number;
+  }>();
   private readonly credentialScopes = new WeakMap<object, () => void>();
   private readonly taskHolders = new WeakMap<BleDirectSession, ReturnType<typeof createAdminTaskPrivateHolder>>();
   private typedConnectionGeneration = 0;
@@ -155,7 +159,36 @@ export class BleDirectClient {
     private readonly loadManifest?: (logicalDeviceId: string) => DeviceV2Manifest | undefined,
     private readonly typedAdminTasksEnabled = false,
     private readonly checkAccount?: () => void,
+    private readonly maintenanceEnabled = false,
   ) {}
+
+  canSwitchProvisioning(session: BleDirectSession): boolean {
+    const access = this.maintenance.get(session);
+    if (!access || session.state !== 'ready') return false;
+    try { access.check(); return true; } catch { return false; }
+  }
+
+  async switchProvisioning(session: BleDirectSession, target: ProvisioningBearer, prior: ProvisioningOperation | undefined,
+    window: MaintenanceWindow, remember: (op: ProvisioningOperation) => void) {
+    const access = this.maintenance.get(session);
+    if (!access || access.current) throw Error('NETWORK_MAINTENANCE_UNAVAILABLE');
+    const check = () => { window.check(); access.check(); };
+    check();
+    access.current = check;
+    let admin: BleControllerCredential | undefined;
+    try {
+      admin = await this.requireCredential(session.logicalDeviceId);
+      check();
+      if (!eligibleAdmin(admin) || admin.logicalDeviceId !== session.logicalDeviceId ||
+        !constantTimeEqual(access.controller, admin.controllerId) || !constantTimeEqual(access.instance, admin.deviceInstanceId) ||
+        access.epoch !== admin.accessEpoch || access.version !== admin.credentialVersion)
+        throw Error('NETWORK_MAINTENANCE_CREDENTIAL_CHANGED');
+      return await session.exchangeProvisioning(admin, target, prior, { check, remaining: window.remaining }, remember);
+    } finally {
+      access.current = undefined;
+      if (admin) clearBleControllerCredentialSecrets(admin);
+    }
+  }
 
   captureAdminTaskPrivateLease(session: BleDirectSession, reservation?:AdminTaskNonceReservation): AdminTaskPrivateLease | undefined {
     if (!this.typedAdminTasksEnabled || session.state !== 'ready') return undefined;
@@ -741,13 +774,15 @@ export class BleDirectClient {
     registration?: RegistrationAuthentication,
   ): Promise<BleDirectSession> {
     const checkScope = !registration ? this.credentialScopes.get(credential) : undefined;
-    const checkTransport = !registration && this.typedAdminTasksEnabled === true && checkScope && this.store.subscribeChanges
+    const checkTransport = !registration && (this.typedAdminTasksEnabled || this.maintenanceEnabled) && checkScope && this.store.subscribeChanges
       ? this.link.captureGeneration?.() : undefined;
     const ordinary = credential as Partial<BleControllerCredential>;
     const requestTyped = !registration && this.typedAdminTasksEnabled === true && !!checkTransport && !!checkScope
       && ordinary.state === 'active' && ordinary.permissions === 15 && !ordinary.keyRotation
       && !ordinary.cloudContext && (ordinary.source ?? 'enrollment') === 'enrollment';
-    const check = () => { registration?.check(); if (requestTyped) { checkTransport!(); checkScope!(); this.checkAccount?.(); } };
+    const requestMode = !registration && this.maintenanceEnabled && !!checkScope && !!checkTransport &&
+      !!this.link.captureRetirementOwner && eligibleAdmin(ordinary) && ordinary.logicalDeviceId === logicalDeviceId;
+    const check = () => { registration?.check(); if (requestTyped || requestMode) { checkTransport!(); checkScope!(); this.checkAccount?.(); } };
     const helloProfile = registration?.checkInitialCloudWrite ? 'precloud-controller' : 'controller';
     check();
     // Read the physical MTU without activating it. ATT20 remains the carrier
@@ -823,20 +858,20 @@ export class BleDirectClient {
       this.crypto, credential.controllerSecret, context,
     );
     try { check(); } catch (error) { secure.clear(); throw error; }
-    if (packetCapacity > 20 || requestTyped) {
+    if (packetCapacity > 20 || requestTyped || requestMode) {
       try {
         if (packetCapacity > 20) this.link.preparePacketNegotiation!(packetCapacity);
         sequence += 1;
         const encryptedHello = await secure.encrypt(makeBbp2Frame(
           Bbp2MessageKind.Hello, sequence,
-          encodeDirectAppHelloBody(helloProfile, maxFrameSize, true, packetCapacity > 20 ? packetCapacity : undefined, true, requestTyped),
+          encodeDirectAppHelloBody(helloProfile, maxFrameSize, true, packetCapacity > 20 ? packetCapacity : undefined, true, requestTyped, requestMode),
         ));
         check(); await this.link.sendRecord(encryptedHello);
         const response = parseBbp2Response(await secure.decrypt(
           await this.link.receiveRecord(2000),
         ), Bbp2MessageKind.Hello, sequence);
         check();
-        hello = decodeDirectDeviceHelloBody(response.body, helloProfile, requestTyped);
+        hello = decodeDirectDeviceHelloBody(response.body, helloProfile, requestTyped, requestMode);
         const accepted = hello.blePacketSize ?? 20;
         if (accepted > packetCapacity) throw Error('BLE_DIRECT_PACKET_NEGOTIATION_INVALID');
         if (packetCapacity > 20) this.link.applyPacketSize!(accepted);
@@ -855,7 +890,8 @@ export class BleDirectClient {
     }
     try { check(); } catch (error) { secure.clear(); throw error; }
     let channel: BleDirectSecureChannel | undefined;
-    const retirementOwner = requestTyped ? this.link.captureRetirementOwner?.() : undefined;
+    const modeEnabled = requestMode && maxFrameSize >= 127 && !!(hello.features & DIRECT_FEATURE_NETWORK_MAINTENANCE);
+    const retirementOwner = requestTyped || modeEnabled ? this.link.captureRetirementOwner?.() : undefined;
     if (requestTyped && !retirementOwner) { secure.clear(); throw Error('BLE_DIRECT_RETIREMENT_OWNER'); }
     // Explicit forwarding keeps every channel close (including receive failure)
     // tied to this acquisition rather than the mutable link's current target.
@@ -887,6 +923,11 @@ export class BleDirectClient {
       },
     }) : undefined;
     binding?.fill(0);
+    const access = modeEnabled && retirementOwner ? {
+      check: () => { check(); retirementOwner.assertOwned(); }, current: undefined as (() => void) | undefined,
+      controller: credential.controllerId.slice(), instance: ordinary.deviceInstanceId!.slice(),
+      epoch: credential.accessEpoch, version: credential.credentialVersion,
+    } : undefined;
     channel = new BleDirectSecureChannel(
       logicalDeviceId,
       channelLink,
@@ -896,6 +937,10 @@ export class BleDirectClient {
       registration?.checkInitialCloudWrite,
       registration?.initialCloudPurpose,
       holder?.port,
+      access ? () => {
+        if (!access.current) throw Error('NETWORK_MAINTENANCE_UNAVAILABLE');
+        access.current();
+      } : undefined,
     );
     if (registration?.checkInitialCloudWrite) return registration.initialCloudPurpose === 'installed-key-network'
       ? new InitialCloudNetworkRecoverySession(channel) : new InitialCloudRegistrationSession(channel);
@@ -903,6 +948,11 @@ export class BleDirectClient {
     hello.manifest && this.loadManifest ? {
       hello: hello.manifest, load: () => this.loadManifest!(logicalDeviceId),
     } : undefined);
+    if (access) {
+      this.maintenance.set(session, access);
+      const unsubscribe = this.store.subscribeChanges!(logicalDeviceId, () => { void session.close().catch(() => undefined); });
+      const detach = session.subscribeClosed(() => { this.maintenance.delete(session); unsubscribe(); detach(); });
+    }
     if (holder) {
       this.taskHolders.set(session, holder);
       const detach = session.subscribeClosed(() => { holder.close(); this.taskHolders.delete(session); detach(); });
@@ -1005,7 +1055,7 @@ export class BleDirectClient {
   }
 
   private async requireCredential(logicalDeviceId: string): Promise<BleControllerCredential> {
-    const scope = this.typedAdminTasksEnabled === true ? this.store.captureScope?.(logicalDeviceId) : undefined;
+    const scope = this.typedAdminTasksEnabled || this.maintenanceEnabled ? this.store.captureScope?.(logicalDeviceId) : undefined;
     const credential = await this.store.load(logicalDeviceId);
     if (!credential) throw new Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
     try { scope?.(); } catch (error) { clearBleControllerCredentialSecrets(credential); throw error; }

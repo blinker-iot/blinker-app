@@ -16,6 +16,23 @@ import {
 } from '../../protocol/device-v2';
 import { DirectDeviceFrameChannel, DirectDeviceProtocolError } from '../../protocol/device-v2/direct-session';
 import { BleDirectSession } from './session';
+import type { BleControllerCredential } from './credential-store';
+
+it('does not retry an unanswered network maintenance frame', async () => {
+  vi.useFakeTimers();
+  const channel = new FakeDirectChannel();
+  const session = new BleDirectSession(channel, undefined, 1200);
+  try {
+    const credential = {state:'active', logicalDeviceId, accessEpoch:1, credentialVersion:1, permissions:15,
+      controllerId:new Uint8Array(16).fill(1),controllerSecret:new Uint8Array(32).fill(2),
+      deviceInstanceId:new Uint8Array(16).fill(3)} as BleControllerCredential;
+    const failed = expect(session.exchangeProvisioning(credential, 'softap', undefined,
+      {check:()=>{},remaining:()=>5000},()=>{})).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(2500);
+    await failed;
+    expect(channel.sent.map(frame=>frame.kind)).toEqual([Bbp2MessageKind.NetworkMaintenance]);
+  } finally { vi.useRealTimers(); await session.close(); }
+});
 import { BBP2_FEATURE_TIME_SYNC, encodeTimeRequest, decodeTimeResponse } from '../../protocol/device-v2/codec';
 import {
   ControllerMutationOperation,

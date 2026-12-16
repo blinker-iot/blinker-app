@@ -11,6 +11,7 @@ import { AppVisibilityService } from '../../core/services/app-visibility.service
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
+import { provisioningJournal } from '../../core/device-v2/ble-direct/provisioning-journal';
 
 const bridge = vi.hoisted(() => ({
   getCapabilities: vi.fn(async () => ({
@@ -28,11 +29,12 @@ const id = 'device_11111111-1111-4111-8111-111111111111';
 const context = { logicalDeviceId: id, credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ', state: 'active', cloudEnabled: true };
 const headers = { 'Cache-Control': 'private, no-store' };
 
-async function render(preferredTransport?: string) {
+async function render(preferredTransport?: string, verify = false) {
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   const active = new BehaviorSubject(true);
   const query = new Map([['mode', 'reconfigure'], ['logicalDeviceId', id]]);
   if (preferredTransport) query.set('preferredTransport', preferredTransport);
+  if (verify) query.set('verifySwitch','1');
   await TestBed.configureTestingModule({ imports: [Esp32ProvisionPage], providers: [
     provideRouter([]), provideIonicAngular({ animated: false }), provideHttpClient(), provideHttpClientTesting(),
     { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: query } } },
@@ -65,6 +67,50 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     TestBed.resetTestingModule();
     vi.restoreAllMocks();
     vi.clearAllMocks();
+  });
+
+  it.each(['ble', 'softap'] as const)('isolates a %s reconciliation route and never accepts Wi-Fi writes', async transport => {
+    const f = await render(transport,true);
+    (await f.read()).flush({status:200, data:context},{headers});
+    await f.settle();
+    expect(f.page.verifySwitch).toBe(true);
+    expect(f.page.canUseWifiReconfigure).toBe(false);
+    expect(f.element.textContent).toContain('只核对原请求');
+    Object.assign(f.page, {phase:'ready', ssid:'local-fixture', selectedDevice:{security:1,connected:true,transport}});
+    await f.settle();
+    expect(f.element.querySelector('.wifi-card')).toBeNull();
+    expect(f.element.querySelector('#check-mode')).not.toBeNull();
+    expect(f.page.canProvision).toBe(false);
+    await f.page.provision();
+    await f.page.scanWifiNetworks();
+    await f.page.verifyProvisioningSwitch();
+    expect(bridge.provision).not.toHaveBeenCalled();
+    expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
+  });
+
+  it.each([false,true])('continues only the same verified session after a separate click (replaced=%s)', async replaced => {
+    const f = await render('ble',true);
+    (await f.read()).flush({status:200,data:context},{headers});
+    await f.settle();
+    const selected = {security:1, connected:true, transport:'ble'};
+    Object.assign(f.page,{phase:'ready',selectedDevice:selected});
+    const query = vi.spyOn(provisioningJournal,'execute').mockResolvedValue('ready');
+    const scan = vi.spyOn(f.page,'scanWifiNetworks').mockResolvedValue();
+    await f.page.verifyProvisioningSwitch();
+    await f.settle();
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0][1]).toBeUndefined(); // existing operation query only
+    expect(scan).not.toHaveBeenCalled();
+    const next = f.element.querySelector<HTMLButtonElement>('#continue-mode')!;
+    expect(next).not.toBeNull();
+    if (replaced) Object.assign(f.page,{selectedDevice:{...selected}});
+    next.click(); await f.settle();
+    expect(scan).toHaveBeenCalledTimes(replaced?0:1);
+    expect(f.page.verifySwitch).toBe(replaced);
+    expect(bridge.provision).not.toHaveBeenCalled();
+    expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
   });
 
   it.each([['softap', 'softap'], ['ble', 'ble'], ['other', 'ble']])(

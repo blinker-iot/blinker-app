@@ -56,6 +56,7 @@ export enum Bbp2MessageKind {
   InitialCloudNetworkHandoff = 0x3b,
   InitialCloudNetworkAccepted = 0x3c,
   AdminBleTaskDeviceProof = 0x3d,
+  NetworkMaintenance = 0x3e,
 }
 
 export enum Bbp2FrameFlag {

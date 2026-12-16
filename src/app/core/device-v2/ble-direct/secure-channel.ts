@@ -33,6 +33,7 @@ export class BleDirectSecureChannel implements DirectDeviceFrameChannel {
     private readonly checkInitialCloudWrite?: (kind: InitialCloudWrite) => void,
     private readonly initialCloudPurpose: InitialCloudPurpose = 'key-registration',
     private readonly taskPort?: AdminTaskChannelPort,
+    private readonly checkMaintenance?: () => void,
   ) {
     taskPort?.bindSender((body, permit) => this.sendFrame(this.createFrame(Bbp2MessageKind.TaskManagement, 0, body.slice()), permit));
   }
@@ -59,6 +60,12 @@ export class BleDirectSecureChannel implements DirectDeviceFrameChannel {
           taskPermit(frame.sequence, false, frame.body);
         } else if (taskPermit || frame.kind === Bbp2MessageKind.AdminBleTaskDeviceProof) throw Error('ADMIN_TASK_PRIVATE_REQUIRED');
         const kind = frame.kind;
+        const maintenance = kind === Bbp2MessageKind.NetworkMaintenance;
+        if (maintenance) {
+          if (!this.checkMaintenance || frame.flags !== Bbp2FrameFlag.AckRequired || !frame.sequence)
+            throw Error('NETWORK_MAINTENANCE_UNAVAILABLE');
+          this.checkMaintenance();
+        }
         const installation = kind === Bbp2MessageKind.InitialCloudKeyInstall;
         const handoff = kind === Bbp2MessageKind.InitialCloudWifiHandoff;
         const network = kind === Bbp2MessageKind.InitialCloudNetworkHandoff;
@@ -78,11 +85,12 @@ export class BleDirectSecureChannel implements DirectDeviceFrameChannel {
           if (encoded.length > this.maxFrameSize) throw new Error('BLE_DIRECT_FRAME_TOO_LARGE');
           record = await this.secure.encrypt(encoded);
         } finally {
-          if (installation) encoded.fill(0);
+          if (installation || maintenance) encoded.fill(0);
         }
         this.assertOpen();
         taskPermit?.(frame.sequence, true, frame.body);
         if (installation || handoff || network) this.checkInitialCloudWrite!(kind);
+        if (maintenance) this.checkMaintenance!();
         await this.link.sendRecord(record);
       } catch (error) {
         return this.fail(error);
@@ -100,6 +108,11 @@ export class BleDirectSecureChannel implements DirectDeviceFrameChannel {
       this.assertOpen();
       if (encoded.length > this.maxFrameSize) throw new Error('BLE_DIRECT_FRAME_TOO_LARGE');
       const frame = decodeFrame(encoded);
+      if (frame.kind === Bbp2MessageKind.NetworkMaintenance) {
+        if (!this.checkMaintenance || frame.flags !== Bbp2FrameFlag.IsResponse || !frame.sequence
+          || encoded[5] !== BBP2_HEADER_BYTES || frame.body.length > 117) throw Error('NETWORK_MAINTENANCE_INVALID');
+        this.checkMaintenance();
+      }
       if (frame.kind === Bbp2MessageKind.TaskManagement || frame.kind === Bbp2MessageKind.AdminBleTaskDeviceProof) {
         if (!this.taskPort || frame.flags !== Bbp2FrameFlag.IsResponse || frame.sequence === 0
           || encoded[5] !== BBP2_HEADER_BYTES || encoded.length > 212) throw Error('ADMIN_TASK_FRAME_INVALID');

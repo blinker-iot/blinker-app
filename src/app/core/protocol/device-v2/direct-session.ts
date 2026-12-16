@@ -371,7 +371,8 @@ export class DirectDeviceSession {
         resolve,
         reject,
       };
-      const maximumAttempts = (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
+      // A lost maintenance receipt needs an authenticated query, never a replay.
+      const maximumAttempts = kind !== Bbp2MessageKind.NetworkMaintenance && (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
       let attempts = 0;
       const send = async (): Promise<void> => {
         attempts += 1;
