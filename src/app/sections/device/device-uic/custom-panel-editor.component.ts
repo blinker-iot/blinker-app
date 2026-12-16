@@ -1,4 +1,5 @@
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../../core/device-v2/console-host';
+import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import { DeviceConsoleService, cloudConsole, canEditConsole, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
 import { HttpClient } from '@angular/common/http';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, Inject, Input, OnChanges, OnDestroy, Output } from '@angular/core';
@@ -64,6 +65,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
   private hostActive = true;
   private baseConsoleRevision?: number;
   private consoleConflict = false;
+  private saveUnconfirmed = false;
   private saveEpoch = 0;
 
   constructor(private readonly http: HttpClient, private readonly devices: DeviceService,
@@ -85,7 +87,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
 
   get generationReady(): boolean {
     return this.ready && this.initialized && this.active && this.hostActive
-      && !this.destroyed && !this.blockedDevice;
+      && !this.destroyed && !this.blockedDevice && !this.saveUnconfirmed;
   }
 
   get canApply(): boolean {
@@ -155,13 +157,14 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
     this.message = '';
     this.baseConsoleRevision = undefined;
     this.consoleConflict = false;
+    this.saveUnconfirmed = false;
   }
 
   private refreshPreview(): void {
     try {
       this.preview = parseCustomPanel({ version: 1, html: this.html, theme: this.theme });
       this.error = '';
-    } catch (error) { this.error = error instanceof Error ? error.message : '无法读取已保存的界面'; }
+    } catch { this.error = '无法预览已保存的界面，请检查内容后重试。'; }
   }
 
   chooseTheme(theme: UiTheme): void {
@@ -253,6 +256,8 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
 
     this.saving = true;
     this.error = '';
+    this.message = '';
+    let applied = false;
 
     this.busy.emit(true);
 
@@ -271,22 +276,26 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
           installConsole(this.device, source);
           this.baseConsoleRevision = source.revision;
         } else if (!this.device.config.isPreview && !await this.devices.saveDeviceConfig(this.device, config)) {
-          throw new Error('保存失败，请重试。');
+          if (current()) this.requireSaveCheck();
+          return;
         }
 
+        if (!current()) return;
         Object.assign(this.device.config, config);
       } else {
         const legacy = this.record?.panel || readLegacyPanel(this.device);
 
-        this.record = await this.panels.save(this.device, legacy.document, legacy.bindings, this.record?.revision ?? 0, 'custom', customPanel);
+        const record = await this.panels.save(this.device, legacy.document, legacy.bindings, this.record?.revision ?? 0, 'custom', customPanel);
 
         if (!current()) return;
-        this.panels.install(this.device, this.record);
+        this.record = record;
+        this.panels.install(this.device, record);
       }
 
       if (!current()) return;
 
       this.savedState = this.serialize();
+      applied = true;
       this.message = '自定义界面已应用。';
 
       this.device.subject.next({ key: 'component', value: this.device.config.component, source: 'custom-panel' });
@@ -297,13 +306,33 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
       await this.nav.navigateRoot(`/device/${encodeURIComponent(this.device.id || this.device.deviceName)}`);
     } catch (error) {
       if (!current()) return;
-      if (consoleWriteConflict(error)) this.consoleConflict = true;
+      if (applied) {
+        this.message = '界面已保存，请返回设备页查看。';
+        return;
+      }
+      if (consoleWriteConflict(error) || (error as { code?: string })?.code === 'DEVICE_PANEL_CONFLICT') {
+        this.consoleConflict = true;
+      } else if (panelWriteUnconfirmed(error)) {
+        this.requireSaveCheck();
+        return;
+      }
       this.error = this.consoleConflict
         ? '界面已在其他位置更新，请重新打开读取后确认。当前预览已保留，尚未保存。'
-        : ['DEVICE_PANEL_CONFLICT'].includes((error as { code?: string })?.code || '')
-        ? '界面已在其他位置更新，请重新打开后再生成。当前预览尚未保存。'
-        : error instanceof Error ? error.message : '保存失败，请重试。';
-    } finally { if (current()) { this.saving = false; this.busy.emit(false); this.cd.markForCheck(); } }
+        : '暂时无法保存，当前预览已保留。请检查连接和编辑权限。';
+    } finally {
+      // An inventory refresh may replace the device object without changing its ID.
+      // Release only this attempt and never install its response on the replacement.
+      if (operation === this.saveEpoch && !this.destroyed && session === this.host.sessionVersion) {
+        if (this.saving && !current()) this.requireSaveCheck();
+        if (this.saving) { this.saving = false; this.busy.emit(false); }
+        this.cd.markForCheck();
+      }
+    }
+  }
+
+  private requireSaveCheck(): void {
+    this.saveUnconfirmed = true;
+    this.error = '保存结果尚未确认。预览已保留，请恢复连接后重新打开核对。';
   }
 
   async canDeactivate(): Promise<boolean> {

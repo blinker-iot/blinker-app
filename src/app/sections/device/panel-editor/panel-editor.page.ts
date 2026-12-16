@@ -1,3 +1,4 @@
+import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, HostBinding, Input, OnChanges, OnDestroy, OnInit, Output, SimpleChanges, ViewChild } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
@@ -120,6 +121,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private record?: DeviceV2PageLayoutRecord | null;
   private consoleRevision?: number;
   private consoleConflict = false;
+  private unconfirmedSave = '';
   private connection?: DeviceUiConnection;
   private connectionSubscription?: Subscription;
   private connectionReady = false;
@@ -196,13 +198,14 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   get editingAllowed(): boolean {
     if (this.accessLost) return false;
-    if (!this.embedded) return !this.saving && !this.stale && !this.consoleConflict;
+    if (!this.embedded) return !this.saving && !this.stale && !this.consoleConflict && !this.unconfirmedSave;
     return this.editingActive && this.appActive && !this.saving && !this.editBlockedReason;
   }
 
   get editBlockedReason(): string {
     if (!this.embedded) return '';
     if (this.accessLost) return this.error;
+    if (this.unconfirmedSave) return this.unconfirmedSave;
     if (this.consoleConflict) return '界面已在其他位置更新，当前草稿已保留。请取消当前编辑，再重新进入读取后确认。';
     let reason = '';
     try { this.assertEditContext(); }
@@ -366,6 +369,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.legacyRecord = undefined;
     this.consoleRevision = undefined;
     this.consoleConflict = false;
+    this.unconfirmedSave = '';
     this.editContext = undefined;
     this.loadedFingerprint = '';
     this.message = this.error = this.savedState = this.fieldKey = this.newKey = this.choices = '';
@@ -778,6 +782,10 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     if (!this.document || !this.device || this.saving || !canEditConsole(this.device)) return false;
     const version = this.loadVersion;
     const retired = () => this.destroyed || version !== this.loadVersion;
+    if (this.unconfirmedSave) {
+      this.error = this.unconfirmedSave;
+      return false;
+    }
     if (this.consoleConflict) {
       this.error = '界面已在其他位置更新，请重新读取后确认。当前草稿已保留。';
       return false;
@@ -837,7 +845,12 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         this.panels.install(this.device, this.legacyRecord);
       }
 
-      if (this.isV2 && !cloudConsole(this.device) && !this.device.config.isPreview && !await this.devices.saveDeviceConfig(this.device, config)) throw new Error('config-save-failed');
+      if (this.isV2 && !cloudConsole(this.device) && !this.device.config.isPreview
+        && !await this.devices.saveDeviceConfig(this.device, config)) {
+        if (retired()) return false;
+        this.unconfirmedSave = this.error = '布局已保存，面板切换尚未确认。请重新打开设备核对。';
+        return false;
+      }
       if (retired()) return false;
       if (this.embedded) this.assertEditContext();
 
@@ -864,6 +877,12 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       }
       const code = (error as { code?: string })?.code;
       if (consoleWriteConflict(error)) this.consoleConflict = true;
+      if (!this.consoleConflict && panelWriteUnconfirmed(error)) {
+        this.unconfirmedSave = this.error = layoutSaved
+          ? '布局已保存，面板切换尚未确认。请重新打开设备核对。'
+          : '保存结果尚未确认。草稿已保留，请恢复连接后重新读取布局。';
+        return false;
+      }
 
       this.error = this.consoleConflict || code === 'DEVICE_V2_PAGE_LAYOUT_CONFLICT' || code === 'DEVICE_PANEL_CONFLICT'
         ? `布局或设备能力已在其他位置更新。当前草稿已保留，${this.embedded ? '请取消当前编辑，再重新进入读取最新布局。' : '请重新读取后再编辑。'}`

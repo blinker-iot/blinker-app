@@ -1,4 +1,4 @@
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, Subject, TimeoutError } from 'rxjs';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceConsole } from '../../../core/services/device-console.service';
 import { CustomPanelEditorComponent } from './custom-panel-editor.component';
@@ -18,6 +18,48 @@ describe('custom panel Console aggregate CAS', () => {
     component.device = device; component.ready = true; component.consoleRevision = 101; component.ngOnChanges();
     return { component, consoles, host, nav, device, source };
   }
+
+  it('keeps the preview and permits leaving after an uncertain write without exposing or replaying it', async () => {
+    const f = setup(), draft = f.component.preview;
+    try {
+      f.consoles.save.mockRejectedValueOnce(new TimeoutError());
+      await f.component.apply();
+      expect(f.component.saving).toBe(false);
+      expect(await f.component.canDeactivate()).toBe(true);
+      expect(f.component.preview).toBe(draft);
+      expect(f.component.error).toContain('确认');
+      expect(f.component.canApply).toBe(false);
+      await f.component.apply();
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    } finally { f.component.ngOnDestroy(); }
+  });
+
+  it('never prints a backend exception', async () => {
+    const f = setup();
+    try {
+      f.consoles.save.mockRejectedValueOnce(new Error('INTERNAL_RAW_CODE'));
+      await f.component.apply();
+      expect(f.component.error).not.toContain('INTERNAL_RAW_CODE');
+      expect(f.component.error).toContain('预览');
+    } finally { f.component.ngOnDestroy(); }
+  });
+
+  it('releases the editor on an equivalent device refresh without installing the old result', async () => {
+    const f = setup(), draft = f.component.preview;
+    try {
+      let finish!: (value: DeviceConsole) => void;
+      f.consoles.save.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const pending = f.component.apply();
+      f.component.device = { ...f.device } as BlinkerDevice;
+      f.component.ngOnChanges();
+      finish(f.source);
+      await pending;
+      expect(f.component.saving).toBe(false);
+      expect(f.component.preview).toBe(draft);
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    } finally { f.component.ngOnDestroy(); }
+  });
 
   it('holds the read aggregate revision and adopts the actual response version', async () => {
     const f = setup();

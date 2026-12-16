@@ -6,7 +6,7 @@
     </ion-buttons>
     <ion-title>编辑页面</ion-title>
     <ion-buttons slot="end">
-      <ion-button class="save" (click)="save()" [disabled]="loading || saving || !document || stale">
+      <ion-button class="save" (click)="save()" [disabled]="loading || !document || !editingAllowed">
         @if (saving) { <ion-spinner name="crescent" /> } @else { 保存 }
       </ion-button>
     </ion-buttons>

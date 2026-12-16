@@ -25,7 +25,7 @@ import { HttpClient } from '@angular/common/http';
 import { API } from 'src/app/configs/api.config';
 import { BlinkerBroker } from '../model/broker.model';
 import { PermissionService } from './permission.service';
-import { Subscription, Subject } from 'rxjs';
+import { Subscription, Subject, timeout } from 'rxjs';
 import { DebugService } from 'src/app/debug/debug.service';
 import { BlinkerDevice } from '../model/device.model';
 import { NativeService } from './native.service';
@@ -762,6 +762,7 @@ export class DeviceService {
       && Object.keys(deviceConfig).length > 0
       && Object.keys(deviceConfig).every(key => ['component', 'panelMode', 'customPanel', 'layouter', 'customName', 'hiddenEndpointKeys', 'image'].includes(key))) {
       return this.http.patch<{ status: number }>(API.DEVICE_V2.UI_CONFIG(device.deviceName), deviceConfig)
+        .pipe(timeout({ first: 8000 }))
         .toPromise().then(response => response?.status === 200).catch(() => false);
     }
     if (device.config.mode === 'bbp2') return Promise.resolve(false);

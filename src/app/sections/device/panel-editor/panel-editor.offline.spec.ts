@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, Subject, TimeoutError } from 'rxjs';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { PanelEditorPage } from './panel-editor.page';
 import { PanelWidgetEditorContextService } from './panel-widget-editor-context.service';
@@ -95,6 +95,22 @@ describe('panel editor offline and permission boundaries', () => {
     expect(consoles.save).not.toHaveBeenCalled();
     await page.load();
     expect(page.document?.widgets).toHaveLength(1);
+  });
+
+  it('leaves the draft readable and blocks duplicate saves until a fresh read after a timeout', async () => {
+    const {page,consoles} = setup(online);
+    await page.load();
+    const draft = page.document;
+    consoles.save.mockRejectedValueOnce(new TimeoutError());
+    expect(await page.save(false)).toBe(false);
+    expect(page.saving).toBe(false);
+    expect(page.document).toBe(draft);
+    expect(page.error).toContain('确认');
+    expect(page.editingAllowed).toBe(false);
+    expect(await page.save(false)).toBe(false);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    await page.load();
+    expect(page.editingAllowed).toBe(true);
   });
 
   it('retires the draft, undo stack and delayed save when access is revoked', async () => {
