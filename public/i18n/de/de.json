@@ -142,6 +142,11 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "Für dieses Gerät besteht bereits ein Cloud-Verbindungseintrag. Prüfen und verwenden Sie den ursprünglichen Geräteeintrag; es wird nichts automatisch zusammengeführt oder zurückgesetzt."
   },
   "COMMUNITY": {
+    "HUB_WAIT": "Wird geladen…",
+    "HUB_SLOW": "Warten Sie noch?",
+    "HUB_BLANK": "Leere Seite?",
+    "HUB_OPEN": "Separat öffnen",
+    "HUB_DISMISS": "Hinweis ausblenden",
     "PROJECT_HUB": "aily Project",
     "OPEN_HUB": "aily Project im Browser öffnen",
     "LOCAL_EXAMPLES": "Lokale Beispiele",

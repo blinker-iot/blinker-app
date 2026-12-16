@@ -73,10 +73,20 @@
     <section slot="fixed" class="project-hub" [attr.aria-label]="'COMMUNITY.PROJECT_HUB' | translate">
       @if (supportsFrame && online()) {
         @if (tabActive()) {
-          <iframe src="https://hub.yiyu.pro/" [title]="'COMMUNITY.PROJECT_HUB' | translate"
+          <iframe hubHint #hint="hubHint" src="https://hub.yiyu.pro/" [title]="'COMMUNITY.PROJECT_HUB' | translate"
             sandbox="allow-scripts allow-same-origin" referrerpolicy="no-referrer"
             allow="camera 'none'; microphone 'none'; geolocation 'none'; bluetooth 'none'; usb 'none'; serial 'none'; clipboard-read 'none'; clipboard-write 'none'">
           </iframe>
+          @if (hint.message(); as message) {
+            <div class="hub-help">
+              <span role="status">{{ message | translate }}</span>
+              <a href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer"
+                [attr.aria-label]="'COMMUNITY.OPEN_HUB' | translate">{{ 'COMMUNITY.HUB_OPEN' | translate }}</a>
+              <button type="button" (click)="toggleProjects()">{{ 'COMMUNITY.LOCAL_EXAMPLES' | translate }}</button>
+              <button type="button" class="hub-dismiss" [attr.aria-label]="'COMMUNITY.HUB_DISMISS' | translate"
+                (click)="hint.dismiss()"><i class="fa-light fa-xmark" aria-hidden="true"></i></button>
+            </div>
+          }
         }
       } @else {
         <div class="hub-fallback">

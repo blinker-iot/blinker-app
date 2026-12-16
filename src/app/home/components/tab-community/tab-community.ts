@@ -1,4 +1,4 @@
-import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, OnDestroy, signal, ViewChild } from '@angular/core';
+import { AfterViewChecked, ChangeDetectionStrategy, Component, Directive, ElementRef, inject, NgZone, OnDestroy, signal, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Capacitor } from '@capacitor/core';
 import { IonButtons, IonContent, IonHeader, IonTitle, IonToolbar } from '@ionic/angular/standalone';
@@ -22,6 +22,34 @@ export function supportsProjectFrame(platform: string, origin: string, bridge?: 
     && typeof bridge.addEventListener === 'function' && typeof bridge.removeEventListener === 'function';
 }
 
+// One timer per actual frame. Removing the iframe on leave, offline or local
+// mode also removes its timer. No reads of the remote document or retry loop.
+@Directive({
+  selector: 'iframe[hubHint]',
+  standalone: true,
+  exportAs: 'hubHint',
+  host: { '(load)': 'onLoad()' },
+})
+export class HubHintDirective implements OnDestroy {
+  readonly message = signal('COMMUNITY.HUB_WAIT');
+  private readonly zone = inject(NgZone);
+  private readonly delay = this.zone.runOutsideAngular(() =>
+    window.setTimeout(() => this.zone.run(() => this.message.set('COMMUNITY.HUB_SLOW')), 8000));
+
+  onLoad() {
+    // Even an empty or blocked cross-origin response can fire load.
+    window.clearTimeout(this.delay);
+    if (this.message()) this.message.set('COMMUNITY.HUB_BLANK');
+  }
+
+  dismiss() {
+    window.clearTimeout(this.delay);
+    this.message.set('');
+  }
+
+  ngOnDestroy() { window.clearTimeout(this.delay); }
+}
+
 @Component({
   selector: 'app-tab-community',
   templateUrl: 'tab-community.html',
@@ -32,7 +60,7 @@ export function supportsProjectFrame(platform: string, origin: string, bridge?: 
     '(window:offline)': 'online.set(false)',
     '(window:online)': 'online.set(true)',
   },
-  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonContent, TranslatePipe],
+  imports: [FormsModule, IonHeader, IonToolbar, IonTitle, IonButtons, IonContent, TranslatePipe, HubHintDirective],
 })
 export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   @ViewChild(IonContent) private content?: IonContent;

@@ -142,6 +142,11 @@
     "BLE_CLOUD_IDENTITY_CONFLICT": "Este dispositivo ya tiene un registro de conexión a la nube. Compruebe y utilice el registro original del dispositivo; no se fusionará ni se restablecerá automáticamente."
   },
   "COMMUNITY": {
+    "HUB_WAIT": "Cargando…",
+    "HUB_SLOW": "¿Sigues esperando?",
+    "HUB_BLANK": "¿Página en blanco?",
+    "HUB_OPEN": "Abrir aparte",
+    "HUB_DISMISS": "Cerrar aviso",
     "PROJECT_HUB": "aily Project",
     "OPEN_HUB": "Abrir aily Project en el navegador",
     "LOCAL_EXAMPLES": "Ejemplos locales",
