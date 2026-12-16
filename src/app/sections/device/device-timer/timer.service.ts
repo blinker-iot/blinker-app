@@ -44,7 +44,9 @@ const OPERATION_BUDGET_MS = 3000;
 // Same upper bound as DeviceUiConnectionScope, including the local credential read.
 const CONNECTION_BUDGET_MS = 30_000;
 // One short-lived handoff between retained editor/list views of the same client/scope.
-const submissionHandoff = new WeakMap<DeviceTaskClient, { scope: string; id: string; notice: string; expires: number }>();
+const submissionHandoff = new WeakMap<DeviceTaskClient, {
+  scope: string; id: string; grant?: object; notice: string; expires: number;
+}>();
 type TaskView = 'table' | 'create';
 interface TaskTimings {
   submissionMs: number | null; dispatchWaitMs: number | null; confirmationMs: number | null;
@@ -320,6 +322,12 @@ export class TimerService implements OnDestroy {
       const journal = await this.bounded(controller, () => this.client.inspect(id), deadline, 'TASK_READBACK_TIMEOUT'); this.assertCurrent(controller);
       journalMs = performance.now() - journalStarted;
       this.journal = journal;
+      // Claim the editor's one-shot notice before BLE preparation consumes its
+      // window. Publish only after revalidating this view and its original grant.
+      const handoff = submissionHandoff.get(this.client);
+      if (handoff) submissionHandoff.delete(this.client);
+      const inherited = !!handoff && handoff.scope === JSON.stringify(this.account) && handoff.id === id
+        && handoff.grant === this.direct?.scope && handoff.expires > performance.now();
       if (this.direct && this.bleRoute) {
         const connecting = performance.now();
         this.phase = 'connecting';
@@ -337,10 +345,7 @@ export class TimerService implements OnDestroy {
       this.busy = false;
       // open measures preparation only; the existing refresh owns list I/O.
       timing.finish('success', preparation()); this.activeTimings.delete(timing);
-      const handoff = submissionHandoff.get(this.client);
-      const inherited = !!handoff && handoff.scope === JSON.stringify(this.account) && handoff.id === id && handoff.expires > performance.now();
-      if (handoff) submissionHandoff.delete(this.client);
-      if (inherited) this.notice = handoff!.notice;
+      if (inherited) this.notice = handoff.notice;
       await this.refresh(inherited, deadline);
     } catch (error) {
       timing.finish(generation === this.viewGeneration ? 'failure' : 'cancelled', preparation());
@@ -515,7 +520,7 @@ export class TimerService implements OnDestroy {
         : response.evidence === 'historical' ? '原请求下发成功（历史确认）；仍需回读核对当前任务。' : '下发成功';
       // Client.submit only resolves after verified response + exact journal settlement.
       this.journal = authorityRecovery ? { ...this.journal, authority: undefined, held: true } : { held: false };
-      if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id,
+      if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id, grant: this.direct?.scope,
         notice: this.notice, expires: performance.now() + OPERATION_BUDGET_MS });
     } catch (error) {
       if (this.controller === controller && this.operation === operation) {
@@ -594,6 +599,12 @@ export class TimerService implements OnDestroy {
       this.displayedCarrier.set(null);
       this.journal = { held: false };
       this.notice = '';
+    }
+    // A legacy pending intent stays on Cloud even on a newly selected BLE route.
+    const bleRequest = this.pending ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+    if (bleRequest && this.lastCode === 'TASK_OUTCOME_UNKNOWN') {
+      this.error = '尚未确认蓝牙请求的结果，请查询当前任务。查询不会重新下发原请求。';
+      return;
     }
     this.error = this.lastCode === 'TASK_PAGE_UNAVAILABLE' && !entry.available
       ? entry.description : taskErrorText(error);

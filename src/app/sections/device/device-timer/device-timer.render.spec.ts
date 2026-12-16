@@ -124,6 +124,22 @@ describe('task pages production template rendering', () => {
     expect(timer.forget).toHaveBeenCalledWith(timer.journal); expect(timer.write).not.toHaveBeenCalled();
   });
 
+  it('offers only a read and reviewed stop-tracking for a held BLE task without suggesting resubmission', async () => {
+    const timer = timerState();
+    timer.pending = { operation: 'start', requestId: 'ble-original' };
+    timer.journal = { held: true, pending: timer.pending, carrierRecord: { format: 'task-carrier/3' } };
+    const journal = structuredClone(timer.journal), f = await render('list', timer);
+    const panel = f.element.querySelector('[aria-label="未确认请求"]')!;
+    expect(panel.textContent).toContain('不会重新下发原蓝牙请求');
+    expect(panel.textContent).not.toContain('恢复原请求');
+    const buttons = [...panel.querySelectorAll<HTMLElement>('ion-button')];
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['查询当前任务', '已核对，停止追踪原请求']);
+    buttons[0].click(); await f.fixture.whenStable();
+    expect(timer.refresh).toHaveBeenCalledOnce();
+    expect(timer.retry).not.toHaveBeenCalled(); expect(timer.write).not.toHaveBeenCalled();
+    expect(timer.journal).toEqual(journal);
+  });
+
   it.each(['loading', 'blocked', 'pending'])('never renders fake zero capacity or empty task results when %s', async mode => {
     const timer = timerState(); timer.ready = false; timer.capacity = null; timer.records = [];
     timer.busy = mode === 'loading';

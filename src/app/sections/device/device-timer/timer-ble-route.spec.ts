@@ -53,13 +53,25 @@ function fixture() {
     }),
     creationSnapshot: vi.fn(async () => {
       if (!connected) throw Error('TASK_BLE_CONNECTION_REQUIRED');
-      return { catalog: { targets: [], capacity: 2 }, revision: 3, count: 0, journal: { held: false } };
+      return { catalog: { targets: [{ key: 'power', valueType: 'boolean' }], capacity: 2 }, revision: 3, count: 0, journal: { held: false } };
     }),
     submit: vi.fn(), retry: vi.fn(),
   };
   const timer = new TimerService(client as any, data as any, manifests as any, visibility as any, route);
   const page = new DeviceTimerPage(timer, { snapshot: { paramMap: { get: () => id } } } as any, {} as any, {} as any);
   return { timer, page, data, device, radio, ui, route, client, manifests, visibility, connected: () => connected };
+}
+
+async function saveInEditor(f: ReturnType<typeof fixture>) {
+  const editor = new TimerService(f.client as any, f.data as any, f.manifests as any, f.visibility as any, f.route);
+  try {
+    await editor.open(id, 'create');
+    f.client.submit.mockResolvedValueOnce({ evidence: 'fresh' });
+    expect(await editor.write({ operation: 'create', expectedRevision: 3, definition: {
+      schedule: { kind: 'countdown', durationMillis: 3000 }, enabled: true,
+      key: 'power', valueType: 'boolean', value: false,
+    } }, false)).toBe(true);
+  } finally { editor.ngOnDestroy(); }
 }
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
@@ -262,6 +274,95 @@ describe('Timer route BLE ownership', () => {
     expect(f.route.open).toHaveBeenCalledOnce();
     expect(f.timer.canWrite).toBe(false);
     f.timer.ngOnDestroy();
+  });
+
+  it.each(['success', 'failure'])('keeps a confirmed editor write through slow BLE preparation and readback %s', async outcome => {
+    vi.useFakeTimers();
+    const f = fixture(), started = deferred(), native = deferred();
+    try {
+      await saveInEditor(f);
+      const normal = f.radio.ensureReady.getMockImplementation()!;
+      f.radio.ensureReady.mockImplementationOnce(async () => { started.resolve(); await native.promise; await normal(); });
+      if (outcome === 'failure') f.client.snapshot.mockRejectedValueOnce(Error('TASK_BLE_CONNECTION_REQUIRED'));
+      const work = f.timer.open(id);
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      native.resolve();
+      await work;
+      expect(f.timer.ready).toBe(outcome === 'success');
+      if (outcome === 'success') expect(f.timer.notice).toBe('下发成功');
+      else {
+        expect(f.timer.error).toContain('回读失败');
+        expect(f.timer.readbackCode).toBe('TASK_BLE_CONNECTION_REQUIRED');
+        expect(f.timer.notice).toBe('');
+      }
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+      await f.timer.open(id);
+      expect(f.timer.notice).toBe('');
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('keeps BLE outcome recovery read-only when the original task is held', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id, 'create');
+      const journal = { held: true, pending: { operation: 'create', requestId: 'ble-original' },
+        carrierRecord: { format: 'task-carrier/3' } };
+      f.client.submit.mockRejectedValueOnce(Error('TASK_OUTCOME_UNKNOWN'));
+      f.client.inspect.mockResolvedValue(journal);
+      expect(await f.timer.write({ operation: 'create', expectedRevision: 3, definition: {
+        schedule: { kind: 'countdown', durationMillis: 3000 }, enabled: true,
+        key: 'power', valueType: 'boolean', value: false,
+      } })).toBe(false);
+      expect(f.timer.error).toContain('查询不会重新下发原请求');
+      expect(f.timer.canRetry).toBe(false);
+      expect(await f.timer.retry()).toBe(false);
+      expect(f.timer.journal).toEqual(journal);
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('preserves the Cloud retry warning for a legacy journal on a newly selected BLE route', async () => {
+    const f = fixture();
+    try {
+      const journal = { held: false, pending: { operation: 'create', requestId: 'cloud-original' } };
+      f.client.inspect.mockResolvedValue(journal);
+      f.client.retry.mockRejectedValueOnce(Error('TASK_OUTCOME_UNKNOWN'));
+      await f.timer.open(id);
+      expect(f.client.retry).not.toHaveBeenCalled();
+      expect(f.timer.canRetry).toBe(true);
+      expect(await f.timer.retry()).toBe(false);
+      expect(f.timer.error).toContain('恢复原请求可能');
+      expect(f.timer.journal).toEqual(journal);
+      expect(f.client.retry).toHaveBeenCalledOnce();
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it.each(['account', 'session', 'grant', 'device', 'expired'])('does not transfer the editor confirmation after a changed %s', async change => {
+    vi.useFakeTimers();
+    const f = fixture();
+    try {
+      await saveInEditor(f);
+      const nextId = change === 'device' ? 'ble_BQAAAAAAAAAAAAAAAAAAAA' : id;
+      if (change === 'account') f.data.auth.uuid = 'other-owner';
+      if (change === 'session') f.data.sessionEpoch++;
+      if (change === 'grant') vi.spyOn(f.manifests, 'scope').mockReturnValue({});
+      if (change === 'device') {
+        Object.assign(f.data.device.dict, { [nextId]: f.device });
+        vi.spyOn(f.data, 'getDevice').mockReturnValue(f.device);
+      }
+      if (change === 'expired') await vi.advanceTimersByTimeAsync(3100);
+      await f.timer.open(nextId);
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.notice).toBe('');
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
   });
 
   it('times the native acquisition separately and preserves the three-second task read limit', async () => {
