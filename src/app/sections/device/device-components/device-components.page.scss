@@ -140,12 +140,17 @@ ion-toggle {
 // but leave the preview and Inspector's three-theme tokens to the editor.
 .component-style-modal {
   @include settings.tokens;
+  top: var(--editor-top, 0px);
+  height: var(--editor-height, 100%);
   --width: min(100%, 720px);
   --max-height: 100%;
   --background: var(--blinker-bg);
   --border-radius: 22px;
   --transparent-page-header-height: 56px;
   --transparent-page-content-top: calc(var(--ion-safe-area-top, 0px) + var(--transparent-page-header-height));
+  // Reserve a full-size focused input and its margins on short keyboards.
+  --preview-limit: min(calc(var(--editor-height, 100vh) * 0.4),
+    max(0px, calc(var(--editor-height, 100vh) - var(--transparent-page-content-top) - var(--ion-safe-area-bottom, 0px) - 80px)));
 }
 
 // Reserve the measured toolbar height even when the OS scales text to 200%.
@@ -200,7 +205,7 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
   &:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 }
 .preview-area {
-  max-height: min(35vh, 240px);
+  max-height: min(35vh, 240px, var(--preview-limit));
   padding-block: 6px;
   border-bottom: 1px solid var(--ui-line);
 }
@@ -216,7 +221,7 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
 // In the compact four-column grid a 2×2 card uses only the left half.
 // Use the other half for the safety note without shrinking the touch targets.
 .preview-small {
-  max-width: min(100%, max(244px, 54vh));
+  max-width: min(100%, max(244px, 54vh), max(200px, calc(var(--editor-height, 100vh) * 0.72)));
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   > * { grid-area: 1 / 1; }
@@ -225,7 +230,7 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
 }
 
 @media (max-height: 379px) and (max-width: 539px) {
-  .preview-area { padding-block: 4px; max-height: 40vh; }
+  .preview-area { padding-block: 4px; max-height: var(--preview-limit); }
   .preview-small { max-width: min(100%, 236px); }
 }
 

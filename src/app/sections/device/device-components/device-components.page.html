@@ -73,7 +73,8 @@
   </main>
 </ion-content>
 
-<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving" (didDismiss)="editing = undefined" aria-label="组件样式">
+<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving"
+  (didPresent)="watchEditorViewport($event)" (didDismiss)="dismissEditor()" aria-label="组件样式">
   <ng-template>
     <ion-header class="control-page-header">
       <ion-toolbar>

@@ -141,9 +141,58 @@ try {
   await resize(320,568,1.5);
   await title.fill('新标题');
   await page.waitForFunction(() => document.querySelector('.editor-preview .hd-t')?.textContent === '新标题');
+  // On some WebViews a keyboard shrinks only the visual viewport. The CSS
+  // viewport stays 320×568, so a full page resize cannot reproduce this.
+  async function keyboardViewport(height, top = 0) {
+    await page.evaluate(([height, top]) => {
+      const vv = window.visualViewport;
+      for (const [prop, value] of [['height', height], ['offsetTop', top]]) {
+        if (height) Object.defineProperty(vv, prop, { value, configurable: true });
+        else delete vv[prop];
+      }
+      vv.dispatchEvent(new Event('resize'));
+      vv.dispatchEvent(new Event('scroll'));
+    }, [height, top]);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  }
+  async function visibleEditorInput(label, top, height) {
+    const { save, header, fields, preview } = await geometry();
+    const previewBox = await page.locator('.preview-area').boundingBox();
+    const input = await page.locator('.editor-fields input:focus').boundingBox();
+    console.log(label, JSON.stringify({ save, header, fields, preview, previewBox, input }));
+    assert.ok(save[1] >= top && save[1] + save[3] <= top + height, label + ' save reachable');
+    assert.ok(previewBox.y >= header[1]+header[3] && previewBox.height > 40, label + ' preview visible');
+    assert.ok(fields[1] + fields[3] <= top + height, label + ' settings end before keyboard');
+    assert.ok(input.y >= fields[1]-1 && input.y + input.height <= Math.min(fields[1]+fields[3], top+height)+1,
+      label + ' focused field outside usable area');
+    assert.ok(await page.locator('.editor-fields input:focus').evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === el;
+    }), label + ' focus can receive touches');
+  }
+  await keyboardViewport(290);
+  await visibleEditorInput('keyboard-overlay', 0, 290);
+  await keyboardViewport(290, 68);
+  await visibleEditorInput('keyboard-pan', 68, 290);
+  await keyboardViewport(240);
+  await visibleEditorInput('keyboard-small', 0, 240);
+  const advanced = editor.locator('.advanced-group > summary');
+  await advanced.click();
+  const number = editor.locator('input[type="number"]:visible').last();
+  await number.focus();
+  await visibleEditorInput('keyboard-number', 0, 240);
+  await number.blur();
+  await advanced.click();
+  await title.focus();
+  await keyboardViewport(0);
+  assert.equal((await geometry()).header[1], 0);
+  await keyboardViewport(300);
   const over = '超长'.repeat(14);
   await title.fill(over);
   await page.locator('.validation-hint').waitFor();
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+  await visibleEditorInput('keyboard-invalid', 0, 300);
+  await keyboardViewport(0);
   assert.ok(await save.evaluate(el=>el.disabled), 'invalid input must disable save');
   await resize(568,320,1.5);
   assert.equal(await title.inputValue(),over);
@@ -152,7 +201,7 @@ try {
   await page.waitForFunction(() => document.querySelector('.editor-preview .hd-t')?.textContent === '已更改');
   assert.ok(!await save.evaluate(el=>el.disabled), 'correcting title should allow save');
   await resize(320,320,1.5);
-  await title.scrollIntoViewIfNeeded();
+  await visibleEditorInput('keyboard-native-resize', 0, 320);
   await shot('keyboard-edit');
   assert.equal(await title.inputValue(),'已更改');
   // A wider card with a software-keyboard-sized viewport may need to scroll.
@@ -216,6 +265,11 @@ try {
   }
   await page.locator('ion-modal ion-buttons[slot="start"] ion-button').click();
   await page.locator('.editor').waitFor({ state:'hidden' });
+  await keyboardViewport(290, 68);
+  assert.equal(await page.locator('ion-modal.component-style-modal').evaluate(modal =>
+    modal.style.getPropertyValue('--editor-height') + modal.style.getPropertyValue('--editor-top')), '',
+    'dismissed editor stopped observing keyboard');
+  await keyboardViewport(0);
   await resize(320,568,1.5);
   for (const rows of [1,2]) for (const showTitle of [false,true]) await controls(rows,showTitle);
 

@@ -172,6 +172,62 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     return this.aliases?.capabilities.filter(alias => !attached.has(alias)) ?? [];
   }
 
+  private releaseEditorViewport?: () => void;
+
+  watchEditorViewport(event: Event): void {
+    this.releaseEditorViewport?.();
+    const modal = event.target as HTMLElement;
+    const fields = modal.querySelector<HTMLElement>('.editor-fields');
+    if (!fields) return;
+    const viewport = window.visualViewport;
+    let frame = 0;
+    const fit = () => {
+      frame = 0;
+      // A keyboard may resize just the visual viewport or the whole WebView.
+      // Never subtract its height a second time, or counteract pinch zoom.
+      if (viewport && viewport.scale === 1 && viewport.height > 0 && viewport.height < window.innerHeight) {
+        modal.style.setProperty('--editor-height', viewport.height + 'px');
+        modal.style.setProperty('--editor-top', Math.max(0, viewport.offsetTop) + 'px');
+      } else {
+        modal.style.removeProperty('--editor-height');
+        modal.style.removeProperty('--editor-top');
+      }
+
+      // Only adjust the property scroller. scrollIntoView can pan the outer
+      // Ionic content (including the preview and toolbar) behind the keyboard.
+      const focus = document.activeElement;
+      if (!(focus instanceof HTMLInputElement) || !fields.contains(focus)) return;
+      const area = fields.getBoundingClientRect();
+      const input = focus.getBoundingClientRect();
+      const gap = Math.max(0, Math.min(8, (area.height - input.height) / 2));
+      if (input.bottom > area.bottom - gap) fields.scrollTop += input.bottom - area.bottom + gap;
+      else if (input.top < area.top + gap) fields.scrollTop += input.top - area.top - gap;
+    };
+    const schedule = () => { if (!frame) frame = requestAnimationFrame(fit); };
+    viewport?.addEventListener('resize', schedule);
+    viewport?.addEventListener('scroll', schedule);
+    window.addEventListener('resize', schedule);
+    fields.addEventListener('focusin', schedule);
+    fields.addEventListener('input', schedule);
+    schedule();
+    this.releaseEditorViewport = () => {
+      cancelAnimationFrame(frame);
+      viewport?.removeEventListener('resize', schedule);
+      viewport?.removeEventListener('scroll', schedule);
+      window.removeEventListener('resize', schedule);
+      fields.removeEventListener('focusin', schedule);
+      fields.removeEventListener('input', schedule);
+      modal.style.removeProperty('--editor-height');
+      modal.style.removeProperty('--editor-top');
+      this.releaseEditorViewport = undefined;
+    };
+  }
+
+  dismissEditor(): void {
+    this.releaseEditorViewport?.();
+    this.editing = undefined;
+  }
+
   ngOnInit(): void {
     this.subscriptions.add(this.data.deviceDataLoader.subscribe(loaded => {
       if (loaded && !this.device) void this.load();
@@ -479,6 +535,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.releaseEditorViewport?.();
     this.subscriptions.unsubscribe();
     this.stateSubscription?.unsubscribe();
     this.connection?.close();
