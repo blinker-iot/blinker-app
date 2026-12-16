@@ -48,6 +48,8 @@ export class DataService {
   private readonly committedAuth = new WeakSet<AuthData>();
   private _sessionEpoch = 0;
   private expiryNoticeEpoch: number | undefined;
+  private failedRestore?: { epoch: number; scope: AuthSessionScope };
+  private restoring = false;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
   /** Only a complete owned-device response, never the merged/shared or cached catalog. */
@@ -256,14 +258,41 @@ export class DataService {
       return;
     }
 
+    await this.readNativeAuth(epoch, scope);
+  }
+
+  get canRetryAuthRestore(): boolean {
+    const failed = this.failedRestore;
+    return !!failed && !this._auth && this._sessionEpoch === failed.epoch
+      && isAuthSessionScopeCurrent(failed.scope) && !this.authIsInvalidated();
+  }
+
+  // A storage exception is not a server rejection. Re-read only on an
+  // explicit request from the same login page, in the original region.
+  async retryAuthRestore(current: () => boolean): Promise<boolean> {
+    const failed = this.failedRestore;
+    if (!failed || this.restoring || !this.canRetryAuthRestore || !current()
+      || !Capacitor.isNativePlatform()) return false;
+    this.restoring = true;
+    try {
+      await this.readNativeAuth(failed.epoch, failed.scope, current);
+      return this._sessionEpoch === failed.epoch + 1 && this.authScope === failed.scope && !!this._auth;
+    } finally {
+      this.restoring = false;
+    }
+  }
+
+  private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true): Promise<void> {
+    const eligible = () => this._sessionEpoch === epoch && isAuthSessionScopeCurrent(scope)
+      && current() && !this.authIsInvalidated();
+    let reading = true;
     try {
       await this.configureSecureStorage();
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
-
+      if (!eligible()) return;
       const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible()) return;
+      reading = false;
+      this.failedRestore = undefined;
 
       if (this.isValidAuth(saved)) {
         const stored = saved as unknown as Record<string, unknown>;
@@ -276,9 +305,10 @@ export class DataService {
         if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
       }
     } catch {
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible()) return;
 
       this._sessionEpoch += 1;
+      this.failedRestore = reading ? { epoch: this._sessionEpoch, scope } : undefined;
       this._auth = null;
       this.authScope = null;
 

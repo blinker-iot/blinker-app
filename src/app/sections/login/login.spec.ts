@@ -133,6 +133,29 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.EMAIL_LOGIN);
   });
 
+  it('offers a recovery only after storage failed, and uses it instead of sending another login', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    const recovery = vi.fn(async (current: () => boolean) => {
+      if (!current()) return false;
+      Object.assign(data, { sessionEpoch: 1, canRetryAuthRestore: false,
+        auth: { accessToken: 'test', refreshToken: 'test-refresh' } });
+      return true;
+    });
+    Object.assign(data, { canRetryAuthRestore: true, retryAuthRestore: recovery });
+    f.fixture.componentRef.changeDetectorRef.markForCheck();
+    await f.settle();
+    const retry = f.element.querySelector<HTMLButtonElement>('.retry-session')!;
+    expect(retry.type).toBe('button');
+    retry.click();
+    await f.settle();
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(TestBed.inject(UserService).getAllInfo).toHaveBeenCalledOnce();
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    f.http.expectNone(() => true);
+  });
+
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {
     const f = await render();
     const interval = vi.spyOn(globalThis, 'setInterval');

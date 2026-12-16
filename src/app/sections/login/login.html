@@ -23,6 +23,11 @@
     </div>
 
     <form class="form-box" (ngSubmit)="login()" #formBox="ngForm">
+      @if (canRestoreSession) {
+        <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
+          {{ 'ACCOUNT.RETRY_SESSION' | translate }}
+        </button>
+      }
       <div class="input-box">
         <div class="item-img">
           <i class="fal fa-envelope"></i>

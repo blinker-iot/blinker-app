@@ -127,6 +127,47 @@ describe('DataService', () => {
     expect(SecureStorage.remove).not.toHaveBeenCalled();
   });
 
+  it('allows one explicit recovery after a secure read failure, without reauthorizing a logged-out account', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporarily unavailable')).mockResolvedValue(auth);
+    await service.init();
+    expect(service.canRetryAuthRestore).toBe(true);
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    const first = service.retryAuthRestore(() => true);
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(await first).toBe(true);
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(service.canRetryAuthRestore).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    await service.removeAuthData();
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['left', 'invalidated', 'logout', 'different-login', 'wrong-region', 'missing'] as const)(
+    'does not revive cached auth if the retry is stale or untrusted (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let deliver!: (value: any) => void;
+      vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('unavailable'))
+        .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      await service.init();
+      let active = true;
+      const pending = service.retryAuthRestore(() => active);
+      await vi.waitFor(() => expect(deliver).toBeTypeOf('function'));
+      if (action === 'left') active = false;
+      if (action === 'invalidated') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'logout') await service.removeAuthData();
+      if (action === 'different-login') await service.setAuthData({ ...auth, uuid: 'other' });
+      deliver(action === 'missing' ? null : action === 'wrong-region'
+        ? { ...auth, authority: API.BASE_URL, region: 'unrelated' } : auth);
+      expect(await pending).toBe(false);
+      expect(service.auth?.uuid).toBe(action === 'different-login' ? 'other' : undefined);
+      expect(service.canRetryAuthRestore).toBe(action === 'left');
+    },
+  );
+
   it('shares pending native configuration and keeps the successful configuration cached', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     let configure!: () => void;

@@ -214,6 +214,19 @@ i {
   }
 }
 
+.retry-session {
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: $bg-card;
+  border: 1px solid $border-color;
+  border-radius: 12px;
+  color: $text-primary;
+  line-height: 1.4;
+  font-size: 14px;
+}
+
 .login-status {
   margin: 12px 0 0;
   width: 100%;

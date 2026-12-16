@@ -36,7 +36,7 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
-type LoginRequest = { provider: 'email' | 'wechat'; epoch: number; resume?: () => void };
+type LoginRequest = { provider: 'email' | 'wechat' | 'restore'; epoch: number; resume?: () => void };
 
 @Component({
   selector: 'app-login',
@@ -269,6 +269,15 @@ export class LoginPage implements OnDestroy {
     this.cd.markForCheck();
   }
 
+  get canRestoreSession(): boolean {
+    return this.dataService.canRetryAuthRestore;
+  }
+
+  async restoreSession(): Promise<void> {
+    if (!this.canPresent || !this.canRestoreSession || this.socialPending) return;
+    await this.submitLogin('restore');
+  }
+
   async loginWithWechat() {
     if (!this.canPresent || this.socialPending) return;
     await this.submitLogin('wechat');
@@ -317,7 +326,8 @@ export class LoginPage implements OnDestroy {
       this.loadingRequest = request;
       await this.noticeService.showLoading('login');
       if (!current()) return;
-      const success = provider === 'wechat' ? await this.authService.loginWithWechat()
+      const success = provider === 'restore' ? await this.dataService.retryAuthRestore(current)
+        : provider === 'wechat' ? await this.authService.loginWithWechat()
         : await this.authService.loginWithEmailCode(this.email, this.code);
       if (!this.visibility.active.value) await this.waitForForeground(request);
       if (success) {

@@ -22,6 +22,7 @@
     "VERIFY_CODE": "Código de verificación",
     "SEND_CODE": "Enviar código",
     "SESSION_ENDED": "Tu sesión ha finalizado. Vuelve a iniciar sesión.",
+    "RETRY_SESSION": "No se pudo cargar tu sesión. Toca para reintentar.",
     "EMAIL_LOGIN_FAILED": "No se pudo iniciar sesión. Comprueba tu conexión, correo y código de verificación e inténtalo de nuevo.",
     "LOGIN_TIP": "Se creará automáticamente una cuenta para un correo no registrado",
     "LOGIN_AGREEMENT_PREFIX": "Al iniciar sesión, aceptas:",
