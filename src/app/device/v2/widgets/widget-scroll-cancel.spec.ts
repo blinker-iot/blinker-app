@@ -8,17 +8,18 @@ import { LevelWidgetComponent } from './level/level-widget';
 import { PickerWidgetComponent } from './picker/picker-widget';
 import { SlideWidgetComponent } from './slide/slide-widget';
 import { StepperWidgetComponent } from './stepper/stepper-widget';
+import { TileWidgetComponent } from './tile/tile-widget';
 import type { WidgetBase } from './widget-base';
 import type { PanelCard } from './widget-kit';
 
 const components = { gradient: GradientWidgetComponent, level: LevelWidgetComponent, dial: DialWidgetComponent,
   picker: PickerWidgetComponent, slide: SlideWidgetComponent, stepper: StepperWidgetComponent,
-  hold: HoldWidgetComponent, dpad: DpadWidgetComponent };
+  hold: HoldWidgetComponent, dpad: DpadWidgetComponent, tile: TileWidgetComponent };
 type Kind = keyof typeof components;
 
 describe('QA5 scroll cancellation preserves explicit control actions', () => {
   function setup(kind: Kind) {
-    const boolean = kind === 'slide' || kind === 'hold';
+    const boolean = kind === 'slide' || kind === 'hold' || kind === 'tile';
     const card: PanelCard = {
       widget: { widgetId: `saved-${kind}`, endpointKey: 'original', type: boolean ? 'switch' : kind === 'picker' ? 'color'
         : kind === 'dpad' ? 'button' : 'slider', variant: kind,
@@ -56,6 +57,24 @@ describe('QA5 scroll cancellation preserves explicit control actions', () => {
     await TestBed.configureTestingModule({ imports: Object.values(components) }).compileComponents();
   });
   afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it.each([
+    ['gradient', '.gs-track'], ['level', '.lvl-track'], ['slide', '.slide-knob'], ['tile', ''],
+  ] as const)('keeps the %s control out of keyboard navigation until the panel can send', (kind, selector) => {
+    const { fixture, action, card } = setup(kind);
+    const control = (): HTMLElement => selector ? fixture.nativeElement.querySelector(selector) : fixture.nativeElement;
+    expect(control().tabIndex).toBe(0);
+    fixture.componentRef.setInput('card', { ...card, disabled: true });
+    fixture.detectChanges();
+    expect(control().tabIndex).toBe(-1);
+    expect(control().getAttribute('aria-disabled')).toBe('true');
+    for (const key of ['Enter', 'ArrowRight']) control().dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+    expect(action).not.toHaveBeenCalled();
+    fixture.componentRef.setInput('card', { ...card, disabled: false });
+    fixture.detectChanges();
+    expect(control().tabIndex).toBe(0);
+    expect(control().getAttribute('aria-disabled')).not.toBe('true');
+  });
 
   it.each([
     ['gradient', '.gs-track'], ['level', '.lvl-track'], ['dial', '.dl-svg'],

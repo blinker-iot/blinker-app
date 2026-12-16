@@ -1,4 +1,5 @@
-<div class="lvl-track" role="slider" tabindex="0" [attr.aria-label]="title" [attr.aria-valuemin]="min"
+<div class="lvl-track" role="slider" [attr.tabindex]="card.disabled ? -1 : 0" [attr.aria-disabled]="card.disabled"
+  [attr.aria-label]="title" [attr.aria-valuemin]="min"
   [attr.aria-valuemax]="max" [attr.aria-valuenow]="value" [attr.aria-orientation]="vertical ? 'vertical' : 'horizontal'"
   (pointerdown)="dragStart($event, false, vertical)" (pointermove)="dragMove($event)" (pointerup)="dragEnd($event)"
   (pointercancel)="dragCancel($event)" (keydown)="key($event)">
