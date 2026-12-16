@@ -95,6 +95,28 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
       }), {region:'Global', suspended:true, resumed:true, idleMs:60000, active:false});
     }
 
+    // All non-static requests are intercepted above. Simulate a smaller
+    // keyboard viewport and check the offline dialog never traps the form.
+    await page.setViewport({width:320, height:420, deviceScaleFactor:2, isMobile:true, hasTouch:true});
+    await page.type('app-login input[name=email]', 'offline@example.invalid');
+    await page.type('app-login input[name=code]', '000000');
+    await page.evaluate(() => document.querySelector('app-login form').dispatchEvent(
+      new Event('submit', { bubbles:true, cancelable:true })));
+    await page.waitForSelector('app-login .login-status[role=status]', {visible:true, timeout:12000});
+    await page.waitForFunction(() => !document.querySelector('ion-loading'), {timeout:5000});
+    const failed = await page.evaluate(() => {
+      const msg = document.querySelector('app-login .login-status');
+      const input = document.querySelector('app-login input[name=code]');
+      input.focus();
+      msg.scrollIntoView({block:'center'});
+      const rect = msg.getBoundingClientRect();
+      return {usable:document.activeElement === input, translated:!!msg.textContent.trim()
+        && !/ACCOUNT\.|HTTP_|AUTH_|offline@|000000/.test(msg.textContent),
+        fits:rect.left >= -1 && rect.right <= window.innerWidth + 1 && rect.height <= window.innerHeight,
+        path:location.pathname};
+    });
+    assert.deepEqual(failed, {usable:true, translated:true, fits:true, path:'/login'});
+
     // Run both sub-apps in clean documents. Parent shims must not leak into them.
     await page.goto('http://localhost/device-template/index.html', {waitUntil:'load'});
     const template = await page.evaluate(() => ({
