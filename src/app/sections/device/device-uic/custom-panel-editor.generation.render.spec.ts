@@ -143,6 +143,8 @@ describe('QA5 custom editor generation owner and cancellation production templat
     ['INTERFACE_AI_REQUEST_PENDING', '尚未确认'],
     ['INTERFACE_AI_TIMEOUT', '超时'],
     ['INTERFACE_AI_INCOMPLETE', '未完整返回'],
+    ['AILY_TIMEOUT', '请勿重复生成'],
+    ['AILY_UNAVAILABLE', '请勿重复生成'],
   ])('handles a custom NDJSON %s without another POST or replacing the last draft', (code, expected) => {
     const t = render();
     t.generate().flush(complete('<html>draft-A</html>')); t.detect();
@@ -177,6 +179,12 @@ describe('QA5 custom editor generation owner and cancellation production templat
     [403, '', '具体原因尚未确认'],
     [429, 'INTERFACE_AI_BUSY', '正忙'],
     [503, 'INTERFACE_AI_UNAVAILABLE', '暂不可用'],
+    [504, 'AILY_TIMEOUT', '账号验证超时'],
+    [502, 'AILY_UNAVAILABLE', '账号验证服务暂不可用'],
+    [502, 'AILY_INVALID_RESPONSE', '账号验证服务暂不可用'],
+    [502, 'AILY_INVALID_ME_RESPONSE', '账号验证服务暂不可用'],
+    [502, 'AILY_IDENTITY_INVALIDATED', '账号状态已变化'],
+    [502, '', '请勿重复生成'],
     [504, '', '请勿重复生成'],
   ] as const)('handles HTTP %i code "%s" by structured code before status', (status, errorCode, expected) => {
     const t = render(), good = t.preview(), request = t.generate();
@@ -188,6 +196,10 @@ describe('QA5 custom editor generation owner and cancellation production templat
     expect(notice).toContain(expected);
     expect(notice).not.toMatch(/PRIVATE_DIAGNOSTIC|INTERFACE_AI_/);
     if (errorCode !== 'INTERFACE_AI_ACCESS_DENIED') expect(notice).not.toContain('权限');
+    if (errorCode.startsWith('AILY_')) {
+      expect(notice).toContain('本次生成尚未开始');
+      expect(notice).not.toMatch(/额度|请勿重复|AILY_/);
+    }
     expect(t.preview()).toBe(good);
     expect(t.busy).toHaveBeenLastCalledWith(false);
     http.expectNone(API.AUTH.REFRESH);

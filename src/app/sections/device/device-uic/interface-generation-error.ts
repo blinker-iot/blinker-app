@@ -12,6 +12,23 @@ export function interfaceGenerationErrorMessage(error: unknown): string {
   const failure = error as { code?: string; name?: string; httpStatus?: number; status?: number } | null;
   const code = failure?.name === 'TimeoutError' ? 'INTERFACE_AI_TIMEOUT' : failure?.code;
 
+  // Only HTTP responses from the gateway's identity check establish that
+  // generation never started. A stream error could follow a billable call.
+  const status = failure?.httpStatus ?? failure?.status;
+  if (status === 504 && code === 'AILY_TIMEOUT') {
+    return '账号验证超时，本次生成尚未开始。请稍后再试。';
+  }
+  if (status === 502) {
+    switch (code) {
+      case 'AILY_IDENTITY_INVALIDATED':
+        return '账号状态已变化，本次生成尚未开始。请确认当前账号后再试。';
+      case 'AILY_UNAVAILABLE':
+      case 'AILY_INVALID_RESPONSE':
+      case 'AILY_INVALID_ME_RESPONSE':
+        return '账号验证服务暂不可用，本次生成尚未开始。请稍后再试。';
+    }
+  }
+
   switch (code) {
     case 'INTERFACE_AI_AUTH_EXPIRED':
       return '登录已失效，请在当前服务区域重新登录后再生成。';
@@ -49,7 +66,7 @@ export function interfaceGenerationErrorMessage(error: unknown): string {
       return networkMessage;
     default:
       // Only a structured ACCESS_DENIED establishes an account or model restriction.
-      switch (failure?.httpStatus ?? failure?.status) {
+      switch (status) {
         case 0: return networkMessage;
         case 401: return '登录已失效，请重新登录后再生成。';
         case 403: return 'AI 生成请求被拒绝，具体原因尚未确认。请联系服务管理员核查。';
