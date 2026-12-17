@@ -3,7 +3,8 @@ import { DestroyRef, ElementRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { HttpClient, HttpErrorResponse, HttpHeaders, HttpRequest, HttpResponse } from '@angular/common/http';
 import { Capacitor } from '@capacitor/core';
-import { BehaviorSubject, firstValueFrom, from, map, NEVER, of, Subject, throwError } from 'rxjs';
+import { NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationStart } from '@angular/router';
+import { BehaviorSubject, firstValueFrom, from, map, of, Subject, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
@@ -68,16 +69,20 @@ function setup(android: boolean, agree: boolean, room?: string[]) {
   const directory = new DeviceRegistrationDirectoryService(http, data, { active } as any);
   TestBed.configureTestingModule({ providers: [{ provide: DeviceRegistrationDirectoryService, useValue: directory }] });
   const navigate = vi.fn();
+  const events = new Subject<NavigationStart | NavigationEnd | NavigationCancel | NavigationError>();
+  const router = { url: '/home/device', events, navigate };
+  let editing = false;
   const view = TestBed.runInInjectionContext(() => new DeviceblockListComponent(
-    { url: '/home/device', events: NEVER, navigate } as any, data,
+    router as any, data,
     { isOnline: () => false, appActive: active, refreshCardStates: async () => undefined } as any,
     { markForCheck: vi.fn() } as any, TestBed.inject(DestroyRef),
-    { editing: () => false, isEditingView: () => false, active: () => true, saving: () => false, generation: () => 0,
+    { editing: () => editing, isEditingView: () => editing, active: () => true, saving: () => false, generation: () => 0,
       settingsId: () => undefined, order: (_: unknown, order: string[]) => order, setDragging: vi.fn() } as any, {} as any));
   view.sortbox = new ElementRef(document.createElement('div'));
   if (room) view.roomName = 'Lab';
   view.ngAfterViewInit();
-  return { view, requests, data, active, navigate, persist, http,
+  return { view, requests, data, active, navigate, persist, http, router, events,
+    edit(value: boolean) { editing = value; },
     renew: (id = 'next') => data.replaceAuthData(data.auth!, tokens(id)),
     changeRegion() { region = 'Global'; },
     delay() { return hold = new Subject<void>(); },
@@ -97,6 +102,82 @@ async function settle() {
 
 describe('Honor foreground registration directory', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+  if (API.BASE_URL === 'https://iot.yiyu.pro'
+    || (environment.production && environment.gatewayBaseUrl === honor.gatewayBaseUrl
+      && 'labRegistrationDirectory' in environment && environment.labRegistrationDirectory === true)) {
+    const next = '/home/profile';
+    const reject = (id: number) => new NavigationCancel(id, next, 'fixture', NavigationCancellationCode.GuardRejected);
+
+    it.each(['cancel', 'error', 'disagree'] as const)(
+      'reads both proofs again after an interrupted exit (%s) without reviving the old link', async reason => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, true);
+        try {
+          await settle();
+          const old = h.view.registeredBle(cloud);
+          expect(old?.ble).toBe(ble);
+          h.edit(true);
+          h.events.next(new NavigationStart(10, next));
+          h.data.deviceDataLoader.next(true);
+          await settle();
+          expect(h.requests).toHaveLength(2);
+          if (reason === 'disagree') h.disagree();
+          h.events.next(reason === 'error' ? new NavigationError(10, next, Error('route')) : reject(10));
+          await settle();
+          expect(h.view.deviceDataList).toEqual(ids);
+          h.edit(false);
+          expect(h.requests.slice(2).map(r => r.url)).toEqual(ids.map(id => API.DEVICE_V2.REGISTRATION_BINDING(id)));
+          expect(h.view.deviceDataList).toEqual(reason === 'disagree' ? ids : [cloud]);
+          expect(h.view.registeredBle(cloud)).not.toBe(old);
+          h.view.openRegisteredBle(old!, new Event('click'));
+          expect(h.navigate).not.toHaveBeenCalled();
+        } finally { h.view.ngOnDestroy(); environment.production = production; }
+      });
+
+    it.each(['redirect', 'superseded', 'newer', 'background', 'account', 'region', 'away', 'destroy'] as const)(
+      'does not resume a retired or hidden card view after %s', async reason => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, true);
+        try {
+          await settle();
+          expect(h.view.deviceDataList).toEqual([cloud]);
+          const old = h.view.registeredBle(cloud);
+          expect(old?.ble).toBe(ble);
+          h.events.next(new NavigationStart(10, next));
+          if (reason === 'background') h.active.next(false);
+          if (reason === 'account') {
+            h.data.auth = { ...h.data.auth!, uuid: 'another-user' };
+            // A new login clears inventory. Reload the same IDs for the new
+            // owner so an empty list cannot hide a stale navigation retry.
+            expect(h.view.deviceDataList).toEqual([]);
+            h.replace(ble);
+            expect(h.view.deviceDataList).toEqual(ids);
+          }
+          if (reason === 'region') h.changeRegion();
+          if (reason === 'away') h.router.url = next;
+          if (reason === 'destroy') h.view.ngOnDestroy();
+          if (reason === 'newer') h.events.next(new NavigationStart(11, '/settings'));
+          const code = reason === 'redirect' ? NavigationCancellationCode.Redirect
+            : reason === 'superseded' ? NavigationCancellationCode.SupersededByNewNavigation
+            : NavigationCancellationCode.GuardRejected;
+          h.events.next(new NavigationCancel(10, next, 'fixture', code));
+          await settle();
+          expect(h.requests).toHaveLength(2);
+          expect(h.view.deviceDataList).toEqual(ids);
+          expect(h.view.registeredBle(cloud)).toBeUndefined();
+          h.view.openRegisteredBle(old!, new Event('click'));
+          expect(h.navigate).not.toHaveBeenCalled();
+          if (reason === 'newer') {
+            h.events.next(reject(11));
+            await settle();
+            expect(h.requests).toHaveLength(4);
+            expect(h.view.deviceDataList).toEqual([cloud]);
+          }
+        } finally { if (reason !== 'destroy') h.view.ngOnDestroy(); environment.production = production; }
+      });
+  }
   if (environment.gatewayBaseUrl !== honor.gatewayBaseUrl || !environment.production) {
     if (API.BASE_URL === 'https://iot.yiyu.pro') {
       it('reconciles a room arriving after inventory and never renews a hidden peer', async () => {

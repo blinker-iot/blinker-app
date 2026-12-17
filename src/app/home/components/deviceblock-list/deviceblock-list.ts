@@ -15,7 +15,7 @@ import {
 } from '@angular/core';
 
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { NavigationEnd, NavigationStart, Router } from '@angular/router';
+import { NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationStart, Router } from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
@@ -55,6 +55,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
 
   private cardRead?: AbortController;
+  private navigation?: { id: number; sessionEpoch: number; fromDevices: boolean };
   private readonly directory = registrationDirectoryEnabled()
     ? inject(DeviceRegistrationDirectoryService) : undefined;
   private appActive = true;
@@ -199,11 +200,28 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(event => {
         if (event instanceof NavigationStart) {
+          this.navigation = {
+            id: event.id, sessionEpoch: this.dataService.sessionEpoch,
+            fromDevices: this.router.url.split(/[?#]/, 1)[0] === '/home/device',
+          };
           this.cardRead?.abort();
           this.directory?.clear();
           this.cancelPress();
+        } else if (event instanceof NavigationEnd) {
+          if (this.navigation && this.navigation.id !== event.id) return;
+          this.navigation = undefined;
+          this.refreshCardStates();
+        } else if (event instanceof NavigationCancel || event instanceof NavigationError) {
+          const pending = this.navigation;
+          if (!pending || pending.id !== event.id) return;
+          this.navigation = undefined;
+          // A rejected leave guard (e.g. "继续编辑") keeps the same view alive.
+          // Read both members afresh, never restore the pre-navigation proof.
+          if (!pending.fromDevices || pending.sessionEpoch !== this.dataService.sessionEpoch) return;
+          if (event instanceof NavigationCancel && (event.code === NavigationCancellationCode.Redirect
+            || event.code === NavigationCancellationCode.SupersededByNewNavigation)) return;
+          this.refreshCardStates();
         }
-        if (event instanceof NavigationEnd) this.refreshCardStates();
       });
   }
 
@@ -216,6 +234,8 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy() {
+    this.viewInitialized = false;
+    this.navigation = undefined;
     this.cancelPress();
     this.cardRead?.abort();
     this.directory?.clear();
@@ -370,7 +390,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   private refreshCardStates(): void {
     this.cardRead?.abort();
 
-    if (!this.viewInitialized || !this.appActive
+    if (!this.viewInitialized || !this.appActive || this.navigation
       || this.router.url.split(/[?#]/, 1)[0] !== '/home/device') return;
 
     const controller = new AbortController();
