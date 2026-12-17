@@ -96,6 +96,7 @@ const MATCHED_STATE = '当前读数已符合目标，指令回执未确认，勿
 interface CommandNotice {
   session: number;
   id: number;
+  routeRetired?: boolean;
   valueType: DeviceUiEndpoint['valueType'];
   manifestType: DeviceUiEndpoint['manifestType'];
   widgetId?: string;
@@ -842,7 +843,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(nextId).subscribe(state => {
         if (this.accountState === 'ready' && state !== 'ready') {
           this.holdEpoch += 1;
-          this.commandNotices.clear();
+          this.retireCommandRoute();
         }
         this.accountState = state;
 
@@ -865,7 +866,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           const carrier = connectivity.activeTransport;
           if (this.activeTransport !== carrier) {
             this.holdEpoch += 1;
-            this.commandNotices.clear();
+            this.retireCommandRoute();
             this.activeTransport = carrier;
             this.releaseTelemetry();
             this.refreshTelemetry();
@@ -1412,6 +1413,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       if (this.connection !== connection) return;
 
       this.holdEpoch += 1;
+      this.retireCommandRoute();
       this.synchronized = false;
 
       this.requestRender();
@@ -1423,7 +1425,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         const previous = this.connection;
 
-        if (previous && previous !== connection) this.retireCommands();
+        if (previous && previous !== connection) this.retireCommands(true);
         this.connection = connection;
         this.synchronized = true;
         this.slowConnection = false;
@@ -1480,9 +1482,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.connection = undefined;
   }
 
-  private retireCommands(): void {
+  private retireCommandRoute(): void {
+    // A synchronous disconnect can beat the pending rejection. Keep only
+    // permission to display a generic warning, never compare a new route's
+    // readings or send the old queue through it.
+    for (const notice of this.commandNotices.values()) {
+      notice.routeRetired = true;
+      notice.comparison = undefined;
+    }
+  }
+
+  private retireCommands(replacingConnection = false): void {
     this.commandGeneration += 1;
-    this.commandNotices.clear();
+    if (replacingConnection) this.retireCommandRoute();
+    else this.commandNotices.clear();
     for (const cancel of this.commandTimings.values()) cancel();
     this.commandTimings.clear();
     this.queued.clear();
@@ -1615,6 +1628,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     const generation = this.commandGeneration;
     const deviceId = this.logicalDeviceId;
     const connection = this.connection;
+    const carrier = this.activeTransport;
     const fingerprint = this.snapshot.manifestFingerprint;
     const isCurrent = () => generation === this.commandGeneration && deviceId === this.logicalDeviceId
       && connection === this.connection && fingerprint === this.snapshot.manifestFingerprint && !this.destroyed;
@@ -1634,7 +1648,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         wireError,
         commandStage: error instanceof DeviceV2CommandOutcomeUnknownError ? error.stage : undefined,
         publishAttempts: error instanceof DeviceV2CommandOutcomeUnknownError ? error.publishAttempts : undefined,
-        carrier: this.activeTransport,
+        carrier,
         viewReady: this.accountState === 'ready',
         cloudAccountReady: this.cloudAccountReady,
         connectionOpen: !!this.connection && !this.connection.signal.aborted,
@@ -1642,16 +1656,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         manifestAccepted: this.snapshot.manifestAccepted,
         stateFresh: this.snapshot.stateFresh,
       });
-      if (isCurrent() && notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice) {
+      if (!this.destroyed && deviceId === this.logicalDeviceId && fingerprint === this.snapshot.manifestFingerprint
+        && notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice) {
         const message = this.messageOf(error, '指令发送失败');
-        if (message === UNKNOWN_COMMAND) this.fieldErrors.set(field.key, message);
-        else this.setFieldError(field.key, message);
+        if (message === UNKNOWN_COMMAND && (isCurrent() || notice.routeRetired)) {
+          this.fieldErrors.set(field.key, message);
+          this.requestRender();
+        } else if (isCurrent() && !notice.routeRetired) this.setFieldError(field.key, message);
       }
     } finally {
       this.commandTimings.delete(timing);
       if (!isCurrent()) return;
-      const sameRoute = notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice;
-      if (confirmed && sameRoute) this.commandNotices.delete(field.key);
+      const ownsNotice = notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice;
+      const sameRoute = ownsNotice && !notice.routeRetired;
+      if (confirmed && ownsNotice) this.commandNotices.delete(field.key);
       const pending = new Set(this.pending);
 
       pending.delete(field.key);

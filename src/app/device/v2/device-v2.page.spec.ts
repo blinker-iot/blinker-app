@@ -811,6 +811,61 @@ describe('DeviceV2Page UI port lifecycle', () => {
         } finally { page.ngOnDestroy(); }
       });
 
+    it.each(['stopped', 'handoff', 'reconnected'] as const)(
+      'retains a generic warning if a %s notification beats a lost BLE reply', async boundary => {
+        const { page, port, state, connectivity } = harness();
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const id = clientTimings.read().records.at(-1)?.id ?? 0;
+          const write = page.send(field, 75);
+          await page.send(field, 42);
+          if (boundary !== 'handoff') port.connectionState.next('stopped');
+          if (boundary !== 'stopped') connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+          if (boundary === 'reconnected') {
+            port.connectionState.next('ready');
+            await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          }
+          reject(new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2));
+          await write;
+          expect(page.fieldError(field)).toContain('勿重复操作');
+          if (boundary === 'stopped') port.connectionState.next('ready');
+          state.next(level(75, 8));
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+          expect(port.sendCommand).toHaveBeenCalledOnce();
+          const records = clientTimings.read('control').records.filter(r => r.id > id);
+          expect(records[1].outcome).toBe('cancelled');
+          if (boundary !== 'reconnected') expect(records[0]).toMatchObject({ outcome: 'failure',
+            diagnostic: { carrier: 'ble', commandStage: 'reply-timeout' } });
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['new-command', 'account', 'manifest'] as const)(
+      'ignores an old lost reply after a connection replacement and %s', async boundary => {
+        const context = previewContext();
+        const { page, port, state } = harness(snapshot(), undefined, undefined, true, undefined, context);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const write = page.send(field, 75);
+          port.connectionState.next('stopped');
+          port.connectionState.next('ready');
+          await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          if (boundary === 'new-command') await page.send(field, 25);
+          if (boundary === 'account') context.host.sessionVersion++;
+          if (boundary === 'manifest') state.next({ ...snapshot(), manifestFingerprint: '01'.repeat(32) });
+          reject(unknown);
+          await write;
+          expect(page.fieldError(field)).toBe('');
+          expect(port.sendCommand).toHaveBeenCalledTimes(boundary === 'new-command' ? 2 : 1);
+        } finally { page.ngOnDestroy(); }
+      });
+
     it('does not use a late failure to overwrite a new validation error', async () => {
       const { page, port, state } = harness();
       try {
