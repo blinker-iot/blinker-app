@@ -124,11 +124,12 @@ export class TypedBleTaskApi implements TaskCarrierApi {
      this.erase(this.key(c,metadata.requestId));this.check(c,signal);connection.assertCurrent();}
    }
   }
-  const lease=this.ble.captureAdminTaskPrivateLease(c.deviceId,c.nonceReservation);need(lease&&lease.peer,'TASK_BLE_CONNECTION_REQUIRED');need(JSON.stringify(snapshotDigestPeer(lease.peer))===JSON.stringify(peer),'TASK_CONNECTION_CHANGED');
   let challenge:Uint8Array|undefined,pair:Evidence|undefined,begin:Readonly<DigestResponse>|undefined;
   let publicationDeadline=c.deadline;
   let prepareAttempted=false;
-  let tag=request.operation==='initialize'?c.authorityOperation:(prepared??localTaskPrepare(request)).operationClass;
+  const tag=request.operation==='initialize'?c.authorityOperation:(prepared??localTaskPrepare(request)).operationClass;
+  const lease=this.ble.captureAdminTaskPrivateLease(c.deviceId,c.nonceReservation);
+  need(lease,'TASK_BLE_CONNECTION_REQUIRED');
   const check=()=>{this.check(c,signal);connection.assertCurrent();lease.assertCurrent();};
   let checkpointValue:TaskCarrierReceipt={peer,operationClass:tag,operationDigest:null,attemptId:null,expiresAt:null,phase:'reserved',resultDigest:null};
   const save=async(next:Partial<TaskCarrierReceipt>)=>{checkpointValue={...checkpointValue,...next};if(checkpoint){
@@ -138,6 +139,8 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     check();const out=await this.issuer.request(c.deviceId,input,signal,c.deadline);check();this.emit(onTiming,request,'http',start,'ok');return out;}
     catch(error){this.emit(onTiming,request,'http',start,'error');throw error;}};
   try{
+   need(lease.peer,'TASK_BLE_CONNECTION_REQUIRED');
+   need(JSON.stringify(snapshotDigestPeer(lease.peer))===JSON.stringify(peer),'TASK_CONNECTION_CHANGED');
    if(request.operation!=='read'&&request.operation!=='catalog')need(checkpoint,'TASK_JOURNAL_REQUIRED');
    await save({});const pace=performance.now();await this.wait(c,signal,this.nextChallenge.get(peer.sessionId)??0);this.emit(onTiming,request,'pace',pace,'ok');
    let taskChallengeAt:number|undefined;
@@ -180,7 +183,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    check();const start=performance.now(),decoded=decodeUnverifiedAdminTaskResult(pair.exactResult,challenge);check();this.emit(onTiming,request,'validate',start,'ok');
    return decoded.result;
   }catch(error){
-   if(prepareAttempted&&!(pair&&this.ram.has(this.key(c,request.requestId)))){
+   if(!prepareAttempted){
+    // Authority recovery does not own a nonce reservation. If the journal or
+    // issuer failed first, retire only this local capture, never the session.
+    lease.abandonUnused();
+   }else if(!(pair&&this.ram.has(this.key(c,request.requestId)))){
     // No local reset can cancel the device's pending Prepare. Cleanup owns the
     // captured native acquisition even after account/peer publication retires.
     try{need(typeof lease.retireConnection==='function','TASK_RETIREMENT_UNKNOWN');await lease.retireConnection(publicationDeadline);}catch{

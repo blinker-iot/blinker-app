@@ -18,6 +18,7 @@ export interface AdminTaskPrivateLease {
   readonly peer?: Readonly<DigestPeer>;
   assertCurrent(): void;
   retireConnection(deadline?: AdminTaskDeadline): Promise<void>;
+  abandonUnused(): void;
   restrictDeadline?(deadline:AdminTaskDeadline):void;
   prepare(intent: AdminTaskIntent, signal: AbortSignal, deadline: AdminTaskDeadline): Promise<Uint8Array>;
   prepareTask?(intent:{operation:1|2;prepare:Uint8Array},signal:AbortSignal,deadline:AdminTaskDeadline):Promise<Readonly<{
@@ -217,6 +218,14 @@ export function createAdminTaskPrivateHolder(input: {
     };
     const selected = () => { publication(); check(!used); };
     return Object.freeze({peer,assertCurrent:publication,
+      abandonUnused: () => {
+        // This only drops an unused capture. A newer owner, any attempted
+        // Prepare, and the caller's nonce reservation belong to other paths.
+        if (closed || generation !== captureGeneration || !liveCapture
+          || busy || current || used || publicationDeadline) return;
+        liveCapture = false;
+        ++captureGeneration;
+      },
       retireConnection:(deadline?:AdminTaskDeadline):Promise<void>=>{
         // Neither live() nor account/admission checks belong to cleanup ownership.
         // A stale capture must not retire a newer capture, even locally.

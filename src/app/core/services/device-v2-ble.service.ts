@@ -1819,14 +1819,22 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     const context=this.accountContext();
     const check=()=>{signal.throwIfAborted();this.assertAccount(context);
       if(Date.now()>=deadline.wall||performance.now()>=deadline.monotonic)throw Error('TASK_DEADLINE_EXPIRED');};
-    const bounded=<T>(work:Promise<T>,cancel?:()=>void):Promise<T>=>new Promise((resolve,reject)=>{
+    const bounded=<T>(phase:'check'|'close'|'open',work:Promise<T>,cancel?:()=>void):Promise<T>=>new Promise((resolve,reject)=>{
       let done=false,timer:ReturnType<typeof setTimeout>|undefined;
-      const clean=()=>{clearTimeout(timer);signal.removeEventListener('abort',unknown);};
-      const unknown=()=>{if(done)return;done=true;clean();this.taskRenewalUnknown=true;cancel?.();reject(Error('TASK_RETIREMENT_UNKNOWN'));};
+      const clean=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);};
+      const stop=()=>{
+        if(done)return;done=true;clean();
+        // A read-only journal check owns no native transition. Its late result
+        // cannot continue renewal or make the radio's retirement uncertain.
+        if(phase==='check'){reject(Error(signal.aborted?'TASK_CANCELLED':'TASK_DEADLINE_EXPIRED'));return;}
+        this.taskRenewalUnknown=true;cancel?.();reject(Error('TASK_RETIREMENT_UNKNOWN'));
+      };
       const arm=()=>{const n=Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now());
-        if(n<=0||signal.aborted){unknown();return;}timer=setTimeout(arm,Math.max(1,n));};
-      signal.addEventListener('abort',unknown,{once:true});arm();
-      void work.then(value=>{if(done)return;try{check();done=true;clean();resolve(value);}catch{unknown();}},
+        if(n<=0||signal.aborted){stop();return;}timer=setTimeout(arm,Math.max(1,n));};
+      signal.addEventListener('abort',stop,{once:true});arm();
+      void work.then(value=>{if(done)return;try{check();done=true;clean();resolve(value);}catch(error){
+          if(phase==='check'){done=true;clean();reject(error);}else stop();
+        }},
         error=>{if(done)return;done=true;clean();reject(error);});
     });
     check();this.taskPreparing=true;
@@ -1848,13 +1856,13 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         // No fresh owner factory is supplied here: reject before touching it.
         const externalOwner=Boolean(active.admission);
         if(externalOwner)throw Error('TASK_RENEWAL_OWNER_REQUIRED');
-        await bounded(assertRenewable());checkOriginal();
+        await bounded('check',assertRenewable());checkOriginal();
         if(this.active!==active||!client.readAdminTaskBudget(active.session).idle)throw Error('TASK_CONNECTION_CHANGED');
         const admission=active.admission;
         const originalGeneration=this.generation;
-        await bounded(this.closeActive());check(); // Rejected/unknown close remains this.closing.
+        await bounded('close',this.closeActive());check(); // Rejected/unknown close remains this.closing.
         if(this.generation!==originalGeneration||this.active||this.opening||this.closing)throw Error('TASK_RETIREMENT_UNKNOWN');
-        await bounded(assertRenewable());check();
+        await bounded('check',assertRenewable());check();
         if(this.generation!==originalGeneration||this.active||this.opening||this.closing)throw Error('TASK_CONNECTION_CHANGED');
         const generation=++this.generation,abort=new AbortController();
         let bootstrap=true,timer:ReturnType<typeof setTimeout>|undefined;
@@ -1880,7 +1888,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
             else admission?.signal.removeEventListener('abort',cancel);
           });
         this.opening={context,logicalDeviceId,promise,abort,admission};
-        try{await bounded(promise,cancel);check();}catch(error){
+        try{await bounded('open',promise,cancel);check();}catch(error){
           cancel();if(this.active?.context===context)void this.closeActive().catch(()=>undefined);throw error;
         }
         active=this.active;
@@ -1913,6 +1921,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     };
     check(); const lease = client.captureAdminTaskPrivateLease(active.session,reservation); if (!lease) return undefined;
     return Object.freeze({peer:lease.peer,assertCurrent: () => { check(); lease.assertCurrent(); },
+      abandonUnused: () => lease.abandonUnused(),
       retireConnection:deadline=>lease.retireConnection(deadline),
       restrictDeadline:lease.restrictDeadline?(deadline:Parameters<NonNullable<AdminTaskPrivateLease['restrictDeadline']>>[0])=>{check();lease.restrictDeadline!(deadline);check();}:undefined,
       prepareTask:lease.prepareTask?async(...args:Parameters<NonNullable<AdminTaskPrivateLease['prepareTask']>>)=>{check();const out=await lease.prepareTask!(...args);check();return out;}:undefined,

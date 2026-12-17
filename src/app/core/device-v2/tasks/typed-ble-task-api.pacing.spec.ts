@@ -42,6 +42,7 @@ function fixture(beginMs: number) {
       const exactResult = a([u(1), u(2), u(kind), b(base64UrlDecode(requestId, 16)), u(2), u(0), detail, b(bytes(32))]);
       return { exactResult, exactDeviceProof: bytes(32), resultSha256: bytes(32) };
     },
+    abandonUnused: () => { events.push('abandon'); },
     retireConnection: async () => { events.push('retire'); },
   };
   const issuer = {
@@ -140,6 +141,7 @@ describe('typed BLE challenge pacing', () => {
     await vi.advanceTimersByTimeAsync(180);
     stop.abort();
     await second;
+    expect(f.events).toEqual(['begin', 'issue', 'commit', 'complete', 'abandon']);
     expect(f.prepares).toHaveLength(1);
   });
 
