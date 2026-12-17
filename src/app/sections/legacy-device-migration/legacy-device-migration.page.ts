@@ -4,8 +4,8 @@ import { CommonModule } from '@angular/common';
 import { environment } from 'src/environments/environment';
 import { ChangeDetectionStrategy, Component, OnDestroy } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute, RouterModule } from '@angular/router';
-import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonSpinner, NavController } from '@ionic/angular/standalone';
+import { ActivatedRoute, Router, RouterModule } from '@angular/router';
+import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import {
   LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync,
@@ -43,7 +43,7 @@ const ISSUE_LABELS: Record<string, string> = {
   selector: 'app-legacy-device-migration',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonSpinner],
+  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar],
   templateUrl: './legacy-device-migration.page.html',
   styleUrls: ['./legacy-device-migration.page.scss'],
 })
@@ -55,7 +55,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   error = '';
   preview?: LegacyImportPreview;
   syncResult?: LegacyImportSync;
-  confirmed = false;
+  showPassword = false;
+  readonly steps = ['验证账号', '同步资料', '接入设备'];
+  sheet?: '选择设备接入' | '待核对资料' | '保存失败';
   selected?: LegacyImportRecord;
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
@@ -64,15 +66,16 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   private readonly authSubscription: Subscription;
 
   constructor(
-    readonly imports: LegacyImportService,
+    private readonly imports: LegacyImportService,
     private readonly data: DataService,
     private readonly route: ActivatedRoute,
     private readonly nav: NavController,
+    private readonly router: Router,
   ) {
     this.observedEpoch = data.sessionEpoch;
     this.authSubscription = data.authDataChanged.subscribe(() => {
       if (!data.auth || data.sessionEpoch !== this.observedEpoch) {
-        this.clear();
+        this.reset();
         void this.nav.navigateRoot(data.auth ? '/home/device' : '/login');
       }
       this.observedEpoch = data.sessionEpoch;
@@ -80,9 +83,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   get detail(): boolean { return this.route.snapshot.paramMap.has('sourceId'); }
-  get expired(): boolean { return !!this.preview && Date.now() >= this.preview.expiresAt; }
-  get canConfirm(): boolean {
-    return !this.busy && !this.expired && !this.syncResult?.summary.complete && this.preview?.previewComplete === true;
+  get step(): number {
+    if (this.busy || this.preview) return 2;
+    return this.syncResult ? 3 : 1;
   }
 
   async ionViewWillEnter(): Promise<void> {
@@ -90,109 +93,85 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       await this.nav.navigateRoot('/login');
       return;
     }
-    await this.refresh();
+    if (this.detail) await this.refresh();
+    else if (this.router.lastSuccessfulNavigation()?.extras.info === 'reverify') this.reset();
   }
 
   async refresh(): Promise<void> {
     const generation = this.generation;
     try {
       this.error = '';
-      if (this.detail) {
-        const source = legacySource({
-          sourceCollection: this.route.snapshot.paramMap.get('collection'),
-          sourceId: this.route.snapshot.paramMap.get('sourceId'),
-        });
-        const record = await this.imports.detail(source);
-        if (generation === this.generation) this.selected = record;
-      } else {
-        await this.imports.load();
-      }
+      const source = legacySource({
+        sourceCollection: this.route.snapshot.paramMap.get('collection'),
+        sourceId: this.route.snapshot.paramMap.get('sourceId'),
+      });
+      const record = await this.imports.detail(source);
+      if (generation === this.generation) this.selected = record;
     } catch (error) {
       if (generation === this.generation) this.error = this.message(error);
     }
   }
 
-  async beginPreview(): Promise<void> {
-    if (this.busy || !this.phone.trim() || !this.password) return;
-    const input = { phone: this.phone.trim(), password: this.password };
-    this.password = '';
-    this.preview = undefined;
-    this.syncResult = undefined;
-    this.confirmed = false;
+  async sync(): Promise<void> {
+    if (this.busy || (!this.preview && (!this.phone.trim() || !this.password))) return;
     const generation = ++this.generation;
     this.busy = true;
     this.error = '';
+    this.showPassword = false;
+    const input = { phone: this.phone.trim(), password: this.password };
+    this.password = '';
     try {
-      const first = await this.imports.preview(input);
-      input.password = '';
-      if (generation !== this.generation) return;
-      this.preview = this.checkPreview(first);
-      await this.previewRemaining(generation);
-    } catch (error) {
-      if (generation === this.generation) this.error = this.message(error);
-    } finally {
-      input.password = '';
-      if (generation === this.generation) this.busy = false;
-    }
-  }
+      if (!this.preview) {
+        const first = await this.imports.preview(input);
+        input.password = '';
+        if (generation !== this.generation) return;
+        this.preview = this.checkPreview(first);
+      }
+      while (!this.preview.previewComplete) {
+        const { authorization, nextPage }: LegacyImportPreview = this.preview;
+        if (nextPage === null) throw new Error('设备列表读取不完整，请重新验证');
+        const page = this.checkPreview(await this.imports.preview({ authorization, page: nextPage }));
+        if (generation !== this.generation) return;
+        if (page.authorization !== authorization || (page.nextPage !== null && page.nextPage <= nextPage)) {
+          throw new Error('设备列表读取异常，请重新验证');
+        }
+        this.preview = page;
+      }
+      if (!this.preview.total) {
+        this.preview = undefined;
+        this.error = '此账号没有可迁入的自有设备';
+        return;
+      }
 
-  async continuePreview(): Promise<void> {
-    if (this.busy || !this.preview || this.expired) return;
-    const generation = this.generation;
-    this.busy = true;
-    this.error = '';
-    try { await this.previewRemaining(generation); }
-    catch (error) { if (generation === this.generation) this.error = this.message(error); }
-    finally { if (generation === this.generation) this.busy = false; }
-  }
-
-  private async previewRemaining(generation: number): Promise<void> {
-    const seen = new Set<number>();
-    while (this.preview && this.preview.nextPage !== null) {
-      const previous = this.preview;
-      if (seen.has(previous.nextPage!)) throw new Error('预览分页未完成，请重新验证');
-      seen.add(previous.nextPage!);
-      const page = this.checkPreview(await this.imports.preview({
-        authorization: previous.authorization, page: previous.nextPage!,
-      }));
-      if (generation !== this.generation) return;
-      if (page.authorization !== previous.authorization) throw new Error('迁移授权响应不一致');
-      const items = new Map(previous.items.map(record => [this.path(record), record]));
-      for (const record of page.items) items.set(this.path(record), record);
-      this.preview = { ...page, items: [...items.values()], issues: [...previous.issues, ...page.issues] };
-    }
-    if (!this.preview?.previewComplete) throw new Error('全部设备尚未读取完成，不能确认同步');
-  }
-
-  async confirmSync(): Promise<void> {
-    if (!this.canConfirm || !this.preview) return;
-    const generation = this.generation;
-    this.confirmed = true;
-    this.busy = true;
-    this.error = '';
-    let offset: number | null = this.syncResult?.nextOffset ?? 0;
-    const results = offset ? this.syncResult!.results.slice() : [];
-    try {
+      let offset: number | null = this.syncResult?.nextOffset ?? 0;
+      const results = this.syncResult?.results.slice() ?? [];
       do {
+        if (Date.now() >= this.preview.expiresAt) {
+          this.preview = undefined;
+          throw new Error('迁移授权已失效，已同步的资料会保留。请重新验证。');
+        }
         const response: LegacyImportSync = await this.imports.sync(this.preview.authorization, offset);
         if (generation !== this.generation) return;
         if (!Array.isArray(response.results) || !response.summary
           || (response.nextOffset !== null && (!Number.isSafeInteger(response.nextOffset) || response.nextOffset <= offset))) {
-          throw new Error('同步响应不完整，可继续补齐已确认的资料');
+          throw new Error('同步响应不完整，请重试');
         }
         results.push(...response.results);
         this.syncResult = { ...response, results };
         this.preview.expiresAt = response.expiresAt;
         offset = response.nextOffset;
       } while (offset !== null);
+      // A finished batch can still contain saved records that need review.
+      this.preview = undefined;
+      this.phone = '';
     } catch (error) {
-      if (generation === this.generation) this.error = this.message(error);
-    } finally {
       if (generation === this.generation) {
-        try { await this.imports.load(); }
-        catch (error) { if (generation === this.generation && !this.error) this.error = this.message(error); }
-        if (generation === this.generation) this.busy = false;
+        this.error = this.message(error);
+        if (!this.preview) this.syncResult = undefined;
       }
+    } finally {
+      input.password = '';
+      if (generation === this.generation) this.busy = false;
     }
   }
 
@@ -209,6 +188,15 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   issueText(issue: LegacyImportIssue): string {
     return (issue.path ? issue.path + '：' : '') + (ISSUE_LABELS[issue.code] ?? issue.code);
+  }
+
+  reviewText(record: LegacyImportRecord): string {
+    const reasons = record.snapshot.issues?.map(issue => {
+      if (issue.path === 'display.location') return '位置信息未复制';
+      if (issue.path?.startsWith('layout') && issue.code === 'UNKNOWN_FIELDS_OMITTED') return '部分布局设置未复制';
+      return ISSUE_LABELS[issue.code] ?? '部分资料待核对';
+    });
+    return [...new Set(reasons)].join('。');
   }
 
   private checkPreview(value: LegacyImportPreview): LegacyImportPreview {
@@ -247,17 +235,23 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     return error instanceof Error ? error.message : '读取失败，请重试';
   }
 
-  private clear(): void {
+  reset(): void {
     this.generation += 1;
     this.password = '';
     this.phone = '';
     this.selected = undefined;
+    this.sheet = undefined;
     this.preview = undefined;
     this.syncResult = undefined;
-    this.confirmed = false;
+    this.showPassword = false;
+    this.error = '';
     this.busy = false;
   }
 
-  ionViewWillLeave(): void { this.clear(); }
-  ngOnDestroy(): void { this.clear(); this.authSubscription.unsubscribe(); }
+  ionViewWillLeave(): void {
+    // Keep the completed list when returning from an individual device.
+    if (this.step === 3) this.sheet = undefined;
+    else this.reset();
+  }
+  ngOnDestroy(): void { this.reset(); this.authSubscription.unsubscribe(); }
 }

@@ -1,10 +1,12 @@
+import 'zone.js';
+import { provideZoneChangeDetection } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { HttpErrorResponse } from '@angular/common/http';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { Subject } from 'rxjs';
 import { LegacyDeviceMigrationPage } from './legacy-device-migration.page';
 
 const item = { sourceCollection: 'devices', sourceId: 'a'.repeat(24), snapshot: { deviceName: 'old', displayName: 'Lamp' } };
@@ -13,15 +15,51 @@ const previewPage = (nextPage: number | null) => ({
   previewComplete: nextPage === null, total: 1, expiresAt: Date.now() + 60000,
 });
 function harness() {
-  const imports = { preview: vi.fn(), sync: vi.fn(), load: vi.fn(async () => []), records: new BehaviorSubject([]) };
+  const imports = { preview: vi.fn(), sync: vi.fn() };
+  const router = { lastSuccessfulNavigation: vi.fn() };
   const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
   const page = new LegacyDeviceMigrationPage(imports as any, data as any,
-    { snapshot: { paramMap: new Map() } } as any, { navigateRoot: vi.fn() } as any);
+    { snapshot: { paramMap: new Map() } } as any, { navigateRoot: vi.fn() } as any, router as any);
   page.phone = '13800000000';
   page.password = 'not-a-real-password';
-  return { page, imports, data };
+  return { page, imports, data, router };
 }
-describe('legacy device one-confirmation import', () => {
+describe('legacy device automatic import', () => {
+  it('shows only progress between the account form and the result, including when all records need review', async () => {
+    const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    let finish!: (value: unknown) => void;
+    const imports = {
+      preview: vi.fn().mockResolvedValue(previewPage(null)),
+      sync: vi.fn(() => new Promise(resolve => { finish = resolve; })),
+    };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideZoneChangeDetection(), provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(root.querySelector('form button[type=submit]')?.textContent).toContain('验证并同步');
+    expect(root.textContent).not.toContain('已同步');
+    page.phone = '13800000000';
+    page.password = 'fixture';
+    const task = page.sync();
+    fixture.detectChanges();
+    expect(root.querySelector('ion-progress-bar')).not.toBeNull();
+    expect(root.querySelector('form, button, ion-back-button')).toBeNull();
+    await vi.waitFor(() => expect(imports.sync).toHaveBeenCalledOnce());
+    finish({ results: [{ record: item, incomplete: true }], nextOffset: null,
+      summary: { total: 1, saved: 1, processed: 1, failed: 0, incomplete: 1, complete: false } });
+    await task;
+    fixture.detectChanges();
+    expect(root.querySelector('.primary')?.textContent).toBe('选择设备接入');
+    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有资料待核对');
+    expect(root.textContent).not.toContain('继续同步');
+    fixture.destroy();
+  });
+
   it('renders the saved source and passes only its identifier to the cloud guide', async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: {
@@ -48,71 +86,81 @@ describe('legacy device one-confirmation import', () => {
     fixture.destroy();
   });
 
-  it('finishes the full preview before confirmation and does not retain the password', async () => {
+  it('reads all pages before automatically saving and does not retain the password', async () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValueOnce(previewPage(1)).mockResolvedValueOnce(previewPage(null));
-    await page.beginPreview();
+    imports.sync.mockResolvedValue({ results: [{ record: item }], nextOffset: null,
+      summary: { total: 1, saved: 1, processed: 1, failed: 0, incomplete: 0, complete: true } });
+    await page.sync();
     expect(imports.preview.mock.calls[1][0]).toEqual({ authorization: 'opaque', page: 1 });
     expect(page.password).toBe('');
-    expect(page.preview?.items).toHaveLength(1);
-    expect(page.canConfirm).toBe(true);
-    expect(imports.sync).not.toHaveBeenCalled();
+    expect(imports.sync.mock.calls).toEqual([['opaque', 0]]);
+    expect(page.preview).toBeUndefined();
+    expect(page.step).toBe(3);
     page.ngOnDestroy();
   });
 
-  it('keeps interrupted preview unconfirmed and resumes the same page', async () => {
+  it('resumes an interrupted read without saving before the last page', async () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValueOnce(previewPage(1)).mockRejectedValueOnce(new Error('offline'));
-    await page.beginPreview();
-    expect(page.canConfirm).toBe(false);
+    await page.sync();
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(page.step).toBe(2);
     imports.preview.mockResolvedValueOnce(previewPage(null));
-    await page.continuePreview();
-    expect(page.canConfirm).toBe(true);
+    imports.sync.mockResolvedValue({ results: [], nextOffset: null, summary: { saved: 1 } });
+    await page.sync();
+    expect(imports.preview.mock.calls[2][0]).toEqual({ authorization: 'opaque', page: 1 });
+    expect(imports.sync).toHaveBeenCalledOnce();
     page.ngOnDestroy();
   });
 
-  it('continues sync batches after one confirmation and keeps incomplete distinct from finished', async () => {
-    const { page, imports } = harness();
+  it('finishes all batches even when saved records need review', async () => {
+    const { page, imports, router } = harness();
     imports.preview.mockResolvedValue(previewPage(null));
-    await page.beginPreview();
     const summary = { total: 51, processed: 50, saved: 50, failed: 0, incomplete: 1, complete: false };
     imports.sync.mockResolvedValueOnce({ results: [], nextOffset: 50, summary, expiresAt: Date.now() + 60000 })
-      .mockResolvedValueOnce({ results: [], nextOffset: null, summary: { ...summary, processed: 51 }, expiresAt: Date.now() + 60000 });
-    await page.confirmSync();
+      .mockResolvedValueOnce({ results: [], nextOffset: null, summary: { ...summary, processed: 51, saved: 51 }, expiresAt: Date.now() + 60000 });
+    await page.sync();
     expect(imports.sync.mock.calls).toEqual([['opaque', 0], ['opaque', 50]]);
     expect(page.syncResult?.summary.complete).toBe(false);
-    expect(imports.load).toHaveBeenCalledOnce();
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(page.step).toBe(3);
+    router.lastSuccessfulNavigation.mockReturnValue({ extras: { info: 'reverify' } });
+    await page.ionViewWillEnter();
+    expect(page.step).toBe(1);
     page.ngOnDestroy();
   });
 
   it('retries the interrupted batch with the same authorization and keeps earlier results', async () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValue(previewPage(null));
-    await page.beginPreview();
     const batch = { results: [item], nextOffset: 1, summary: { complete: false }, expiresAt: Date.now() + 60000 };
     imports.sync.mockResolvedValueOnce(batch).mockRejectedValueOnce(new Error('offline'))
       .mockResolvedValueOnce({ ...batch, nextOffset: null, summary: { complete: true } });
-    await page.confirmSync();
-    await page.confirmSync();
+    await page.sync();
+    expect(page.step).toBe(2);
+    await page.sync();
     expect(imports.sync.mock.calls).toEqual([['opaque', 0], ['opaque', 1], ['opaque', 1]]);
     expect(page.syncResult?.results).toHaveLength(2);
-    expect(page.canConfirm).toBe(false);
+    expect(page.step).toBe(3);
     page.ngOnDestroy();
   });
 
   it('keeps separate malformed-source failures and shows upstream rate limits', async () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValue(previewPage(null));
-    await page.beginPreview();
     imports.sync.mockResolvedValue({ results: [
       { sourceCollection: 'devices', sourceId: null, status: 'failed', code: 'INVALID_SOURCE_ID' },
       { sourceCollection: 'devices', sourceId: null, status: 'failed', code: 'INVALID_SOURCE_ID' },
     ], nextOffset: null, summary: { total: 2, processed: 2, saved: 0, failed: 2, incomplete: 0, complete: false }, expiresAt: Date.now() + 60000 });
-    await page.confirmSync();
+    await page.sync();
     expect(page.syncResult?.results).toHaveLength(2);
+    page.reset();
+    page.phone = '13800000000';
     page.password = 'test';
     imports.preview.mockRejectedValue(new HttpErrorResponse({ status: 429, error: { errorMessage: 'rate limited' } }));
-    await page.beginPreview();
+    await page.sync();
     expect(page.error).toBe('验证尝试过于频繁，请稍后重试');
     page.ngOnDestroy();
   });
@@ -121,9 +169,8 @@ describe('legacy device one-confirmation import', () => {
     const { page, imports } = harness();
     imports.preview.mockResolvedValue(previewPage(null));
     imports.sync.mockRejectedValue(new HttpErrorResponse({ status: 403, error: { errorCode: 'LEGACY_AUTH_EXPIRED' } }));
-    await page.beginPreview();
-    await page.confirmSync();
-    expect(page.canConfirm).toBe(false);
+    await page.sync();
+    expect(page.step).toBe(1);
     expect(page.error).toContain('重新验证');
     page.ngOnDestroy();
   });
@@ -132,12 +179,25 @@ describe('legacy device one-confirmation import', () => {
     const { page, imports } = harness();
     let resolve!: (value: unknown) => void;
     imports.preview.mockReturnValue(new Promise(r => { resolve = r; }));
-    const task = page.beginPreview();
+    const task = page.sync();
+    await page.sync();
+    expect(imports.preview).toHaveBeenCalledOnce();
     page.ionViewWillLeave();
     resolve(previewPage(null));
     await task;
     expect(page.preview).toBeUndefined();
     expect(page.password).toBe('');
+    expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('returns to the form for an empty account without starting a save', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 0, items: [] });
+    await page.sync();
+    expect(page.step).toBe(1);
+    expect(page.error).toContain('没有');
+    expect(imports.sync).not.toHaveBeenCalled();
     page.ngOnDestroy();
   });
 });
