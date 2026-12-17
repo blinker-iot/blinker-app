@@ -56,6 +56,8 @@ export type FeedbackRequest = GatewayFeedbackRequest | LegacyFeedbackRequest;
 
 export interface FeedbackSubmitOptions {
   diagnosticsSnapshot?: FeedbackDiagnosticSnapshot | null;
+  /** The session can change while WebCrypto is computing the receipt hash. */
+  isCurrent?: () => boolean;
 }
 export type FeedbackDiagnosticsStatus = 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
 
@@ -103,6 +105,7 @@ export class FeedbackService {
         && data['diagnosticsSha256'] === expected.sha && data['diagnosticsBytes'] === expected.bytes
         && data['diagnosticsEvents'] === expected.events ? 'CONFIRMED' : 'UNCONFIRMED';
     };
+    if (options?.isCurrent && !options.isCurrent()) throw new Error('FEEDBACK_SESSION_CHANGED');
     try {
       const response = await firstValueFrom(
         this.http.post<FeedbackSubmitResponse>(API.FEEDBACK.SUBMIT, {

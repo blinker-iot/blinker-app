@@ -45,6 +45,18 @@ describe('FeedbackService', () => {
     httpTesting.verify();
   });
 
+  it('does not post a previous session’s draft if the account changes while hashing', async () => {
+    let current = true;
+    mocks.render.mockReturnValue('[App diagnostics v2]\n{}');
+    const pending = service.newFeedback({title:'T',content:'body'}, {
+      diagnosticsSnapshot: {events: []} as unknown as FeedbackDiagnosticSnapshot,
+      isCurrent: () => current,
+    });
+    current = false;
+    await expect(pending).rejects.toThrow('FEEDBACK_SESSION_CHANGED');
+    httpTesting.expectNone(API.FEEDBACK.SUBMIT);
+  });
+
   it('treats a feedback response body status of 201 as complete', async () => {
     const pending = service.newFeedback({
       title: '[设备问题] 控制异常',

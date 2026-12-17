@@ -26,12 +26,15 @@ function diagnosticFixture(version = '1.0') {
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
+  reject: (reason: unknown) => void;
 } {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>((promiseResolve) => {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<T>((promiseResolve, promiseReject) => {
     resolve = promiseResolve;
+    reject = promiseReject;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 describe('FeedbackPage', () => {
@@ -40,6 +43,7 @@ describe('FeedbackPage', () => {
   let feedbackService: {
     newFeedback: ReturnType<typeof vi.fn>;
   };
+  let session: {sessionEpoch: number; auth?: {uuid: string}};
 
   beforeEach(async () => {
     localStorage.clear();
@@ -47,6 +51,7 @@ describe('FeedbackPage', () => {
     diagnosticsMock.collect.mockReset().mockResolvedValue(diagnosticFixture());
     diagnosticsMock.render.mockReset().mockImplementation(snapshot => renderContractSnapshot(snapshot));
     feedbackService = { newFeedback: vi.fn() };
+    session = { sessionEpoch: 1 };
 
     (FeedbackPage as unknown as {ctorParameters: () => unknown[]}).ctorParameters = () => [{type: FeedbackService}, {type: DataService}, {type: NavController}];
     await TestBed.configureTestingModule({
@@ -57,7 +62,7 @@ describe('FeedbackPage', () => {
         provideTranslateService(),
         { provide: FeedbackService, useValue: feedbackService },
         { provide: FeedbackDiagnostics, useValue: diagnosticsMock },
-        { provide: DataService, useValue: {} },
+        { provide: DataService, useValue: session },
         {
           provide: NavController,
           useValue: { navigateBack: vi.fn().mockResolvedValue(true) },
@@ -72,6 +77,153 @@ describe('FeedbackPage', () => {
     page.title = '设备控制异常';
     page.content = '设备控制后一直没有任何响应';
     fixture.detectChanges();
+  });
+
+  function reopen() {
+    fixture.destroy();
+    fixture = TestBed.createComponent(FeedbackPage);
+    page = fixture.componentInstance;
+    fixture.detectChanges();
+  }
+
+  it('preserves typed text when leaving during collection and does not post afterwards', async () => {
+    const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValue(collecting.promise);
+    page.includeDiagnostics = true;
+    page.email = 'draft@example.invalid';
+    void page.refreshDiagnostics();
+    const first = page.submit();
+    fixture.destroy();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!)).toMatchObject({
+      title:'设备控制异常', content:'设备控制后一直没有任何响应', email:'draft@example.invalid',
+      submissionRecorded:false,
+    });
+    collecting.resolve(diagnosticFixture());
+    await first;
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it('keeps an unscoped legacy draft untouched when a logged-in user opens and leaves an empty form', async () => {
+    fixture.destroy();
+    session.sessionEpoch++;
+    session.auth = {uuid:'new-owner'};
+    const legacy = JSON.stringify({title:'早期草稿',email:'private@example.invalid',content:'待处理的问题描述'});
+    localStorage.setItem('blinker_feedback_draft', legacy);
+    reopen();
+    await page.refreshDiagnostics();
+    expect(page.title).toBe('');
+    expect(page.email).toBe('');
+    expect(page.diagnosticsPreview).not.toBe('');
+    expect(localStorage.getItem('blinker_feedback_draft')).toBe(legacy);
+    fixture.destroy();
+    expect(localStorage.getItem('blinker_feedback_draft')).toBe(legacy);
+  });
+
+  it('locks a re-entered form and delivers a late success to it exactly once', async () => {
+    const pending = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first = page.submit();
+    reopen();
+    expect(page.title).toBe('设备控制异常');
+    expect(page.isSubmitting).toBe(true);
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(true);
+    await page.submit();
+    pending.resolve({status:'complete',feedbackId:1});
+    await first;
+    expect(page.isDone).toBe(true);
+    expect(page.isSubmitting).toBe(false);
+    expect(localStorage.getItem('blinker_feedback_draft')).toBeNull();
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists an unconfirmed receipt even with no mounted page and requires a new draft', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    const pending = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first = page.submit();
+    fixture.destroy();
+    pending.resolve({status:'complete',feedbackId:1,diagnosticsStatus:'UNCONFIRMED'});
+    await first;
+    reopen();
+    expect(page.submissionRecorded).toBe(true);
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(page.diagnosticsReceipt).toBe('UNCONFIRMED');
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    page.writeNewFeedback();
+    expect(page.submissionRecorded).toBe(false);
+    expect(page.title).toBe('');
+  });
+
+  for (const status of ['complete', 'partial'] as const) {
+    it('preserves a newer draft when a late ' + status + ' arrives', async () => {
+      const pending = deferred<FeedbackSubmitResult>();
+      feedbackService.newFeedback.mockReturnValue(pending.promise);
+      const first = page.submit();
+      const newer = JSON.stringify({title:'新草稿',content:'这是另一条反馈的具体说明',includeDiagnostics:false});
+      localStorage.setItem('blinker_feedback_draft', newer);
+      reopen();
+      expect(page.title).toBe('新草稿');
+      pending.resolve({status,feedbackId:1});
+      await first;
+      expect(localStorage.getItem('blinker_feedback_draft')).toBe(newer);
+      expect(page.isDone).toBe(false);
+      expect(page.submissionRecorded).toBe(false);
+    });
+  }
+
+  it('retires the pending lock on failure without resending the old request', async () => {
+    const pending = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first = page.submit();
+    reopen();
+    pending.reject(new Error('offline'));
+    await first;
+    expect(page.errorMessage).toContain('网络连接异常');
+    expect(page.isSubmitting).toBe(false);
+    expect(page.submissionRecorded).toBe(false);
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not recreate a cleared draft when the stale page is destroyed after logout', () => {
+    page.email = 'old@example.invalid';
+    page.onFormChange();
+    session.sessionEpoch++;
+    localStorage.removeItem('blinker_feedback_draft');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('#feedback-email')).toBeNull();
+    fixture.destroy();
+    expect(localStorage.getItem('blinker_feedback_draft')).toBeNull();
+  });
+
+  it('does not load another account’s draft or let a stale receipt clear its successor', async () => {
+    session.sessionEpoch++;
+    session.auth = {uuid:'owner-a'};
+    reopen();
+    page.title = '之前的标题';
+    page.content = '这条反馈来自上一个会话';
+    page.email = 'old@example.invalid';
+    await page.refreshDiagnostics();
+    const pending = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first = page.submit();
+    session.sessionEpoch++;
+    session.auth = {uuid:'owner-b'};
+    reopen();
+    expect(page.email).toBe('');
+    expect(page.title).toBe('');
+    expect(page.isSubmitting).toBe(false);
+    await page.refreshDiagnostics();
+    page.title = '其他人的反馈';
+    page.onFormChange();
+    const changed = localStorage.getItem('blinker_feedback_draft');
+    expect(changed).toContain('其他人的反馈');
+    pending.resolve({status:'complete',feedbackId:1,diagnosticsStatus:'CONFIRMED'});
+    await first;
+    expect(localStorage.getItem('blinker_feedback_draft')).toBe(changed);
+    expect(page.submissionRecorded).toBe(false);
   });
 
   it('renders success after an asynchronous submission completes', async () => {

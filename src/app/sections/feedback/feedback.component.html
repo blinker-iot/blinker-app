@@ -8,7 +8,12 @@
 </ion-header>
 <ion-content fullscreen="true">
   <main>
-    @if (isDone) {
+    @if (!isCurrentSession()) {
+    <section class="success-card" aria-live="polite">
+      <p>登录状态已变化，请返回“我的”重新打开反馈。</p>
+      <button type="button" class="primary-action" (click)="returnToProfile()">返回我的</button>
+    </section>
+    } @else if (isDone) {
     <section class="success-card" aria-live="polite">
       <div class="success-icon" aria-hidden="true">
         <i class="fa-light fa-check"></i>
