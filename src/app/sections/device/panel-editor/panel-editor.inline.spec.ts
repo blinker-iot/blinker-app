@@ -1,11 +1,11 @@
 import { SimpleChange } from '@angular/core';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, Subject, TimeoutError } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import type { LegacyBinding } from '../../../core/device-v2/legacy-panel';
 import type { PanelDocument } from '../../../core/device-v2/panel-document';
 import type { BlinkerDevice } from '../../../core/model/device.model';
-import type { DeviceConsole } from '../../../core/services/device-console.service';
+import { type DeviceConsole, installConsole, installedConsoleRevision } from '../../../core/services/device-console.service';
 import type { DevicePanelRecord } from '../../../core/services/device-panel.service';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
 import type { EmbeddedPanelSession } from './embedded-panel-session';
@@ -67,9 +67,10 @@ describe('inline panel editor borrowed-session boundary', () => {
       uiConfig: { panelMode: 'normal' }, defaultMode: 'normal', availableModes: ['normal'],
       capabilities: { canRead: true, canCommand: true, commandEndpointKeys: null, canEditConsole: true, canManageSharing: true } });
     const consoles = { get: vi.fn(), save: vi.fn(async (_id: string, change: { layout?: DeviceV2PageLayoutRecord['layout'] }) => makeConsole(change.layout)) };
+    const showToast = vi.fn(async () => undefined);
     const page = new PanelEditorPage({ snapshot: { paramMap: { get: () => id } } } as never,
       data as never, devices as never, port as never, layouts as never, nav as never,
-      alerts as never, { showToast: vi.fn(async () => undefined) } as never,
+      alerts as never, { showToast } as never,
       { theme: 'light' } as never, { markForCheck: vi.fn(), detectChanges: vi.fn() } as never,
       panels as never, contexts, consoles as never);
     page.embeddedSession = seed;
@@ -89,7 +90,7 @@ describe('inline panel editor borrowed-session boundary', () => {
       expect(panels.get).not.toHaveBeenCalled(); expect(consoles.get).not.toHaveBeenCalled();
     };
     return { id, page, seed, document, record, legacyRecord, bindings, snapshot, device, data, appActive, port, devices, layouts,
-      panels, consoles, contexts, nav, alerts, saved, events, makeConsole, noPersistence, noOwnedConnection,
+      panels, consoles, contexts, nav, alerts, saved, events, showToast, makeConsole, noPersistence, noOwnedConnection,
       dismiss: (role: string) => { dismissal = role; } };
   }
 
@@ -271,6 +272,93 @@ describe('inline panel editor borrowed-session boundary', () => {
     expect(f.page.error).toContain('当前草稿已保留');
     expect(await f.page.save(false)).toBe(false); expect(f.consoles.save).toHaveBeenCalledOnce();
     expect(f.saved).not.toHaveBeenCalled(); f.noOwnedConnection();
+  });
+
+  it.each([true, false])('matches a timed-out drag against one current console read with prior layout=%s', async prior => {
+    const f = setup(prior);
+    const [to, from] = f.page.items.map(item => item.widgetId);
+    f.page.startDrag(); f.page.moveDrag({ from, to }); f.page.finishDrag(false);
+    expect(f.page.dirty).toBe(true);
+    f.consoles.save.mockRejectedValueOnce(new TimeoutError());
+    f.consoles.get.mockImplementationOnce(async () => {
+      const read = f.makeConsole(f.consoles.save.mock.calls[0][1].layout);
+      read.layout!.widgets.find(widget => widget.widgetId === 'parent-reading')!.options = { showDelta: false, decimals: 0 };
+      return read;
+    });
+    const pending = f.page.save(false);
+    // The host may see the new revision before the write transport settles.
+    if (prior) f.page.hostRevision = 8;
+    expect(await f.page.save(false)).toBe(false);
+    expect(await pending).toBe(true);
+    expect(f.consoles.save).toHaveBeenCalledOnce();
+    expect(f.consoles.get).toHaveBeenCalledExactlyOnceWith(f.id);
+    expect(f.saved).toHaveBeenCalledOnce();
+    expect(f.saved.mock.calls[0][0]).toMatchObject({ record: { revision: prior ? 8 : 1 }, consoleRevision: 103 });
+    expect(installedConsoleRevision(f.device)).toBe(103);
+    expect(f.showToast).toHaveBeenCalledExactlyOnceWith('已核对，云端布局与当前草稿一致');
+    expect(f.page.dirty).toBe(false); expect(f.page.error).toBe('');
+    expect(f.events).not.toHaveBeenCalled(); expect(f.devices.saveDeviceConfig).not.toHaveBeenCalled();
+  });
+
+  it.each(['get-error', 'console', 'layout', 'skipped', 'missing', 'id', 'manifest', 'mode', 'hidden', 'order',
+    'grid', 'options', 'title', 'permission', 'newer-host'] as const)('keeps draft and blocks rewriting when readback differs by %s', async mismatch => {
+    const f = setup();
+    f.page.updateWidget({ ...f.page.document!.widgets[0], title: '待核对' });
+    const draft = f.page.document;
+    f.consoles.save.mockRejectedValueOnce({ httpStatus: 503 });
+    f.consoles.get.mockImplementationOnce(async () => {
+      if (mismatch === 'get-error') throw new Error('offline');
+      const read = f.makeConsole(f.consoles.save.mock.calls[0][1].layout);
+      const layout = read.layout!;
+      if (mismatch === 'console') read.revision = 101;
+      if (mismatch === 'layout') layout.revision = 7;
+      if (mismatch === 'skipped') layout.revision = 9;
+      if (mismatch === 'missing') read.layout = null;
+      if (mismatch === 'id') read.logicalDeviceId = 'another-device';
+      if (mismatch === 'manifest') layout.manifestFingerprint = 'cd'.repeat(32);
+      if (mismatch === 'mode') read.uiConfig.panelMode = 'custom';
+      if (mismatch === 'hidden') read.uiConfig.hiddenEndpointKeys = ['power'];
+      if (mismatch === 'order') layout.widgets.reverse();
+      if (mismatch === 'grid') layout.widgets[0].grid.y++;
+      if (mismatch === 'options') layout.widgets[0].options = { decimals: 0, showDelta: true };
+      if (mismatch === 'title') layout.widgets[0].title = '其他修改';
+      if (mismatch === 'permission') read.capabilities.canEditConsole = false;
+      if (mismatch === 'newer-host') installConsole(f.device, { ...read, revision: 104 });
+      return read;
+    });
+    expect(await f.page.save(false)).toBe(false);
+    expect(f.page.document).toBe(draft); expect(f.page.dirty).toBe(true); expect(f.page.canUndo).toBe(true);
+    expect(f.page.editBlockedReason).toContain('尚未确认');
+    expect(await f.page.save(false)).toBe(false);
+    expect(f.consoles.save).toHaveBeenCalledOnce(); expect(f.consoles.get).toHaveBeenCalledOnce();
+    expect(f.saved).not.toHaveBeenCalled(); expect(f.showToast).not.toHaveBeenCalled();
+    expect(installedConsoleRevision(f.device)).toBe(mismatch === 'newer-host' ? 104 : undefined);
+  });
+
+  it.each(['before', 'during'] as const)('rechecks the borrowed editing scope %s the read-only confirmation', async timing => {
+    for (const reason of ['account', 'permission', 'device', 'manifest', 'draft', 'destroy']) {
+      const f = setup();
+      const retire = () => {
+        if (reason === 'account') f.data.sessionEpoch++;
+        if (reason === 'permission') f.device.config.canEditConsole = false;
+        if (reason === 'device') f.data.device.dict[f.id] = { ...f.device };
+        if (reason === 'manifest') f.snapshot.manifestFingerprint = 'ef'.repeat(32);
+        if (reason === 'draft') f.page.document!.widgets[0].title = '新草稿';
+        if (reason === 'destroy') f.page.ngOnDestroy();
+      };
+      f.consoles.save.mockRejectedValueOnce({ status: 0 });
+      f.consoles.get.mockImplementationOnce(async () => {
+        const read = f.makeConsole(f.consoles.save.mock.calls[0][1].layout);
+        retire();
+        return read;
+      });
+      const pending = f.page.save(false);
+      if (timing === 'before') retire();
+      expect(await pending).toBe(false);
+      expect(f.consoles.get).toHaveBeenCalledTimes(timing === 'before' ? 0 : 1);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      expect(f.saved).not.toHaveBeenCalled(); expect(installedConsoleRevision(f.device)).toBeUndefined();
+    }
   });
 
   it.each([false, true])('passes the exact legacy PageLayout CAS token when the borrowed record exists=%s', async hasRecord => {
