@@ -82,6 +82,10 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   private subscriptions = new Subscription();
   private deviceSubscriptions = new Subscription();
   private legacySwitchTimer?: ReturnType<typeof setTimeout>;
+  private binding = 0;
+  private cacheRead = 0;
+  private interrupted = false;
+  private watchFailed = false;
 
   @Input() get viewActive(): boolean { return this.visible; }
 
@@ -96,6 +100,20 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
 
   get isPreview(): boolean { return !!this.device?.config?.isPreview; }
   get usesV2Data(): boolean { return this.device?.config.mode === 'bbp2' && !this.isPreview; }
+  get unavailable(): boolean {
+    return this.usesV2Data && (!!this.device.config.disabled || !!this.snapshot?.accessInvalidated);
+  }
+  get refreshing(): boolean { return !!this.connecting; }
+  get showingNotice(): boolean { return this.usesV2Data && !this.unavailable && !this.isOnline; }
+  get connectionHint(): string {
+    if (this.refreshing) return '正在连接设备';
+    return this.interrupted || this.device.data?.cloudReachable === false ? '设备暂未连接' : '等待设备同步';
+  }
+  get transportLabel(): string {
+    if (!this.usesV2Data) return this.device.config.mode === 'ble' ? 'Bluetooth LE' : 'MQTT';
+    if (!this.isOnline) return '未连接';
+    return this.transport === 'ble' ? 'Bluetooth LE' : this.transport === 'lan' ? '局域网' : 'MQTT';
+  }
 
   ngOnInit(): void {
     this.initialized = true;
@@ -115,6 +133,7 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
 
   ngOnDestroy(): void {
     this.initialized = false;
+    ++this.binding;
 
     this.closeConnection();
     this.subscriptions.unsubscribe();
@@ -124,7 +143,8 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
 
   get isOnline(): boolean {
     if (this.usesV2Data) {
-      return this.accountState === 'ready' && !!this.snapshot?.stateFresh;
+      return !this.unavailable && this.accountState === 'ready' && !!this.snapshot?.manifestAccepted
+        && !this.snapshot.fromCache && this.snapshot.stateFresh;
     }
 
     if (this.device?.config.mode === 'ble') return this.device.data?.state === 'connected';
@@ -135,13 +155,13 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   get canControl(): boolean {
     if (!this.usesV2Data) return this.isOnline;
 
-    return this.visible && this.appActive && this.accountState === 'ready'
-      && !!this.snapshot?.manifestAccepted && this.snapshot.stateFresh
+    return this.visible && this.appActive && this.isOnline
       && this.connection?.signal.aborted === false;
   }
 
   get stateLabel(): string {
     if (!this.usesV2Data) return this.isOnline ? '在线' : '离线';
+    if (this.unavailable) return '暂不可用';
 
     if (this.isOnline) {
       if (!this.canControl) return '在线 · 同步中';
@@ -160,12 +180,17 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
     return this.isPreview ? this.isOnline ? '测试数据 · 在线' : '测试数据 · 离线' : this.stateLabel;
   }
 
+  private get displayed(): readonly DeviceUiEndpoint[] {
+    if (this.unavailable || !this.snapshot?.manifestAccepted) return [];
+    return this.snapshot.endpoints.filter(field => !this.device.config.hiddenEndpointKeys?.includes(field.key));
+  }
+
   private isSwitchField(field: DeviceUiEndpoint): boolean {
-    return field.role === 'property' && field.writable && field.valueType === 'boolean';
+    return field.role === 'property' && field.readable && field.writable && field.valueType === 'boolean';
   }
 
   get switchField(): DeviceUiEndpoint | undefined {
-    const candidates = this.snapshot?.endpoints.filter(field => this.isSwitchField(field)) ?? [];
+    const candidates = this.displayed.filter(field => this.isSwitchField(field));
     const configured = candidates.filter(field => this.device.config.card?.actions?.some(action => action.key === field.key));
 
     return configured.length === 1 ? configured[0] : candidates.length === 1 ? candidates[0] : undefined;
@@ -176,12 +201,12 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   }
 
   get switchKnown(): boolean {
-    return this.usesV2Data ? typeof this.switchField?.value === 'boolean'
+    return this.usesV2Data ? this.isOnline && typeof this.switchField?.value === 'boolean'
       : [true, false, 'on', 'off'].includes(this.device?.data?.switch);
   }
 
   get switchOn(): boolean {
-    return this.usesV2Data ? this.switchField?.value === true : this.device?.data?.switch === 'on' || this.device?.data?.switch === true;
+    return this.usesV2Data ? this.switchKnown && this.switchField?.value === true : this.device?.data?.switch === 'on' || this.device?.data?.switch === true;
   }
 
   get switchWaiting(): boolean {
@@ -191,10 +216,12 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   get metrics(): DeviceMetric[] {
     if (!this.device) return [];
 
-    if (this.usesV2Data) return (this.snapshot?.endpoints ?? []).map(field => ({
+    if (this.usesV2Data) return this.displayed.map(field => ({
       key: field.key,
-      label: this.device.config.card?.metrics?.find(metric => metric.key === field.key)?.label || field.key,
-      value: this.formatValue(field.value), unit: field.unit || '',
+      label: this.device.config.card?.metrics?.find(metric => metric.key === field.key)?.label
+        || METRIC_METADATA[field.key]?.label || field.key,
+      value: this.isOnline && field.readable ? this.formatValue(field.value) : '—',
+      unit: this.isOnline && field.readable && field.value != null ? field.unit || '' : '',
     }));
 
     const configured = this.device.config.card?.metrics || [];
@@ -247,14 +274,20 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   }
 
   refresh(): void {
+    if (this.usesV2Data) {
+      if (this.watchFailed && this.initialized && this.visible && this.appActive && !this.unavailable) {
+        this.bindDevice();
+        return;
+      }
+      void this.synchronize();
+      return;
+    }
     this.refreshedAt = new Date();
-
-    if (this.usesV2Data) void this.synchronize();
-    else if (!this.isPreview) this.deviceService.queryDevice(this.device);
+    if (!this.isPreview) this.deviceService.queryDevice(this.device);
   }
 
   async selectInterface(action: DeviceInterfaceAction): Promise<void> {
-    if (this.device.config.isShared) return;
+    if (this.device.config.isShared || this.unavailable) return;
 
     const id = encodeURIComponent(this.device.id || this.device.deviceName);
 
@@ -299,25 +332,34 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   }
 
   async toggleField(field: DeviceUiEndpoint): Promise<void> {
-    if (!this.canControl || !this.isSwitchField(field) || typeof field.value !== 'boolean' || this.pending.has(field.key)) return;
+    if (!this.canControl || this.switchField !== field || typeof field.value !== 'boolean' || this.pending.has(field.key)) return;
 
+    const binding = this.binding;
     this.pending.add(field.key);
 
     this.error = '';
 
     try { await this.deviceUi.sendCommand(this.device.deviceName, field.key, !field.value); }
 
-    catch { this.error = '开关操作失败，请确认设备连接后重试。'; }
-    finally { this.pending.delete(field.key); this.cd.markForCheck(); }
+    catch {
+      if (binding === this.binding && !this.unavailable) this.error = '开关操作失败，请确认设备连接后重试。';
+    } finally {
+      if (binding === this.binding) { this.pending.delete(field.key); this.cd.markForCheck(); }
+    }
   }
 
   private bindDevice(): void {
+    ++this.binding;
+    clearTimeout(this.legacySwitchTimer);
     this.closeConnection();
     this.deviceSubscriptions.unsubscribe();
 
     this.deviceSubscriptions = new Subscription();
     this.snapshot = undefined;
     this.accountState = 'idle';
+    this.transport = 'cloud';
+    this.interrupted = false;
+    this.watchFailed = false;
 
     this.pending.clear();
 
@@ -331,12 +373,27 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
 
     this.deviceSubscriptions.add(this.deviceUi.watchState(id).subscribe({
       next: snapshot => {
-        this.snapshot = snapshot;
-        this.refreshedAt = new Date();
+        if (snapshot.accessInvalidated) {
+          this.snapshot = snapshot;
+          this.error = '';
+          this.closeConnection();
+        } else if (snapshot.manifestAccepted || !this.snapshot?.fromCache) {
+          this.snapshot = snapshot;
+          if (snapshot.manifestAccepted && !snapshot.fromCache && snapshot.stateFresh) {
+            this.interrupted = false;
+            this.refreshedAt = new Date();
+          }
+        }
 
         this.cd.markForCheck();
       },
-      error: () => { this.error = '设备状态读取失败，请重试。'; this.cd.markForCheck(); },
+      error: () => {
+        this.watchFailed = true;
+        this.snapshot = undefined;
+        this.closeConnection();
+        this.interrupted = true;
+        this.cd.markForCheck();
+      },
     }));
 
     this.deviceSubscriptions.add(this.deviceUi.watchConnectivity(id).subscribe(connectivity => {
@@ -361,11 +418,33 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
     else if (this.usesV2Data && !this.connection && !this.connecting) void this.synchronize();
   }
 
+  private async loadCapabilities(): Promise<void> {
+    const device = this.device;
+    if (!device.cloudEnabled || device.config.isShared || this.snapshot?.manifestAccepted) return;
+    const read = ++this.cacheRead;
+    try {
+      const cached = await this.deviceUi.readStoredSnapshot(device.deviceName);
+      if (read !== this.cacheRead || !this.visible || !this.appActive || this.device !== device
+        || !device.cloudEnabled || device.config.isShared || this.unavailable || this.snapshot?.manifestAccepted
+        || !cached?.manifestAccepted || cached.accessInvalidated) return;
+      this.snapshot = { ...cached, fromCache: true, stateFresh: false };
+      this.cd.markForCheck();
+    } catch { /* The live connection works independently of local storage. */ }
+  }
+
   private async synchronize(): Promise<void> {
-    if (!this.initialized || !this.visible || !this.appActive || this.connecting || !this.usesV2Data) return;
+    if (!this.initialized || !this.visible || !this.appActive || this.connecting || this.watchFailed
+      || !this.usesV2Data || this.unavailable) return;
 
     const device = this.device;
-    const next = this.deviceUi.openConnection(device.deviceName);
+    void this.loadCapabilities();
+    let next: DeviceUiConnection;
+    try { next = this.deviceUi.openConnection(device.deviceName); }
+    catch {
+      this.interrupted = true;
+      this.cd.markForCheck();
+      return;
+    }
 
     this.connecting = next;
     this.error = '';
@@ -389,9 +468,7 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
 
       previous?.close();
     } catch {
-      if (this.connecting === next && this.visible && this.appActive && !this.connection) {
-        this.error = '设备同步失败，请检查连接后刷新。';
-      }
+      if (this.connecting === next && this.visible && this.appActive) this.interrupted = true;
     } finally {
       if (this.connecting === next) this.connecting = undefined;
 
@@ -400,6 +477,7 @@ export class TestDeviceDashboardComponent implements OnInit, OnChanges, OnDestro
   }
 
   private closeConnection(): void {
+    ++this.cacheRead;
     const pending = this.connecting;
     const current = this.connection;
 
