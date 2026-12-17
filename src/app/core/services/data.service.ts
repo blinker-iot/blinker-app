@@ -50,7 +50,7 @@ export class DataService {
   private readonly committedAuth = new WeakSet<AuthData>();
   private _sessionEpoch = 0;
   private expiryNoticeEpoch: number | undefined;
-  private failedRestore?: { epoch: number; scope: AuthSessionScope };
+  private failedRestore?: { epoch: number; scope?: AuthSessionScope; native: boolean };
   private restoring = false;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
@@ -235,11 +235,10 @@ export class DataService {
 
   async loadAuthData(): Promise<void> {
     const isNative = Capacitor.isNativePlatform();
-    const scope = captureAuthSessionScope();
-
     const epoch = this._sessionEpoch;
-
-    if (this.authIsInvalidated()) {
+    const invalidated = this.authIsInvalidated();
+    if (invalidated === true) {
+      this.failedRestore = undefined;
       const cleanupError = await this.clearPersistedAuthData();
 
       if (this._sessionEpoch !== epoch) { await this.persistCurrentAuth(); return; }
@@ -255,9 +254,17 @@ export class DataService {
       return;
     }
 
-    if (!isNative) {
-      this.loadWebAuthData();
+    // A blocked read is neither permission to restore nor proof of logout.
+    // Leave secure and tab storage untouched until the user requests a retry.
+    const scope = this.restoreScope();
+    if (invalidated === undefined || !scope) {
+      if (!this._auth) this.failedRestore = { epoch, scope, native: isNative };
+      return;
+    }
 
+    if (!isNative) {
+      this.failedRestore = undefined;
+      this.loadWebAuthData(scope);
       return;
     }
 
@@ -266,28 +273,55 @@ export class DataService {
 
   get canRetryAuthRestore(): boolean {
     const failed = this.failedRestore;
-    return !!failed && !this._auth && this._sessionEpoch === failed.epoch
-      && isAuthSessionScopeCurrent(failed.scope) && !this.authIsInvalidated();
+    if (!failed || this._auth || this._sessionEpoch !== failed.epoch ||
+        failed.native !== Capacitor.isNativePlatform()) return false;
+    const scope = this.restoreScope();
+    return !!scope && this.authIsInvalidated() === false &&
+      (failed.scope ? failed.scope.authority === scope.authority && failed.scope.region === scope.region
+        : failed.native || environment.production);
   }
 
   // A storage exception is not a server rejection. Re-read only on an
   // explicit request from the same login page, in the original region.
   async retryAuthRestore(current: () => boolean): Promise<boolean> {
     const failed = this.failedRestore;
-    if (!failed || this.restoring || !this.canRetryAuthRestore || !current()
-      || !Capacitor.isNativePlatform()) return false;
+    if (!failed || this.restoring || !current() || !this.canRetryAuthRestore) return false;
+    const scope = failed.scope ?? this.restoreScope();
+    if (!scope) return false;
     this.restoring = true;
     try {
-      await this.readNativeAuth(failed.epoch, failed.scope, current);
-      return this._sessionEpoch === failed.epoch + 1 && this.authScope === failed.scope && !!this._auth;
+      if (failed.native) {
+        await this.readNativeAuth(failed.epoch, scope, current, !failed.scope);
+      } else {
+        this.failedRestore = undefined;
+        this.loadWebAuthData(scope);
+      }
+      return this._sessionEpoch === failed.epoch + 1 && this.authScope === scope && !!this._auth;
     } finally {
       this.restoring = false;
     }
   }
 
-  private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true): Promise<void> {
-    const eligible = () => this._sessionEpoch === epoch && isAuthSessionScopeCurrent(scope)
-      && current() && !this.authIsInvalidated();
+  private restoreScope(): AuthSessionScope | undefined {
+    try { return captureAuthSessionScope(); } catch { return undefined; }
+  }
+
+  private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true, requireBound = false): Promise<void> {
+    const retry = { epoch, scope: requireBound ? undefined : scope, native: true };
+    const eligible = () => {
+      if (this._sessionEpoch !== epoch || !current()) return false;
+      const invalidated = this.authIsInvalidated();
+      if (invalidated === true) {
+        this.failedRestore = undefined;
+        return false;
+      }
+      const active = this.restoreScope();
+      if (invalidated === undefined || !active) {
+        if (!this._auth) this.failedRestore = retry;
+        return false;
+      }
+      return scope.authority === active.authority && scope.region === active.region;
+    };
     let reading = true;
     try {
       await this.configureSecureStorage();
@@ -299,7 +333,8 @@ export class DataService {
 
       if (this.isValidAuth(saved)) {
         const stored = saved as unknown as Record<string, unknown>;
-        if ((stored['authority'] !== undefined || stored['region'] !== undefined)
+        // Without a known starting region we can retry only a scoped record.
+        if ((requireBound || stored['authority'] !== undefined || stored['region'] !== undefined)
           && (stored['authority'] !== scope.authority || stored['region'] !== scope.region)) return;
         this.restoreAuthData(saved, scope);
       } else if (saved !== null) {
@@ -311,7 +346,7 @@ export class DataService {
       if (!eligible()) return;
 
       this._sessionEpoch += 1;
-      this.failedRestore = reading ? { epoch: this._sessionEpoch, scope } : undefined;
+      this.failedRestore = reading ? { ...retry, epoch: this._sessionEpoch } : undefined;
       this._auth = null;
       this.authScope = null;
 
@@ -752,11 +787,12 @@ export class DataService {
     }
   }
 
-  private authIsInvalidated(): boolean {
+  private authIsInvalidated(): boolean | undefined {
     try {
-      return this.getLocalStorage()?.getItem(AUTH_INVALIDATED_STORAGE_KEY) === '1';
+      const storage = this.getLocalStorage();
+      return storage ? storage.getItem(AUTH_INVALIDATED_STORAGE_KEY) === '1' : undefined;
     } catch {
-      return true;
+      return undefined;
     }
   }
 
@@ -800,8 +836,7 @@ export class DataService {
     return environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
   }
 
-  private loadWebAuthData(): void {
-    const scope = captureAuthSessionScope();
+  private loadWebAuthData(scope: AuthSessionScope): void {
     const storage = this.getSessionStorage();
 
     if (!storage) return;

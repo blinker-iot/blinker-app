@@ -1,4 +1,4 @@
-import { HttpClient, provideHttpClient } from '@angular/common/http';
+import { HttpBackend, HttpClient, provideHttpClient } from '@angular/common/http';
 import {
   HttpTestingController,
   provideHttpClientTesting,
@@ -8,6 +8,8 @@ import { Capacitor } from '@capacitor/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { NavController } from '@ionic/angular/standalone';
 import { API } from 'src/app/configs/api.config';
+import { getServiceRegion } from 'src/app/configs/service-region.config';
+import { ServerInterceptor } from '../injectable/server.interceptor';
 import { sha256 } from '../functions/func';
 import { AuthService } from './auth.service';
 import { captureAuthSessionScope } from './auth-session-scope';
@@ -428,6 +430,48 @@ describe('AuthService Gateway authentication', () => {
       detail: { uuid: 'wechat-uuid', token: 'wechat-token' },
     });
     await expect(wechat).resolves.toBe(true);
+  });
+
+  it.each(['denied', 'offline', 'replaced'] as const)(
+    'logs out through the real interceptor without refreshing or expiring a session (%s)', async failure => {
+      const backend = TestBed.inject(HttpBackend);
+      const nav = { navigateRoot } as unknown as NavController;
+      const interceptor = new ServerInterceptor(backend, nav, dataService);
+      const client = new HttpClient({ handle: request => interceptor.intercept(request, backend) });
+      const auth = new AuthService(client, dataService, nav, { revokeForLogout: revokeNtfy } as unknown as NtfyService);
+      await dataService.setAuthData({ accessToken: 'old', refreshToken: 'old-refresh', tokenType: 'bearer' });
+      const logout = auth.logout('Global');
+      await Promise.resolve();
+      const request = httpTesting.expectOne(API.AUTH.LOGOUT);
+      expect(request.request.headers.get('x-region')).toBe('China');
+      expect(request.request.headers.get('Authorization')).toBe('Bearer old');
+      if (failure === 'replaced') {
+        await dataService.setAuthData({ accessToken: 'new', refreshToken: 'new-refresh', tokenType: 'bearer' });
+      }
+      if (failure === 'offline') request.error(new ProgressEvent('error'));
+      else request.flush({}, { status: 401, statusText: 'Unauthorized' });
+      const refreshes = httpTesting.match(API.AUTH.REFRESH);
+      for (const refresh of refreshes) refresh.flush({}, { status: 401, statusText: 'Unauthorized' });
+      await logout;
+      expect(dataService.takeSessionExpiryNotice()).toBe(false);
+      expect(getServiceRegion()).toBe(failure === 'replaced' ? 'China' : 'Global');
+      expect(dataService.auth?.accessToken).toBe(failure === 'replaced' ? 'new' : undefined);
+      expect(navigateRoot).toHaveBeenCalledTimes(failure === 'replaced' ? 0 : 1);
+      expect(refreshes).toHaveLength(0);
+    },
+  );
+
+  it('retains a replacement account started synchronously by an expiry listener', async () => {
+    await dataService.setAuthData({ accessToken: 'old', refreshToken: 'old-refresh', tokenType: 'bearer' });
+    const sub = dataService.authDataExpire.subscribe(() => {
+      dataService.auth = { accessToken: 'new', refreshToken: 'new-refresh', tokenType: 'bearer' };
+    });
+    try {
+      expect(await service.clearLocalSession(dataService.sessionEpoch, 'Global')).toBe(false);
+      expect(dataService.auth?.accessToken).toBe('new');
+      expect(getServiceRegion()).toBe('China');
+      expect(navigateRoot).not.toHaveBeenCalled();
+    } finally { sub.unsubscribe(); }
   });
 
   it('calls server logout and always clears the local session', async () => {

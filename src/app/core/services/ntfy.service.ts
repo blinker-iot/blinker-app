@@ -699,7 +699,7 @@ export class NtfyService {
     ).then(async () => {
       const stop = immediateStop ?? this.stopSubscription(true);
       try {
-        const revoked = await this.revokeCurrentInstallation().catch(() => false);
+        const revoked = await this.revokeCurrentInstallation(logout).catch(() => false);
         if (!revoked) await this.preserveCurrentInstallationForCleanup();
         return revoked;
       } finally { await stop; }
@@ -831,7 +831,7 @@ export class NtfyService {
     return this.installationData(response, record.installationId);
   }
 
-  private async revokeCurrentInstallation(): Promise<boolean> {
+  private async revokeCurrentInstallation(logout: boolean): Promise<boolean> {
     await this.loadStoredInstallation();
     let record = this.storedInstallation;
     if (!record) return true;
@@ -841,6 +841,10 @@ export class NtfyService {
     const accountId = this.currentAccountId();
     const sessionEpoch = this.dataService.sessionEpoch;
     if (!accountId || accountId !== record.ownerAccountId || !this.matchesScope(record)) return false;
+    // A 401 during explicit logout must not start renewal or redirect to the
+    // expiry screen before AuthService applies the requested region change.
+    const context = () => logout
+      ? new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) : undefined;
 
     if (!record.serverInstallationId && record.manualReviewRequired) {
       // A manual POST with no reply has an unknown outcome. Only a record
@@ -857,7 +861,7 @@ export class NtfyService {
       ) {
         if (!this.isCurrentSession(accountId, sessionEpoch, true)) return false;
         try {
-          const response = await this.postInstallation(record);
+          const response = await this.postInstallation(record, context());
           record.serverInstallationId = response.installation.id;
           record.state = response.installation.state;
           delete record.ntfy;
@@ -894,7 +898,7 @@ export class NtfyService {
       try {
         const response = await firstValueFrom(this.http.delete<InstallationEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.DETAIL(record.serverInstallationId),
-          { observe: 'response' },
+          { observe: 'response', context: context() },
         ).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
         const data = this.revocationData(response, record.serverInstallationId);
         if (data.installation.state === 'revoked') {

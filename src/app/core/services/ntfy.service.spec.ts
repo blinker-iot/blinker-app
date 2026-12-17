@@ -3,6 +3,7 @@ import '@angular/compiler';
 import { environment } from 'src/environments/environment';
 import { localCapabilities } from 'src/environments/deployment';
 import {
+  HttpBackend,
   HttpClient,
   provideHttpClient,
 } from '@angular/common/http';
@@ -11,13 +12,14 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
+import type { NavController } from '@ionic/angular/standalone';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { Ntfy, type NtfyMessage, type NtfyStatus } from 'capacitor-ntfy';
 import { BehaviorSubject, Subject } from 'rxjs';
 
 import { API } from '../../configs/api.config';
-import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
+import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
@@ -2019,6 +2021,39 @@ describe('NtfyService backend installation', () => {
     httpTesting.expectNone(() => true);
   });
 
+  it('never refreshes the login during either step of an Android logout revocation', async () => {
+    const data = new DataService();
+    await data.init();
+    await data.setAuthData({ uuid: 'account-a', accessToken: 'a', refreshToken: 'r', tokenType: 'bearer' });
+    const backend = TestBed.inject(HttpBackend);
+    const navigateRoot = vi.fn().mockResolvedValue(true);
+    const interceptor = new ServerInterceptor(backend, { navigateRoot } as unknown as NavController, data);
+    const http = new HttpClient({ handle: request => interceptor.intercept(request, backend) });
+    const notifications = new NtfyService(http, data, { active } as AppVisibilityService);
+    vi.mocked(SecureStorage.get).mockResolvedValue({
+      version: 1, ownerAccountId: 'account-a', installationId: 'client-installation',
+      idempotencyKey: 'operation-key', state: 'provisioning',
+    });
+    const result = notifications.revokeForLogout();
+    await settle();
+    const registration = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(registration.request.headers.get('Authorization')).toBe('Bearer a');
+    expect(registration.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    registration.flush(installationEnvelope(201, 'client-installation', 'server-installation', 'active',
+      credentials), noStoreResponse(201, 'Created'));
+    await settle();
+    const revoke = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'));
+    expect(revoke.request.headers.get('Authorization')).toBe('Bearer a');
+    expect(revoke.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    revoke.flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectNone(API.AUTH.REFRESH);
+    await expect(result).resolves.toBe(false);
+    httpTesting.expectNone(() => true);
+    expect(navigateRoot).not.toHaveBeenCalled();
+    expect(data.auth?.uuid).toBe('account-a');
+    expect(data.takeSessionExpiryNotice()).toBe(false);
+  });
+
   it('bounds logout during retriable DELETE failures and persists credential-free cleanup intent', async () => {
     vi.useFakeTimers();
     vi.mocked(SecureStorage.get).mockResolvedValue(storedActiveInstallation());
@@ -2108,6 +2143,7 @@ describe('NtfyService backend installation', () => {
       API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'),
     );
     expect(first.request.method).toBe('DELETE');
+    expect(first.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(false);
     first.flush(
       installationEnvelope(202, 'client-installation', 'server-installation', 'revoke_pending'),
       { status: 202, statusText: 'Accepted' },

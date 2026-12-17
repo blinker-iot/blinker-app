@@ -1,4 +1,4 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpContext } from '@angular/common/http';
 import { Injectable, signal } from '@angular/core';
 import { Browser } from '@capacitor/browser';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
@@ -8,6 +8,7 @@ import { firstValueFrom, fromEvent, takeUntil, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
 
 import {
@@ -476,9 +477,11 @@ export class AuthService {
     if (this.dataService.sessionEpoch !== expectedEpoch) return;
     try {
       if (this.dataService.auth?.accessToken) {
-        // Offline logout must still retire the local session. Never retry a
-        // timed out request against a later account.
-        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}).pipe(timeout(8_000)));
+        // An already rejected bearer is a completed local logout. Refreshing
+        // here could instead expire the session and skip the region change.
+        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}, {
+          context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true),
+        }).pipe(timeout(8_000)));
       }
     } catch {
       // Local cleanup is required even when the server session is unavailable.
@@ -500,6 +503,7 @@ export class AuthService {
       if (this.dataService.sessionEpoch !== expectedEpoch) return false;
     }
     this.dataService.authDataExpire.next(true);
+    if (this.dataService.sessionEpoch !== expectedEpoch) return false;
     await this.dataService.removeAuthData();
     if (
       this.dataService.sessionEpoch !== expectedEpoch + 1 ||

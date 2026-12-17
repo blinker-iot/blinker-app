@@ -127,6 +127,88 @@ describe('DataService', () => {
     expect(SecureStorage.remove).not.toHaveBeenCalled();
   });
 
+  it.each(['native', 'web', 'development'] as const)(
+    'keeps stored credentials untouched when reading the logout marker fails (%s)', async platform => {
+      const prior = environment.production;
+      const native = platform === 'native';
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(native);
+      environment.production = platform !== 'development';
+      try {
+        if (native) vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+        else await new DataService().setAuthData(auth);
+        const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+        const saved = sessionStorage.getItem(key);
+        const read = localStorage.getItem.bind(localStorage);
+        const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+          if (k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('marker temporarily unavailable');
+          return read(k);
+        });
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(service.authRestoreCompleted.value).toBe(true);
+        expect(service.takeSessionExpiryNotice()).toBe(false);
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+        expect(await service.retryAuthRestore(() => true)).toBe(false);
+        marker.mockRestore();
+        expect(sessionStorage.getItem(key)).toBe(saved);
+        expect(service.canRetryAuthRestore).toBe(true);
+        expect(await service.retryAuthRestore(() => true)).toBe(true);
+        expect(service.auth?.uuid).toBe('user-a');
+        expect(service.canRetryAuthRestore).toBe(false);
+      } finally { environment.production = prior; }
+    },
+  );
+
+  it.each(['revoked', 'switched', 'after-read'] as const)(
+    'rechecks the logout marker and session before restoring native auth (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let blocked = action !== 'after-read';
+      vi.mocked(SecureStorage.get).mockImplementation(async () => {
+        if (action === 'after-read') blocked = true;
+        return auth;
+      });
+      const read = localStorage.getItem.bind(localStorage);
+      const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+        if (blocked && k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('unavailable');
+        return read(k);
+      });
+      await service.init();
+      expect(service.auth).toBeNull();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      marker.mockRestore();
+      if (action === 'revoked') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'switched') await service.setAuthData({ ...auth, uuid: 'other' });
+      expect(await service.retryAuthRestore(() => true)).toBe(action === 'after-read');
+      expect(service.auth?.uuid).toBe(action === 'switched' ? 'other' : action === 'revoked' ? undefined : 'user-a');
+    },
+  );
+
+  it.each(['bound', 'unscoped', 'other-region', 'revoked'] as const)(
+    'requires a matching scoped native record after the whole storage API was unavailable (%s)', async kind => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.mocked(SecureStorage.get).mockResolvedValue(kind === 'unscoped' ? auth : {
+        ...auth, authority: API.BASE_URL, region: kind === 'other-region' ? 'Global' : 'China',
+      });
+      const storage = localStorage;
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true, get: () => { throw new Error('storage denied'); },
+      });
+      try {
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+      }
+      if (kind === 'revoked') storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      expect(await service.retryAuthRestore(() => true)).toBe(kind === 'bound');
+      expect(service.auth?.uuid).toBe(kind === 'bound' ? 'user-a' : undefined);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+    },
+  );
+
   it('allows one explicit recovery after a secure read failure, without reauthorizing a logged-out account', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporarily unavailable')).mockResolvedValue(auth);
