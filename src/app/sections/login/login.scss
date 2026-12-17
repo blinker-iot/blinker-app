@@ -20,7 +20,8 @@ $text-muted: var(--blinker-text-tertiary);
     linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
   --login-surface: #ffffff;
   --login-border: rgba(137, 154, 178, 0.28);
-  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 44px);
+  // Match main-tab-header's 56px toolbar and 4px top padding so its blur ends above the logo.
+  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 60px);
 
   ion-content {
     --background: var(--login-page-background);
