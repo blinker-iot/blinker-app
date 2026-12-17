@@ -79,6 +79,14 @@ try {
   await shot('narrow-main');
   const name = pageMain.locator('ion-toggle').first();
   assert.equal((await name.textContent()).trim(), '卧室温度');
+  const compactRow = pageMain.locator('.component-item .row').first();
+  const rowBox = await compactRow.boundingBox();
+  console.log('narrow-row', rowBox);
+  assert.ok(rowBox.height <= 52, 'a short name fits one compact row at 150%');
+  for (const selector of ['ion-toggle', '.style']) {
+    const target = await compactRow.locator(selector).boundingBox();
+    assert.ok(target.height >= 48 && target.width >= 48, selector + ' keeps its touch area');
+  }
   await pageMain.locator('.edit-names').click();
   const alias = pageMain.locator('.component-item .alias input');
   await alias.first().waitFor();
@@ -174,6 +182,11 @@ try {
   await visibleEditorInput('keyboard-overlay', 0, 290);
   await keyboardViewport(290, 68);
   await visibleEditorInput('keyboard-pan', 68, 290);
+  await keyboardViewport(260);
+  await visibleEditorInput('short-visual-viewport', 0, 260);
+  const compactPreview = await geometry();
+  assert.ok(compactPreview.regions[0][3] <= compactPreview.regions[0][2] + 1,
+    'short visual viewport fits the small card and safety note without scrolling');
   await keyboardViewport(240);
   await visibleEditorInput('keyboard-small', 0, 240);
   const advanced = editor.locator('.advanced-group > summary');
@@ -215,6 +228,15 @@ try {
   assert.ok(previewTop > 0 && await preview.evaluate(el => el.scrollTop > 0));
   assert.equal(await editor.evaluate(el => el.scrollTop), fieldsTop);
   assert.equal(await title.inputValue(), '已更改');
+  for (const scale of [1.5, 2]) {
+    await resize(320,480,scale);
+    const widePreview = await geometry();
+    console.log('short-wide-preview', scale, widePreview.regions);
+    assert.ok(widePreview.regions[0][3] <= widePreview.regions[0][2] + 1,
+      'full-width two-row card and safety note both fit a short portrait screen');
+    assert.ok(widePreview.inert && widePreview.fields[3] >= 160, 'properties stay usable below the read-only preview');
+    assert.equal(await title.inputValue(), '已更改');
+  }
   for (const [theme, color] of [['dark','rgb(12, 13, 15)'], ['electronic','rgb(7, 8, 9)']]) {
     await page.evaluate(style => {
       const component = window.componentPage;
