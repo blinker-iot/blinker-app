@@ -1,15 +1,14 @@
 import '@angular/compiler';
 import { DestroyRef, ElementRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { HttpClient, HttpHeaders, HttpRequest, HttpResponse } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpHeaders, HttpRequest, HttpResponse } from '@angular/common/http';
 import { Capacitor } from '@capacitor/core';
-import { BehaviorSubject, NEVER, of } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, from, map, NEVER, of, Subject, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 import { DataService } from './data.service';
-import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 
 // Exercise the actual Angular file replacement with
@@ -24,21 +23,35 @@ const card = (id: string) => ({ id, tenantId: 'same', cloudEnabled: id === cloud
 function setup(android: boolean, agree: boolean) {
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(android);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(android ? 'android' : 'web');
-  vi.stubGlobal('localStorage', { getItem: (k: string) => k === 'service-region' ? 'Development' : null });
+  let region = 'Development';
+  vi.stubGlobal('localStorage', { getItem: (k: string) => k === 'service-region' ? region : null });
   const data = new DataService(), active = new BehaviorSubject(true);
-  (data as any)._auth = { uuid: 'fixture-owner', accessToken: 'fixture-access' };
-  bindAuthSessionScope(data.auth!, captureAuthSessionScope(), () => true);
+  const persist = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+  const tokens = (id: string) => ({ accessToken: id + '-access', refreshToken: id + '-refresh', tokenType: 'Bearer' });
+  data.auth = { uuid: 'fixture-owner', ...tokens('fixture') };
   data.device = { dict: { [cloud]: card(cloud), [ble]: card(ble) }, list: ids.slice() };
   let target = ble;
+  let hold: Subject<void> | undefined, unauthorized = false;
   const requests: HttpRequest<unknown>[] = [];
   const backend = { handle: (request: HttpRequest<unknown>) => {
     requests.push(request);
+    if (request.url === API.AUTH.REFRESH) {
+      return from(Promise.resolve(new HttpResponse({ body: { data: {
+        access_token: 'next-access', refresh_token: 'next-refresh',
+      } } })));
+    }
+    if (request.url === API.AUTH.ME) {
+      return request.headers.get('Authorization') === 'Bearer next-access'
+        ? of(new HttpResponse({ body: { status: 200 } }))
+        : throwError(() => new HttpErrorResponse({ status: 401 }));
+    }
+    if (unauthorized) return throwError(() => new HttpErrorResponse({ status: 401 }));
     const id = request.url.includes(cloud) ? cloud : target;
     const bound = agree || id === cloud;
     // The Cloud-to-BLE gateway fixture preserves the root and revision on
     // replacement. A new target still has to invalidate the old alternate.
     const at = target === ble ? (id === cloud ? '179' : '183') : (id === cloud ? '188' : '189');
-    return of(new HttpResponse({ status: 200, headers: new HttpHeaders({ 'Cache-Control': 'private, no-store', Pragma: 'no-cache' }),
+    const response = new HttpResponse({ status: 200, headers: new HttpHeaders({ 'Cache-Control': 'private, no-store', Pragma: 'no-cache' }),
       body: { status: 200, data: { contract: 'access-registration-binding-read-v1', logicalDeviceId: id,
         observedAtUtc: `2026-12-16T18:00:08.${at}Z`, state: bound ? 'committed-current' : 'unbound',
         binding: bound ? {
@@ -46,7 +59,8 @@ function setup(android: boolean, agree: boolean) {
           materialOwnerLogicalDeviceId: cloud, sourceLogicalDeviceId: cloud, targetLogicalDeviceId: target,
           sourceProduct: 'cloud', targetProduct: 'ble_direct', accessEpoch: 1, adminCredentialVersion: 1,
           cloudCredentialVersion: 2, proofKind: 'app-verified-installation-service-reconciled-v1',
-        } : null } } }));
+        } : null } } });
+    return hold ? hold.pipe(map(() => response)) : of(response);
   } };
   const interceptor = new ServerInterceptor(backend as any, { navigateRoot: vi.fn() } as any, data);
   const http = new HttpClient({ handle: request => interceptor.intercept(request, backend) });
@@ -61,11 +75,22 @@ function setup(android: boolean, agree: boolean) {
       settingsId: () => undefined, order: (_: unknown, order: string[]) => order, setDragging: vi.fn() } as any, {} as any));
   view.sortbox = new ElementRef(document.createElement('div'));
   view.ngAfterViewInit();
-  return { view, requests, data, active, navigate, replace(id: string) {
-    target = id;
-    data.device = { dict: { [cloud]: card(cloud), [id]: card(id) }, list: [id, cloud] };
-    data.deviceDataLoader.next(true);
-  } };
+  return { view, requests, data, active, navigate, persist, http,
+    renew: (id = 'next') => data.replaceAuthData(data.auth!, tokens(id)),
+    changeRegion() { region = 'Global'; },
+    delay() { return hold = new Subject<void>(); },
+    disagree() { agree = false; hold = undefined; },
+    deny() { unauthorized = true; },
+    replace(id: string) {
+      target = id;
+      data.device = { dict: { [cloud]: card(cloud), [id]: card(id) }, list: [id, cloud] };
+      data.deviceDataLoader.next(true);
+    },
+  };
+}
+
+async function settle() {
+  for (let i = 0; i < 30; i++) await Promise.resolve();
 }
 
 describe('Honor foreground registration directory', () => {
@@ -74,7 +99,9 @@ describe('Honor foreground registration directory', () => {
     it('leaves the default profile separate and does not dispatch directory reads', async () => {
       const h = setup(true, true);
       try {
-        for (let i = 0; i < 30; i++) await Promise.resolve();
+        await settle();
+        expect(await h.renew()).toBe(true);
+        await settle();
         expect(h.requests).toEqual([]);
         expect(h.view.deviceDataList).toEqual(ids);
       } finally { h.view.ngOnDestroy(); }
@@ -107,6 +134,109 @@ describe('Honor foreground registration directory', () => {
       expect(h.view.deviceDataList).toEqual(ids);
     } finally { h.view.ngOnDestroy(); }
   });
+  it('rechecks both cards with the renewed token and retires the previous link immediately', async () => {
+    const h = setup(true, true);
+    try {
+      await settle();
+      const old = h.view.registeredBle(cloud);
+      expect(old?.ble).toBe(ble);
+      const responses = h.delay();
+      const renewed = h.renew();
+      expect(h.view.registeredBle(cloud)).toBeUndefined();
+      expect(await renewed).toBe(true);
+      await settle();
+      expect(h.requests.slice(2).map(r => r.url)).toEqual(ids.map(id => API.DEVICE_V2.REGISTRATION_BINDING(id)));
+      for (const request of h.requests.slice(2)) {
+        expect(request.headers.get('Authorization')).toBe('Bearer next-access');
+        expect(request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      }
+      expect(h.view.deviceDataList).toEqual(ids);
+      responses.next();
+      await settle();
+      expect(h.view.deviceDataList).toEqual([cloud]);
+      h.view.openRegisteredBle(old!, new Event('click'));
+      expect(h.navigate).not.toHaveBeenCalled();
+      h.view.openRegisteredBle(h.view.registeredBle(cloud)!, new Event('click'));
+      expect(h.navigate).toHaveBeenCalledExactlyOnceWith(['/device', ble]);
+    } finally { h.view.ngOnDestroy(); }
+  });
+
+  it('rechecks once when two unrelated 401s share the interceptor renewal', async () => {
+    const h = setup(true, true);
+    try {
+      await settle();
+      const old = h.view.registeredBle(cloud);
+      expect(old?.ble).toBe(ble);
+      const me = () => firstValueFrom(h.http.get(API.AUTH.ME));
+      await Promise.all([me(), me()]);
+      await settle();
+      expect(h.requests.filter(r => r.url === API.AUTH.REFRESH)).toHaveLength(1);
+      expect(h.requests.filter(r => r.url === API.AUTH.ME)).toHaveLength(4);
+      const reads = h.requests.filter(r => r.url.endsWith('/registration-binding'));
+      expect(reads).toHaveLength(4);
+      expect(reads.slice(2).every(r => r.headers.get('Authorization') === 'Bearer next-access')).toBe(true);
+      expect(h.view.deviceDataList).toEqual([cloud]);
+      expect(h.view.registeredBle(cloud)).not.toBe(old);
+    } finally { h.view.ngOnDestroy(); }
+  });
+
+  it('ignores late proof from the preceding renewal when the new reads disagree', async () => {
+    const h = setup(true, true);
+    try {
+      await settle();
+      const previous = h.delay();
+      await h.renew();
+      await settle();
+      expect(h.requests).toHaveLength(4);
+      h.disagree();
+      await h.renew('last');
+      previous.next();
+      await settle();
+      expect(h.requests).toHaveLength(6);
+      expect(h.view.deviceDataList).toEqual(ids);
+      expect(h.view.registeredBle(cloud)).toBeUndefined();
+    } finally { h.view.ngOnDestroy(); }
+  });
+
+  it('never refreshes or replays a refused directory read', async () => {
+    const h = setup(true, true);
+    try {
+      await settle();
+      h.deny();
+      await h.renew();
+      await settle();
+      expect(h.requests).toHaveLength(4);
+      expect(h.requests.every(r => r.method === 'GET')).toBe(true);
+      expect(h.view.deviceDataList).toEqual(ids);
+    } finally { h.view.ngOnDestroy(); }
+  });
+
+  it.each(['account', 'region', 'logout', 'background', 'rollback'] as const)(
+    'does not query a retired or uncommitted view after %s', async change => {
+      const h = setup(true, true);
+      try {
+        await settle();
+        expect(h.view.registeredBle(cloud)?.ble).toBe(ble);
+        let release!: () => void;
+        h.persist.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+          release = () => change === 'rollback' ? reject(Error('storage failed')) : resolve();
+        }));
+        const pending = h.renew();
+        expect(h.view.registeredBle(cloud)).toBeUndefined();
+        expect(h.requests).toHaveLength(2);
+        if (change === 'account') h.data.auth = { ...h.data.auth!, uuid: 'other' };
+        if (change === 'region') h.changeRegion();
+        if (change === 'logout') h.data.auth = null;
+        if (change === 'background') h.active.next(false);
+        release();
+        if (change === 'rollback') await expect(pending).rejects.toThrow('storage failed');
+        else expect(await pending).toBe(change === 'background');
+        await settle();
+        expect(h.requests).toHaveLength(2);
+        expect(h.view.registeredBle(cloud)).toBeUndefined();
+      } finally { h.view.ngOnDestroy(); }
+    });
+
   it('rejects a saved link when the same registration root receives a new BLE target', async () => {
     const h = setup(true, true), replacement = 'ble_BAQEBAQEBAQEBAQEBAQEBA';
     try {

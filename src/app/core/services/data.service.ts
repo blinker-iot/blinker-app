@@ -38,6 +38,8 @@ export class DataService {
   readonly authCheck = new Subject<boolean>();
   readonly authDataExpire = new Subject<boolean>();
   readonly authDataChanged = new Subject<void>();
+  /** Successful in-session renewal only. authDataChanged also fires before storage and on rollback. */
+  readonly authTokensRenewed = new Subject<void>();
   readonly userLoadError = new BehaviorSubject<unknown>(null);
   readonly deviceLoadError = new BehaviorSubject<unknown>(null);
   readonly configLoadError = new BehaviorSubject<unknown>(null);
@@ -217,6 +219,7 @@ export class DataService {
       }
 
       if (this._auth) this.committedAuth.add(this._auth);
+      if (previous?.uuid && previous.uuid === this._auth?.uuid) this.authTokensRenewed.next();
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {

@@ -20,6 +20,14 @@ export interface RegistrationAlternate {
   readonly tenantId: string;
 }
 
+interface DirectoryView {
+  scope: RegistrationDeviceScope;
+  inventory: DataService['device'];
+  signal: AbortSignal;
+  visible?: string[];
+  awaitingRenewal: boolean;
+}
+
 function ownedCard(id: string, d?: BlinkerDevice): boolean {
   return isLogicalDeviceReferenceId(id) && d?.id === id && d.config?.mode === 'bbp2'
     && d.config.isShared === false && !d.config.disabled && !d.config.isPreview
@@ -37,12 +45,22 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     inventory: DataService['device']; routes: ReadonlyMap<string, RegistrationAlternate>;
   } | undefined>(undefined);
   private pending?: AbortController;
+  private view?: DirectoryView;
   private destroyed = false;
 
   constructor(http: HttpClient, private readonly data: DataService, private readonly visibility: AppVisibilityService) {
     this.api = new HttpRegistrationBindingApi(http);
     this.subscriptions.add(visibility.active.subscribe(active => { if (!active) this.clear(); }));
-    this.subscriptions.add(data.authDataChanged.subscribe(() => this.clear()));
+    this.subscriptions.add(data.authDataChanged.subscribe(() => {
+      // Retire both proofs immediately. Keep only the current foreground read request.
+      const view = this.view;
+      this.clear();
+      if (view && this.sameView(view)) this.view = { ...view, awaitingRenewal: true };
+    }));
+    this.subscriptions.add(data.authTokensRenewed.subscribe(() => {
+      const view = this.view;
+      if (view?.awaitingRenewal && this.sameView(view)) void this.refresh(view.signal, view.visible);
+    }));
     // A fresh inventory can reuse the same IDs, role and tenant after re-binding.
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => this.clear()));
     this.subscriptions.add(data.deviceLoadError.subscribe(error => { if (error) this.clear(); }));
@@ -83,10 +101,18 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
   }
 
   clear(): void {
+    this.view = undefined;
     this.pending?.abort();
     this.pending = undefined;
     this.groups.invalidate();
     this.presented.set(undefined);
+  }
+
+  private sameView({ scope: expected, inventory, signal }: DirectoryView): boolean {
+    const scope = this.scope();
+    return !signal.aborted && inventory === this.data.device
+      && scope?.authority === expected.authority && scope.accountId === expected.accountId
+      && scope.region === expected.region && scope.sessionEpoch === expected.sessionEpoch;
   }
 
   async refresh(signal: AbortSignal, visible?: string[]): Promise<void> {
@@ -103,16 +129,12 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length
       || !cards.some(c => c.cloudEnabled) || !cards.some(c => !c.cloudEnabled)) return;
     this.groups.syncInventory(cards, expected);
+    const request = this.view = { scope: expected, inventory, signal, visible, awaitingRenewal: false };
     const controller = this.pending = new AbortController();
     const cancel = () => controller.abort();
     signal.addEventListener('abort', cancel, { once: true });
     const timeout = setTimeout(cancel, 8000);
-    const current = () => {
-      const scope = this.scope();
-      return !controller.signal.aborted && this.pending === controller && inventory === this.data.device
-        && scope?.authority === expected.authority && scope.accountId === expected.accountId
-        && scope.region === expected.region && scope.sessionEpoch === expected.sessionEpoch;
-    };
+    const current = () => !controller.signal.aborted && this.pending === controller && this.sameView(request);
     try {
       for (let offset = 0; offset < cards.length && current(); offset += 4) {
         await Promise.all(cards.slice(offset, offset + 4).map(async ({ id }) => {
