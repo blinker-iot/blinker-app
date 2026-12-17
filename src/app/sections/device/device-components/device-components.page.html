@@ -96,7 +96,8 @@
     <ion-content [scrollY]="false">
       <div class="editor content-under-header" [attr.data-ui-theme]="theme" [attr.aria-busy]="saving">
         <div class="preview-area" tabindex="0" role="region" aria-label="组件效果预览">
-          <div class="preview-inner" [class.preview-small]="(editing?.widget?.grid?.width ?? 4) <= 2">
+          <div class="preview-inner" [class.preview-small]="(editing?.widget?.grid?.width ?? 4) <= 2"
+            [style.--preview-rows]="editing?.widget?.grid?.height">
             <app-page-layout-panel class="editor-preview" [cards]="previewCards" />
             <p class="hint"><strong>效果预览</strong>不会控制设备</p>
           </div>

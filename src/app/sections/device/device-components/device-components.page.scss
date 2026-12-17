@@ -219,17 +219,19 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
 }
 .editor-preview { display: block; min-width: 0; }
 
-// In the compact four-column grid a 2×2 card uses only the left half.
+// In the compact four-column grid a two-column card uses only the left half.
 // Use the other half for the safety note without shrinking the touch targets.
 .preview-small {
   max-width: min(100%, max(244px, 54vh), max(200px, calc(var(--editor-height, 100vh) * 0.72)));
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   > * { grid-area: 1 / 1; }
-  // The compact square is (panel width - 12px) / 2. Fit the grid inside
-  // the remaining height after 8px padding and the 1px divider. Keep the
-  // caption column independent when only the visual viewport shrinks.
-  .editor-preview { max-width: max(160px, calc(var(--preview-limit) * 2 - 6px)); }
+  // Invert the compact grid height: rows * (width + 12px) / 4 - 12px.
+  // Reserve 8px padding and a 1px divider. Keep the safety note full size
+  // and allow scrolling instead of shrinking the card beyond readability.
+  .editor-preview {
+    max-width: max(160px, calc((min(264px, var(--preview-limit)) + 3px) * 4 / max(1, var(--preview-rows, 2)) - 12px));
+  }
   .hint { align-self: center; justify-self: end; width: calc(50% - 6px); margin: 0; line-height: 1.2; }
   strong { display: block; margin: 0 0 2px; }
 }

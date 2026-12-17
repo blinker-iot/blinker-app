@@ -178,6 +178,36 @@ try {
       return document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === el;
     }), label + ' focus can receive touches');
   }
+  // The Honor WebView shrinks from 685px to 389px with the keyboard.
+  // Compact cards can span three rows even when only two columns wide.
+  async function previewShape(level) {
+    await page.evaluate(level => {
+      const component = window.componentPage;
+      if (level) window.originalFixtureWidget = component.editing.widget;
+      const original = window.originalFixtureWidget;
+      component.updateStyleWidget(level ? {
+        ...original, type: 'slider', variant: 'level',
+        grid: { ...original.grid, width: 2, height: 3 },
+      } : original);
+      component.cd.markForCheck();
+    }, level);
+    await page.locator(level ? '.editor-preview app-level-widget' : '.editor-preview .hd-t').waitFor();
+  }
+  await previewShape(true);
+  for (const [h, overlay] of [[389, 0], [685, 389]]) {
+    await resize(320, h, 1);
+    await keyboardViewport(overlay);
+    await title.focus();
+    await visibleEditorInput('portrait-level', 0, 389);
+    const info = await geometry();
+    assert.ok(info.inert && info.card[3] > 100, 'usable inert three-row card');
+    assert.ok(info.regions[0][3] <= info.regions[0][2] + 1, 'three-row card clipped with keyboard');
+    assert.ok(info.card[1] + info.card[3] <= info.fields[1], 'bottom of card in preview');
+  }
+  await keyboardViewport(0);
+  await previewShape(false);
+  await resize(320,568,1.5);
+  await title.focus();
   await keyboardViewport(290);
   await visibleEditorInput('keyboard-overlay', 0, 290);
   await keyboardViewport(290, 68);
