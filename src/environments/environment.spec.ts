@@ -9,10 +9,15 @@ import { environment as cloudPhoneQA } from './environment.cloud-phone-qa';
 import { cloudBetaCapabilities, localCapabilities } from './deployment';
 
 describe('build-time device communication profiles', () => {
-  it('adds only idle screen protection to the company phone profile', () => {
-    expect(cloudPhoneQA).toEqual({ ...cloudBeta, labScreenGuard: true, labScreenBadge: false });
+  it('pairs the company phone inbox and push service with idle protection only in phone QA', () => {
+    expect(cloudPhoneQA).toEqual({
+      ...cloudBeta, labScreenGuard: true, labScreenBadge: false,
+      deployment: { ...cloudBeta.deployment, messages: true, notifications: true },
+    });
     for (const profile of [development, production, cloudBeta]) {
       expect(profile).not.toHaveProperty('labScreenGuard');
+      expect(profile.deployment.notifications).toBe(false);
+      expect(profile.deployment.messages).toBe(false);
     }
   });
   it('keeps the deployed cloud boundary separate from the existing local capabilities', () => {
