@@ -19,6 +19,23 @@ const cleanNetworkSecurityXml = xml => xml.replace(/^\uFEFF/, '')
 const assertProvisioningCleartextScope = xml => assert.match(cleanNetworkSecurityXml(xml),
   /^<network-security-config>\s*<base-config\s+cleartextTrafficPermitted="false"\s*\/>\s*<domain-config\s+cleartextTrafficPermitted="true">\s*<domain\s+includeSubdomains="false">\s*192\.168\.4\.1\s*<\/domain>\s*<\/domain-config>\s*<\/network-security-config>$/);
 
+test('company test phones boot the idle guard without changing the regular beta entry', () => {
+  const build = JSON.parse(read('angular.json')).projects.app.architect.build;
+  const profile = build.configurations['cloud-phone-qa'];
+  const scripts = JSON.parse(read('package.json')).scripts;
+  assert.equal(scripts['build:cloud-phone-qa'], 'ng build app --configuration production,cloud-phone-qa');
+  assert.equal(scripts['prebuild:cloud-phone-qa'], 'pnpm run prebuild');
+  assert.equal(scripts['sync:cloud-phone-qa'], 'pnpm run build:cloud-phone-qa && node tools/sync-cloud-beta.mjs');
+  assert.equal(profile.browser, 'src/main.phone-qa.ts');
+  assert.match(read(profile.browser), /import '\.\/compat\/phone-qa-screen'/);
+  assert.deepEqual(JSON.parse(read(profile.tsConfig)).files, [profile.browser, 'src/polyfills.ts']);
+  assert.deepEqual(profile.fileReplacements, [{
+    replace: 'src/environments/environment.ts', with: 'src/environments/environment.cloud-phone-qa.ts',
+  }]);
+  assert.equal(build.configurations['cloud-beta'].browser ?? build.options.browser, 'src/main.ts');
+  assert.equal(build.configurations.production.browser ?? build.options.browser, 'src/main.ts');
+});
+
 test('cloud beta has an explicit production Web build followed by official native sync', () => {
   const pkg = JSON.parse(read('package.json'));
   const angular = JSON.parse(read('angular.json'));

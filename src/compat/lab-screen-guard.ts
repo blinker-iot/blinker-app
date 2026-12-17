@@ -9,13 +9,14 @@ declare global {
 }
 
 export function installLabScreenGuard(doc: Document, win: Window,
-  options: { idleMs?: number; shiftMs?: number } = {}): LabScreenGuard | undefined {
+  options: { idleMs?: number; shiftMs?: number; showTestBadge?: boolean } = {}): LabScreenGuard | undefined {
   if (win.__BLINKER_LAB_SCREEN_GUARD__) return win.__BLINKER_LAB_SCREEN_GUARD__;
   try {
     if (new URLSearchParams(win.location.search).get('burnin') === 'off'
       || win.localStorage.getItem('blinker.burnin-guard') === 'off') return;
   } catch { /* Storage is optional; protection does not require account data. */ }
   const idleMs = options.idleMs ?? 60000, shiftMs = options.shiftMs ?? 1000;
+  const showTestBadge = options.showTestBadge !== false;
   if (!Number.isFinite(idleMs) || idleMs < 1000 || !Number.isFinite(shiftMs) || shiftMs < 1000) {
     throw Error('Invalid screen guard timing');
   }
@@ -28,7 +29,8 @@ export function installLabScreenGuard(doc: Document, win: Window,
   badge.id = 'blinker-lab-test-badge'; badge.setAttribute('aria-hidden', 'true');
   badge.textContent = 'AI \u81ea\u52a8\u6d4b\u8bd5\u4e2d\uff0c\u52ff\u52a8';
   badge.style.cssText = 'display:none;position:fixed;left:0;top:0;z-index:2147482999;box-sizing:border-box;width:220px;max-width:calc(100% - 24px);padding:8px;border-radius:8px;background:rgba(0,0,0,.85);color:#aaa;font:14px/1.5 system-ui,sans-serif;text-align:center;pointer-events:none;user-select:none';
-  root.appendChild(label); doc.body.append(root, badge);
+  root.appendChild(label); doc.body.append(root);
+  if (showTestBadge) doc.body.append(badge);
   let active = false, disposed = false, shifts = 0;
   let x = 12, y = 12, vx = 26, vy = 38, lastMove = Date.now();
   let maxX = 12, maxY = 12;
@@ -76,16 +78,22 @@ export function installLabScreenGuard(doc: Document, win: Window,
     if (disposed || doc.visibilityState === 'hidden') return;
     previousFocus = doc.activeElement instanceof HTMLElement ? doc.activeElement : null;
     active = true; root.style.display = 'block'; badge.style.display = 'none'; root.tabIndex = 0;
-    measure(); root.focus({ preventScroll: true });
+    measure(); animate(); root.focus({ preventScroll: true });
   };
   const wake = () => {
     if (disposed) return;
     if (doc.visibilityState === 'hidden') { hide(); return; }
     const wasActive = active;
-    active = false; root.style.display = 'none'; root.tabIndex = -1; badge.style.display = 'block';
+    active = false; root.style.display = 'none'; root.tabIndex = -1;
     if (wasActive && doc.activeElement === root && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
-    if (wasActive || motion === undefined) measure();
-    win.clearTimeout(idle); idle = win.setTimeout(show, idleMs); animate();
+    if (showTestBadge) {
+      badge.style.display = 'block';
+      if (wasActive || motion === undefined) measure();
+      animate();
+    } else if (wasActive) {
+      win.clearInterval(motion); motion = undefined;
+    }
+    win.clearTimeout(idle); idle = win.setTimeout(show, idleMs);
   };
   const activity = (event: Event) => {
     if (event.type === 'pointermove' && !(event as PointerEvent).buttons) return;

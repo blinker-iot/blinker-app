@@ -5,9 +5,16 @@ import { environment as local } from './environment.local';
 import { environment as device } from './environment.local-device';
 import { environment as priorityTest } from './environment.ble-priority-test';
 import { environment as cloudBeta } from './environment.cloud-beta';
+import { environment as cloudPhoneQA } from './environment.cloud-phone-qa';
 import { cloudBetaCapabilities, localCapabilities } from './deployment';
 
 describe('build-time device communication profiles', () => {
+  it('adds only idle screen protection to the company phone profile', () => {
+    expect(cloudPhoneQA).toEqual({ ...cloudBeta, labScreenGuard: true, labScreenBadge: false });
+    for (const profile of [development, production, cloudBeta]) {
+      expect(profile).not.toHaveProperty('labScreenGuard');
+    }
+  });
   it('keeps the deployed cloud boundary separate from the existing local capabilities', () => {
     for (const profile of [development, production]) {
       expect(profile.gatewayBaseUrl).toBe('https://iot.yiyu.pro');

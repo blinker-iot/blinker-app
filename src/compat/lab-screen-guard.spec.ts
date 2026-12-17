@@ -5,6 +5,32 @@ describe('lab-only OLED screen protection', () => {
   beforeEach(() => { vi.useFakeTimers(); localStorage.removeItem('blinker.burnin-guard'); });
   afterEach(() => { guard?.dispose(); guard = undefined; vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.innerHTML = ''; });
   const install = () => guard = installLabScreenGuard(document, window);
+
+  it('protects a manually operated cloud phone after idle without an automation badge', async () => {
+    const control = document.createElement('button');
+    const clicked = vi.fn();
+    control.onclick = clicked;
+    document.body.append(control);
+    guard = installLabScreenGuard(document, window, { showTestBadge: false });
+    expect(document.getElementById('blinker-lab-test-badge')).toBeNull();
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(guard!.state()).toMatchObject({ active: false, shifts: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(guard!.state().active).toBe(true);
+    await vi.advanceTimersByTimeAsync(20000);
+    const shifts = guard!.state().shifts;
+    expect(shifts).toBeGreaterThan(0);
+    control.click();
+    expect(clicked).not.toHaveBeenCalled();
+    expect(guard!.state().active).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(guard!.state().shifts).toBe(shifts);
+    control.click();
+    expect(clicked).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(guard!.state().active).toBe(true);
+    expect(document.querySelectorAll('#blinker-lab-screen-guard')).toHaveLength(1);
+  });
   it('starts hidden, then replaces static content with a black idle surface', async () => {
     install(); expect(guard!.state().active).toBe(false);
     await vi.advanceTimersByTimeAsync(60000);

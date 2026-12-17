@@ -93,6 +93,16 @@
                 }
               ]
             },
+            "cloud-phone-qa": {
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.cloud-phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.cloud-phone-qa.ts"
+                }
+              ]
+            },
             "local": {
               "optimization": false,
               "extractLicenses": false,

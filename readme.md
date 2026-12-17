@@ -50,6 +50,10 @@ npm run build
 - Android USB 联调：`npm run build:local-device`，叠加 `environment.local-device.ts`，使用 HTTPS `127.0.0.1:17000`；随后执行原 Capacitor copy 和 Android debug 构建。需要匹配的本机 HTTPS proxy、ADB reverse 和仓外 `BLINKER_DEBUG_NETWORK_CONFIG_DIR` CA 配置，不关闭证书校验。默认仍 `deviceV2LanEnabled=false`。
 - 生产：原 production 配置和 release 签名/信任链，不使用本地 authority 或 debug CA。
 
+**常亮测试手机连接公司服时**，用 `pnpm run sync:cloud-phone-qa` 完成网页构建与 Android 同步，然后在 `android` 目录执行 `.\gradlew.bat assembleBeta`。这一入口复用云端 beta 的账号、网关和包名，闲置 60 秒显示黑底移动文字，轻触只唤醒一次。操作时不显示自动测试浮条。安装后在设备页静置并确认屏保出现，轻触后仍停在原页。
+
+同一工作树共用 `www` 和 Android 资源目录。再次执行 `sync:cloud-beta` 会覆盖测试机屏保。切换到普通内测或正式发布前，请按目标版本重新构建并同步。
+
 云端 beta Android 的正常源码入口（先按上方手册构建相邻插件并安装锁定依赖）：
 
 ```powershell
