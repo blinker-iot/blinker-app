@@ -213,8 +213,15 @@ describe('discover production template', () => {
     expect(supportsProjectFrame('web', app)).toBe(true);
     expect(supportsProjectFrame('web', 'https://hub.yiyu.pro')).toBe(false);
     expect(supportsProjectFrame('web', app, legacy)).toBe(false);
-    expect(supportsProjectFrame('android', 'https://localhost', modern)).toBe(true);
-    expect(supportsProjectFrame('android', 'https://localhost', legacy)).toBe(false);
+    const honor = 'Mozilla/5.0 (Linux; Android 14; wv) Version/4.0 Chrome/99.0.4844.88 Mobile Safari/537.36';
+    const current = 'Chrome/145.0.0.0 Mobile';
+    for (const ua of [honor, 'Chrome/80.0.1', 'Android WebView', '']) {
+      expect(supportsProjectFrame('android', 'https://localhost', modern, ua)).toBe(false);
+    }
+    expect(supportsProjectFrame('android', 'https://localhost', modern, 'Chrome/100.0.1')).toBe(true);
+    expect(supportsProjectFrame('android', 'https://localhost', modern, current)).toBe(true);
+    expect(supportsProjectFrame('android', 'https://localhost', legacy, current)).toBe(false);
+    expect(supportsProjectFrame('web', app, undefined, honor)).toBe(true);
     expect(supportsProjectFrame('android', 'https://localhost')).toBe(false);
     expect(supportsProjectFrame('ios', 'capacitor://localhost')).toBe(false);
   });

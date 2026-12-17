@@ -15,9 +15,14 @@ import {
 // or in a native runtime for which subframe isolation is not established.
 export function supportsProjectFrame(platform: string, origin: string, bridge?: {
   postMessage?: unknown; addEventListener?: unknown; removeEventListener?: unknown;
-}): boolean {
+}, userAgent = navigator.userAgent): boolean {
   if (origin === 'https://hub.yiyu.pro') return false;
   if (platform === 'web') return !bridge;
+  // The Honor WebView based on Chromium 99 can terminate the renderer on
+  // this embed even with an isolated bridge. Use the existing link and
+  // local examples on older or unidentified Android engines.
+  const chromium = /\bChrome\/(\d+)\./.exec(userAgent);
+  if (!chromium || Number(chromium[1]) < 100) return false;
   return platform === 'android' && typeof bridge?.postMessage === 'function'
     && typeof bridge.addEventListener === 'function' && typeof bridge.removeEventListener === 'function';
 }
