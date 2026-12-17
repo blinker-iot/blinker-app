@@ -67,6 +67,29 @@ describe('ServerInterceptor', () => {
     vi.restoreAllMocks();
   });
 
+  it.each([API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN, API.AUTH.WECHAT_MOBILE_COMPLETE,
+    API.AUTH.WECHAT_MOBILE_BIND])('keeps anonymous mobile auth isolated from an old session at %s', async url => {
+    const body = url === API.AUTH.WECHAT_MOBILE_BIND ? { pending_ticket: 'ticket' } : {};
+    const operation = firstValueFrom(http.post(url, body, { headers: { Authorization: 'Bearer stale' } }));
+    const request = httpTesting.expectOne(url);
+    expect(request.request.headers.get('x-region')).toBe('China');
+    expect(request.request.headers.has('Authorization')).toBe(false);
+    request.flush({}, { status: 401, statusText: 'Unauthorized' });
+    await expect(operation).rejects.toMatchObject({ httpStatus: 401 });
+    httpTesting.expectNone(API.AUTH.REFRESH);
+    expect(dataService.auth?.accessToken).toBe('old-access');
+  });
+
+  it.each([API.AUTH.WECHAT_MOBILE_BIND, API.AUTH.EMAIL_CHANGE_CODE, API.AUTH.EMAIL_CHANGE])(
+    'uses the signed-in account for authenticated operations at %s', async url => {
+      const operation = firstValueFrom(http.post(url, { login_id: 'verified' }));
+      const request = httpTesting.expectOne(url);
+      expect(request.request.headers.get('Authorization')).toBe('Bearer old-access');
+      request.flush({});
+      await operation;
+    },
+  );
+
   describe('bound authority and region fences', () => {
     const drift = (kind: 'region' | 'authority') => {
       if (kind === 'region') localStorage.setItem('service-region', 'Global');

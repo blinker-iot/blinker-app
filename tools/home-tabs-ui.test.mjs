@@ -198,5 +198,5 @@ test('floating home navigation does not reserve a rectangular footer or full-wid
   assert.doesNotMatch(css, /ion-tabs::after\s*\{/);
   assert.match(css, /ion-tab-bar\s*\{[^}]*position: absolute/s);
   assert.match(css, /ion-tab-bar\s*\{[^}]*margin: 0/s);
-  assert.match(css, /ion-tab-bar\s*\{[^}]*border-radius: 25px/s);
+  assert.match(css, /ion-tab-bar\s*\{[^}]*border-radius: 999px/s);
 });

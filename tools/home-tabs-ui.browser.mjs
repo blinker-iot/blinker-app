@@ -439,7 +439,7 @@ try {
       check(near(geometry[name].y, 0) && near(geometry[name].bottom, scenario.height), `${name} does not fill the viewport: ${JSON.stringify(geometry[name])}`);
     }
     check(['none', 'normal'].includes(geometry.after.content) || geometry.after.display === 'none', `full-width tabs pseudo-layer remains: ${JSON.stringify(geometry.after)}`);
-    check(near(geometry.bar.h, 64) && geometry.radius === '25px', '64px / 25px rounded surface changed');
+    check(near(geometry.bar.h, 64) && geometry.radius === '999px', '64px pill surface changed');
     check(near(geometry.bar.x, 12) && near(geometry.bar.right, scenario.width - 12)
       && near(geometry.bar.bottom, scenario.height - 36), 'navigation safe-area anchoring changed');
     for (const target of geometry.targets) check(target.w >= 47.9 && target.h >= 47.9, 'navigation hit target below48');

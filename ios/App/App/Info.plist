@@ -8,7 +8,10 @@
 			<key>CFBundleURLName</key>
 			<string>iot.diandeng.tech</string>
 			<key>CFBundleURLSchemes</key>
-			<array><string>diandeng</string></array>
+			<array>
+				<string>diandeng</string>
+				<string>tech.diandeng.iot</string>
+			</array>
 		</dict>
 	</array>
   <key>CAPACITOR_DEBUG</key>

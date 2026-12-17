@@ -8,7 +8,7 @@ const valid = { ACCESS_APP_SHA: '1'.repeat(40), ACCESS_WIFIPROV_SHA: '2'.repeat(
 
 test('projection regressions keep a fixed reviewed base available after the new App commit', () => {
   const source = fs.readFileSync(new URL('./access-source-selection.test.mjs', import.meta.url), 'utf8');
-  const workflow = fs.readFileSync(new URL('../.github/workflows/device-v2-access.yml', import.meta.url), 'utf8');
+  const workflow = fs.readFileSync(new URL('../.github/workflows/device-v2-access.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.ok(source.includes("reviewedBase + ':' + name"));
   assert.ok(!source.includes("'HEAD:' + name"));
   assert.match(workflow, /path: blinker-app\n[\s\S]*?fetch-depth: 0/);
@@ -78,7 +78,7 @@ test('workspace refuses commit/repository/dirty drift before lock checks or any 
 });
 
 test('manual workflow fixes App event commit, dependency repositories and read-only boundaries', () => {
-  const workflow = fs.readFileSync(new URL('../.github/workflows/device-v2-access.yml', import.meta.url), 'utf8');
+  const workflow = fs.readFileSync(new URL('../.github/workflows/device-v2-access.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   assert.match(workflow, /workflow_dispatch:/);
   assert.match(workflow, /ACCESS_APP_SHA: \$\{\{ github\.sha \}\}/);
   assert.equal((workflow.match(/persist-credentials: false/g) ?? []).length, 7);

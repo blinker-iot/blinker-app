@@ -7,7 +7,7 @@ import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/con
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
-import { DeviceV2RouteError } from '../../core/protocol/device-v2';
+import { Bbp2ErrorCode, DeviceV2RouteError } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -85,6 +85,20 @@ import {
 const BLE_FOREGROUND_RECONNECT_DELAYS_MS = [1000, 2500, 5000] as const;
 const READY_TIMEOUT_MESSAGE = '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
 const CONSOLE_SYNC_ERROR = '页面布局同步失败';
+const ROUTE_ERROR_MESSAGES: Record<Bbp2ErrorCode, string> = {
+  [Bbp2ErrorCode.MalformedMessage]: '设备无法识别本次请求，请检查设备固件',
+  [Bbp2ErrorCode.AuthenticationRequired]: '设备连接鉴权已失效，请重新连接',
+  [Bbp2ErrorCode.NegotiationRequired]: '设备能力尚未同步，请稍后再试',
+  [Bbp2ErrorCode.UnsupportedMessage]: '当前设备不支持此操作',
+  [Bbp2ErrorCode.UnknownEndpoint]: '未找到对应的设备功能，请刷新设备能力',
+  [Bbp2ErrorCode.CommandRejected]: '设备拒绝执行本次操作',
+  [Bbp2ErrorCode.ResourceExhausted]: '设备正忙，请稍后再试',
+  [Bbp2ErrorCode.Internal]: '设备通信异常，请先检查设备状态',
+  [Bbp2ErrorCode.SequenceConflict]: '设备通信顺序已变化，请重新连接',
+  [Bbp2ErrorCode.StateConflict]: '设备状态已变化，请刷新状态',
+  [Bbp2ErrorCode.ManifestConflict]: '设备能力已变化，请重新同步',
+  [Bbp2ErrorCode.RateLimited]: '操作过于频繁，请稍后再试',
+};
 
 function emptySnapshot(): DeviceUiSnapshot {
   return {
@@ -318,10 +332,23 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     const hidden = this.customPanel ? [] : this.device.config.hiddenEndpointKeys ?? [];
 
-    return visiblePageWidgets(layout, hidden).map(widget => ({
-      ...widget,
-      extraKeys: widget.extraKeys?.filter(key => !hidden.includes(key)),
-    }));
+    return visiblePageWidgets(layout, hidden).map(widget => {
+      const field = this.endpoint(widget);
+      // Before switches were generated, a default boolean card occupied one
+      // full row. Repair only that presentation, never the saved document.
+      const legacySwitch = this.snapshot.manifestAccepted && field?.role === 'property'
+        && field.valueType === 'boolean' && this.allowedEndpoint(field)
+        && widget.type === 'value' && widget.widgetId === `endpoint-${field.id}`
+        && (widget.title === undefined || widget.title === field.key)
+        && (widget.appearance === undefined || widget.appearance === 'default')
+        && !widget.variant && !widget.options && !widget.extraKeys
+        && widget.grid.x === 0 && widget.grid.width === layout.columns && widget.grid.height === 1;
+      return {
+        ...widget,
+        type: legacySwitch ? 'switch' : widget.type,
+        extraKeys: widget.extraKeys?.filter(key => !hidden.includes(key)),
+      };
+    });
   }
 
   get layoutStaleText(): string {
@@ -1531,6 +1558,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private messageOf(error: unknown, fallback: string): string {
+    if (error instanceof DeviceV2RouteError) return ROUTE_ERROR_MESSAGES[error.code] ?? fallback;
     const message = error instanceof Error ? error.message : '';
     const code = this.errorCode(error) || message;
 

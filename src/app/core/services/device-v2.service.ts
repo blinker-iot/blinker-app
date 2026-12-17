@@ -1,9 +1,9 @@
 import { HttpClient, HttpContext } from '@angular/common/http';
-import { Injectable, NgZone, OnDestroy } from '@angular/core';
+import { inject, Injectable, Injector, NgZone, OnDestroy } from '@angular/core';
 import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, forkJoin, fromEvent, switchMap, takeUntil, throwError, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
-import { getServiceRegion } from '../../configs/service-region.config';
+import { getServiceRegion, type ServiceRegion } from '../../configs/service-region.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from '../device-v2/account-scope';
 import { base64UrlEncode } from '../device-v2/base64url';
 import { DeviceV2AccountClient, DeviceV2AccountState, DeviceV2AccountSuspendedError } from '../device-v2/account-client';
@@ -27,10 +27,20 @@ import {
   decodeEndpointValue,
 } from '../protocol/device-v2';
 import { DataService } from './data.service';
+import { UserService } from './user.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
 
 export type { DeviceV2AccountState } from '../device-v2/account-client';
+
+interface MigrationRefresh {
+  epoch: number;
+  accountId?: string;
+  region: ServiceRegion;
+  task?: Promise<void>;
+  presencePending: boolean;
+  cancelled: boolean;
+}
 
 interface BrokerSnapshotResource {
   logicalDeviceId: string;
@@ -54,6 +64,8 @@ export class DeviceV2Service implements OnDestroy {
   private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
   private readonly cancelReads = new Subject<void>();
   private readonly unsubscribeAccess: () => void;
+  private readonly injector = inject(Injector);
+  private migrationRefresh?: MigrationRefresh;
 
   constructor(
     private readonly http: HttpClient,
@@ -73,7 +85,7 @@ export class DeviceV2Service implements OnDestroy {
     });
     this.unsubscribeAccess = () => access?.unsubscribe();
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
-      if (blocked) this.cancelReads.next();
+      if (blocked) this.cancelCloudWork();
       void this.client.setSuspended(blocked).catch(() => undefined);
     });
     this.store.subscribe((logicalDeviceId, snapshot) => zone.run(() => {
@@ -87,13 +99,19 @@ export class DeviceV2Service implements OnDestroy {
       );
     }));
     data.deviceDataLoader.subscribe(loaded => {
-      if (loaded) this.watchInventoryPresence(data);
+      if (!loaded) return;
+      if (this.migrationRefresh?.epoch === data.sessionEpoch) {
+        this.migrationRefresh.presencePending = true;
+      } else {
+        void this.watchInventoryPresence(data).catch(() => undefined);
+      }
     });
     this.client.subscribeState(value => zone.run(() => this.state.next(value)));
     this.accountId = data.auth?.uuid;
     data.authDataChanged.subscribe(() => {
       const nextAccountId = data.auth?.uuid;
       const identityChanged = !data.auth
+        || (this.migrationRefresh && this.migrationRefresh.epoch !== data.sessionEpoch)
         || (this.accountId !== undefined && nextAccountId !== this.accountId);
       this.accountId = nextAccountId;
       if (identityChanged) void this.client.reset().catch(() => undefined);
@@ -102,7 +120,7 @@ export class DeviceV2Service implements OnDestroy {
 
   ngOnDestroy(): void {
     this.unsubscribeAccess();
-    this.cancelReads.next();
+    this.cancelCloudWork();
     this.cancelReads.complete();
     this.unsubscribeBoundary();
     void this.client.stop().catch(() => undefined);
@@ -133,8 +151,85 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   stop(): Promise<void> {
-    this.cancelReads.next();
+    this.cancelCloudWork();
     return this.client.stop();
+  }
+
+  private cancelCloudWork(): void {
+    if (this.migrationRefresh) this.migrationRefresh.cancelled = true;
+    this.cancelReads.next();
+  }
+
+  refreshAfterServerMigration(): Promise<void> {
+    const current = this.migrationRefresh;
+    if (current?.task && this.isCurrentRefresh(current)) return current.task;
+    const refresh: MigrationRefresh = {
+      epoch: this.data.sessionEpoch, accountId: this.data.auth?.uuid, region: getServiceRegion(),
+      presencePending: false, cancelled: false,
+    };
+    this.migrationRefresh = refresh;
+    refresh.task = Promise.resolve().then(() => this.refreshMigratedDevices(refresh)).catch(error => {
+      // A reset may reject an in-flight credential request before the next session check.
+      this.assertRefreshSession(refresh);
+      throw error;
+    }).finally(() => {
+      if (this.migrationRefresh !== refresh) return;
+      const resume = refresh.presencePending && this.isCurrentRefresh(refresh) && !this.inventoryFailed();
+      this.migrationRefresh = undefined;
+      // A newer inventory load in this session can supersede our own request.
+      if (resume) {
+        void this.watchInventoryPresence(this.data).catch(() => undefined);
+      }
+    });
+    return refresh.task;
+  }
+
+  private isCurrentRefresh(refresh: MigrationRefresh): boolean {
+    return this.migrationRefresh === refresh && !!this.data.auth && this.data.auth.uuid === refresh.accountId
+      && this.data.sessionEpoch === refresh.epoch && getServiceRegion() === refresh.region
+      && !refresh.cancelled && !wiFiProvCloudBoundary.blocked;
+  }
+
+  private assertRefreshSession(refresh: MigrationRefresh): void {
+    if (refresh.cancelled || wiFiProvCloudBoundary.blocked) throw new DeviceV2AccountSuspendedError();
+    if (!this.isCurrentRefresh(refresh)) throw new GatewayHttpError({
+      httpStatus: 401, code: 'AUTH_SESSION_CHANGED',
+      message: 'The authenticated session changed during the device refresh.',
+    });
+  }
+
+  private inventoryFailed(): boolean {
+    return !!(this.data.userLoadError.value || this.data.deviceLoadError.value || this.data.configLoadError.value);
+  }
+
+  private async refreshMigratedDevices(refresh: MigrationRefresh): Promise<void> {
+    this.assertRefreshSession(refresh);
+    this.cancelReads.next();
+    try {
+      await this.client.reset();
+    } finally {
+      if (this.isCurrentRefresh(refresh)) {
+        for (const id of this.data.device.list) {
+          const device = this.data.device.dict[id];
+          if (device?.config?.mode !== 'bbp2' || device.cloudEnabled !== true) continue;
+          device.data = {
+            ...device.data, state: device.config.disabled ? 'offline' : 'waiting', enable: false,
+            manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+          };
+          this.data.updateDeviceV2Presence(id, null, null);
+        }
+      }
+    }
+    this.assertRefreshSession(refresh);
+    const loaded = await this.injector.get(UserService).getAllInfo();
+    this.assertRefreshSession(refresh);
+    if (!loaded || this.inventoryFailed()) throw new Error('The migrated device inventory could not be refreshed.');
+    refresh.presencePending = false;
+    await this.client.start();
+    this.assertRefreshSession(refresh);
+    refresh.presencePending = false;
+    await this.watchInventoryPresence(this.data);
+    this.assertRefreshSession(refresh);
   }
 
   ensureReady(logicalDeviceId: string): Promise<void> {
@@ -371,7 +466,7 @@ export class DeviceV2Service implements OnDestroy {
     }
   }
 
-  private watchInventoryPresence(data: DataService): void {
+  private watchInventoryPresence(data: DataService): Promise<void> {
     const logicalDeviceIds = data.device.list.filter(logicalDeviceId => {
       const device = data.device.dict[logicalDeviceId];
       return device?.config?.mode === 'bbp2'
@@ -391,6 +486,6 @@ export class DeviceV2Service implements OnDestroy {
         });
       }
     }
-    void this.client.watchPresence(logicalDeviceIds).catch(() => undefined);
+    return this.client.watchPresence(logicalDeviceIds);
   }
 }

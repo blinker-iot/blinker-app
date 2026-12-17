@@ -55,6 +55,8 @@ test('real API projection selects registration, not the separate location dirty 
   for (const key of ['INSTALL_STATUS:', 'LOCATION_LATEST:', 'LOCATION_LEASE:', 'LOCATION_NETWORK:', 'const originalUrl = url;']) {
     assert.equal(selected.includes(key), base.includes(key), key + ' must retain the HEAD baseline');
   }
+  assert.doesNotMatch(selected, /GITHUB_START|EMAIL_CHANGE|WECHAT_MOBILE_COMPLETE|SELF_HOSTED_|SHARE_SUMMARY|oppoLabEnabled|TASK_BOOTSTRAP_STATUS/);
+  assert.throws(() => selectAccessApi(base, dirty.replace('/auth/github/start', '/auth/unreviewed')), /ACCESS_SOURCE_API_SHAPE/);
   assert.deepEqual([base, dirty], before);
   assert.equal(current(name), dirty, 'the real worktree source is unchanged');
 });

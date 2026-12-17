@@ -17,7 +17,10 @@ const compile = path => sass.compile(fileURLToPath(new URL(path, root)), {
 const module = { exports: {} };
 vm.runInNewContext(ts.transpileModule(read('src/app/tools/tool-menu.config.ts'), {
   compilerOptions: { module: ts.ModuleKind.CommonJS },
-}).outputText, { module, exports: module.exports });
+}).outputText, { module, exports: module.exports, require: name => {
+  assert.equal(name, './esp8266-lab');
+  return { esp8266LabEnabled: () => false };
+} });
 const groups = module.exports.TOOL_MENU_GROUPS;
 const items = groups.flatMap(group => group.tools);
 

@@ -10,7 +10,10 @@ import {
 
 import { BlinkerDevice } from 'src/app/core/model/device.model';
 import { deviceDisplayName } from 'src/app/core/device-v2/display-metadata';
-import { DeviceCardMetric, deviceCardColumns, deviceCardMetrics, deviceCardRangeFits, homeCardBindingField, homeCardRow } from './device-card-presentation';
+import {
+  automaticDeviceCardMetrics, defaultDeviceCardLayout, DeviceCardMetric, deviceCardColumns, deviceCardMetrics,
+  deviceCardRangeFits, homeCardBindingField, homeCardRow,
+} from './device-card-presentation';
 import type { HomeCardBinding } from '../../device-card-preferences';
 import type { HomeCardControlIntent, HomeCardControlStatus } from '../../device-card-control.models';
 import { canWriteDeviceEndpoint, deviceUiRange, validateDeviceUiControlValue } from '../../../core/device-v2/endpoint-control';
@@ -43,7 +46,9 @@ export class Deviceblock implements AfterViewInit {
   private measuredWidth = 0;
   private tileMinimum = 48;
   private resizeObserver?: ResizeObserver;
-  private _wide = false;
+  private wideOverride?: boolean;
+  private reportedWide?: boolean;
+  private readings: ReturnType<typeof automaticDeviceCardMetrics> = [];
   private reportedCapacity?: number;
   private reportedRangeFits?: boolean;
   private capacityScheduled = false;
@@ -77,6 +82,8 @@ export class Deviceblock implements AfterViewInit {
     this.lastRangeCommit = undefined;
     this.current = device;
     this.snapshot = undefined;
+    this.readings = [];
+    this.scheduleCapacityReport();
 
     this.unsubscribe?.();
     this.connection?.unsubscribe();
@@ -97,6 +104,7 @@ export class Deviceblock implements AfterViewInit {
 
     this.deviceChanges = device.subject.subscribe(event => {
       if (event.key === 'customName' || event.key === 'image') device.config[event.key] = event.value;
+      if (event.key === 'hiddenEndpointKeys' || event.key === 'loaded' || event.displayMetadata) this.updateReadings();
 
       this.cd.markForCheck();
     });
@@ -109,6 +117,7 @@ export class Deviceblock implements AfterViewInit {
       if (this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint
         || this.snapshot?.stateRevision !== snapshot.stateRevision) this.lastRangeCommit = undefined;
       this.snapshot = snapshot;
+      this.updateReadings();
 
       this.cd.markForCheck();
     });
@@ -126,10 +135,16 @@ export class Deviceblock implements AfterViewInit {
     return this.current as BlinkerDevice;
   }
 
+  private updateReadings(): void {
+    this.readings = automaticDeviceCardMetrics(this.current, this.snapshot);
+    if (this.reportedWide !== this.wide) this.scheduleCapacityReport();
+  }
+
   @Input()
   set bindings(bindings: readonly HomeCardBinding[] | undefined) {
     if (bindings !== this._bindings) this.cancelRange();
     this._bindings = bindings;
+    if (this.reportedWide !== this.wide) this.scheduleCapacityReport();
   }
   get bindings(): readonly HomeCardBinding[] | undefined { return this._bindings; }
 
@@ -156,23 +171,27 @@ export class Deviceblock implements AfterViewInit {
   get controlStates(): Readonly<Record<string, HomeCardControlStatus>> { return this._controlStates; }
 
   @Output() readonly configure = new EventEmitter<string | undefined>();
+  @Output() readonly wideChange = new EventEmitter<boolean>();
   @Output() readonly capacityChange = new EventEmitter<number>();
   @Output() readonly rangeCapacityChange = new EventEmitter<boolean>();
   @Output() readonly control = new EventEmitter<HomeCardControlIntent>();
   @Output() readonly interactionChange = new EventEmitter<boolean>();
 
   @Input()
-  set wide(wide: boolean) {
-    if (this._wide !== wide) {
-      this.cancelRange();
-      this.reportedCapacity = undefined;
-      this.reportedRangeFits = undefined;
-    }
-    this._wide = wide;
+  set wide(wide: boolean | undefined) {
+    if (this.wideOverride !== wide) this.cancelRange();
+    this.wideOverride = wide;
     this.scheduleCapacityReport();
   }
 
-  get wide(): boolean { return this._wide; }
+  get wide(): boolean {
+    return this.wideOverride ?? defaultDeviceCardLayout(this.current, this.bindings?.length ?? this.readings.length) === 'wide';
+  }
+
+  get automaticMetrics() {
+    if (this.editing || this.bindings !== undefined) return [];
+    return this.wide ? this.readings : this.readings.slice(0, 1);
+  }
 
   get displayName(): string { return deviceDisplayName(this.current); }
 
@@ -440,6 +459,12 @@ export class Deviceblock implements AfterViewInit {
       this.capacityScheduled = false;
       if (this.destroyed) return;
       // A size input is applied during change detection; measure after its DOM update.
+      if (this.reportedWide !== this.wide) {
+        this.reportedWide = this.wide;
+        this.wideChange.emit(this.wide);
+        this.reportedCapacity = undefined;
+        this.reportedRangeFits = undefined;
+      }
       if (this.measureCard()) this.cd.markForCheck();
       if (this.columns !== this.reportedCapacity) {
         this.reportedCapacity = this.columns;

@@ -28,7 +28,8 @@ describe('ESP32 page existing BLE connection', () => {
     expect(WiFiProv.connect).not.toHaveBeenCalled();
     vi.mocked(WiFiProv.connect).mockImplementation(async options => {
       callbacks.get('blePhaseDiagnostic')?.({
-        operationId: options?.operationId, phase: 'connect', outcome: 'success', elapsedMs: 10,
+        operationId: options && 'operationId' in options ? options.operationId : undefined,
+        phase: 'connect', outcome: 'success', elapsedMs: 10,
       });
       return device as any;
     });

@@ -27,14 +27,18 @@ export const API = {
     RETRIEVE: API_V1_URL + '/user/password/reset',
     SMSCODE: API_V1_URL + '/user/smscode',
     CHECK: API_V1_URL + '/user/token/check',
-    GITHUB_LOGIN: API_V1_URL + '/user/oauth/github',
+    GITHUB_START: API_V1_URL + '/auth/github/start',
+    GITHUB_LOGIN: API_V1_URL + '/auth/github/login',
     WECHAT_LOGIN: API_V1_URL + '/user/oauth/wechat',
     ALTCHA_CHALLENGE: API_V1_URL + '/auth/altcha/challenge',
     EMAIL_CODE: API_V1_URL + '/auth/email/code',
     EMAIL_LOGIN: API_V1_URL + '/auth/email/login',
+    EMAIL_CHANGE_CODE: API_V1_URL + '/auth/me/send-email-change-code',
+    EMAIL_CHANGE: API_V1_URL + '/auth/me/change-email',
     WECHAT_MOBILE_START: API_V1_URL + '/auth/wechat/mobile/start',
     WECHAT_MOBILE_LOGIN: API_V1_URL + '/auth/wechat/mobile/login',
     WECHAT_MOBILE_BIND: API_V1_URL + '/auth/wechat/mobile/bind',
+    WECHAT_MOBILE_COMPLETE: API_V1_URL + '/auth/wechat/mobile/complete',
     ME: API_V1_URL + '/auth/me',
     REFRESH: API_V1_URL + '/auth/refresh',
     LOGOUT: API_V1_URL + '/auth/logout',
@@ -44,6 +48,8 @@ export const API = {
     DELETION_CODE: API_V1_URL + '/account/deletion-code',
     CONNECTION: API_V2_URL + '/account/connection',
     REGIONS: API_V2_URL + '/account/regions',
+    SELF_HOSTED_SERVER: API_V2_URL + '/account/self-hosted-server',
+    SELF_HOSTED_MIGRATION: API_V2_URL + '/account/self-hosted-server/migration',
   },
   AUTOMATION: {
     LIST: API_V2_URL + '/automations',
@@ -184,6 +190,11 @@ export function isGatewayUrl(url: string): boolean {
     || url.startsWith(API_V1_URL + '/account/')
     || url === API_V2_URL + '/account/connection'
     || url === API.ACCOUNT.REGIONS
+    || url === API.ACCOUNT.SELF_HOSTED_SERVER
+    || url === API.ACCOUNT.SELF_HOSTED_MIGRATION
+    || url === API.ACCOUNT.SELF_HOSTED_MIGRATION + '/preview'
+    || (url.startsWith(API.ACCOUNT.SELF_HOSTED_MIGRATION + '/')
+      && /^\/[1-9]\d*\/cleanup(?:\/preview)?$/.test(url.slice(API.ACCOUNT.SELF_HOSTED_MIGRATION.length)))
     || url.startsWith(API_V1_URL + '/feedback/')
     || url === API.DEVICE_V2.ACCEPT_SHARE
     || url === API.DEVICE_V2.PREVIEW_SHARE

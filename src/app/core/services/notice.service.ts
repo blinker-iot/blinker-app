@@ -1,4 +1,5 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject } from '@angular/core';
+import { TranslateService } from '@ngx-translate/core';
 import {
   ToastController,
   LoadingController,
@@ -7,10 +8,31 @@ import {
 // import { OpenNativeSettings } from '@awesome-cordova-plugins/open-native-settings/ngx';
 import { TipService } from './tip.service';
 
+// OAuth callbacks can arrive before the selected language finishes loading.
+const accountMessages = {
+  githubNeedsWechat: '绑定微信后即可完成登录。',
+  githubLoginFailed: 'GitHub 登录未完成，请重试。',
+  wechatAuthorizationExpired: '微信授权已过期，请重新授权。',
+  emailBindingExpired: '验证已过期，请重新登录。',
+  wechatBindingCancelled: '已取消微信授权。',
+  wechatBindingConflict: '微信已绑定其他账号，请使用原账号登录。',
+  emailBindingConflict: '该邮箱已被其他账号使用。',
+  wechatNotInstalled: '请先安装微信。',
+  wechatNativeOnly: '请在 Android 或 iOS App 中绑定微信。',
+  wechatBindingFailed: '微信绑定未完成，请重试。',
+  wechatLoginFailed: '微信登录未完成，请重试或使用邮箱验证码。',
+  emailBindingFailed: '请检查邮箱验证码后重试。',
+  emailLoginFailed: '邮箱登录失败，请检查验证码。',
+  emailChangeFailed: '更换邮箱失败，请检查验证码和新邮箱。',
+  emailChanged: '邮箱已更换，请重新登录。',
+  wechatBinding: '等待微信授权…',
+};
+
 @Injectable({
   providedIn: 'root',
 })
 export class NoticeService {
+  private readonly translate = inject(TranslateService, { optional: true });
   toast;
   alert;
   loading;
@@ -58,10 +80,20 @@ export class NoticeService {
   lastCode = 0;
 
 
+  private accountText(code: string, fallback: string): string {
+    const key = 'ACCOUNT.NOTICE.' + code;
+    const text = this.translate?.instant(key);
+    return typeof text === 'string' && text && text !== key ? text : fallback;
+  }
+
   async showToast(code, delay = 5000) {
     this.hideLoading();
-    // console.log(code);
-    if (typeof this.mess[code.toString()] != 'undefined')
+    if (Object.hasOwn(accountMessages, code)) {
+      const type = code === 'emailChanged' ? 'success' : code.endsWith('Failed') ? 'error' : 'warn';
+      this.tipService.show({ message: this.accountText(code, accountMessages[code]), type });
+    } else if (['needValidEmail', 'needVerifyCode', 'codeSent', 'sendCodeFailed'].includes(code)) {
+      this.tipService.show({ ...this.mess[code], message: this.accountText(code, this.mess[code].message) });
+    } else if (typeof this.mess[code.toString()] != 'undefined')
       this.tipService.show(this.mess[code.toString()])
     else
       this.tipService.show({ message: code.toString(), delay: delay })
@@ -79,8 +111,11 @@ export class NoticeService {
   }
 
   async showLoading(content) {
-    this.hideLoading();
-    this.loading = await this.loadingCtrl.create(this.loadingMess[content])
+    await this.hideLoading();
+    const options = ['login', 'sendingCode', 'wechatBinding'].includes(content)
+      ? { message: this.accountText(content, accountMessages[content] ?? this.loadingMess[content]?.message ?? '正在发送验证码…') }
+      : this.loadingMess[content];
+    this.loading = await this.loadingCtrl.create(options)
     await this.loading.present();
     if (content == "connect" || content == "login" || content == "load")
       this.loadTimer = window.setTimeout(async () => {
@@ -94,6 +129,10 @@ export class NoticeService {
   }
 
   async hideLoading() {
+    if (this.loadTimer !== undefined) {
+      window.clearTimeout(this.loadTimer);
+      this.loadTimer = undefined;
+    }
     if (typeof this.loading != 'undefined')
       await this.loading.dismiss();
     return

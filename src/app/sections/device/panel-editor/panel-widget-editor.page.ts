@@ -12,6 +12,7 @@ import {
   IonToolbar,
   NavController,
 } from '@ionic/angular/standalone';
+import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-panel-sizing.directive';
 import type { PageLayoutWidget } from '../../../core/device-v2/page-layout';
 import { PageWidgetComponent } from '../../../device/v2/panel/page-widget';
 import type { PanelCard } from '../../../device/v2/widgets/widget-kit';
@@ -31,6 +32,7 @@ import { PanelWidgetEditorContext, PanelWidgetEditorContextService } from './pan
     IonTitle,
     IonToolbar,
     PageWidgetComponent,
+    LegacyPanelSizingDirective,
     WidgetInspectorComponent,
   ],
   templateUrl: './panel-widget-editor.page.html',

@@ -77,7 +77,9 @@ describe('owner share count in the Ionic Profile route', () => {
     const fixture = TestBed.createComponent(ProfileNavigationHost);
     fixture.autoDetectChanges();
     const outlet = fixture.debugElement.query(By.directive(IonRouterOutlet)).componentInstance as IonRouterOutlet;
-    const stacked = firstValueFrom(outlet.stackDidChange.pipe(take(1), timeout(5000)));
+    // Ionic detaches and reattaches cached views outside Angular's stability tracking.
+    const nextStackChange = () => firstValueFrom(outlet.stackDidChange.pipe(take(1), timeout(5000)));
+    const stacked = nextStackChange();
     const router = TestBed.inject(Router);
     const http = TestBed.inject(HttpTestingController);
     const nav = TestBed.inject(NavController);
@@ -105,13 +107,16 @@ describe('owner share count in the Ionic Profile route', () => {
         take(1),
         timeout(5000),
       ));
+      const displayed = nextStackChange();
       sharingRow().click();
-      await opened;
+      await Promise.all([opened, displayed]);
       await fixture.whenStable();
       expect(outlet.component).toBeInstanceOf(ShareManagerStub);
       http.expectNone(API.DEVICE_V2.SHARE_SUMMARY);
 
+      const restored = nextStackChange();
       await nav.navigateBack('/home/profile');
+      await restored;
       respond(count);
       await fixture.whenStable();
       expect(profile().componentInstance).toBe(instance);

@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
+import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-panel-sizing.directive';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { IonButton, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import type { PanelCard } from '../../../device/v2/widgets/widget-kit';
@@ -48,6 +49,8 @@ describe('UI4 production property page invalid and whole-page save wiring', () =
   it('blocks the real save button and method while retaining invalid title through other changes and failed save', async () => {
     const f = await render();
     expect(f.title()).not.toBeNull();
+    expect(f.fixture.debugElement.query(By.directive(LegacyPanelSizingDirective)).nativeElement)
+      .toBe(f.fixture.nativeElement.querySelector('.preview-region .panel'));
     f.inputTitle('温'.repeat(22));
     expect(f.fixture.componentInstance.invalid).toBe(true);
     expect(f.saveButton().disabled).toBe(true);

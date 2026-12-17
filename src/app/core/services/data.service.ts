@@ -591,6 +591,7 @@ export class DataService {
       id: currentUser.id,
       nickname: currentUser.nickname,
       email: currentUser.email,
+      ...(currentUser.email_is_virtual === true ? { emailIsVirtual: true } : {}),
       username: currentUser.nickname?.trim() || currentUser.email,
       avatar: currentUser.avatar ?? '',
       phone: currentUser.phone ?? '',

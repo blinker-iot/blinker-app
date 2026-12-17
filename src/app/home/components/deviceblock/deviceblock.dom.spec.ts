@@ -32,6 +32,7 @@ describe('device card production template (state/connectivity/image doubles)', (
     await TestBed.configureTestingModule({ imports: [Deviceblock], providers: [{ provide: DeviceUiPort, useValue: port }] }).compileComponents();
     fixture = TestBed.createComponent(Deviceblock);
     fixture.componentRef.setInput('device', source());
+    fixture.componentRef.setInput('wide', false);
     fixture.detectChanges();
   });
 
@@ -52,6 +53,50 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelector('.device-extension')).toBeNull();
     expect(card().querySelector('.device-metric-more')).toBeNull();
     expect(Object.keys(port)).toEqual(['watchState', 'watchConnectivity', 'appActive']);
+  });
+
+  it('adapts unconfigured cards to verified readings, respecting overrides, hidden fields and access changes', async () => {
+    const widths: boolean[] = [];
+    fixture.componentInstance.wideChange.subscribe(value => widths.push(value));
+    const count = () => card().querySelectorAll('.extension-metric').length;
+    const device = { ...source(), config: { hiddenEndpointKeys: ['power'] } };
+    fixture.componentRef.setInput('device', device);
+    fixture.componentRef.setInput('wide', undefined);
+    fixture.detectChanges();
+    await Promise.resolve();
+    expect(widths.at(-1)).toBe(true);
+    expect(count()).toBe(3);
+    expect(card().textContent).not.toContain('功率');
+    device.config.hiddenEndpointKeys = ['temperature', 'power'];
+    device.subject.next({ key: 'hiddenEndpointKeys', value: device.config.hiddenEndpointKeys });
+    fixture.detectChanges();
+    expect(count()).toBe(1);
+    expect(card().textContent).not.toContain('温度');
+    device.config.hiddenEndpointKeys = [];
+    const first = state.value.endpoints[0];
+    const fields = Array.from({ length: 8 }, (_, index) => ({ ...first, key: 't' + index, value: index }));
+    state.next({ ...state.value, stateFresh: false, endpoints: fields });
+    fixture.detectChanges();
+    expect(count()).toBe(6);
+    expect(card().querySelector('.reading-status')?.textContent).toContain('缓存');
+    fixture.componentRef.setInput('wide', false);
+    fixture.detectChanges();
+    expect(count()).toBe(1);
+    fixture.componentRef.setInput('wide', undefined);
+    state.next({ ...state.value, endpoints: [first, { ...first, key: 'private', readable: false },
+      { ...first, key: 'action', role: 'action' }, { ...first, key: 'bad', value: NaN }] });
+    fixture.detectChanges();
+    await Promise.resolve();
+    expect(widths.at(-1)).toBe(false);
+    expect(count()).toBe(1);
+    fixture.componentRef.setInput('bindings', []);
+    fixture.detectChanges();
+    expect(count()).toBe(0);
+    fixture.componentRef.setInput('bindings', undefined);
+    state.next({ ...state.value, accessInvalidated: true });
+    fixture.detectChanges();
+    expect(count()).toBe(0);
+    expect(card().querySelector('.device-control')).toBeNull();
   });
 
   it('does not collapse a wide card with no configured data or missing values', () => {

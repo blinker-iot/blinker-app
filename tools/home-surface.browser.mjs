@@ -100,7 +100,7 @@ try {
       });
       const label = `${mode}/${theme}/${width}/${scale}/${state}`;
       assert.equal(result.color, theme === 'light' ? 'rgb(242, 243, 245)' : 'rgb(17, 18, 21)', `${label}: neutral page`);
-      assert.equal(result.bar.h, 64, `${label}: navigation height ${JSON.stringify(result.barStyle)}`); assert.equal(result.radius, '25px', label);
+      assert.equal(result.bar.h, 64, `${label}: navigation height ${JSON.stringify(result.barStyle)}`); assert.equal(result.radius, '999px', label);
       assert.equal(result.tabs.length, 4, label);
       for (const target of [...result.tabs, ...result.actions]) {
         const minimum = state === 'edit' && result.actions.some(action => action.x === target.x && action.y === target.y) ? 44 : 48;

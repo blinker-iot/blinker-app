@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
+import { appOtaProfile } from './app-ota-profile.mjs';
 import { bc5Profile, cloudBetaEnvironment, verifyNativeInputs } from './sync-cloud-beta.mjs';
 
 const require = createRequire(import.meta.url);
@@ -73,7 +74,11 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
   const compiled = ts.transpileModule(read('capacitor.config.ts'),
     { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
   function config(env) {
-    const sandbox = { exports: {}, process: { env }, require: () => ({ bc5Profile }) };
+    const sandbox = { exports: {}, process: { env }, require: name => {
+      if (name === './tools/app-ota-profile.mjs') return { appOtaProfile };
+      assert.equal(name, './tools/sync-cloud-beta.mjs');
+      return { bc5Profile };
+    } };
     vm.runInNewContext(compiled, sandbox);
     return sandbox.exports.default;
   }

@@ -145,7 +145,7 @@ export class ServerInterceptor implements HttpInterceptor {
         if (
           error instanceof HttpErrorResponse &&
           error.status === 401 &&
-          this.isProtected(prepared.url) &&
+          this.isProtected(prepared) &&
           !this.isConsoleViewUrl(prepared.url) &&
           !this.isAccountDeletionTokenMissing(prepared.url, error) &&
           !prepared.context.get(REQUEST_RETRIED) &&
@@ -256,7 +256,7 @@ export class ServerInterceptor implements HttpInterceptor {
       if (request.url === API.CONSOLE_VIEW_SESSIONS || !/^ConsoleView [A-Za-z0-9_-]{43}$/.test(headers.get('Authorization') || '')) {
         headers = headers.delete('Authorization');
       }
-    } else if (this.isPublic(request.url)) {
+    } else if (this.isPublic(request)) {
       headers = headers.delete('Authorization');
     } else {
       const auth = this.dataService.auth;
@@ -614,19 +614,27 @@ export class ServerInterceptor implements HttpInterceptor {
     return new GatewayHttpError(normalized);
   }
 
-  private isPublic(url: string): boolean {
+  private isPublic({ url, body }: HttpRequest<unknown>): boolean {
+    if (url === API.AUTH.WECHAT_MOBILE_BIND) {
+      return this.isRecord(body) && typeof body['pending_ticket'] === 'string'
+        && !!body['pending_ticket'].trim();
+    }
     return [
       API.AUTH.ALTCHA_CHALLENGE,
       API.AUTH.EMAIL_CODE,
       API.AUTH.EMAIL_LOGIN,
+      API.AUTH.GITHUB_START,
+      API.AUTH.GITHUB_LOGIN,
       API.AUTH.WECHAT_MOBILE_START,
       API.AUTH.WECHAT_MOBILE_LOGIN,
+      API.AUTH.WECHAT_MOBILE_COMPLETE,
       API.AUTH.REFRESH,
     ].includes(url as never);
   }
 
-  private isProtected(url: string): boolean {
-    if (this.isPublic(url)) return false;
+  private isProtected(request: HttpRequest<unknown>): boolean {
+    if (this.isPublic(request)) return false;
+    const { url } = request;
     return url !== API.FEEDBACK.SUBMIT && url !== API.FEEDBACK.UPLOAD_IMAGE;
   }
 

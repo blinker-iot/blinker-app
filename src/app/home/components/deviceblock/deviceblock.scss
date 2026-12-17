@@ -131,6 +131,54 @@
   opacity: 0.78;
 }
 
+// Unconfigured cards are read-only. Keep the editor and its measured control
+// strip separate from the automatic grid.
+.device-card.automatic {
+  height: auto;
+  min-height: var(--device-card-height);
+  padding: calc(12px + var(--device-card-header-height)) 12px 10px;
+
+  .device-visual {
+    position: static;
+    margin: 0 auto;
+    width: 100%;
+    height: clamp(42px, calc(var(--device-card-height) - 106px), 92px);
+  }
+
+  &.wide {
+    .device-visual { position: absolute; left: 12px; width: 48px; height: 48px; }
+    .device-extension { margin-left: 58px; }
+    .extension-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+}
+
+.extension-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 12px;
+}
+
+.reading-status, .extension-metric small, .extension-metric strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 1.4;
+}
+
+.reading-status, .extension-metric small, .extension-metric em {
+  color: var(--blinker-text-secondary);
+  font-size: 0.6875rem;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.reading-status { margin-bottom: 4px; }
+.extension-metric { min-width: 0; }
+.extension-metric strong { font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.extension-metric em { margin-left: 3px; }
+.device-extension.stale strong { color: var(--blinker-text-secondary); }
+
 .device-metrics {
   position: absolute;
   left: 12px;

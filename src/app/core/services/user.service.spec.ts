@@ -136,6 +136,7 @@ describe('UserService API contracts', () => {
         id: 'user-1',
         nickname: 'Person',
         email: 'person@example.com',
+        email_is_virtual: true,
         phone: null,
         avatar: null,
         subscription_plan: {
@@ -195,6 +196,7 @@ describe('UserService API contracts', () => {
     httpTesting.expectOne(API.ACCOUNT.REGIONS).flush({ data: { revision: 0, order: [], rooms: {} } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.user.id).toBe('user-1');
+    expect(dataService.user.emailIsVirtual).toBe(true);
     expect(dataService.device.list).toEqual([deviceId, 'device_shared']);
     expect(dataService.ownedDeviceCount).toBe(1);
     expect(dataService.device.dict['device_shared'].config.isShared).toBe(true);
@@ -284,6 +286,32 @@ describe('UserService API contracts', () => {
     request.flush({ message: 1000, detail: null });
 
     await expect(cancellation).resolves.toBe(true);
+  });
+
+  it('requests current and new email codes and only supplies a current code for real mailboxes', async () => {
+    const email = 'next@example.com';
+    for (const target of ['current', undefined] as const) {
+      const sending = service.requestEmailChangeCode(email, target);
+      const request = httpTesting.expectOne({ url: API.AUTH.EMAIL_CHANGE_CODE, method: 'POST' });
+      expect(request.request.body).toEqual({ new_email: email, ...(target ? { target } : {}) });
+      request.flush({ status: 200, data: null });
+      await sending;
+      const binding = service.bindEmail(email, '123456', target ? '654321' : undefined);
+      const change = httpTesting.expectOne({ url: API.AUTH.EMAIL_CHANGE, method: 'POST' });
+      expect(change.request.body).toEqual({
+        new_email: email, code: '123456', ...(target ? { current_email_code: '654321' } : {}),
+      });
+      change.flush({ status: 200, data: { email } });
+      await binding;
+    }
+  });
+
+  it('does not report an old email change as successful after account replacement', async () => {
+    const email = 'next@example.com';
+    const change = service.bindEmail(email, '123456');
+    dataService.auth = { ...dataService.auth!, accessToken: 'other-account' };
+    httpTesting.expectOne(API.AUTH.EMAIL_CHANGE).flush({ status: 200, data: { email } });
+    await expect(change).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
   });
 
   it('requests an account-deletion code with an exact empty body', async () => {

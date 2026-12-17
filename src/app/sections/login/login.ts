@@ -1,9 +1,7 @@
 import { Capacitor } from '@capacitor/core';
 import { Wechat } from 'capacitor-wechat';
 import { wechatAvailability } from './social-login-availability';
-import { parseConsoleLink } from '../../core/services/device-console.service';
-import { isServiceRegion } from '../../configs/service-region.config';
-import { parseShareInvitation } from '../../core/device-v2/sharing/invitation-link';
+import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -36,7 +34,10 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
-type LoginRequest = { provider: 'email' | 'wechat'; epoch: number };
+type LoginRequest = {
+  provider: 'email' | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail';
+  epoch: number;
+};
 
 @Component({
   selector: 'app-login',
@@ -70,7 +71,16 @@ export class LoginPage implements OnDestroy {
 
   private loginRequest?: LoginRequest;
   private loadingRequest?: LoginRequest;
-  get socialPending(): boolean { return !!this.loginRequest; }
+  choosingEmail = false;
+  get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
+  // Keep email available during a native WeChat preflight, including a hung plugin.
+  get emailBusy(): boolean { return this.socialPending && this.loginRequest?.provider !== 'wechat'; }
+  get emailNeedsWechatBinding(): boolean { return this.authService.emailNeedsWechatBinding; }
+  get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
+  get title(): string {
+    if (this.emailNeedsWechatBinding) return 'ACCOUNT.BIND_WECHAT';
+    return this.wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL' : 'ACCOUNT.LOGIN';
+  }
   socialMessage = '';
   showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
@@ -121,18 +131,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private returnAfterLogin(): void {
-    const token = parseConsoleLink('diandeng://console/' + this.route.snapshot.queryParamMap.get('returnConsole'));
-    const region = this.route.snapshot.queryParamMap.get('returnConsoleRegion');
-    const invitation = parseShareInvitation(this.route.snapshot.queryParamMap.get('returnInvitation'));
-    const sharing = this.route.snapshot.queryParamMap.get('returnSharing') === '1';
-
-    const target = token ? '/s/' + token : invitation ? '/share-invitation/' + invitation
-      : this.shareInvitation.hasPending ? '/share-invitation' : sharing ? '/share-manager' : '/';
-    if (token && isServiceRegion(region)) {
-      void this.navCtrl.navigateRoot(target, { queryParams: { region } });
-    } else {
-      void this.navCtrl.navigateRoot(target);
-    }
+    void returnAfterLogin(this.navCtrl, this.route.snapshot.queryParamMap, this.shareInvitation.hasPending);
   }
   // 验证邮箱格式
   isValidEmail(email: string): boolean {
@@ -144,7 +143,8 @@ export class LoginPage implements OnDestroy {
   // 发送验证码
   async sendCode(event: Event) {
     event.preventDefault();
-    if (!this.canPresent || this.sendingCode) return;
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding
+      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
     this.syncCountdown();
     if (this.countdown > 0) return;
 
@@ -177,6 +177,7 @@ export class LoginPage implements OnDestroy {
       }
     } finally {
       this.sendingCode = false;
+      if (!this.destroyed) this.cd.markForCheck();
     }
   }
 
@@ -212,7 +213,8 @@ export class LoginPage implements OnDestroy {
   }
 
   async login() {
-    if (!this.canPresent || this.loginRequest?.provider === 'email') return;
+    if (!this.canPresent || this.emailBusy || this.emailNeedsWechatBinding
+      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
     if (!this.email || !this.isValidEmail(this.email)) {
       this.noticeService.showToast('needValidEmail');
 
@@ -225,6 +227,10 @@ export class LoginPage implements OnDestroy {
       return;
     }
 
+    if (this.choosingEmail) {
+      await this.completeWechatLogin(false);
+      return;
+    }
     // A deliberate email fallback supersedes a pending provider preflight.
     await this.submitLogin('email');
   }
@@ -250,16 +256,48 @@ export class LoginPage implements OnDestroy {
     modal.present();
   }
 
-  async loginWithGithub() {
-    // The current Gateway has no GitHub OAuth authorization/callback contract.
-    // Do not send the legacy token-producing GET or imply a configured provider.
-    this.socialMessage = 'GitHub登录尚未配置，请使用邮箱验证码登录。';
-    this.cd.markForCheck();
+  async loginWithGithub(): Promise<void> {
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (!this.authService.githubLoginSupported) {
+      this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
+      this.cd.markForCheck();
+      return;
+    }
+    await this.submitLogin('github');
   }
 
-  async loginWithWechat() {
-    if (!this.canPresent || this.socialPending) return;
+  async loginWithWechat(): Promise<void> {
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
     await this.submitLogin('wechat');
+  }
+
+  async bindWechatForLogin(): Promise<void> {
+    if (!this.canPresent || this.socialPending || !this.emailNeedsWechatBinding) return;
+    await this.submitLogin('bindWechat');
+  }
+
+  chooseEmailBinding(choosing: boolean): void {
+    if (this.socialPending || !this.wechatNeedsBinding) return;
+    this.choosingEmail = choosing;
+    this.code = '';
+  }
+
+  cancelBinding(): void {
+    if (this.socialPending) return;
+    this.authService.cancelEmailWechatBinding();
+    this.choosingEmail = false;
+    this.code = '';
+    this.socialMessage = '';
+  }
+
+  async completeWechatLogin(skipEmail: boolean): Promise<void> {
+    if (!this.canPresent || this.socialPending) return;
+    if (!this.wechatNeedsBinding) {
+      this.cancelBinding();
+      await this.noticeService.showToast('wechatAuthorizationExpired');
+      return;
+    }
+    await this.submitLogin(skipEmail ? 'skipEmail' : 'bindEmail');
   }
 
   private async submitLogin(provider: LoginRequest['provider']): Promise<void> {
@@ -285,23 +323,77 @@ export class LoginPage implements OnDestroy {
         }
       }
       this.loadingRequest = request;
-      await this.noticeService.showLoading('login');
+      await this.noticeService.showLoading(provider === 'bindWechat' ? 'wechatBinding' : 'login');
       if (!current()) return;
-      const success = provider === 'wechat' ? await this.authService.loginWithWechat()
-        : await this.authService.loginWithEmailCode(this.email, this.code);
-      if (success) {
-        if (!current(true)) return;
+      if (provider === 'github') {
+        // The browser callback completes authentication in ViewService.
+        if (!await this.authService.loginWithGithub() && current()) {
+          await this.noticeService.showToast('githubLoginFailed');
+        }
+        return;
+      }
+      if (provider === 'bindWechat') {
+        const result = await this.authService.bindWechatForLogin();
+        if (result !== 'success') {
+          if (!current()) return;
+          if (result === 'expired') this.authService.cancelEmailWechatBinding();
+          await this.noticeService.showToast({
+            expired: 'emailBindingExpired', cancelled: 'wechatBindingCancelled',
+            not_installed: 'wechatNotInstalled', unsupported: 'wechatNativeOnly',
+            conflict: 'wechatBindingConflict', failed: 'wechatBindingFailed',
+          }[result]);
+          return;
+        }
+      } else if (provider === 'bindEmail' || provider === 'skipEmail') {
+        const result = provider === 'skipEmail' ? await this.authService.completeWechatLogin()
+          : await this.authService.completeWechatLogin(this.email.trim(), this.code.trim());
+        if (result !== 'success') {
+          if (!current()) return;
+          if (result === 'expired') {
+            this.choosingEmail = false;
+            this.code = '';
+          }
+          await this.noticeService.showToast({
+            expired: 'wechatAuthorizationExpired', conflict: 'emailBindingConflict',
+            failed: provider === 'skipEmail' ? 'wechatLoginFailed' : 'emailBindingFailed',
+          }[result]);
+          return;
+        }
+      } else {
+        const success = provider === 'wechat' ? await this.authService.loginWithWechat()
+          : await this.authService.loginWithEmailCode(this.email.trim(), this.code.trim());
+        if (!success) {
+          if (!current()) return;
+          if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+            this.choosingEmail = false;
+            this.code = '';
+          } else if (provider === 'wechat') {
+            this.socialMessage = '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
+          } else {
+            await this.noticeService.showToast('emailLoginFailed');
+          }
+          return;
+        }
+      }
+
+      if (current(true)) {
+        this.choosingEmail = false;
+        this.code = '';
         await this.userService.getAllInfo();
         await this.dismissLogin(request);
         if (current(true)) this.returnAfterLogin();
-      } else if (current() && provider === 'wechat') {
-        this.socialMessage = this.authService.wechatNeedsBinding
-          ? '微信尚未绑定邮箱，请使用邮箱验证码登录以完成绑定。'
-          : '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
       }
     } catch {
-      if (current()) this.socialMessage = provider === 'wechat'
-        ? '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。' : '邮箱登录暂不可用，请稍后重试。';
+      if (current()) {
+        if (provider === 'wechat') {
+          this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
+        } else {
+          await this.noticeService.showToast({
+            email: 'emailLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',
+            bindEmail: 'emailBindingFailed', skipEmail: 'wechatLoginFailed',
+          }[provider]);
+        }
+      }
     } finally {
       await this.dismissLogin(request);
       if (this.loginRequest === request) {

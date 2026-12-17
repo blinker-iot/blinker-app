@@ -24,7 +24,11 @@ function setup() {
   const commit = async () => { data.sessionEpoch++; return true; };
   const auth = {
     loginWithEmailCode: vi.fn(commit), loginWithWechat: vi.fn(commit),
-    isLogin: vi.fn(() => true), wechatNeedsBinding: false,
+    isLogin: vi.fn(() => true), wechatNeedsBinding: false, emailNeedsWechatBinding: false,
+    githubLoginSupported: true, loginWithGithub: vi.fn().mockResolvedValue(true),
+    bindWechatForLogin: vi.fn(async () => { data.sessionEpoch++; return 'success'; }),
+    completeWechatLogin: vi.fn(async () => { data.sessionEpoch++; return 'success'; }),
+    cancelEmailWechatBinding: vi.fn(),
   };
   const notice = { showLoading: vi.fn(async () => {}), hideLoading: vi.fn(async () => {}), showToast: vi.fn() };
   const user = { getAllInfo: vi.fn(async () => true) };
@@ -146,18 +150,57 @@ describe('LoginPage session and cached-page boundaries', () => {
     f.page.ngOnDestroy();
   });
 
-  it.each([false, true])('preserves email fallback after cancellation or binding required (%s)', async binding => {
+  it('keeps email available after the native provider cancels', async () => {
     const f = setup();
-    f.auth.wechatNeedsBinding = binding;
     f.auth.loginWithWechat.mockResolvedValueOnce(false);
     await f.page.loginWithWechat();
-    expect(f.page.socialMessage).toContain(binding ? '绑定邮箱' : '授权已取消');
-    expect(f.page.socialMessage).toContain('邮箱');
-    expect(f.page.socialPending).toBe(false);
-    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(f.page.socialMessage).toContain('授权已取消');
     await f.page.login();
-    expect(f.page.socialMessage).toBe('');
     expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
+    f.page.ngOnDestroy();
+  });
+
+  it.each([true, false])('completes an authorized WeChat session, skip email = %s', async skip => {
+    const f = setup();
+    f.auth.loginWithWechat.mockImplementationOnce(async () => { f.auth.wechatNeedsBinding = true; return false; });
+    await f.page.loginWithWechat();
+    expect(f.page.code).toBe('');
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    if (skip) {
+      await f.page.completeWechatLogin(true);
+      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith();
+    } else {
+      f.page.chooseEmailBinding(true);
+      f.page.code = '123456';
+      await f.page.login();
+      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith(f.page.email, '123456');
+    }
+    expect(f.auth.loginWithEmailCode).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    f.page.ngOnDestroy();
+  });
+
+  it('does not sign in a user whose email still needs WeChat authorization', async () => {
+    const f = setup();
+    f.auth.loginWithEmailCode.mockImplementationOnce(async () => { f.auth.emailNeedsWechatBinding = true; return false; });
+    await f.page.login();
+    expect(f.page.code).toBe('');
+    expect(f.user.getAllInfo).not.toHaveBeenCalled();
+    f.auth.bindWechatForLogin.mockResolvedValueOnce('cancelled');
+    await f.page.bindWechatForLogin();
+    expect(f.notice.showToast).toHaveBeenCalledWith('wechatBindingCancelled');
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    await f.page.bindWechatForLogin();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    f.page.ngOnDestroy();
+  });
+
+  it('only opens GitHub once and leaves login completion to the callback', async () => {
+    const f = setup();
+    await Promise.all([f.page.loginWithGithub(), f.page.loginWithGithub()]);
+    expect(f.auth.loginWithGithub).toHaveBeenCalledOnce();
+    expect(f.user.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
 });

@@ -1,5 +1,6 @@
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
+import { LegacyPanelSizingDirective } from '../../../core/directives/legacy-panel-sizing.directive';
 import type { PanelCard } from '../../../device/v2/widgets/widget-kit';
 import { PageWidgetComponent } from '../../../device/v2/panel/page-widget';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
@@ -136,6 +137,7 @@ describe('inline property body reuses the real Inspector and readonly preview', 
       const { fixture } = await render(theme);
       expect(fixture.nativeElement.getAttribute('data-ui-theme')).toBe(theme);
       const cell = fixture.nativeElement.querySelector('.preview-region .cell') as HTMLElement;
+      expect(fixture.debugElement.query(By.directive(LegacyPanelSizingDirective)).nativeElement).toBe(cell.parentElement);
       expect(cell.style.getPropertyValue('--span')).toBe('2');
       expect(cell.style.getPropertyValue('--rows')).toBe('2');
       for (const selector of ['.common-group', '.appearance-group', '.current-group', '.advanced-group']) {

@@ -2,13 +2,18 @@ import '@angular/compiler';
 import { HttpHeaders, HttpResponse } from '@angular/common/http';
 import { BehaviorSubject, NEVER, of, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Capacitor } from '@capacitor/core';
+import { environment } from '../../../environments/environment';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 
-const gate = vi.hoisted(() => ({ enabled: true }));
-vi.mock('../../configs/oppo-lab', () => ({ oppoLabEnabled: () => gate.enabled }));
+const labBuild = {
+  production: true, labOtaEnabled: true, labOppoRegistrationDirectory: true,
+  gatewayBaseUrl: 'http://192.168.0.195:17000',
+};
+const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);
 const cloud = 'device_11111111-1111-4111-8111-111111111111', ble = 'ble_AgICAgICAgICAgICAgICAg';
 const ids = [ble, cloud];
 const card = (id: string) => ({ id, tenantId: 'same', cloudEnabled: id === cloud, config: { mode: 'bbp2', isShared: false } });
@@ -35,10 +40,20 @@ function fixture() {
 
 describe('foreground OPPO registration directory', () => {
   beforeEach(() => {
-    gate.enabled = true;
+    Object.assign(environment, labBuild);
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     vi.stubGlobal('localStorage', { getItem: () => null });
   });
-  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+  afterEach(() => {
+    for (const [key, descriptor] of original) {
+      if (descriptor) Object.defineProperty(environment, key, descriptor);
+      else Reflect.deleteProperty(environment, key);
+    }
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
 
   it('projects both visible members without persisting, reordering, or changing editing inputs', async () => {
     const h = fixture();
@@ -74,9 +89,9 @@ describe('foreground OPPO registration directory', () => {
 
   it('never reads for a disabled profile, shared card, missing tenant or offline catalog', async () => {
     const h = fixture();
-    gate.enabled = false;
+    Object.assign(environment, { labOppoRegistrationDirectory: false });
     await h.refresh();
-    gate.enabled = true;
+    Object.assign(environment, { labOppoRegistrationDirectory: true });
     h.data.device.dict[cloud].config.isShared = true;
     await h.refresh();
     h.data.device.dict[cloud].config.isShared = false;

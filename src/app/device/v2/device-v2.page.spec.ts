@@ -219,9 +219,27 @@ describe('DeviceV2Page UI port lifecycle', () => {
         synchronized: true, manifestAccepted: true, stateFresh: true,
         ...(wireError === undefined ? {} : { wireError }) } });
     expect(page.timingText).toContain(code);
+    if (wireError !== undefined) expect(page.fieldError(state.value.endpoints[0])).toContain('设备能力尚未同步');
     expect(port.sendCommand).toHaveBeenCalledOnce();
     page.ngOnDestroy();
   });
+  it('explains only typed route failures and keeps raw diagnostics out of UI messages', () => {
+    const { page } = harness();
+    const explain = (error: unknown) => (page as any).messageOf(error, '设备同步失败');
+    try {
+      const hints = ['无法识别', '鉴权已失效', '尚未同步', '不支持', '未找到', '拒绝执行',
+        '正忙', '通信异常', '通信顺序', '状态已变化', '能力已变化', '过于频繁'];
+      hints.forEach((hint, index) => {
+        const error = new DeviceV2RouteError(index + 1, 23456, 78901);
+        const message = explain(error);
+        expect(message).toContain(hint);
+        expect(message).not.toMatch(/Device V2|wire error|23456|78901/);
+      });
+      expect(explain(new DeviceV2RouteError(255 as Bbp2ErrorCode))).toBe('设备同步失败');
+      expect(explain(new Error('Device V2 route failed with wire error 6'))).toBe('设备同步失败');
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('measures the real port call, not optimistic state, and never logs payloads', async () => {
     const { page, port, state } = harness();
     await vi.waitFor(() => expect(page.canControl).toBe(true));
@@ -417,6 +435,27 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { storage.mockRestore(); }
   });
 
+  it('restores only old generated writable booleans without changing the saved card or widening access', async () => {
+    const { page, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const legacy = { widgetId: 'endpoint-1', endpointKey: 'power', type: 'value' as const,
+        grid: { x: 0, y: 0, width: 8, height: 1 } };
+      page.layout = { ...generateDefaultPageLayout(snapshot()), widgets: [legacy] };
+      expect(page.widgets[0].type).toBe('switch');
+      expect(page.layout.widgets[0].type).toBe('value');
+      for (const override of [{ title: '自定义' }, { widgetId: 'manual' }, { appearance: 'compact' as const },
+        { grid: { ...legacy.grid, width: 4 } }, { options: {} }]) {
+        page.layout.widgets = [{ ...legacy, ...override }];
+        expect(page.widgets[0].type).toBe('value');
+      }
+      page.layout.widgets = [legacy];
+      page.device.config.isShared = true;
+      page.device.data.canCommand = false;
+      expect(page.widgets[0].type).toBe('value');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
   it('uses compatible shared labels while preserving explicit widget titles and protocol values', async () => {
     const { page } = harness();
     page.device.displayMetadata = { logicalDeviceId, revision: 1, name: '客厅灯', capabilities: [

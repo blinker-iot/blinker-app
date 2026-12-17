@@ -5,7 +5,7 @@
   @for (deviceId of deviceDataList; track deviceId) {
   <div
     class="deviceblock device-card-item"
-    [class.wide-device]="isWideDevice(deviceId)"
+    #item
     [class.editing]="editing"
     [class.sortable-card]="interactiveEditor"
     [class.selected]="editing && cardEditor.selectedId() === deviceId"
@@ -25,13 +25,14 @@
     (keydown.arrowup)="moveDevice(deviceId, -1, $event)"
     (keydown.arrowdown)="moveDevice(deviceId, 1, $event)"
   >
-    <deviceblock [device]="deviceDataDict[deviceId]" [wide]="isWideDevice(deviceId)"
+    <deviceblock #card [device]="deviceDataDict[deviceId]" [wide]="cardWidthOverride(deviceId)"
+      (wideChange)="item.classList.toggle('wide-device', $event)"
       [bindings]="cardEditor.bindings(deviceId)" [editing]="editing"
       [controlsEnabled]="controlsEnabled" [controlStates]="cardControls.states(deviceId)"
       (configure)="configureCard(deviceId, $event)"
       (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
-      (capacityChange)="cardEditor.setCapacity(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"
-      (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"></deviceblock>
+      (capacityChange)="cardEditor.setCapacity(deviceId, card.wide ? 'wide' : 'standard', $event)"
+      (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, card.wide ? 'wide' : 'standard', $event)"></deviceblock>
     @if (registeredBle(deviceId); as alternate) {
       <button type="button" class="registered-ble" [disabled]="!controlsEnabled"
         (click)="openRegisteredBle(alternate, $event)">蓝牙接入</button>

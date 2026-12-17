@@ -3,7 +3,8 @@ import { HttpTestingController, provideHttpClientTesting } from '@angular/common
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { provideTranslateService } from '@ngx-translate/core';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
+import { TipService } from '../../core/services/tip.service';
 import { BehaviorSubject } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { AppVisibilityService } from '../../core/services/app-visibility.service';
@@ -360,15 +361,56 @@ describe('Login email-code production template and lifecycle', () => {
 
 describe('social login page availability', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
-  it('explains the unconfigured GitHub flow without sending legacy login HTTP', async () => {
+  it('uses a readable callback message during startup and the selected language on retry', async () => {
+    const show = vi.fn();
+    const instant = vi.fn((key: string) => key);
+    TestBed.configureTestingModule({ providers: [
+      provideIonicAngular({ animated: false }), NoticeService,
+      { provide: TipService, useValue: { show } },
+      { provide: TranslateService, useValue: { instant } },
+    ] });
+    const notice = TestBed.inject(NoticeService);
+    await notice.showToast('githubNeedsWechat');
+    expect(show.mock.calls[0][0].message).toContain('微信');
+    instant.mockReturnValue('Sign-in failed. Try again.');
+    await notice.showToast('githubLoginFailed');
+    expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.githubLoginFailed');
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'Sign-in failed. Try again.' }));
+  });
+
+  it('explains GitHub availability on web without sending legacy login HTTP', async () => {
     const f = await render();
     f.element.querySelector<HTMLButtonElement>('.github-btn')!.click(); await f.settle();
-    expect(f.page.socialMessage).toContain('尚未配置');
-    expect(f.element.querySelector('[role="status"]')?.textContent).toContain('邮箱');
+    expect(f.page.socialMessage).toBe('ACCOUNT.GITHUB_NATIVE_ONLY');
+    expect(f.element.querySelector('.social-login [role="status"]')).toBeTruthy();
     f.http.expectNone(API.AUTH.GITHUB_LOGIN);
     expect(f.notice.showLoading).not.toHaveBeenCalled();
     f.fixture.destroy(); f.http.verify();
   });
+  it('shows the email choice only after authorization, and clears codes on back and cancel', async () => {
+    const f = await render();
+    const auth = TestBed.inject(AuthService);
+    const binding = vi.spyOn(auth, 'wechatNeedsBinding', 'get').mockReturnValue(true);
+    const cancel = vi.spyOn(auth, 'cancelEmailWechatBinding');
+    f.fixture.detectChanges();
+    expect(f.element.querySelector('.email-choice .skip-email-btn')).toBeTruthy();
+    expect(f.element.querySelector('form')).toBeNull();
+    f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
+    await f.settle();
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('.social-buttons')).toBeNull();
+    f.page.code = '123456';
+    f.element.querySelector<HTMLButtonElement>('form .back-to-email-btn')!.click();
+    await f.settle();
+    expect(f.page.code).toBe('');
+    expect(cancel).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.email-choice .back-to-email-btn')!.click();
+    expect(cancel).toHaveBeenCalledOnce();
+    binding.mockReturnValue(false); await f.settle();
+    expect(f.element.querySelector('.console-link-entry')).toBeTruthy();
+    f.fixture.destroy(); f.http.verify();
+  });
+
   it('explains web WeChat unavailability without starting legacy login or blocking email', async () => {
     const f = await render();
     await f.page.loginWithWechat(); await f.settle();

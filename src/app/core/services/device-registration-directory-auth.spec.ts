@@ -2,6 +2,8 @@ import '@angular/compiler';
 import { HttpClient, HttpErrorResponse, HttpRequest, HttpResponse, HttpHeaders } from '@angular/common/http';
 import { of, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Capacitor } from '@capacitor/core';
+import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
@@ -9,7 +11,11 @@ import { HttpRegistrationBindingApi } from '../device-v2/registration-binding-ap
 import { DataService } from './data.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 
-vi.mock('../../configs/oppo-lab', () => ({ oppoLabEnabled: () => true }));
+const labBuild = {
+  production: true, labOtaEnabled: true, labOppoRegistrationDirectory: true,
+  gatewayBaseUrl: 'http://192.168.0.195:17000',
+};
+const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);
 
 const id = 'device_11111111-1111-4111-8111-111111111111';
 function fixture(unauthorized = false, cacheControl = 'private, no-store') {
@@ -30,8 +36,20 @@ function fixture(unauthorized = false, cacheControl = 'private, no-store') {
 }
 
 describe('registration binding normal account HTTP chain', () => {
-  beforeEach(() => { vi.stubGlobal('localStorage', { getItem: () => null }); });
-  afterEach(() => { vi.unstubAllGlobals(); });
+  beforeEach(() => {
+    Object.assign(environment, labBuild);
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.stubGlobal('localStorage', { getItem: () => null });
+  });
+  afterEach(() => {
+    for (const [key, descriptor] of original) {
+      if (descriptor) Object.defineProperty(environment, key, descriptor);
+      else Reflect.deleteProperty(environment, key);
+    }
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
   it('sends the exact GET through the real Bearer, region and request-id interceptor', async () => {
     const h = fixture();
     expect((await h.api.read(id, new AbortController().signal)).state).toBe('unbound');

@@ -18,7 +18,7 @@
               "browser": ""
             },
             "index": "src/index.html",
-            "define": { "BLINKER_ESP8266_LAB": "false" },
+            "define": { "BLINKER_ESP8266_LAB": "false", "BLINKER_ACCOUNT_SERVER": "false" },
             "polyfills": ["src/polyfills.ts"],
             "tsConfig": "tsconfig.app.json",
             "inlineStyleLanguage": "scss",
@@ -81,6 +81,9 @@
               "extractLicenses": false,
               "sourceMap": true,
               "namedChunks": true
+            },
+            "account-server": {
+              "define": { "BLINKER_ACCOUNT_SERVER": "true" }
             },
             "cloud-beta": {
               "fileReplacements": [

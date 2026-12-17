@@ -20,7 +20,9 @@ vi.mock('sortablejs', () => ({ default: class {
 
 @Component({ selector: 'deviceblock', template: '<article class="device-card">{{ device.deviceName }}</article>' })
 class CardStub {
-  @Input() device: any; @Input() wide = false; @Input() editing = false; @Input() bindings: any;
+  @Input() device: any; @Input() wide?: boolean; @Input() editing = false; @Input() bindings: any;
+  @Output() wideChange = new EventEmitter<boolean>();
+  ngOnChanges() { this.wideChange.emit(this.wide === true); }
   @Input() controlsEnabled = false; @Input() controlStates: any;
   @Output() configure = new EventEmitter<string | undefined>();
   @Output() capacityChange = new EventEmitter<number>();

@@ -65,6 +65,7 @@ ion-content {
   }
 
   p {
+    overflow-wrap: anywhere;
     margin: 4px 0 0;
     color: var(--blinker-text-secondary);
     font-size: 0.8125rem;
@@ -95,6 +96,62 @@ ion-content {
     text-align: end;
     overflow-wrap: anywhere;
   }
+}
+
+.edit-email,
+.email-editor button {
+  @include settings.focus-ring;
+  min-height: 44px;
+  color: var(--ion-color-primary);
+  background: transparent;
+  font-weight: 600;
+  line-height: 1.35;
+
+  &:disabled { opacity: 0.5; }
+}
+
+.edit-email {
+  margin: -11px 0;
+  padding: 6px 0 6px 8px;
+  text-align: end;
+  overflow-wrap: anywhere;
+
+  i { margin-inline-start: 6px; }
+}
+
+.email-editor {
+  @include settings.card;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+
+  h2 { margin: 0; font-size: 1.0625rem; font-weight: 600; }
+  p { margin: 0; color: var(--blinker-text-secondary); font-size: 0.875rem; line-height: 1.5; }
+  label { margin-top: 8px; font-size: 0.9375rem; font-weight: 500; }
+
+  input {
+    @include settings.focus-ring;
+    min-height: 46px;
+    min-width: 0;
+    padding: 10px 12px;
+    color: inherit;
+    border: 1px solid var(--blinker-border);
+    border-radius: 12px;
+    background: var(--blinker-surface-muted);
+    font-size: 1rem;
+  }
+
+  .code-row,
+  .email-actions {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  button { border-radius: 12px; padding: 8px; overflow-wrap: anywhere; }
+  .code-row button { background: var(--blinker-surface-muted); font-size: 0.875rem; }
+  .email-actions { margin-top: 10px; }
+  .confirm { background: var(--ion-color-primary); color: var(--ion-color-primary-contrast); }
 }
 
 .security-section {

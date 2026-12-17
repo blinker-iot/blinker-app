@@ -7,7 +7,7 @@ import {
   OnInit,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { Capacitor, PluginListenerHandle } from '@capacitor/core';
+import { Capacitor, type Plugin, PluginListenerHandle } from '@capacitor/core';
 import { Subscription } from 'rxjs';
 
 import {
@@ -2827,7 +2827,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (this.current(generation)) this.setError(this.errorMessage(error, '无法初始化 Wi-Fi Provisioning 插件'));
     }
     if (this.current(generation) && this.oppoBle) {
-      void this.oppoBle.listen(onEvent => WiFiProv.addListener('blePhaseDiagnostic', onEvent),
+      // Native phase events are optional on the stock WiFiProv bridge.
+      const bridge: Pick<Plugin, 'addListener'> = WiFiProv;
+      void this.oppoBle.listen(onEvent => bridge.addListener('blePhaseDiagnostic', onEvent),
         () => update(() => this.cdr.markForCheck()));
     }
   }

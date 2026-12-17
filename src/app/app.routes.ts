@@ -6,6 +6,7 @@ import { esp8266LabEnabled } from './tools/esp8266-lab';
 
 declare const BLINKER_ESP8266_LAB: boolean | undefined;
 declare const BLINKER_BC5_SOURCE_DIAGNOSTIC: boolean | undefined;
+declare const BLINKER_ACCOUNT_SERVER: boolean | undefined;
 
 export const routes: Routes = [
   { path: '', redirectTo: 'home/device', pathMatch: 'full' },
@@ -59,7 +60,9 @@ export const routes: Routes = [
   { path: 'settings', loadComponent: () => import('./sections/settings/settings.page').then(m => m.SettingsPage) },
   {
     path: 'self-hosted-server',
-    loadComponent: () => import('./sections/self-hosted-server/self-hosted-server.page').then(m => m.SelfHostedServerPage),
+    loadComponent: () => typeof BLINKER_ACCOUNT_SERVER !== 'undefined' && BLINKER_ACCOUNT_SERVER === true
+      ? import('./sections/self-hosted-server/managed-server.page').then(m => m.ManagedServerPage)
+      : import('./sections/self-hosted-server/self-hosted-server.page').then(m => m.SelfHostedServerPage),
   },
   {
     path: 'third-party-services',

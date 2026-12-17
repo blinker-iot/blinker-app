@@ -31,6 +31,10 @@ import { parseMessageDeepLink } from "./message-deep-link";
 import { parseShareInvitation } from "../device-v2/sharing/invitation-link";
 import { DeviceV2ShareInvitationService } from "./device-v2-share-invitation.service";
 import { NtfyService } from "./ntfy.service";
+import { AuthService, GITHUB_CALLBACK_URL } from "./auth.service";
+import { returnAfterLogin } from "./login-return";
+import { UserService } from "./user.service";
+import { NoticeService } from "./notice.service";
 
 import {
   AppTheme,
@@ -71,6 +75,9 @@ export class ViewService {
     private router: Router,
     private modalCtrl: ModalController,
     private ngzone: NgZone,
+    private authService: AuthService,
+    private userService: UserService,
+    private noticeService: NoticeService,
     private shareInvitation: DeviceV2ShareInvitationService,
     private ntfyService: NtfyService,
   ) {
@@ -242,6 +249,35 @@ export class ViewService {
   }
 
   private openAppLink(url?: string): void {
+    if (url?.startsWith(GITHUB_CALLBACK_URL + "?")) {
+      const login = this.authService.completeGithubLogin(url);
+      if (login) void this.ngzone.run(async () => {
+        try {
+          await this.noticeService.showLoading("login");
+          const result = await login;
+          // Return targets come from the existing login page, never from the OAuth callback.
+          const path = this.router.url;
+          const params = /^\/login(?:[?#]|$)/.test(path) ? this.router.parseUrl(path).queryParamMap : undefined;
+          if (result === "success") {
+            await this.userService.getAllInfo();
+            if (this.authService.isLogin()) {
+              await returnAfterLogin(this.navCtrl, params, this.shareInvitation.hasPending);
+            }
+          } else if (result === "needs_wechat_bind") {
+            if (!params) await this.navCtrl.navigateRoot("/login");
+            await this.noticeService.showToast("githubNeedsWechat");
+          } else if (result === "failed") {
+            await this.noticeService.showToast("githubLoginFailed");
+          }
+        } catch {
+          await this.noticeService.showToast("githubLoginFailed");
+        } finally {
+          await this.noticeService.hideLoading();
+        }
+      });
+      return;
+    }
+
     const consoleToken = parseConsoleLink(url);
 
     if (consoleToken) {

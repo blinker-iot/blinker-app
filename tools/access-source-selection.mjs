@@ -39,6 +39,40 @@ const LOCATION_HUNKS = [
 ];
 // Independent ARF-2 hunk: retained from the baseline, not selected as access.
 const INSTALL_STATUS_HUNK = "    INSTALL_STATUS: API_V2_URL + '/devices:install-status',\n";
+// Only discard the exact, unrelated 3.0 additions when comparing the reviewed
+// access inputs. The projected source still starts from the pinned baseline.
+const INTEGRATED_GITHUB = String.raw`    GITHUB_START: API_V1_URL + '/auth/github/start',
+    GITHUB_LOGIN: API_V1_URL + '/auth/github/login',
+`;
+const INTEGRATED_HUNKS = [
+  "import { oppoLabEnabled } from './oppo-lab';\n",
+  String.raw`    EMAIL_CHANGE_CODE: API_V1_URL + '/auth/me/send-email-change-code',
+    EMAIL_CHANGE: API_V1_URL + '/auth/me/change-email',
+`,
+  "    WECHAT_MOBILE_COMPLETE: API_V1_URL + '/auth/wechat/mobile/complete',\n",
+  String.raw`    SELF_HOSTED_SERVER: API_V2_URL + '/account/self-hosted-server',
+    SELF_HOSTED_MIGRATION: API_V2_URL + '/account/self-hosted-server/migration',
+`,
+  "    TASK_BOOTSTRAP_STATUS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:admin-ble-bootstrap-status',\n",
+  "    STATE: (id: string) => deviceKeyV2Url(id) + '/state',\n",
+  "    SHARE_SUMMARY: API_V2_URL + '/shares/summary',\n",
+  "    REGISTRATION_BINDING: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/registration-binding',\n",
+  String.raw`    || url === API.ACCOUNT.SELF_HOSTED_SERVER
+    || url === API.ACCOUNT.SELF_HOSTED_MIGRATION
+    || url === API.ACCOUNT.SELF_HOSTED_MIGRATION + '/preview'
+    || (url.startsWith(API.ACCOUNT.SELF_HOSTED_MIGRATION + '/')
+      && /^\/[1-9]\d*\/cleanup(?:\/preview)?$/.test(url.slice(API.ACCOUNT.SELF_HOSTED_MIGRATION.length)))
+`,
+  "    || url === API.DEVICE_V2.SHARE_SUMMARY\n",
+  String.raw`    if (parts[1] === 'registration-binding') {
+      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');
+    }
+`,
+  "      || (parts[1] === 'state' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))\n",
+  String.raw`      || parts[1] === 'tasks:admin-ble-digest'
+      || parts[1] === 'tasks:admin-ble-bootstrap-status'
+`,
+];
 const REGISTRATION_KEYS = [
   'TITLE', 'DESCRIPTION', 'RECORDS', 'READ', 'CONTINUE', 'CANCEL', 'CLEAR',
   'SELECT_TARGET', 'LOCAL_PENDING', 'PREPARED', 'CLOSED', 'READY_TITLE',
@@ -69,6 +103,10 @@ export function selectAccessApi(base, current) {
 }
 
 function withoutUnrelatedApi(text) {
+  if (text.includes(INTEGRATED_GITHUB)) {
+    text = replaceOne(text, INTEGRATED_GITHUB, "    GITHUB_LOGIN: API_V1_URL + '/user/oauth/github',\n", 'ACCESS_SOURCE_API_SHAPE');
+    for (const part of INTEGRATED_HUNKS) text = replaceOne(text, part, '', 'ACCESS_SOURCE_API_SHAPE');
+  }
   const present = LOCATION_HUNKS.map(part => text.includes(part));
   if (present.some(Boolean) && !present.every(Boolean)) fail('ACCESS_SOURCE_API_SHAPE');
   for (const part of present.every(Boolean) ? LOCATION_HUNKS : []) {

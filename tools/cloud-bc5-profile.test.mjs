@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import vm from 'node:vm';
 import { transformSync } from 'esbuild';
 import ts from 'typescript';
+import { appOtaProfile } from './app-ota-profile.mjs';
 import { bc5Profile, cloudBetaEnvironment, readBc5Admission, readInitialNetworkAdmission, verifyNativeInputs } from './sync-cloud-beta.mjs';
 
 const read = name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
@@ -14,6 +15,7 @@ const compiled = ts.transpileModule(read('capacitor.config.ts'),
   { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
 const evaluate = env => {
   const sandbox = { exports: {}, process: { env }, require: name => {
+    if (name === './tools/app-ota-profile.mjs') return { appOtaProfile };
     assert.equal(name, './tools/sync-cloud-beta.mjs');
     return { bc5Profile, readBc5Admission, readInitialNetworkAdmission };
   } };

@@ -226,8 +226,10 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.setParentGesturesEnabled(true);
   }
 
-  isWideDevice(deviceId: string): boolean {
-    return this.cardEditor.layout(deviceId) === 'wide';
+  cardWidthOverride(deviceId: string): boolean | undefined {
+    const layout = this.cardEditor.layoutOverride(deviceId);
+
+    return layout === undefined ? undefined : layout === 'wide';
   }
 
   get editing(): boolean { return this.cardEditor.editing() && this.cardEditor.isEditingView(this.roomName); }

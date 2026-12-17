@@ -10,6 +10,7 @@ import { NavController } from '@ionic/angular/standalone';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import { AuthService } from './auth.service';
+import { captureAuthSessionScope } from './auth-session-scope';
 import { AUTH_INVALIDATED_STORAGE_KEY, DataService, WEB_AUTH_STORAGE_KEY } from './data.service';
 import { NtfyService } from './ntfy.service';
 import { environment } from '../../../environments/environment';
@@ -210,13 +211,13 @@ describe('AuthService Gateway authentication', () => {
   it('shares the login sequence with the legacy login entry points', async () => {
     const email = service.loginWithEmailCode('old@example.com', '111111');
     const emailRequest = httpTesting.expectOne(API.AUTH.EMAIL_LOGIN);
-    const github = service.loginWithGithub();
-    const githubRequest = httpTesting.expectOne(API.AUTH.GITHUB_LOGIN);
+    const legacy = service.login('legacy-user', 'test-only');
+    const legacyRequest = httpTesting.expectOne(request => request.url === API.AUTH.LOGIN);
     emailRequest.flush(loginResponse('old'));
     await expect(email).resolves.toBe(false);
-    githubRequest.flush({ message: 1000, detail: { uuid: 'github-user', token: 'github-token' } });
-    await expect(github).resolves.toBe(true);
-    expect(dataService.auth?.accessToken).toBe('github-token');
+    legacyRequest.flush({ message: 1000, detail: { uuid: 'legacy-user', token: 'legacy-token' } });
+    await expect(legacy).resolves.toBe(true);
+    expect(dataService.auth?.accessToken).toBe('legacy-token');
   });
 
   it('does not accept an older email response after the newer login fails', async () => {
@@ -254,8 +255,9 @@ describe('AuthService Gateway authentication', () => {
   });
 
   it('does not report login success after optional binding encounters session cleanup', async () => {
-    const pending = service as unknown as { pendingWechatBind: { loginId: string; expiresAt: number } };
-    pending.pendingWechatBind = { loginId: 'pending', expiresAt: Date.now() + 60000 };
+    Object.assign(service, { pendingWechatBind: {
+      loginId: 'pending', expiresAt: Date.now() + 60000, scope: captureAuthSessionScope(), epoch: dataService.sessionEpoch,
+    } });
     const login = service.loginWithEmailCode('person@example.com', '654321');
     httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush(loginResponse());
     await vi.waitFor(() => expect(dataService.auth).not.toBeNull());
@@ -412,18 +414,12 @@ describe('AuthService Gateway authentication', () => {
     await expect(sms).resolves.toBe(true);
   });
 
-  it('retains GitHub and non-native WeChat legacy fallbacks', async () => {
-    const github = service.loginWithGithub();
-    const githubRequest = httpTesting.expectOne(API.AUTH.GITHUB_LOGIN);
-    expect(githubRequest.request.method).toBe('GET');
-    githubRequest.flush({
-      message: 1000,
-      detail: { uuid: 'github-uuid', token: 'github-token' },
-    });
-    await expect(github).resolves.toBe(true);
-
+  it('keeps GitHub native-only and retains the non-native WeChat legacy fallback', async () => {
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('web');
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    await expect(service.loginWithGithub()).resolves.toBe(false);
+    httpTesting.expectNone(API.AUTH.GITHUB_START);
+    httpTesting.expectNone(API.AUTH.GITHUB_LOGIN);
     const wechat = service.loginWithWechat();
     const wechatRequest = httpTesting.expectOne(API.AUTH.WECHAT_LOGIN);
     expect(wechatRequest.request.method).toBe('GET');

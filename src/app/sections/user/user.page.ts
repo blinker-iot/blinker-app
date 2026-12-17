@@ -1,4 +1,6 @@
-import { Component, OnDestroy, OnInit } from '@angular/core';
+import { Component, OnDestroy, OnInit, signal } from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import { TranslatePipe } from '@ngx-translate/core';
 
 import {
   AlertController,
@@ -32,6 +34,7 @@ const ACCOUNT_DELETION_FAILED_MESSAGE =
 const ACCOUNT_DELETION_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   AUTH_TOKEN_MISSING: '当前登录状态无法验证，请重新登录后再试',
   INVALID_REQUEST: '注销请求无法处理，请更新应用后重试',
+  ACCOUNT_DELETION_DEVICES_BOUND: '账号中还有绑定设备，请先解绑全部设备。',
   ACCOUNT_DELETION_CODE_REQUIRED: '请输入完整的注销验证码',
   ACCOUNT_DELETION_CODE_INVALID: '注销验证码错误，请检查 D- 前缀和 6 位数字',
   ACCOUNT_DELETION_CODE_PURPOSE_MISMATCH:
@@ -58,6 +61,8 @@ const ACCOUNT_DELETION_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   styleUrls: ['./user.page.scss'],
   standalone: true,
   imports: [
+    FormsModule,
+    TranslatePipe,
     IonBackButton,
     IonButtons,
     IonContent,
@@ -80,6 +85,18 @@ export class UserPage implements OnInit, OnDestroy {
 
   draftName = '';
   draftEmail = '';
+  editingEmail = false;
+  newEmail = '';
+  emailCode = '';
+  currentEmailCode = '';
+  readonly emailAction = signal<'current' | 'new' | 'submit' | null>(null);
+  readonly remaining = signal({ current: 0, new: 0 });
+  private emailTimer?: number;
+  private readonly deadlines = { current: 0, new: 0 };
+  private editorEpoch?: number;
+
+  get emailIsVirtual(): boolean { return this.user?.emailIsVirtual === true; }
+  get requiresCurrentEmailVerification(): boolean { return !!this.draftEmail && !this.emailIsVirtual; }
 
   get user() {
     return this.dataService.user;
@@ -113,21 +130,122 @@ export class UserPage implements OnInit, OnDestroy {
     this.syncDraft();
     this.subscription = this.dataService.userDataLoader.subscribe((loaded) => {
       if (loaded) this.syncDraft();
+      else this.closeEmailEditor();
     });
   }
 
   ngOnDestroy() {
     this.subscription?.unsubscribe();
+    this.closeEmailEditor();
     this.clearDeletionTimer();
     void this.alert?.dismiss();
   }
 
   private syncDraft() {
-    this.draftName = this.user?.nickname?.trim()
-      || this.user?.username?.trim()
-      || this.user?.email?.trim()
-      || '';
-    this.draftEmail = this.user?.email?.trim() || '';
+    const email = this.user?.email?.trim() || '';
+    if (this.editingEmail && (this.editorEpoch !== this.dataService.sessionEpoch || this.draftEmail !== email)) {
+      this.closeEmailEditor();
+    }
+    this.draftEmail = email;
+    const name = this.user?.nickname?.trim() || this.user?.username?.trim() || email;
+    this.draftName = this.emailIsVirtual && name === email ? '' : name;
+  }
+
+  ionViewWillLeave(): void {
+    this.closeEmailEditor();
+  }
+
+  openEmailEditor(): void {
+    if (this.emailAction() || this.sendingCancelCode || this.cancellingAccount) return;
+    this.editorEpoch = this.dataService.sessionEpoch;
+    this.editingEmail = true;
+  }
+
+  closeEmailEditor(): void {
+    this.editingEmail = false;
+    this.editorEpoch = undefined;
+    this.newEmail = '';
+    this.clearEmailCodes();
+  }
+
+  changeNewEmail(value: string): void {
+    if (value.trim().toLowerCase() !== this.newEmail.trim().toLowerCase()) this.clearEmailCodes();
+    this.newEmail = value;
+  }
+
+  private clearEmailCodes(): void {
+    this.emailCode = this.currentEmailCode = '';
+    this.deadlines.new = this.deadlines.current = 0;
+    this.tickEmailCodes();
+  }
+
+  private tickEmailCodes(): void {
+    const current = this.remainingSeconds(this.deadlines.current);
+    const next = this.remainingSeconds(this.deadlines.new);
+    this.remaining.set({ current, new: next });
+    if (current === 0 && next === 0) {
+      if (this.emailTimer !== undefined) window.clearInterval(this.emailTimer);
+      this.emailTimer = undefined;
+    } else {
+      this.emailTimer ??= window.setInterval(() => this.tickEmailCodes(), 1000);
+    }
+  }
+
+  private get editorCurrent(): boolean {
+    return this.editingEmail && this.editorEpoch === this.dataService.sessionEpoch;
+  }
+
+  async sendEmailCode(target: 'current' | 'new' = 'new'): Promise<void> {
+    if (!this.editorCurrent || this.emailAction() || (target === 'current' && !this.requiresCurrentEmailVerification)) return;
+    if (this.remainingSeconds(this.deadlines[target])) return;
+    const email = this.newEmail.trim().toLowerCase();
+    if (!this.validEmail(email)) return;
+    this.emailAction.set(target);
+    try {
+      if (target === 'current') await this.userService.requestEmailChangeCode(email, 'current');
+      else await this.userService.requestEmailChangeCode(email);
+      if (!this.editorCurrent || email !== this.newEmail.trim().toLowerCase()) return;
+      this.deadlines[target] = Date.now() + 60_000;
+      this.tickEmailCodes();
+      await this.noticeService.showToast('codeSent');
+    } catch {
+      if (this.editorCurrent) await this.noticeService.showToast('sendCodeFailed');
+    } finally {
+      this.emailAction.set(null);
+    }
+  }
+
+  private validEmail(email: string): boolean {
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return true;
+    void this.noticeService.showToast('needValidEmail');
+    return false;
+  }
+
+  async bindEmail(): Promise<void> {
+    if (!this.editorCurrent || this.emailAction()) return;
+    const email = this.newEmail.trim().toLowerCase();
+    const code = this.emailCode.trim();
+    const original = this.currentEmailCode.trim();
+    if (!this.validEmail(email)) return;
+    if (!/^\d{6}$/.test(code) || (this.requiresCurrentEmailVerification && !/^\d{6}$/.test(original))) {
+      await this.noticeService.showToast('needVerifyCode');
+      return;
+    }
+    const epoch = this.editorEpoch;
+    this.emailAction.set('submit');
+    try {
+      if (this.requiresCurrentEmailVerification) await this.userService.bindEmail(email, code, original);
+      else await this.userService.bindEmail(email, code);
+    } catch {
+      if (this.editorCurrent) await this.noticeService.showToast('emailChangeFailed');
+      return;
+    } finally {
+      this.emailAction.set(null);
+    }
+    if (epoch !== this.dataService.sessionEpoch) return;
+    this.closeEmailEditor();
+    await this.authService.logout();
+    await this.noticeService.showToast('emailChanged');
   }
 
   selectMenuItem(item: MenuListItem): void {
@@ -139,6 +257,8 @@ export class UserPage implements OnInit, OnDestroy {
   }
 
   async showCancelAlert() {
+    if (this.emailAction()) return;
+    this.closeEmailEditor();
     this.resetDeletionState();
     const deviceCount = this.dataService.device?.list?.length || 0;
     if (deviceCount > 0) {

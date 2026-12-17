@@ -1,3 +1,11 @@
+import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { AlertController, provideIonicAngular } from '@ionic/angular/standalone';
+import { provideTranslateService } from '@ngx-translate/core';
+import { AuthService } from '../../core/services/auth.service';
+import { DataService } from '../../core/services/data.service';
+import { NoticeService } from '../../core/services/notice.service';
+import { UserService } from '../../core/services/user.service';
 import { Subject } from 'rxjs';
 import { GatewayHttpError } from 'src/app/core/model/response.model';
 import { UserPage } from './user.page';
@@ -29,6 +37,35 @@ const deletedAccount = {
   },
 };
 
+describe('UserPage email form', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  it.each([false, true])('keeps the security menu and only requests applicable codes (virtual %s)', async virtual => {
+    const user = { email: 'address@example.invalid', emailIsVirtual: virtual, nickname: 'Example' };
+    await TestBed.configureTestingModule({
+      imports: [UserPage],
+      providers: [
+        provideIonicAngular({ animated: false }), provideRouter([]), provideTranslateService(),
+        { provide: AuthService, useValue: {} }, { provide: UserService, useValue: {} },
+        { provide: AlertController, useValue: {} }, { provide: NoticeService, useValue: {} },
+        { provide: DataService, useValue: { user, userDataLoader: new Subject(), sessionEpoch: 3 } },
+      ],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(UserPage);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent?.includes(user.email)).toBe(!virtual);
+    root.querySelector<HTMLButtonElement>('.edit-email')!.click();
+    fixture.detectChanges();
+    expect(!!root.querySelector('#current-email-code')).toBe(!virtual);
+    expect(root.querySelector('#binding-email-code')).toBeTruthy();
+    expect(root.querySelector('.security-section')).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.email-actions button[type="button"]')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.email-editor')).toBeNull();
+  });
+});
+
 describe('UserPage account cancellation', () => {
   let page: UserPage;
   let alerts: AlertRecord[];
@@ -37,6 +74,8 @@ describe('UserPage account cancellation', () => {
     logout: ReturnType<typeof vi.fn>;
   };
   let userService: {
+    requestEmailChangeCode: ReturnType<typeof vi.fn>;
+    bindEmail: ReturnType<typeof vi.fn>;
     requestAccountDeletionCode: ReturnType<typeof vi.fn>;
     cancelBlinkerAccount: ReturnType<typeof vi.fn>;
   };
@@ -50,7 +89,9 @@ describe('UserPage account cancellation', () => {
       email: string;
       nickname: string;
       avatar: null;
+      emailIsVirtual?: boolean;
     };
+    sessionEpoch: number;
     device: { list: string[] };
     userDataLoader: Subject<boolean>;
   };
@@ -62,6 +103,8 @@ describe('UserPage account cancellation', () => {
       logout: vi.fn().mockResolvedValue(undefined),
     };
     userService = {
+      requestEmailChangeCode: vi.fn().mockResolvedValue(undefined),
+      bindEmail: vi.fn().mockResolvedValue(undefined),
       requestAccountDeletionCode: vi.fn().mockResolvedValue({
         purpose: 'account_deletion',
         expiresIn: 125,
@@ -75,6 +118,7 @@ describe('UserPage account cancellation', () => {
       showToast: vi.fn().mockResolvedValue(undefined),
     };
     dataService = {
+      sessionEpoch: 3,
       user: {
         email: 'person@example.com',
         nickname: 'Person',
@@ -150,6 +194,65 @@ describe('UserPage account cancellation', () => {
 
     expect(page.draftName).toBe('');
     expect(page.draftEmail).toBe('');
+  });
+
+  it('requires both addresses and resets the two codes when the destination changes', async () => {
+    vi.useFakeTimers();
+    page.openEmailEditor();
+    page.changeNewEmail('New@Example.invalid');
+    await Promise.all([page.sendEmailCode('current'), page.sendEmailCode('current')]);
+    await page.sendEmailCode();
+    expect(userService.requestEmailChangeCode.mock.calls).toEqual([
+      ['new@example.invalid', 'current'], ['new@example.invalid'],
+    ]);
+    expect(page.remaining()).toEqual({ current: 60, new: 60 });
+    page.emailCode = '123456';
+    await page.bindEmail();
+    expect(userService.bindEmail).not.toHaveBeenCalled();
+    page.currentEmailCode = '654321';
+    page.changeNewEmail('other@example.invalid');
+    expect(page.emailCode).toBe('');
+    expect(page.currentEmailCode).toBe('');
+    expect(page.remaining()).toEqual({ current: 0, new: 0 });
+    page.emailCode = '234567';
+    page.currentEmailCode = '345678';
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledExactlyOnceWith('other@example.invalid', '234567', '345678');
+    expect(authService.logout).toHaveBeenCalledOnce();
+    expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
+  });
+
+  it('only verifies the new address when replacing a virtual email', async () => {
+    dataService.user.emailIsVirtual = true;
+    dataService.userDataLoader.next(true);
+    page.openEmailEditor();
+    page.changeNewEmail('real@example.invalid');
+    await page.sendEmailCode('current');
+    expect(userService.requestEmailChangeCode).not.toHaveBeenCalled();
+    page.emailCode = '000001';
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledExactlyOnceWith('real@example.invalid', '000001');
+    expect(authService.logout).toHaveBeenCalledOnce();
+    expect(page.editingEmail).toBe(false);
+  });
+
+  it('does not log out a replacement session after a delayed email change', async () => {
+    const changed = deferred<void>();
+    userService.bindEmail.mockReturnValueOnce(changed.promise);
+    page.openEmailEditor();
+    page.changeNewEmail('new@example.invalid');
+    page.emailCode = '000001';
+    page.currentEmailCode = '000002';
+    const binding = page.bindEmail();
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledOnce();
+    dataService.sessionEpoch++;
+    dataService.userDataLoader.next(false);
+    changed.resolve(undefined);
+    await binding;
+    expect(authService.logout).not.toHaveBeenCalled();
+    expect(page.newEmail).toBe('');
+    expect(page.currentEmailCode).toBe('');
   });
 
   it('uses server-derived delivery details and expiry for the countdown', async () => {

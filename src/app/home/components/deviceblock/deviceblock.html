@@ -1,6 +1,8 @@
+@let readings = automaticMetrics;
 <article
   #cardElement
   class="device-card"
+  [class.automatic]="readings.length > 0"
   [class.wide]="wide"
   [class.status-offline]="status === 'offline'"
   [class.status-reachable]="status === 'reachable'"
@@ -29,6 +31,20 @@
     <b-device-img [filename]="device.config.image"></b-device-img>
   </div>
 
+  @if (readings.length) {
+    <aside class="device-extension" [class.stale]="stale"
+      [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
+      <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span>
+      <div class="extension-grid">
+        @for (metric of readings; track metric.key) {
+          <div class="extension-metric" [attr.title]="metric.description" [attr.aria-label]="metric.description">
+            <small>{{ metric.label }}</small>
+            <strong>{{ metric.display }}<em>{{ metric.unit }}</em></strong>
+          </div>
+        }
+      </div>
+    </aside>
+  } @else {
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
     [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
@@ -120,4 +136,5 @@
       </span>
     }
   </footer>
+  }
 </article>
