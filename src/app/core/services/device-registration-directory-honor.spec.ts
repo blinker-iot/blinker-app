@@ -20,7 +20,7 @@ import { environment as honor } from '../../../environments/environment.phone-qa
 const cloud = 'device_11111111-1111-4111-8111-111111111111', ble = 'ble_AgICAgICAgICAgICAgICAg';
 const ids = [ble, cloud];
 const card = (id: string) => ({ id, tenantId: 'same', cloudEnabled: id === cloud, config: { mode: 'bbp2', isShared: false } });
-function setup(android: boolean, agree: boolean) {
+function setup(android: boolean, agree: boolean, room?: string[]) {
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(android);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(android ? 'android' : 'web');
   let region = 'Development';
@@ -30,6 +30,7 @@ function setup(android: boolean, agree: boolean) {
   const tokens = (id: string) => ({ accessToken: id + '-access', refreshToken: id + '-refresh', tokenType: 'Bearer' });
   data.auth = { uuid: 'fixture-owner', ...tokens('fixture') };
   data.device = { dict: { [cloud]: card(cloud), [ble]: card(ble) }, list: ids.slice() };
+  if (room) data.loadRegions({ revision: 1, order: ['Lab'], rooms: { Lab: room } });
   let target = ble;
   let hold: Subject<void> | undefined, unauthorized = false;
   const requests: HttpRequest<unknown>[] = [];
@@ -71,9 +72,10 @@ function setup(android: boolean, agree: boolean) {
     { url: '/home/device', events: NEVER, navigate } as any, data,
     { isOnline: () => false, appActive: active, refreshCardStates: async () => undefined } as any,
     { markForCheck: vi.fn() } as any, TestBed.inject(DestroyRef),
-    { editing: () => false, active: () => true, saving: () => false, generation: () => 0,
+    { editing: () => false, isEditingView: () => false, active: () => true, saving: () => false, generation: () => 0,
       settingsId: () => undefined, order: (_: unknown, order: string[]) => order, setDragging: vi.fn() } as any, {} as any));
   view.sortbox = new ElementRef(document.createElement('div'));
+  if (room) view.roomName = 'Lab';
   view.ngAfterViewInit();
   return { view, requests, data, active, navigate, persist, http,
     renew: (id = 'next') => data.replaceAuthData(data.auth!, tokens(id)),
@@ -97,6 +99,100 @@ describe('Honor foreground registration directory', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   if (environment.gatewayBaseUrl !== honor.gatewayBaseUrl || !environment.production) {
     if (API.BASE_URL === 'https://iot.yiyu.pro') {
+      it('reconciles a room arriving after inventory and never renews a hidden peer', async () => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, true, [cloud]);
+        try {
+          await settle();
+          expect(h.requests).toHaveLength(0);
+          // UserService.getAllInfo applies the inventory before the new room snapshot.
+          h.data.deviceDataLoader.next(true);
+          h.data.loadRegions({ revision: 2, order: ['Lab'], rooms: { Lab: ids } });
+          await settle();
+          expect(h.requests.map(r => r.url)).toEqual(ids.map(id => API.DEVICE_V2.REGISTRATION_BINDING(id)));
+          expect(h.view.deviceDataList).toEqual([cloud]);
+          const old = h.view.registeredBle(cloud)!;
+          h.data.loadRegions({ revision: 3, order: ['Lab'], rooms: { Lab: [cloud, ble] } });
+          expect(h.view.registeredBle(cloud)).toBe(old);
+          const late = h.delay();
+          await h.renew();
+          expect(h.requests).toHaveLength(4);
+          h.data.loadRegions({ revision: 4, order: ['Lab'], rooms: { Lab: [ble] } });
+          late.next();
+          await settle();
+          expect(h.view.deviceDataList).toEqual([ble]);
+          expect(await h.renew('last')).toBe(true);
+          expect(h.requests).toHaveLength(4);
+          h.disagree();
+          h.data.loadRegions({ revision: 5, order: ['Lab'], rooms: { Lab: ids } });
+          await settle();
+          expect(h.requests).toHaveLength(6);
+          expect(h.view.deviceDataList).toEqual(ids);
+          h.view.openRegisteredBle(old, new Event('click'));
+          expect(h.navigate).not.toHaveBeenCalled();
+        } finally { h.view.ngOnDestroy(); environment.production = production; }
+      });
+
+      it('defers newly visible room pairs until a pending renewal is committed', async () => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, true, [cloud]);
+        try {
+          let release!: () => void;
+          h.persist.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+          const pending = h.renew();
+          h.data.loadRegions({ revision: 2, order: ['Office'], rooms: { Office: ids } });
+          h.view.roomName = 'Office';
+          await settle();
+          expect(h.requests).toHaveLength(0);
+          release();
+          expect(await pending).toBe(true);
+          await settle();
+          expect(h.requests).toHaveLength(2);
+          expect(h.requests.every(r => r.headers.get('Authorization') === 'Bearer next-access')).toBe(true);
+          expect(h.view.deviceDataList).toEqual([cloud]);
+        } finally { h.view.ngOnDestroy(); environment.production = production; }
+      });
+
+      it.each(['commit', 'rollback', 'background'] as const)(
+        'holds inventory-triggered reads during renewal and respects %s', async outcome => {
+          const production = environment.production;
+          environment.production = true;
+          const h = setup(true, true);
+          try {
+            await settle();
+            expect(h.view.deviceDataList).toEqual([cloud]);
+            let release!: () => void;
+            h.persist.mockImplementationOnce(() => new Promise<void>((resolve, reject) => {
+              release = () => outcome === 'rollback' ? reject(Error('storage failed')) : resolve();
+            }));
+            const pending = h.renew();
+            expect(h.data.isAuthCommitted).toBe(false);
+            const replacement = 'ble_BAQEBAQEBAQEBAQEBAQEBA';
+            h.replace(replacement);
+            h.data.deviceDataLoader.next(true);
+            await settle();
+            expect(h.requests).toHaveLength(2);
+            expect(h.view.deviceDataList).toEqual([replacement, cloud]);
+            if (outcome === 'background') h.active.next(false);
+            release();
+            if (outcome === 'rollback') await expect(pending).rejects.toThrow('storage failed');
+            else expect(await pending).toBe(true);
+            await settle();
+            expect(h.data.isAuthCommitted).toBe(true);
+            if (outcome === 'commit') {
+              expect(h.requests.slice(2).map(r => r.url)).toEqual([replacement, cloud].map(id =>
+                API.DEVICE_V2.REGISTRATION_BINDING(id)));
+              expect(h.requests.slice(2).every(r => r.headers.get('Authorization') === 'Bearer next-access')).toBe(true);
+              expect(h.view.registeredBle(cloud)?.ble).toBe(replacement);
+            } else {
+              expect(h.requests).toHaveLength(2);
+              expect(h.view.registeredBle(cloud)).toBeUndefined();
+            }
+          } finally { h.view.ngOnDestroy(); environment.production = production; }
+        });
+
       it.each([true, false])('checks both normal company cards after login and renewal (agree=%s)', async agree => {
         const production = environment.production;
         environment.production = true;

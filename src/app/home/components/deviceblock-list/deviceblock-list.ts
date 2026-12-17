@@ -47,8 +47,9 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     if (value !== this.currentRoom) {
       this.cancelPress();
       if (this.cardEditor.isEditingView(this.currentRoom)) this.cardEditor.cancel('区域已变化，请重新编辑卡片。');
+      this.currentRoom = value;
+      if (this.viewInitialized) this.directory?.reconcileVisible(this.unprojectedList);
     }
-    this.currentRoom = value;
   }
   get roomName(): string | undefined { return this.currentRoom; }
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
@@ -176,6 +177,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => {
         this.cd.markForCheck();
+        if (this.viewInitialized && this.roomName !== undefined) this.directory?.reconcileVisible(this.unprojectedList);
       });
 
     this.dataService.deviceDataLoader

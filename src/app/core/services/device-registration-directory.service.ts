@@ -55,7 +55,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       // Retire both proofs immediately. Keep only the current foreground read request.
       const view = this.view;
       this.clear();
-      if (view && this.sameView(view)) this.view = { ...view, awaitingRenewal: true };
+      if (view && this.sameView(view)) this.view = { ...view, awaitingRenewal: !data.isAuthCommitted };
     }));
     this.subscriptions.add(data.authTokensRenewed.subscribe(() => {
       const view = this.view;
@@ -115,10 +115,32 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       && scope.region === expected.region && scope.sessionEpoch === expected.sessionEpoch;
   }
 
+  /** The room snapshot can arrive after the device inventory. Recheck membership,
+   * not display order, without reviving a retired view or using uncommitted tokens. */
+  reconcileVisible(visible: string[]): void {
+    const view = this.view;
+    if (!view || !this.sameView(view)) return;
+    const previous = new Set(view.visible ?? view.inventory.list);
+    if (previous.size === visible.length && visible.every(id => previous.has(id))) return;
+    if (view.awaitingRenewal) {
+      view.visible = visible.slice();
+      return;
+    }
+    void this.refresh(view.signal, visible);
+  }
+
   async refresh(signal: AbortSignal, visible?: string[]): Promise<void> {
     this.clear();
     const expected = this.scope(), inventory = this.data.device;
     if (!expected || !inventory?.list?.length || signal.aborted) return;
+    // Retain the foreground scope even when only one member is in the room so
+    // the later region snapshot can supply its counterpart.
+    const request = this.view = {
+      scope: expected, inventory, signal, visible: visible?.slice(), awaitingRenewal: !this.data.isAuthCommitted,
+    };
+    // Inventory updates and new room components can arrive during token storage.
+    // Keep only the latest visible list until the committed renewal notification.
+    if (request.awaitingRenewal) return;
     const view = new Set(visible ?? inventory.list);
     const cards = inventory.list.flatMap(id => {
       if (!view.has(id)) return [];
@@ -137,7 +159,6 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     const ble = candidates.filter(c => !c.cloudEnabled);
     const queue = candidates.length === 2 ? candidates.slice() : (cloud.length < ble.length ? cloud : ble);
     const scheduled = new Set(queue.map(c => c.id));
-    const request = this.view = { scope: expected, inventory, signal, visible, awaitingRenewal: false };
     const controller = this.pending = new AbortController();
     const cancel = () => controller.abort();
     signal.addEventListener('abort', cancel, { once: true });

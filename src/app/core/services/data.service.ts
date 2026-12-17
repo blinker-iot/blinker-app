@@ -88,6 +88,11 @@ export class DataService {
     return this._auth;
   }
 
+  /** A replacement session can be visible in memory while storage is still pending. */
+  get isAuthCommitted(): boolean {
+    return !!this._auth && this.committedAuth.has(this._auth);
+  }
+
   get sessionEpoch(): number {
     return this._sessionEpoch;
   }

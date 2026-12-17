@@ -4,7 +4,6 @@ import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../../environments/environment';
-import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
@@ -30,8 +29,8 @@ function response(id: string, extra = {}) {
 }
 function fixture() {
   const data = new DataService(), active = new BehaviorSubject(true);
-  (data as any)._auth = { uuid: 'owner', accessToken: 'test' };
-  bindAuthSessionScope(data.auth!, captureAuthSessionScope(), () => true);
+  vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+  data.auth = { uuid: 'owner', accessToken: 'test', refreshToken: 'fixture', tokenType: 'Bearer' };
   data.device = { dict: { [cloud]: card(cloud), [ble]: card(ble) }, list: ids.slice() };
   const get = vi.fn((url: string) => of(response(url.includes(cloud) ? cloud : ble)));
   const directory = new DeviceRegistrationDirectoryService({ get } as any, data, { active } as any);
