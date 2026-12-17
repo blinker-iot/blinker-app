@@ -109,11 +109,22 @@ export function installLabScreenGuard(doc: Document, win: Window,
     wake();
   };
   const visible = () => { if (doc.visibilityState === 'hidden') hide(); else wake(); };
-  const suspend = () => hide();
+  const suspend = () => {
+    // Focusing a sandboxed panel blurs the outer window while the document
+    // remains foreground. Frame input cannot bubble out to re-arm this timer.
+    if (doc.visibilityState === 'visible' && doc.activeElement?.tagName === 'IFRAME' && doc.hasFocus()) {
+      if (!active) wake();
+      return;
+    }
+    hide();
+  };
+  // show() focuses the guard itself, which can move focus out of an iframe.
+  // Only a subsequent user gesture should dismiss that surface.
+  const resume = () => { if (!active) wake(); };
   const events = ['pointerdown', 'pointermove', 'touchstart', 'touchmove', 'click', 'keydown', 'input', 'wheel'];
   for (const name of events) doc.addEventListener(name, activity, { capture: true, passive: false });
   doc.addEventListener('visibilitychange', visible);
-  win.addEventListener('resize', measure); win.addEventListener('focus', wake); win.addEventListener('blur', suspend);
+  win.addEventListener('resize', measure); win.addEventListener('focus', resume); win.addEventListener('blur', suspend);
   const motionPreference = () => {
     win.clearInterval(motion); motion = undefined;
     if (!disposed && doc.visibilityState !== 'hidden' && (badge.style.display !== 'none' || active)) animate();
@@ -127,7 +138,7 @@ export function installLabScreenGuard(doc: Document, win: Window,
       disposed = true; hide();
       for (const name of events) doc.removeEventListener(name, activity, true);
       doc.removeEventListener('visibilitychange', visible);
-      win.removeEventListener('resize', measure); win.removeEventListener('focus', wake); win.removeEventListener('blur', suspend);
+      win.removeEventListener('resize', measure); win.removeEventListener('focus', resume); win.removeEventListener('blur', suspend);
       reducedMotion?.removeListener(motionPreference);
       root.remove(); badge.remove();
       if (win.__BLINKER_LAB_SCREEN_GUARD__ === controller) delete win.__BLINKER_LAB_SCREEN_GUARD__;
