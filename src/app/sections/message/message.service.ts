@@ -1,5 +1,5 @@
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
-import { Injectable } from '@angular/core';
+import { Injectable, signal } from '@angular/core';
 import { filter, firstValueFrom, take, tap, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
@@ -31,8 +31,10 @@ export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
   get notificationPending(): boolean { return this.ntfyService.confirmationPending(); }
   get notificationPermissionRequired(): boolean { return this.ntfyService.notificationPermissionRequired(); }
-  private currentItems: MessageItem[] = [];
-  private currentSummary: UnreadSummary = this.emptySummary();
+  // Native push callbacks can run outside Angular. Notify the list and badge
+  // independently, including when the screen is idle and no tap follows.
+  private readonly currentItems = signal<MessageItem[]>([]);
+  private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
@@ -64,7 +66,7 @@ export class MessageService {
 
   get items(): readonly MessageItem[] {
     this.syncSession();
-    return this.currentItems;
+    return this.currentItems();
   }
 
   get sessionEpoch(): number { return this.dataService.sessionEpoch; }
@@ -81,7 +83,7 @@ export class MessageService {
 
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
-    return this.currentSummary;
+    return this.currentSummary();
   }
 
   get nextCursor(): string | null {
@@ -168,10 +170,10 @@ export class MessageService {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
 
       const page = this.responseData(pageResponse);
-      this.currentItems = this.dedupe([], page.items, normalizedFilters);
+      this.currentItems.set(this.dedupe([], page.items, normalizedFilters));
       this.currentNextCursor = page.nextCursor;
       if (summaryResponse && summaryRequestId === this.summaryRequestId) {
-        this.currentSummary = this.responseData(summaryResponse);
+        this.currentSummary.set(this.responseData(summaryResponse));
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
@@ -209,7 +211,7 @@ export class MessageService {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
 
       const page = this.responseData(response);
-      this.currentItems = this.dedupe(this.currentItems, page.items, this.currentFilters);
+      this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
       this.currentNextCursor = page.nextCursor;
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
@@ -284,14 +286,14 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       const result = this.responseData(response);
       this.recordChange(messageId, result.readAt);
-      const item = this.currentItems.find(value => value.id === messageId);
+      const item = this.currentItems().find(value => value.id === messageId);
       const wasUnread = item?.unread === true;
       if (item && this.currentFilters.unread === true) {
-        this.currentItems = this.currentItems.filter(value => value.id !== messageId);
+        this.currentItems.update(items => items.filter(value => value.id !== messageId));
       } else if (item) {
-        this.currentItems = this.currentItems.map(value => value.id === messageId
+        this.currentItems.update(items => items.map(value => value.id === messageId
           ? { ...value, readAt: result.readAt, unread: false }
-          : value);
+          : value));
       }
       if (wasUnread) this.decrementUnread(item.category);
       await this.bestEffortUnreadSummary();
@@ -379,8 +381,8 @@ export class MessageService {
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
-    this.currentItems = [];
-    this.currentSummary = this.emptySummary();
+    this.currentItems.set([]);
+    this.currentSummary.set(this.emptySummary());
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
     this.loaded = false;
@@ -432,7 +434,7 @@ export class MessageService {
       ));
       if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
       const summary = this.responseData(response);
-      this.currentSummary = summary;
+      this.currentSummary.set(summary);
       return summary;
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
@@ -536,27 +538,28 @@ export class MessageService {
   }
 
   private replaceLocalItem(item: MessageItem): void {
-    if (!this.currentItems.some(value => value.id === item.id)) return;
-    this.currentItems = this.currentItems.map(value => value.id === item.id ? item : value);
+    if (!this.currentItems().some(value => value.id === item.id)) return;
+    this.currentItems.update(items => items.map(value => value.id === item.id ? item : value));
   }
 
   private removeLocalItem(messageId: string): void {
     this.recordChange(messageId, null);
-    const item = this.currentItems.find(value => value.id === messageId);
-    this.currentItems = this.currentItems.filter(value => value.id !== messageId);
+    const item = this.currentItems().find(value => value.id === messageId);
+    this.currentItems.update(items => items.filter(value => value.id !== messageId));
     if (item?.unread) this.decrementUnread(item.category);
   }
 
   private decrementUnread(category: string): void {
-    const categories = { ...this.currentSummary.categories };
+    const summary = this.currentSummary();
+    const categories = { ...summary.categories };
     const categoryTotal = Math.max(0, (categories[category] || 0) - 1);
     if (categoryTotal === 0) delete categories[category];
     else categories[category] = categoryTotal;
-    this.currentSummary = {
-      ...this.currentSummary,
-      total: Math.max(0, this.currentSummary.total - 1),
+    this.currentSummary.set({
+      ...summary,
+      total: Math.max(0, summary.total - 1),
       categories,
-    };
+    });
   }
 
   private invalidateEarlierStateRequests(): void {

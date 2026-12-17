@@ -7,6 +7,7 @@ import {
   HttpTestingController,
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
+import { Component, NgZone } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { API, isGatewayUrl } from 'src/app/configs/api.config';
@@ -15,6 +16,11 @@ import { DataService } from 'src/app/core/services/data.service';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { MessageItem, MessagePage, UnreadSummary } from './message.model';
 import { MessageService } from './message.service';
+
+@Component({ template: '{{ inbox.items[0]?.title }}|{{ inbox.unreadTotal }}' })
+class InboxPreview {
+  inbox!: MessageService;
+}
 
 const originalDeployment = environment.deployment;
 beforeEach(() => { environment.deployment = localCapabilities; });
@@ -657,6 +663,28 @@ describe('MessageService', () => {
     );
     await settleAsync();
     expect(service.items.map(item => item.id)).toEqual(['message-3']);
+  });
+
+  it('renders the new row and badge after a native push without another tap or resume', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: 'old' });
+    await initialized;
+    const view = TestBed.createComponent(InboxPreview);
+    view.componentInstance.inbox = service;
+    view.autoDetectChanges();
+    expect(view.nativeElement.textContent).toBe('|0');
+
+    await TestBed.inject(NgZone).runOutsideAngular(async () => {
+      ntfyMessageIds.next('fresh');
+      await settleAsync();
+      flushFirstPage([message('fresh')], null, {
+        total: 1, categories: { device_sharing: 1 }, beforeCursor: 'new',
+      });
+      await settleAsync();
+    });
+    expect(service.unreadTotal).toBe(1);
+    await view.whenStable();
+    expect(view.nativeElement.textContent).toBe('title-fresh|1');
   });
 
   function flushFirstPage(
