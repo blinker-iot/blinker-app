@@ -232,6 +232,46 @@ describe('QA5 custom editor generation owner and cancellation production templat
     http.expectNone(API.INTERFACE_WORKFLOW);
   });
 
+  it.each([
+    [400, 'INVALID_SERVICE_REGION', '服务区域无效'],
+    [410, 'SERVICE_ACCOUNT_DELETED', '当前账号不可用'],
+    [403, 'AUTH_TOKEN_INVALID', '账号验证被拒绝'],
+    [429, 'AUTH_TOKEN_INVALID', '请求过于频繁'],
+    [408, 'AUTH_TOKEN_INVALID', '暂时无法验证账号'],
+    [425, 'AUTH_TOKEN_INVALID', '暂时无法验证账号'],
+  ] as const)('distinguishes gateway account checks from model access for HTTP %i %s', (status, errorCode, text) => {
+    const t = render(), preview = t.preview();
+    t.f.componentInstance.prompt = '保留输入';
+    t.generate().flush(JSON.stringify({ status, errorCode }), { status, statusText: 'Rejected' });
+    t.detect();
+    const notice = t.f.nativeElement.querySelector('[role="alert"]').textContent;
+    expect(notice).toContain(text);
+    expect(notice).toContain('本次生成尚未开始');
+    expect(notice).not.toMatch(/权限|额度|登录已失效|AUTH_TOKEN/);
+    expect(t.f.componentInstance.prompt).toBe('保留输入');
+    expect(t.preview()).toBe(preview);
+    http.expectNone(API.AUTH.REFRESH);
+    http.expectNone(API.INTERFACE_WORKFLOW);
+  });
+
+  it.each([
+    ['INTERFACE_AI_AUTH_EXPIRED', '登录已失效'],
+    ['INTERFACE_AI_UNAVAILABLE', '暂不可用'],
+    ['INTERFACE_AI_ACCESS_DENIED', '模型使用权限'],
+    ['INTERFACE_AI_RATE_LIMIT', '频繁'],
+  ])('keeps HTTP 502 %s out of the pre-generation retry path', (errorCode, text) => {
+    const t = render(), preview = t.preview();
+    t.generate().flush(JSON.stringify({ status: 502, errorCode }), { status: 502, statusText: 'Bad Gateway' });
+    t.detect();
+    const notice = t.f.nativeElement.querySelector('[role="alert"]').textContent;
+    expect(notice).toContain(text);
+    expect(notice).toContain('请勿重复生成');
+    expect(notice).not.toMatch(/尚未开始|请稍后再试/);
+    expect(t.preview()).toBe(preview);
+    http.expectNone(API.AUTH.REFRESH);
+    http.expectNone(API.INTERFACE_WORKFLOW);
+  });
+
   it('recovers an admission 401 once with the same request ID and stops on a stream error', async () => {
     const t = render(), first = t.generate(), id = first.request.headers.get('X-Request-ID');
     expect(id).toBeTruthy();

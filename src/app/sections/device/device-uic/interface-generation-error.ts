@@ -17,11 +17,25 @@ const unavailableMessage = 'AI 服务暂不可用，请稍后再试或联系服�
 export function interfaceGenerationErrorMessage(error: unknown): string {
   const failure = error as { code?: string; name?: string; httpStatus?: number; status?: number } | null;
   const code = failure?.name === 'TimeoutError' ? 'INTERFACE_AI_TIMEOUT' : failure?.code;
-  const usageWarning = error instanceof GenerationStreamError ? '本次生成可能已消耗额度，请勿重复生成。' : '';
-
   // Only HTTP responses from the gateway's identity check establish that
   // generation never started. A stream error could follow a billable call.
   const status = failure?.httpStatus ?? failure?.status;
+  // The Rust gateway also reports upstream model failures over HTTP 502,
+  // including auth failures deliberately kept out of the 401 retry path.
+  const usageWarning = error instanceof GenerationStreamError || status === 502
+    ? '本次生成可能已消耗额度，请勿重复生成。' : '';
+  if (status === 400 && code === 'INVALID_SERVICE_REGION') {
+    return '当前服务区域无效，本次生成尚未开始。请检查所选服务区域。';
+  }
+  if (status === 410 && code === 'SERVICE_ACCOUNT_DELETED') {
+    return '当前账号不可用，本次生成尚未开始。请确认登录账号。';
+  }
+  if (code === 'AUTH_TOKEN_INVALID') {
+    // The account endpoint uses this code for all upstream 4xx statuses.
+    if (status === 403) return '账号验证被拒绝，本次生成尚未开始。请检查当前账号和服务区域。';
+    if (status === 429) return '账号验证请求过于频繁，本次生成尚未开始。请稍后再试。';
+    if (status === 408 || status === 425) return '暂时无法验证账号，本次生成尚未开始。请稍后再试。';
+  }
   if (status === 504 && code === 'AILY_TIMEOUT') {
     return '账号验证超时，本次生成尚未开始。请稍后再试。';
   }
