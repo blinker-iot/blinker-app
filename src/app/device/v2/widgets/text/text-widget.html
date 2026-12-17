@@ -6,19 +6,25 @@
     <span class="hd-t">{{ title }}</span>
   }
 
-  <span class="hd-v tx-last">{{ last }}</span>
+  @if (invalidNumber) {
+    <span class="hd-v tx-last" role="status" [title]="entryHint">{{ entryHint }}</span>
+  } @else { <span class="hd-v tx-last">{{ last }}</span> }
 </div>
+@for (key of [inputKey]; track key) {
 <div class="tx-box" [class.multi]="multiline">
 
   @if (multiline) {
     <textarea class="tx-in" rows="2" [attr.maxlength]="limit" [attr.aria-label]="title" [placeholder]="options.placeholder ?? ''"
-      [value]="card.draft" [readOnly]="readOnly" [disabled]="card.disabled" (input)="draft($any($event.target).value)"
+      [value]="card.draft" [readOnly]="readOnly" [disabled]="blocked" (input)="draft($any($event.target).value)"
       (keydown.meta.enter)="send($event)" (keydown.control.enter)="send($event)"></textarea>
   } @else {
     <input class="tx-in" [type]="numeric ? 'number' : 'text'" [attr.maxlength]="limit" [attr.aria-label]="title"
       [attr.min]="numeric ? card.field.minimum : null" [attr.max]="numeric ? card.field.maximum : null"
-      [attr.step]="numeric ? card.field.step : null" [placeholder]="options.placeholder ?? ''" [value]="card.draft"
-      [readOnly]="readOnly" [disabled]="card.disabled" (input)="draft($any($event.target).value)" (keydown.enter)="send($event)" />
+      [attr.step]="numeric ? card.field.step ?? (card.field.valueType === 'integer' ? 1 : 'any') : null"
+      [attr.inputmode]="keyboard" [attr.enterkeyhint]="numeric ? 'send' : null"
+      [attr.aria-invalid]="invalidNumber ? 'true' : null" [attr.aria-description]="numeric ? entryHint : null"
+      [placeholder]="options.placeholder ?? (numeric ? entryHint : '')" [value]="card.draft"
+      [readOnly]="readOnly" [disabled]="blocked" (input)="draft($any($event.target).value)" (keydown.enter)="send($event)" />
   }
 
   <div class="tx-foot">
@@ -34,3 +40,4 @@
 
   </div>
 </div>
+}

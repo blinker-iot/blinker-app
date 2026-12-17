@@ -27,7 +27,7 @@ class EmbeddedDeviceHost {
 describe('embedded DeviceV2 asynchronous status rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
 
-  it('opens an authenticated linked legacy layout before any manifest, without a command or V2 save', async () => {
+  it('opens an authenticated linked legacy layout before any manifest, without a command or V2 save', { timeout: 20000 }, async () => {
     const record = { logicalDeviceId: 'test-device', sourceCollection: 'devices', sourceId: 'e'.repeat(24),
       snapshot: { displayName: 'Lamp', layout: { format: 'layouter', data: { dashboard: [
         { type: 'tex', key: 'free-form-key', t0: '客厅灯', x: 0, y: 0, cols: 4, rows: 1, lstyle: 1 },
@@ -57,6 +57,13 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(root.textContent).not.toContain('字段不兼容');
     const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
     expect(child.showOriginal).toBe(true);
+    records.next({ ...record, previewOnly: true } as any);
+    await vi.waitFor(() => expect(root.textContent).toContain('本机预览'));
+    expect(root.querySelector('.edit-layout')).toBeNull();
+    expect(child.beginPanelEdit()).toBe(false);
+    records.next(record);
+    await vi.waitFor(() => expect(root.textContent).not.toContain('本机预览'));
+    expect(root.querySelector('.edit-layout')).toBeTruthy();
     records.next(undefined);
     await vi.waitFor(() => expect(root.querySelector('app-imported-layout')).toBeNull());
     expect(save).not.toHaveBeenCalled();

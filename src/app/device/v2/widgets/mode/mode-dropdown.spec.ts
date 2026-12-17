@@ -72,6 +72,17 @@ describe('native dropdown mode presentation', () => {
     const t = create(model); if (kind === 'readOnly') { t.fixture.componentRef.setInput('readOnly', true); t.fixture.detectChanges(); }
     expect(t.select.disabled).toBe(true); t.choose('省电'); expect(t.act).not.toHaveBeenCalled();
   });
+  it.each(['offline', 'permission', 'event', 'action'] as const)('blocks user and synthetic selections for %s', reason => {
+    const model = card();
+    if (reason === 'offline') model.controlAvailable = false;
+    else if (reason === 'permission') model.field.writable = false;
+    else model.field.role = reason;
+    const t = create(model);
+    expect(t.select.disabled).toBe(true);
+    t.choose('调试');
+    t.fixture.componentInstance.pick('省电');
+    expect(t.act).not.toHaveBeenCalled();
+  });
   it('rejects stale/removed choices at the action boundary', () => {
     const t = create(); t.fixture.componentInstance.pick('removed'); expect(t.act).not.toHaveBeenCalled();
     t.fixture.componentRef.setInput('card', { ...card(), field: { ...card().field, choices: ['调试'] } }); t.fixture.detectChanges();
@@ -83,6 +94,7 @@ describe('native dropdown mode presentation', () => {
     fixture.componentRef.setInput('widget', model.widget); fixture.componentRef.setInput('field', model.field); fixture.detectChanges();
     expect(fixture.componentInstance.enumValues('style')).toContain('dropdown');
     expect(fixture.componentInstance.valueLabel('dropdown')).toBe('下拉菜单');
+    expect(fixture.nativeElement.querySelector('h2').textContent).toContain('下拉菜单');
     expect(fixture.componentInstance.specific).toEqual(['style']);
   });
 });

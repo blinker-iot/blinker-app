@@ -1,7 +1,7 @@
 import { Inject } from '@angular/core';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
-import { formatValue } from './widgets/widget-kit';
+import { formatValue, numericDraft } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
@@ -150,7 +150,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   beginPanelEdit(): boolean {
     if (this.showOriginal && this.originalEditor) {
-      if (!this.canEdit || this.device.config.canEditConsole === false) return false;
+      if (this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
       this.originalEditor.edit();
       return true;
     }
@@ -205,7 +205,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   onOriginalCommand(command: ImportedCommand): void {
     const { field, widget, value, scope } = command;
     const current = this.endpointsByKey.get(field.key);
-    if (!this.showOriginal || this.editingOriginal || this.legacyRecord?.snapshot.disabled || !this.canControl
+    if (!this.showOriginal || this.editingOriginal || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || !this.canControl
       || scope !== this.controlScope || current !== field || this.pending.has(field.key)
       || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
       || !acceptsOriginalCommand(widget, field, value)) return;
@@ -213,6 +213,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
+  refreshingOriginal = false;
+  async refreshOriginal(): Promise<void> {
+    if (this.refreshingOriginal || !this.legacyImports || this.snapshot.accessInvalidated || !this.host.authenticated) return;
+    this.refreshingOriginal = true;
+    try { await this.legacyImports.load(); }
+    catch { /* The inventory stream selects a read-only preview or removes the association. */ }
+    finally { this.refreshingOriginal = false; this.requestRender(); }
+  }
 
   accountState: DeviceUiConnectionState = 'idle';
 
@@ -438,8 +446,17 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     else if (action.kind === 'commit') void this.commit(field);
     else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope);
     else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value);
-    else if (action.kind === 'select' && typeof value === 'string') void this.send(field, value);
+    else if (action.kind === 'select' && typeof value === 'string') {
+      const current = this.endpointsByKey.get(field.key);
+      if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+        || current.valueType !== 'text' || field.valueType !== 'text' || !this.allowedEndpoint(current)
+        || !current.choices?.includes(value)) return;
+      void this.send(current, value);
+    }
     else if (action.kind === 'draft' && typeof value === 'string') {
+      const current = this.endpointsByKey.get(field.key);
+      if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+        || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
       this.drafts.set(field.key, value);
       this.setFieldError(field.key, '');
     }
@@ -600,22 +617,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   async commit(field: DeviceUiEndpoint): Promise<void> {
-    const raw = this.draft(field);
-    let value: string | number;
-
-    if (field.valueType === 'text') {
-      value = raw;
-    } else {
-      value = Number(raw);
-      if (raw.trim() === '' || !Number.isFinite(value)
-        || (field.valueType === 'integer' && !Number.isSafeInteger(value))) {
-        this.setFieldError(field.key, '请输入有效数值');
-
-        return;
-      }
+    const current = this.endpointsByKey.get(field.key);
+    if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+      || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
+    const raw = this.draft(current);
+    const value = current.valueType === 'text' ? raw : numericDraft(current, raw);
+    if (value === undefined) {
+      this.setFieldError(field.key, '请输入有效数值');
+      return;
     }
-
-    await this.send(field, value);
+    if (current.choices?.length && (typeof value !== 'string' || !current.choices.includes(value))) {
+      this.setFieldError(field.key, '请选择设备支持的选项');
+      return;
+    }
+    await this.send(current, value);
   }
 
   retry(): void {
@@ -753,6 +768,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         const next = session === this.host.sessionVersion ? record : undefined;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
           && next.sourceId === this.legacyRecord.sourceId && this.hasOriginal
+          && next.previewOnly === this.legacyRecord.previewOnly
           && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
           && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
         this.legacyRecord = next;

@@ -66,8 +66,14 @@
       }
     </div>
     }
+    @let emptyInventory = !deviceNum && !inventoryNotice;
     @if (showImports) {
-    <app-legacy-import-cards></app-legacy-import-cards>
+      <app-legacy-import-cards #imports></app-legacy-import-cards>
+      @if (emptyInventory && imports.empty()) {
+        <ng-container [ngTemplateOutlet]="emptyDevices" />
+      }
+    } @else if (emptyInventory) {
+      <ng-container [ngTemplateOutlet]="emptyDevices" />
     }
     @if (deviceNum > 0) {
     <div class="device-zone">
@@ -77,7 +83,8 @@
         [editing]="cardEditor.editing() && cardEditor.active()"
       ></deviceblock-zone>
     </div>
-    } @else if (!inventoryNotice) {
+    }
+    <ng-template #emptyDevices>
     <div class="empty-devices">
       <div class="empty-icon" aria-hidden="true"><i class="fa-light fa-house-signal"></i></div>
       <h2>{{ 'TAB_DEVICE.EMPTY_TITLE' | translate }}</h2>
@@ -87,7 +94,7 @@
         {{ 'HOME.ADD_DEVICE' | translate }}
       </button>
     </div>
-    }
+    </ng-template>
   </div>
 </ion-content>
 

@@ -1,0 +1,84 @@
+import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
+import { legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { readOriginalDocument } from '../../device/imported-layout/imported-document';
+
+const MAX_LENGTH = 256 * 1024;
+const MAX_RECORDS = 12;
+const visual = ['type', 'key', 'x', 'y', 'cols', 'rows', 'layerIndex', 'lstyle', 't0', 't1', 't2', 't3', 't4',
+  'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
+  'step', 'mode', 'inputMode', 'tex', 'text', 'icon', 'color', 'unit'] as const;
+
+export function previewKey(auth: { uuid?: string } | null, authority: string): string | undefined {
+  const scope = deviceV2AccountCacheScope({ auth }, authority);
+  return scope ? deviceV2AccountStoragePrefix('blinker:legacy-preview:1:', scope) : undefined;
+}
+
+export function sameSource(a: LegacySource, b: LegacySource): boolean {
+  return a.sourceCollection === b.sourceCollection && a.sourceId === b.sourceId;
+}
+
+// Never persist the raw import, command values, URLs, enrollment parameters,
+// account metadata or telemetry. Rebuild through the same allowlist on read.
+function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
+  const snapshot = record.snapshot;
+  const id = record.logicalDeviceId ?? null;
+  if ((id !== null && (typeof id !== 'string' || !id.length || id.length > 256))
+    || typeof snapshot?.displayName !== 'string') return undefined;
+  const doc = readOriginalDocument(snapshot.layout);
+  if (!doc) return undefined;
+  const dashboard = doc.dashboard.map(widget => {
+    const out: Record<string, string | number> = {};
+    for (const name of visual) {
+      const v = widget[name];
+      if (typeof v === 'number' && Number.isFinite(v)) out[name] = v;
+      else if (typeof v === 'string' && v.length <= 256 && !/(?:\w+:\/\/|^data:)/i.test(v)) out[name] = v;
+    }
+    return out;
+  });
+  return { ...legacySource(record), logicalDeviceId: id, previewOnly: true, snapshot: {
+    displayName: snapshot.displayName.slice(0, 160), disabled: true,
+    layout: { format: 'dashboard', data: { dashboard } },
+  } };
+}
+
+export function previews(key?: string): LegacyImportRecord[] {
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw || raw.length > MAX_LENGTH) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length > MAX_RECORDS) return [];
+    return parsed.map(project).filter((row): row is LegacyImportRecord => !!row);
+  } catch { return []; }
+}
+
+function write(key: string, items: LegacyImportRecord[]): void {
+  try {
+    while (items.length) {
+      const raw = JSON.stringify(items);
+      if (raw.length <= MAX_LENGTH) { localStorage.setItem(key, raw); return; }
+      items.pop();
+    }
+    localStorage.removeItem(key);
+  } catch {
+    // A failed replacement must not leave a previous binding as the fallback.
+    try { localStorage.removeItem(key); } catch { /* Storage unavailable. */ }
+  }
+}
+
+export function rememberPreview(key: string | undefined, source: LegacySource, detail?: LegacyImportRecord): void {
+  if (!key) return;
+  const items = previews(key).filter(row => !sameSource(row, source));
+  const item = detail && !detail.snapshot.disabled ? project(detail) : undefined;
+  if (item && JSON.stringify(item).length + 2 <= MAX_LENGTH) items.unshift(item);
+  write(key, items.slice(0, MAX_RECORDS));
+}
+
+export function keepListedPreviews(key: string | undefined, inventory: LegacyImportRecord[]): void {
+  if (!key) return;
+  const known = previews(key);
+  const kept = known.filter(row => inventory.some(entry => sameSource(row, entry)
+    && (row.logicalDeviceId ?? null) === (entry.logicalDeviceId ?? null) && !entry.snapshot.disabled
+    && !!entry.snapshot.layout && entry.snapshot.layout.format !== 'none'));
+  if (kept.length !== known.length) write(key, kept);
+}

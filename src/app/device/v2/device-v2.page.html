@@ -43,14 +43,14 @@
           {{ refreshingPanel ? '连接中' : '重新连接' }}
         </button>
       </section>
-    } @else if (error && (layout || customPanel) && !snapshot.accessInvalidated) {
+    } @else if (error && !showOriginal && (layout || customPanel) && !snapshot.accessInvalidated) {
       <section class="notice error" role="alert">
         <span>{{ error }}</span>
         <ion-button size="small" fill="clear" (click)="retry()">重试</ion-button>
       </section>
     }
 
-    @if (telemetryError && telemetryError !== error && !showingSavedPanel && !snapshot.accessInvalidated && (layout || customPanel)) {
+    @if (telemetryError && !showOriginal && telemetryError !== error && !showingSavedPanel && !snapshot.accessInvalidated && (layout || customPanel)) {
       <section class="notice" role="status">
         <span>{{ telemetryError }}</span>
       </section>
@@ -69,6 +69,14 @@
       </section>
     }
 
+    @if (showOriginal && legacyRecord?.previewOnly) {
+      <section class="notice connection-note" role="status">
+        <span>旧界面尚未同步，当前仅显示本机预览。</span>
+        <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal">
+          {{ refreshingOriginal ? '读取中' : '重新读取' }}
+        </button>
+      </section>
+    }
     @if (layoutStale && !customMode && !showOriginal) {
       <section class="notice">
         <span>{{ layoutStaleText }}</span>
@@ -89,8 +97,9 @@
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
     } @else if (showOriginal && legacyRecord) {
-      <app-imported-layout [record]="legacyRecord" [endpoints]="snapshot.endpoints"
-        [editable]="canEdit && device.config.canEditConsole !== false" [controlEnabled]="canControl"
+      <app-imported-layout [record]="legacyRecord" [endpoints]="legacyRecord.previewOnly ? [] : snapshot.endpoints"
+        [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
+        [controlEnabled]="!legacyRecord.previewOnly && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
         [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event" />
     } @else if (customPanel) {

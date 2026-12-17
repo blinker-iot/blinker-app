@@ -8,7 +8,7 @@
       } @else {
         <strong>旧版界面</strong>
         @if (customized) { <span class="muted">本机布局</span> }
-        @if (editable) {
+        @if (editable && !record.previewOnly) {
           <button class="edit-layout" aria-label="编辑旧版布局" (click)="edit()">
             <i class="fa-light fa-pen-to-square" aria-hidden="true"></i> 编辑
           </button>
@@ -116,7 +116,8 @@
         <button class="restore" (click)="restore()">恢复导入时布局</button>
       } @else {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
-        @if (!record.logicalDeviceId) { <p class="hint">可直接编辑界面，接入设备后再使用控制功能。</p> }
+        @if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }
+        @else if (!record.logicalDeviceId) { <p class="hint">可直接编辑界面，接入设备后再使用控制功能。</p> }
         @else if (!controlEnabled) { <p class="hint">当前仅预览旧界面。</p> }
         @else if (hasUnlinked()) { <p class="hint">未关联的组件仍保留原样。编辑组件时可选择设备功能。</p> }
       }

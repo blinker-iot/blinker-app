@@ -8,8 +8,10 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
+import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { UserService } from '../../../core/services/user.service';
 import { DeviceCardEditor } from '../../device-card-editor.service';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
@@ -45,8 +47,9 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
   let values: Map<string, string>;
   let storage: { getItem: ReturnType<typeof vi.fn>; setItem: ReturnType<typeof vi.fn> };
   let alerts: { create: ReturnType<typeof vi.fn> };
+  let oldDevices: { records: BehaviorSubject<LegacyImportRecord[]>; load: ReturnType<typeof vi.fn> };
   let data: {
-    auth: { uuid: string } | null;
+    auth: { uuid: string; accessToken?: string } | null;
     sessionEpoch: number;
     device: { list: string[]; dict: Record<string, { name: string; config: { card: { layout: string } } }> };
     room: { list: string[]; dict: Record<string, string[]> };
@@ -60,6 +63,7 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
   };
 
   beforeEach(async () => {
+    oldDevices = { records: new BehaviorSubject<LegacyImportRecord[]>([]), load: vi.fn(async () => []) };
     values = new Map();
     storage = {
       getItem: vi.fn((key: string) => values.get(key) ?? null),
@@ -84,6 +88,7 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     await TestBed.configureTestingModule({ imports: [TabDeviceComponent], providers: [
       provideRouter([{ path: 'home/device', component: RouteStub }]), provideIonicAngular({ animated: false }),
       { provide: DataService, useValue: data }, { provide: AlertController, useValue: alerts },
+      { provide: LegacyImportService, useValue: oldDevices },
       { provide: UserService, useValue: { getAllInfo: vi.fn(async () => true) } },
       { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
       { provide: DeviceUiPort, useValue: {
@@ -175,6 +180,106 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     data.deviceLoadError.next(null);
     await settled();
     expect(root.querySelector('.inventory-notice')).toBeNull();
+    expect(root.querySelector('.empty-devices')).toBeTruthy();
+  });
+
+  const migrated: LegacyImportRecord = {
+    sourceCollection: 'devices', sourceId: '000000000000000000000001',
+    snapshot: { displayName: '台灯', layout: { format: 'layouter' }, issues: [] },
+  };
+
+  function openImports(): HTMLElement {
+    data.auth = { uuid: 'card-editor-account', accessToken: 'fixture' };
+    data.device.list = [];
+    data.ownedDeviceCount = 0;
+    data.authDataChanged.next();
+    data.deviceDataLoader.next(true);
+    fixture.detectChanges();
+    return fixture.nativeElement;
+  }
+
+  it('retries the first import failure once and links summaries without guessing layout availability', async () => {
+    oldDevices.load.mockRejectedValueOnce({ httpStatus: 503, message: 'RAW_FAILURE' }).mockImplementationOnce(async () => {
+      oldDevices.records.next([migrated, {
+        ...migrated, sourceId: '000000000000000000000002',
+        snapshot: { displayName: '夜灯', issues: [{ path: 'layout.extra', code: 'UNKNOWN_FIELDS_OMITTED' }] },
+      }]);
+      return oldDevices.records.value;
+    });
+    const root = openImports();
+    await settled();
+    const notice = root.querySelector('.import-notice')!;
+    expect(notice.textContent).toContain('暂时无法更新旧设备资料');
+    expect(notice.textContent).not.toMatch(/503|RAW_FAILURE/);
+    expect(root.querySelector('.empty-devices')).toBeNull();
+    const retry = notice.querySelector('button')!;
+    retry.click();
+    retry.click();
+    await settled();
+    expect(oldDevices.load).toHaveBeenCalledTimes(2);
+    expect(root.querySelector('.import-notice, .empty-devices')).toBeNull();
+    const cards = root.querySelectorAll('a.source');
+    expect(cards).toHaveLength(2);
+    expect(cards[0].getAttribute('href')).toContain('/legacy-device-migration/devices/' + migrated.sourceId);
+    expect(cards[0].textContent).toContain('已同步，待接入');
+    expect(cards[0].textContent).toContain('打开设备资料');
+    expect(cards[0].textContent).not.toMatch(/布局|损坏|预览/);
+    expect(cards[1].textContent).toContain('打开设备资料和同步说明');
+    expect(cards[1].textContent).not.toMatch(/需核对|UNKNOWN_FIELDS_OMITTED/);
+  });
+
+  it('shows the ordinary empty state for a gateway without the import endpoint', async () => {
+    oldDevices.load.mockRejectedValueOnce({ status: 404 });
+    const root = openImports();
+    await settled();
+    expect(oldDevices.load).toHaveBeenCalledOnce();
+    expect(root.querySelector('.import-notice, a.source')).toBeNull();
+    expect(root.querySelectorAll('.empty-devices')).toHaveLength(1);
+  });
+
+  it('keeps a local preview reachable on a cold offline start and removes it on a confirmed empty result', async () => {
+    oldDevices.load.mockImplementationOnce(async () => {
+      oldDevices.records.next([{ ...migrated, logicalDeviceId: 'device-a', previewOnly: true }]);
+      throw { status: 0 };
+    }).mockImplementationOnce(async () => {
+      oldDevices.records.next([]);
+      return [];
+    });
+    const root = openImports();
+    await settled();
+    const preview = root.querySelector('a.source')!;
+    expect(preview.textContent).toContain('打开本机预览');
+    expect(preview.textContent).not.toContain('待接入');
+    expect(preview.getAttribute('href')).toContain(migrated.sourceId);
+    expect(root.querySelector('.empty-devices')).toBeNull();
+    data.device.list = ['device-a'];
+    data.deviceDataLoader.next(true);
+    await settled();
+    expect(root.querySelector('deviceblock-zone')).toBeTruthy();
+    expect(root.querySelector('a.source')).toBeNull();
+    data.device.list = [];
+    data.deviceDataLoader.next(true);
+    await settled();
+    expect(root.querySelector('a.source')).toBeTruthy();
+    await click('重试', '.import-notice button');
+    expect(root.querySelector('.import-notice, a.source')).toBeNull();
+    expect(root.querySelector('.empty-devices')).toBeTruthy();
+    expect(TestBed.inject(DeviceUiPort).sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('does not replace an empty result with a late access failure from the previous account', async () => {
+    let rejectOld!: (reason: unknown) => void;
+    oldDevices.load.mockImplementationOnce(() => new Promise((_, reject) => { rejectOld = reject; }));
+    const root = openImports();
+    expect(root.querySelector('.import-notice')?.textContent).toContain('正在读取');
+    expect(root.querySelector('.empty-devices')).toBeNull();
+    data.sessionEpoch++;
+    data.auth = { uuid: 'other-account', accessToken: 'fixture-other' };
+    data.authDataChanged.next();
+    rejectOld({ httpStatus: 403 });
+    await settled();
+    expect(oldDevices.load).toHaveBeenCalledTimes(2);
+    expect(root.querySelector('.import-notice')).toBeNull();
     expect(root.querySelector('.empty-devices')).toBeTruthy();
   });
 

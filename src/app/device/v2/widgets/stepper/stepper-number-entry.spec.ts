@@ -50,6 +50,14 @@ describe('stepper native numeric entry', () => {
     expect(t.input.value).toBe('63'); expect(t.component.numberEditing).toBe(false);
   });
 
+  it('retires an open number input if the live manifest revokes write access', () => {
+    const t = create(); t.focus(); t.type('60');
+    t.update({ ...t.model, field: { ...t.model.field, writable: false } });
+    expect(t.input.disabled).toBe(true);
+    t.key('Enter'); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
   it('applies a valid property edit on blur once', () => {
     const t = create(); t.focus(); t.type('52'); t.blur(); t.blur();
     expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 52 });

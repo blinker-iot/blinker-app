@@ -93,6 +93,37 @@ describe('inline panel editor borrowed-session boundary', () => {
       dismiss: (role: string) => { dismissal = role; } };
   }
 
+  it('offers a single named numeric keyboard distinct from the stepper, including unbounded numeric fields', () => {
+    const f = setup();
+    const field = f.snapshot.endpoints[1];
+    field.writable = true;
+    f.page.openLibrary(); f.page.fieldKey = field.key;
+    const entries = f.page.catalogue.filter(entry => entry.preset.type === 'input');
+    expect(entries.map(entry => entry.label)).toEqual(['数值键盘输入']);
+    expect(entries[0].card.widget.title).toBe('数值键盘输入');
+    expect(f.page.catalogue.some(entry => entry.preset.variant === 'stepper')).toBe(false);
+    f.page.add(entries[0].id);
+    expect(f.page.document!.widgets.some(widget => widget.type === 'input' && widget.endpointKey === field.key
+      && widget.variant === 'text' && widget.title === field.key)).toBe(true);
+    f.noPersistence(); f.noOwnedConnection();
+  });
+
+  it('adds the standalone enum dropdown only to a compatible writable field', () => {
+    const f = setup();
+    const field = { ...f.snapshot.endpoints[1], id: 3, key: 'mode', valueType: 'text' as const,
+      value: '自动', choices: ['自动', '手动'] };
+    f.snapshot.endpoints.push(field);
+    f.page.openLibrary(); f.page.fieldKey = field.key;
+    expect(f.page.catalogue.some(entry => entry.id === 'mode-dropdown')).toBe(false);
+    field.writable = true;
+    expect(f.page.catalogue.find(entry => entry.id === 'mode-dropdown')?.label).toBe('下拉菜单');
+    expect(f.page.catalogue.some(entry => entry.preset.type === 'input')).toBe(false);
+    f.page.add('mode-dropdown');
+    expect(f.page.document!.widgets.some(widget => widget.type === 'select' && widget.endpointKey === field.key
+      && widget.options?.style === 'dropdown' && widget.title === field.key)).toBe(true);
+    f.noPersistence(); f.noOwnedConnection();
+  });
+
   it('deep-clones the host seed once without loading, opening a connection or changing saved coordinates', () => {
     const f = setup();
     expect(f.page.embedded).toBe(true); expect(f.page.mode).toBe('layout');

@@ -2,7 +2,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { GatewayHttpError } from '../../core/model/response.model';
 import { CommonModule } from '@angular/common';
 import { environment } from 'src/environments/environment';
-import { ChangeDetectionStrategy, Component, OnDestroy } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
@@ -27,8 +27,8 @@ const ISSUE_LABELS: Record<string, string> = {
   PARAMETER_REFERENCE_MISSING: '参数备份缺少可靠关联',
   PARAMETER_REFERENCE_INVALID: '参数备份引用无效',
   CONFIG_REFERENCE_INVALID: '设备配置关联需核对，暂缓接入',
-  UNKNOWN_FIELDS_OMITTED: '存在未识别字段，未复制这些字段',
-  UNSAFE_OR_INVALID_FIELD: '字段不符合安全格式，未复制',
+  UNKNOWN_FIELDS_OMITTED: '部分旧版设置未复制，其他内容已保留',
+  UNSAFE_OR_INVALID_FIELD: '这项设置未复制，请核对原设备中的内容',
   UNSUPPORTED_LAYOUT_FORMAT: '此布局格式尚待适配',
   UNSUPPORTED_LAYOUT_VERSION: '此布局版本尚待适配',
   UNSUPPORTED_WIDGET: '此控件尚待适配',
@@ -64,6 +64,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   readonly canUse = canUseLegacySource;
   private generation = 0;
   private observedEpoch: number;
+  private observedAccount?: string;
   private readonly authSubscription: Subscription;
 
   constructor(
@@ -72,14 +73,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     private readonly route: ActivatedRoute,
     private readonly nav: NavController,
     private readonly router: Router,
+    private readonly changeDetector?: ChangeDetectorRef,
   ) {
     this.observedEpoch = data.sessionEpoch;
+    this.observedAccount = data.auth?.uuid;
     this.authSubscription = data.authDataChanged.subscribe(() => {
-      if (!data.auth || data.sessionEpoch !== this.observedEpoch) {
+      if (!data.auth || data.sessionEpoch !== this.observedEpoch ||
+        (this.observedAccount && data.auth.uuid !== this.observedAccount)) {
         this.reset();
         void this.nav.navigateRoot(data.auth ? '/home/device' : '/login');
       }
       this.observedEpoch = data.sessionEpoch;
+      this.observedAccount = data.auth?.uuid;
     });
   }
 
@@ -99,17 +104,25 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async refresh(): Promise<void> {
-    const generation = this.generation;
+    const generation = ++this.generation;
+    this.selected = undefined;
+    this.busy = true;
+    this.changeDetector?.markForCheck();
     try {
       this.error = '';
       const source = legacySource({
         sourceCollection: this.route.snapshot.paramMap.get('collection'),
         sourceId: this.route.snapshot.paramMap.get('sourceId'),
       });
-      const record = await this.imports.detail(source);
+      const record = await this.imports.detail(source, true);
       if (generation === this.generation) this.selected = record;
     } catch (error) {
       if (generation === this.generation) this.error = this.message(error);
+    } finally {
+      if (generation === this.generation) {
+        this.busy = false;
+        this.changeDetector?.markForCheck();
+      }
     }
   }
 
@@ -159,12 +172,25 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
         }
         results.push(...response.results);
         this.syncResult = { ...response, results };
+        this.changeDetector?.markForCheck();
         this.preview.expiresAt = response.expiresAt;
         offset = response.nextOffset;
       } while (offset !== null);
       // A finished batch can still contain saved records that need review.
       this.preview = undefined;
       this.phone = '';
+      // The batch contains summaries only. With one source, open the saved
+      // detail directly. Keep the receipt on the stack, including any notes.
+      const saved = results.length === 1 && !results[0].code ? results[0].record : undefined;
+      if (saved?.snapshot?.layout && ['layouter', 'dashboard', 'elements'].includes(saved.snapshot.layout.format)
+        && this.syncResult?.summary.saved === 1 && this.syncResult.summary.failed === 0) {
+        this.busy = false;
+        try {
+          await this.nav.navigateForward(legacyImportPath(legacySource(saved)));
+        } catch {
+          // The receipt and its manual entry point remain usable if navigation fails.
+        }
+      }
     } catch (error) {
       if (generation === this.generation) {
         this.error = this.message(error);
@@ -172,7 +198,10 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       }
     } finally {
       input.password = '';
-      if (generation === this.generation) this.busy = false;
+      if (generation === this.generation) {
+        this.busy = false;
+        this.changeDetector?.markForCheck();
+      }
     }
   }
 
@@ -188,15 +217,25 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   issueText(issue: LegacyImportIssue): string {
+    if (!issue || typeof issue.code !== 'string') return '这项资料没有同步完整，请重新核对。';
     const reason = Object.prototype.hasOwnProperty.call(ISSUE_LABELS, issue.code)
       ? ISSUE_LABELS[issue.code] : '请核对原设备资料';
-    return (issue.path ? issue.path + '：' : '') + reason;
+    const path = typeof issue.path === 'string' ? issue.path : '';
+    const component = /^(?:layout\.)?(?:dashboard|elements)(?:\.|\[)(\d{1,4})(?:\]|\.|$)/.exec(path);
+    if (component) return `第 ${Number(component[1]) + 1} 个组件 · ${reason}`;
+    if (path === 'config.customName') return '未复制自定义名称，暂用原设备名称。';
+    if (path === 'device.deviceName') return '请核对旧设备标识。';
+    if (path === 'device.deviceType') return '请核对旧设备类型。';
+    if (path === 'config.disabled') return '请核对原设备的启用状态。';
+    if (path.startsWith('layout')) return '原界面 · ' + reason;
+    if (path.startsWith('parameters.')) return '设备参数 · ' + reason;
+    return reason;
   }
 
   // An omitted display option does not prevent enrolling the device. Use
   // the same gate as the actual buttons, including existing BLE receipts.
   needsCheck(record: LegacyImportRecord): boolean {
-    return !record.snapshot.disabled && !this.canUse(record, record.logicalDeviceId?.startsWith('ble_') ? 'ble' : 'key');
+    return !record.previewOnly && !record.snapshot.disabled && !this.canUse(record, record.logicalDeviceId?.startsWith('ble_') ? 'ble' : 'key');
   }
 
   reviewText(record: LegacyImportRecord): string {

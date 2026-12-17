@@ -37,7 +37,10 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   get command(): boolean { return this.card.field.role === 'action'; }
 
   get inputBlocked(): boolean {
-    return this.card.disabled || this.readOnly || this.card.controlAvailable === false;
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || (field.role !== 'property' && field.role !== 'action')
+      || (field.valueType !== 'integer' && field.valueType !== 'number');
   }
 
   override ngOnChanges(): void {
@@ -50,7 +53,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     // A pending command can briefly disable the card. Keep its feedback,
     // but stop active gestures and discard input when control is revoked.
     if (rebound || this.inputBlocked) this.cancelNumber();
-    if (rebound || this.readOnly || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
+    if (rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
       this.resetInput();
       clearTimeout(this.sentTimer);
       this.sentTimer = undefined;

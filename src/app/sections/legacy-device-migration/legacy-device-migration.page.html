@@ -1,6 +1,6 @@
 <ion-header>
   <ion-toolbar>
-    @if (!busy) {
+    @if (!busy || detail) {
       <ion-buttons slot="start"><ion-back-button defaultHref="/home/profile" text=""></ion-back-button></ion-buttons>
     }
     <ion-title>原点灯设备迁入</ion-title>
@@ -10,8 +10,15 @@
   <main [class.wizard]="!detail">
     @if (detail) {
       @if (error) { <p class="notice" role="alert">{{ error }}</p> }
-      @if (selected; as record) {
+      @if (busy) {
+        <p role="status">正在读取旧设备资料…</p>
+      } @else if (selected; as record) {
         <h1>{{ record.snapshot.displayName || record.snapshot.deviceName }}</h1>
+        @if (record.previewOnly) {
+          <p role="status">暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。</p>
+          <button type="button" (click)="refresh()">重新读取资料</button>
+          <app-imported-layout [record]="record" [editable]="false" />
+        } @else {
         <p>资料已同步 · {{ record.logicalDeviceId ? '已注册，接入状态请查看设备' : '待接入' }}</p>
         @if (record.snapshot.layout && record.snapshot.layout.format !== 'none') {
           <app-imported-layout [record]="record" />
@@ -69,6 +76,7 @@
         </section>
         }
         <a routerLink="/legacy-device-migration" info="reverify">重新验证并补齐资料</a>
+        }
       } @else { <button type="button" (click)="refresh()">重新读取资料</button> }
     } @else {
       <ol class="steps" aria-label="迁入步骤">
@@ -132,7 +140,7 @@
         @if (sync.summary.saved) {
           <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
           <h1>已保存 <strong>{{ sync.summary.saved }}</strong> 台设备资料</h1>
-          <p>请逐台完成设备接入。</p>
+          <p>先查看原来的界面，需要控制时再接入设备。</p>
         } @else {
           <h1>未能保存设备资料</h1>
         }
@@ -152,18 +160,18 @@
           <button type="button" class="link" (click)="reset()">重新验证并同步</button>
         }
         @if (sync.summary.saved) {
-          <h2>接入前准备</h2>
+          <h2>查看旧界面</h2>
           <div class="tips">
             <i class="fa-light fa-microchip" aria-hidden="true"></i>
             <p>选择设备即可查看和编辑已迁入的旧界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
           </div>
-          <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备接入</button>
+          <button class="primary" type="button" (click)="sheet = '选择设备接入'">查看设备和旧界面</button>
         }
         <ion-modal [isOpen]="!!sheet" (didDismiss)="sheet = undefined" [attr.aria-label]="sheet">
           <ng-template>
             <div class="sheet">
               <header>
-                <h2>{{ sheet }}</h2>
+                <h2>{{ sheet === '选择设备接入' ? '选择设备' : sheet }}</h2>
                 <button class="icon" type="button" aria-label="关闭" (click)="sheet = undefined">
                   <i class="fa-light fa-xmark" aria-hidden="true"></i>
                 </button>

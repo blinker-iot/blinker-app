@@ -78,6 +78,25 @@ export function numeric(value: DeviceUiValue | undefined): number | undefined {
   return undefined;
 }
 
+// A keyboard value is explicit. Unlike a drag, do not silently round it to a
+// neighbouring step, coerce an empty string to zero, or submit numeric hex.
+export function numericDraft(field: DeviceUiEndpoint, raw: string): number | undefined {
+  if ((field.valueType !== 'integer' && field.valueType !== 'number')
+    || !/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) return;
+  const value = Number(raw);
+  const { minimum, maximum, step } = field;
+  if (!Number.isFinite(value) || (field.valueType === 'integer' && !Number.isSafeInteger(value))
+    || (minimum != null && (!Number.isFinite(minimum) || value < minimum))
+    || (maximum != null && (!Number.isFinite(maximum) || value > maximum))) return;
+  if (step != null) {
+    if (!Number.isFinite(step) || step <= 0) return;
+    const position = (value - (minimum ?? 0)) / step;
+    const tolerance = Math.min(1e-7, Number.EPSILON * Math.max(1, Math.abs(position)) * 8);
+    if (!Number.isFinite(position) || Math.abs(position - Math.round(position)) > tolerance) return;
+  }
+  return value;
+}
+
 export function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }

@@ -160,7 +160,7 @@
           <div class="preset cell" [class.full]="entry.preset.width === 8" [class.wide]="entry.preset.width >= 4"
             style="--col: auto; --row: auto" [style.--span]="entry.preset.width" [style.--rows]="entry.preset.height">
             <div class="preset-preview"><app-page-widget [card]="entry.card" /></div>
-            <button class="preset-pick" type="button" [attr.aria-label]="'添加' + variantLabels[entry.preset.variant]" [disabled]="!editingAllowed" (click)="add(entry.id)"></button>
+            <button class="preset-pick" type="button" [attr.aria-label]="'添加' + entry.label" [title]="entry.label" [disabled]="!editingAllowed" (click)="add(entry.id)"></button>
           </div>
         } @empty { <p class="catalogue-empty">当前字段没有适用的部件，请选择其他字段。</p> }
 

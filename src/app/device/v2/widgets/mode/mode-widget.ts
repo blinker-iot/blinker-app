@@ -20,7 +20,11 @@ export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterV
   dropdownKeys: { id: string }[] = [];
   private wasBlocked = false;
   private generation = 0;
-  get inputBlocked(): boolean { return this.card.disabled || this.readOnly || this.card.controlAvailable === false; }
+  get inputBlocked(): boolean {
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || field.role !== 'property' || field.valueType !== 'text' || !field.choices?.length;
+  }
 
   ngOnChanges(): void {
     // Retire the native picker when the device changes or access returns.

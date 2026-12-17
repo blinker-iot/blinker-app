@@ -1,22 +1,44 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
-import { BehaviorSubject, catchError, firstValueFrom, from, map, of, switchMap } from 'rxjs';
+import { BehaviorSubject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource, legacySource, canUseLegacySource } from '../model/legacy-import.model';
 import { DataService } from './data.service';
+import { GatewayHttpError } from '../model/response.model';
+import { keepListedPreviews, previewKey, previews, rememberPreview, sameSource } from './legacy-layout-preview';
+
+function interrupted(error: unknown): boolean {
+  const status = error instanceof HttpErrorResponse ? error.status
+    : error instanceof GatewayHttpError ? error.httpStatus : undefined;
+  return status !== undefined && [0, 408, 502, 503, 504].includes(status);
+}
 
 @Injectable({ providedIn: 'root' })
 export class LegacyImportService {
   readonly records = new BehaviorSubject<LegacyImportRecord[]>([]);
   private loadedEpoch?: number;
-  private loadTask?: { epoch: number; promise: Promise<LegacyImportRecord[]> };
+  private inventoryRevision = 0;
+  private readonly reading = new Map<string, symbol>();
+  private readonly displays = new Map<string, { inventory: LegacyImportRecord[]; task: Promise<LegacyImportRecord> }>();
+  private get cacheKey() { return previewKey(this.data.auth, API.ACCOUNT.LEGACY_IMPORTS); }
+  private loadTask?: { epoch: number; cache?: string; promise: Promise<LegacyImportRecord[]> };
 
   constructor(private readonly http: HttpClient, private readonly data: DataService) {
     let epoch = data.sessionEpoch;
+    let cache = this.cacheKey;
     data.authDataChanged.subscribe(() => {
-      if (!data.auth || data.sessionEpoch !== epoch) this.records.next([]);
+      if (!data.auth || data.sessionEpoch !== epoch || cache !== this.cacheKey) {
+        if (!data.auth || cache !== this.cacheKey) keepListedPreviews(cache, []);
+        this.inventoryRevision++;
+        this.loadedEpoch = undefined;
+        this.loadTask = undefined;
+        this.reading.clear();
+        this.displays.clear();
+        this.records.next([]);
+      }
       epoch = data.sessionEpoch;
+      cache = this.cacheKey;
     });
   }
 
@@ -24,33 +46,116 @@ export class LegacyImportService {
     return this.post('/preview', input);
   }
 
-  sync(authorization: string, offset: number): Promise<LegacyImportSync> {
-    return this.post('/sync', { authorization, offset });
+  async sync(authorization: string, offset: number): Promise<LegacyImportSync> {
+    const epoch = this.data.sessionEpoch, cache = this.cacheKey;
+    const result = await this.post<LegacyImportSync>('/sync', { authorization, offset });
+    this.assertSession(epoch, cache);
+    if (Array.isArray(result?.results) && result.results.some(item => item?.record)) {
+      // A completed import can link a device without revisiting the home tab.
+      // Retire any inventory GET started before the write, including empty lists.
+      this.loadTask = undefined;
+      this.loadedEpoch = undefined;
+      this.inventoryRevision++;
+      const bySource = new Map(this.records.value.map(row => [row.sourceCollection + '/' + row.sourceId, row]));
+      for (const item of result.results) {
+        if (!item?.record || item.code) continue;
+        const row = this.record(item.record);
+        bySource.set(row.sourceCollection + '/' + row.sourceId, row);
+      }
+      const rows = [...bySource.values()];
+      keepListedPreviews(cache, rows);
+      this.records.next(rows);
+    }
+    return result;
   }
 
   load(): Promise<LegacyImportRecord[]> {
     const epoch = this.data.sessionEpoch;
-    if (this.loadTask?.epoch === epoch) return this.loadTask.promise;
-    const promise = this.loadPages(epoch).finally(() => {
+    const cache = this.cacheKey;
+    if (this.loadTask?.epoch === epoch && this.loadTask.cache === cache) return this.loadTask.promise;
+    const revision = this.inventoryRevision;
+    const promise = this.loadPages(epoch, cache, revision).catch(error => {
+      if (revision !== this.inventoryRevision && this.data.sessionEpoch === epoch && cache === this.cacheKey) return this.records.value;
+      if (this.data.auth?.accessToken && this.data.sessionEpoch === epoch && cache === this.cacheKey) {
+        this.loadedEpoch = undefined;
+        if (interrupted(error)) {
+          // Only summaries belong on the home page. A cached row cannot grant
+          // permission to issue commands, even after a cold start.
+          const rows = previews(cache).map(row => ({ ...row, snapshot: { ...row.snapshot,
+            layout: { format: 'dashboard' } } }));
+          // A temporary list failure cannot invalidate an in-flight detail
+          // read. Also keep previously known unlinked names for manual retry.
+          const known = this.records.value.filter(row => !row.logicalDeviceId && !row.previewOnly
+            && !rows.some(cached => sameSource(row, cached)));
+          this.records.next([...rows, ...known]);
+        } else {
+          this.inventoryRevision++;
+          keepListedPreviews(cache, []);
+          this.records.next([]);
+        }
+      }
+      throw error;
+    }).finally(() => {
       if (this.loadTask?.promise === promise) this.loadTask = undefined;
     });
-    this.loadTask = { epoch, promise };
+    this.loadTask = { epoch, cache, promise };
     return promise;
   }
 
-  async detail(source: LegacySource): Promise<LegacyImportRecord> {
+  async detail(source: LegacySource, displayOnlyFallback = false): Promise<LegacyImportRecord> {
+    if (!displayOnlyFallback) return this.readDetail(source, false);
+    // The detail route and its cached device page can be live together.
+    // Coalesce display reads only. Enrollment always performs a fresh GET.
+    const key = legacySource(source);
+    const id = JSON.stringify([this.data.sessionEpoch, this.cacheKey, key.sourceCollection, key.sourceId]);
+    const pending = this.displays.get(id);
+    // A source can be removed and reintroduced in the same session, with
+    // identical IDs. The new inventory must not join the retired request.
+    const inventory = this.records.value;
+    if (pending?.inventory === inventory) return pending.task;
+    const task = this.readDetail(key, true);
+    this.displays.set(id, { inventory, task });
+    try { return await task; }
+    finally { if (this.displays.get(id)?.task === task) this.displays.delete(id); }
+  }
+
+  private async readDetail(source: LegacySource, displayOnlyFallback: boolean): Promise<LegacyImportRecord> {
     const key = legacySource(source);
     const epoch = this.data.sessionEpoch;
-    this.assertSession(epoch);
-    const response = await firstValueFrom(this.http.get<{ status: number; data: LegacyImportRecord }>(
-      `${API.ACCOUNT.LEGACY_IMPORTS}/${key.sourceCollection}/${key.sourceId}`,
-    ));
-    this.assertSession(epoch);
-    const record = this.record(this.body(response));
-    if (record.sourceCollection !== key.sourceCollection || record.sourceId !== key.sourceId) {
-      throw new Error('旧设备资料不匹配，请重新选择');
+    const cache = this.cacheKey;
+    this.assertSession(epoch, cache);
+    const revision = this.inventoryRevision;
+    const sourceKey = key.sourceCollection + '/' + key.sourceId;
+    const token = Symbol();
+    this.reading.set(sourceKey, token);
+    const current = () => this.reading.get(sourceKey) === token && revision === this.inventoryRevision;
+    try {
+      const response = await firstValueFrom(this.http.get<{ status: number; data: LegacyImportRecord }>(
+        `${API.ACCOUNT.LEGACY_IMPORTS}/${sourceKey}`,
+      ));
+      this.assertSession(epoch, cache);
+      const record = this.record(this.body(response));
+      if (!sameSource(record, key)) throw new Error('旧设备资料不匹配，请重新选择');
+      if (!current()) throw new Error('旧设备资料已更新，请重新打开');
+      const listed = this.records.value.find(item => sameSource(item, key) && !item.previewOnly);
+      if (listed?.snapshot.disabled) {
+        rememberPreview(cache, key);
+        return { ...record, snapshot: { ...record.snapshot, disabled: true } };
+      }
+      rememberPreview(cache, key, record);
+      return record;
+    } catch (error) {
+      this.assertSession(epoch, cache);
+      if (!interrupted(error)) {
+        if (current()) rememberPreview(cache, key);
+      } else if (displayOnlyFallback) {
+        const cached = previews(cache).find(row => sameSource(row, key));
+        if (cached) return cached;
+      }
+      throw error;
+    } finally {
+      if (this.reading.get(sourceKey) === token) this.reading.delete(sourceKey);
     }
-    return record;
   }
 
   async enrollmentSource(params: ParamMap, method: 'key' | 'ble'): Promise<LegacyImportRecord> {
@@ -66,31 +171,44 @@ export class LegacyImportService {
   linkedTo(logicalDeviceId: string) {
     // The inventory carries layout.format but deliberately omits layout.data.
     if (this.loadedEpoch !== this.data.sessionEpoch) void this.load().catch(() => undefined);
-    return this.records.pipe(map(records => records.find(record => record.logicalDeviceId === logicalDeviceId)));
-  }
-
-  linkedLayout(logicalDeviceId: string) {
-    return this.linkedTo(logicalDeviceId).pipe(switchMap(record => {
-      if (!record?.snapshot.layout || record.snapshot.layout.format === 'none') return of(record);
-      // Only the open device needs a full source snapshot. Discard late results
-      // after a list, binding or account change. Never sync or re-enroll here.
-      return from(this.detail(record)).pipe(
-        map(detail => detail.logicalDeviceId === logicalDeviceId ? detail : undefined),
-        catchError(() => of(this.loadedEpoch === this.data.sessionEpoch ? record : undefined)),
-      );
+    return this.records.pipe(map(records => {
+      const matches = records.filter(record => record.logicalDeviceId === logicalDeviceId);
+      return matches.length === 1 ? matches[0] : undefined;
     }));
   }
 
-  private async loadPages(epoch: number): Promise<LegacyImportRecord[]> {
+  linkedLayout(logicalDeviceId: string) {
+    return defer(() => {
+      let previous: LegacySource | undefined;
+      return this.linkedTo(logicalDeviceId).pipe(switchMap(record => {
+        const replaced = previous && record && !sameSource(previous, record);
+        previous = record;
+        if (!record?.snapshot.layout || record.snapshot.layout.format === 'none') return of(record);
+        if (record.previewOnly) {
+          return of(previews(this.cacheKey).find(row => sameSource(row, record) && row.logicalDeviceId === logicalDeviceId));
+        }
+        // Retire the old controls immediately on reassignment or disablement.
+        // The inventory takes precedence over a stale enabled detail response.
+        const detail = from(this.detail(record, !record.snapshot.disabled)).pipe(
+          map(row => row.logicalDeviceId === logicalDeviceId ? row : undefined),
+          catchError(() => of(this.loadedEpoch === this.data.sessionEpoch ? record : undefined)),
+        );
+        return replaced || record.snapshot.disabled ? detail.pipe(startWith(record)) : detail;
+      }));
+    });
+  }
+
+  private async loadPages(epoch: number, cache: string | undefined, revision: number): Promise<LegacyImportRecord[]> {
     const records = new Map<string, LegacyImportRecord>();
     let cursor: string | null = null;
     const seen = new Set<string>();
     do {
-      this.assertSession(epoch);
+      this.assertSession(epoch, cache);
       const response = await firstValueFrom(this.http.get<{
         status: number; data: { items: LegacyImportRecord[]; nextCursor: string | null };
       }>(API.ACCOUNT.LEGACY_IMPORTS, { params: cursor ? { cursor } : {} }));
-      this.assertSession(epoch);
+      this.assertSession(epoch, cache);
+      if (this.inventoryRevision !== revision) return this.records.value;
       const page = this.body(response);
       if (!Array.isArray(page.items) || (page.nextCursor !== null && typeof page.nextCursor !== 'string')) {
         throw new Error('旧设备列表响应无效');
@@ -106,6 +224,8 @@ export class LegacyImportService {
       }
     } while (cursor !== null);
     const result = [...records.values()];
+    this.inventoryRevision++;
+    keepListedPreviews(cache, result);
     this.loadedEpoch = epoch;
     this.records.next(result);
     return result;
@@ -116,18 +236,22 @@ export class LegacyImportService {
     if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))) {
       throw new Error('旧账号验证和同步需要 HTTPS 安全连接');
     }
-    const epoch = this.data.sessionEpoch;
-    this.assertSession(epoch);
+    const epoch = this.data.sessionEpoch, cache = this.cacheKey;
+    this.assertSession(epoch, cache);
     const response = await firstValueFrom(this.http.post<{ status: number; data: T }>(
       API.ACCOUNT.LEGACY_IMPORTS + path, input,
     ));
-    this.assertSession(epoch);
+    this.assertSession(epoch, cache);
     return this.body(response);
   }
 
   private record(value: LegacyImportRecord): LegacyImportRecord {
     legacySource(value);
     if (!value.snapshot || typeof value.snapshot.displayName !== 'string') throw new Error('旧设备资料响应无效');
+    if (value.previewOnly !== undefined || (value.logicalDeviceId != null && typeof value.logicalDeviceId !== 'string')
+      || (value.snapshot.issues !== undefined && !Array.isArray(value.snapshot.issues))) {
+      throw new Error('旧设备资料响应无效');
+    }
     return value;
   }
 
@@ -136,8 +260,8 @@ export class LegacyImportService {
     return response.data;
   }
 
-  private assertSession(epoch: number): void {
-    if (!this.data.auth?.accessToken || this.data.sessionEpoch !== epoch) {
+  private assertSession(epoch: number, cache: string | undefined): void {
+    if (!this.data.auth?.accessToken || this.data.sessionEpoch !== epoch || cache !== this.cacheKey) {
       throw new Error('登录账号已改变，请重新打开迁移页面');
     }
   }

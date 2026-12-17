@@ -77,6 +77,60 @@ describe('QA5 text submission', () => {
     expect(fixture.componentInstance.card.draft).toBe('0');
   });
 
+  it.each(['integer', 'number'] as const)('uses the %s keyboard and submits only values on the declared step grid', valueType => {
+    const fixture = TestBed.createComponent(TextWidgetComponent);
+    const model = card(), action = vi.fn();
+    model.field = { ...model.field, valueType, minimum: 0, maximum: 10, step: valueType === 'integer' ? 2 : 0.25 };
+    const update = (draft: string) => {
+      fixture.componentRef.setInput('card', { ...model, draft });
+      fixture.detectChanges();
+    };
+    fixture.componentInstance.act.subscribe(action);
+    update('0');
+    const input: HTMLInputElement = fixture.nativeElement.querySelector('input.tx-in');
+    expect(input.type).toBe('number');
+    expect(input.inputMode).toBe(valueType === 'integer' ? 'numeric' : 'decimal');
+    expect(input.getAttribute('enterkeyhint')).toBe('send');
+    for (const draft of ['-1', '11', '0x8', 'Infinity', '1.01', '1e309']) {
+      update(draft);
+      expect(input.getAttribute('aria-invalid')).toBe('true');
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(fixture.nativeElement.querySelector('.tx-send').disabled).toBe(true);
+    }
+    expect(action).not.toHaveBeenCalled();
+    update(valueType === 'integer' ? '4' : '4.25');
+    expect(input.getAttribute('aria-invalid')).toBeNull();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'commit' });
+  });
+
+  it('retires old input events on rebinding and blocks local drafts while control is unavailable', () => {
+    const fixture = TestBed.createComponent(TextWidgetComponent), action = vi.fn(), model = card();
+    model.field = { ...model.field, valueType: 'integer', minimum: -1, maximum: 5 };
+    model.draft = '0';
+    fixture.componentInstance.act.subscribe(action);
+    const render = (next: PanelCard) => {
+      fixture.componentRef.setInput('card', next);
+      fixture.detectChanges();
+      return fixture.nativeElement.querySelector('input.tx-in') as HTMLInputElement;
+    };
+    const old = render(model);
+    expect(old.inputMode).toBe('decimal');
+    const blocked = render({ ...model, controlAvailable: false });
+    expect(blocked.disabled).toBe(true);
+    blocked.dispatchEvent(new Event('input'));
+    blocked.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    const revoked = render({ ...model, field: { ...model.field, writable: false } });
+    expect(revoked.disabled).toBe(true);
+    const fresh = render({ ...model, controlScope: 'new-device' });
+    expect(fresh).not.toBe(old);
+    old.dispatchEvent(new Event('input'));
+    old.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(action).not.toHaveBeenCalled();
+    fresh.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'commit' });
+  });
+
   it.each(['readOnly', 'disabled'] as const)('retains the %s boundary for empty text', boundary => {
     const fixture = TestBed.createComponent(TextWidgetComponent);
     fixture.componentRef.setInput('card', { ...card(), draft: '', disabled: boundary === 'disabled' });

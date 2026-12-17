@@ -778,6 +778,46 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); }
   });
 
+  it('checks numeric drafts against the live range and step before dispatch', async () => {
+    const { page, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'level')!;
+      field.step = 2;
+      for (const value of ['101', '-1', '3', '0x10', '2.5', '0', '42']) {
+        page.onPanelAction({ kind: 'draft', field, value });
+        await page.commit(field);
+      }
+      expect(port.sendCommand.mock.calls).toEqual([
+        [logicalDeviceId, 'level', 0], [logicalDeviceId, 'level', 42],
+      ]);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('sends only current enum strings and refuses stale, offline or revoked choices', async () => {
+    const { page, port, state } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'label')!;
+      field.choices = ['0', '10'];
+      const stale = { ...field, choices: ['0', '10', 'old'] };
+      page.onPanelAction({ kind: 'select', field: stale, value: 'old' });
+      page.onPanelAction({ kind: 'draft', field: stale, value: 'old' });
+      await page.commit(stale);
+      page.onPanelAction({ kind: 'select', field, value: 10 });
+      field.writable = false;
+      page.onPanelAction({ kind: 'select', field: stale, value: '10' });
+      field.writable = true;
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      page.onPanelAction({ kind: 'select', field, value: '10' });
+      expect(port.sendCommand.mock.calls).toEqual([[logicalDeviceId, 'label', '10']]);
+      state.next({ ...state.value, stateFresh: false });
+      expect(page.canControl).toBe(false);
+      page.onPanelAction({ kind: 'select', field, value: '0' });
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('uses only compatible current endpoint aliases for recent event names', () => {
     const initial = snapshot();
     initial.endpoints.push(endpoint({ id: 5, key: 'alarm', role: 'event', valueType: 'integer',

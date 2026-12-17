@@ -1,3 +1,4 @@
+import { NgTemplateOutlet } from '@angular/common';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -44,6 +45,7 @@ import { environment } from 'src/environments/environment';
   },
   imports: [
     IonicModule,
+    NgTemplateOutlet,
     RouterModule,
     TranslatePipe,
     RoomListComponent,

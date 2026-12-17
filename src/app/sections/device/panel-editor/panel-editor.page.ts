@@ -37,7 +37,7 @@ import { NoticeService } from '../../../core/services/notice.service';
 import { ViewService } from '../../../core/services/view.service';
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageWidgetComponent } from '../../../device/v2/panel/page-widget';
-import { PanelCard, WidgetAct } from '../../../device/v2/widgets/widget-kit';
+import { numericDraft, PanelCard, WidgetAct } from '../../../device/v2/widgets/widget-kit';
 import { VARIANT_LABELS } from '../widget-inspector/widget-labels';
 import { PanelWidgetEditorContext, PanelWidgetEditorContextService } from './panel-widget-editor-context.service';
 
@@ -256,15 +256,20 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     return this.endpoints.filter(field => !hidden.includes(field.key));
   }
 
-  get catalogue(): { id: WidgetPresetId; preset: WidgetPreset; card: PanelCard }[] {
+  get catalogue(): { id: WidgetPresetId; preset: WidgetPreset; card: PanelCard; label: string }[] {
     return (Object.entries(WIDGET_PRESETS) as [WidgetPresetId, WidgetPreset][]).flatMap(([id, preset]) => {
       const field = this.libraryField(preset);
 
       if (!field) return [];
 
       const widget = this.presetWidget(id, preset, field.key);
+      const control = this.isV2 && preset.type === 'input' && field.valueType !== 'text' ? '数值键盘输入'
+        : this.isV2 && preset.options.style === 'dropdown' ? '下拉菜单' : undefined;
+      // Give the picker a visible name, not a new on-wire variant. The saved
+      // widget still uses the device's field name and the supported options.
+      if (control) widget.title = control;
 
-      return [{ id, preset, card: this.cardFor(widget, field) }];
+      return [{ id, preset, card: this.cardFor(widget, field), label: control ?? this.variantLabels[preset.variant] }];
     });
   }
 
@@ -674,6 +679,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   previewAction(card: PanelCard, action: WidgetAct): void {
     if (this.embedded || this.mode !== 'preview' || !card.field.writable) return;
+    if (this.isV2 && ['draft', 'commit', 'select'].includes(action.kind)
+      && (card.disabled || card.controlAvailable === false || !this.canControl)) return;
 
     if (action.kind === 'draft') {
       this.drafts.set(card.field.key, String(action.value ?? ''));
@@ -690,15 +697,15 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     }
 
     const field = this.endpoints.find(endpoint => endpoint.key === card.field.key);
-    if (!field?.writable) return;
+    if (!field?.writable || field.id !== card.field.id || field.valueType !== card.field.valueType
+      || field.role !== card.field.role) return;
     let value: unknown;
 
     if (action.kind === 'invoke') value = field.valueType === 'null' ? null : true;
     else if (action.kind === 'commit') {
-      value = field.valueType === 'text' ? String(input ?? '') : Number(input);
+      value = field.valueType === 'text' ? String(input ?? '') : numericDraft(field, String(input ?? ''));
 
-      if (field.valueType !== 'text' && (!Number.isFinite(value)
-        || (field.valueType === 'integer' && !Number.isSafeInteger(value)))) {
+      if (value === undefined) {
         this.fieldErrors.set(field.key, '请输入有效数值');
         this.refreshCards();
         return;
@@ -708,6 +715,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     else if (action.kind === 'select' && typeof input === 'string') value = input;
     else return;
 
+    if (action.kind === 'select' && !field.choices?.length) return;
+    if (field.choices?.length && (typeof value !== 'string' || !field.choices.includes(value))) return;
     void this.sendPreview(field, value);
   }
 
@@ -1033,6 +1042,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
     const field = this.availableFields.find(endpoint => endpoint.key === this.fieldKey);
 
+    // Numeric input has one keyboard, even when the text catalogue also
+    // offers a multiline composer. Keep saved multiline documents readable.
+    if (this.isV2 && field && field.valueType !== 'text' && preset.type === 'input' && preset.options.multiline) return;
     return field && presetMatchesField(preset, field) ? field : undefined;
   }
 

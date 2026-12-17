@@ -111,7 +111,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   edit(): void {
-    if (!this.editable || !this.original || this.editing) return;
+    if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
     this.resetBoard(true);
     this.status = '';
     this.editingChange.emit(true);
@@ -168,7 +168,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   enabled(w: OriginalWidget, field?: DeviceUiEndpoint): boolean {
-    return !!field && this.controlEnabled && !this.editing && !this.record.snapshot.disabled &&
+    return !!field && this.controlEnabled && !this.editing && !this.record.previewOnly && !this.record.snapshot.disabled &&
       !!this.record.logicalDeviceId && !!this.controlScope && !this.pending.has(w.key) &&
       canUseOriginalControl(w, field);
   }

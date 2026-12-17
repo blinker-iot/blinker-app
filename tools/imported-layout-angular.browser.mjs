@@ -39,6 +39,23 @@ function originalExample() {
 }
 
 const dashboard = originalExample();
+// Optional response from the isolated Rust legacy_import_and_enrollment
+// integration test. The gateway emits four allowlisted synthetic records.
+const samplesPath = process.env.BLINKER_LEGACY_LAYOUT_FIXTURE;
+const samples = samplesPath && JSON.parse(readFileSync(samplesPath, 'utf8'));
+if (samples) {
+  assert.equal(samples.length, 4);
+  for (const [index, { listed, detail }] of samples.entries()) {
+    assert.equal(listed.sourceId, [1, 2, 3, 51][index].toString(16).padStart(24, '0'));
+    assert.equal(listed.sourceId, detail.sourceId);
+    assert.equal(listed.snapshot.layout.data, undefined);
+    assert.equal(listed.snapshot.displayName, 'Lamp');
+    assert.equal(detail.snapshot.displayName, 'Lamp');
+    assert.equal(detail.snapshot.layout.format, index === 2 ? 'none' : 'layouter');
+    assert.equal(detail.snapshot.layout.data?.dashboard?.length, [5, 0, undefined, 5][index]);
+    assert.equal(detail.snapshot.issues.length, index === 3 ? 1 : 0);
+  }
+}
 const record = {
   sourceCollection: 'diy_devices', sourceId: '0123456789abcdef01234567',
   snapshot: {
@@ -309,6 +326,41 @@ try {
   }
   assert.deepEqual(await snapshot(), saved);
   await quiet();
+  if (samples) {
+    const show = value => page.evaluate(next => window.layoutFixture.record.set(next), value);
+    const count = async n => page.waitForFunction(size =>
+      document.querySelectorAll('app-imported-layout gridster-item').length === size, n);
+    const [original, blank, absent, noted] = samples;
+    await show(original.detail);
+    await count(5);
+    assert.equal(await text.innerText(), 'blinker入门示例');
+    await atSize(320, 620, false);
+    await show(blank.detail);
+    await count(0);
+    await layout.getByText('这里还没有组件。', { exact: true }).waitFor();
+    await openEditor();
+    await layout.locator('nav button').first().click();
+    await layout.locator('.apply-widget').click();
+    await count(1);
+    await layout.locator('.cancel-layout').click();
+    await count(0);
+    await show(absent.detail);
+    await layout.getByText(/没有可显示的旧版布局/).waitFor();
+    assert.equal(await layout.locator('.edit-layout').count(), 0);
+    await show(noted.detail);
+    await count(5);
+    await atSize(390, 844, false);
+    assert.equal(await text.innerText(), 'blinker入门示例');
+    assert.ok(!/字段不兼容|重新验证/.test(await layout.innerText()));
+    await openEditor();
+    await layout.locator('.cancel-layout').click();
+    await show({ ...noted.detail, previewOnly: true });
+    await page.waitForFunction(() => !document.querySelector('.edit-layout'));
+    await count(5);
+    assert.ok(await tile('btn-abc').locator('button.face').isDisabled());
+    await quiet();
+    console.log('PASS: Rust list and detail, original, blank, absent, linked with optional note, offline view');
+  }
   console.log('PASS: imported layout, pointer drag, local editing, account isolation and safe bindings');
 } finally {
   await browser.close();

@@ -1,15 +1,209 @@
-import { of, Subject } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
+import { HttpErrorResponse } from '@angular/common/http';
+import { GatewayHttpError } from '../model/response.model';
+import { previewKey } from './legacy-layout-preview';
+import { canUseLegacySource, hasLegacyLayout } from '../model/legacy-import.model';
+import { readOriginalDocument } from '../../device/imported-layout/imported-document';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { LegacyImportService } from './legacy-import.service';
 
 const source = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24), snapshot: { deviceName: 'old-id', displayName: 'Lamp' } };
 
 function harness(get = vi.fn()) {
-  const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+  const data = { auth: { accessToken: 'test', uuid: 'test-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
   return { data, get, service: new LegacyImportService({ get } as any, data as any) };
 }
 
 describe('legacy source inventory', () => {
+  afterEach(() => localStorage.clear());
+
+  const summary = { ...source, logicalDeviceId: 'device_a', snapshot: { ...source.snapshot, layout: { format: 'layouter' } } };
+  const full = { ...summary, snapshot: { ...summary.snapshot, parameters: { hidden: 'sensitive' },
+    layout: { format: 'layouter', data: { actions: [{ cmd: 'private-action' }], dashboard: [
+      { type: 'btn', key: 'lamp', t0: '客厅', cols: 2, rows: 2, mode: 1, val: 'secret-value',
+        image: 'https://private.invalid', t1: 'https://private.invalid/test', custom: 'private-payload' },
+    ] } } } };
+  const page = (items: any[]) => of({ status: 200, data: { items, nextCursor: null } });
+  const offline = () => throwError(() => new GatewayHttpError({ httpStatus: 503, code: 'TEMP', message: 'test' }));
+
+  it('allows an offline display after restart, never an enrollment, and resumes normal detail reads', async () => {
+    const cold = harness(vi.fn().mockReturnValue(of({ status: 200, data: full })));
+    await cold.service.detail(source);
+    const encoded = localStorage.getItem(previewKey(cold.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!);
+    expect(encoded).toContain('客厅');
+    expect(encoded).not.toMatch(/sensitive|private-|private\.invalid|secret-value/);
+    const { service, get } = harness(vi.fn().mockImplementation(offline));
+    await expect(service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(service.records.value[0].snapshot.layout?.data).toBeUndefined();
+    const view = vi.fn();
+    const sub = service.linkedLayout('device_a').subscribe(view);
+    await vi.waitFor(() => expect(view).toHaveBeenLastCalledWith(expect.objectContaining({ previewOnly: true })));
+    const cached = await service.detail(source, true);
+    expect(readOriginalDocument(cached.snapshot.layout)?.dashboard[0]).toMatchObject({ key: 'lamp', t0: '客厅' });
+    expect(canUseLegacySource(cached, 'key')).toBe(false);
+    expect(canUseLegacySource({ ...cached, logicalDeviceId: 'ble_existing' }, 'ble')).toBe(false);
+    await expect(service.enrollmentSource({ get: (p: keyof typeof source) => source[p] } as any, 'key'))
+      .rejects.toMatchObject({ httpStatus: 503 });
+    get.mockReturnValueOnce(page([summary])).mockReturnValueOnce(of({ status: 200, data: full }));
+    await service.load();
+    await vi.waitFor(() => expect(view).toHaveBeenLastCalledWith(full));
+    sub.unsubscribe();
+  });
+
+  it('does not reuse a preview across a target change, account, server or access denial', async () => {
+    const { service, get, data } = harness(vi.fn().mockImplementation(offline));
+    const seed = async () => {
+      get.mockReturnValueOnce(of({ status: 200, data: full }));
+      await service.detail(source);
+    };
+    await seed();
+    data.auth.uuid = 'another';
+    await expect(service.detail(source, true)).rejects.toThrow();
+    data.auth.uuid = 'test-owner';
+    const original = API.ACCOUNT.LEGACY_IMPORTS;
+    try {
+      Object.assign(API.ACCOUNT, { LEGACY_IMPORTS: 'https://other.invalid/v2' });
+      await expect(service.detail(source, true)).rejects.toThrow();
+    } finally { Object.assign(API.ACCOUNT, { LEGACY_IMPORTS: original }); }
+    get.mockReturnValueOnce(page([{ ...summary, logicalDeviceId: 'other' }]));
+    await service.load();
+    await expect(service.detail(source, true)).rejects.toThrow();
+    for (const status of [401, 403, 404]) {
+      await seed();
+      get.mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status })));
+      await expect(service.detail(source, true)).rejects.toMatchObject({ status });
+      await expect(service.detail(source, true)).rejects.toThrow();
+    }
+  });
+
+  it('does not repopulate the preview after unlinking while a detail response is on the way', async () => {
+    const late = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(late).mockReturnValueOnce(page([])).mockImplementation(offline));
+    const pending = service.detail(source);
+    await service.load();
+    late.next({ status: 200, data: full });
+    await expect(pending).rejects.toThrow('资料已更新');
+    await expect(service.detail(source, true)).rejects.toThrow();
+  });
+
+  it('retires a disabled or replaced binding before its detail arrives', async () => {
+    const disabled = { ...summary, snapshot: { ...summary.snapshot, disabled: true } };
+    const next = { ...summary, sourceId: 'b'.repeat(24) };
+    const slow = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(page([summary])).mockReturnValueOnce(of({ status: 200, data: full }))
+      .mockReturnValueOnce(page([disabled])).mockReturnValueOnce(slow)
+      .mockReturnValueOnce(page([next])).mockReturnValueOnce(new Subject());
+    const { service } = harness(get);
+    await service.load();
+    const update = vi.fn();
+    const sub = service.linkedLayout('device_a').subscribe(update);
+    await vi.waitFor(() => expect(update).toHaveBeenLastCalledWith(full));
+    await service.load();
+    expect(update).toHaveBeenLastCalledWith(disabled);
+    slow.next({ status: 200, data: full });
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(3));
+    expect(update.mock.lastCall?.[0].snapshot.disabled).toBe(true);
+    await service.load();
+    expect(update).toHaveBeenLastCalledWith(next);
+    sub.unsubscribe();
+  });
+
+  it('rejects a delayed successful enrollment read superseded by access denial', async () => {
+    const late = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(late)
+      .mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 }))));
+    const pending = service.enrollmentSource({ get: (p: keyof typeof source) => source[p] } as any, 'key');
+    await expect(service.detail(source)).rejects.toMatchObject({ status: 403 });
+    late.next({ status: 200, data: full });
+    await expect(pending).rejects.toThrow('资料已更新');
+  });
+
+  it('does not let stale detail override an explicit disablement from the directory', async () => {
+    const disabled = { ...summary, snapshot: { ...summary.snapshot, disabled: true } };
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page([disabled]))
+      .mockReturnValue(of({ status: 200, data: full })));
+    await service.load();
+    expect((await service.detail(source, true)).snapshot.disabled).toBe(true);
+    await expect(service.enrollmentSource({ get: (p: keyof typeof source) => source[p] } as any, 'key')).rejects.toThrow();
+    get.mockImplementation(offline);
+    await expect(service.detail(source, true)).rejects.toThrow();
+  });
+
+  it('coalesces concurrent display reads for one device without sharing an enrollment grant', async () => {
+    const late = new Subject<unknown>();
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(late).mockImplementation(offline));
+    const a = service.detail(source, true), b = service.detail(source, true);
+    expect(get).toHaveBeenCalledOnce();
+    late.next({ status: 200, data: full });
+    await expect(Promise.all([a, b])).resolves.toEqual([full, full]);
+    await expect(service.detail(source)).rejects.toThrow();
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes an initially empty directory directly after import and discards a late empty page', async () => {
+    const late = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(page([])).mockReturnValueOnce(late)
+      .mockReturnValueOnce(page([summary])).mockReturnValue(of({ status: 200, data: full }));
+    const post = vi.fn().mockReturnValue(of({ status: 200, data: { results: [{ record: summary }] } }));
+    const { data } = harness();
+    const service = new LegacyImportService({ get, post } as any, data as any);
+    await service.load();
+    const old = service.load();
+    await service.sync('fixture', 0);
+    late.next({ status: 200, data: { items: [], nextCursor: null } });
+    expect(await old).toEqual([summary]);
+    const update = vi.fn();
+    const sub = service.linkedLayout('device_a').subscribe(update);
+    await vi.waitFor(() => expect(update).toHaveBeenLastCalledWith(full));
+    expect(get.mock.calls.filter(([url]) => url === API.ACCOUNT.LEGACY_IMPORTS)).toHaveLength(3);
+    sub.unsubscribe();
+  });
+
+  it('binds pending reads and preview authorization to the actual account even without an epoch change', async () => {
+    const late = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(late).mockReturnValueOnce(page([summary]));
+    const { data } = harness();
+    const service = new LegacyImportService({ get, post: () => late } as any, data as any);
+    data.auth.uuid = '';
+    const old = service.load();
+    const authorization = service.preview({ phone: 'sample', password: 'fixture' });
+    data.auth.uuid = 'confirmed';
+    data.authDataChanged.next();
+    expect(await service.load()).toEqual([summary]);
+    late.next({ status: 200, data: { items: [], nextCursor: null } });
+    await expect(old).rejects.toThrow('登录账号已改变');
+    await expect(authorization).rejects.toThrow('登录账号已改变');
+    expect(service.records.value).toEqual([summary]);
+  });
+
+  it('clears the display projection on sign-out and never persists a disabled snapshot', async () => {
+    const { service, get, data } = harness(vi.fn().mockReturnValueOnce(of({ status: 200, data: full })).mockImplementation(offline));
+    await service.detail(source);
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).toContain('客厅');
+    data.sessionEpoch++;
+    data.auth = null as any;
+    data.authDataChanged.next();
+    expect(localStorage.getItem(key)).toBeNull();
+    data.auth = { accessToken: 'next', uuid: 'test-owner' };
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+    get.mockReturnValueOnce(of({ status: 200, data: { ...full, snapshot: { ...full.snapshot, disabled: true } } }));
+    expect((await service.detail(source)).snapshot.disabled).toBe(true);
+    await expect(service.detail(source, true)).rejects.toThrow();
+  });
+
+  it('does not label display settings as a broken layout or accept a malformed eligibility note', () => {
+    const pref = { ...source, snapshot: { ...source.snapshot, layout: { format: 'none' },
+      issues: [{ path: 'config.customName', code: 'UNSAFE_OR_INVALID_FIELD' }] } };
+    expect(hasLegacyLayout(pref)).toBe(false);
+    expect(canUseLegacySource(pref, 'key')).toBe(true);
+    pref.snapshot.issues[0].path = 'config.layouter';
+    expect(hasLegacyLayout(pref)).toBe(true);
+    pref.snapshot.issues = [null as any];
+    expect(hasLegacyLayout(pref)).toBe(false);
+    expect(canUseLegacySource(pref, 'key')).toBe(false);
+  });
   it('reads only the linked detail and leaves the original layout out of the list cache', async () => {
     const summary = { ...source, logicalDeviceId: 'device_a', snapshot: { ...source.snapshot, layout: { format: 'layouter' } } };
     const detail = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard: [
