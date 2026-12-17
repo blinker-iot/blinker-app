@@ -1,16 +1,18 @@
+import { HttpResponse } from '@angular/common/http';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
 import { InterfaceGenerationService, type InterfaceGenerationOptions } from './interface-generation.service';
 import type { InterfaceTile } from './interface-draft';
+import { readLegacyPanel } from '../../../core/device-v2/legacy-panel';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceService } from '../../../core/services/device.service';
 import { NoticeService } from '../../../core/services/notice.service';
 import { DeviceUiPort, type DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
-import { DevicePanelService } from '../../../core/services/device-panel.service';
+import { DevicePanelService, type DevicePanelRecord } from '../../../core/services/device-panel.service';
 import { DeviceConsoleService, type DeviceConsole } from '../../../core/services/device-console.service';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 
@@ -26,10 +28,12 @@ describe('QA5 AI component generation original template ownership', () => {
   beforeEach(() => vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true }))));
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
-  async function mount(cloud = false) {
+  async function mount(cloud = false, legacyRead?: () => Promise<DevicePanelRecord | null>) {
     const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
-      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1 };
+      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1,
+      auth: { accessToken: 'fixture' } };
     model.cloudEnabled = cloud;
+    if (legacyRead) Object.assign(model.config, { mode: 'mqtt', showSwitch: true });
     const appActive = new BehaviorSubject(true), state = new BehaviorSubject(snapshot);
     const writes = { saveDeviceConfig: vi.fn(), saveCandidate: vi.fn(), save: vi.fn(), sendCommand: vi.fn() };
     let consoleRevision = 101;
@@ -55,12 +59,13 @@ describe('QA5 AI component generation original template ownership', () => {
         openConnection: () => ({ ready: Promise.resolve(), close: vi.fn() }) } },
       { provide: DeviceV2PageLayoutService, useValue: { get: vi.fn(async () => ({ revision: 2 })), saveCandidate: writes.saveCandidate } },
       { provide: InterfaceGenerationService, useValue: { generate } },
-      { provide: DevicePanelService, useValue: { get: vi.fn(async () => null), save: writes.save } },
+      { provide: DevicePanelService, useValue: { get: legacyRead || vi.fn(async () => null), save: writes.save,
+        install: DevicePanelService.prototype.install } },
       { provide: DeviceConsoleService, useValue: consoles },
     ] }).compileComponents();
     const fixture = TestBed.createComponent(DeviceUicPage); fixture.detectChanges();
     await vi.waitFor(() => { fixture.detectChanges(); expect(fixture.componentInstance.sourceTiles).toHaveLength(1); });
-    await vi.waitFor(() => expect(fixture.componentInstance.loading).toBe(false));
+    if (!legacyRead) await vi.waitFor(() => expect(fixture.componentInstance.loading).toBe(false));
     fixture.nativeElement.querySelector('.preview-section').scrollIntoView = vi.fn();
     const click = () => {
       fixture.detectChanges(); const button = fixture.nativeElement.querySelector('.generate-button') as HTMLButtonElement;
@@ -74,6 +79,144 @@ describe('QA5 AI component generation original template ownership', () => {
     return { fixture, page: fixture.componentInstance, data, appActive, calls, writes, generate, click, result, complete,
       consoles, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
+
+  it('waits for the MQTT panel before generating from local fields when there is no saved layout', async () => {
+    let finish!: (record: null) => void;
+    const get = vi.fn(() => new Promise<null>(resolve => { finish = resolve; }));
+    const t = await mount(false, get);
+    const button = t.fixture.nativeElement.querySelector('.generate-button') as HTMLButtonElement;
+    expect(t.page.loading).toBe(true);
+    button.click();
+    expect(t.generate).not.toHaveBeenCalled();
+    expect(button.disabled).toBe(true);
+    await t.page.generate();
+    expect(t.generate).not.toHaveBeenCalled();
+    finish(null);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(button.disabled).toBe(false); });
+    expect(t.page.loading).toBe(false);
+    expect(t.generate).not.toHaveBeenCalled();
+    await t.complete(t.click());
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.page.canApply).toBe(true);
+    expect(get).toHaveBeenCalledOnce();
+  });
+
+  it('offers a read-only retry after a failed MQTT panel read, without losing the prompt', async () => {
+    const get = vi.fn(async () => null).mockRejectedValueOnce(new Error('offline'));
+    const t = await mount(false, get);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.loading).toBe(false); });
+    t.page.prompt = '先放开关';
+    const button = t.fixture.nativeElement.querySelector('.generate-button') as HTMLButtonElement;
+    const read = t.fixture.nativeElement.querySelector('.generate-feedback button') as HTMLButtonElement;
+    expect(read?.textContent?.trim()).toBe('重新读取');
+    expect(button.disabled).toBe(true);
+    read.click();
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(button.disabled).toBe(false); });
+    expect(t.generate).not.toHaveBeenCalled();
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(t.page.prompt).toBe('先放开关');
+    expect(t.page.error).toBe('');
+    await t.complete(t.click());
+    expect(t.page.canApply).toBe(true);
+  });
+
+  it.each([false, true])('rechecks MQTT bindings after a conflict before applying the draft (changed: %s)', async changed => {
+    const get = vi.fn(async (): Promise<DevicePanelRecord | null> => null);
+    const t = await mount(false, get);
+    await vi.waitFor(() => expect(t.page.loading).toBe(false));
+    await t.complete(t.click());
+    t.writes.save.mockRejectedValueOnce({ code: 'DEVICE_PANEL_CONFLICT' });
+    await t.page.apply(); t.fixture.detectChanges();
+    expect(t.page.canApply).toBe(false);
+    const next = device();
+    Object.assign(next.config, { mode: 'mqtt', showSwitch: true });
+    if (changed) next.config.layouter = JSON.stringify({ dashboard: [{ type: 'btn', key: 'fan', mode: 1 }] });
+    const { document, bindings } = readLegacyPanel(next);
+    // JSONB may return the exact same bindings in a different property order.
+    for (const binding of Object.values(bindings)) {
+      binding.source = Object.fromEntries(Object.entries(binding.source).reverse());
+    }
+    get.mockResolvedValueOnce({ panelId: 'fixture', revision: 7, createdAt: 0, updatedAt: 1,
+      panel: { device: { protocol: 'mqtt', source: 'test', key: next.deviceName }, document, bindings, view: 'normal' } });
+    t.fixture.nativeElement.querySelector('.generate-feedback button').click();
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.loading).toBe(false); });
+    expect(t.page.customRecord?.revision).toBe(7);
+    expect(t.page.generated).toBe(!changed);
+    expect(t.page.canApply).toBe(!changed);
+    expect(t.page.summary).toBe(changed ? '' : 'good');
+    if (changed) {
+      expect(t.page.error).toContain('组件已变化');
+      expect(t.page.tiles[0].key).toBe('fan');
+    }
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+  });
+
+  it('ignores a departed MQTT read and gets a fresh layout on cached re-entry without generating', async () => {
+    let rejectOld!: (reason: Error) => void;
+    const get = vi.fn(async () => null).mockImplementationOnce(() => new Promise<null>((_, reject) => { rejectOld = reject; }));
+    const t = await mount(false, get);
+    t.page.ionViewDidLeave();
+    t.page.ionViewWillEnter();
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(get).toHaveBeenCalledTimes(2); expect(t.page.loading).toBe(false); });
+    rejectOld(new Error('old failure'));
+    await Promise.resolve(); t.fixture.detectChanges();
+    expect(t.page.error).toBe('');
+    expect(t.generate).not.toHaveBeenCalled();
+    await t.complete(t.click());
+    expect(t.page.canApply).toBe(true);
+  });
+
+  it.each(['DEVICE_CONSOLE_CONFLICT', 'NETWORK_ERROR'])('keeps an explicit read after %s and a new draft', async code => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    t.writes.save.mockRejectedValueOnce({ code, ...(code === 'NETWORK_ERROR' ? { httpStatus: 0 } : {}) });
+    await t.page.apply();
+    await t.complete(t.click(), 'new');
+    expect(t.page.canApply).toBe(false);
+    const read = t.fixture.nativeElement.querySelector('.generate-feedback button') as HTMLButtonElement;
+    expect(read?.textContent?.trim()).toBe('重新读取');
+    t.setConsoleRevision(107);
+    read.click();
+    await vi.waitFor(() => expect(t.page.canApply).toBe(true));
+    expect(t.page.consoleRevision).toBe(107);
+    expect(t.page.summary).toBe('new');
+    expect(t.generate).toHaveBeenCalledTimes(2);
+    expect(t.writes.save).toHaveBeenCalledOnce();
+  });
+
+  it('retains a read action when AI succeeds after a failed V2 layout read', async () => {
+    const t = await mount(true);
+    t.consoles.get.mockRejectedValueOnce(new Error('offline'));
+    await t.page.refreshCapabilities();
+    await t.complete(t.click());
+    expect(t.page.canApply).toBe(false);
+    const read = t.fixture.nativeElement.querySelector('.generate-feedback button') as HTMLButtonElement;
+    expect(read?.textContent?.trim()).toBe('重新读取');
+    read.click();
+    await vi.waitFor(() => expect(t.page.canApply).toBe(true));
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['INTERFACE_AI_RATE_LIMIT', 'INTERFACE_AI_UNAVAILABLE', 'INTERFACE_AI_OUTPUT_TOO_LARGE'])(
+    'warns about previous model calls for streamed %s and does not replay generation', async code => {
+      const t = await mount(true);
+      await t.complete(t.click());
+      const body = [{ type: 'stage', stage: 'generate', round: 1 }, { type: 'error', code }].map(e => JSON.stringify(e)).join('\n') + '\n';
+      const post = vi.fn(() => of(new HttpResponse({ body })));
+      const service = new InterfaceGenerationService({ post } as never);
+      t.generate.mockImplementationOnce((prompt, tiles, _, options) => service.generate(prompt, tiles, 'natural', options));
+      t.click();
+      await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.generating).toBe(false); });
+      const alert = t.fixture.nativeElement.querySelector('.generate-feedback[role="alert"]');
+      expect(alert.textContent).toContain('消耗额度');
+      expect(alert.textContent).not.toMatch(/请稍后再试|简化需求后重试|INTERFACE_AI_/);
+      expect(t.page.summary).toBe('good');
+      expect(t.page.canApply).toBe(true);
+      expect(post).toHaveBeenCalledOnce();
+      expect(t.generate).toHaveBeenCalledTimes(2);
+    });
 
   it.each(['complete', 'error'])('cancels on background, ignores late %s and keeps the last good draft without restarting', async outcome => {
     const t = await mount(); await t.complete(t.click()); const good = t.page.tiles;
@@ -178,6 +321,26 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.consoleRevision).toBe(105);
     expect(t.generate).toHaveBeenCalledOnce();
     expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last draft when the session is no longer authenticated and starts no additional generation', async () => {
+    const t = await mount();
+    await t.complete(t.click());
+    t.data.auth.accessToken = '';
+    t.page.prompt = '保留我的输入';
+    t.click();
+    expect(t.page.error).toContain('登录');
+    expect(t.page.generated).toBe(true);
+    expect(t.page.prompt).toBe('保留我的输入');
+    expect(t.generate).toHaveBeenCalledOnce();
+  });
+
+  it('allows an authenticated member with console editing permission to generate a component draft', async () => {
+    const t = await mount();
+    Object.assign(t.page.device!.config, { isShared: true, canEditConsole: true });
+    await t.complete(t.click());
+    expect(t.page.generated).toBe(true);
+    expect(t.generate).toHaveBeenCalledOnce();
   });
 
   it('shows a brief network notice and never displays diagnostic details from a workflow warning', async () => {

@@ -1,0 +1,216 @@
+// @vitest-environment jsdom
+import '@angular/compiler';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { Capacitor } from '@capacitor/core';
+import { BehaviorSubject, of, Subject } from 'rxjs';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { API } from '../../configs/api.config';
+import { setServiceRegion } from '../../configs/service-region.config';
+import { AuthService } from '../../core/services/auth.service';
+import { DataService } from '../../core/services/data.service';
+import { UserService } from '../../core/services/user.service';
+import { LoginPage } from './login';
+
+vi.mock('@aparajita/capacitor-secure-storage', () => ({
+  SecureStorage: {
+    setKeyPrefix: vi.fn().mockResolvedValue(undefined),
+    get: vi.fn().mockResolvedValue(null),
+    set: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+vi.mock('capacitor-wechat', () => ({
+  Wechat: {
+    isInstalled: async () => ({ value: true }),
+    login: async () => ({ state: 'fixture', code: 'code' }),
+  },
+}));
+
+const emailResponse = { data: { access_token: 'first', refresh_token: 'first-refresh' } };
+const saved = { accessToken: 'second', refreshToken: 'second-refresh', tokenType: 'bearer' };
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+// Keep the page, login attempt, epoch changes and persistence rollback on their real code paths.
+function setup() {
+  vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+  vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+  vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+  const active = new BehaviorSubject(true);
+  const sent = deferred(), response = new Subject<typeof emailResponse>();
+  const http = {
+    post: vi.fn((url: string) => {
+      if (url === API.AUTH.WECHAT_MOBILE_START) {
+        return of({ data: { login_id: 'login', app_id: 'app', state: 'fixture', scope: 'user', expires_in: 60 } });
+      }
+      sent.resolve();
+      return response;
+    }),
+    get: vi.fn((url: string) => of({ data: url === API.AUTH.ME ? { id: 'fixture-user' } : {} })),
+  };
+  const nav = { navigateRoot: vi.fn() };
+  const notice = { showLoading: vi.fn(), hideLoading: vi.fn(), showToast: vi.fn() };
+  const data = new DataService();
+  const auth = new AuthService(http as any, data, nav as any, {} as any);
+  const user = new UserService(http as any, data, notice as any);
+  const page = new LoginPage(auth, user, notice as any, nav as any, {} as any, data,
+    { hasPending: false } as any, { snapshot: { queryParamMap: { get: () => null } } } as any,
+    { markForCheck: vi.fn() } as any, { active } as any);
+  page.ionViewWillEnter();
+  onTestFinished(() => page.ngOnDestroy());
+  page.email = 'fixture@example.invalid';
+  page.code = '000000';
+  return { page, data, auth, user, http, nav, active, sent, response };
+}
+
+async function setupRetry() {
+  const f = setup();
+  vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('storage locked'));
+  await f.data.init();
+  expect(f.page.canRestoreSession).toBe(true);
+  const reading = deferred(), result = deferred<typeof saved>();
+  vi.mocked(SecureStorage.get).mockImplementationOnce(() => {
+    reading.resolve();
+    return result.promise;
+  });
+  return { ...f, reading, result };
+}
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  localStorage.clear();
+  sessionStorage.clear();
+});
+
+describe('Login recovery with real session ownership', () => {
+  it.each(['email', 'wechat'])('prevents a late %s response from replacing the account being restored', async method => {
+    const f = await setupRetry();
+    const old = method === 'email' ? f.page.login() : f.page.loginWithWechat();
+    await f.sent.promise;
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    const retry = f.page.restoreSession();
+    await f.reading.promise;
+    f.response.next(emailResponse);
+    await old;
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    expect(f.data.auth).toBeNull();
+    expect(f.page.socialPending).toBe(true);
+    f.result.resolve(saved);
+    await retry;
+    expect(f.data.auth?.accessToken).toBe(saved.accessToken);
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('repairs an obsolete write if the page leaves during native persistence', async () => {
+    const f = setup(), writing = deferred(), finish = deferred();
+    vi.mocked(SecureStorage.set).mockImplementationOnce(() => {
+      writing.resolve();
+      return finish.promise;
+    });
+    const login = f.page.login();
+    await f.sent.promise;
+    f.response.next(emailResponse);
+    await writing.promise;
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    finish.resolve();
+    await login;
+    expect(f.data.auth).toBeNull();
+    expect(SecureStorage.remove).toHaveBeenCalledWith('session');
+    expect(f.http.get).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('checks the original region before resuming a committed login', async () => {
+    const f = setup();
+    const submit = vi.spyOn(f.auth, 'loginWithEmailCode');
+    const login = f.page.login();
+    await f.sent.promise;
+    f.active.next(false);
+    f.response.next(emailResponse);
+    expect(await submit.mock.results[0].value).toBe(true);
+    setServiceRegion('Global');
+    f.active.next(true);
+    await login;
+    expect(f.http.get).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('explains a rejected native write after the tentative login epoch changed', async () => {
+    const f = setup();
+    vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('storage full'));
+    const login = f.page.login();
+    await f.sent.promise;
+    f.response.next(emailResponse);
+    await login;
+    expect(f.data.auth).toBeNull();
+    expect(f.page.loginStatus).toBe('ACCOUNT.SESSION_SAVE_FAILED');
+    expect(f.page.socialPending).toBe(false);
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('keeps retry available after another native read error without submitting a login', async () => {
+    const f = setup();
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('storage locked'))
+      .mockRejectedValueOnce(Error('storage still locked'));
+    await f.data.init();
+    await f.page.restoreSession();
+    expect(f.page.loginStatus).toBe('ACCOUNT.SESSION_RESTORE_FAILED');
+    expect(f.page.canRestoreSession).toBe(true);
+    expect(f.page.socialPending).toBe(false);
+    expect(f.http.post).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('resumes the same native read once without loading a profile while paused', async () => {
+    const f = await setupRetry();
+    const restore = vi.spyOn(f.data, 'retryAuthRestore');
+    const retry = f.page.restoreSession();
+    await f.reading.promise;
+    f.active.next(false);
+    f.result.resolve(saved);
+    expect(await restore.mock.results[0].value).toBe(true);
+    expect(f.http.get).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    f.active.next(true);
+    await retry;
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(f.http.post).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('explains expiry on the existing login route without waiting for another view entry', async () => {
+    const f = await setupRetry();
+    vi.spyOn(f.user, 'getAllInfo').mockImplementationOnce(async () => {
+      await f.data.removeAuthData('expired');
+      return false;
+    });
+    const retry = f.page.restoreSession();
+    await f.reading.promise;
+    f.result.resolve(saved);
+    await retry;
+    expect(f.page.loginStatus).toBe('ACCOUNT.SESSION_ENDED');
+    expect(f.data.takeSessionExpiryNotice()).toBe(false);
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['logout', 'replace'])('discards a late native read after %s', async action => {
+    const f = await setupRetry();
+    const retry = f.page.restoreSession();
+    await f.reading.promise;
+    if (action === 'logout') await f.auth.clearLocalSession();
+    else await f.data.setAuthData({ ...saved, accessToken: 'replacement' });
+    f.result.resolve(saved);
+    await retry;
+    expect(f.data.auth?.accessToken).toBe(action === 'logout' ? undefined : 'replacement');
+    expect(f.page.loginStatus).toBe('');
+    expect(f.http.get).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalledWith('/');
+  });
+});

@@ -47,7 +47,7 @@ const menu = entries => `<app-menu-list appearance="settings"><div class="menu-l
 const longName = 'CSS 测试用户 长名称与多语言 Example profile name';
 
 function profileFixture(unknown) {
-  return `<div class="profile-content"><section class="account-card" aria-labelledby="account-title"><h2 id="account-title" class="visually-hidden">账号与权益</h2><button type="button" class="user-info"><span class="avatar" aria-hidden="true"><span>B</span></span><span class="info"><span class="name">${longName}</span></span><i class="profile-arrow">${icon(true)}</i></button><div class="account-card-details"><dl class="account-entitlements"><div class="account-plan"><dt class="visually-hidden">套餐</dt><dd><span class="plan-badge ${unknown ? '' : 'pro'}">${unknown ? '套餐待查询' : 'Pro'}</span></dd></div><div class="account-quota"><dt>自有设备额度</dt><dd class="device-quota">${unknown ? '待查询' : '21 / 100 台'}</dd></div></dl><button type="button" class="account-refresh" aria-label="刷新账号权益">${glyph()}</button></div>${unknown ? '<p class="account-status" role="status">更新未完成，当前显示上次获取的数据。请稍后重试。</p>' : ''}<p class="account-hint">共享设备不计入自有设备额度。</p></section><section class="profile-menu-group">${menu([['区域管理', '2 个区域'], ['自动化', ''], ['设备共享', '2 台分享给我']])}</section><section class="profile-menu-group">${menu([['自建服务器', '独立配置'], ['第三方服务', '天气与地理服务']])}</section><section class="profile-menu-group">${menu([['反馈'], ['关于我们', '版本 CSS-FIXTURE-3.0.0', false, true]])}</section><button type="button" class="support-logout">退出登录</button></div>`;
+  return `<div class="profile-content"><section class="account-card" aria-labelledby="account-title"><h2 id="account-title" class="visually-hidden">账号与权益</h2><button type="button" class="user-info"><span class="avatar" aria-hidden="true"><span>B</span></span><span class="info"><span class="name">${longName}</span></span><i class="profile-arrow">${icon(true)}</i></button><div class="account-card-details"><dl class="account-entitlements"><div class="account-plan"><dt class="visually-hidden">套餐</dt><dd><span class="plan-badge ${unknown ? '' : 'pro'}">${unknown ? '套餐待查询' : 'Pro'}</span></dd></div><div class="account-quota"><dt>自有设备额度</dt><dd class="device-quota">${unknown ? '待查询' : '21 / 100 台'}</dd></div></dl><button type="button" class="account-refresh" aria-label="刷新账号权益">${glyph()}</button></div>${unknown ? '<p class="account-status" role="status">更新未完成，当前显示上次获取的数据。请稍后重试。</p>' : ''}<p class="account-hint">共享设备不计入自有设备额度。</p></section><section class="profile-menu-group">${menu([['区域管理', '2 个区域'], ['自动化', ''], ['设备共享', '2 台分享给我'], ['原点灯设备迁入']])}</section><section class="profile-menu-group">${menu([['自建服务器', '独立配置'], ['第三方服务', '天气与地理服务']])}</section><section class="profile-menu-group">${menu([['反馈'], ['关于我们', '版本 CSS-FIXTURE-3.0.0', false, true]])}</section><button type="button" class="support-logout">退出登录</button></div>`;
 }
 
 function settingsFixture() {
@@ -131,6 +131,11 @@ try {
         check(x.right <= y.left + 0.1 || y.right <= x.left + 0.1 || x.bottom <= y.top + 0.1 || y.bottom <= x.top + 0.1, 'button targets overlap');
       }
       for (const el of root.querySelectorAll('button,summary,label:has(input[type="radio"])')) check(getComputedStyle(el).transitionDuration === '0s', `${el.tagName}.${el.className}: motion not reduced`);
+      if (kind === 'profile') {
+        const entry = rect(root.querySelector('.profile-menu-group:last-of-type .menu-row'));
+        check(entry.width >= 120 && entry.height >= 48, 'feedback target too small');
+        check(entry.bottom < rect(root.querySelector('.support-logout')).top, 'feedback overlaps logout');
+      }
       const reading = root.querySelector(kind === 'profile' ? '.name' : kind === 'settings' ? '.row-title' : kind === 'user' ? 'h1' : 'input');
       const expectedRem = kind === 'profile' || kind === 'user' ? 1.25 : kind === 'settings' ? 0.9375 : 1;
       check(Math.abs(parseFloat(getComputedStyle(reading).fontSize) - 16 * scale * expectedRem) < 0.1, 'rem text did not scale');

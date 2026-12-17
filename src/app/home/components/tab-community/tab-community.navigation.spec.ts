@@ -40,6 +40,10 @@ describe('discovery in the real production Ionic owner', () => {
     const element = debug.nativeElement as HTMLElement;
     const content = element.querySelector<HTMLIonContentElement>('ion-content')!;
     const scroll = await content.getScrollElement();
+    expect(element.querySelector('iframe')?.src).toBe('https://hub.yiyu.pro/');
+    element.querySelector<HTMLElement>('.hub-switch')!.click();
+    await fixture.whenStable();
+    expect(element.querySelector('iframe')).toBeNull();
     element.querySelector<HTMLButtonElement>('.view-all[data-category="inspiration"]')!.click();
     await fixture.whenStable();
     expect(router.url).toBe('/home/community');

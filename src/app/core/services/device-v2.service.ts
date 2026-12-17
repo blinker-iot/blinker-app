@@ -1,5 +1,5 @@
 import { HttpClient, HttpContext } from '@angular/common/http';
-import { inject, Injectable, Injector, NgZone, OnDestroy } from '@angular/core';
+import { inject, Injectable, Injector, NgZone, OnDestroy, signal } from '@angular/core';
 import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, forkJoin, fromEvent, switchMap, takeUntil, throwError, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
@@ -30,6 +30,7 @@ import { DataService } from './data.service';
 import { UserService } from './user.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DeviceV2DemandOwner, DeviceV2DirectOwner } from '../protocol/device-v2/connection-demand';
+import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
 export type { DeviceV2AccountState } from '../device-v2/account-client';
 
@@ -61,11 +62,19 @@ export class DeviceV2Service implements OnDestroy {
   private readonly client: DeviceV2AccountClient;
   private accountId?: string;
   private readonly unsubscribeBoundary: () => void;
+  private readonly localPause = signal<{
+    account: string; epoch: number; authority: string; blocked: boolean;
+  } | undefined>(undefined);
   private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
   private readonly cancelReads = new Subject<void>();
   private readonly unsubscribeAccess: () => void;
   private readonly injector = inject(Injector);
   private migrationRefresh?: MigrationRefresh;
+  // Only the two display fields accepted by the store, scoped to the current
+  // account epoch and grant. A null entry marks a late, unowned Store update.
+  private readonly inventoryPresence = new Map<string, {
+    scope: object; device: object; cloudReachable: boolean | null; cloudLastSeenAt: number | null;
+  } | null>();
 
   constructor(
     private readonly http: HttpClient,
@@ -81,22 +90,46 @@ export class DeviceV2Service implements OnDestroy {
     // The account store outlives individual device grants. Presence updates
     // otherwise re-publish the old accepted schema and values after a re-bind.
     const access = manifestCache.changes$?.subscribe(change => {
-      if (change.invalidated) this.store.clear(change.id);
+      if (!change.invalidated) return;
+      const previous = this.inventoryPresence.get(change.id);
+      this.inventoryPresence.delete(change.id);
+      this.store.clear(change.id);
+      // A fresh inventory may already have installed a different grant.
+      if (previous && previous.device === data.getDevice(change.id)) {
+        data.updateDeviceV2Presence(change.id, null, null);
+      }
     });
     this.unsubscribeAccess = () => access?.unsubscribe();
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
-      if (blocked) this.cancelCloudWork();
+      if (blocked) {
+        this.rememberLocalPause();
+        this.cancelCloudWork();
+      } else {
+        // Release is not a new demand for MQTT. Keep the home action until
+        // the user refreshes inventory or another permitted read reconnects.
+        this.localPause.update(pause => pause && { ...pause, blocked: false });
+      }
       void this.client.setSuspended(blocked).catch(() => undefined);
     });
     this.store.subscribe((logicalDeviceId, snapshot) => zone.run(() => {
       if (snapshot.manifestAccepted && snapshot.manifest) {
         manifestCache.save(logicalDeviceId, snapshot.manifest);
       }
-      data.updateDeviceV2Presence(
-        logicalDeviceId,
-        snapshot.cloudReachable,
-        snapshot.cloudLastSeenAt,
-      );
+      const current = this.inventoryPresence.get(logicalDeviceId);
+      if (!current) {
+        // An old subscription can still publish between removal and re-grant.
+        // Its timestamp must not reject the new grant's first inventory row.
+        if (snapshot.cloudReachable !== null || snapshot.cloudLastSeenAt !== null || snapshot.cloudPresenceLost) {
+          this.inventoryPresence.set(logicalDeviceId, null);
+        } else {
+          this.inventoryPresence.delete(logicalDeviceId);
+        }
+        return;
+      }
+      if (current.device !== data.getDevice(logicalDeviceId)) return;
+      current.cloudReachable = snapshot.cloudReachable;
+      current.cloudLastSeenAt = snapshot.cloudLastSeenAt;
+      data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
     }));
     data.deviceDataLoader.subscribe(loaded => {
       if (!loaded) return;
@@ -106,7 +139,10 @@ export class DeviceV2Service implements OnDestroy {
         void this.watchInventoryPresence(data).catch(() => undefined);
       }
     });
-    this.client.subscribeState(value => zone.run(() => this.state.next(value)));
+    this.client.subscribeState(value => zone.run(() => {
+      if (value !== 'stopped') this.localPause.set(undefined);
+      this.state.next(value);
+    }));
     this.accountId = data.auth?.uuid;
     data.authDataChanged.subscribe(() => {
       const nextAccountId = data.auth?.uuid;
@@ -114,7 +150,10 @@ export class DeviceV2Service implements OnDestroy {
         || (this.migrationRefresh && this.migrationRefresh.epoch !== data.sessionEpoch)
         || (this.accountId !== undefined && nextAccountId !== this.accountId);
       this.accountId = nextAccountId;
-      if (identityChanged) void this.client.reset().catch(() => undefined);
+      if (identityChanged) {
+        this.localPause.set(undefined);
+        void this.client.reset().catch(() => undefined);
+      }
     });
   }
 
@@ -151,6 +190,7 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   stop(): Promise<void> {
+    this.localPause.set(undefined);
     this.cancelCloudWork();
     return this.client.stop();
   }
@@ -466,26 +506,73 @@ export class DeviceV2Service implements OnDestroy {
     }
   }
 
-  private watchInventoryPresence(data: DataService): Promise<void> {
-    const logicalDeviceIds = data.device.list.filter(logicalDeviceId => {
-      const device = data.device.dict[logicalDeviceId];
-      return device?.config?.mode === 'bbp2'
-        && device.config.disabled !== true
-        && device.cloudEnabled === true;
-    });
-    for (const logicalDeviceId of logicalDeviceIds) {
-      // Track the grant even before the first Manifest transfer finishes.
-      this.manifestCache.scope?.(logicalDeviceId);
-      const presence = data.device.dict[logicalDeviceId]?.data;
-      if (typeof presence?.cloudReachable === 'boolean'
-        && (presence.cloudLastSeenAt === null
-          || Number.isSafeInteger(presence.cloudLastSeenAt))) {
-        this.store.applyPresence(logicalDeviceId, {
-          cloudReachable: presence.cloudReachable,
-          cloudLastSeenAt: presence.cloudLastSeenAt,
-        });
+  private rememberLocalPause(): void {
+    const account = this.data.auth?.uuid;
+    this.localPause.set(account ? {
+      account, epoch: this.data.sessionEpoch, authority: API.BASE_URL, blocked: true,
+    } : undefined);
+  }
+
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    const pause = this.localPause();
+    if (!pause || this.state.value !== 'stopped' || pause.account !== this.data.auth?.uuid
+      || pause.epoch !== this.data.sessionEpoch || pause.authority !== API.BASE_URL
+      || !this.data.deviceDataLoader.value) return undefined;
+    for (const id of this.data.device.list) {
+      const row = this.data.getDevice(id);
+      const grant = this.inventoryPresence.get(id);
+      if (row?.config?.mode === 'bbp2' && row.cloudEnabled === true && !row.config.disabled && !row.config.isPreview
+        && grant?.device === row && grant.scope === this.manifestCache.scope(id) && this.manifestCache.canDisplay(id)) {
+        return pause.blocked ? 'blocked' : 'released';
       }
     }
+    return undefined;
+  }
+
+  private watchInventoryPresence(data: DataService): Promise<void> {
+    const logicalDeviceIds: string[] = [];
+    for (const logicalDeviceId of data.device.list) {
+      const device = data.device.dict[logicalDeviceId];
+      if (device?.config?.mode !== 'bbp2' || device.config.disabled === true
+        || device.cloudEnabled !== true || !isLogicalDeviceReferenceId(logicalDeviceId)) {
+        if (this.inventoryPresence.delete(logicalDeviceId)) this.store.clear(logicalDeviceId);
+        continue;
+      }
+      // Track the grant even before the first Manifest transfer finishes.
+      const scope = this.manifestCache.scope(logicalDeviceId);
+      if (!scope || !this.manifestCache.canDisplay(logicalDeviceId)) {
+        data.updateDeviceV2Presence(logicalDeviceId, null, null);
+        continue;
+      }
+      logicalDeviceIds.push(logicalDeviceId);
+      const previous = this.inventoryPresence.get(logicalDeviceId);
+      if (previous === null) this.store.clear(logicalDeviceId);
+      const current = previous?.scope === scope ? previous
+        : { scope, device, cloudReachable: null, cloudLastSeenAt: null };
+      current.device = device;
+      this.inventoryPresence.set(logicalDeviceId, current);
+      const presence = device.data;
+      const seen = presence?.cloudLastSeenAt;
+      // A conflicting timestamp is not a new fact. Do not let one bad
+      // inventory item interrupt the remaining targets or their subscriptions.
+      if (typeof presence?.cloudReachable === 'boolean'
+        && ((seen === null && !presence.cloudReachable) || (Number.isSafeInteger(seen) && seen >= 0))
+        && !(seen !== null && seen === current.cloudLastSeenAt && current.cloudReachable !== null
+          && presence.cloudReachable !== current.cloudReachable)) {
+        this.store.applyPresence(logicalDeviceId, {
+          cloudReachable: presence.cloudReachable,
+          cloudLastSeenAt: seen,
+        });
+      }
+      // Store notifications are synchronous, but stale/repeated inventory
+      // produces no notification. Repair only the row that started this read.
+      if (this.inventoryPresence.get(logicalDeviceId) === current && data.getDevice(logicalDeviceId) === device
+        && (device.data.cloudReachable !== current.cloudReachable
+          || device.data.cloudLastSeenAt !== current.cloudLastSeenAt)) {
+        data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
+      }
+    }
+    if (wiFiProvCloudBoundary.blocked && logicalDeviceIds.length) this.rememberLocalPause();
     return this.client.watchPresence(logicalDeviceIds);
   }
 }

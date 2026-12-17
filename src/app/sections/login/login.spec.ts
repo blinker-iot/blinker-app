@@ -39,7 +39,8 @@ async function render() {
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
       provideHttpClient(), provideHttpClientTesting(), AuthService,
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap({}) } } },
-      { provide: DataService, useValue: { auth: null } },
+      { provide: DataService, useValue: { auth: null, sessionEpoch: 0,
+        takeSessionExpiryNotice: vi.fn(() => false), getInstallationId: () => 'fixture-installation' } },
       { provide: UserService, useValue: { getAllInfo: vi.fn() } },
       { provide: NoticeService, useValue: notice },
       { provide: NtfyService, useValue: { revoke: vi.fn() } },
@@ -90,6 +91,70 @@ describe('Login email-code production template and lifecycle', () => {
       if (vi.isFakeTimers()) vi.clearAllTimers();
       vi.useRealTimers(); vi.restoreAllMocks();
     }
+  });
+
+  it('shows a local, actionable message when the real email login rejects, then accepts a fresh retry', async () => {
+    const f = await render();
+    f.page.code = '123456';
+    const send = async () => {
+      const pending = f.page.login();
+      await f.settle();
+      const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+      expect(request.request.method).toBe('POST');
+      request.flush({ errorCode: 'AUTH_VERIFICATION_FAILED', message: 'private detail' },
+        { status: 401, statusText: 'Unauthorized' });
+      await pending;
+      await f.settle();
+    };
+    await send();
+    const msg = f.element.querySelector('.login-status[role="status"]');
+    expect(msg?.textContent).toContain('ACCOUNT.EMAIL_LOGIN_FAILED');
+    expect(msg?.textContent).not.toMatch(/private|123456|AUTH_VERIFICATION|offline@/);
+    expect(f.page.socialPending).toBe(false);
+    await send();
+    expect(f.notice.hideLoading).toHaveBeenCalledTimes(2);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  it('announces a forced sign-out once on entry without retaining old form details', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    f.page.ionViewWillLeave();
+    f.page.code = '123456';
+    vi.mocked(data.takeSessionExpiryNotice).mockReturnValueOnce(true);
+    f.page.ionViewWillEnter();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.SESSION_ENDED');
+    expect(f.page.code).toBe('');
+    expect(f.page.email).toBe('');
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+  });
+
+  it('offers a recovery only after storage failed, and uses it instead of sending another login', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    const recovery = vi.fn(async (current: () => boolean) => {
+      if (!current()) return false;
+      Object.assign(data, { sessionEpoch: 1, canRetryAuthRestore: false,
+        auth: { accessToken: 'test', refreshToken: 'test-refresh' } });
+      return true;
+    });
+    Object.assign(data, { canRetryAuthRestore: true, retryAuthRestore: recovery });
+    f.fixture.componentRef.changeDetectorRef.markForCheck();
+    await f.settle();
+    const retry = f.element.querySelector<HTMLButtonElement>('.retry-session')!;
+    expect(retry.type).toBe('button');
+    retry.click();
+    await f.settle();
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(TestBed.inject(UserService).getAllInfo).toHaveBeenCalledOnce();
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    f.http.expectNone(() => true);
   });
 
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {
@@ -159,7 +224,8 @@ describe('Login email-code production template and lifecycle', () => {
     f.button.click(); f.button.click();
     const request = await f.issuedEmailRequest();
     request.flush({ status: 200, data: null }); await f.settle();
-    expect(f.notice.showLoading).toHaveBeenCalledTimes(1);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    expect(f.notice.hideLoading).not.toHaveBeenCalled();
     expect(interval).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1000); f.fixture.detectChanges();
     expect(f.page.countdown).toBe(59);
@@ -175,16 +241,70 @@ describe('Login email-code production template and lifecycle', () => {
     expect(f.page.countdown).toBe(0);
   });
 
-  it('does not begin Auth HTTP after destruction while the loading overlay is pending', async () => {
+  it('does not dispatch a challenge after immediate destruction', async () => {
     const f = await render(), interval = vi.spyOn(globalThis, 'setInterval');
-    let presented!: () => void;
-    f.notice.showLoading.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
-    f.button.click(); await f.settle();
+    f.button.click();
+    f.fixture.destroy(); await f.settle();
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    f.fixture.destroy(); presented(); await f.settle();
-    f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    expect(f.notice.hideLoading).toHaveBeenCalledTimes(1);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
     expect(interval).not.toHaveBeenCalled(); expect(f.page.countdown).toBe(0);
+  });
+
+  it('cancels a pending challenge inline and never posts the abandoned code request', async () => {
+    const f = await render();
+    f.button.click(); await f.settle();
+    const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+    const progress = f.element.querySelector('.code-progress')!;
+    expect(progress.textContent).toContain('ACCOUNT.CODE_PREPARING');
+    expect(f.button.disabled).toBe(true);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    progress.querySelector('button')!.click(); await f.settle();
+    expect(challenge.cancelled).toBe(true);
+    expect(f.button.disabled).toBe(false);
+    expect(f.element.querySelector('.code-progress')).toBeNull();
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.button.click();
+    const issued = await f.issuedEmailRequest();
+    expect(f.element.querySelector('.code-progress')?.textContent).toContain('ACCOUNT.CODE_SENDING');
+    expect(f.element.querySelector('.code-progress button')).toBeNull();
+    expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(true);
+    issued.flush({ status: 200, data: null }); await f.settle();
+    expect(f.page.countdown).toBe(60);
+    expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(false);
+    expect(f.element.querySelector('.code-progress')).toBeNull();
+  });
+
+  it.each(['edit', 'leave', 'cancel', 'destroy'])('aborts slow code preparation on %s even if the solver later resolves', async action => {
+    const f = await render();
+    const { solveChallenge } = await import('altcha-lib/v1');
+    let complete!: (result: { number: number; took: number }) => void;
+    const controller = new AbortController();
+    vi.mocked(solveChallenge).mockReturnValueOnce({ controller, promise: new Promise(resolve => { complete = resolve; }) });
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100,
+      salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(f.button.disabled).toBe(true);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    if (action === 'edit') {
+      const input = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+      input.value = 'changed@example.invalid';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (action === 'leave') {
+      f.page.ionViewWillLeave(); f.page.ionViewWillEnter();
+    } else if (action === 'destroy') f.fixture.destroy();
+    else f.element.querySelector<HTMLButtonElement>('.code-progress button')!.click();
+    expect(controller.signal.aborted).toBe(true);
+    complete({ number: 7, took: 55000 });
+    await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.page.countdown).toBe(0);
+    if (action !== 'destroy') expect(f.button.disabled).toBe(false);
   });
 
   it('rejects an invalid address in the real form without requesting a challenge or starting a timer', async () => {
@@ -304,20 +424,18 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
-  it.each(['cached-page', 'background'])('D6 does not start Auth HTTP when %s while loading is pending', async hidden => {
+  it.each(['cached-page', 'background'])('D6 does not dispatch from a page hidden before the challenge (%s)', async hidden => {
     const f = await render();
-    let presented!: () => void;
-    f.notice.showLoading.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
-    f.button.click(); await f.settle();
-    if (hidden === 'cached-page') (f.page as any).ionViewWillLeave?.();
+    f.button.click();
+    if (hidden === 'cached-page') f.page.ionViewWillLeave();
     else f.active.next(false);
-    presented(); await f.settle();
-    expect(f.notice.hideLoading).toHaveBeenCalledTimes(1);
+    await f.settle();
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
     expect(f.notice.showToast).not.toHaveBeenCalled();
     expect(f.page.countdown).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    if (hidden === 'cached-page') (f.page as any).ionViewWillEnter?.();
+    if (hidden === 'cached-page') f.page.ionViewWillEnter();
     else f.active.next(true);
     await f.settle();
     expect(f.button.disabled).toBe(false);
@@ -325,10 +443,10 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
-  it('D6 starts the cooldown at accepted HTTP response rather than delayed loading dismissal', async () => {
+  it('D6 starts the cooldown immediately on acceptance even if the toast is still pending', async () => {
     const f = await render();
     let dismissed!: () => void;
-    f.notice.hideLoading.mockImplementationOnce(() => new Promise<void>(resolve => { dismissed = resolve; }));
+    f.notice.showToast.mockImplementationOnce(() => new Promise<void>(resolve => { dismissed = resolve; }));
     f.button.click();
     const request = await f.issuedEmailRequest();
     request.flush({ status: 200, data: null }); await f.settle();

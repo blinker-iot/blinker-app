@@ -128,6 +128,18 @@
                 }
               ]
             },
+            "phone-qa-redmi-8266-lab195": {
+              "outputPath": { "base": "dist/phone-qa/redmi-8266-lab195", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "define": { "BLINKER_ESP8266_LAB": "true" },
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.phone-qa-redmi-8266-lab195.ts"
+                }
+              ]
+            },
             "phone-qa-redmi": {
               "outputPath": { "base": "dist/phone-qa/redmi", "browser": "browser" },
               "browser": "src/main.phone-qa.ts",
@@ -147,6 +159,17 @@
                 {
                   "replace": "src/environments/environment.ts",
                   "with": "src/environments/environment.phone-qa-honor.ts"
+                }
+              ]
+            },
+            "phone-qa-honor-timer": {
+              "outputPath": { "base": "dist/phone-qa/honor-timer", "browser": "browser" },
+              "browser": "src/main.phone-qa.ts",
+              "tsConfig": "tsconfig.phone-qa.json",
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.tmp.honor-timer.ts"
                 }
               ]
             },

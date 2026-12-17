@@ -15,6 +15,9 @@
       </div>
       <h1>感谢你的反馈</h1>
       <p>“{{ selectedTypeLabel }}”已成功提交。需要进一步了解情况时，我们会通过你填写的联系方式与你联系。</p>
+      @if (submittedDiagnosticsPreview) {
+      <div class="diagnostics-section"><span class="field-label">本次提交的诊断日志</span><p class="diagnostics-note" role="status">{{ diagnosticsNotice }}</p><pre class="diagnostics-preview" tabindex="0">{{ submittedDiagnosticsPreview }}</pre></div>
+      }
       <button type="button" class="primary-action success-action" (click)="returnToProfile()">
         返回我的
       </button>
@@ -31,7 +34,7 @@
             type="button"
             class="type-option"
             [class.selected]="feedbackType === type.value"
-            [disabled]="isSubmitting"
+            [disabled]="isSubmitting || submissionRecorded"
             role="radio"
             [attr.aria-checked]="feedbackType === type.value"
             (click)="selectType(type.value)"
@@ -73,7 +76,7 @@
             maxlength="80"
             placeholder="用一句话概括问题或建议"
             autocomplete="off"
-            [disabled]="isSubmitting"
+            [disabled]="isSubmitting || submissionRecorded"
           />
           <span class="field-count" id="feedback-title-count">{{ title.length }}/80</span>
         </label>
@@ -90,7 +93,7 @@
             maxlength="2000"
             rows="8"
             placeholder="请详细说明发生了什么、如何复现，以及你期望的结果……"
-            [disabled]="isSubmitting"
+            [disabled]="isSubmitting || submissionRecorded"
           ></textarea>
           <span class="field-count" id="feedback-content-count">{{ content.length }}/2000</span>
         </label>
@@ -109,11 +112,21 @@
             placeholder="便于我们与你进一步沟通"
             inputmode="email"
             autocomplete="email"
-            [disabled]="isSubmitting"
+            [disabled]="isSubmitting || submissionRecorded"
           />
         </label>
       </section>
 
+      <div class="diagnostics-section">
+        <div class="diagnostics-controls">
+          <label class="diagnostics-choice"><input type="checkbox" name="includeDiagnostics" [(ngModel)]="includeDiagnostics" (ngModelChange)="onDiagnosticsChange()" [disabled]="isSubmitting || submissionRecorded" /><span>同步提交诊断日志</span></label>
+          @if (includeDiagnostics) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics()" [disabled]="isSubmitting || submissionRecorded || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>刷新</button> }
+        </div>
+        @if (includeDiagnostics) {
+        <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>
+        @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" aria-label="将发送的诊断日志">{{ diagnosticsPreview }}</pre> }
+        }
+      </div>
       <aside class="feedback-tips">
         <i class="fa-light fa-lightbulb-on" aria-hidden="true"></i>
         <div>
@@ -131,7 +144,8 @@
       </div>
       }
 
-      <button type="submit" class="primary-action" [disabled]="isSubmitting">
+      @if (submissionRecorded) { <button type="button" class="diagnostics-refresh" (click)="writeNewFeedback()">写新反馈</button> }
+      <button type="submit" class="primary-action" [disabled]="isSubmitting || submissionRecorded">
         @if (isSubmitting) {
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <span>正在提交</span>

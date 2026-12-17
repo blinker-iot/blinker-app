@@ -4,7 +4,7 @@ import { Browser } from '@capacitor/browser';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { NavController } from '@ionic/angular/standalone';
-import { firstValueFrom, timeout } from 'rxjs';
+import { firstValueFrom, fromEvent, takeUntil, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
@@ -25,7 +25,19 @@ import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
+export interface EmailCodeGuard {
+  readonly signal: AbortSignal;
+  readonly canSend: () => boolean;
+  readonly onSending: () => void;
+}
+
+export interface LoginGuard {
+  readonly isCurrent: () => boolean;
+  readonly onPersistenceError: () => void;
+}
+
 interface LoginAttempt {
+  readonly guard?: LoginGuard;
   readonly sequence: number;
   readonly epoch: number;
   readonly scope: AuthSessionScope;
@@ -71,7 +83,11 @@ interface PendingWechatBind {
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
-  private emailCodeRequest: Promise<boolean> | null = null;
+  private emailCodeRequest?: {
+    email: string;
+    guard?: EmailCodeGuard;
+    result: Promise<boolean>;
+  };
   private pendingWechatBind: PendingWechatBind | null = null;
   private loginSequence = 0;
   private githubStarting = false;
@@ -216,19 +232,24 @@ export class AuthService {
     }
   }
 
-  sendEmailCode(email: string): Promise<boolean> {
-    if (this.emailCodeRequest) return this.emailCodeRequest;
-    this.emailCodeRequest = this.sendEmailCodeOnce(email).finally(() => {
-      this.emailCodeRequest = null;
+  sendEmailCode(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+    const pending = this.emailCodeRequest;
+    if (pending && !pending.guard?.signal.aborted) {
+      // A different page or address must not inherit the original receipt.
+      return pending.email === email && pending.guard === guard ? pending.result : Promise.resolve(false);
+    }
+    const result = this.sendEmailCodeOnce(email, guard).finally(() => {
+      if (this.emailCodeRequest?.result === result) this.emailCodeRequest = undefined;
     });
-    return this.emailCodeRequest;
+    this.emailCodeRequest = { email, guard, result };
+    return result;
   }
 
-  async loginWithEmailCode(email: string, code: string): Promise<boolean> {
+  async loginWithEmailCode(email: string, code: string, guard?: LoginGuard): Promise<boolean> {
     if (this.wechatBindingRunning) return false;
     this.wechatTicket.set(null);
     const verified = this.getPendingWechatBind();
-    const attempt = this.beginLogin();
+    const attempt = this.beginLogin(guard);
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<AuthTokenResponseData | WechatTicket>>(
@@ -303,9 +324,9 @@ export class AuthService {
     };
   }
 
-  async loginWithWechat(): Promise<boolean> {
+  async loginWithWechat(guard?: LoginGuard): Promise<boolean> {
     if (this.emailNeedsWechatBinding || this.wechatBindingRunning) return false;
-    const attempt = this.beginLogin();
+    const attempt = this.beginLogin(guard);
     this.pendingWechatBind = null;
     const platform = Capacitor.getPlatform();
     if (!Capacitor.isNativePlatform() || (platform !== 'android' && platform !== 'ios')) {
@@ -338,11 +359,11 @@ export class AuthService {
     }
   }
 
-  async completeWechatLogin(email?: string, code?: string): Promise<WechatCompletionResult> {
+  async completeWechatLogin(email?: string, code?: string, guard?: LoginGuard): Promise<WechatCompletionResult> {
     if (this.wechatBindingRunning || this.emailNeedsWechatBinding) return 'failed';
     const pending = this.getPendingWechatBind();
     if (!pending) return 'expired';
-    const attempt = this.beginLogin();
+    const attempt = this.beginLogin(guard);
     this.wechatBindingRunning = true;
     try {
       const response = await firstValueFrom(
@@ -385,10 +406,13 @@ export class AuthService {
     return true;
   }
 
-  async bindWechatForLogin(): Promise<WechatBindingResult> {
+  async bindWechatForLogin(guard?: LoginGuard): Promise<WechatBindingResult> {
     if (this.wechatBindingRunning) return 'failed';
     const pending = this.wechatTicket();
-    if (!pending || !this.isLoginAttemptCurrent(pending.attempt) ||
+    // Binding is a new UI request. Preserve the ticket's original login,
+    // account and region fences, but retire the completed form's guard.
+    const attempt = pending && { ...pending.attempt, guard };
+    if (!pending || !attempt || !this.isLoginAttemptCurrent(attempt) ||
       (pending.expiresAt !== undefined && Date.now() >= pending.expiresAt)) {
       this.cancelEmailWechatBinding();
       return 'expired';
@@ -396,7 +420,6 @@ export class AuthService {
     const platform = Capacitor.getPlatform();
     if (!Capacitor.isNativePlatform() || (platform !== 'android' && platform !== 'ios')) return 'unsupported';
     this.wechatBindingRunning = true;
-    const attempt = pending.attempt;
     try {
       const deviceId = this.dataService.getInstallationId();
       const verified = this.getPendingWechatBind();
@@ -625,19 +648,27 @@ export class AuthService {
     }
   }
 
-  private async sendEmailCodeOnce(email: string): Promise<boolean> {
+  private async sendEmailCodeOnce(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+    const scope = captureAuthSessionScope();
+    const eligible = () => isAuthSessionScopeCurrent(scope)
+      && (!guard || (!guard.signal.aborted && guard.canSend()));
     try {
+      if (!eligible()) return false;
+      const source = this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE);
       const challenge = await firstValueFrom(
-        this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE),
+        guard ? source.pipe(takeUntil(fromEvent(guard.signal, 'abort'))) : source,
       );
-      if (!this.isValidChallenge(challenge)) return false;
-      const solution = await solveChallenge(
+      if (!eligible() || !this.isValidChallenge(challenge)) return false;
+      const work = solveChallenge(
         challenge.challenge,
         challenge.salt,
         challenge.algorithm,
         challenge.maxnumber,
-      ).promise;
-      if (!solution) return false;
+      );
+      const cancel = () => work.controller.abort();
+      guard?.signal.addEventListener('abort', cancel, { once: true });
+      const solution = await work.promise.finally(() => guard?.signal.removeEventListener('abort', cancel));
+      if (!solution || !eligible()) return false;
 
       const altcha = this.encodeAltchaPayload({
         algorithm: challenge.algorithm,
@@ -646,6 +677,8 @@ export class AuthService {
         salt: challenge.salt,
         signature: challenge.signature,
       });
+      // After dispatch, wait for one authoritative response even if hidden.
+      guard?.onSending();
       const response = await firstValueFrom(
         this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { email, altcha }),
       );
@@ -687,18 +720,23 @@ export class AuthService {
     };
   }
 
-  private beginLogin(): LoginAttempt {
+  private beginLogin(guard?: LoginGuard): LoginAttempt {
     return {
+      guard,
       sequence: ++this.loginSequence,
       epoch: this.dataService.sessionEpoch,
       scope: captureAuthSessionScope(),
     };
   }
 
-  private isLoginAttemptCurrent(attempt: LoginAttempt): boolean {
+  private ownsLogin(attempt: LoginAttempt): boolean {
     return this.loginSequence === attempt.sequence
-      && this.dataService.sessionEpoch === attempt.epoch
-      && isAuthSessionScopeCurrent(attempt.scope);
+      && isAuthSessionScopeCurrent(attempt.scope)
+      && (!attempt.guard || attempt.guard.isCurrent());
+  }
+
+  private isLoginAttemptCurrent(attempt: LoginAttempt): boolean {
+    return this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch;
   }
 
   private async storeLoginAuth(auth: AuthData, attempt: LoginAttempt): Promise<boolean> {
@@ -707,14 +745,21 @@ export class AuthService {
       await this.clearPendingGithubLogin();
       if (!this.isLoginAttemptCurrent(attempt)) return false;
     }
-    bindAuthSessionScope(auth, attempt.scope, () => this.loginSequence === attempt.sequence);
-    return await this.dataService.setAuthData(auth) && this.isLoginCommitCurrent(attempt);
+    bindAuthSessionScope(auth, attempt.scope, () => this.ownsLogin(attempt));
+    try {
+      return await this.dataService.setAuthData(auth) && this.isLoginCommitCurrent(attempt);
+    } catch (error) {
+      // A failed write rolls back the account but still consumes its epoch.
+      if (this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch + 1) {
+        attempt.guard?.onPersistenceError();
+      }
+      throw error;
+    }
   }
 
   private isLoginCommitCurrent(attempt: LoginAttempt): boolean {
-    return this.loginSequence === attempt.sequence
-      && this.dataService.sessionEpoch === attempt.epoch + 1
-      && isAuthSessionScopeCurrent(attempt.scope) && this.isLogin();
+    return this.ownsLogin(attempt)
+      && this.dataService.sessionEpoch === attempt.epoch + 1 && this.isLogin();
   }
 
   private async storeLegacyAuth(response: BlinkerResponse, attempt: LoginAttempt): Promise<boolean> {

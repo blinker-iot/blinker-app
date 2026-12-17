@@ -6,6 +6,7 @@ import { provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslatePipe } from '@ngx-translate/core';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
@@ -95,6 +96,63 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     fixture = TestBed.createComponent(TabDeviceComponent);
     editor = fixture.debugElement.injector.get(DeviceCardEditor);
     expect(fixture.componentInstance.cardEditor).toBe(editor);
+    await settled();
+  });
+
+  it('leaves cached cards accessible and offers a single reload only after a confirmed hotspot close', async () => {
+    const ui = TestBed.inject(DeviceUiPort);
+    let pause: string | undefined = 'blocked';
+    Object.defineProperty(ui, 'inventoryCloudPause', { get: () => pause });
+    const reload = TestBed.inject(UserService).getAllInfo;
+    const root = fixture.nativeElement as HTMLElement;
+    const notice = () => root.querySelector<HTMLElement>('.inventory-notice');
+    const refresh = async () => {
+      data.userLoadError.next(null);
+      await settled();
+    };
+    await refresh();
+    expect(notice()?.textContent).toContain('配网');
+    expect(notice()?.querySelector('button')).toBeNull();
+    expect(root.querySelector('deviceblock-zone')).toBeTruthy();
+    await fixture.componentInstance.retryInventory();
+    expect(reload).not.toHaveBeenCalled();
+    pause = 'released';
+    await refresh();
+    expect(notice()?.textContent).toContain('云端连接已暂停');
+    expect(reload).not.toHaveBeenCalled();
+    const button = notice()!.querySelector('button')!;
+    TestBed.inject(AppVisibilityService).active.next(false);
+    button.click();
+    expect(reload).not.toHaveBeenCalled();
+    TestBed.inject(AppVisibilityService).active.next(true);
+    button.click(); button.click();
+    expect(reload).toHaveBeenCalledOnce();
+    pause = undefined;
+    await refresh();
+    expect(notice()).toBeNull();
+    expect(ui.sendCommand).not.toHaveBeenCalled();
+    expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('holds a generic reload during Local even without an eligible cloud card or a previous pause', async () => {
+    const reload = TestBed.inject(UserService).getAllInfo;
+    const button = () => fixture.nativeElement.querySelector('.inventory-notice button') as HTMLButtonElement | null;
+    data.device.list = [];
+    data.deviceLoadError.next({ httpStatus: 503 });
+    await settled();
+    expect(button()).toBeTruthy();
+    const lease = wiFiProvCloudBoundary.enter();
+    try {
+      await fixture.componentInstance.retryInventory();
+      expect(reload).not.toHaveBeenCalled();
+      await settled();
+      expect(button()).toBeNull();
+    } finally { await lease.retire(async () => undefined); }
+    await settled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(button()).toBeTruthy();
+    button()!.click();
+    expect(reload).toHaveBeenCalledOnce();
     await settled();
   });
 

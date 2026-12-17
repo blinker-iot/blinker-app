@@ -133,6 +133,30 @@ describe('DeviceSettingsPage V2 access flow', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['ble', 'wifi'])('blocks an unsealed BLE binding on a %s card without falling back to Cloud', deviceType => {
+    const profile = readTaskCarrierProfile({ value: {
+      contract: 'admin-ble-tasks/3', sealed: false,
+      bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: logicalDeviceId, authorityOperation: 1 }],
+    } });
+    const f = harness('confirm', undefined, profile);
+    try {
+      f.device.deviceType = deviceType;
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      f.data.auth.uuid = 'other';
+      const previous = timer();
+      if (deviceType === 'wifi') {
+        expect(previous.disabled).toBe(false); expect(previous.description).toContain('云端');
+      } else expect(previous.disabled).toBe(true);
+      f.data.auth.uuid = 'owner';
+      const entry = timer();
+      f.page.selectMenuItem(previous);
+      f.page.selectMenuItem({ ...entry, disabled: false, route: `/device-manager/${logicalDeviceId}/timer` });
+      expect.soft(f.nav.navigateForward).not.toHaveBeenCalled();
+      expect(entry.disabled).toBe(true); expect(entry.showChevron).toBe(false);
+      expect(entry.route).toBeUndefined(); expect(entry.description).toContain('蓝牙定时暂不可用');
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('keeps one task entry for ordinary WiFi candidates without promising firmware support or a fixed capacity', () => {
     const f = harness(); f.device.deviceType = 'wifi';
     const entry = f.page.deviceMenuItems.find(item => item.id === 'timer')!;

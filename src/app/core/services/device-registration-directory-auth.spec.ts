@@ -12,7 +12,7 @@ import { DataService } from './data.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 
 const labBuild = {
-  production: true, labOtaEnabled: true, labOppoRegistrationDirectory: true,
+  production: true, labOtaEnabled: true, labRegistrationDirectory: true,
   gatewayBaseUrl: 'http://192.168.0.195:17000',
 };
 const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);

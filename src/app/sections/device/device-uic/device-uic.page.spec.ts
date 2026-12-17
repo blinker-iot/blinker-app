@@ -36,7 +36,7 @@ describe('interface studio workflow', () => {
     page = new DeviceUicPage(
       { snapshot: { paramMap: { get: () => 'device-1' }, data: {} } } as never,
       { navigateRoot, navigateForward } as never,
-      { device: { dict: { 'device-1': device } }, userDataLoader: new BehaviorSubject(false) } as never,
+      { device: { dict: { 'device-1': device } }, auth: { accessToken: 'fixture' }, userDataLoader: new BehaviorSubject(false) } as never,
       { saveDeviceConfig: saveConfig } as never, { showToast: vi.fn().mockResolvedValue(undefined) } as never,
       {
         watchState: () => state, watchConnection: () => new BehaviorSubject('ready'),

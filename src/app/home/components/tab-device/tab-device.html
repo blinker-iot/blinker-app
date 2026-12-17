@@ -61,7 +61,9 @@
     @if (inventoryNotice; as notice) {
     <div class="inventory-notice" role="status">
       <span>{{ notice }}</span>
+      @if (!inventoryBlocked) {
       <button type="button" (click)="retryInventory()" [disabled]="retrying">重新加载</button>
+      }
     </div>
     }
     @if (showImports) {

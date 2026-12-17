@@ -915,6 +915,10 @@ export class DeviceUiPort {
     }
   }
 
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    return this.deviceV2.inventoryCloudPause;
+  }
+
   async refreshCardStates(logicalDeviceIds: readonly string[], signal: AbortSignal): Promise<void> {
     const accountEpoch = this.data.sessionEpoch;
 
@@ -1231,9 +1235,11 @@ export class DeviceUiPort {
 
   private cachedSnapshot(
     logicalDeviceId: string,
-    manifest: DeviceV2Manifest | undefined = this.manifestCache?.load?.(logicalDeviceId),
+    supplied?: DeviceV2Manifest,
   ): DeviceUiSnapshot | undefined {
-
+    // The legacy production transform loses the receiver of a nested optional
+    // call in a parameter initializer. Read the cache in the method body.
+    const manifest = supplied ?? this.manifestCache?.load?.(logicalDeviceId);
     return manifest ? {
       fromCache: true,
       manifestRevision: manifest.revision,

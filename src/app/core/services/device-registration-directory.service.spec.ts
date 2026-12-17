@@ -10,7 +10,7 @@ import { DeviceRegistrationDirectoryService } from './device-registration-direct
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 
 const labBuild = {
-  production: true, labOtaEnabled: true, labOppoRegistrationDirectory: true,
+  production: true, labOtaEnabled: true, labRegistrationDirectory: true,
   gatewayBaseUrl: 'http://192.168.0.195:17000',
 };
 const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);
@@ -38,7 +38,7 @@ function fixture() {
   return { get, data, active, directory, refresh: () => directory.refresh(new AbortController().signal) };
 }
 
-describe('foreground OPPO registration directory', () => {
+describe('foreground Android lab registration directory', () => {
   beforeEach(() => {
     Object.assign(environment, labBuild);
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
@@ -89,9 +89,9 @@ describe('foreground OPPO registration directory', () => {
 
   it('never reads for a disabled profile, shared card, missing tenant or offline catalog', async () => {
     const h = fixture();
-    Object.assign(environment, { labOppoRegistrationDirectory: false });
+    Object.assign(environment, { labRegistrationDirectory: false });
     await h.refresh();
-    Object.assign(environment, { labOppoRegistrationDirectory: true });
+    Object.assign(environment, { labRegistrationDirectory: true });
     h.data.device.dict[cloud].config.isShared = true;
     await h.refresh();
     h.data.device.dict[cloud].config.isShared = false;

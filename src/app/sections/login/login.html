@@ -63,6 +63,11 @@
     </div>
     } @else {
     <form class="form-box" (ngSubmit)="login()" #formBox="ngForm">
+      @if (canRestoreSession && !wechatNeedsBinding) {
+        <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
+          {{ 'ACCOUNT.RETRY_SESSION' | translate }}
+        </button>
+      }
       <div class="input-box">
         <div class="item-img">
           <i class="fal fa-envelope"></i>
@@ -70,6 +75,7 @@
         <input
           type="email"
           [(ngModel)]="email"
+          (ngModelChange)="cancelCodePreparation()"
           name="email"
           autocomplete="email"
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
@@ -99,7 +105,7 @@
         <button
           type="button"
           class="send-code-btn"
-          [disabled]="countdown > 0 || socialPending"
+          [disabled]="countdown > 0 || preparingCode || socialPending"
           (click)="sendCode($event)"
         >
           @if (countdown === 0) {
@@ -109,6 +115,17 @@
           }
         </button>
       </div>
+      @if (preparingCode || sendingCode) {
+        <div class="code-progress">
+          <span role="status">{{ (preparingCode ? 'ACCOUNT.CODE_PREPARING' : 'ACCOUNT.CODE_SENDING') | translate }}</span>
+          @if (preparingCode) {
+            <button type="button" (click)="cancelCodePreparation()">{{ 'ACCOUNT.CODE_CANCEL' | translate }}</button>
+          }
+        </div>
+      }
+      @if (loginStatus) {
+        <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
+      }
       <div class="login-tip">
         {{(wechatNeedsBinding ? 'ACCOUNT.WECHAT_BIND_TIP' : 'ACCOUNT.LOGIN_TIP') | translate}}
       </div>

@@ -8,6 +8,7 @@ import {
   HttpHandler,
   HttpInterceptor,
   HttpRequest,
+  HttpResponse,
 } from '@angular/common/http';
 import { NavController } from '@ionic/angular/standalone';
 import {
@@ -38,7 +39,7 @@ import {
 import { DataService } from '../services/data.service';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../services/auth-session-scope';
 import { authDiagnostics } from './auth-diagnostics';
-import { recordFeedbackFailure } from '../../sections/feedback/feedback-diagnostics';
+import { recordFeedbackFailure, recordFeedbackHttpEvent } from '../../sections/feedback/feedback-diagnostics';
 
 type AuthSessionBinding = NonNullable<ReturnType<typeof getAuthSessionBinding>>;
 const REQUEST_RETRIED = new HttpContextToken<boolean>(() => false);
@@ -47,6 +48,9 @@ const REQUEST_AUTH_BINDING = new HttpContextToken<AuthSessionBinding | null>(() 
 const REQUEST_AUTH_EPOCH = new HttpContextToken<number>(() => -1);
 // Opt-in for management operations whose caller must reconcile explicitly.
 export const GATEWAY_NO_AUTH_REPLAY = new HttpContextToken<boolean>(() => false);
+// A typed caller may need the original wire fields to validate a conflict.
+// Normalization drops extra fields, aliases "code" and coerces values to strings.
+export const GATEWAY_PRESERVE_CONFLICT = new HttpContextToken<boolean>(() => false);
 const GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const GATEWAY_UPLOAD_TIMEOUT_MS = 120_000;
 let requestSequence = 0;
@@ -121,6 +125,32 @@ export class ServerInterceptor implements HttpInterceptor {
     request: HttpRequest<unknown>,
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
+    // Keep admission and session capture synchronous; do not move them into defer.
+    const source = this.interceptOwned(request, next);
+    return defer(() => {
+      const started = performance.now();
+      let status: number | null = null;
+      let outcome: 'response' | 'error' | 'cancelled' = 'cancelled';
+      return source.pipe(
+        tap({
+          next: result => { if (result instanceof HttpResponse) { status = result.status; outcome = 'response'; } },
+          error: error => {
+            outcome = 'error';
+            try {
+              status = error instanceof GatewayHttpError ? error.httpStatus : typeof error?.status === 'number' ? error.status : null;
+            } catch { status = null; }
+          },
+        }),
+        finalize(() => recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
+          durationMs: performance.now() - started, outcome })),
+      );
+    });
+  }
+
+  private interceptOwned(
+    request: HttpRequest<unknown>,
+    next: HttpHandler,
+  ): Observable<HttpEvent<unknown>> {
     if (request.url.startsWith(API.BASE_URL + '/api/')) {
       const requestedRegion = request.headers.get('x-region');
 
@@ -172,7 +202,7 @@ export class ServerInterceptor implements HttpInterceptor {
               const joinedCurrentSession = joinedRefresh && prepared.method === 'GET' &&
                 this.dataService.sessionEpoch === requestEpoch &&
                 prepared.headers.get('x-region') === getServiceRegion();
-              if ((matchesCurrent || joinedCurrentSession) && this.isTransientRefreshFailure(normalized)) {
+              if ((matchesCurrent || joinedCurrentSession) && !this.isRefreshRejection(normalized)) {
                 authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
                 return throwError(() => normalized);
               }
@@ -231,6 +261,10 @@ export class ServerInterceptor implements HttpInterceptor {
         }
         authDiagnostics.record('session-retained', error instanceof HttpErrorResponse ? error.status : 0,
           'AUTH_RECOVERY_SKIPPED');
+        if (error instanceof HttpErrorResponse && error.status === 409 &&
+            prepared.context.get(GATEWAY_NO_AUTH_REPLAY) && prepared.context.get(GATEWAY_PRESERVE_CONFLICT)) {
+          return throwError(() => error);
+        }
         return throwError(() => this.normalizeError(error));
       }),
     );
@@ -497,9 +531,10 @@ export class ServerInterceptor implements HttpInterceptor {
       this.refreshSource.refreshToken === tokens.refreshToken;
   }
 
-  private isTransientRefreshFailure(error: GatewayHttpError): boolean {
-    return [0, 408, 425, 429].includes(error.httpStatus) ||
-      (error.httpStatus >= 500 && error.httpStatus <= 599);
+  private isRefreshRejection(error: GatewayHttpError): boolean {
+    // Routing, parsing and request errors cannot establish revocation. Fail
+    // this operation without replay. An incomplete pair is already a 401.
+    return error.httpStatus === 401 || error.httpStatus === 403;
   }
 
   private expireSessionAndThrow(
@@ -527,7 +562,7 @@ export class ServerInterceptor implements HttpInterceptor {
     if (this.dataService.sessionEpoch !== expectedEpoch || !this.bindingMatchesCurrentSession(binding)) {
       throw this.sessionChangedError();
     }
-    await this.dataService.removeAuthData();
+    await this.dataService.removeAuthData('expired');
     if (!this.isBindingCurrent(binding)) throw this.sessionChangedError();
     if (
       this.dataService.sessionEpoch === expectedEpoch + 1 &&

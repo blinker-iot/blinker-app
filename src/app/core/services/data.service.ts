@@ -38,6 +38,8 @@ export class DataService {
   readonly authCheck = new Subject<boolean>();
   readonly authDataExpire = new Subject<boolean>();
   readonly authDataChanged = new Subject<void>();
+  /** Successful in-session renewal only. authDataChanged also fires before storage and on rollback. */
+  readonly authTokensRenewed = new Subject<void>();
   readonly userLoadError = new BehaviorSubject<unknown>(null);
   readonly deviceLoadError = new BehaviorSubject<unknown>(null);
   readonly configLoadError = new BehaviorSubject<unknown>(null);
@@ -47,6 +49,9 @@ export class DataService {
   private authScope: AuthSessionScope | null = null;
   private readonly committedAuth = new WeakSet<AuthData>();
   private _sessionEpoch = 0;
+  private expiryNoticeEpoch: number | undefined;
+  private failedRestore?: { epoch: number; scope: AuthSessionScope };
+  private restoring = false;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
   /** Only a complete owned-device response, never the merged/shared or cached catalog. */
@@ -214,6 +219,7 @@ export class DataService {
       }
 
       if (this._auth) this.committedAuth.add(this._auth);
+      if (previous?.uuid && previous.uuid === this._auth?.uuid) this.authTokensRenewed.next();
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -255,14 +261,41 @@ export class DataService {
       return;
     }
 
+    await this.readNativeAuth(epoch, scope);
+  }
+
+  get canRetryAuthRestore(): boolean {
+    const failed = this.failedRestore;
+    return !!failed && !this._auth && this._sessionEpoch === failed.epoch
+      && isAuthSessionScopeCurrent(failed.scope) && !this.authIsInvalidated();
+  }
+
+  // A storage exception is not a server rejection. Re-read only on an
+  // explicit request from the same login page, in the original region.
+  async retryAuthRestore(current: () => boolean): Promise<boolean> {
+    const failed = this.failedRestore;
+    if (!failed || this.restoring || !this.canRetryAuthRestore || !current()
+      || !Capacitor.isNativePlatform()) return false;
+    this.restoring = true;
+    try {
+      await this.readNativeAuth(failed.epoch, failed.scope, current);
+      return this._sessionEpoch === failed.epoch + 1 && this.authScope === failed.scope && !!this._auth;
+    } finally {
+      this.restoring = false;
+    }
+  }
+
+  private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true): Promise<void> {
+    const eligible = () => this._sessionEpoch === epoch && isAuthSessionScopeCurrent(scope)
+      && current() && !this.authIsInvalidated();
+    let reading = true;
     try {
       await this.configureSecureStorage();
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
-
+      if (!eligible()) return;
       const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible()) return;
+      reading = false;
+      this.failedRestore = undefined;
 
       if (this.isValidAuth(saved)) {
         const stored = saved as unknown as Record<string, unknown>;
@@ -275,9 +308,10 @@ export class DataService {
         if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
       }
     } catch {
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible()) return;
 
       this._sessionEpoch += 1;
+      this.failedRestore = reading ? { epoch: this._sessionEpoch, scope } : undefined;
       this._auth = null;
       this.authScope = null;
 
@@ -287,12 +321,21 @@ export class DataService {
     }
   }
 
-  async removeAuthData(): Promise<void> {
+  takeSessionExpiryNotice(): boolean {
+    // The durable invalidation marker is shared with explicit logout. It does
+    // not tell us why a previous session ended and must never drive this hint.
+    const show = !this._auth && this.expiryNoticeEpoch === this._sessionEpoch;
+    this.expiryNoticeEpoch = undefined;
+    return show;
+  }
+
+  async removeAuthData(reason: 'logout' | 'expired' = 'logout'): Promise<void> {
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
     if (scope) removeDeviceCatalog(scope);
 
     this._sessionEpoch += 1;
+    this.expiryNoticeEpoch = reason === 'expired' && this._auth ? this._sessionEpoch : undefined;
     this._auth = null;
     this.authScope = null;
 

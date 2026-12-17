@@ -45,11 +45,15 @@
       </div>
     </aside>
   } @else {
+  @let hint = dataHint;
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
-    [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
-    @if (cachedReadings) {
-      <span class="device-data-hint">缓存</span>
+    [attr.aria-label]="stale ? (hint?.cached ? '设备数据，缓存状态' : '设备数据，缓存状态，暂无读数') : '设备数据'">
+    @if (hint) {
+      <span class="device-data-hint" aria-hidden="true">
+        @if (hint.status) { <span>{{ hint.status }}</span> }
+        @if (hint.cached) { <span class="cache-label">缓存</span> }
+      </span>
     }
     @for (metric of visibleMetrics; track metric.key) {
       @if (editing || metric.mode === 'read') {
@@ -101,8 +105,8 @@
       </div>
       } @else {
       <button type="button" class="device-metric device-control" [disabled]="!canInteract(metric)"
-        [attr.role]="metric.mode === 'toggle' ? 'switch' : null"
-        [attr.aria-checked]="metric.mode === 'toggle' ? metric.field?.value === true : null"
+        [attr.role]="hasToggleValue(metric) ? 'switch' : null"
+        [attr.aria-checked]="hasToggleValue(metric) ? metric.field?.value === true : null"
         [attr.title]="controlDescription(metric)" [attr.aria-label]="controlDescription(metric)"
         (click)="activateControl(metric, $event)">
         <span class="device-control-body device-metric-visual" aria-hidden="true">

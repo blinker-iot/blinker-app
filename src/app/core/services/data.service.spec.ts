@@ -43,6 +43,29 @@ describe('DataService', () => {
   const item = { device: { logicalDeviceId: 'ble_one', name: 'Sensor', deviceType: 'ble', cloudEnabled: true },
     state: 'active', shared: true, access: { shareId: 'share-1', role: 'viewer' as const } };
 
+  it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    expect(service.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+    expect(service.takeSessionExpiryNotice()).toBe(true);
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    expect(new DataService().takeSessionExpiryNotice()).toBe(false);
+    service.auth = auth;
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
+  it('cannot carry an old expiry notice into a replacement login or logout', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    await service.setAuthData({ ...auth, uuid: 'other' });
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    await service.removeAuthData('expired');
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
   it('restores directory only after native auth; no fake user, online state, values or credential', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.mocked(SecureStorage.get).mockResolvedValue(auth);
@@ -103,6 +126,47 @@ describe('DataService', () => {
     expect(SecureStorage.set).not.toHaveBeenCalled();
     expect(SecureStorage.remove).not.toHaveBeenCalled();
   });
+
+  it('allows one explicit recovery after a secure read failure, without reauthorizing a logged-out account', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporarily unavailable')).mockResolvedValue(auth);
+    await service.init();
+    expect(service.canRetryAuthRestore).toBe(true);
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    const first = service.retryAuthRestore(() => true);
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(await first).toBe(true);
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(service.canRetryAuthRestore).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    await service.removeAuthData();
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['left', 'invalidated', 'logout', 'different-login', 'wrong-region', 'missing'] as const)(
+    'does not revive cached auth if the retry is stale or untrusted (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let deliver!: (value: any) => void;
+      vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('unavailable'))
+        .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      await service.init();
+      let active = true;
+      const pending = service.retryAuthRestore(() => active);
+      await vi.waitFor(() => expect(deliver).toBeTypeOf('function'));
+      if (action === 'left') active = false;
+      if (action === 'invalidated') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'logout') await service.removeAuthData();
+      if (action === 'different-login') await service.setAuthData({ ...auth, uuid: 'other' });
+      deliver(action === 'missing' ? null : action === 'wrong-region'
+        ? { ...auth, authority: API.BASE_URL, region: 'unrelated' } : auth);
+      expect(await pending).toBe(false);
+      expect(service.auth?.uuid).toBe(action === 'different-login' ? 'other' : undefined);
+      expect(service.canRetryAuthRestore).toBe(action === 'left');
+    },
+  );
 
   it('shares pending native configuration and keeps the successful configuration cached', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);

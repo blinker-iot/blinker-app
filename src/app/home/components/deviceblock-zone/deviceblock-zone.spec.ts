@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import PullToRefresh from 'pulltorefreshjs';
+import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceblockZone } from './deviceblock-zone';
 
 vi.mock('pulltorefreshjs', () => ({ default: { init: vi.fn(), destroyAll: vi.fn() } }));
@@ -40,6 +41,25 @@ describe('device card editor room gesture boundary', () => {
     expect(options.shouldPullToRefresh()).toBe(false);
     zone.editing = false;
     expect(options.shouldPullToRefresh()).toBe(true);
+  });
+
+  it('blocks pull-to-refresh and delayed gesture callbacks until Local confirms closure', async () => {
+    const zone = harness();
+    zone.initRefresh();
+    const options = vi.mocked(PullToRefresh.init).mock.lastCall![0] as any;
+    expect(options.shouldPullToRefresh()).toBe(true);
+    const lease = wiFiProvCloudBoundary.enter();
+    try {
+      expect(options.shouldPullToRefresh()).toBe(false);
+      await options.onRefresh();
+      await expect(lease.retire(async () => { throw new Error('closing'); })).rejects.toThrow();
+      await zone.refresh();
+      expect(zone.userService.getAllInfo).not.toHaveBeenCalled();
+    } finally { await lease.retire(async () => undefined); }
+    expect(options.shouldPullToRefresh()).toBe(true);
+    expect(zone.userService.getAllInfo).not.toHaveBeenCalled();
+    await options.onRefresh();
+    expect(zone.userService.getAllInfo).toHaveBeenCalledOnce();
   });
 
   it('does not call the account refresh operation while editing', async () => {

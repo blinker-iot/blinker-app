@@ -18,7 +18,8 @@ function setup() {
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
   vi.mocked(Wechat.isInstalled).mockResolvedValue({ value: true });
-  const data = { sessionEpoch: 14 };
+  const active = new BehaviorSubject(true);
+  const data = { sessionEpoch: 14, takeSessionExpiryNotice: vi.fn(() => false) };
   // Mirror the AuthService contract: a successful commit advances exactly
   // one session epoch. No browser navigation, real credentials or HTTP.
   const commit = async () => { data.sessionEpoch++; return true; };
@@ -36,16 +37,63 @@ function setup() {
   const page = new LoginPage(auth as any, user as any, notice as any, nav as any,
     {} as any, data as any, { hasPending: true } as any,
     { snapshot: { queryParamMap: { get: () => null } } } as any,
-    { markForCheck: vi.fn() } as any, { active: new BehaviorSubject(true) } as any);
+    { markForCheck: vi.fn() } as any, { active } as any);
   page.ionViewWillEnter();
   page.email = 'fixture@example.invalid';
   page.code = '000000';
-  return { page, data, user, nav, auth, notice };
+  return { page, data, user, nav, auth, notice, active };
 }
 
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
 
 describe('LoginPage session and cached-page boundaries', () => {
+  it.each(['email', 'wechat'])('resumes a committed %s login once without resubmitting while backgrounded', async method => {
+    const f = setup(), pending = deferred<boolean>(), sent = deferred<void>();
+    const submit = method === 'email' ? f.auth.loginWithEmailCode : f.auth.loginWithWechat;
+    submit.mockImplementationOnce(() => { sent.resolve(); return pending.promise; });
+    const login = method === 'email' ? f.page.login() : f.page.loginWithWechat();
+    await sent.promise;
+    f.active.next(false);
+    f.data.sessionEpoch++;
+    pending.resolve(true);
+    await Promise.resolve();
+    expect(f.user.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    f.active.next(true);
+    await login;
+    f.active.next(true);
+    expect(submit).toHaveBeenCalledOnce();
+    expect(f.user.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.notice.hideLoading).toHaveBeenCalledOnce();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    f.page.ngOnDestroy();
+  });
+
+  it.each(['resume', 'leave', 'logout', 'replace', 'destroy'])(
+    'protects pending login navigation if the profile arrives while paused and then %s', async action => {
+      const f = setup(), loaded = deferred<boolean>(), started = deferred<void>();
+      f.user.getAllInfo.mockImplementationOnce(() => { started.resolve(); return loaded.promise; });
+      const pending = f.page.login();
+      await started.promise;
+      f.active.next(false);
+      loaded.resolve(true);
+      for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+      if (action === 'leave') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+      if (action === 'destroy') f.page.ngOnDestroy();
+      if (action === 'logout' || action === 'replace') f.data.sessionEpoch++;
+      if (action === 'logout') f.auth.isLogin.mockReturnValue(false);
+      if (action === 'leave' || action === 'destroy') await pending;
+      f.active.next(true);
+      await pending;
+      expect(f.nav.navigateRoot).toHaveBeenCalledTimes(action === 'resume' ? 1 : 0);
+      expect(f.auth.loginWithEmailCode).toHaveBeenCalledOnce();
+      expect(f.user.getAllInfo).toHaveBeenCalledOnce();
+      expect(f.notice.hideLoading).toHaveBeenCalledOnce();
+      if (action !== 'destroy') f.page.ngOnDestroy();
+    },
+  );
+
   it('returns exactly once when WeChat succeeds, including a double click', async () => {
     const f = setup();
     await Promise.all([f.page.loginWithWechat(), f.page.loginWithWechat()]);
@@ -168,12 +216,14 @@ describe('LoginPage session and cached-page boundaries', () => {
     expect(f.nav.navigateRoot).not.toHaveBeenCalled();
     if (skip) {
       await f.page.completeWechatLogin(true);
-      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith();
+      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith(
+        undefined, undefined, expect.objectContaining({ isCurrent: expect.any(Function) }));
     } else {
       f.page.chooseEmailBinding(true);
       f.page.code = '123456';
       await f.page.login();
-      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith(f.page.email, '123456');
+      expect(f.auth.completeWechatLogin).toHaveBeenCalledExactlyOnceWith(
+        f.page.email, '123456', expect.objectContaining({ isCurrent: expect.any(Function) }));
     }
     expect(f.auth.loginWithEmailCode).not.toHaveBeenCalled();
     expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-invitation');
@@ -188,6 +238,8 @@ describe('LoginPage session and cached-page boundaries', () => {
     expect(f.user.getAllInfo).not.toHaveBeenCalled();
     f.auth.bindWechatForLogin.mockResolvedValueOnce('cancelled');
     await f.page.bindWechatForLogin();
+    expect(f.auth.bindWechatForLogin).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ isCurrent: expect.any(Function) }));
     expect(f.notice.showToast).toHaveBeenCalledWith('wechatBindingCancelled');
     expect(f.nav.navigateRoot).not.toHaveBeenCalled();
     await f.page.bindWechatForLogin();

@@ -904,7 +904,10 @@ export class BleDirectClient {
     const channelLink: BleDirectRecordLink = retirementOwner ? {
       connect: target => this.link.connect(target),
       waitForMode: (mode, timeout, matcher) => this.link.waitForMode(mode, timeout, matcher),
-      sendRecord: (record, timeout) => { retirementOwner.assertOwned(); return this.link.sendRecord(record, timeout); },
+      sendRecord: (record, timeout, assertAdminTaskCurrent) => {
+        retirementOwner.assertOwned();
+        return this.link.sendRecord(record, timeout, assertAdminTaskCurrent);
+      },
       receiveRecord: timeout => { retirementOwner.assertOwned(); return this.link.receiveRecord(timeout); },
       disconnect: () => retirementOwner.close(),
       ...(this.link.maxPacketSize ? {maxPacketSize: () => this.link.maxPacketSize!()} : {}),

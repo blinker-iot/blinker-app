@@ -54,10 +54,40 @@
 <ion-content fullscreen="true">
   <main class="message-content">
 
-    @if (!detailItem && messageService.notificationPending) {
+    @if (!detailItem && messageService.notificationPermissionRequired) {
+    <div class="status-banner" role="status">
+      <i class="fa-light fa-bell-slash" aria-hidden="true"></i>
+      <span>系统通知未开启，仍可查看站内消息。如需提醒，请在系统设置中允许点灯发送通知。</span>
+    </div>
+    } @else if (!detailItem && messageService.notificationPending) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>通知订阅状态待确认，仍可查看站内消息。</span>
+      @if (notificationRecovery?.confirmation; as review) {
+      <div class="notification-review">
+        <strong>{{ review.label }}</strong>
+        @if (review.renewOnly) {
+        <span>通知服务未接受当前订阅的凭据。续订会用新凭据重新连接，保留原来的接收进度。</span>
+        } @else if (review.cleanupOnly) {
+        <span>仅撤销此账号的旧通知订阅，不会删除站内消息。撤销后，请再点“启用通知”。</span>
+        } @else {
+        <span>为此账号启用通知会替换本机已停用的订阅，不会导入历史通知。</span>
+        }
+        <div>
+          <button type="button" class="cancel-review" (click)="cancelNotificationReview()">取消</button>
+          <button type="button" (click)="reviewNotifications(review)">
+            {{ review.renewOnly ? '确认续订' : review.cleanupOnly ? '确认撤销旧订阅' : '确认启用' }}
+          </button>
+        </div>
+      </div>
+      } @else {
+      <button type="button" [disabled]="notificationRecovery?.busy" (click)="reviewNotifications()">
+        {{ notificationRecovery?.busy ? '请稍候…' : '启用通知' }}
+      </button>
+      @if (notificationRecovery?.hint; as hint) {
+      <span class="notification-hint">{{ hint }}</span>
+      }
+      }
     </div>
     }
 

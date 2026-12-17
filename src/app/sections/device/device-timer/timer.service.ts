@@ -1,5 +1,5 @@
 import { HttpClient } from '@angular/common/http';
-import { Inject, Injectable, InjectionToken, OnDestroy, inject, signal } from '@angular/core';
+import { Inject, Injectable, InjectionToken, OnDestroy, Optional, inject, signal } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
@@ -17,6 +17,8 @@ import { AppVisibilityService } from '../../../core/services/app-visibility.serv
 import { capabilityBooleanLabel, capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
 import { TaskTarget, taskEntryState, taskErrorCode, taskErrorText, taskTargets } from './device-timer.models';
 import { waitForTaskPageBootstrap } from './task-page-bootstrap';
+import { TIMER_BLE_ROUTE, type TimerBleRoute } from './timer-ble-route';
+import type { DeviceUiConnection } from '../../../core/device-v2/connection-scope';
 import { ClientTimingTrace, TimingOperation, clientTimings, clientTimingSummary } from '../../../core/device-v2/client-timings';
 
 function context(data: DataService): DeviceV2AccountContext {
@@ -37,10 +39,14 @@ export const TASK_CLIENT = new InjectionToken<DeviceTaskClient>('task client', {
   providedIn: 'root', factory: normalTimerTaskClientFactory,
 });
 type Mutation = Exclude<TaskIntent, { operation: 'read' | 'catalog' }>;
-type TaskPhase = 'idle' | 'submitting' | 'confirming' | 'confirmed' | 'refreshing' | 'readback';
+type TaskPhase = 'idle' | 'connecting' | 'submitting' | 'confirming' | 'confirmed' | 'refreshing' | 'readback';
 const OPERATION_BUDGET_MS = 3000;
+// Same upper bound as DeviceUiConnectionScope, including the local credential read.
+const CONNECTION_BUDGET_MS = 30_000;
 // One short-lived handoff between retained editor/list views of the same client/scope.
-const submissionHandoff = new WeakMap<DeviceTaskClient, { scope: string; id: string; notice: string; expires: number }>();
+const submissionHandoff = new WeakMap<DeviceTaskClient, {
+  scope: string; id: string; grant?: object; notice: string; expires: number;
+}>();
 type TaskView = 'table' | 'create';
 interface TaskTimings {
   submissionMs: number | null; dispatchWaitMs: number | null; confirmationMs: number | null;
@@ -89,6 +95,7 @@ export class TimerService implements OnDestroy {
   private operation = 0;
   get statusText(): string {
     switch (this.phase) {
+      case 'connecting': return '正在建立设备的授权蓝牙连接…';
       case 'submitting': return '正在准备提交任务请求…';
       case 'confirming': return '请求已提交，等待设备确认…';
       case 'confirmed': return this.timings.evidence === 'historical' ? '已收到历史确认，正在整理请求记录…' : '设备已确认，正在整理请求记录…';
@@ -99,6 +106,8 @@ export class TimerService implements OnDestroy {
   }
   get timingText(): string {
     const t = this.timings, parts: string[] = [];
+    const connectionMs = this.connectionMs();
+    if (connectionMs !== null) parts.push(`蓝牙连接准备 ${Math.round(connectionMs)} ms`);
     const confirmation = t.evidence === 'historical' ? '历史确认' : '设备确认';
     if (t.dispatchWaitMs !== null) parts.push(`提交准备 ${Math.round(t.dispatchWaitMs)} ms`);
     if (t.confirmationMs !== null) parts.push(`HTTP开始至${confirmation} ${Math.round(t.confirmationMs)} ms`);
@@ -107,10 +116,18 @@ export class TimerService implements OnDestroy {
     return parts.join('；');
   }
   private controller?: AbortController;
+  private direct?: { scope: object; link?: DeviceUiConnection; changes?: Subscription; checkingJournal?: boolean };
+  private readonly interrupted = signal(false);
+  get reconnectRequired(): boolean { return this.interrupted(); }
+  // The editor compares this opaque identity only. A replacement grant may
+  // reuse both the device ID and the task revision of the previous owner.
+  get editScope(): object | undefined { return this.direct?.scope; }
+  private readonly connectionMs = signal<number | null>(null);
   private readonly activeTimings = new Map<ClientTimingTrace, () => void>();
   get timingJson(): string { return clientTimings.json('timer'); }
   get clientTimingText(): string { return clientTimingSummary('timer'); }
   private resumeId?: string;
+  private resumeGrant?: object;
   private account?: DeviceV2AccountContext;
   // Only describe the carrier selected during a validated open. Rendering and
   // error recovery must never initiate account capture or choose a fallback.
@@ -122,21 +139,44 @@ export class TimerService implements OnDestroy {
   get generation(): number { return this.viewGeneration; }
   constructor(@Inject(TASK_CLIENT) private readonly client: DeviceTaskClient,
     private readonly data: DataService, private readonly manifests: DeviceV2ManifestCache,
-    @Inject(AppVisibilityService) private readonly visibility: AppVisibilityService | null = null) {
+    @Inject(AppVisibilityService) private readonly visibility: AppVisibilityService | null = null,
+    @Optional() @Inject(TIMER_BLE_ROUTE) private readonly bleRoute: TimerBleRoute | null = null) {
     this.subscription = data.authDataChanged.subscribe(() => {
-      if (this.account && (data.auth?.uuid !== this.account.accountId || data.sessionEpoch !== this.account.sessionEpoch)) {
-        this.close(); this.error = taskErrorText(new Error('TASK_ACCOUNT_CHANGED'));
+      if (!this.account && (this.controller || this.resumeId) && data.auth?.uuid) {
+        // Cold start may restore a user before inventory is ready.
+        this.account = context(data);
       }
+      if (this.account && !this.sameAccount) this.accountChanged();
     });
+    if (bleRoute) {
+      this.subscription.add(data.deviceDataLoader.subscribe(() => {
+        if (this.direct && !this.directAllowed()) this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
+      }));
+      this.subscription.add(manifests.changes$.subscribe(change => {
+        if (this.direct && change.id === this.id && change.invalidated) this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
+      }));
+    }
     if (visibility) this.subscription.add(visibility.active.subscribe(active => {
       if (!active && (this.controller || this.readFailed)) {
-        const id = this.id;
+        const id = this.id, account = this.account, grant = this.direct?.scope;
         // Preserve a failed read as a manual recovery state, not a foreground
         // retry trigger. Still abort and release all work while hidden.
-        if (this.readFailed) this.stopView(); else this.close();
-        this.resumeId = id;
+        if (this.readFailed) {
+          if (this.reconnectRequired) this.clearTable();
+          this.stopView();
+        } else this.close();
+        // Keep the owner of a suspended view. It cannot be reopened by a
+        // different login, even if the route and logical id stayed the same.
+        this.account = account;
+        this.resumeId = id; this.resumeGrant = grant;
       } else if (active && this.resumeId) {
-        const id = this.resumeId; this.resumeId = undefined;
+        const id = this.resumeId, grant = this.resumeGrant;
+        this.resumeId = undefined; this.resumeGrant = undefined;
+        if (this.account && !this.sameAccount) { this.accountChanged(); return; }
+        if (grant && (!this.manifests.canDisplay(id) || grant !== this.manifests.scope(id))) {
+          this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
+          return;
+        }
         if (this.readFailed) {
           // Retained display evidence still belongs to the original account
           // and owner view, even if a hidden-page change emitted no event.
@@ -166,8 +206,28 @@ export class TimerService implements OnDestroy {
       && field.kind === 0 && types[field.type] === expected);
   }
   private get foreground(): boolean { return this.visibility?.active.value ?? true; }
+  private get sameAccount(): boolean {
+    return !!this.account && this.account.authority === API.BASE_URL &&
+      this.account.accountId === this.data.auth?.uuid && this.account.sessionEpoch === this.data.sessionEpoch;
+  }
+  private accountChanged(): void {
+    this.close();
+    this.error = taskErrorText(new Error('TASK_ACCOUNT_CHANGED'));
+  }
+  private get entryAvailable(): boolean {
+    const carrier = this.displayedCarrier();
+    return carrier !== null && taskEntryState(this.data.device?.dict?.[this.id], carrier === 'ble-typed-v3').available;
+  }
+  private get canAct(): boolean {
+    return this.canRefresh && !!this.controller && this.sameAccount && this.entryAvailable
+      && (!this.direct || (!this.reconnectRequired && !!this.direct.link
+        && !this.direct.link.signal.aborted && this.directAllowed()));
+  }
+  get canRefresh(): boolean {
+    return this.foreground && !this.busy && !this.readbackBusy && (!!this.controller || this.readFailed);
+  }
   private get usedSlots(): number { return this.state().creationCount ?? this.records.length; }
-  get canWrite(): boolean { return this.foreground && this.ready && !this.busy && !this.readbackBusy && !this.pending; }
+  get canWrite(): boolean { return this.canAct && this.ready && !this.pending; }
   get canCreate(): boolean {
     return this.canWrite && this.targets.length > 0 && this.capacity !== null && this.usedSlots < this.capacity;
   }
@@ -187,24 +247,98 @@ export class TimerService implements OnDestroy {
   get sourceText(): string {
     const carrier = this.displayedCarrier();
     if (!carrier) return '定时任务由设备本地执行，当前连接方式尚未确认。';
+    if (this.reconnectRequired) return this.ready
+      ? '蓝牙连接已断开。上次查询的任务仅供查看，重新连接后才能修改。'
+      : '蓝牙连接已断开。请重新连接并查询当前任务。';
     return carrier === 'ble-typed-v3'
       ? '设备本地执行，任务数据仅经当前认证蓝牙连接读写。手机需联网完成授权。'
       : '设备本地执行，通过云端查询和管理。查询与管理需要设备云端连接。';
   }
   get canInitialize(): boolean {
-    return this.foreground && !this.busy && !this.readbackBusy && !!this.controller && !this.recoveryUnsupported
+    return this.canAct && !this.recoveryUnsupported
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
-  get canRetry(): boolean { return this.foreground && !!this.controller && !!this.pending && !this.busy && !this.readbackBusy && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
+  get canRetry(): boolean { return this.canAct && !!this.pending && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
   private get recoveryUnsupported(): boolean { return this.lastCode === 'TASK_AUTHORITY_RECOVERY_UNSUPPORTED'; }
   private lastCode = '';
+  private directAllowed(): boolean {
+    const device = this.data.device?.dict?.[this.id];
+    return !!this.account && this.sameAccount && this.foreground && this.entryAvailable
+      && device?.deviceType === 'ble' && device.cloudEnabled === false
+      && device.config?.isShared === false && device.config.disabled === false
+      && this.bleRoute?.allowed(this.id, this.account) === true
+      && this.manifests.canDisplay(this.id) && this.manifests.scope(this.id) === this.direct?.scope;
+  }
+  private directReady(): boolean {
+    if (!this.direct?.link || this.direct.link.signal.aborted) return false;
+    try { return this.bleRoute?.ready(this.id) === true; }
+    catch { return false; } // A private session can retire before the native event arrives.
+  }
+  // A budget renewal can legitimately close and replace a session while an
+  // operation is running. Its own checks govern that interval. At idle latch
+  // the loss until a new owner and a fresh table are acquired by the user.
+  private checkIdleConnection(): void {
+    if (!this.direct || !this.foreground || this.reconnectRequired
+      || (!this.canRefresh && !this.direct.checkingJournal)) return;
+    if (!this.directAllowed()) { this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE'); return; }
+    if (!this.directReady()) {
+      this.interrupted.set(true);
+      this.readFailed = true;
+    }
+  }
+  // Unlike an active BLE command, local bookkeeping never needs to renew
+  // the session. A disconnect during this await must survive a fast reconnect.
+  private async checkJournal<T>(work: () => Promise<T>): Promise<T> {
+    const owner = this.direct;
+    if (!owner) return work();
+    owner.checkingJournal = true;
+    try { return await work(); }
+    finally {
+      if (owner === this.direct) this.checkIdleConnection();
+      owner.checkingJournal = false;
+    }
+  }
+  private retireDirect(code: string): void {
+    this.stopView();
+    // The durable per-account intent stays with DeviceTaskClient. Do not keep
+    // displaying the old owner's pending request after its grant is retired.
+    this.journal = { held: false }; this.notice = '';
+    this.readFailed = true;
+    this.fail(new Error(code));
+  }
+  private async acquireDirect(controller: AbortController, route: TimerBleRoute): Promise<void> {
+    const id = this.id;
+    const owner = this.direct;
+    if (!owner) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+    const deadline = performance.now() + CONNECTION_BUDGET_MS;
+    this.assertCurrent(controller);
+    if (!await this.bounded(controller, () => route.hasCredential(id), deadline, 'TASK_BLE_CONNECTION_REQUIRED')) {
+      throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+    }
+    this.assertCurrent(controller);
+    const link = owner.link = route.open(id, controller.signal);
+    await this.bounded(controller, () => link.ready, deadline, 'TASK_BLE_CONNECTION_REQUIRED');
+    this.assertCurrent(controller);
+    if (link.signal.aborted || !route.ready(id)) throw Error('TASK_BLE_CAPABILITY_REQUIRED');
+    owner.changes = route.changes(id).subscribe(() => {
+      if (this.controller === controller && this.direct === owner) this.checkIdleConnection();
+    });
+    void link.closed.then(() => {
+      if (this.controller === controller && this.direct?.link === link && this.foreground) {
+        this.retireDirect('TASK_BLE_CONNECTION_REQUIRED');
+      }
+    });
+  }
   async open(id: string, view: TaskView = 'table'): Promise<void> {
     this.close(); this.id = id; this.view = view; this.notice = '';
+    if (this.data.auth?.uuid) this.account = context(this.data);
     if (!this.foreground) { this.resumeId = id; return; }
-    const generation = this.viewGeneration, deadline = performance.now() + OPERATION_BUDGET_MS;
+    const generation = this.viewGeneration;
+    let deadline = performance.now() + OPERATION_BUDGET_MS;
     const started = performance.now(), timing = clientTimings.begin('timer', 'open');
     let bootstrapStarted: number | undefined, bootstrapMs: number | null = 0;
     let journalStarted: number | undefined, journalMs: number | null = null;
+    let inherited = false;
     const preparation = () => {
       const now = performance.now();
       return { openMs: now - started,
@@ -222,33 +356,67 @@ export class TimerService implements OnDestroy {
         controller.signal.throwIfAborted();
         if (this.controller !== controller) return;
       }
-      this.account = context(this.data);
+      if (this.account) this.assertAccount();
+      else this.account = context(this.data);
       const carrier = this.client.carrierFor(id);
       if (!taskEntryState(this.data.device?.dict?.[id], carrier === 'ble-typed-v3').available) throw new Error('TASK_PAGE_UNAVAILABLE');
       this.displayedCarrier.set(carrier);
+      // Capture the grant before the first journal await. Re-adding a device
+      // with the same id cannot inherit the original route's authorization.
+      if (carrier === 'ble-typed-v3' && this.bleRoute && this.data.device.dict[id]?.deviceType === 'ble') {
+        const scope = this.manifests.scope(id);
+        if (!scope) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+        this.direct = { scope };
+        this.assertCurrent(controller);
+      }
       journalStarted = performance.now(); timing.update(preparation());
       const journal = await this.bounded(controller, () => this.client.inspect(id), deadline, 'TASK_READBACK_TIMEOUT'); this.assertCurrent(controller);
       journalMs = performance.now() - journalStarted;
-      this.journal = journal; this.busy = false;
+      this.journal = journal;
+      // Claim the editor's one-shot notice before BLE preparation consumes its
+      // window. Publish only after revalidating this view and its original grant.
+      const handoff = submissionHandoff.get(this.client);
+      if (handoff) submissionHandoff.delete(this.client);
+      inherited = !!handoff && handoff.scope === JSON.stringify(this.account) && handoff.id === id
+        && handoff.grant === this.direct?.scope && handoff.expires > performance.now();
+      if (this.direct && this.bleRoute) {
+        const connecting = performance.now();
+        this.phase = 'connecting';
+        try {
+          await this.acquireDirect(controller, this.bleRoute);
+          this.assertCurrent(controller);
+        } finally {
+          // Only connection preparation is outside the existing three-second
+          // read budget. Bootstrap and journal time remain charged to it.
+          const elapsed = performance.now() - connecting;
+          deadline += elapsed;
+          if (this.controller === controller) this.connectionMs.set(elapsed);
+        }
+      }
+      this.busy = false;
       // open measures preparation only; the existing refresh owns list I/O.
       timing.finish('success', preparation()); this.activeTimings.delete(timing);
-      const handoff = submissionHandoff.get(this.client);
-      const inherited = !!handoff && handoff.scope === JSON.stringify(this.account) && handoff.id === id && handoff.expires > performance.now();
-      if (handoff) submissionHandoff.delete(this.client);
-      if (inherited) this.notice = handoff!.notice;
-      await this.refresh(inherited, deadline);
+      if (inherited && handoff) this.notice = handoff.notice;
+      await this.readTable(inherited, deadline);
     } catch (error) {
       timing.finish(generation === this.viewGeneration ? 'failure' : 'cancelled', preparation());
       if (generation === this.viewGeneration) {
+        if (this.direct || taskErrorCode(error) === 'TASK_BLE_ACCESS_UNAVAILABLE') {
+          this.stopView(); this.readFailed = true; this.fail(error);
+          if (inherited && this.sameAccount && this.entryAvailable && taskErrorCode(error) !== 'TASK_BLE_ACCESS_UNAVAILABLE')
+            this.markReadbackFailure(error);
+          return;
+        }
         this.busy = false; this.readFailed = !!this.controller; this.fail(error);
       }
     } finally { this.activeTimings.delete(timing); }
   }
   close(): void {
     this.stopView();
+    this.connectionMs.set(null);
     this.account = undefined;
     this.displayedCarrier.set(null);
-    this.resumeId = undefined;
+    this.resumeId = undefined; this.resumeGrant = undefined;
     this.clearTable(); this.readFailed = false;
     this.phase = 'idle'; this.timings = emptyTimings(); this.notice = '';
     this.journal = { held: false };
@@ -258,7 +426,12 @@ export class TimerService implements OnDestroy {
     ++this.viewGeneration; ++this.operation;
     for (const cancel of this.activeTimings.values()) cancel();
     this.activeTimings.clear();
+    const link = this.direct?.link;
+    this.direct?.changes?.unsubscribe();
+    this.direct = undefined;
+    this.interrupted.set(false);
     this.controller?.abort(); this.controller = undefined;
+    if (link && !link.signal.aborted) link.close();
     this.busy = false; this.phase = 'idle';
     this.state.update(s => ({ ...s, readbackBusy: false, readbackCode: '' }));
   }
@@ -267,9 +440,26 @@ export class TimerService implements OnDestroy {
       observedCapacity: preserveObservation ? s.observedCapacity : null }));
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
-  async refresh(readback = false, deadline = performance.now() + OPERATION_BUDGET_MS): Promise<void> {
-    if (this.busy || this.readbackBusy || !this.foreground) return;
-    if (!this.controller) { if (this.id) await this.open(this.id, this.view); return; }
+  async refresh(): Promise<void> {
+    const deadline = performance.now() + OPERATION_BUDGET_MS;
+    // A rejected open may have a controller without a validated carrier. A
+    // manual retry must go through bootstrap and admission again. A closed
+    // route (including logout) cannot be revived by a late refresh click.
+    if (!this.canRefresh) return;
+    if (this.account && !this.sameAccount) { this.accountChanged(); return; }
+    if (this.direct && !this.directAllowed()) { this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE'); return; }
+    if (!this.controller || !this.displayedCarrier() || (this.direct && (this.readFailed || !this.directReady()))) {
+      if (this.id) await this.open(this.id, this.view);
+      return;
+    }
+    await this.readTable(false, deadline);
+  }
+  private markReadbackFailure(error: unknown): void {
+    this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
+    this.error = `回读失败：${this.error}`; this.notice = '';
+  }
+  private async readTable(readback: boolean, deadline: number): Promise<void> {
+    if (!this.canRefresh || !this.controller) return;
     const controller = this.controller, started = performance.now(), operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
     this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
@@ -278,23 +468,27 @@ export class TimerService implements OnDestroy {
     this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
     this.timings = { ...this.timings, refreshMs: null };
     try {
+      this.assertCurrent(controller);
       const observeCapacity = (capacity: number) => {
         this.assertOperation(controller, operation);
         this.state.update(s => ({ ...s, observedCapacity: capacity }));
       };
       if (this.view === 'create') {
         const { catalog, revision, count, records, journal } =
-          await this.bounded(controller, signal => this.client.creationSnapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+          await this.bounded(controller, signal => this.client.creationSnapshot(this.id, signal, observeCapacity, deadline), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
+        if (this.direct && !this.directReady()) throw Error('TASK_BLE_CONNECTION_REQUIRED');
         if (count > catalog.capacity || records && records.length !== count) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = records !== undefined;
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision, records: records ?? [],
           creationCount: fullTable ? null : count, targets: taskTargets(catalog, this.manifests.load(this.id)), journal, ready: true }));
       } else {
-        const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity), deadline, 'TASK_READBACK_TIMEOUT');
+        const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity, undefined, deadline), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
-        const journal = await this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_READBACK_TIMEOUT');
+        const journal = await this.checkJournal(() =>
+          this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_READBACK_TIMEOUT'));
         this.assertOperation(controller, operation);
+        if (this.direct && (this.reconnectRequired || !this.directReady())) throw Error('TASK_BLE_CONNECTION_REQUIRED');
         if (table.records.length > catalog.capacity) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = true;
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision: table.revision, records: table.records,
@@ -312,10 +506,7 @@ export class TimerService implements OnDestroy {
           && this.displayedCarrier() !== null
           && taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3').available;
         this.fail(error, preserve);
-        if (readback) {
-          this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
-          this.error = `回读失败：${this.error}`; this.notice = '';
-        }
+        if (readback) this.markReadbackFailure(error);
       }
     }
     finally {
@@ -332,6 +523,7 @@ export class TimerService implements OnDestroy {
     }
   }
   async write(intent: Mutation, refreshAfter = true): Promise<boolean> {
+    this.checkIdleConnection();
     if (this.view === 'create' && intent.operation !== 'create' && intent.operation !== 'initialize') return false;
     if (intent.operation === 'initialize' ? !this.canInitialize : !this.canWrite) return false;
     if (intent.operation === 'create' && !this.canCreate) return false;
@@ -340,26 +532,29 @@ export class TimerService implements OnDestroy {
       throw new Error('TASK_TARGET_UNAVAILABLE');
     const expected = this.journal;
     const authorityRecovery = intent.operation === 'initialize' && !!expected.pending;
-    return this.mutate((signal, onDispatch) => authorityRecovery
-      ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch)
-      : this.client.submit(this.id, intent, signal, onDispatch), refreshAfter, authorityRecovery, intent.operation);
+    return this.mutate((signal, onDispatch, deadline) => authorityRecovery
+      ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch, undefined, deadline)
+      : this.client.submit(this.id, intent, signal, onDispatch, undefined, deadline), refreshAfter, authorityRecovery, intent.operation);
   }
   async retry(): Promise<boolean> {
+    this.checkIdleConnection();
     if (!this.canRetry) return false;
-    return this.mutate((signal, onDispatch) => this.client.retry(this.id, signal, onDispatch), true, false, 'retry');
+    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline), true, false, 'retry');
   }
   // UI must first show the fresh table and explicitly explain that this is NOT
   // a device cancellation. Exact request comparison prevents clearing a new intent.
   async forget(expected: TaskPendingState): Promise<void> {
+    this.checkIdleConnection();
     if (!this.canReviewPending) throw new Error('TASK_TABLE_UNAVAILABLE');
     const controller = this.controller!; this.assertCurrent(controller); this.busy = true;
     try {
-      await this.client.forgetPending(this.id, expected); this.assertCurrent(controller); this.journal = { held: false };
+      await this.checkJournal(() => this.client.forgetPending(this.id, expected));
+      this.assertCurrent(controller); this.journal = { held: false };
       this.notice = '仅停止追踪原请求；设备上可能已安装/执行的任务没有被取消。';
     } finally { if (this.controller === controller) this.busy = false; }
   }
-  get canReviewPending(): boolean { return this.ready && this.state().creationCount === null && !!this.pending && !this.busy; }
-  private async mutate(send: (signal: AbortSignal, onDispatch: () => void) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
+  get canReviewPending(): boolean { return this.canAct && this.ready && this.state().creationCount === null && !!this.pending; }
+  private async mutate(send: (signal: AbortSignal, onDispatch: () => void, deadline: number) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
     const controller = this.controller; if (!controller) return false;
     const started = performance.now(), operation = ++this.operation;
     const deadline = started + OPERATION_BUDGET_MS;
@@ -379,7 +574,7 @@ export class TimerService implements OnDestroy {
         dispatched = performance.now(); this.phase = 'confirming';
         this.timings = { ...this.timings, dispatchWaitMs: Math.max(0, dispatched - started) };
         timing.update({ dispatchWaitMs: this.timings.dispatchWaitMs });
-      }), deadline, 'TASK_SUBMISSION_TIMEOUT');
+      }, deadline), deadline, 'TASK_SUBMISSION_TIMEOUT');
       this.assertOperation(controller, operation);
       confirmed = true;
       const now = performance.now();
@@ -395,10 +590,13 @@ export class TimerService implements OnDestroy {
         : response.evidence === 'historical' ? '原请求下发成功（历史确认）；仍需回读核对当前任务。' : '下发成功';
       // Client.submit only resolves after verified response + exact journal settlement.
       this.journal = authorityRecovery ? { ...this.journal, authority: undefined, held: true } : { held: false };
-      if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id,
+      if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id, grant: this.direct?.scope,
         notice: this.notice, expires: performance.now() + OPERATION_BUDGET_MS });
     } catch (error) {
       if (this.controller === controller && this.operation === operation) {
+        // A late error cannot authorize inspection of a replacement account's
+        // journal. The old intent remains owned by its original client scope.
+        try { this.assertCurrent(controller); } catch (changed) { this.fail(changed); return false; }
         this.fail(error);
         if (['TASK_ATTEMPT_WRITE_BUDGET', 'TASK_ATTEMPT_START_COOLDOWN'].includes(taskErrorCode(error))) {
           this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
@@ -424,7 +622,8 @@ export class TimerService implements OnDestroy {
       this.activeTimings.delete(timing);
     }
     const accepted = confirmed && this.controller === controller && this.operation === operation;
-    if (accepted && refreshAfter && this.foreground) void this.refresh(true);
+    if (accepted && refreshAfter && this.foreground) void this.readTable(true, performance.now() + OPERATION_BUDGET_MS);
+    else if (this.controller === controller) this.checkIdleConnection();
     return accepted;
   }
   private assertOperation(controller: AbortController, operation: number): void {
@@ -447,7 +646,13 @@ export class TimerService implements OnDestroy {
           // the event loop was busy. Completion still owns the original budget.
           if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); }
           else resolve(value);
-        }, reject);
+        }, error => {
+          // The BLE deadline check may win the race against our timeout.
+          if (this.displayedCarrier() === 'ble-typed-v3' && error instanceof Error
+              && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
+            reject(new Error(code)); child.abort();
+          } else reject(error);
+        });
       } catch (error) { reject(error); }
     });
     return result.finally(() => { clearTimeout(timer); parent.signal.removeEventListener('abort', onAbort); });
@@ -456,15 +661,28 @@ export class TimerService implements OnDestroy {
     controller.signal.throwIfAborted();
     if (this.controller !== controller) throw new Error('TASK_ACCOUNT_CHANGED');
     this.assertAccount();
+    if (!this.entryAvailable) throw new Error('TASK_PAGE_UNAVAILABLE');
+    if (this.direct && !this.directAllowed()) throw new Error('TASK_BLE_ACCESS_UNAVAILABLE');
   }
   private assertAccount(): void {
-    if (!this.account || this.account.accountId !== this.data.auth?.uuid
-      || this.account.sessionEpoch !== this.data.sessionEpoch) throw new Error('TASK_ACCOUNT_CHANGED');
+    if (!this.sameAccount) throw new Error('TASK_ACCOUNT_CHANGED');
   }
   private fail(error: unknown, preserveObservation = false): void {
+    if (this.account && !this.sameAccount) { this.accountChanged(); return; }
     this.clearTable(preserveObservation);
     this.lastCode = taskErrorCode(error);
     const entry = taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3');
+    if (!entry.available) {
+      this.displayedCarrier.set(null);
+      this.journal = { held: false };
+      this.notice = '';
+    }
+    // A legacy pending intent stays on Cloud even on a newly selected BLE route.
+    const bleRequest = this.pending ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+    if (bleRequest && this.lastCode === 'TASK_OUTCOME_UNKNOWN') {
+      this.error = '尚未确认蓝牙请求的结果，请查询当前任务。查询不会重新下发原请求。';
+      return;
+    }
     this.error = this.lastCode === 'TASK_PAGE_UNAVAILABLE' && !entry.available
       ? entry.description : taskErrorText(error);
   }

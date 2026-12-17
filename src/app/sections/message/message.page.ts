@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injector, OnDestroy, OnInit } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -21,6 +21,7 @@ import {
 import { Subscription } from 'rxjs';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
+import { NtfyService, type NotificationRecovery } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { MessageItem } from './message.model';
 import { MessageService } from './message.service';
@@ -61,6 +62,7 @@ export class MessagePage implements OnInit, OnDestroy {
     return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail : null;
   }
   set detailItem(item: MessageItem | null) {
+    if (item) this.cancelNotificationReview();
     this.currentDetail = item;
     this.detailEpoch = this.messageService.sessionEpoch;
   }
@@ -74,13 +76,50 @@ export class MessagePage implements OnInit, OnDestroy {
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
   private routeSubscription: Subscription | null = null;
+  private notificationReview?: {
+    epoch: number;
+    controller: AbortController;
+    busy: boolean;
+    confirmation?: NotificationRecovery;
+    hint?: string;
+  };
 
   constructor(
     public readonly messageService: MessageService,
     private readonly route: ActivatedRoute,
     private readonly router: Router,
     private readonly invitationFlow: DeviceV2ShareInvitationService,
+    private readonly injector?: Injector,
   ) {}
+
+  get notificationRecovery() {
+    return this.notificationReview?.epoch === this.messageService.sessionEpoch ? this.notificationReview : undefined;
+  }
+
+  cancelNotificationReview(): void {
+    this.notificationReview?.controller.abort();
+    this.notificationReview = undefined;
+  }
+
+  async reviewNotifications(confirmation?: NotificationRecovery): Promise<void> {
+    if (!this.visible || this.destroyed || this.detailItem || !this.messageService.notificationPending
+      || this.notificationRecovery?.busy || confirmation !== this.notificationRecovery?.confirmation) return;
+    this.cancelNotificationReview();
+    const state: NonNullable<MessagePage['notificationReview']> = {
+      epoch: this.messageService.sessionEpoch, controller: new AbortController(), busy: true,
+    };
+    this.notificationReview = state;
+    try {
+      const result = confirmation ? await confirmation.confirm(state.controller.signal)
+        : await this.injector?.get(NtfyService).prepareNotificationRecovery();
+      if (typeof result === 'string') state.hint = result;
+      else state.confirmation = result;
+    } catch {
+      state.hint = '暂时无法确认通知状态，请稍后再试。';
+    } finally {
+      state.busy = false;
+    }
+  }
 
   get messages(): readonly MessageItem[] {
     return this.messageService.items;
@@ -145,6 +184,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.cancelNotificationReview();
     // Ionic may retain this component. A pending GET must never turn into an
     // automatic read receipt after its destination has been left.
     if (this.detailLoading || !this.detailItem) {
@@ -157,6 +197,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.cancelNotificationReview();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
   }

@@ -1,5 +1,6 @@
 import {
   HTTP_INTERCEPTORS,
+  HttpBackend,
   HttpEventType,
   HttpHandler,
   HttpClient,
@@ -24,7 +25,12 @@ import { environment } from '../../../environments/environment';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from './server.interceptor';
 import { authDiagnostics } from './auth-diagnostics';
 import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
+import { HttpAdminTaskDigestIssuer } from '../device-v2/ble-direct/http-admin-task-digest-issuer';
+import { taskOperationDeadline } from '../device-v2/tasks/task-carrier-context';
+import { base64UrlEncode } from '../device-v2/base64url';
 import { HttpAutomationApi } from '../device-v2/automation/http';
+
+import { collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
 
 describe('ServerInterceptor', () => {
   let http: HttpClient;
@@ -35,6 +41,10 @@ describe('ServerInterceptor', () => {
   const diagnostics = () => authDiagnostics.read().records.filter(row => row.id > diagnosticStart);
 
   beforeEach(() => {
+    // The standalone Vite runner does not emit Angular constructor metadata.
+    (ServerInterceptor as any).ctorParameters = () => [
+      { type: HttpBackend }, { type: NavController }, { type: DataService },
+    ];
     diagnosticStart = authDiagnostics.read().records.at(-1)?.id || 0;
     localStorage.clear();
     sessionStorage.clear();
@@ -89,6 +99,85 @@ describe('ServerInterceptor', () => {
       await operation;
     },
   );
+
+  it('does not turn malformed BLE conflict bodies into permission to initialize tasks', async () => {
+    const issuer = new HttpAdminTaskDigestIssuer(http);
+    const code = 'ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED';
+    const valid = {status:409, errorCode:code, data:null};
+    const cases = [
+      [valid, 'TASK_SCOPE_REQUIRED'],
+      [{...valid, errorCode:'ADMIN_BLE_DIGEST_REQUEST_CONFLICT'}, 'TASK_REQUEST_CONFLICT'],
+      [{...valid, status:503}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{...valid, reason:'unexpected'}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{...valid, errorCode:[code]}, 'TASK_ISSUER_UNAVAILABLE'],
+      [{status:409, code, data:null}, 'TASK_ISSUER_UNAVAILABLE'],
+    ] as const;
+    const id = (n: number) => base64UrlEncode(new Uint8Array(16).fill(n));
+    const url = API.BASE_URL + '/api/v2/devices/fixture_device/tasks:admin-ble-digest';
+    for (const [body, message] of cases) {
+      const result = issuer.request('fixture_device', {
+        contract:'admin-ble-tasks/3', action:'begin', operationClass:1, requestId:id(1),
+        peer:{deviceInstanceId:id(2),controllerId:id(3),transportId:id(4),sessionId:id(5),
+          domain:2,accessEpoch:1,credentialVersion:1,permissions:15,generation:1},
+      },new AbortController().signal,taskOperationDeadline());
+      const checked = expect(result).rejects.toMatchObject({message});
+      await Promise.resolve();
+      const request = httpTesting.expectOne(url);
+      expect(request.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      request.flush(body, {status:409, statusText:'Conflict'});
+      await checked;
+      httpTesting.expectNone(url);
+    }
+    // Ordinary API clients retain the common GatewayHttpError shape.
+    const normal = firstValueFrom(http.post(url, {}));
+    httpTesting.expectOne(url).flush(valid, {status:409, statusText:'Conflict'});
+    await expect(normal).rejects.toBeInstanceOf(GatewayHttpError);
+    expect(navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('records the actual HTTP outcome without storing URL, credentials or response body', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/PRIVATE_DEVICE/tasks?token=PRIVATE_QUERY';
+    http.post(url, { secret: 'PRIVATE_BODY' }).subscribe();
+    httpTesting.expectOne(url).flush({ private: 'PRIVATE_RESPONSE' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    expect(snapshot.events.at(-1)).toMatchObject({ kind: 'http', endpoint: 'tasks', method: 'POST', status: 200, code: 'HTTP_RESPONSE' });
+    const text = renderFeedbackDiagnosticSnapshot(snapshot);
+    for (const secret of ['PRIVATE_', 'old-access', 'old-refresh', API.BASE_URL]) expect(text).not.toContain(secret);
+  });
+
+  it('records cancellation separately from a completed response', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/private-id/tasks';
+    const subscription = http.get(url).subscribe();
+    const request = httpTesting.expectOne(url);
+    subscription.unsubscribe();
+    expect(request.cancelled).toBe(true);
+    expect((await collectFeedbackDiagnosticSnapshot()).events.at(-1)).toMatchObject({ code: 'HTTP_CANCELLED', status: null });
+  });
+
+  it('records a single final event for an authorized request recovered through token rotation', async () => {
+    const before = (await collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
+    http.get(API.AUTH.ME).subscribe();
+    httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({
+      data: { access_token: 'PRIVATE_ACCESS', refresh_token: 'PRIVATE_REFRESH' },
+    });
+    await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+    httpTesting.expectOne(API.AUTH.ME).flush({ account: 'PRIVATE_ACCOUNT' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    const observed = snapshot.events.filter(row => row.sequence > before && row.kind === 'http');
+    expect(observed).toHaveLength(1);
+    expect(observed[0]).toMatchObject({ code: 'HTTP_RESPONSE', status: 200, method: 'GET' });
+    expect(renderFeedbackDiagnosticSnapshot(snapshot)).not.toContain('PRIVATE_');
+  });
+
+  it('keeps the HTTP status after Gateway error normalization', async () => {
+    const url = API.BASE_URL + '/api/v2/devices/private-id/tasks';
+    http.get(url).subscribe({ error: () => {} });
+    httpTesting.expectOne(url).flush({ errorCode: 'TASK_UNAVAILABLE', message: 'PRIVATE_ERROR' }, { status: 503, statusText: 'Unavailable' });
+    const snapshot = await collectFeedbackDiagnosticSnapshot();
+    expect(snapshot.events.at(-1)).toMatchObject({ code: 'HTTP_ERROR', status: 503 });
+    expect(renderFeedbackDiagnosticSnapshot(snapshot)).not.toContain('PRIVATE_ERROR');
+  });
 
   describe('bound authority and region fences', () => {
     const drift = (kind: 'region' | 'authority') => {
@@ -309,6 +398,8 @@ describe('ServerInterceptor', () => {
     expect(diagnostics().map(row => row.event)).toEqual([
       'request-error', 'refresh-start', 'refresh-rejected', status === 503 ? 'session-retained' : 'logout-triggered',
     ]);
+    expect(dataService.takeSessionExpiryNotice()).toBe(status !== 503);
+    expect(dataService.takeSessionExpiryNotice()).toBe(false);
     expect(diagnostics()[0]).toMatchObject({ httpStatus: 401, code: 'HTTP_401', logoutTriggered: false });
     expect(diagnostics()[2]).toMatchObject({ httpStatus: status, code: 'AUTH_REFRESH_TOKEN_EXPIRED', logoutTriggered: false });
     expect(diagnostics().at(-1)).toMatchObject({ httpStatus: status === 503 ? status : null, logoutTriggered: status !== 503 });
@@ -1520,6 +1611,22 @@ describe('ServerInterceptor', () => {
     expect(navigateRoot).not.toHaveBeenCalled();
   });
 
+  it.each([404, 405, 413, 422, 429, 502])(
+    'keeps the account but never replays the write when refresh fails with HTTP %s', async status => {
+      const original = dataService.auth;
+      let received: unknown;
+      http.post(API.DEVICE_V2.LIST, { fixture: true }).subscribe({ error: error => received = error });
+      httpTesting.expectOne(API.DEVICE_V2.LIST).flush({}, { status: 401, statusText: 'Unauthorized' });
+      httpTesting.expectOne(API.AUTH.REFRESH).flush(
+        { errorCode: 'REQUEST_FAILED' }, { status, statusText: 'Request failed' });
+      await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
+      expect(received).toMatchObject({ httpStatus: status, code: 'REQUEST_FAILED' });
+      expect(dataService.auth).toBe(original);
+      expect(navigateRoot).not.toHaveBeenCalled();
+      httpTesting.expectNone(API.DEVICE_V2.LIST);
+      httpTesting.expectNone(API.AUTH.REFRESH);
+    });
+
   it.each([401, 403])('clears the session when refresh credentials are rejected with HTTP %s', async status => {
     let received: unknown;
     http.get(API.AUTH.ME).subscribe({ error: (error) => (received = error) });
@@ -1554,9 +1661,13 @@ describe('ServerInterceptor', () => {
     httpTesting.expectNone(API.AUTH.ME);
   });
 
-  it.each(['GET', 'POST'])('does not refresh or replay an opt-out management %s after 401', async method => {
+  it.each([
+    ['GET', API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a')],
+    ['POST', API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a')],
+    ['DELETE', API.NOTIFICATION_INSTALLATIONS.DETAIL('old-server')],
+    ['POST', API.NOTIFICATION_INSTALLATIONS.COLLECTION],
+  ])('does not refresh or replay an opt-out management %s %s after 401', async (method, url) => {
     let received: unknown;
-    const url = API.DEVICE_V2.BLE_ENROLLMENT_COMMIT('device_a');
     http.request(method, url, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
       .subscribe({ error: error => received = error });
     httpTesting.expectOne(url).flush({}, { status: 401, statusText: 'Unauthorized' });

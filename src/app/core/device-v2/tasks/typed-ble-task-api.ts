@@ -1,5 +1,6 @@
 import type {TaskApi,TaskTimingObserver} from './client';
-import {TaskRequest,TaskResponse,TaskIntent,taskRequest,taskDeviceId} from './contract';
+import {TaskRequest,TaskResponse,TaskIntent,taskRequest,taskDeviceId,type TaskCatalog} from './contract';
+import {verifyTaskCatalogCandidates} from './catalog-candidate';
 import {TaskCarrierApi,TaskCarrierChoice,TaskCarrierProfile,TaskCarrierCheckpoint,TaskOperationDeadline,taskCarrierBinding,taskOperationDeadline,assertTaskOperation,snapshotNonceBudget} from './task-carrier-context';
 import {TaskCarrierJournalRecord,TaskCarrierReceipt} from './task-carrier-journal';
 import {DeviceV2AccountContext} from '../account-scope';
@@ -23,6 +24,9 @@ interface RamEvidence {lease:AdminTaskPrivateLease;pair:Evidence;challenge:Uint8
 
 export class TypedBleTaskApi implements TaskCarrierApi {
  private readonly nextChallenge=new Map<string,number>();private readonly active=new Set<string>();private readonly ram=new Map<string,RamEvidence>();
+ // One complete directory only. A new private holder has a distinct frozen peer,
+ // even when reconnecting to the same device. No table, grant or status is cached.
+ private directory=new WeakMap<Readonly<DigestPeer>,{scope:string;catalog:TaskCatalog}>();
  private readonly budgets=new WeakMap<TaskCarrierChoice,{metadata:number}>();
  constructor(private readonly cloud:TaskApi,private readonly issuer:DigestIssuer,private readonly ble:BlePorts,private readonly profile:TaskCarrierProfile,
   private readonly account:()=>DeviceV2AccountContext,private readonly random:()=>Uint8Array=()=>crypto.getRandomValues(new Uint8Array(16)),private readonly bootstrap?:BootstrapStatusPort){}
@@ -103,6 +107,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  private async run(c:TaskCarrierChoice,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,
   checkpoint?:TaskCarrierCheckpoint,prepared?:ReturnType<typeof localTaskPrepare>,expectedPeer?:Readonly<DigestPeer>,authorityRecovery=false,statusChecked=false):Promise<TaskWireResult>{
   this.check(c,signal);const connection=this.peerContext(c,signal),peer=snapshotDigestPeer(connection.peer);
+  if(request.operation==='initialize')this.directory.delete(connection.peer);
   if(expectedPeer)need(JSON.stringify(peer)===JSON.stringify(expectedPeer),'TASK_CONNECTION_CHANGED');
   if(!statusChecked){
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
@@ -119,20 +124,23 @@ export class TypedBleTaskApi implements TaskCarrierApi {
      this.erase(this.key(c,metadata.requestId));this.check(c,signal);connection.assertCurrent();}
    }
   }
-  const lease=this.ble.captureAdminTaskPrivateLease(c.deviceId,c.nonceReservation);need(lease&&lease.peer,'TASK_BLE_CONNECTION_REQUIRED');need(JSON.stringify(snapshotDigestPeer(lease.peer))===JSON.stringify(peer),'TASK_CONNECTION_CHANGED');
   let challenge:Uint8Array|undefined,pair:Evidence|undefined,begin:Readonly<DigestResponse>|undefined;
   let publicationDeadline=c.deadline;
   let prepareAttempted=false;
-  let tag=request.operation==='initialize'?c.authorityOperation:(prepared??localTaskPrepare(request)).operationClass;
+  const tag=request.operation==='initialize'?c.authorityOperation:(prepared??localTaskPrepare(request)).operationClass;
+  const lease=this.ble.captureAdminTaskPrivateLease(c.deviceId,c.nonceReservation);
+  need(lease,'TASK_BLE_CONNECTION_REQUIRED');
   const check=()=>{this.check(c,signal);connection.assertCurrent();lease.assertCurrent();};
   let checkpointValue:TaskCarrierReceipt={peer,operationClass:tag,operationDigest:null,attemptId:null,expiresAt:null,phase:'reserved',resultDigest:null};
   const save=async(next:Partial<TaskCarrierReceipt>)=>{checkpointValue={...checkpointValue,...next};if(checkpoint){
     const lane=authorityRecovery?'authority':'pending';await checkpoint.update({...checkpoint.original,checkpoints:{...checkpoint.original.checkpoints,[lane]:checkpointValue}});}
     check();};
   const send=async(input:DigestRequest)=>{check();const start=performance.now();try{if(input.action==='begin'){try{onDispatch?.();}catch{}}
-    const out=await this.issuer.request(c.deviceId,input,signal,c.deadline);check();this.emit(onTiming,request,'http',start,'ok');return out;}
+    check();const out=await this.issuer.request(c.deviceId,input,signal,c.deadline);check();this.emit(onTiming,request,'http',start,'ok');return out;}
     catch(error){this.emit(onTiming,request,'http',start,'error');throw error;}};
   try{
+   need(lease.peer,'TASK_BLE_CONNECTION_REQUIRED');
+   need(JSON.stringify(snapshotDigestPeer(lease.peer))===JSON.stringify(peer),'TASK_CONNECTION_CHANGED');
    if(request.operation!=='read'&&request.operation!=='catalog')need(checkpoint,'TASK_JOURNAL_REQUIRED');
    await save({});const pace=performance.now();await this.wait(c,signal,this.nextChallenge.get(peer.sessionId)??0);this.emit(onTiming,request,'pace',pace,'ok');
    let taskChallengeAt:number|undefined;
@@ -145,9 +153,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     const expected=digestBytes(auth.expectedRoot,32,false),replacement=digestBytes(auth.replacementRoot,32),scope=digestBytes(auth.taskScope,16);
     const prepare=a([u(1),b(base64UrlDecode(request.requestId,16)),b(base64UrlDecode(peer.deviceInstanceId,16)),b(scope),b(tag===1?new Uint8Array():expected),b(replacement)]);
     await save({attemptId:begin.attemptId,expiresAt:begin.expiresAt!,phase:'prepared'});
+    check();assertTaskOperation(authorityDeadline,signal);
     prepareAttempted=true;challenge=await lease.prepare({operation:0,prepare,authority:{deviceInstanceId:base64UrlDecode(peer.deviceInstanceId,16),taskScope:scope,rootDigest:replacement}},signal,authorityDeadline);prepare.fill(0);
    }else{
     need(lease.prepareTask,'TASK_BLE_CAPABILITY_REQUIRED');const local=prepared??localTaskPrepare(request);
+    check();
     prepareAttempted=true;const result=await lease.prepareTask({operation:local.operation,prepare:local.prepare},signal,c.deadline);challenge=result.challenge;
     need(result.operationClass===tag);
     // Device cooldown starts before challenge transmission. Its validated
@@ -173,7 +183,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    check();const start=performance.now(),decoded=decodeUnverifiedAdminTaskResult(pair.exactResult,challenge);check();this.emit(onTiming,request,'validate',start,'ok');
    return decoded.result;
   }catch(error){
-   if(prepareAttempted&&!(pair&&this.ram.has(this.key(c,request.requestId)))){
+   if(!prepareAttempted){
+    // Authority recovery does not own a nonce reservation. If the journal or
+    // issuer failed first, retire only this local capture, never the session.
+    lease.abandonUnused();
+   }else if(!(pair&&this.ram.has(this.key(c,request.requestId)))){
     // No local reset can cancel the device's pending Prepare. Cleanup owns the
     // captured native acquisition even after account/peer publication retires.
     try{need(typeof lease.retireConnection==='function','TASK_RETIREMENT_UNKNOWN');await lease.retireConnection(publicationDeadline);}catch{
@@ -213,6 +227,9 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   this.check(c,signal);const key=this.key(c);need(!this.active.has(key),'TASK_BUSY');this.active.add(key);
   try{
   const connection=this.peerContext(c,signal),peer=snapshotDigestPeer(connection.peer);
+  const scope=JSON.stringify([c.account.authority,c.account.accountId,c.account.sessionEpoch,c.deviceId]);
+  const previous=this.directory.get(connection.peer);
+  this.directory.delete(connection.peer); // Republish only after complete verification, including nonce accounting.
   const snapshot=snapshotRequest({contract:'device-task-snapshot/1',requestId:base64UrlEncode(this.random()),catalogRequestId:base64UrlEncode(this.random()),listRequestId:base64UrlEncode(this.random()),catalogCandidates:[]});
   // Only this one snapshot invocation shares its pre-Prepare observation. No
   // persistent status cache: every later Grant still performs real fresh checks.
@@ -225,8 +242,12 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    const catalog=localTaskResponse(await read(catalogRequest),c.deviceId,catalogRequest);need(catalog.result?.kind==='catalog','TASK_CATALOG_INVALID');const header=catalog.result;
    if(c.snapshotBudget)need(header.total<=c.snapshotBudget.maxTargets&&header.count<=c.snapshotBudget.maxRecords,'TASK_NONCE_BUDGET_EXCEEDED');
    need(header.total+Math.max(1,header.count)+3+(this.budgets.get(c)?.metadata??0)<=32,'TASK_NONCE_BUDGET_EXCEEDED');
-   const targets:Array<{key:string;valueType:any}>=[];
-   for(let index=0;index<header.total;index++){
+   const candidate=previous?.scope===scope?previous.catalog:undefined;
+   const verified=candidate&&candidate.capacity===header.capacity&&candidate.targets.length===header.total
+    &&candidate.fingerprint===header.fingerprint?await verifyTaskCatalogCandidates([candidate.targets],header):undefined;
+   this.check(c,signal);connection.assertCurrent();
+   const targets:Array<TaskCatalog['targets'][number]>=verified?[...verified]:[];
+   for(let index=0;!verified&&index<header.total;index++){
     const request=this.req({operation:'catalog',fingerprint:header.fingerprint,index});const row=localTaskResponse(await read(request),c.deviceId,request).result;
     need(row?.kind==='target'&&row.tableRevision===header.tableRevision&&row.count===header.count&&row.capacity===header.capacity&&row.total===header.total&&row.fingerprint===header.fingerprint
       &&!targets.some(t=>t.key===row.key),'TASK_CATALOG_CHANGED');targets.push({key:row.key,valueType:row.valueType});
@@ -252,6 +273,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     table:{contract:'device-tasks/1',logicalDeviceId:c.deviceId,requestId:snapshot.listRequestId,state:'verified',evidence:'fresh',result:{kind:'list',tableRevision:revision,count,records}}},c.deviceId,snapshot);
    this.check(c,signal);connection.assertCurrent();
    if(c.nonceReservation)need(c.nonceReservation.used()===reads+(this.budgets.get(c)?.metadata??0),'TASK_NONCE_BUDGET_MISMATCH');
+   this.directory=new WeakMap([[connection.peer,{scope,catalog:out.catalog}]]);
    return out;
   }finally{this.active.delete(key);c.nonceReservation?.release();}
  }

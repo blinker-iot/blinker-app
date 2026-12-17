@@ -1,3 +1,6 @@
+import { renderFeedbackDiagnosticSnapshot as renderContractSnapshot } from './feedback-diagnostics-contract.js';
+import { vi } from 'vitest';
+const diagnosticsMock = { collect: vi.fn(), render: vi.fn(), record: vi.fn() };
 import 'zone.js';
 import {
   ApplicationRef,
@@ -11,9 +14,14 @@ import { provideTranslateService } from '@ngx-translate/core';
 import { DataService } from 'src/app/core/services/data.service';
 import { FeedbackPage } from './feedback.component';
 import {
+  FeedbackDiagnostics,
   FeedbackService,
   FeedbackSubmitResult,
 } from './feedback.service';
+
+function diagnosticFixture(version = '1.0') {
+  return {schema:'app-feedback-diagnostics/2',capturedAt:'2026-11-27T00:00:00.000Z',appVersion:version,appBuild:'1',native:false,platform:'web',os:'Windows',osVersion:'unavailable',browser:'Chrome',browserMajor:150,language:'zh',route:'feedback',online:true,visibility:'visible',viewport:{width:375,height:812,pixelRatio:1},windowMinutes:15,maxEvents:100,truncated:false,events:[]};
+}
 
 function deferred<T>(): {
   promise: Promise<T>;
@@ -35,8 +43,12 @@ describe('FeedbackPage', () => {
 
   beforeEach(async () => {
     localStorage.clear();
+    diagnosticsMock.record.mockReset();
+    diagnosticsMock.collect.mockReset().mockResolvedValue(diagnosticFixture());
+    diagnosticsMock.render.mockReset().mockImplementation(snapshot => renderContractSnapshot(snapshot));
     feedbackService = { newFeedback: vi.fn() };
 
+    (FeedbackPage as unknown as {ctorParameters: () => unknown[]}).ctorParameters = () => [{type: FeedbackService}, {type: DataService}, {type: NavController}];
     await TestBed.configureTestingModule({
       imports: [FeedbackPage],
       providers: [
@@ -44,6 +56,7 @@ describe('FeedbackPage', () => {
         provideIonicAngular(),
         provideTranslateService(),
         { provide: FeedbackService, useValue: feedbackService },
+        { provide: FeedbackDiagnostics, useValue: diagnosticsMock },
         { provide: DataService, useValue: {} },
         {
           provide: NavController,
@@ -54,6 +67,7 @@ describe('FeedbackPage', () => {
 
     fixture = TestBed.createComponent(FeedbackPage);
     page = fixture.componentInstance;
+    page.includeDiagnostics = false;
     fixture.autoDetectChanges();
     page.title = '设备控制异常';
     page.content = '设备控制后一直没有任何响应';
@@ -136,4 +150,139 @@ describe('FeedbackPage', () => {
     });
     expect(request.content).not.toContain('联系邮箱');
   });
+  it('freezes a single snapshot and sends exactly the previewed object without collecting again', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const snapshot = page.diagnosticsSnapshot, preview = page.diagnosticsPreview, calls = diagnosticsMock.collect.mock.calls.length;
+    expect(Object.isFrozen(snapshot)).toBe(true);
+    diagnosticsMock.collect.mockResolvedValue(diagnosticFixture('2.0'));
+    feedbackService.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 3, diagnosticsStatus: 'CONFIRMED' });
+    await page.submit();
+    expect(diagnosticsMock.collect).toHaveBeenCalledTimes(calls);
+    expect(feedbackService.newFeedback.mock.calls[0][1].diagnosticsSnapshot).toBe(snapshot);
+    expect(page.submittedDiagnosticsPreview).toBe(preview);
+    expect(diagnosticsMock.record.mock.calls.map(call => call[0])).toContain('FEEDBACK_SUBMIT_COMPLETE');
+    expect(page.isDone).toBe(true);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('.success-card .diagnostics-preview')?.textContent).toBe(preview);
+  });
+
+  it('opt out passes explicit null and never collects at submit', async () => {
+    const calls = diagnosticsMock.collect.mock.calls.length;
+    feedbackService.newFeedback.mockResolvedValue({status:'complete',feedbackId:4,diagnosticsStatus:'NOT_INCLUDED'});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][1]).toEqual({diagnosticsSnapshot:null});
+    expect(diagnosticsMock.collect).toHaveBeenCalledTimes(calls);
+  });
+
+  for (const status of ['complete', 'partial']) it('retains unconfirmed '+status+' draft and snapshot without duplicate submission', async () => {
+    page.includeDiagnostics = true; await page.refreshDiagnostics();
+    const snapshot = page.diagnosticsSnapshot;
+    feedbackService.newFeedback.mockResolvedValue({status,feedbackId:3,diagnosticsStatus:'UNCONFIRMED'});
+    await page.submit(); await page.submit();
+    expect(page.isDone).toBe(false); expect(page.submissionRecorded).toBe(true);
+    expect(page.diagnosticsSnapshot).toBe(snapshot); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('blinker_feedback_draft')).toContain('diagnosticsSnapshot');
+    expect(page.title).not.toBe('');
+  });
+
+  it('collection failure submits text once and does not claim an absent snapshot was saved', async () => {
+    page.includeDiagnostics = true; diagnosticsMock.collect.mockRejectedValue(Error('metadata failed'));
+    await page.refreshDiagnostics();
+    feedbackService.newFeedback.mockResolvedValue({status:'complete',feedbackId:3,diagnosticsStatus:'NOT_INCLUDED'});
+    await page.submit(); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    expect(page.isDone).toBe(false); expect(page.diagnosticsNotice).toContain('本次只提交了文字');
+    expect(page.diagnosticsReceipt).toBe('NOT_INCLUDED');
+    fixture.destroy(); fixture=TestBed.createComponent(FeedbackPage); page=fixture.componentInstance; fixture.detectChanges();
+    expect(page.diagnosticsNotice).toContain('本次只提交了文字');
+    expect(page.diagnosticsSnapshot).toBeNull();
+    await page.submit(); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('removes the local preview on opt out, including a refresh finishing after opt out', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    expect(page.diagnosticsSnapshot).not.toBeNull();
+    const delayed = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValue(delayed.promise);
+    const refreshing = page.refreshDiagnostics();
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    delayed.resolve(diagnosticFixture('3.0'));
+    await refreshing;
+    expect(page.diagnosticsSnapshot).toBeNull();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+    feedbackService.newFeedback.mockResolvedValue({status:'partial',feedbackId:5,diagnosticsStatus:'NOT_INCLUDED'});
+    await page.submit();
+    expect(feedbackService.newFeedback.mock.calls[0][1]).toEqual({diagnosticsSnapshot:null});
+    expect(page.errorMessage).toContain('反馈已保存');
+    expect(page.errorMessage).not.toContain('未确认接收');
+    expect(page.diagnosticsNotice).toContain('未附带');
+  });
+
+  it('never logs raw request errors or rejected draft content', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      feedbackService.newFeedback.mockRejectedValue(Error('PRIVATE_TOKEN_AND_URL'));
+      await page.submit();
+      expect(page.errorMessage).toContain('网络连接异常');
+      fixture.destroy();
+      localStorage.setItem('blinker_feedback_draft', 'PRIVATE_INVALID_DRAFT');
+      fixture=TestBed.createComponent(FeedbackPage); page=fixture.componentInstance; fixture.detectChanges();
+      expect(warning).toHaveBeenCalledWith('加载反馈草稿失败');
+      expect(warning.mock.calls.flat().map(String).join(' ')).not.toContain('PRIVATE_');
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  it('keeps original snapshot after a network failure and locks parallel submissions', async () => {
+    page.includeDiagnostics = true; await page.refreshDiagnostics(); const snapshot=page.diagnosticsSnapshot;
+    const pending=deferred<FeedbackSubmitResult>(); feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first=page.submit(); await page.submit(); expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    pending.resolve({status:'partial',feedbackId:3,diagnosticsStatus:'UNCONFIRMED'}); await first;
+    expect(page.diagnosticsSnapshot).toBe(snapshot);
+  });
+
+  it('refresh replaces a snapshot only when explicitly requested', async () => {
+    page.includeDiagnostics = true; await page.refreshDiagnostics(); const first=page.diagnosticsSnapshot;
+    diagnosticsMock.collect.mockResolvedValue(diagnosticFixture('2.0'));
+    expect(page.diagnosticsSnapshot).toBe(first); await page.refreshDiagnostics(); expect(page.diagnosticsSnapshot).not.toBe(first);
+  });
+
+  it('restores the validated frozen draft snapshot without silently collecting a newer one', async () => {
+    page.includeDiagnostics = true; await page.refreshDiagnostics();
+    feedbackService.newFeedback.mockResolvedValue({status:'partial',feedbackId:3,diagnosticsStatus:'UNCONFIRMED'});
+    await page.submit(); const preview=page.diagnosticsPreview, calls=diagnosticsMock.collect.mock.calls.length;
+    fixture.destroy(); fixture=TestBed.createComponent(FeedbackPage); page=fixture.componentInstance;fixture.detectChanges();
+    expect(page.diagnosticsPreview).toBe(preview);expect(Object.isFrozen(page.diagnosticsSnapshot)).toBe(true);
+    expect(page.submissionRecorded).toBe(true);await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);expect(diagnosticsMock.collect).toHaveBeenCalledTimes(calls);
+  });
+
+  it('rejects extra fields in persisted diagnostics instead of showing or persisting unknown content', () => {
+    fixture.destroy();localStorage.setItem('blinker_feedback_draft',JSON.stringify({title:'保留标题',content:'仍然保留反馈文字内容',includeDiagnostics:false,diagnosticsSnapshot:{...diagnosticFixture(),token:'MUST_NOT_PREVIEW'}}));
+    fixture=TestBed.createComponent(FeedbackPage);page=fixture.componentInstance;fixture.detectChanges();
+    expect(page.title).toBe('保留标题');expect(page.diagnosticsSnapshot).toBeNull();expect(page.diagnosticsPreview).not.toContain('MUST_NOT_PREVIEW');
+    page.onFormChange();expect(localStorage.getItem('blinker_feedback_draft')).not.toContain('MUST_NOT_PREVIEW');
+  });
+
+  it('uses a bounded 500ms capture and a late result cannot replace the displayed snapshot', async () => {
+    vi.useFakeTimers();try{
+      page.includeDiagnostics=true;const pending=deferred<any>();diagnosticsMock.collect.mockReturnValue(pending.promise);
+      const capture=page.refreshDiagnostics();await vi.advanceTimersByTimeAsync(500);await capture;
+      expect(page.diagnosticsSnapshot).toBeNull();pending.resolve(diagnosticFixture('3.0'));await Promise.resolve();await Promise.resolve();
+      expect(page.diagnosticsSnapshot).toBeNull();feedbackService.newFeedback.mockResolvedValue({status:'complete',feedbackId:3,diagnosticsStatus:'NOT_INCLUDED'});
+      await page.submit();expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    }finally{vi.useRealTimers();}
+  });
+
+  it('partial with a matched log receipt says logs are saved and a new feedback requires an explicit action', async () => {
+    page.includeDiagnostics=true;await page.refreshDiagnostics();feedbackService.newFeedback.mockResolvedValue({status:'partial',feedbackId:3,diagnosticsStatus:'CONFIRMED'});
+    await page.submit();expect(page.errorMessage).toContain('反馈和诊断日志已保存');expect(page.diagnosticsNotice).toContain('已确认接收');
+    const calls=feedbackService.newFeedback.mock.calls.length;fixture.detectChanges();expect(fixture.nativeElement.textContent).toContain('写新反馈');
+    page.writeNewFeedback();await page.refreshDiagnostics();expect(page.submissionRecorded).toBe(false);expect(page.title).toBe('');expect(page.content).toBe('');expect(feedbackService.newFeedback).toHaveBeenCalledTimes(calls);
+  });
+
 });

@@ -1,13 +1,15 @@
 import '@angular/compiler';
+import { Capacitor } from '@capacitor/core';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { bleScanner } from '../../core/bluetooth/scan';
+import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   requestPermissions: vi.fn(), getCapabilities: vi.fn(), addListener: vi.fn(), startBleScan: vi.fn(),
   stopBleScan: vi.fn(), clearState: vi.fn(), selectDevice: vi.fn(), createDevice: vi.fn(),
-  connect: vi.fn(), scanWifiNetworks: vi.fn(), provision: vi.fn(),
+  connect: vi.fn(), scanWifiNetworks: vi.fn(), provision: vi.fn(), getProvisioningNetworkState: vi.fn(),
 } }));
 const turn = async () => { for (let i = 0; i < 30; ++i) await Promise.resolve(); };
 function deferred<T>() { let resolve!: (v: T) => void;
@@ -32,6 +34,21 @@ function connected(page: Esp32ProvisionPage) {
   page.selectedDevice = { id: 'fixture-device', name: 'Fixture', connected: true, transport: 'ble', security: 1, capabilities: [] };
   page.phase = 'ready'; page.ssid = 'fixture-network';
 }
+async function readySoftAp(f: ReturnType<typeof setup>) {
+  vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+  vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ platform: 'android', softApProvisioning: true } as any);
+  vi.mocked(WiFiProv.getProvisioningNetworkState).mockResolvedValue({ softApAttempted: false });
+  const device = { name: 'BLINKER_FIXTURE', transport: 'softap' as const, security: 1 as const, capabilities: [],
+    connected: true, localOwner: { kind: 'isolated-softap' as const, version: 1 as const,
+      session: '11111111-1111-4111-8111-111111111111' } };
+  vi.mocked(WiFiProv.createDevice).mockResolvedValue({ ...device, connected: false });
+  vi.mocked(WiFiProv.connect).mockResolvedValue(device);
+  await f.page.ngOnInit();
+  f.page.setTransport('softap'); f.page.deviceName = device.name;
+  await f.page.connectSoftAp();
+  expect(f.page.phase).toBe('ready'); expect(wiFiProvCloudBoundary.blocked).toBe(true);
+  return { device, connection: f.callbacks.get('connectionState')! };
+}
 beforeEach(() => {
   vi.resetAllMocks(); vi.useFakeTimers(); vi.spyOn(bleScanner, 'acquireExclusive');
   vi.mocked(WiFiProv.requestPermissions).mockResolvedValue({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
@@ -43,6 +60,36 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('WiFiProv bounded page lifecycle and operation gates', () => {
+  it('holds off other pages during an idle native clear and ignores its late disconnect during discovery', async () => {
+    const old = setup(), next = setup(), close = deferred<void>();
+    await old.page.ngOnInit();
+    await next.page.ngOnInit();
+    const disconnect = next.callbacks.get('connectionState')!;
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
+    try {
+      old.page.ionViewWillLeave();
+      await turn();
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+      await next.page.startBleScan();
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled();
+      expect(bleScanner.acquireExclusive).not.toHaveBeenCalled();
+      expect(next.page.statusMessage).toContain('占用');
+      expect(() => next.page['enterSoftApLocal']()).toThrow('WIFIPROV_OPERATION_BUSY');
+      expect(wiFiProvCloudBoundary.blocked).toBe(false);
+      close.resolve(); await old.page['releasePlugin']();
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled();
+      await next.page.startBleScan();
+      expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+      disconnect({ state: 'disconnected', device: { connected: true } });
+      expect(next.page.phase).toBe('scanning');
+      expect(next.page.selectedDevice).toBeUndefined();
+      expect(WiFiProv.stopBleScan).toHaveBeenCalledOnce();
+    } finally {
+      close.resolve(); await old.page['releasePlugin'](); old.page.ngOnDestroy();
+      next.page.ngOnDestroy(); await next.page['releasePlugin']();
+    }
+  });
+
   it('blocks both the send gate and direct provision call during a WiFi scan', async () => {
     const f = setup(); connected(f.page); f.page.scanningNetworks = true;
     const install = vi.spyOn(f.page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
@@ -114,6 +161,101 @@ describe('WiFiProv bounded page lifecycle and operation gates', () => {
     await f.page.startBleScan(); expect(bleScanner.acquireExclusive).toHaveBeenCalledTimes(2);
     expect(WiFiProv.startBleScan).toHaveBeenCalledTimes(2); expect(WiFiProv.connect).not.toHaveBeenCalled();
     expect(WiFiProv.provision).not.toHaveBeenCalled(); f.page.ngOnDestroy();
+  });
+  it('keeps the active SoftAP through retired BLE disconnects but still handles a bare disconnect', async () => {
+    const f = setup();
+    try {
+      const { device, connection } = await readySoftAp(f);
+      connection({ state: 'disconnected', device: { connected: false, name: 'old', transport: 'ble' } });
+      await turn();
+      expect(f.page.selectedDevice).toBe(device); expect(f.page.phase).toBe('ready');
+      expect(WiFiProv.clearState).not.toHaveBeenCalled(); expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      connection({ state: 'disconnected' }); await f.page['releasePlugin']();
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce(); expect(wiFiProvCloudBoundary.blocked).toBe(false);
+    } finally {
+      f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
+  it('never revives or replaces the selected SoftAP from a late connection broadcast', async () => {
+    const f = setup();
+    try {
+      await readySoftAp(f);
+      const previous = f.callbacks.get('connectionState')!;
+      const late = { state: 'connected', device: {
+        connected: true, name: 'previous-device', transport: 'ble', security: 1, capabilities: [],
+      } };
+      const current = f.page.selectedDevice;
+      previous(late);
+      expect.soft(f.page.selectedDevice).toBe(current);
+      previous({ state: 'disconnected' }); await f.page['releasePlugin']();
+      await f.page.startOver(); f.page.setTransport('softap');
+      f.page.ssid = 'fixture-target'; f.page.blinkerDeviceName = 'fixture-name';
+      // A queued broadcast may reach the fresh listener, not just the removed one.
+      const fresh = f.callbacks.get('connectionState')!;
+      expect(fresh).not.toBe(previous);
+      fresh(late);
+      fresh({ state: 'connected', device: current });
+      expect.soft(f.page.sessionReady).toBe(false); expect(f.page.canProvision).toBe(false);
+      expect(WiFiProv.connect).toHaveBeenCalledOnce(); expect(WiFiProv.provision).not.toHaveBeenCalled();
+    } finally {
+      f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
+  it('retires a disconnected ready SoftAP once and permits BLE only after confirmed close and manual restart', async () => {
+    const f = setup(), close = deferred<void>();
+    try {
+      const { device, connection } = await readySoftAp(f);
+      vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
+      connection({ state: 'disconnected' }); await turn();
+      expect(f.page.phase).toBe('error'); expect(f.page.sessionReady).toBe(false);
+      expect(f.page.statusMessage).toContain('重新开始');
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce(); expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      connection({ state: 'connected', device }); expect(f.page.selectedDevice).toBeUndefined();
+      connection({ state: 'disconnected' });
+      f.page.setTransport('ble'); await f.page.startBleScan(); await f.page.connectSoftAp();
+      expect(f.page.selectedDevice).toBeUndefined(); expect(f.page.canOperate).toBe(false);
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled(); expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+      close.resolve(); await f.page['releasePlugin']();
+      expect(wiFiProvCloudBoundary.blocked).toBe(false); expect(f.page.canOperate).toBe(false);
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce(); expect(WiFiProv.startBleScan).not.toHaveBeenCalled();
+      await f.page.startOver();
+      const restarted = f.page.statusMessage;
+      connection({ state: 'connected', device }); expect(f.page.selectedDevice).toBeUndefined();
+      connection({ state: 'disconnected' }); expect(f.page.statusMessage).toBe(restarted);
+      expect(f.page.phase).toBe('idle'); expect(f.page.selectedDevice).toBeUndefined();
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled(); expect(WiFiProv.connect).toHaveBeenCalledOnce();
+      f.page.setTransport('ble'); await f.page.startBleScan();
+      expect(f.page.transport).toBe('ble'); expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    } finally {
+      close.resolve(); f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
+  it('discards a scan arriving after SoftAP loss and keeps an unconfirmed close fenced until explicit retry', async () => {
+    const f = setup(), scan = deferred<Awaited<ReturnType<typeof WiFiProv.scanWifiNetworks>>>();
+    try {
+      const { connection } = await readySoftAp(f);
+      vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);
+      const work = f.page.scanWifiNetworks(); await turn();
+      expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledTimes(2);
+      vi.mocked(WiFiProv.clearState).mockRejectedValueOnce({ code: 'WIFIPROV_CLOSE_UNCONFIRMED' });
+      connection({ state: 'disconnected' }); await turn();
+      scan.resolve({ networks: [{ ssid: 'late', rssi: -40, security: 1 }] }); await work; await turn();
+      expect(f.page.phase).toBe('error'); expect(f.page.networks).toEqual([]);
+      expect(f.page.canProvision).toBe(false); expect(f.page.canOperate).toBe(false);
+      expect(wiFiProvCloudBoundary.blocked).toBe(true); expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+      f.page.setTransport('ble'); await f.page.startBleScan(); await f.page.connectSoftAp();
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled(); expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce(); expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      await f.page.startOver();
+      expect(WiFiProv.clearState).toHaveBeenCalledTimes(2); expect(wiFiProvCloudBoundary.blocked).toBe(false);
+      expect(f.page.phase).toBe('idle'); expect(f.page.canOperate).toBe(true);
+      expect(WiFiProv.startBleScan).not.toHaveBeenCalled(); expect(WiFiProv.connect).toHaveBeenCalledOnce();
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    } finally {
+      scan.resolve({ networks: [] }); f.page.ngOnDestroy();
+      await f.page['releasePlugin']().catch(() => f.page['retireSoftApLocal']());
+    }
   });
   it('discards a late WiFi list after leaving and cannot re-enable the send button', async () => {
     const f = setup(), scan = deferred<any>(); connected(f.page); vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);

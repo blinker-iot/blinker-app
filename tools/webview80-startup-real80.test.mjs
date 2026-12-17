@@ -8,7 +8,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, relative, isAbsolute } from 'node:path';
 
 const phone = process.env.WEBVIEW80_QA_PHONE;
-if (phone && !['redmi', 'honor', 'oppo', 'redmi-8266'].includes(phone)) throw new Error('Unknown QA phone');
+if (phone && !['redmi', 'honor', 'oppo', 'redmi-8266', 'redmi-8266-lab195'].includes(phone)) throw new Error('Unknown QA phone');
 const root = fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
   : '../dist/webview80-candidate/browser/', import.meta.url));
 const require = createRequire(import.meta.url);
@@ -61,6 +61,25 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
     if (phone) await page.evaluateOnNewDocument(() => {
       if (location.origin === 'http://localhost') localStorage.setItem('service-region', 'Global');
     });
+    if (phone === 'redmi-8266-lab195') await page.evaluateOnNewDocument(() => {
+      // Observe request construction only. The page CSP and request interceptor
+      // independently prevent any login from reaching a real service.
+      window.__testLoginDestinations = [];
+      const observe = raw => {
+        const u = new URL(raw, location.href);
+        if (u.pathname.endsWith('/auth/email/login')) window.__testLoginDestinations.push(u.origin);
+      };
+      const open = XMLHttpRequest.prototype.open;
+      XMLHttpRequest.prototype.open = function(method, url, ...args) {
+        observe(url);
+        return open.call(this, method, url, ...args);
+      };
+      const send = window.fetch;
+      window.fetch = function(resource, options) {
+        observe(typeof resource === 'string' ? resource : resource.url);
+        return send.call(this, resource, options);
+      };
+    });
     await page.goto('http://localhost/', {waitUntil:'domcontentloaded', timeout:30000});
     try {
       await page.waitForSelector('app-root[ng-version] app-login form.form-box input[name=email]',
@@ -93,6 +112,32 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
         const resumed = badge.style.display === 'block';
         return {region, suspended, resumed, idleMs:guard.state().idleMs, active:guard.state().active};
       }), {region:'Global', suspended:true, resumed:true, idleMs:60000, active:false});
+    }
+
+    // All non-static requests are intercepted above. Simulate a smaller
+    // keyboard viewport and check the offline dialog never traps the form.
+    await page.setViewport({width:320, height:420, deviceScaleFactor:2, isMobile:true, hasTouch:true});
+    await page.type('app-login input[name=email]', 'offline@example.invalid');
+    await page.type('app-login input[name=code]', '000000');
+    await page.evaluate(() => document.querySelector('app-login form').dispatchEvent(
+      new Event('submit', { bubbles:true, cancelable:true })));
+    await page.waitForSelector('app-login .login-status[role=status]', {visible:true, timeout:12000});
+    await page.waitForFunction(() => !document.querySelector('ion-loading'), {timeout:5000});
+    const failed = await page.evaluate(() => {
+      const msg = document.querySelector('app-login .login-status');
+      const input = document.querySelector('app-login input[name=code]');
+      input.focus();
+      msg.scrollIntoView({block:'center'});
+      const rect = msg.getBoundingClientRect();
+      return {usable:document.activeElement === input, translated:!!msg.textContent.trim()
+        && !/ACCOUNT\.|HTTP_|AUTH_|offline@|000000/.test(msg.textContent),
+        fits:rect.left >= -1 && rect.right <= window.innerWidth + 1 && rect.height <= window.innerHeight,
+        path:location.pathname};
+    });
+    assert.deepEqual(failed, {usable:true, translated:true, fits:true, path:'/login'});
+
+    if (phone === 'redmi-8266-lab195') {
+      assert.deepEqual(await page.evaluate(() => window.__testLoginDestinations), ['http://192.168.0.195:17000']);
     }
 
     // Run both sub-apps in clean documents. Parent shims must not leak into them.

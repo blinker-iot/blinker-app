@@ -59,6 +59,36 @@ describe('V2 task pages', () => {
     expect(edit.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'remove', expectedRevision: 2, taskId: 7 }, false);
   });
 
+  it.each(['view', 'revision', 'read-only'])('rejects editor deletion when the confirmation outlives the %s', async change => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.dismissal.mockImplementationOnce(async () => {
+      if (change === 'view') f.timer.generation++;
+      if (change === 'revision') f.timer.revision++;
+      if (change === 'read-only') f.timer.canWrite = false;
+      return { role: 'confirm' };
+    });
+    await f.editor.deleteTask();
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    if (change === 'revision') expect(f.editor.error).toContain('重新载入');
+  });
+
+  it('explains a changed table before opening a stale delete dialog', async () => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.timer.revision++;
+    await f.editor.deleteTask();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toContain('重新载入');
+    f.editor.loadForm();
+    expect(f.editor.error).toBe('');
+    await f.editor.deleteTask();
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'remove', taskId: 7, expectedRevision: 3 }, false);
+  });
+
   it('distinguishes cloud link readiness from device policy and does not promise rollback', () => {
     expect(taskErrorText({ error: { errorCode: 'TASK_DEVICE_OFFLINE' } })).toContain('不会自动重发');
     expect(taskErrorText({ error: { errorCode: 'TASK_CONNECTION_NOT_READY' } })).toContain('不是设备任务额度或冷却限制');

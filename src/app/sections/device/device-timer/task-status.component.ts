@@ -30,9 +30,11 @@ import { taskOperationText } from './device-timer.models';
       </details>
       }
       </section>
-    @if ((!timer.busy && !timer.ready) || timer.canInitialize) {
+    @if ((timer.canRefresh && (!timer.ready || timer.reconnectRequired) && !timer.pending) || timer.canInitialize) {
       <div class="workflow-actions task-recovery-actions">
-        @if (!timer.busy && !timer.ready) { <ion-button fill="outline" (click)="timer.refresh()">重新查询</ion-button> }
+        @if (timer.canRefresh && (!timer.ready || timer.reconnectRequired) && !timer.pending) {
+          <ion-button fill="outline" (click)="timer.refresh()">{{ timer.reconnectRequired ? '重新连接并查询' : '重新查询' }}</ion-button>
+        }
         @if (timer.canInitialize) { <ion-button (click)="initialize()">{{ timer.journal.authority ? '恢复原授权同步' : '启用/同步本机任务授权' }}</ion-button> }
       </div>
     }
@@ -40,16 +42,22 @@ import { taskOperationText } from './device-timer.models';
       <section class="task-pending surface-card" aria-label="未确认请求">
         <strong>尚未确认：{{ operationText(timer.pending.operation) }}</strong>
         <p>断线不代表未执行；原请求和日志已保留，不自动生成新请求。</p>
-        @if (timer.journal.held) { <p>原操作已暂停重提。同步授权不证明原操作未执行；请查询核对后明确停止本地追踪，不会替你重新开始任务。</p> }
+        @if (timer.journal.carrierRecord) {
+          <p>查询当前任务只读取设备上的任务列表，不会重新下发原蓝牙请求。停止本地追踪不会取消设备任务。</p>
+        } @else {
+          @if (timer.journal.held) { <p>原操作已暂停重提。同步授权无法确认原操作是否已执行。请先查询核对，再决定是否停止本地追踪。</p> }
+          <p>查询只读取当前任务。恢复原请求可能执行原操作。停止本地追踪不会取消设备任务。</p>
+        }
         @if (timer.journal.authority) { <p>任务授权同步尚未确认。恢复同步只使用原请求，不重提原操作。</p> }
-        <p>查询只读取当前任务；恢复原请求可能执行原操作；停止本地追踪不会取消设备任务。</p>
         <details class="task-request-details"><summary>技术详情</summary>
           <p>原操作请求号：<code>{{ timer.pending.requestId }}</code></p>
           @if (timer.journal.authority) { <p>授权同步请求号：<code>{{ timer.journal.authority.requestId }}</code></p> }
         </details>
         <div class="workflow-actions">
-        <ion-button fill="outline" [disabled]="!timer.canRetry" (click)="retry()">恢复原请求</ion-button>
-        <ion-button fill="outline" [disabled]="timer.busy" (click)="timer.refresh()">查询当前任务</ion-button>
+        @if (!timer.journal.carrierRecord) {
+          <ion-button fill="outline" [disabled]="!timer.canRetry" (click)="retry()">恢复原请求</ion-button>
+        }
+        <ion-button fill="outline" [disabled]="!timer.canRefresh" (click)="timer.refresh()">{{ timer.reconnectRequired ? '重新连接并查询' : '查询当前任务' }}</ion-button>
         <ion-button fill="clear" [disabled]="!timer.canReviewPending" (click)="forget()">已核对，停止追踪原请求</ion-button>
         </div>
       </section>

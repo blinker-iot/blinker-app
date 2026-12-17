@@ -6,6 +6,7 @@ import { TaskDefinition, TaskRecord, TaskSchedule, taskDefinition } from '../../
 import { TaskTarget, taskErrorText, taskValue } from '../device-timer.models';
 import { TaskStatusComponent } from '../task-status.component';
 import { TimerService } from '../timer.service';
+import { timerBleRouteProvider } from '../timer-ble-route';
 import { NoticeService } from '../../../../core/services/notice.service';
 
 function countdownMillis(seconds: number): number {
@@ -19,7 +20,8 @@ function countdownMillis(seconds: number): number {
 
 @Component({
   selector: 'app-timing-edit', templateUrl: 'timing-edit.html', styleUrls: ['timing-edit.scss'],
-  imports: [IonBackButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, FormsModule, TaskStatusComponent], providers: [TimerService],
+  imports: [IonBackButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, FormsModule, TaskStatusComponent],
+  providers: [TimerService, timerBleRouteProvider],
 })
 export class TimingEditPage implements OnDestroy {
   id = ''; taskId?: number; invalidRoute = false;
@@ -31,6 +33,7 @@ export class TimingEditPage implements OnDestroy {
   private generation = 0;
   private record?: TaskRecord;
   private loaded = false;
+  private loadedScope?: object;
   constructor(public readonly timer: TimerService, private readonly route: ActivatedRoute,
     private readonly nav: NavController, private readonly alerts: AlertController,
     @Inject(NoticeService) private readonly notices: NoticeService | null = null) {}
@@ -38,7 +41,7 @@ export class TimingEditPage implements OnDestroy {
   get target(): TaskTarget | undefined { return this.timer.targets.find(t => t.key === this.key); }
   get taskNotFound(): boolean { return this.invalidRoute || (this.timer.ready && this.taskId !== undefined
     && !this.timer.records.some(record => record.taskId === this.taskId)); }
-  get formLoaded(): boolean { return this.loaded; }
+  get formLoaded(): boolean { return this.loaded && this.loadedScope === this.timer.editScope; }
   get canSave(): boolean {
     return this.timer.canWrite && this.formLoaded && !this.taskNotFound && !!this.target
       && (this.taskId !== undefined || this.timer.canCreate);
@@ -50,8 +53,7 @@ export class TimingEditPage implements OnDestroy {
     const match = /^task-([1-9]\d*)$/.exec(routeId);
     this.taskId = match ? Number(match[1]) : undefined;
     this.invalidRoute = routeId !== 'new' && (!match || !Number.isSafeInteger(this.taskId) || this.taskId! > 0xffffffff);
-    this.record = undefined; this.loaded = false; this.error = ''; this.key = ''; this.kind = 'countdown';
-    this.seconds = 1800; this.value = ''; this.enabled = true;
+    this.resetForm();
     if (this.invalidRoute) {
       this.timer.close();
       return;
@@ -63,8 +65,18 @@ export class TimingEditPage implements OnDestroy {
   }
   ionViewWillLeave(): void { ++this.generation; this.loaded = false; this.timer.close(); }
   ngOnDestroy(): void { this.ionViewWillLeave(); }
+  private resetForm(): void {
+    this.record = undefined; this.loaded = false; this.loadedScope = undefined;
+    this.error = ''; this.key = ''; this.kind = 'countdown';
+    this.seconds = 1800; this.value = ''; this.enabled = true;
+    this.dateTime = ''; this.time = '08:00'; this.weekdays = 31;
+    this.utcOffsetMinutes = 0 - new Date().getTimezoneOffset();
+  }
   loadForm(): void {
     if (!this.timer.ready || this.taskNotFound) return;
+    if (this.loaded && !this.formLoaded) this.resetForm();
+    this.error = '';
+    this.loadedScope = this.timer.editScope;
     this.revision = this.timer.revision;
     this.record = this.timer.records.find(record => record.taskId === this.taskId);
     this.loaded = true;
@@ -117,11 +129,17 @@ export class TimingEditPage implements OnDestroy {
   }
   async deleteTask(): Promise<void> {
     if (!this.timer.canWrite || !this.formLoaded || this.taskNotFound || !this.record) return;
-    const generation = this.generation, taskId = this.record.taskId, revision = this.revision;
+    const changed = '任务表已变化，请从当前查询重新载入后再操作。';
+    if (this.revision !== this.timer.revision) { this.error = changed; return; }
+    const generation = this.generation, view = this.timer.generation;
+    const taskId = this.record.taskId, revision = this.revision;
     const alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
       buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm' }] });
     await alert.present();
-    if ((await alert.onDidDismiss()).role !== 'confirm' || generation !== this.generation) return;
+    if ((await alert.onDidDismiss()).role !== 'confirm' || generation !== this.generation
+      || view !== this.timer.generation || !this.timer.canWrite || !this.formLoaded
+      || this.taskNotFound || taskId !== this.record?.taskId) return;
+    if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
       if (await this.timer.write({ operation: 'remove', expectedRevision: revision, taskId }, false))
         await this.returnConfirmed();

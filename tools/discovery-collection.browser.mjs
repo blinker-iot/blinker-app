@@ -200,7 +200,8 @@ export function homeModel(content, { category = 'recommended', search = false, k
   const products = ['recommended', 'products'].includes(category) ? content.COMMUNITY_PRODUCTS.filter(product =>
     content.matchesTranslatedContent(keyword, translate, product.nameKey, product.descriptionKey)) : [];
   const storyPage = content.pageCommunityItems(cards, 1), productPage = content.pageCommunityItems(products, 1);
-  return { activeCategory: category, searchVisible: search, searchKeyword: keyword,
+  // The local examples panel remains offline. Never load the external Hub in this fixture.
+  return { showProjects: false, activeCategory: category, searchVisible: search, searchKeyword: keyword,
     categories: content.COMMUNITY_CATEGORIES,
     filteredCards: cards, filteredProducts: products, storyPage, productPage, pagination: category === 'products' ? productPage : storyPage,
     recommendedSections: content.COMMUNITY_CATEGORIES.filter(item => ['inspiration', 'tips'].includes(item.id))
@@ -233,7 +234,7 @@ export async function runBrowser() {
   const server = createServer((request, response) => {
     if (!['GET', 'HEAD'].includes(request.method)) { writeRequests++; response.writeHead(405).end(); return; }
     const pathname = decodeURIComponent(new URL(request.url, 'http://127.0.0.1').pathname);
-    if (pathname === '/') { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body></body></html>'); return; }
+    if (pathname === '/') { response.setHeader('Content-Type', 'text/html'); response.end('<!doctype html><html><head><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"></head><body></body></html>'); return; }
     let file;
     if (/^\/ionic\/[\w./-]+\.(js|svg)$/.test(pathname) && !pathname.includes('..')) file = new URL('node_modules/@ionic/core/' + pathname.slice(7), root);
     else if (/^\/(?:assets|devices)\/[\w./-]+\.(webp|png|jpg|svg)$/.test(pathname) && !pathname.includes('..')) file = new URL('public' + pathname, root);
@@ -303,9 +304,9 @@ export async function runBrowser() {
             const toolbar = root.querySelector('ion-toolbar'), title = root.querySelector('ion-title');
             const toolbarContainer = toolbar.shadowRoot.querySelector('.toolbar-container');
             const titleClip = title.shadowRoot.querySelector('.toolbar-title');
-            const action = root.querySelector('ion-button.header-action');
-            const nativeAction = action.shadowRoot.querySelector('button,a');
-            if (!toolbarContainer || !titleClip || !nativeAction) throw new Error('Missing installed Ionic title/action shadow structure');
+            const action = root.querySelector('ion-toolbar ion-buttons');
+            const nativeAction = action?.querySelector('button.header-action');
+            if (!toolbarContainer || !titleClip || !nativeAction) throw new Error('Missing Ionic title or native action');
             const firstCharacter = document.createTreeWalker(title, NodeFilter.SHOW_TEXT).nextNode();
             if (!firstCharacter?.textContent.trim()) throw new Error('Missing production discovery title text');
             const range = document.createRange(), start = firstCharacter.textContent.search(/\S/u);
@@ -317,7 +318,7 @@ export async function runBrowser() {
               title: { ...box(title), visible: getComputedStyle(title).display !== 'none' },
               titleClip: { ...box(titleClip), scrollLeft: titleClip.scrollLeft },
               firstCharacter: box(range), action: box(action), nativeAction: box(nativeAction),
-              nativeActionFocused: action.shadowRoot.activeElement === nativeAction,
+              nativeActionFocused: root.activeElement === nativeAction,
               viewport: { left: visualViewport?.offsetLeft ?? 0, right: (visualViewport?.offsetLeft ?? 0) + (visualViewport?.width ?? innerWidth) } });
             // Focus the installed Ionic native action without preventScroll. This
             // exercises the browser's hidden-overflow scrolling, not a copied
@@ -344,7 +345,7 @@ export async function runBrowser() {
               title: copy(card.querySelector('.collection-title')), summary: copy(card.querySelector('.collection-summary')),
               tags: card.querySelectorAll('.category-label,.collection-type,.category-type').length, actions: card.querySelectorAll('button,a,[role=button]').length,
               imageFits: [...card.querySelectorAll('img')].every(image => getComputedStyle(image).objectFit === 'contain') }));
-            const targets = [...root.querySelectorAll('.category-tabs button,.view-all,ion-button.header-action')].map(box), focus = [];
+            const targets = [...root.querySelectorAll('.category-tabs button,.view-all,button.header-action,.hub-switch')].map(box), focus = [];
             const categoryTabs = root.querySelector('.category-tabs'), categoryScroll = categoryTabs.scrollLeft;
             try { for (const button of root.querySelectorAll('.category-tabs button,.view-all')) { button.focus(); focus.push({ visible: button.matches(':focus-visible'), outline: parseFloat(getComputedStyle(button).outlineWidth) }); } }
             finally { root.activeElement?.blur(); categoryTabs.scrollLeft = categoryScroll; scroll.scrollTop = 0; }
@@ -365,7 +366,7 @@ export async function runBrowser() {
           });
           assert.equal(result.overflow, false, label + ': horizontal overflow');
           assert.equal(result.headerFocus.length, 3);
-          assert.equal(result.headerFocus[1].nativeActionFocused, true, label + ': actual Ionic native action must receive focus');
+          assert.equal(result.headerFocus[1].nativeActionFocused, true, label + ': native search action must receive focus');
           for (const frame of result.headerFocus) {
             assert.ok(frame.container.scrollWidth <= frame.container.clientWidth + 1,
               label + '/' + frame.phase + ': toolbar action must not create hidden horizontal overflow');

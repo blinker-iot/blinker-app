@@ -18,7 +18,7 @@ import type { NoticeService } from './notice.service';
 import { UserService } from './user.service';
 import { DeviceV2Service } from './device-v2.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
-import { GatewayHttpError } from '../model/response.model';
+import { GatewayHttpError, type DeviceV2PresenceMetadata } from '../model/response.model';
 import { decodeCachedManifest } from '../protocol/device-v2';
 import { Subject, throwError } from 'rxjs';
 import { HttpClient } from '@angular/common/http';
@@ -50,6 +50,158 @@ describe('DeviceV2Service connection contract', () => {
     await service.stop();
     await localLease?.retire(async () => undefined);
     localLease = undefined;
+  });
+
+  describe('inventory and subscribed presence', () => {
+    const id = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    const other = 'device_11111111-1111-4111-8111-111111111111';
+    const device = { logicalDeviceId: id, name: 'Lamp', deviceType: 'esp', cloudEnabled: true, state: 'active' };
+    const offline = { cloudReachable: false, cloudLastSeenAt: 100 };
+    const online = { cloudReachable: true, cloudLastSeenAt: 200 };
+    const unknown = { cloudReachable: null, cloudLastSeenAt: null };
+    const user = () => ({ id: data.auth!.uuid! } as any);
+    const load = (presence: DeviceV2PresenceMetadata = {}) => data.loadGatewayData(user(), [{ ...device, ...presence } as any]);
+    const share = (shareId: string, role: 'viewer' | 'operator', presence: DeviceV2PresenceMetadata = {}) =>
+      data.loadGatewayData(user(), [], [{ ...device, ...presence, share: { shareId, role, state: 'active' } } as any]);
+    const expectPresence = (expected: DeviceV2PresenceMetadata) => {
+      expect(data.getDevice(id)?.data).toMatchObject(expected);
+      expect(service.snapshot(id)).toMatchObject(expected);
+    };
+
+    beforeEach(() => {
+      // Exercise the real DataService, grant cache and Store, with no broker connection.
+      localLease = wiFiProvCloudBoundary.enter();
+    });
+
+    it('makes a fresh inventory read possible after Local release without silently restarting an offline account', async () => {
+      load(offline);
+      const pause = () => service.inventoryCloudPause;
+      expect(pause()).toBe('blocked');
+      expectPresence(offline);
+      await expect(localLease!.retire(async () => { throw new Error('late close'); })).rejects.toThrow();
+      expect(pause()).toBe('blocked');
+      await localLease!.retire(async () => undefined);
+      expect(pause()).toBe('released');
+      expect(service.state.value).toBe('stopped');
+      expectPresence(offline);
+      http.expectNone(() => true);
+      // Match the tab's explicit reload, all the way through UserService,
+      // DataService and the account client. No device command is involved.
+      const users = new UserService(TestBed.inject(HttpClient), data, {
+        hideLoading: async () => undefined,
+      } as NoticeService);
+      const reloading = users.getAllInfo();
+      http.expectOne(API.AUTH.ME).flush({ data: user() });
+      http.expectOne(API.DEVICE_V2.LIST).flush({ data: { devices: [{ ...device, ...offline }] } });
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ data: { devices: [] } });
+      http.expectOne(API.ACCOUNT.REGIONS).flush({ data: { revision: 0, order: [], rooms: {} } });
+      expect(await reloading).toBe(true);
+      const req = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      expect(req.request.method).toBe('GET');
+      expect(pause()).toBeUndefined();
+      await service.stop();
+      expect(req.cancelled).toBe(true);
+      http.expectNone(() => true);
+    });
+
+    it('offers the same action when Local interrupted an outstanding connection for offline cards', async () => {
+      await localLease!.retire(async () => undefined);
+      load(offline);
+      await Promise.resolve();
+      const req = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      localLease = wiFiProvCloudBoundary.enter();
+      expect(req.cancelled).toBe(true);
+      await localLease.retire(async () => undefined);
+      expect(service.inventoryCloudPause).toBe('released');
+      http.expectNone(() => true);
+    });
+
+    it.each(['empty', 'legacy', 'disabled', 'removed', 'switched', 'logout', 'stopped', 'next-login'] as const)(
+      'never suggests resuming stale or ineligible inventory after %s', async mode => {
+        if (mode !== 'empty') load(offline);
+        if (mode === 'legacy') data.getDevice(id)!.config.mode = 'legacy';
+        if (mode === 'disabled') data.getDevice(id)!.config.disabled = true;
+        if (mode === 'removed') data.loadGatewayData(user(), []);
+        if (mode === 'switched') data.auth = { ...data.auth!, uuid: 'user-b' };
+        if (mode === 'next-login') data.auth = { ...data.auth! };
+        if (mode === 'logout') data.auth = null;
+        if (mode === 'stopped') await service.stop();
+        await localLease!.retire(async () => undefined);
+        expect(service.inventoryCloudPause).toBeUndefined();
+        http.expectNone(() => true);
+      },
+    );
+
+    it('keeps the accepted subscription across missing, stale and contradictory directory values', () => {
+      load();
+      const cached = data.getDevice(id);
+      service.store.applyPresence(id, online, true);
+      for (const late of [{}, offline, { cloudReachable: false, cloudLastSeenAt: null }]) {
+        load(late);
+        expect(data.getDevice(id)).not.toBe(cached);
+        expectPresence(online);
+      }
+      data.loadGatewayData(user(), [
+        { ...device, ...online, cloudReachable: false } as any,
+        { ...device, logicalDeviceId: other, ...offline } as any,
+      ]);
+      expectPresence(online);
+      expect(service.snapshot(other)).toMatchObject(offline);
+      const newer = { cloudReachable: false, cloudLastSeenAt: 300 };
+      load(newer);
+      expectPresence(newer);
+      load(online);
+      expectPresence(newer);
+      expect(service.snapshot(id).stateFresh).toBe(false);
+    });
+
+    it('does not use inventory as confirmation after losing the subscription', () => {
+      load(offline);
+      service.store.losePresence(id);
+      load(online);
+      expectPresence({ cloudReachable: null, cloudLastSeenAt: offline.cloudLastSeenAt });
+      expect(service.snapshot(id).cloudPresenceLost).toBe(true);
+      service.store.applyPresence(id, online, true);
+      expectPresence(online);
+    });
+
+    it('retires presence on a replacement share, role change, removal and account switch', () => {
+      share('one', 'operator');
+      service.store.applyPresence(id, online, true);
+      share('two', 'operator');
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      share('two', 'viewer', offline);
+      expectPresence(offline);
+      expect(data.getDevice(id)?.data.canCommand).toBe(false);
+      data.loadGatewayData(user(), []);
+      load();
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      data.auth = { ...data.auth!, uuid: 'user-b' };
+      load();
+      expectPresence(unknown);
+    });
+
+    it('never republishes denied presence from a late notification or a directory refresh', () => {
+      load(online);
+      const cache = TestBed.inject(DeviceV2ManifestCache);
+      cache.deny(id);
+      expectPresence(unknown);
+      service.store.applyPresence(id, online, true);
+      load(online);
+      expect(cache.canDisplay(id)).toBe(false);
+      expect(data.getDevice(id)?.data).toMatchObject(unknown);
+    });
+
+    it('does not let a late notification during removal poison the next grant timestamp', () => {
+      share('retired', 'operator');
+      data.loadGatewayData(user(), []);
+      service.store.applyPresence(id, online, true);
+      share('replacement', 'viewer', offline);
+      expectPresence(offline);
+      expect(data.getDevice(id)?.data.canCommand).toBe(false);
+    });
   });
 
   describe('stored capabilities', () => {
@@ -661,6 +813,25 @@ describe('DeviceV2Service migration refresh', () => {
     expect(reload).toHaveBeenCalledTimes(2);
     expect(start).toHaveBeenCalledTimes(2);
     expect(watch).toHaveBeenCalledOnce();
+  });
+
+  it('keeps denied devices out of migrated subscriptions and propagates a failed watch', async () => {
+    TestBed.inject(DeviceV2ManifestCache).deny(unwatchedId);
+    reload.mockImplementation(async () => {
+      data.device.dict[unwatchedId].data.cloudReachable = true;
+      data.device.dict[unwatchedId].data.cloudLastSeenAt = 20;
+      data.deviceDataLoader.next(true);
+      return true;
+    });
+    watch.mockRejectedValueOnce(new Error('Presence unavailable'));
+    await expect(service.refreshAfterServerMigration()).rejects.toThrow('Presence unavailable');
+    expect(watch).toHaveBeenCalledExactlyOnceWith([watchedId]);
+    expect(data.device.dict[unwatchedId].data).toMatchObject({
+      cloudReachable: null, cloudLastSeenAt: null,
+    });
+    await service.refreshAfterServerMigration();
+    expect(watch).toHaveBeenCalledTimes(2);
+    expect(watch).toHaveBeenLastCalledWith([watchedId]);
   });
 
   it('resumes presence for a newer same-account inventory when it supersedes migration refresh', async () => {
