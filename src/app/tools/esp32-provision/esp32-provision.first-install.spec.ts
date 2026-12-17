@@ -290,6 +290,42 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce(); noGenericWrites();
   });
 
+  it.each(['background', 'leave'] as const)('offers a fresh read after %s instead of a dead open button on a cloud-only confirmation', async reason => {
+    const f = await unknownWiFi();
+    await f.page.checkCompletionCloud();
+    expect(f.page.canOpenCompletion).toBe(true);
+    const reads = f.management.readProvisioningCloudV2.mock.calls.length;
+    if (reason === 'background') f.visibility.active.next(false); else f.page.ionViewWillLeave();
+    await turn();
+    if (reason === 'background') f.visibility.active.next(true); else await f.page.ionViewWillEnter();
+    await turn();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'unknown', cloud: 'unconfirmed', reason: 'cancelled' });
+    expect(f.page.canOpenCompletion).toBe(false);
+    expect(f.page.canCheckCompletion).toBe(true);
+    expect(f.page.canReturnToDeviceList).toBe(true);
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(reads);
+    await f.page.checkCompletionCloud();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(reads + 1);
+    expect(f.page.canOpenCompletion).toBe(true);
+    await f.page.openCompletionDevice();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${context.logicalDeviceId}`);
+    expect(f.page.wifiReceiptUnknown).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled(); noGenericWrites();
+  });
+
+  it('shows failed navigation on a cloud-only confirmation without retrying any write', async () => {
+    const f = await unknownWiFi();
+    await f.page.checkCompletionCloud();
+    f.nav.navigateRoot.mockResolvedValueOnce(false);
+    await f.page.openCompletionDevice();
+    expect(f.page.completionActionMessage).toContain('暂无法打开设备页面');
+    expect(f.page.wifiReceiptUnknown).toBe(true);
+    expect(f.page.canOpenCompletion).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+  });
+
   it('does not query on a ready snapshot before the real owner-death promise resolves', async () => {
     const f = await setup(); await f.connect(); const local = await f.toLocal(), death = deferred<void>();
     vi.mocked(WiFiProv.clearState).mockReturnValueOnce(death.promise);
@@ -489,6 +525,27 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
   });
 
+  it('starts one identity lookup when WebView recovers silently and never retries an unreachable gateway', async () => {
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
+    const f = await setup(); await f.connect();
+    f.management.resolveDeviceInstanceV2.mockRejectedValueOnce(Error('unreachable'));
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud');
+    f.page.continueHandoff(); await turn();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    online.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledOnce();
+    await work;
+    expect(f.page.phase).toBe('error');
+    window.dispatchEvent(new Event('online')); await turn();
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledOnce();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+  });
+
   it.each(['deadline', 'page leave', 'account change'] as const)(
     'ends the pre-write SoftAP network wait on %s without Cloud or WiFi',
     async outcome => {
@@ -506,6 +563,7 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
       await work;
 
       expect(f.page.phase).toBe('error');
+      if (outcome === 'deadline') expect(f.page.statusMessage).toContain('手机网络');
       expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
       expect(f.store.prepareNew).not.toHaveBeenCalled();
       expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();

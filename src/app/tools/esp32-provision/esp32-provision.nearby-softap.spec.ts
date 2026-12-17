@@ -19,6 +19,11 @@ const bridge = vi.hoisted(() => ({
   provision: vi.fn(),
 }));
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: bridge }));
+const openAndroid = vi.hoisted(() => vi.fn<(args: { option: string }) => Promise<{ status: boolean }>>());
+vi.mock('capacitor-native-settings', () => ({
+  AndroidSettings: { ApplicationDetails: 'application_details', Location: 'location' },
+  NativeSettings: { openAndroid },
+}));
 
 const capabilities = {
   platform: 'android' as const, bleProvisioning: true, softApProvisioning: true,
@@ -103,6 +108,57 @@ describe('nearby SoftAP discovery on the production provisioning template', () =
     expect(element.querySelector('#nearby-softap-status')?.textContent).toContain(expected);
     expect(element.querySelector<HTMLInputElement>('#device-name')?.disabled).toBe(false);
     expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['SOFTAP_DISCOVERY_PERMISSION_REQUIRED', '打开应用设置', 'application_details'],
+    ['SOFTAP_DISCOVERY_LOCATION_DISABLED', '打开定位设置', 'location'],
+  ])('offers a targeted Android settings shortcut only after %s and never retries on its own', async (code, label, option) => {
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code });
+    openAndroid.mockResolvedValueOnce({ status: true });
+    const { page, fixture, element } = await render();
+    expect(element.querySelector('#nearby-softap-settings')).toBeNull();
+    await page.discoverNearbySoftAp();
+    expect(openAndroid).not.toHaveBeenCalled();
+    const action = element.querySelector<HTMLButtonElement>('#nearby-softap-settings')!;
+    expect(action.textContent.trim()).toBe(label);
+    action.click();
+    action.click();
+    await fixture.whenStable();
+    expect(openAndroid).toHaveBeenCalledExactlyOnceWith({ option });
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    expect(bridge.connect).not.toHaveBeenCalled();
+    expect(page.operationBusy).toBe(false);
+    page.setTransport('ble');
+    await page.openNearbySettings();
+    expect(page.nearbySettings).toBeUndefined();
+    expect(openAndroid).toHaveBeenCalledOnce();
+  });
+
+  it('keeps manual entry on settings failure, retires stale shortcuts and ignores late native replies', async () => {
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED' })
+      .mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_TIMEOUT' })
+      .mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' });
+    openAndroid.mockRejectedValueOnce(Error('private native detail'));
+    const { page, element } = await render();
+    await page.discoverNearbySoftAp();
+    await page.openNearbySettings();
+    expect(page.nearbySoftApMessage).toContain('直接填写热点名');
+    expect(page.nearbySoftApMessage).not.toContain('private');
+    expect(element.querySelector<HTMLInputElement>('#device-name')?.disabled).toBe(false);
+    await page.discoverNearbySoftAp();
+    expect(element.querySelector('#nearby-softap-settings')).toBeNull();
+    await page.discoverNearbySoftAp();
+    let resolve!: (value: {status: boolean}) => void;
+    openAndroid.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const pending = page.openNearbySettings();
+    page.ionViewWillLeave();
+    resolve({ status: true });
+    await pending;
+    expect(page.openingNearbySettings).toBe(false);
+    expect(page.nearbySoftApMessage).toBe('');
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledTimes(3);
+    expect(bridge.connect).not.toHaveBeenCalled();
   });
 
   it('retires discovery on exit and ignores late results from the previous page', async () => {

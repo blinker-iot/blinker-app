@@ -30,7 +30,8 @@ import { OppoBleDiagnostics } from './oppo-ble-diagnostics';
 import { environment } from '../../../environments/environment';
 import { bleScanner } from 'src/app/core/bluetooth/scan';
 import { BleScanFeedback, bleScanFailureCode } from './ble-scan-feedback';
-import { NearbySoftAp, nearbySoftApFailureText, readNearbySoftAp, supportsNearbySoftAp } from './nearby-softap';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
+import { NearbySoftAp, nearbySoftApFailureText, nearbySoftApSettingsTarget, readNearbySoftAp, supportsNearbySoftAp } from './nearby-softap';
 import { observeWiFiProvLocal, WiFiProvLocalDiagnostic, WiFiProvLocalPhase }
   from 'src/app/core/device-v2/provisioning/wifiprov-local-diagnostic';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext,
@@ -212,6 +213,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   nearbySoftAp: NearbySoftAp[] = [];
   nearbySoftApScanning = false;
   nearbySoftApMessage = '';
+  nearbySettings?: 'permission' | 'location';
+  openingNearbySettings = false;
   softApPassword = '';
   softApNameError = '';
   softApPasswordError = '';
@@ -462,7 +465,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get operationBusy(): boolean {
     return !!this.switchChecking || this.unknownRecoveryLoading || this.recoveryBusy || this.manualPreparing || !!this.localAcquisition || !!this.discoveryStopping
       || this.phase === 'context' || this.isConnecting || this.isProvisioning || this.scanningNetworks
-      || this.completionChecking || this.completionOpening || this.nearbySoftApScanning;
+      || this.completionChecking || this.completionOpening || this.nearbySoftApScanning || this.openingNearbySettings;
   }
 
   get offersNearbySoftAp(): boolean {
@@ -525,7 +528,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.isProvisioning || this.closeFailed || this.recoveryBlocked || wiFiProvCloudBoundary.blocked
       || this.completionOpening || !!this.checkpointSaving) return false;
     if (!this.completionAccountCurrent()) return false;
-    return this.completion.officialReceipt === 'unknown' ? this.canCheckWiFiCloud : !!this.completionAttempt;
+    return this.completion.officialReceipt === 'unknown'
+      ? this.wifiCloudState === 'online' && this.canCheckWiFiCloud : !!this.completionAttempt;
   }
   get canReturnToDeviceList(): boolean {
     return !!this.completion && this.completion.outcome !== 'ready' && this.current(this.generation)
@@ -748,6 +752,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.canDiscoverNearbySoftAp) return;
     const generation = this.generation;
     this.nearbySoftAp = [];
+    this.nearbySettings = undefined;
     this.nearbySoftApMessage = '正在扫描附近的 ESP32 热点…';
     this.nearbySoftApScanning = true;
     try {
@@ -757,10 +762,41 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.nearbySoftApMessage = hotspots.length ? '选择仅填写热点名，不会自动连接。'
         : '未发现支持的 ESP32 热点。请确认设备已开启配网热点，或手动填写热点名。';
     } catch (error) {
-      if (this.current(generation)) this.nearbySoftApMessage = nearbySoftApFailureText(error);
+      if (this.current(generation)) {
+        this.nearbySoftApMessage = nearbySoftApFailureText(error);
+        this.nearbySettings = nearbySoftApSettingsTarget(error);
+      }
     } finally {
       if (this.current(generation)) {
         this.nearbySoftApScanning = false;
+        this.cdr.detectChanges();
+      }
+    }
+  }
+
+  async openNearbySettings(): Promise<void> {
+    if (!this.canDiscoverNearbySoftAp || !this.nearbySettings) return;
+    const generation = this.generation;
+    const permission = this.nearbySettings === 'permission';
+    this.openingNearbySettings = true;
+    let timer: number | undefined;
+    try {
+      // Opening Settings is not a permission grant. Never scan or connect on resume.
+      const result = await Promise.race([
+        NativeSettings.openAndroid({ option: permission ? AndroidSettings.ApplicationDetails : AndroidSettings.Location }),
+        new Promise<undefined>(resolve => { timer = window.setTimeout(() => resolve(undefined), 5000); }),
+      ]);
+      if (!this.current(generation)) return;
+      if (!result?.status) throw Error('Settings unavailable');
+      this.nearbySoftApMessage = '返回后请手动重新扫描，或直接填写热点名。';
+    } catch {
+      if (this.current(generation)) this.nearbySoftApMessage = permission
+        ? '请从手机设置打开点灯的应用权限，允许精确位置，或直接填写热点名。'
+        : '请从手机设置打开系统定位，或直接填写热点名。';
+    } finally {
+      window.clearTimeout(timer);
+      if (this.current(generation)) {
+        this.openingNearbySettings = false;
         this.cdr.detectChanges();
       }
     }
@@ -807,6 +843,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private clearNearbySoftAp(): void {
+    this.nearbySettings = undefined;
+    this.openingNearbySettings = false;
     this.nearbySoftAp = [];
     this.nearbySoftApMessage = '';
     this.nearbySoftApScanning = false;
@@ -1492,8 +1530,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private cancelCompletion(): void {
     this.completionAbort?.abort(); this.completionAbort = undefined;
-    if (this.completionChecking) {
+    // An UNKNOWN receipt can only open the device on a live Cloud observation.
+    // Suspend clears that observation. Offer a manual recheck on return instead
+    // of keeping a ready card whose only button can no longer navigate.
+    if (this.completionChecking || (this.completion?.officialReceipt === 'unknown' && this.completion.outcome === 'ready')) {
       this.completion = wiFiProvCompletionResult(this.completion!.officialReceipt, 'unconfirmed', 'cancelled');
+      this.completionActionMessage = '';
     }
   }
 
@@ -1976,6 +2018,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (signal.aborted) abort();
     try {
       await this.assertCloudNetworkAfterClose(controller.signal, check, 'softap');
+    } catch (error) {
+      if (controller.signal.aborted && !signal.aborted) {
+        check();
+        throw new ProvisioningNotice('等待手机网络恢复超时，请切回可上网的网络后手动重新开始，不会自动重发配置。');
+      }
+      throw error;
     } finally {
       clearTimeout(deadline);
       signal.removeEventListener('abort', abort);
@@ -2451,8 +2499,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     // User navigation only: no Direct handoff, journal completion or provisioning retry.
     this.completionOpening = true;
     this.completionActionMessage = '';
-    try { await this.navController.navigateRoot(`/device/${encodeURIComponent(receipt.identity.logicalDeviceId)}`); }
-    catch { if (this.current(this.generation)) this.completionActionMessage = '设备已上线，暂无法打开设备页面，请稍后从设备列表进入。'; }
+    const generation = this.generation;
+    try {
+      if (await this.navController.navigateRoot(`/device/${encodeURIComponent(receipt.identity.logicalDeviceId)}`) === false) {
+        throw Error('WIFIPROV_DEVICE_NAVIGATION_FAILED');
+      }
+    } catch {
+      if (this.current(generation) && this.unknownWiFi === receipt) {
+        this.completionActionMessage = '设备已上线，暂无法打开设备页面，请稍后从设备列表进入。';
+      }
+    }
     finally { this.completionOpening = false; if (this.current(this.generation)) this.cdr.detectChanges(); }
   }
 

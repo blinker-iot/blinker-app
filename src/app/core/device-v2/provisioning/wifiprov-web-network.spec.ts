@@ -26,6 +26,36 @@ describe('post-owner WebView network scheduling', () => {
     f.events.dispatchEvent(new Event('online')); expect(f.assertCurrent).toHaveBeenCalledTimes(calls);
   });
 
+  it('notices WebView recovery even when the online event is lost, then stops sampling', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture(), done = vi.fn(), work = f.start().then(done);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(done).not.toHaveBeenCalled();
+      f.setOnline(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(done).toHaveBeenCalledOnce();
+      await work;
+      expect(vi.getTimerCount()).toBe(0);
+      expect(f.removed).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('cancels offline sampling with its original deadline, including late recovery', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fixture(), work = f.start();
+      await vi.advanceTimersByTimeAsync(1000);
+      f.controller.abort();
+      await expect(work).rejects.toMatchObject({ code: 'WIFIPROV_OPERATION_CANCELLED' });
+      const calls = f.assertCurrent.mock.calls.length;
+      f.setOnline(true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.assertCurrent).toHaveBeenCalledTimes(calls);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('stops on the caller deadline or page cancellation without waiting for a network event', async () => {
     const f = fixture(), work = f.start(); f.controller.abort();
     await expect(work).rejects.toMatchObject({ code: 'WIFIPROV_OPERATION_CANCELLED' });

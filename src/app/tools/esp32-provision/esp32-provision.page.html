@@ -188,6 +188,12 @@
                 <p id="nearby-softap-help">使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。也可以直接填写热点名。</p>
                 <p id="nearby-softap-status" role="status">{{ nearbySoftApMessage }}</p>
               </div>
+              @if (nearbySettings) {
+                <button id="nearby-softap-settings" type="button" class="system-connected-button"
+                  aria-describedby="nearby-softap-status" [disabled]="!canDiscoverNearbySoftAp" (click)="openNearbySettings()">
+                  {{ nearbySettings === 'permission' ? '打开应用设置' : '打开定位设置' }}
+                </button>
+              }
               @if (nearbySoftAp.length) {
                 <div class="device-list">
                   @for (hotspot of nearbySoftAp; track hotspot.ssid) {
