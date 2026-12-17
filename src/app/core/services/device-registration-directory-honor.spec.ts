@@ -12,8 +12,8 @@ import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 
 // Exercise the actual Angular file replacement with
-// --build-target=app:build:testing,phone-qa-honor. In ordinary builds the
-// same entry point must never start an authenticated registration read.
+// --build-target=app:build:testing,phone-qa-honor. The exact company
+// production build also supports directory reads, independently of QA.
 import { environment } from '../../../environments/environment';
 import { environment as honor } from '../../../environments/environment.phone-qa-honor';
 
@@ -96,7 +96,34 @@ async function settle() {
 describe('Honor foreground registration directory', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
   if (environment.gatewayBaseUrl !== honor.gatewayBaseUrl || !environment.production) {
-    it('leaves the default profile separate and does not dispatch directory reads', async () => {
+    if (API.BASE_URL === 'https://iot.yiyu.pro') {
+      it.each([true, false])('checks both normal company cards after login and renewal (agree=%s)', async agree => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, agree);
+        try {
+          await settle();
+          expect(h.requests.map(r => r.url)).toEqual(ids.map(id => API.DEVICE_V2.REGISTRATION_BINDING(id)));
+          expect(h.requests.every(r => r.method === 'GET' && r.headers.get('Authorization') === 'Bearer fixture-access'
+            && r.context.get(GATEWAY_NO_AUTH_REPLAY))).toBe(true);
+          expect(h.view.deviceDataList).toEqual(agree ? [cloud] : ids);
+          const old = h.view.registeredBle(cloud);
+          expect(old?.ble).toBe(agree ? ble : undefined);
+          const renewal = h.renew();
+          expect(h.view.registeredBle(cloud)).toBeUndefined();
+          expect(await renewal).toBe(true);
+          await settle();
+          expect(h.requests).toHaveLength(4);
+          expect(h.requests.slice(2).every(r => r.headers.get('Authorization') === 'Bearer next-access')).toBe(true);
+          expect(h.view.deviceDataList).toEqual(agree ? [cloud] : ids);
+          h.changeRegion();
+          expect(h.view.deviceDataList).toEqual(ids);
+          expect(h.view.registeredBle(cloud)).toBeUndefined();
+        } finally { h.view.ngOnDestroy(); environment.production = production; }
+      });
+    }
+    if (environment.production && API.BASE_URL === 'https://iot.yiyu.pro') return;
+    it('leaves disabled profiles separate and does not dispatch directory reads', async () => {
       const h = setup(true, true);
       try {
         await settle();

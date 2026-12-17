@@ -18,7 +18,7 @@ const labBuild = {
 const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);
 
 const id = 'device_11111111-1111-4111-8111-111111111111';
-function fixture(unauthorized = false, cacheControl = 'private, no-store') {
+function fixture(unauthorized = false, cacheControl = 'private, no-store', url?: string, redirected = false) {
   const data = new DataService();
   (data as any)._auth = { uuid: 'synthetic-owner', accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh' };
   bindAuthSessionScope(data.auth!, captureAuthSessionScope(), () => true);
@@ -26,7 +26,7 @@ function fixture(unauthorized = false, cacheControl = 'private, no-store') {
   const backend = { handle: vi.fn((request: HttpRequest<unknown>) => {
     requests.push(request);
     return unauthorized ? throwError(() => new HttpErrorResponse({ status: 401, error: { errorCode: 'UNAUTHORIZED' } }))
-      : of(new HttpResponse({ status: 200, headers: new HttpHeaders({ 'Cache-Control': cacheControl }),
+      : of(new HttpResponse({ status: 200, headers: new HttpHeaders({ 'Cache-Control': cacheControl }), url, redirected,
         body: { status: 200, data: { contract: 'access-registration-binding-read-v1', logicalDeviceId: id,
           observedAtUtc: '2026-11-24T08:00:00.000Z', state: 'unbound', binding: null } } }));
   }) };
@@ -73,6 +73,15 @@ describe('registration binding normal account HTTP chain', () => {
 
   it('rejects a cacheable binding response even after normal account authentication', async () => {
     const h = fixture(false, 'public, max-age=60');
+    await expect(h.api.read(id, new AbortController().signal)).rejects.toThrow('REGISTRATION_BINDING_READ_INVALID');
+    expect(h.backend.handle).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['https://other.invalid/api/v2/devices/' + id + '/registration-binding', false],
+    [API.DEVICE_V2.REGISTRATION_BINDING(id), true],
+  ] as const)('rejects a binding supplied by an unexpected endpoint or redirect (%s)', async (url, redirected) => {
+    const h = fixture(false, 'private, no-store', url, redirected);
     await expect(h.api.read(id, new AbortController().signal)).rejects.toThrow('REGISTRATION_BINDING_READ_INVALID');
     expect(h.backend.handle).toHaveBeenCalledTimes(1);
   });

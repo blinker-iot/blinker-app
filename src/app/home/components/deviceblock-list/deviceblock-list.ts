@@ -19,7 +19,7 @@ import { NavigationEnd, NavigationStart, Router } from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
-import { androidLabEnabled } from 'src/app/configs/android-lab';
+import { registrationDirectoryEnabled } from 'src/app/configs/android-lab';
 import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
 import { API } from 'src/app/configs/api.config';
 import { DeviceCardEditor } from '../../device-card-editor.service';
@@ -54,7 +54,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
 
   private cardRead?: AbortController;
-  private readonly directory = androidLabEnabled('labRegistrationDirectory')
+  private readonly directory = registrationDirectoryEnabled()
     ? inject(DeviceRegistrationDirectoryService) : undefined;
   private appActive = true;
   private viewInitialized = false;

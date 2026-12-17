@@ -2,7 +2,7 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable, OnDestroy, signal } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
-import { androidLabEnabled } from '../../configs/android-lab';
+import { registrationDirectoryEnabled } from '../../configs/android-lab';
 import { deviceV2AccountCacheScope } from '../device-v2/account-scope';
 import { bleControllerCredentialChanges } from '../device-v2/ble-direct/credential-store';
 import { isGatewayRoutedDevice } from '../device-v2/device-routing';
@@ -71,7 +71,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
   }
 
   private scope(): RegistrationDeviceScope | undefined {
-    if (this.destroyed || !this.visibility.active.value || !androidLabEnabled('labRegistrationDirectory')
+    if (this.destroyed || !this.visibility.active.value || !registrationDirectoryEnabled()
       || !this.data.auth?.accessToken || this.data.deviceLoadError.value) return;
     const binding = getAuthSessionBinding(this.data.auth);
     const scope = deviceV2AccountCacheScope(this.data, API.BASE_URL);
@@ -126,9 +126,17 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       if (!ownedCard(id, d)) return [];
       return [{ id, tenantId: d.tenantId, cloudEnabled: d.cloudEnabled, config: d.config }];
     });
-    if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length
-      || !cards.some(c => c.cloudEnabled) || !cards.some(c => !c.cloudEnabled)) return;
-    this.groups.syncInventory(cards, expected);
+    if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length) return;
+    const candidates = cards.filter(card => cards.some(other =>
+      other.tenantId === card.tenantId && other.cloudEnabled !== card.cloudEnabled));
+    if (!candidates.length) return;
+    this.groups.syncInventory(candidates, expected);
+    // A mixed directory may contain hundreds of unrelated Cloud devices.
+    // Start on the smaller side and read only its named, visible counterparts.
+    const cloud = candidates.filter(c => c.cloudEnabled);
+    const ble = candidates.filter(c => !c.cloudEnabled);
+    const queue = candidates.length === 2 ? candidates.slice() : (cloud.length < ble.length ? cloud : ble);
+    const scheduled = new Set(queue.map(c => c.id));
     const request = this.view = { scope: expected, inventory, signal, visible, awaitingRenewal: false };
     const controller = this.pending = new AbortController();
     const cancel = () => controller.abort();
@@ -136,20 +144,37 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     const timeout = setTimeout(cancel, 8000);
     const current = () => !controller.signal.aborted && this.pending === controller && this.sameView(request);
     try {
-      for (let offset = 0; offset < cards.length && current(); offset += 4) {
-        await Promise.all(cards.slice(offset, offset + 4).map(async ({ id }) => {
+      for (let offset = 0; offset < queue.length && current();) {
+        // Probe once before fanning out on older gateways without this route.
+        const batch = queue.slice(offset, offset + (offset === 0 && candidates.length > 2 ? 1 : 4));
+        offset += batch.length;
+        await Promise.all(batch.map(async ({ id, tenantId, cloudEnabled }) => {
           const ticket = this.groups.beginRead(id, expected);
           try {
             const read = await this.api.read(id, controller.signal);
-            if (current()) this.groups.accept(read, ticket, expected);
-          } catch {
-            if (current()) this.groups.rejectRead(ticket, expected);
+            if (!current()) return;
+            this.groups.accept(read, ticket, expected);
+            const binding = read.binding;
+            if (!binding) return;
+            const peer = id === binding.sourceLogicalDeviceId ? binding.targetLogicalDeviceId : binding.sourceLogicalDeviceId;
+            if (scheduled.has(peer)) return;
+            const card = candidates.find(c => c.id === peer && c.tenantId === tenantId && c.cloudEnabled !== cloudEnabled);
+            if (card) {
+              scheduled.add(peer);
+              queue.push(card);
+            }
+          } catch (error) {
+            if (!current()) return;
+            this.groups.rejectRead(ticket, expected);
+            const failure = error as { httpStatus?: number; status?: number } | null;
+            const status = failure?.httpStatus ?? failure?.status;
+            if (status !== 409) controller.abort();
           }
         }));
       }
       if (current()) {
         const routes = new Map<string, RegistrationAlternate>();
-        for (const card of cards) {
+        for (const card of candidates) {
           if (!card.cloudEnabled) continue;
           const [cloud, ble] = this.groups.members(card.id, expected);
           if (ble) routes.set(cloud, Object.freeze({ cloud, ble, tenantId: card.tenantId }));

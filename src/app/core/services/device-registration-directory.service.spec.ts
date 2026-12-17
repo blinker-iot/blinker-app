@@ -1,6 +1,6 @@
 import '@angular/compiler';
 import { HttpHeaders, HttpResponse } from '@angular/common/http';
-import { BehaviorSubject, NEVER, of, Subject } from 'rxjs';
+import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../../environments/environment';
@@ -101,6 +101,62 @@ describe('foreground Android lab registration directory', () => {
     h.data.deviceLoadError.next(Error('offline'));
     await h.refresh();
     expect(h.get).not.toHaveBeenCalled();
+    expect(h.directory.project(ids)).toEqual(ids);
+    h.directory.ngOnDestroy();
+  });
+
+  it('does not query a mixed view with no eligible same-tenant pair', async () => {
+    const h = fixture();
+    h.data.device.dict[ble].tenantId = 'unrelated';
+    await h.refresh();
+    expect(h.get).not.toHaveBeenCalled();
+    h.data.device.dict[ble].tenantId = 'same';
+    await h.directory.refresh(new AbortController().signal, [cloud]);
+    expect(h.get).not.toHaveBeenCalled();
+    h.directory.ngOnDestroy();
+  });
+
+  it('reads one BLE candidate and only its named visible Cloud peer in a large directory', async () => {
+    const h = fixture();
+    for (let index = 1; index <= 100; index++) {
+      const id = 'device_22222222-2222-4222-8222-' + String(index).padStart(12, '0');
+      h.data.device.list.push(id);
+      h.data.device.dict[id] = { ...card(id), cloudEnabled: true };
+    }
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(2);
+    expect(h.get.mock.calls[0][0]).toContain('/' + ble + '/registration-binding');
+    expect(h.get.mock.calls[1][0]).toContain('/' + cloud + '/registration-binding');
+    expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list.filter(id => id !== ble));
+    h.directory.ngOnDestroy();
+  });
+
+  it.each([401, 403, 404, 429, 503])('stops an unsupported or rejected directory read (%i) and retires the previous pair', async httpStatus => {
+    const h = fixture();
+    const other = 'device_33333333-3333-4333-8333-333333333333';
+    h.data.device.list.push(other);
+    h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+    await h.refresh();
+    expect(h.directory.project(ids)).toEqual([cloud]);
+    h.get.mockClear();
+    h.get.mockReturnValueOnce(throwError(() => ({ httpStatus })));
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(1);
+    expect(h.directory.project(ids)).toEqual(ids);
+    expect(h.directory.alternate(cloud)).toBeUndefined();
+    h.directory.ngOnDestroy();
+  });
+
+  it('does not follow an invisible or foreign peer named in a server response', async () => {
+    const h = fixture();
+    const foreign = 'device_33333333-3333-4333-8333-333333333333';
+    const other = 'device_44444444-4444-4444-8444-444444444444';
+    h.data.device.list.push(foreign, other);
+    h.data.device.dict[foreign] = { ...card(foreign), cloudEnabled: true, tenantId: 'foreign' };
+    h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+    h.get.mockReturnValueOnce(of(response(ble, { targetLogicalDeviceId: foreign })));
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(1);
     expect(h.directory.project(ids)).toEqual(ids);
     h.directory.ngOnDestroy();
   });
