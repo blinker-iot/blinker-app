@@ -25,7 +25,15 @@
             @if (record.snapshot.deviceMac) { <dt>硬件标识</dt><dd>{{ record.snapshot.deviceMac }}</dd> }
           </dl>
           @if (record.snapshot.disabled) { <p class="notice">旧设备已禁用，解除后重新验证并同步以核对状态。</p> }
-          @for (issue of record.snapshot.issues || []; track $index) { <p class="notice">{{ issueText(issue) }}</p> }
+          @if (needsCheck(record)) {
+            <p class="notice" role="alert">设备信息需要核对，暂时无法接入。请检查原设备的名称、类型和启用状态，再重新验证。</p>
+          }
+          @if (record.snapshot.issues?.length) {
+            <details class="sync-notes" [open]="needsCheck(record)">
+              <summary>同步说明（{{ record.snapshot.issues?.length }}）</summary>
+              @for (issue of record.snapshot.issues; track $index) { <p>{{ issueText(issue) }}</p> }
+            </details>
+          }
         </section>
         <section>
           <h2>接入设备</h2>
@@ -43,15 +51,23 @@
             }
           </div>
         </section>
+        @let displaySettings = (record.snapshot.display || {} | keyvalue).length;
+        @if (displaySettings || record.snapshot.layout?.data != null || record.snapshot.parameters) {
         <section>
           <h2>已保存配置</h2>
-          @for (entry of record.snapshot.display || {} | keyvalue; track entry.key) {
-            <p>{{ entry.key }}：{{ entry.value | json }}</p>
+          @if (displaySettings) {
+            <details><summary>显示设置</summary><pre>{{ record.snapshot.display | json }}</pre></details>
           }
-          <details><summary>查看原始布局</summary><pre>{{ record.snapshot.layout | json }}</pre></details>
-          <details><summary>设备参数 · 待适配</summary><pre>{{ record.snapshot.parameters | json }}</pre></details>
-          <p>低功耗 freq 表示旧端在线有效期，不等同于新版上报周期。参数来源不明的内容不会展示或下发。</p>
+          @if (record.snapshot.layout?.data != null) {
+            <details class="layout-source"><summary>查看原始布局</summary><pre>{{ record.snapshot.layout | json }}</pre></details>
+          }
+          @if (record.snapshot.parameters) {
+            <details><summary>原设备参数（仅查看）</summary><pre>{{ record.snapshot.parameters | json }}</pre>
+              <p>参数不会自动下发。旧版低功耗设置中的 freq 表示在线有效期。</p>
+            </details>
+          }
         </section>
+        }
         <a routerLink="/legacy-device-migration" info="reverify">重新验证并补齐资料</a>
       } @else { <button type="button" (click)="refresh()">重新读取资料</button> }
     } @else {
@@ -123,7 +139,7 @@
         @if (sync.summary.incomplete) {
           <button type="button" class="review" (click)="sheet = '待核对资料'">
             <i class="fa-regular fa-circle-exclamation" aria-hidden="true"></i>
-            <span>{{ sync.summary.incomplete }} 台设备有资料待核对<small>查看未复制的内容及原因</small></span>
+            <span>{{ sync.summary.incomplete }} 台设备有同步说明<small>查看未复制的内容及接入提示</small></span>
             <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
           </button>
         }
@@ -139,7 +155,7 @@
           <h2>接入前准备</h2>
           <div class="tips">
             <i class="fa-light fa-microchip" aria-hidden="true"></i>
-            <p>选择设备即可查看和编辑旧界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
+            <p>选择设备即可查看和编辑已迁入的旧界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
           </div>
           <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备接入</button>
         }

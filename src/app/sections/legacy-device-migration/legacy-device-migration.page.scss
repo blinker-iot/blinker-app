@@ -15,7 +15,9 @@ button:disabled { opacity: .5; }
 .source span { display: block; font-size: 13px; margin-top: 6px; color: var(--blinker-text-secondary); }
 dd { margin: 4px 0 14px; overflow-wrap: anywhere; } dt { color: var(--ion-color-medium); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow: auto; }
-details { margin: 16px 0; } p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
+details { margin: 4px 0; overflow-wrap: anywhere; }
+summary { cursor: pointer; min-height: 44px; padding: 12px 0; color: var(--ion-color-primary); }
+p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
 
 .wizard {
   --content-offset-gap: 0px;

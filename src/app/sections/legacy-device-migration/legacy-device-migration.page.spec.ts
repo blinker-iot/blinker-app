@@ -55,7 +55,7 @@ describe('legacy device automatic import', () => {
     await task;
     fixture.detectChanges();
     expect(root.querySelector('.primary')?.textContent).toBe('选择设备接入');
-    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有资料待核对');
+    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有同步说明');
     expect(root.textContent).not.toContain('继续同步');
     fixture.destroy();
   });
@@ -63,7 +63,10 @@ describe('legacy device automatic import', () => {
   it('renders the saved source and passes only its identifier to the cloud guide', async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: {
-      ...item.snapshot, layout: { format: 'layouter', data: { version: '2.0.0', dashboard: [
+      ...item.snapshot, issues: [
+        { path: 'layout.dashboard.0.extra', code: 'UNKNOWN_FIELDS_OMITTED' },
+        { path: 'layout.dashboard.1.extra', code: 'UNSUPPORTED_WIDGET' },
+      ], layout: { format: 'layouter', data: { version: '2.0.0', dashboard: [
         { type: 'num', key: 'old-humidity', t0: '湿度', x: 0, y: 0, cols: 4, rows: 2 },
       ] } },
     } }) };
@@ -80,13 +83,41 @@ describe('legacy device automatic import', () => {
     await fixture.componentInstance.ionViewWillEnter();
     fixture.detectChanges();
     const root: HTMLElement = fixture.nativeElement;
-    expect(root.querySelector('details')?.textContent).toContain('2.0.0');
-      expect(root.querySelector('app-imported-layout [data-key="old-humidity"]')).toBeTruthy();
+    expect(root.querySelector('.layout-source')?.textContent).toContain('2.0.0');
+    expect(root.querySelector('app-imported-layout [data-key="old-humidity"]')).toBeTruthy();
+    const notes = root.querySelector<HTMLDetailsElement>('.sync-notes')!;
+    expect(notes.open).toBe(false);
+    expect(notes.querySelector('summary')?.textContent).toContain('同步说明（2）');
+    expect(notes.textContent).toContain('layout.dashboard.0.extra');
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    const saved = fixture.componentInstance.selected!;
+    saved.snapshot.issues!.push({ path: 'config', code: 'CONFIG_REFERENCE_INVALID' });
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('暂时无法接入');
+    expect(notes.open).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('.actions button')!.disabled).toBe(true);
+    saved.snapshot.issues!.pop();
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
     root.querySelector<HTMLButtonElement>('.actions button')!.click();
     expect(nav.navigateForward).toHaveBeenCalledWith('/guide/key', {
       queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
     });
     fixture.destroy();
+  });
+
+  it('separates missing preferences from a blocked enrollment without surfacing internal codes', () => {
+    const { page } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const, snapshot: {
+      ...item.snapshot, issues: [{ path: 'layout.dashboard', code: 'UNKNOWN_FIELDS_OMITTED' }],
+    } };
+    expect(page.reviewText(saved)).toContain('资料已保存');
+    expect(page.issueText({ code: 'NEW_BACKEND_DIAGNOSTIC' })).not.toContain('NEW_BACKEND_DIAGNOSTIC');
+    saved.snapshot.issues.push({ path: 'device.deviceName', code: 'UNSAFE_OR_INVALID_FIELD' });
+    expect(page.reviewText(saved)).toContain('接入前需核对');
+    expect(page.reviewText({ ...saved, snapshot: { ...saved.snapshot, disabled: true } })).toContain('已禁用');
+    page.ngOnDestroy();
   });
 
   it('reads all pages before automatically saving and does not retain the password', async () => {

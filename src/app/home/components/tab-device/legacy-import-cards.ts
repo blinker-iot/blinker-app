@@ -3,7 +3,7 @@ import { ChangeDetectionStrategy, Component, DestroyRef, OnInit } from '@angular
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, RouterModule } from '@angular/router';
 import { filter } from 'rxjs';
-import { legacyImportPath } from '../../../core/model/legacy-import.model';
+import { canUseLegacySource, legacyImportPath } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 
@@ -19,7 +19,11 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
         <a class="source" [routerLink]="path(record)">
           <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
           <span>已同步，待接入{{ record.snapshot.disabled ? ' · 已禁用' : '' }}</span>
-          @if (record.snapshot.issues?.length) { <span>资料有未完成项，点击核对</span> }
+          @if (!record.snapshot.disabled && !canUse(record, 'key')) {
+            <span>接入前需核对设备信息</span>
+          } @else if (record.snapshot.layout && record.snapshot.layout.format !== 'none') {
+            <span>查看旧界面</span>
+          } @else if (record.snapshot.issues?.length) { <span>查看同步说明</span> }
         </a>
       }
     }
@@ -34,6 +38,7 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
 export class LegacyImportCards implements OnInit {
   error = '';
   readonly path = legacyImportPath;
+  readonly canUse = canUseLegacySource;
   constructor(
     readonly imports: LegacyImportService,
     private readonly data: DataService,

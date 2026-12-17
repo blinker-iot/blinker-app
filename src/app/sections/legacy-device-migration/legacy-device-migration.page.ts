@@ -188,16 +188,21 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   issueText(issue: LegacyImportIssue): string {
-    return (issue.path ? issue.path + '：' : '') + (ISSUE_LABELS[issue.code] ?? issue.code);
+    const reason = Object.prototype.hasOwnProperty.call(ISSUE_LABELS, issue.code)
+      ? ISSUE_LABELS[issue.code] : '请核对原设备资料';
+    return (issue.path ? issue.path + '：' : '') + reason;
+  }
+
+  // An omitted display option does not prevent enrolling the device. Use
+  // the same gate as the actual buttons, including existing BLE receipts.
+  needsCheck(record: LegacyImportRecord): boolean {
+    return !record.snapshot.disabled && !this.canUse(record, record.logicalDeviceId?.startsWith('ble_') ? 'ble' : 'key');
   }
 
   reviewText(record: LegacyImportRecord): string {
-    const reasons = record.snapshot.issues?.map(issue => {
-      if (issue.path === 'display.location') return '位置信息未复制';
-      if (issue.path?.startsWith('layout') && issue.code === 'UNKNOWN_FIELDS_OMITTED') return '部分布局设置未复制';
-      return ISSUE_LABELS[issue.code] ?? '部分资料待核对';
-    });
-    return [...new Set(reasons)].join('。');
+    if (record.snapshot.disabled) return '旧设备已禁用，请先解除禁用';
+    if (this.needsCheck(record)) return '接入前需核对设备信息，请打开详情';
+    return '资料已保存，点开查看同步说明';
   }
 
   private checkPreview(value: LegacyImportPreview): LegacyImportPreview {
