@@ -85,6 +85,24 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
   assert.equal(config({}).appId, 'iot.diandeng.tech');
   const selected = config(cloudBetaEnvironment({}));
   verifyNativeInputs(selected, plugins);
+  const productionId = 'wx1111111111111111';
+  const betaId = 'wx2222222222222222';
+  const both = { BLINKER_WECHAT_APP_ID: productionId, BLINKER_BETA_WECHAT_APP_ID: betaId };
+  const registered = [...plugins, {
+    pkg: 'capacitor-wechat', classpath: 'tech.diandeng.capacitor.wechat.WechatPlugin',
+  }];
+  assert.equal(config(both).plugins.Wechat.appId, productionId);
+  assert.equal(config({ BLINKER_BETA_WECHAT_APP_ID: betaId }).plugins.Wechat, undefined);
+  assert.equal(config(cloudBetaEnvironment({ BLINKER_WECHAT_APP_ID: productionId })).plugins.Wechat, undefined);
+  const configured = config(cloudBetaEnvironment(both));
+  assert.equal(configured.plugins.Wechat.appId, betaId);
+  verifyNativeInputs(configured, registered, undefined, undefined, false, betaId);
+  assert.throws(() => verifyNativeInputs(configured, registered), /WeChat/);
+  assert.throws(() => verifyNativeInputs(selected, registered, undefined, undefined, false, betaId), /WeChat/);
+  assert.throws(() => verifyNativeInputs(configured, plugins, undefined, undefined, false, betaId), /WeChat/);
+  assert.throws(() => verifyNativeInputs(configured, registered, undefined, undefined, false, productionId), /WeChat/);
+  assert.throws(() => config({ BLINKER_WECHAT_APP_ID: 'invalid' }), /BLINKER_WECHAT_APP_ID/);
+  assert.throws(() => config(cloudBetaEnvironment({ BLINKER_BETA_WECHAT_APP_ID: '' })), /BLINKER_BETA_WECHAT_APP_ID/);
   const sealed = config(cloudBetaEnvironment({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1' }));
   verifyNativeInputs(sealed, plugins, undefined, undefined, true);
   assert.throws(() => verifyNativeInputs(sealed, plugins));

@@ -11,6 +11,13 @@ if (profile && profile !== 'cloud-beta') {
   throw new Error('Unknown BLINKER_APP_PROFILE');
 }
 const cloudBeta = profile === 'cloud-beta';
+// The native SDK registers the mobile AppID for a specific package and signer.
+// The beta must never silently use the production registration.
+const wechatIdKey = cloudBeta ? 'BLINKER_BETA_WECHAT_APP_ID' : 'BLINKER_WECHAT_APP_ID';
+const wechatId = process.env[wechatIdKey];
+if (wechatId !== undefined && !/^wx[0-9a-f]{16}$/.test(wechatId)) {
+  throw new Error(wechatIdKey + ' must be a WeChat mobile AppID');
+}
 const bc5 = bc5Profile(process.env);
 if (bc5 && !cloudBeta) throw new Error('BC-5 requires the explicit cloud beta profile');
 const bc5AdmissionFile = process.env['BLINKER_BC5_ADMISSION_FILE'];
@@ -47,6 +54,7 @@ const config: CapacitorConfig = {
   },
   plugins: {
     CapacitorUpdater: appOtaProfile(process.env),
+    ...(wechatId ? { Wechat: { appId: wechatId } } : {}),
     ...(bc5 === 'admission' || initialNetwork ? { WiFiProv: { initialCloudWifiCandidate: true } } : {}),
     ...(bc5 ? { BlinkerBc5Checkpoint: { [bc5]: bc5Admission } } : {}),
     ...(sealedInstall === '1' ? { BlinkerWiFiProvAllocation: { enabled: true } } : {}),

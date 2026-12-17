@@ -69,6 +69,12 @@ cd android
 
 authority 同时参与本机凭据隔离；换服务地址不是只改一条 URL，不能复制另一 authority 的授权来绕过隔离。不要提交真实账户 token、DeviceKey、WiFi 密码、地图 key 或签名文件。
 
+## 微信原生登录配置
+
+在 Capacitor 同步前按目标包设置微信开放平台**移动应用**的公开 AppID。普通包读取 `BLINKER_WECHAT_APP_ID`，云端内测包只读取 `BLINKER_BETA_WECHAT_APP_ID`。没有指定时仍可构建，微信登录和需要微信绑定的流程将无法完成。内测同步还会核对 AppID 和 Android 插件注册表。
+
+请核对该移动应用登记的包名、签名及服务端登录配置。内测 Android 包名为 `iot.diandeng.tech.beta`。修改后需要重新同步和打包，单独更新网页资源无法改变原生配置。AppSecret 仅由服务端保管。
+
 ## 协议与服务文档
 
 - 服务端 App 对接：[app-integration.md](../aily-blinker-services/docs/app-integration.md)

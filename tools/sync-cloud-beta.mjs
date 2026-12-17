@@ -129,13 +129,20 @@ export function bc5Profile(env) {
   return candidate ? 'admission' : recovery ? 'recoveryAdmission' : network ? 'initialNetworkAdmission' : undefined;
 }
 
-export function verifyNativeInputs(config, plugins, profile, expectedAdmission, sealed = false) {
+export function verifyNativeInputs(config, plugins, profile, expectedAdmission, sealed = false, expectedWechatId) {
   if (profile !== undefined && (!['admission', 'recoveryAdmission', 'initialNetworkAdmission'].includes(profile) || sealed)) throw admissionError();
   if (config.appId !== 'iot.diandeng.tech.beta' || config.loggingBehavior !== 'none' ||
       config.server?.androidScheme !== 'https' || config.server?.cleartext !== false ||
       Object.hasOwn(config.server, 'url') || !Array.isArray(plugins) ||
       !plugins.some(p => p.pkg === '@aparajita/capacitor-secure-storage' && p.classpath)) {
     throw new Error('Incomplete cloud beta native config or plugin registry');
+  }
+  const wechat = config.plugins?.Wechat;
+  if (expectedWechatId === undefined ? wechat !== undefined :
+    !/^wx[0-9a-f]{16}$/.test(expectedWechatId) || wechat?.appId !== expectedWechatId ||
+    Object.keys(wechat).length !== 1 || !plugins.some(p =>
+      p.pkg === 'capacitor-wechat' && p.classpath === 'tech.diandeng.capacitor.wechat.WechatPlugin')) {
+    throw new Error('Cloud beta WeChat configuration or native plugin does not match the requested mobile AppID');
   }
   const candidate = profile === 'admission' || profile === 'initialNetworkAdmission';
   const flag = config.plugins?.WiFiProv?.initialCloudWifiCandidate;
@@ -172,5 +179,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     JSON.parse(readFileSync(resolve(assets, 'capacitor.config.json'), 'utf8')),
     JSON.parse(readFileSync(resolve(assets, 'capacitor.plugins.json'), 'utf8')),
     profile, admission, env.BLINKER_WIFIPROV_SEALED_FIRST_INSTALL === '1',
+    env.BLINKER_BETA_WECHAT_APP_ID,
   );
 }
