@@ -24,6 +24,7 @@ type MapState = 'loading' | 'ready' | 'error' | 'inactive' | 'auth' | 'limit' | 
 })
 export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy {
   @Input() point: Wgs84MapPoint | null = null;
+  @Input() installationPreview: 'saved' | 'draft' | 'empty' | null = null;
   @Input() name = '';
   @Input() editable = false;
   @Input() active = true;
@@ -42,6 +43,13 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   providerName = '';
   heatmapFailed = false;
   get hasPoint(): boolean { return validMapPoint(this.point); }
+  get previewingCoordinates(): boolean {
+    return this.available && !!this.installationPreview
+      && (this.mapState === 'unavailable' || this.mapState === 'error' || this.mapState === 'limit');
+  }
+  get previewPoint(): Wgs84MapPoint | null {
+    return this.previewingCoordinates && this.installationPreview !== 'empty' && this.hasPoint ? this.point : null;
+  }
   get hasPhonePoint(): boolean { return validMapPoint(this.phonePoint); }
   get mapMessage(): string {
     switch (this.mapState) {

@@ -115,6 +115,14 @@ export class DeviceLocationPage implements OnDestroy {
   }
   get reported() { return this.locationWatch.snapshot; }
   get mapVisible(): boolean { return this.locationSource !== 'network' && this.present && (!!this.point || this.editing); }
+  get installationPreview(): 'saved' | 'draft' | 'empty' | null {
+    // Only the current owner's successful location read can authorize a preview.
+    if (this.locationSource !== 'installation' || !this.fresh || !this.record || this.busy || !this.canQuery) return null;
+    // Leaflet keeps the last valid marker while an input is incomplete. Never
+    // present it as the coordinates of the new draft.
+    if (this.editing && !this.viewingSaved) return manualLocationDraft(this.longitude, this.latitude) ? 'draft' : 'empty';
+    return this.record.location ? 'saved' : null;
+  }
   get reportedTitle(): string {
     if (this.reported.phase === 'error') return '位置读取失败';
     if (this.reported.phase === 'unsupported') return '设备未提供定位';

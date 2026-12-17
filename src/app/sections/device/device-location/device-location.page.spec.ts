@@ -33,6 +33,8 @@ class TestLocationMapComponent {
   @Input() name = '';
   @Input() editable = false;
   @Input() active = true;
+  @Input() installationPreview: LocationMapComponent['installationPreview'] = null;
+  previewingCoordinates = false;
   @Input() followPoint = true;
   @Output() readonly pointChange = new EventEmitter<Wgs84MapPoint>();
 }
@@ -342,6 +344,7 @@ describe('Device location server-authoritative manual production template', () =
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
     expect(f.page.editing).toBe(true); expect(f.page.locating).toBe(false); expect(f.map()?.editable).toBe(true);
     expect(f.map()?.point).toBeNull(); expect(f.map()?.active).toBe(true); expect(f.getCurrentPosition).not.toHaveBeenCalled();
+    expect(f.map()?.installationPreview).toBe('empty');
     f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     expect(f.getCurrentPosition).toHaveBeenCalledOnce(); expect(f.getCurrentPosition.mock.calls[0][0]).toBeInstanceOf(AbortSignal);
     f.http.expectNone(() => true); expect(f.page.record).toEqual(empty);
@@ -349,6 +352,7 @@ describe('Device location server-authoritative manual production template', () =
     expect(f.page.longitude).toBe('0.000000'); expect(f.page.latitude).toBe('0.000000');
     expect(f.page.canSave).toBe(true); expect(f.page.record).toEqual(empty); expect(f.page.notice).toBe('');
     expect(f.map()?.point).toMatchObject({ longitude: 0, latitude: 0 }); f.http.expectNone(() => true);
+    expect(f.map()?.installationPreview).toBe('draft');
   });
   it('cancels an empty preview without native calls, writes or changes to unrelated drafts', async () => {
     const f = await render(); const storage = vi.spyOn(Storage.prototype, 'setItem');
@@ -540,6 +544,7 @@ describe('Device location server-authoritative manual production template', () =
     f.http.expectNone(API.DEVICE_V2.LOCATION_LATEST(id));
     await showReported(f, reportedDetail());
     expect(f.page.record).toEqual(recorded); expect(f.map()!.point).toEqual({ latitude: 0, longitude: 0 });
+    expect(f.map()?.installationPreview).toBeNull();
     expect(f.map()!.editable).toBe(false); expect(f.map()!.followPoint).toBe(false);
     expect(f.page.canMutate).toBe(false); await f.page.clearLocation(); await f.page.save();
     expect(f.element.querySelector('form, .coordinate-entry, .setup, .remove')).toBeNull();

@@ -32,7 +32,7 @@ describe('location page retains the real map terminal state across foreground re
     }
   });
 
-  it.each(['auth', 'limit', 'disabled'] as const)(
+  it.each(['auth', 'forbidden', 'limit', 'disabled'] as const)(
     'keeps %s terminal while hiding and releasing the child, until an explicit retry', async kind => {
       localStorage.clear();
       const data = { auth: { uuid: 'owner', accessToken: 'test-access', refreshToken: 'test-refresh', tokenType: 'bearer' },
@@ -70,6 +70,8 @@ describe('location page retains the real map terminal state across foreground re
       fixture = TestBed.createComponent(DeviceLocationPage);
       const page = fixture.componentInstance, http = TestBed.inject(HttpTestingController);
       const element = fixture.nativeElement as HTMLElement;
+      const preview = () => element.querySelector('.coordinate-preview');
+      const pin = () => preview()?.querySelector('.coordinate-pin');
       const child = () => fixture!.debugElement.query(By.directive(LocationMapComponent))?.componentInstance as LocationMapComponent | undefined;
       const settle = async () => {
         for (let pass = 0; pass < 3; pass++) {
@@ -94,6 +96,15 @@ describe('location page retains the real map terminal state across foreground re
       expect(originalChild.mapState).toBe(failureState);
       expect(createSession).toHaveBeenCalledOnce(); expect(loadConfig).toHaveBeenCalledOnce();
       expect(sessions[0].close).toHaveBeenCalledOnce();
+      if (kind === 'auth' || kind === 'forbidden') {
+        expect(preview()).toBeNull();
+      } else {
+        expect(preview()?.textContent).toContain('非地理底图');
+        expect(preview()?.textContent).toContain('已保存的坐标');
+        expect(Array.from(preview()!.querySelectorAll('dd'), el => el.textContent)).toEqual(['120°', '30°']);
+        expect(pin()?.getAttribute('cx')).toBe('300');
+        expect(pin()?.getAttribute('cy')).toBe('60');
+      }
 
       visibility.active.next(false); await settle();
       expect(child()).toBe(originalChild);
@@ -101,6 +112,7 @@ describe('location page retains the real map terminal state across foreground re
       expect(originalChild.active).toBe(false);
       expect(element.querySelector('.leaflet-pane')).toBeNull();
       expect(page.record).toBeNull();
+      expect(preview()).toBeNull();
 
       visibility.active.next(true); await settle(); await read();
       expect(child()).toBe(originalChild);
@@ -110,8 +122,39 @@ describe('location page retains the real map terminal state across foreground re
       expect(phoneLocation.current).not.toHaveBeenCalled();
       expect(sessions.every(session => vi.mocked(session.getTile).mock.calls.length === 0)).toBe(true);
 
-      originalChild.refresh(); await settle();
+      if (kind === 'disabled') {
+        const writes = vi.spyOn(Storage.prototype, 'setItem');
+        page.startEditing(); await settle();
+        expect(preview()?.textContent).toContain('坐标预览');
+        page.edit('latitude', ''); await settle();
+        expect(pin()).toBeNull();
+        expect(preview()?.textContent).not.toContain('120°');
+        page.edit('longitude', '0'); page.edit('latitude', '0'); await settle();
+        expect(pin()?.getAttribute('cx')).toBe('180');
+        expect(pin()?.getAttribute('cy')).toBe('90');
+        page.edit('longitude', '-180'); page.edit('latitude', '-90'); await settle();
+        expect(pin()?.getAttribute('cx')).toBe('0');
+        expect(pin()?.getAttribute('cy')).toBe('180');
+        page.edit('latitude', '91'); await settle();
+        expect(pin()).toBeNull(); expect(page.canSave).toBe(false);
+        page.cancelEditing(); await settle();
+        expect(pin()?.getAttribute('cx')).toBe('300');
+        expect(page.record).toEqual(recorded);
+        expect(writes).not.toHaveBeenCalled(); http.expectNone(() => true);
+        page.selectSource('network'); await settle();
+        expect(preview()).toBeNull();
+        page.selectSource('installation'); await settle();
+        expect(pin()?.getAttribute('cy')).toBe('60');
+        expect(loadConfig).toHaveBeenCalledOnce();
+        preview()!.querySelector('button')!.click();
+      } else originalChild.refresh();
+      await settle();
       expect(createSession).toHaveBeenCalledTimes(2); expect(loadConfig).toHaveBeenCalledTimes(2);
+      expect(phoneLocation.current).not.toHaveBeenCalled();
+      expect(sessions.every(session => vi.mocked(session.getTile).mock.calls.length === 0)).toBe(true);
+      data.device.dict[id].config.isShared = true;
+      data.deviceDataLoader.next(true); await settle();
+      expect(preview()).toBeNull(); expect(page.record).toBeNull();
       http.expectNone(() => true);
     });
 });

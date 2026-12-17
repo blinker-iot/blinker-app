@@ -21,7 +21,8 @@
   </nav>
   }
   <div class="map-area" [hidden]="!mapVisible">
-    <app-location-map [point]="point" [name]="deviceName" [editable]="locationSource === 'installation' && editing && !busy && !viewingSaved"
+    <app-location-map #locationMap [point]="point" [name]="deviceName" [installationPreview]="installationPreview"
+      [editable]="locationSource === 'installation' && editing && !busy && !viewingSaved"
       [followPoint]="locationSource === 'installation'" [active]="mapVisible" (pointChange)="selectPoint($event)" />
   </div>
   @if (!present) {
@@ -81,7 +82,9 @@
     @if (record?.location || editing) {
     <section class="location-panel" [class.editor]="editing">
       <div class="device-heading"><span class="device-glyph" aria-hidden="true"><i class="fal fa-map-marker-alt"></i></span>
-        <div><h1>{{ deviceName }}</h1><p>{{ viewingSaved ? '已保存的位置' : editing ? '拖动标记或点选地图' : '设备安装位置' }}</p></div>
+        <div><h1>{{ deviceName }}</h1><p>{{ viewingSaved ? '已保存的位置' : editing
+          ? locationMap.previewingCoordinates ? '输入经纬度后核对位置' : '拖动标记或点选地图'
+          : '设备安装位置' }}</p></div>
         @if (!editing) { <button class="text-action edit" type="button" [disabled]="!canMutate" (click)="startEditing()">修改</button> }
       </div>
       @if (!editing && summary.length) {

@@ -1,9 +1,35 @@
 <div class="location-map" [class.is-editable]="editable" role="region" aria-label="WGS84 位置地图">
-  <div #mapContainer class="map-canvas" aria-label="位置地图，可用方向键移动"></div>
+  <div #mapContainer class="map-canvas" [attr.aria-hidden]="previewingCoordinates ? 'true' : null"
+    aria-label="位置地图，可用方向键移动"></div>
   @if (mapState === 'ready' || mapState === 'loading') {
     @if (heatmapEnabled && heatmapFailed) { <span class="hint-badge" role="status">热力图暂时无法显示，请刷新重试</span> }
     @if (!hasPoint && !hasPhonePoint && !markers.length) { <span class="hint-badge">{{ editable ? '点选地图设置位置' : '尚未设置位置' }}</span> }
     @if (mapState === 'loading') { <span class="loading-badge" role="status">正在加载地图…</span> }
+  } @else if (previewingCoordinates) {
+    <div class="coordinate-preview">
+      <strong>{{ installationPreview === 'saved' ? '已保存的坐标' : '坐标预览' }}</strong>
+      <span>WGS84 经纬网 · 非地理底图</span>
+      @if (previewPoint; as place) {
+        <svg viewBox="-24 -24 408 228" aria-hidden="true" focusable="false">
+          <path class="grid" d="M0 0H360V180H0Z M30 0V180 M60 0V180 M90 0V180 M120 0V180 M150 0V180
+            M210 0V180 M240 0V180 M270 0V180 M300 0V180 M330 0V180 M0 30H360 M0 60H360 M0 120H360 M0 150H360" />
+          <path class="axes" d="M180 0V180 M0 90H360" />
+          <text x="180" y="-7">北</text><text x="180" y="199">南</text>
+          <text x="-13" y="95">西</text><text x="373" y="95">东</text>
+          <circle class="coordinate-pin" [attr.cx]="180 + place.longitude" [attr.cy]="90 - place.latitude" r="7" />
+        </svg>
+        <dl>
+          <div><dt>经度</dt><dd>{{ place.longitude }}°</dd></div>
+          <div><dt>纬度</dt><dd>{{ place.latitude }}°</dd></div>
+        </dl>
+      } @else {
+        <p>在下方「输入经纬度」中填入有效坐标即可预览。</p>
+      }
+      <div class="message-actions">
+        <span role="status">{{ mapMessage }}{{ retryHint ? '，' + retryHint : '' }}</span>
+        <button type="button" (click)="refresh()">重试底图</button>
+      </div>
+    </div>
   } @else if (mapState !== 'inactive') {
     <div class="map-message" role="status">
       <i class="fa-light fa-map-location-dot" aria-hidden="true"></i>
