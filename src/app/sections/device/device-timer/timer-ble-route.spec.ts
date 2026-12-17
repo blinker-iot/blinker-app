@@ -183,6 +183,54 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
     } finally { f.close(); }
   });
 
+  it.each(['pending read', 'checkpoint write'])('releases BLE at the page deadline during a stalled %s but fences the journal', async stage => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const f = deadlineRoute(), held = deferred();
+    try {
+      if (stage === 'pending read') {
+        f.storage.getItem.mockResolvedValueOnce(null).mockResolvedValueOnce(null)
+          .mockImplementationOnce(async () => { await held.promise; return f.stored(); });
+      } else {
+        const commit = f.storage.compareAndSet.getMockImplementation()!;
+        f.storage.compareAndSet.mockImplementationOnce(commit)
+          .mockImplementationOnce(async (...args) => { await held.promise; return commit(...args); });
+      }
+      const finished = vi.fn();
+      const work = f.client.submit(id, f.intent, new AbortController().signal, undefined, undefined, f.now() + 3000)
+        .then(() => finished('unexpected success'), error => finished(error.message));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.storage.compareAndSet).toHaveBeenCalledTimes(stage === 'pending read' ? 1 : 2);
+      expect(f.release).not.toHaveBeenCalled();
+      f.advance(3000);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(finished).toHaveBeenCalledWith('TASK_DEADLINE_EXPIRED');
+      expect(f.release).toHaveBeenCalled();
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_BUSY');
+      held.resolve(); await vi.advanceTimersByTimeAsync(0); await work;
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_PENDING_INTENT');
+      expect(JSON.parse(f.stored()!).pending.operation).toBe('start');
+      expect(f.prepareTask).not.toHaveBeenCalled(); expect(f.issuer).not.toHaveBeenCalled();
+      expect(f.cloud).not.toHaveBeenCalled();
+    } finally { held.resolve(); f.close(); }
+  });
+
+  it.each(['authority', 'receipt'])('does not borrow a replaced journal for an explicit %s lookup', async step => {
+    const f = deadlineRoute();
+    try {
+      const original = f.seed(false);
+      const expected = await f.client.inspect(id);
+      let replacement = '';
+      // Another writer begins an authority operation on the same pending ID
+      // after this read. Neither its grant nor its checkpoint belongs to us.
+      f.storage.getItem.mockImplementationOnce(async () => { replacement = f.seed(true); return original; });
+      const action = step === 'authority' ? f.client.synchronizeAuthority(id, expected) : f.client.retry(id);
+      await expect(action).rejects.toThrow('TASK_JOURNAL_CHANGED');
+      expect(f.stored()).toBe(replacement);
+      expect(f.issuer).not.toHaveBeenCalled(); expect(f.bootstrap).not.toHaveBeenCalled();
+      expect(f.prepareTask).not.toHaveBeenCalled(); expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
   it('does not restart the budget when reading an existing authority recovery', async () => {
     const f = deadlineRoute();
     try {

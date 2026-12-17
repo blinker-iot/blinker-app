@@ -137,7 +137,7 @@ export class DeviceTaskClient {
         const record=newTaskCarrierJournal(request);
         if(!await this.storageWithin(key,deadline,signal,()=>this.storage.compareAndSet!(key,null,JSON.stringify(record))))throw Error('TASK_PENDING_INTENT');
         this.assertAccount(account);assertTaskOperation(selected.deadline,signal);
-        return await this.sendBle(account,key,id,request,signal,'pending',selected,onDispatch,onTiming);
+        return await this.sendBle(account,key,id,record,signal,'pending',selected,onDispatch,onTiming);
         }finally{selected.nonceReservation?.release();}
       }
       // The storage port must resolve only after its durable commit, not a JS cache write.
@@ -148,14 +148,16 @@ export class DeviceTaskClient {
   async retry(id: string, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
-    const deadline = limitMonotonic === undefined ? undefined : taskOperationDeadline(limitMonotonic);
+    const deadline = taskOperationDeadline(limitMonotonic);
     return this.exclusive(key, async () => {
-      const state = await this.load(key);
+      const state = this.carrierFor(id) === 'ble-typed-v3'
+        ? await this.storageWithin(key, deadline, signal, () => this.load(key))
+        : await this.load(key);
       if (!state.pending) throw new Error('TASK_NO_PENDING_INTENT');
       if(state.carrierRecord){
-        if (deadline) assertTaskOperation(deadline, signal);
+        assertTaskOperation(deadline, signal);
         const selected=carrierApi(this.api)?.captureCarrier(id,account,deadline);if(!selected||selected.carrier!=='ble-typed-v3')throw Error('TASK_CARRIER_CHANGED');
-        return this.sendBle(account,key,id,state.pending,signal,'pending',selected,onDispatch,onTiming,true);}
+        return this.sendBle(account,key,id,state.carrierRecord,signal,'pending',selected,onDispatch,onTiming,true);}
       if (state.held) throw new Error('TASK_INTENT_HELD');
       return this.send(account, key, id, state.pending, signal, 'pending', onDispatch, onTiming);
     });
@@ -166,20 +168,30 @@ export class DeviceTaskClient {
   async synchronizeAuthority(id: string, expected: TaskPendingState, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
-    const deadline = limitMonotonic === undefined ? undefined : taskOperationDeadline(limitMonotonic);
+    const deadline = taskOperationDeadline(limitMonotonic);
     return this.exclusive(key, async () => {
-      const state = await this.load(key);
+      // Compare and reserve against the same journal the user reviewed. A
+      // second unguarded read could silently adopt another recovery attempt.
+      const raw = expected.carrierRecord
+        ? await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key))
+        : await this.storage.getItem(key);
+      this.assertAccount(account);
+      const state = this.parseJournal(raw);
       if (!state.pending || !same(state, expected)) throw new Error('TASK_JOURNAL_CHANGED');
       if(state.carrierRecord){
-        if (deadline) assertTaskOperation(deadline, signal);
+        assertTaskOperation(deadline, signal);
         const api=carrierApi(this.api),selected=api?.captureCarrier(id,account,deadline);if(!selected||selected.carrier!=='ble-typed-v3')throw Error('TASK_CARRIER_CHANGED');
-        const raw=await this.storage.getItem(key);this.assertAccount(account);if(!raw||!this.storage.compareAndSet)throw Error('TASK_JOURNAL_UNAVAILABLE');
+        if(!raw||!this.storage.compareAndSet)throw Error('TASK_JOURNAL_UNAVAILABLE');
         assertTaskOperation(selected.deadline, signal);
-        let record=parseTaskCarrierJournal(raw),recover=!!record.authority;
+        let record=state.carrierRecord;
+        const recover=!!record.authority;
         if(!record.authority){const authority=taskRequest({contract:'device-tasks/1',operation:'initialize',requestId:base64UrlEncode(this.random())});
           if(authority.requestId===record.pending.requestId)throw Error('TASK_JOURNAL_CHANGED');record={...record,authority};
-          if(!await this.storage.compareAndSet(key,raw,JSON.stringify(record)))throw Error('TASK_JOURNAL_CHANGED');}
-        this.clearCatalogs();return this.sendBle(account,key,id,record.authority!,signal,'authority',selected,onDispatch,onTiming,recover);
+          if(!await this.storageWithin(key,selected.deadline,signal,()=>{
+            this.assertAccount(account);selected.assertCurrent();
+            return this.storage.compareAndSet!(key,raw,JSON.stringify(record));
+          }))throw Error('TASK_JOURNAL_CHANGED');}
+        this.clearCatalogs();return this.sendBle(account,key,id,record,signal,'authority',selected,onDispatch,onTiming,recover);
       }
       if (!state.authority) {
         const authority = taskRequest({ contract: 'device-tasks/1', operation: 'initialize', requestId: base64UrlEncode(this.random()) });
@@ -359,7 +371,9 @@ export class DeviceTaskClient {
     await this.storage.setItem(key, JSON.stringify({ format: 'task-recovery/1', pending: state.pending, authority: state.authority ?? null }));
   }
   private async load(key: string): Promise<TaskPendingState> {
-    const text = await this.storage.getItem(key);
+    return this.parseJournal(await this.storage.getItem(key));
+  }
+  private parseJournal(text: string | null): TaskPendingState {
     if (text === null) return { held: false };
     if(text.length<=8192&&JSON.parse(text)?.format==='task-carrier/3'){
       const record=parseTaskCarrierJournal(text);return {pending:record.pending,authority:record.authority??undefined,held:true,carrierRecord:record};
@@ -403,7 +417,7 @@ export class DeviceTaskClient {
 
   carrierFor(id:string):'cloud-v1'|'ble-typed-v3'{return carrierApi(this.api)?.selectCarrier(id,this.capture())??'cloud-v1';}
 
-  private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>Promise<T>):Promise<T>{
+  private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>T|Promise<T>):Promise<T>{
     assertTaskOperation(deadline,signal);
     if(this.storagePending.has(key))throw Error('TASK_JOURNAL_SETTLEMENT_UNKNOWN');
     this.storagePending.add(key);
@@ -428,17 +442,26 @@ export class DeviceTaskClient {
     });
   }
 
-  private async sendBle(account:DeviceV2AccountContext,key:string,id:string,request:TaskRequest,signal:AbortSignal,lane:'pending'|'authority',selected:TaskCarrierChoice,
+  private async sendBle(account:DeviceV2AccountContext,key:string,id:string,expected:TaskCarrierJournalRecord,signal:AbortSignal,lane:'pending'|'authority',selected:TaskCarrierChoice,
     onDispatch?:()=>void,onTiming?:TaskTimingObserver,recovery=false):Promise<TaskResponse>{
     const api=carrierApi(this.api);if(!api||selected.carrier!=='ble-typed-v3'||!this.storage.compareAndSet)throw Error('TASK_CARRIER_CHANGED');
     assertTaskOperation(selected.deadline, signal);
-    let text=await this.storage.getItem(key);this.assertAccount(account);if(text===null)throw Error('TASK_JOURNAL_CHANGED');
-    let record=parseTaskCarrierJournal(text);if(!same(lane==='pending'?record.pending:record.authority,request))throw Error('TASK_JOURNAL_CHANGED');
+    // The page timeout alone cannot unblock a suspended IDB promise. Release
+    // the BLE reservation on time, but fence the key until real settlement.
+    let text=await this.storageWithin(key,selected.deadline,signal,()=>this.storage.getItem(key));
+    this.assertAccount(account);if(text===null)throw Error('TASK_JOURNAL_CHANGED');
+    let record=parseTaskCarrierJournal(text);
+    const request=expected[lane];
+    if(!request||!same(record,expected))throw Error('TASK_JOURNAL_CHANGED');
+    const persist=(next:string|null)=>this.storageWithin(key,selected.deadline,signal,()=>{
+      this.assertAccount(account);selected.assertCurrent();
+      return this.storage.compareAndSet!(key,text,next);
+    });
     const owner=this;
     const checkpoint:TaskCarrierCheckpoint={get original(){return record;},async update(next){
       owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
       const checked=parseTaskCarrierJournal(JSON.stringify(next));if(!same(checked.pending,record.pending)||!same(checked.authority,record.authority))throw Error('TASK_JOURNAL_CHANGED');
-      const encoded=JSON.stringify(checked);if(!await owner.storage.compareAndSet!(key,text,encoded))throw Error('TASK_JOURNAL_CHANGED');
+      const encoded=JSON.stringify(checked);if(!await persist(encoded))throw Error('TASK_JOURNAL_CHANGED');
       text=encoded;record=checked;owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
     }};
     if(request.operation==='initialize')this.clearCatalogs();
@@ -447,7 +470,7 @@ export class DeviceTaskClient {
       api.executeCarrier(selected,request,signal,onDispatch?()=>notifyDispatch(onDispatch):undefined,onTiming,checkpoint,lane==='authority')),id,request);
     this.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
     const next=lane==='authority'?JSON.stringify({...record,authority:null,checkpoints:{...record.checkpoints,authority:null}}):null;
-    if(!await this.storage.compareAndSet(key,text,next))throw Error('TASK_JOURNAL_CHANGED');
+    if(!await persist(next))throw Error('TASK_JOURNAL_CHANGED');
     this.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);return response;
   }
 }
