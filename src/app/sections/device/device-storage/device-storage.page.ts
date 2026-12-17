@@ -26,6 +26,7 @@ import { GatewayHttpError } from '../../../core/model/response.model';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 24 * 60 * 60 * 1000;
+const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0 };
 const TYPE_LABELS = ['开关', '整数', '非负整数', '数值', '数值', '文字'];
 
 @Component({
@@ -50,7 +51,7 @@ export class DeviceStoragePage implements OnDestroy {
     { value: 7 * DAY, label: '最近 7 天' }];
   readonly viewLimit = STATE_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, error: '', rows: [] as StateHistoryItem[],
-    rangeMs: DAY, key: '', from: 0, to: 0, nextCursor: null as string | null, policyConfirmed: false });
+    ...DEFAULT_QUERY, nextCursor: null as string | null, policyConfirmed: false });
   private readonly subscriptions = new Subscription();
   private visible = false;
   private destroyed = false;
@@ -76,7 +77,7 @@ export class DeviceStoragePage implements OnDestroy {
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
       if (this.visible && this.account && !this.available) {
-        this.cancelAndClear(); this.state.update(s => ({ ...s, error: '设备不可用或权限已变化，请刷新设备列表。' }));
+        this.cancelAndClear(); this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '设备不可用或权限已变化，请刷新设备列表。' }));
       }
     }));
   }
@@ -92,7 +93,7 @@ export class DeviceStoragePage implements OnDestroy {
     && !!this.state().nextCursor && this.state().rows.length < this.viewLimit; }
   get bounded(): boolean { return this.state().ready && this.state().rows.length >= this.viewLimit && !!this.state().nextCursor; }
   get keyOptions(): { key: string; label: string }[] {
-    if (!this.accountCurrent()) return [];
+    if (!this.accountCurrent() || !this.available) return [];
     const fields = new Map<string, { key: string; kind: number; type: number }>();
     for (const field of this.manifests.load(this.id)?.fields ?? []) {
       if (field.kind === 0 && STATE_HISTORY_RECORDED_TYPES.includes(field.type as any)) fields.set(field.key, field);
@@ -141,7 +142,9 @@ export class DeviceStoragePage implements OnDestroy {
   close(): void {
     this.bootstrap?.abort(); this.bootstrap = undefined;
     this.visible = false; this.account = undefined; this.cancelAndClear();
-    this.state.update(s => ({ ...s, error: '' }));
+    // Ionic can reuse a cached page. A historical key belongs to this visit
+    // only. Backgrounding the same visit still keeps the exact filter.
+    this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '' }));
   }
   private cancelAndClear(): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
@@ -180,6 +183,7 @@ export class DeviceStoragePage implements OnDestroy {
       this.state.update(s => ({ ...s, rows, nextCursor: page.nextCursor, ready: true, policyConfirmed: true }));
     } catch (error) {
       if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, ready: false,
+        ...(this.accessDenied(error) ? DEFAULT_QUERY : {}),
         rows: [], nextCursor: null, policyConfirmed: false, error: this.errorText(error) }));
     } finally { if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, busy: false })); }
   }
@@ -196,8 +200,11 @@ export class DeviceStoragePage implements OnDestroy {
   private current(id: string, generation: number, controller: AbortController): boolean {
     try { this.assertCurrent(id, generation, controller); return true; } catch { return false; }
   }
+  private accessDenied(error: unknown): boolean {
+    return error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
+  }
   private errorText(error: unknown): string {
-    if (error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus)) return '设备不存在或查询权限已变化，请刷新设备列表。';
+    if (this.accessDenied(error)) return '设备不存在或查询权限已变化，请刷新设备列表。';
     if (error instanceof Error && error.message === 'STATE_HISTORY_ACCOUNT_CHANGED') return '请先登录当前账号，再重新进入设备页面。';
     if (error instanceof Error && error.message === 'STATE_HISTORY_DEVICE_UNAVAILABLE') return '当前设备无法查询状态历史。';
     return '尚未取得有效的状态历史，请手动刷新重试；不会使用演示数据代替。';
