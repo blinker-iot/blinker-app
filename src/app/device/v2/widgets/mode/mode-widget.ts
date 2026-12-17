@@ -31,7 +31,9 @@ export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterV
     // A delayed platform change event then has no listener on its old node.
     if (this.wasBlocked && !this.inputBlocked) this.generation++;
     this.wasBlocked = this.inputBlocked;
-    const key = this.generation + '/' + this.controlBinding;
+    // Some native pickers return an index. A reordered list must not
+    // interpret a delayed selection against another option at that index.
+    const key = JSON.stringify([this.generation, this.controlBinding, this.card.field.choices]);
     if (this.dropdownKeys[0]?.id !== key) this.dropdownKeys = [{ id: key }];
   }
 

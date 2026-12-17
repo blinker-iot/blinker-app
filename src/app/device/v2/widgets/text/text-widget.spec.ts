@@ -81,6 +81,8 @@ describe('QA5 text submission', () => {
     const fixture = TestBed.createComponent(TextWidgetComponent);
     const model = card(), action = vi.fn();
     model.field = { ...model.field, valueType, minimum: 0, maximum: 10, step: valueType === 'integer' ? 2 : 0.25 };
+    model.value = 0;
+    model.display = '0';
     const update = (draft: string) => {
       fixture.componentRef.setInput('card', { ...model, draft });
       fixture.detectChanges();
@@ -94,12 +96,15 @@ describe('QA5 text submission', () => {
     for (const draft of ['-1', '11', '0x8', 'Infinity', '1.01', '1e309']) {
       update(draft);
       expect(input.getAttribute('aria-invalid')).toBe('true');
+      expect(fixture.nativeElement.querySelector('.tx-hint[role="status"]').textContent).toContain('0–10');
+      expect(fixture.nativeElement.querySelector('.tx-last').textContent).toBe('当前 0');
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
       expect(fixture.nativeElement.querySelector('.tx-send').disabled).toBe(true);
     }
     expect(action).not.toHaveBeenCalled();
     update(valueType === 'integer' ? '4' : '4.25');
     expect(input.getAttribute('aria-invalid')).toBeNull();
+    expect(fixture.nativeElement.querySelector('.tx-hint')).toBeNull();
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
     expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'commit' });
   });

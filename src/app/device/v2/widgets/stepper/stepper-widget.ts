@@ -64,8 +64,35 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = String(this.value);
   }
 
+  private get parsedDraft(): number | undefined {
+    const raw = Number(this.numberDraft);
+    return this.numberDraft.trim() && Number.isFinite(raw) && raw >= this.min && raw <= this.max
+      ? quantize(raw, this.min, this.max, this.step) : undefined;
+  }
+
+  get stepBase(): number {
+    return this.numberEditing && this.numberDraft !== this.numberStart ? this.parsedDraft ?? this.value : this.value;
+  }
+
   override repeatStart(event: PointerEvent, direction: number, hold = true): void {
-    if (!this.inputBlocked) super.repeatStart(event, direction, hold);
+    if (this.inputBlocked || this.dragging) return;
+    if (!this.numberEditing) return super.repeatStart(event, direction, hold);
+
+    // Pointerdown precedes input blur. Consume the edit as the starting
+    // point of this gesture, without first submitting the unstepped value.
+    event.preventDefault();
+    const input = this.numberInput?.nativeElement;
+    if (!input || this.numberComposing) return;
+    if (this.parsedDraft === undefined) {
+      this.finishNumber(input, true);
+      return;
+    }
+    const base = this.stepBase;
+    this.cancelNumber(input, true);
+    // Capture the pre-edit value for cancellation and keep all subsequent
+    // repeats at one step, even when the typed value was far away.
+    super.repeatStart(event, direction, hold);
+    this.preview(base + direction * this.step);
   }
 
   beginNumber(input: HTMLInputElement): void {
@@ -97,9 +124,9 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   finishNumber(input: HTMLInputElement, submit = false): boolean {
     if (!this.numberEditing) return false;
-    const raw = Number(this.numberDraft);
     if (this.inputBlocked || this.numberComposing) { this.cancelNumber(input); return false; }
-    if (!this.numberDraft.trim() || !Number.isFinite(raw) || raw < this.min || raw > this.max) {
+    const value = this.parsedDraft;
+    if (value === undefined) {
       if (!submit) this.cancelNumber(input);
       else {
         this.numberInvalid = true;
@@ -112,7 +139,6 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     this.numberEditing = false;
     this.numberInvalid = false;
     input.setCustomValidity('');
-    const value = quantize(raw, this.min, this.max, this.step);
     // Focusing alone must not overwrite a newer device report. Actions keep
     // their existing draft-only behavior until an explicit send or Enter.
     if (changed && value !== this.value) this.commit(value);

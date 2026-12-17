@@ -7,8 +7,9 @@
   }
 
   @if (invalidNumber) {
-    <span class="hd-v tx-last" role="status" [title]="entryHint">{{ entryHint }}</span>
-  } @else { <span class="hd-v tx-last">{{ last }}</span> }
+    <span class="hd-v tx-hint" role="status" [title]="entryHint">{{ entryHint }}</span>
+  }
+  <span class="hd-v tx-last">{{ last }}</span>
 </div>
 @for (key of [inputKey]; track key) {
 <div class="tx-box" [class.multi]="multiline">

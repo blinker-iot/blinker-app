@@ -30,6 +30,14 @@ describe('stepper native numeric entry', () => {
       focus() { input.dispatchEvent(new FocusEvent('focus')); fixture.detectChanges(); },
       type(value: string) { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); fixture.detectChanges(); },
       blur() { input.dispatchEvent(new FocusEvent('blur')); fixture.detectChanges(); },
+      step(type: string, label = '增加') {
+        const button: HTMLButtonElement = fixture.nativeElement.querySelector('button[aria-label="' + label + '"]');
+        expect(button.disabled).toBe(false);
+        button.setPointerCapture = vi.fn();
+        const event = new Event(type, { bubbles: true, cancelable: true });
+        Object.defineProperty(event, 'pointerId', { value: 3 });
+        button.dispatchEvent(event); fixture.detectChanges();
+      },
       update(next: PanelCard) { model = next; fixture.componentRef.setInput('card', next); fixture.detectChanges(); },
       send() { fixture.nativeElement.querySelector('button.ns-go').click(); fixture.detectChanges(); },
     };
@@ -61,6 +69,39 @@ describe('stepper native numeric entry', () => {
   it('applies a valid property edit on blur once', () => {
     const t = create(); t.focus(); t.type('52'); t.blur(); t.blur();
     expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 52 });
+  });
+
+  it.each([1, 2])('steps the typed value once even if the reported value was at its limit (%i rows)', rows => {
+    const t = create('property', rows);
+    t.update({ ...t.model, value: 100 });
+    t.focus(); t.type('52'); t.step('pointerdown'); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.component.value).toBe(53);
+    t.step('pointerup'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 53 });
+  });
+
+  it('continues from a typed action draft by one per repeat and waits for send', () => {
+    const t = create('action');
+    t.focus(); t.type('72'); t.step('pointerdown', '减少'); t.blur();
+    vi.advanceTimersByTime(400); t.step('pointerup', '减少');
+    expect(t.component.value).toBe(70); expect(t.act).not.toHaveBeenCalled();
+    t.send(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 70 });
+  });
+
+  it('restores the original value if a typed step is cancelled by scrolling', () => {
+    const t = create();
+    t.focus(); t.type('74'); t.step('pointerdown'); t.blur(); t.step('pointercancel');
+    vi.advanceTimersByTime(500); t.step('pointerup');
+    expect(t.component.value).toBe(40); expect(t.act).not.toHaveBeenCalled();
+  });
+
+  it.each(['invalid', 'composing'])('does not step the previous value with an %s draft', kind => {
+    const t = create(); t.focus(); t.type(kind === 'invalid' ? '101' : '59');
+    if (kind === 'composing') t.input.dispatchEvent(new Event('compositionstart'));
+    t.step('pointerdown'); t.step('pointerup');
+    expect(t.component.numberEditing).toBe(true);
+    expect(t.component.value).toBe(40); expect(t.act).not.toHaveBeenCalled();
   });
 
   it.each(['', '101', '-1', 'invalid'])('never sends invalid or empty entry %s as zero or as the old value', text => {

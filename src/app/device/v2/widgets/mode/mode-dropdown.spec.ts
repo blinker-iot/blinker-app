@@ -86,7 +86,22 @@ describe('native dropdown mode presentation', () => {
   it('rejects stale/removed choices at the action boundary', () => {
     const t = create(); t.fixture.componentInstance.pick('removed'); expect(t.act).not.toHaveBeenCalled();
     t.fixture.componentRef.setInput('card', { ...card(), field: { ...card().field, choices: ['调试'] } }); t.fixture.detectChanges();
-    expect(t.select.value).toBe(''); t.fixture.componentInstance.pick('省电'); expect(t.act).not.toHaveBeenCalled();
+    expect(t.fixture.nativeElement.querySelector('select').value).toBe('');
+    t.fixture.componentInstance.pick('省电'); expect(t.act).not.toHaveBeenCalled();
+  });
+  it('retires an open native picker on reorder but preserves it on equivalent reports', () => {
+    const t = create();
+    t.fixture.componentRef.setInput('card', { ...card(), value: '性能' }); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('select')).toBe(t.select);
+    expect(t.select.value).toBe('性能');
+    t.fixture.componentRef.setInput('card', { ...card(), field: { ...card().field, choices: ['自动', '调试', '性能', '省电'] } });
+    t.fixture.detectChanges();
+    const fresh: HTMLSelectElement = t.fixture.nativeElement.querySelector('select');
+    expect(fresh).not.toBe(t.select);
+    t.choose('省电'); expect(t.act).not.toHaveBeenCalled();
+    fresh.selectedIndex = 1; fresh.dispatchEvent(new Event('change'));
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '调试' });
+    expect(fresh.value).toBe('自动');
   });
   it('round-trips layout options and makes the inspector style discoverable', () => {
     const model = card(); expect(parsePageWidgets([model.widget])).toEqual([model.widget]);

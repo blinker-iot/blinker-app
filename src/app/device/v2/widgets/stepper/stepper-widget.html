@@ -1,11 +1,11 @@
 <ng-template #dec>
-  <button type="button" class="rbtn" aria-label="减少" [disabled]="inputBlocked || (!dragging && value <= min)"
+  <button type="button" class="rbtn" aria-label="减少" [disabled]="inputBlocked || (!dragging && stepBase <= min)"
     (pointerdown)="repeatStart($event, -1, hold)" (pointerup)="repeatStop($event)" (lostpointercapture)="repeatCancel($event)" (pointercancel)="repeatCancel($event)">
     <app-ui-icon name="minus" /></button>
 </ng-template>
 
 <ng-template #inc>
-  <button type="button" class="rbtn" aria-label="增加" [disabled]="inputBlocked || (!dragging && value >= max)"
+  <button type="button" class="rbtn" aria-label="增加" [disabled]="inputBlocked || (!dragging && stepBase >= max)"
     (pointerdown)="repeatStart($event, 1, hold)" (pointerup)="repeatStop($event)" (lostpointercapture)="repeatCancel($event)" (pointercancel)="repeatCancel($event)">
     <app-ui-icon name="plus" /></button>
 </ng-template>
