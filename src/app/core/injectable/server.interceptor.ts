@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import {
   HttpBackend,
+  HttpContext,
   HttpContextToken,
   HttpClient,
   HttpErrorResponse,
@@ -224,7 +225,7 @@ export class ServerInterceptor implements HttpInterceptor {
                   'Authorization',
                   'Bearer ' + tokens.accessToken,
                 ),
-                context: prepared.context
+                context: this.copyContext(prepared)
                   .set(REQUEST_RETRIED, true)
                   .set(REQUEST_REFRESH_TOKEN, tokens.refreshToken),
               });
@@ -267,7 +268,20 @@ export class ServerInterceptor implements HttpInterceptor {
         }
         return throwError(() => this.normalizeError(error));
       }),
+      // A successful initial response or replay can also outlive logout or an
+      // account switch. Ordinary token rotation leaves the session epoch intact.
+      tap(() => {
+        if (!this.requestScopeIsCurrent(prepared)) throw this.sessionChangedError();
+      }),
     );
+  }
+
+  private copyContext(request: HttpRequest<unknown>): HttpContext {
+    // HttpClient can dispatch the same request on every subscription. Angular's
+    // mutable context would let another dispatch replace our epoch or retry flag.
+    const context = new HttpContext();
+    for (const token of request.context.keys()) context.set(token, request.context.get(token));
+    return context;
   }
 
   private isConsoleViewUrl(url: string): boolean {
@@ -311,7 +325,7 @@ export class ServerInterceptor implements HttpInterceptor {
     return request.clone({
       headers,
       body,
-      context: request.context.set(
+      context: this.copyContext(request).set(
         REQUEST_REFRESH_TOKEN,
         sessionRefreshToken,
       ).set(REQUEST_AUTH_BINDING, binding)

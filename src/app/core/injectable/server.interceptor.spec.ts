@@ -1523,6 +1523,87 @@ describe('ServerInterceptor', () => {
     expect(navigateRoot).not.toHaveBeenCalled();
   });
 
+  it.each(['logout', 'replacement', 'replay-logout', 'replay-replacement'] as const)(
+    'withholds a successful old profile response after %s', async change => {
+      const next = vi.fn(), error = vi.fn();
+      http.get(API.AUTH.ME).subscribe({ next, error });
+      if (change.startsWith('replay-')) {
+        httpTesting.expectOne(API.AUTH.ME).flush({ errorCode: 'AUTH_TOKEN_INVALID' },
+          { status: 401, statusText: 'Unauthorized' });
+        httpTesting.expectOne(API.AUTH.REFRESH).flush({
+          status: 200, data: { access_token: 'rotated-access', refresh_token: 'rotated-refresh' },
+        });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      const old = httpTesting.expectOne(API.AUTH.ME);
+      if (change.endsWith('logout')) await dataService.removeAuthData();
+      else await dataService.setAuthData({ accessToken: 'other-access', refreshToken: 'other-refresh', tokenType: 'Bearer' });
+      const current = dataService.auth;
+      old.flush({ status: 200, data: { id: 'old-profile' } });
+      expect(next).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 'AUTH_SESSION_CHANGED' }));
+      expect(dataService.auth).toBe(current);
+      expect(navigateRoot).not.toHaveBeenCalled();
+      httpTesting.expectNone(API.AUTH.REFRESH);
+    });
+
+  it('isolates a reused HttpClient observable across sessions even if both token strings match', () => {
+    const context = new HttpContext();
+    const profile = http.get(API.AUTH.ME, { context });
+    const stale = vi.fn(), current = vi.fn();
+    profile.subscribe({ error: stale });
+    const old = httpTesting.expectOne(API.AUTH.ME);
+    dataService.auth = { ...dataService.auth! };
+    profile.subscribe({ next: current });
+    const fresh = httpTesting.expectOne(API.AUTH.ME);
+    old.flush({ errorCode: 'AUTH_TOKEN_INVALID' }, { status: 401, statusText: 'Unauthorized' });
+    fresh.flush({ status: 200, data: { id: 'current' } });
+    expect(stale).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ code: 'AUTH_SESSION_CHANGED' }));
+    expect(current).toHaveBeenCalledOnce();
+    expect([...context.keys()]).toEqual([]);
+    httpTesting.expectNone(API.AUTH.REFRESH);
+    expect(navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [502, 'AILY_INVALID_REFRESH_RESPONSE'], [502, 'AILY_UNAVAILABLE'], [504, 'AILY_TIMEOUT'],
+  ] as const)('keeps the rotated login after a later subscription encounters Rust %i %s', async (status, code) => {
+    const profile = http.get(API.AUTH.ME);
+    const unauthorized = { status: 401, statusText: 'Unauthorized' };
+    const first = firstValueFrom(profile);
+    httpTesting.expectOne(API.AUTH.ME).flush({ errorCode: 'AUTH_TOKEN_INVALID' }, unauthorized);
+    httpTesting.expectOne(API.AUTH.REFRESH).flush({
+      status: 200, data: { access_token: 'rotated-access', refresh_token: 'rotated-refresh' },
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    httpTesting.expectOne(API.AUTH.ME).flush({ status: 200, data: { id: 'current' } });
+    await first;
+
+    const error = vi.fn();
+    profile.subscribe({ error });
+    httpTesting.expectOne(API.AUTH.ME).flush({ errorCode: 'AUTH_TOKEN_INVALID' }, unauthorized);
+    const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+    expect(refresh.request.body).toEqual({ refresh_token: 'rotated-refresh' });
+    refresh.flush({ errorCode: code }, { status, statusText: 'Gateway failure' });
+    expect(error).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ httpStatus: status, code }));
+    expect(dataService.auth?.accessToken).toBe('rotated-access');
+    expect(dataService.isAuthCommitted).toBe(true);
+    httpTesting.expectNone(API.AUTH.ME);
+    expect(navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('accepts a pending profile response across a committed rotation in the same session', async () => {
+    const result = firstValueFrom(http.get(API.AUTH.ME));
+    const pending = httpTesting.expectOne(API.AUTH.ME);
+    expect(await dataService.replaceAuthData(dataService.auth!, {
+      accessToken: 'next-access', refreshToken: 'next-refresh', tokenType: 'Bearer',
+    })).toBe(true);
+    const profile = { status: 200, data: { id: 'same-account' } };
+    pending.flush(profile);
+    await expect(result).resolves.toEqual(profile);
+    httpTesting.expectNone(API.AUTH.REFRESH);
+  });
+
   it('never replays an old-session write against a newly signed-in account', async () => {
     let received: unknown;
     http.delete(API.ACCOUNT.ROOT).subscribe({
