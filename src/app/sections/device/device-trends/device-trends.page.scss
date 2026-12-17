@@ -4,6 +4,10 @@
 .source-summary, .source-note, .policy-note, .range-note, .bounded-note, .empty-state,
 .readonly-note, .window-pending, small { color: var(--blinker-text-secondary); font-size: 14px; line-height: 1.6; }
 .policy-card { display: grid; gap: 12px; }
+.sampling-help { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.sampling-help summary, .history-link { color: var(--ion-color-primary); cursor: pointer; padding-block: 10px; }
+.sampling-help p { margin: 4px 0 8px; }
+.history-link { justify-self: start; text-underline-offset: 3px; }
 .query-form { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
 .query-form h2 { flex-basis: 100%; }
 .query-form > label { display: flex; flex: 1 1 180px; flex-direction: column; min-width: 0; gap: 8px; }

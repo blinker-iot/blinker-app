@@ -207,8 +207,24 @@ describe('Online trends production template', () => {
     const f = await render({ fields: false, phase: 'unavailable', empty: true });
     expect(f.element.querySelector('.policy-note')!.textContent).toContain('已启用');
     expect(f.element.querySelector('.runtime-phase')!.textContent).toContain('暂未记录');
-    expect(f.element.querySelector('.policy-card .empty-state')!.textContent).toContain('只读数值实时能力');
+    expect(f.element.querySelector('.policy-card .empty-state')!.textContent).toContain('暂时没有可定时采样的数值');
+    expect(f.element.querySelector('.sampling-help')!.textContent).toContain('onSample()');
+    expect(f.element.querySelector('.history-link')?.getAttribute('href')).toContain('/device-manager/device_a/storage');
+    expect(f.element.querySelector('.enabled-control')).not.toBeNull();
+    expect(f.element.querySelector('fieldset')).toBeNull();
     expect(f.element.querySelectorAll('.chart-card')).toHaveLength(0); expect(f.element.querySelector('.history-row')).toBeNull();
+  });
+  it('offers history instead of unusable recording controls and distinguishes an absent manifest', async () => {
+    const f = await render({ fields: false, phase: 'disabled', empty: true });
+    f.page.state.update(s => ({ ...s, detail: { ...s.detail!, policy: null } }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.enabled-control, .save-recording-action')).toBeNull();
+    expect(f.element.querySelector('.history-link')).not.toBeNull();
+    f.page.state.update(s => ({ ...s, detail: { ...s.detail!, manifestFingerprint: null } }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.policy-card .empty-state')?.textContent).toContain('还没收到设备的功能列表');
+    expect(f.element.querySelector('.sampling-help')).toBeNull();
+    expect(f.history.save).not.toHaveBeenCalled();
   });
   it('uses real local input/buttons without moving the applied UTC range until queried', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 9, 20, 12));

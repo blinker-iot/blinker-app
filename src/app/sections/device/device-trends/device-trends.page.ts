@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
@@ -25,7 +25,7 @@ const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = 
 };
 @Component({
   selector: 'app-device-trends', templateUrl: './device-trends.page.html', styleUrls: ['./device-trends.page.scss'],
-  imports: [CommonModule, FormsModule, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
+  imports: [CommonModule, FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
 })
 export class DeviceTrendsPage implements OnDestroy {
   id = '';

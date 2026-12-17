@@ -12,15 +12,35 @@
       <h2>在线记录</h2>
       <p class="runtime-phase">{{ phaseLabel }}</p>
       <p class="policy-note">设置：{{ detail.policy?.enabled ? '已启用' : '未启用' }} · 每 60 秒 · 最多 4 项。最多保留 30 天、每设备 200,000 条；容量上限可能提前移除旧记录。</p>
+      @if (!detail.fields.length && canQuery) {
+        <p class="empty-state">
+          @if (!detail.manifestFingerprint) {
+            还没收到设备的功能列表。请确认设备已联网，再点「只读刷新」。
+          } @else {
+            这台设备暂时没有可定时采样的数值。可先查看状态历史，了解设备上报过哪些变化。
+          }
+        </p>
+        @if (canConfigure && detail.manifestFingerprint) {
+          <details class="sampling-help">
+            <summary>怎样开启趋势记录？</summary>
+            <p>固件需要提供支持实时采样的只读数值。使用新版设备库时，用 <code>blinker::realtime()</code> 声明属性，并用 <code>onSample()</code> 绑定采样函数。仅调用 <code>report()</code> 不会开启周期记录。</p>
+            <p>更新固件并重新联网后，点「只读刷新」，选择要记录的数值并保存。等设备上报后，点「回到最近窗口」查看新样本。</p>
+          </details>
+        }
+        <a class="history-link" [routerLink]="['/device-manager', id, 'storage']">查看状态历史</a>
+      }
       @if (canConfigure) {
+        @if (detail.fields.length || detail.policy?.enabled) {
         <label class="enabled-control"><input type="checkbox" [ngModel]="state().draftEnabled" (ngModelChange)="setEnabled($event)" [disabled]="state().busy || state().writeBlocked" /><span>启用在线记录</span></label>
-        @if (!detail.fields.length) { <p class="empty-state">当前没有可记录的只读数值实时能力；请先让设备获取并上报匹配的能力目录。</p> }
+        @if (detail.fields.length) {
         <fieldset [disabled]="state().busy || state().writeBlocked"><legend>选择数值功能（最多 4 项）</legend>
           @for (field of detail.fields; track field.key) {
             <label><input type="checkbox" [checked]="state().draftKeys.includes(field.key)" [disabled]="!state().draftKeys.includes(field.key) && state().draftKeys.length >= 4" (change)="selectField(field.key, $any($event.target).checked)" /><span>{{ fieldLabel(field) }}</span></label>
           }
         </fieldset>
+        }
         <button class="secondary-action save-recording-action" type="button" [disabled]="!canSave" (click)="save()">保存记录设置</button>
+        }
       } @else { <p class="readonly-note">仅设备所有者可以更改记录设置；分享用户可按当前权限查看。</p> }
     </section>
   }

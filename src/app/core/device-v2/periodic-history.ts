@@ -125,23 +125,31 @@ export function parsePeriodicHistoryPage(value: unknown, id: string, input: Peri
 export function periodicHistoryCurves(rows: PeriodicHistoryItem[]) {
   const groups = new Map<string, PeriodicHistoryItem[]>();
   for (const row of rows.slice(0, PERIODIC_HISTORY_VIEW_LIMIT)) {
-    const value = row.state.value;
-    if (typeof value !== 'number' || !Number.isFinite(value)) continue;
     const identity = JSON.stringify([row.key, row.type]);
     if (!groups.has(identity)) groups.set(identity, []);
     groups.get(identity)!.push(row);
   }
-  return [...groups.values()].map(values => {
+  return [...groups.values()].flatMap(values => {
     values.sort((a, b) => a.receivedAt - b.receivedAt || (BigInt(a.id) < BigInt(b.id) ? -1 : 1));
+    const numbers = values.map(row => row.state.value)
+      .filter((value): value is number => typeof value === 'number' && Number.isFinite(value));
+    if (!numbers.length) return [];
     const from = values[0].receivedAt, span = Math.max(1, values.at(-1)!.receivedAt - from);
-    const numbers = values.map(row => row.state.value as number), min = Math.min(...numbers), max = Math.max(...numbers);
+    const min = Math.min(...numbers), max = Math.max(...numbers);
     const scale = Math.max(1, Math.abs(min), Math.abs(max));
     const low = min / scale, height = max / scale - low;
     const paths: string[] = [], dots: { x: number; y: number }[] = [];
     let previous: PeriodicHistoryItem | undefined;
     for (const row of values) {
+      const value = row.state.value;
+      // Exact integers outside the JS safe range remain in the table. Treat
+      // them as gaps instead of drawing a false line across a possible peak.
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        previous = undefined;
+        continue;
+      }
       const x = 4 + (row.receivedAt - from) / span * 292;
-      const y = height === 0 ? 50 : 96 - ((row.state.value as number) / scale - low) / height * 92;
+      const y = height === 0 ? 50 : 96 - (value / scale - low) / height * 92;
       const continuous = previous && previous.segmentId === row.segmentId && previous.policyRevision === row.policyRevision
         && previous.manifestFingerprint === row.manifestFingerprint && previous.receivedAt < row.receivedAt
         && row.receivedAt - previous.receivedAt <= Math.max(180000, row.effectiveIntervalMs * 3);
