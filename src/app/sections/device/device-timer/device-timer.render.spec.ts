@@ -46,6 +46,22 @@ async function render(kind: 'list' | 'edit', timer: TimerService | ReturnType<ty
 describe('task pages production template rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
 
+  it.each(['list', 'edit'] as const)('offers a single manual BLE recovery action on a stale %s', async kind => {
+    const timer = timerState();
+    Object.assign(timer, { reconnectRequired: true, sourceText: '蓝牙连接已断开。上次查询的任务仅供查看。' });
+    Object.defineProperty(timer, 'canWrite', { get: () => false });
+    const f = await render(kind, timer);
+    const buttons = Array.from(f.element.querySelectorAll<HTMLElement>('ion-button'))
+      .filter(button => button.textContent?.trim() === '重新连接并查询');
+    expect(buttons).toHaveLength(1);
+    expect(f.element.textContent).toContain('蓝牙连接已断开');
+    if (kind === 'edit') expect(f.element.querySelector<HTMLFieldSetElement>('fieldset')?.disabled).toBe(true);
+    buttons[0].click(); await f.fixture.whenStable();
+    expect(timer.refresh).toHaveBeenCalledOnce();
+    expect(timer.retry).not.toHaveBeenCalled();
+    expect(timer.write).not.toHaveBeenCalled();
+  });
+
   it('shows confirmation and client durations directly while folding only timing explanations', async () => {
     const timer = timerState(); timer.ready = false; timer.busy = true;
     timer.notice = '设备已确认本次管理操作；不代表到期动作或物理输出已完成。';

@@ -37,6 +37,7 @@ function fixture() {
     getDevice: (target: string) => target === id ? device : undefined };
   const visibility = { active: new BehaviorSubject(true) };
   let connected = false;
+  const changes = new Subject<void>();
   const radio = {
     canManagePresenceCredential: async () => false,
     ensureReady: vi.fn(async () => { connected = true; }),
@@ -47,6 +48,7 @@ function fixture() {
     allowed: vi.fn(() => true), hasCredential: vi.fn(async () => true),
     open: vi.fn((target: string, signal: AbortSignal) => ui.openConnection(target, signal)),
     ready: vi.fn(() => connected),
+    changes: vi.fn(() => changes.asObservable()),
   };
   const manifests = { changes$: new Subject<{id: string; invalidated: boolean}>(), load: () => undefined,
     scope: () => grant, canDisplay: () => true };
@@ -64,7 +66,9 @@ function fixture() {
   };
   const timer = new TimerService(client as any, data as any, manifests as any, visibility as any, route);
   const page = new DeviceTimerPage(timer, { snapshot: { paramMap: { get: () => id } } } as any, {} as any, {} as any);
-  return { timer, page, data, device, radio, ui, route, client, manifests, visibility, connected: () => connected };
+  return { timer, page, data, device, radio, ui, route, client, manifests, visibility, changes,
+    dropNative: (notify = true) => { connected = false; if (notify) changes.next(); },
+    restoreNative: () => { connected = true; changes.next(); }, connected: () => connected };
 }
 
 async function saveInEditor(f: ReturnType<typeof fixture>) {
@@ -103,7 +107,7 @@ function deadlineRoute() {
   const api = new TypedBleTaskApi({ execute: cloud }, { request: issuer }, {
     captureAdminTaskPrivateContext: () => initial,
     prepareAdminTaskConnection: prepare,
-    captureAdminTaskPrivateLease: () => ({ ...initial, prepareTask, retireConnection: vi.fn() }),
+    captureAdminTaskPrivateLease: () => ({ ...initial, prepareTask, abandonUnused: vi.fn(), retireConnection: vi.fn() }),
   } as any, { contract: 'admin-ble-tasks/3', sealed: true,
     bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: id, authorityOperation: 1 }] },
     account, () => new Uint8Array(16).fill(++nonce), { request: bootstrap });
@@ -284,6 +288,194 @@ describe('Timer route BLE ownership', () => {
     f.timer.ngOnDestroy();
   });
 
+  it('makes a disconnected list read-only until one manual refresh reopens its own route', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      expect(f.timer.canWrite).toBe(true);
+      f.dropNative();
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.timer.sourceText).toContain('蓝牙连接已断开');
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.revision).toBe(3);
+      expect(f.timer.canRefresh).toBe(true);
+      expect(await f.timer.write({ operation: 'remove', taskId: 7, expectedRevision: 3 })).toBe(false);
+      // A connection created by another view does not revalidate this table.
+      f.restoreNative();
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+      expect(f.route.open).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+      expect(f.route.hasCredential).toHaveBeenCalledTimes(2);
+      expect(f.client.snapshot).toHaveBeenCalledTimes(2);
+      expect(f.timer.canWrite).toBe(true);
+      expect(f.timer.sourceText).not.toContain('已断开');
+      expect(f.client.submit).not.toHaveBeenCalled();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+    expect(f.changes.observed).toBe(false);
+  });
+
+  it.each(['absent', 'retired'])('checks for a silent %s private context on the first manual read', async loss => {
+    const f = fixture();
+    try {
+      await f.timer.open(id, 'create');
+      if (loss === 'absent') f.dropNative(false);
+      else f.route.ready.mockImplementationOnce(() => { throw Error('TASK_CONNECTION_CHANGED'); });
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.canCreate).toBe(true);
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+      expect(f.client.creationSnapshot).toHaveBeenCalledTimes(2);
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('blocks an editor submission on a silent disconnect and keeps its draft on the same grant', async () => {
+    const f = fixture();
+    const editor = new TimingEditPage(f.timer, {
+      snapshot: { paramMap: { get: (key: string) => key === 'id' ? id : 'new' } },
+    } as any, {} as any, {} as any);
+    try {
+      await editor.ionViewWillEnter();
+      editor.seconds = 43;
+      f.dropNative(false);
+      await editor.save();
+      expect(f.client.submit).not.toHaveBeenCalled();
+      expect(f.timer.sourceText).toContain('蓝牙连接已断开');
+      expect(f.route.open).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(editor.seconds).toBe(43);
+      expect(editor.canSave).toBe(true);
+      expect(f.client.creationSnapshot).toHaveBeenCalledTimes(2);
+      expect(f.client.submit).not.toHaveBeenCalled();
+      f.manifests.changes$.next({ id, invalidated: true });
+      const replacement = {};
+      f.manifests.scope = () => replacement;
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(editor.formLoaded).toBe(false);
+      await editor.save();
+      expect(f.client.submit).not.toHaveBeenCalled();
+      editor.loadForm();
+      expect(editor.seconds).toBe(1800);
+      expect(editor.canSave).toBe(true);
+    } finally { editor.ngOnDestroy(); f.timer.ngOnDestroy(); }
+  });
+
+  it('does not let a silent ownership change turn a reconnection click into a grant transfer', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      f.dropNative();
+      const replacement = {};
+      f.manifests.scope = () => replacement;
+      await f.timer.refresh();
+      expect(f.route.open).toHaveBeenCalledOnce();
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.error).toContain('授权');
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('does not retire an in-progress authenticated renewal or react after the view leaves', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      const read = f.client.snapshot.getMockImplementation()!;
+      f.client.snapshot.mockImplementationOnce(async () => {
+        f.dropNative();
+        await Promise.resolve();
+        f.restoreNative();
+        return read();
+      });
+      await f.timer.refresh();
+      expect(f.timer.canWrite).toBe(true);
+      expect(f.route.open).toHaveBeenCalledOnce();
+      expect(f.timer.error).toBe('');
+      f.timer.close();
+      expect(f.changes.observed).toBe(false);
+      f.dropNative();
+      await f.timer.refresh();
+      expect(f.route.open).toHaveBeenCalledOnce();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('keeps a disconnect latched through a local stop-tracking write', async () => {
+    const f = fixture(), started = deferred(), done = deferred();
+    const journal = { held: true, pending: { operation: 'remove', requestId: 'held' },
+      carrierRecord: { format: 'task-carrier/3' } };
+    const forgetPending = vi.fn(async () => { started.resolve(); await done.promise; });
+    Object.assign(f.client, { forgetPending });
+    f.client.inspect.mockResolvedValue(journal);
+    try {
+      await f.timer.open(id);
+      const work = f.timer.forget(f.timer.journal);
+      await started.promise;
+      f.dropNative();
+      f.restoreNative();
+      done.resolve();
+      await work;
+      expect(f.timer.journal).toEqual({ held: false });
+      expect(f.timer.reconnectRequired).toBe(true);
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.timer.canRefresh).toBe(true);
+      expect(f.client.submit).not.toHaveBeenCalled();
+      expect(f.client.retry).not.toHaveBeenCalled();
+      f.client.inspect.mockResolvedValue({ held: false });
+      await f.timer.refresh();
+      expect(f.timer.canWrite).toBe(true);
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+      expect(forgetPending).toHaveBeenCalledOnce();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('rejects a table if the private link was lost and replaced during final inspection', async () => {
+    const f = fixture();
+    try {
+      f.client.inspect.mockResolvedValueOnce({ held: false }).mockImplementationOnce(async () => {
+        f.dropNative();
+        f.restoreNative();
+        return { held: false };
+      });
+      await f.timer.open(id);
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.reconnectRequired).toBe(true);
+      expect(f.route.open).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('never repeats an unconfirmed write when its link goes away before a manual read', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      const journal = { held: true, pending: { operation: 'remove', requestId: 'original' },
+        carrierRecord: { format: 'task-carrier/3' } };
+      f.client.submit.mockImplementationOnce(async () => {
+        f.dropNative();
+        throw Error('TASK_OUTCOME_UNKNOWN');
+      });
+      f.client.inspect.mockResolvedValue(journal);
+      expect(await f.timer.write({ operation: 'remove', taskId: 7, expectedRevision: 3 })).toBe(false);
+      expect(f.timer.error).toContain('查询不会重新下发');
+      expect(f.timer.pending).toEqual(journal.pending);
+      expect(f.route.open).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(f.client.snapshot).toHaveBeenCalledTimes(2);
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.journal).toEqual(journal);
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it('retires only the Timer owner when another page still holds the same link', async () => {
     const f = fixture();
     const panel = f.ui.openConnection(id);
@@ -416,6 +608,42 @@ describe('Timer route BLE ownership', () => {
     f.timer.ngOnDestroy();
   });
 
+  it.each(['new grant', 'revocation'])('does not automatically reopen a hidden route after %s', async kind => {
+    const f = fixture(), replacement = {};
+    try {
+      await f.timer.open(id);
+      f.visibility.active.next(false);
+      if (kind === 'new grant') f.manifests.scope = () => replacement;
+      else f.manifests.canDisplay = () => false;
+      f.visibility.active.next(true);
+      await Promise.resolve();
+      expect(f.client.inspect).toHaveBeenCalledTimes(2);
+      expect(f.route.open).toHaveBeenCalledOnce();
+      expect(f.timer.error).toContain('授权');
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('stays disconnected across a background cycle and waits for the user to read', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      f.dropNative();
+      f.visibility.active.next(false);
+      f.visibility.active.next(true);
+      await Promise.resolve();
+      expect(f.client.inspect).toHaveBeenCalledTimes(2);
+      expect(f.timer.canRefresh).toBe(true);
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.canWrite).toBe(false);
+      await f.timer.refresh();
+      expect(f.client.snapshot).toHaveBeenCalledTimes(2);
+      expect(f.timer.ready).toBe(true);
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it('drops a ready scope in the background and never reopens it for a replacement login', async () => {
     const f = fixture();
     await f.timer.open(id);
@@ -456,6 +684,42 @@ describe('Timer route BLE ownership', () => {
       expect(f.timer.notice).toBe('');
       expect(f.client.submit).toHaveBeenCalledOnce();
       expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('keeps a failed reconnect after an editor confirmation in the readback lane', async () => {
+    const f = fixture();
+    try {
+      await saveInEditor(f);
+      f.route.ready.mockReturnValueOnce(false);
+      await f.timer.open(id);
+      expect(f.timer.error).toContain('回读失败');
+      expect(f.timer.readbackCode).toBe('TASK_BLE_CAPABILITY_REQUIRED');
+      expect(f.timer.notice).toBe('');
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('does not publish a live table after the link drops during the final journal read', async () => {
+    const f = fixture();
+    try {
+      f.client.inspect.mockResolvedValueOnce({ held: false }).mockImplementationOnce(async () => {
+        f.dropNative();
+        return { held: false };
+      });
+      await f.timer.open(id);
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.error).toContain('连接');
+      expect(f.route.open).toHaveBeenCalledOnce();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.route.open).toHaveBeenCalledTimes(2);
+      expect(f.client.submit).not.toHaveBeenCalled();
     } finally { f.timer.ngOnDestroy(); }
   });
 

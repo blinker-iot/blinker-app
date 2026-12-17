@@ -1,5 +1,6 @@
 import { inject, InjectionToken, Injector } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
+import { merge, type Observable } from 'rxjs';
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../../../environments/environment';
 import type { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
@@ -12,6 +13,7 @@ export interface TimerBleRoute {
   hasCredential(id: string): Promise<boolean>;
   open(id: string, signal: AbortSignal): DeviceUiConnection;
   ready(id: string): boolean;
+  changes(id: string): Observable<unknown>;
 }
 
 // Only the two routed Timer views may acquire an ordinary Direct owner.
@@ -31,6 +33,10 @@ export const timerBleRouteProvider = {
       hasCredential: id => injector.get(DeviceV2BleService).hasActiveCredential(id),
       open: (id, signal) => injector.get(DeviceUiPort).openConnection(id, signal),
       ready: id => !!injector.get(DeviceV2BleService).captureAdminTaskPrivateContext(id),
+      changes: id => {
+        const ble = injector.get(DeviceV2BleService);
+        return merge(ble.watchConnection(id), ble.watchCredentialChanges(id));
+      },
     };
   },
 };
