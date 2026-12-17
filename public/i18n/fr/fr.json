@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "Gestion des appareils",
+    "LEGACY_IMPORT": "Importer les anciens appareils",
     "CONNECTION_AND_SERVICES": "Connexions et services",
     "TITLE": "Profil",
     "USER_AVATAR": "Avatar utilisateur",

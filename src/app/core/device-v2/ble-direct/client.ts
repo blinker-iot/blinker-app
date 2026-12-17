@@ -6,6 +6,7 @@ import {
   DeviceV2Manifest,
 } from '../../protocol/device-v2';
 import { BleEnrollmentApi } from './api';
+import { LegacySource } from '../../model/legacy-import.model';
 import { GatewayHttpError } from '../../model/response.model';
 import {
   BleControllerCredential,
@@ -71,6 +72,8 @@ import {
 const INITIAL_HANDSHAKE_WRITE_TIMEOUT_MS = 45_000;
 
 export interface BleDirectEnrollmentOptions {
+  legacySource?: LegacySource;
+  replacePendingLogicalDeviceId?: string;
   displayName: string;
   psk?: Uint8Array;
 }
@@ -542,6 +545,7 @@ export class BleDirectClient {
     let controllerSecret: Uint8Array | undefined;
     let presenceKey: Uint8Array | undefined;
     let directSession: BleDirectSession | undefined;
+    let previousEnrollment: BleControllerCredential | undefined;
     try {
       await this.link.connect(target);
       noise = await NoiseNnInitiator.create(
@@ -559,7 +563,13 @@ export class BleDirectClient {
         || hello.securityProfile !== 1) {
         throw new Error('BLE_DIRECT_SETUP_CONTEXT_MISMATCH');
       }
-      await this.cancelPending(hello.deviceInstanceId, hello.accessEpoch);
+      if (options.replacePendingLogicalDeviceId && options.legacySource) {
+        previousEnrollment = await this.prepareReplacement(
+          options.replacePendingLogicalDeviceId, options.legacySource, hello.deviceInstanceId, hello.accessEpoch,
+        );
+      } else {
+        await this.cancelPending(hello.deviceInstanceId, hello.accessEpoch, options.legacySource);
+      }
 
       const controllerId = this.crypto.random(16);
       controllerSecret = this.crypto.random(32);
@@ -569,6 +579,7 @@ export class BleDirectClient {
       const adminFingerprint = await this.crypto.adminFingerprint(controllerId, controllerSecret);
       const transcriptHash = noise.transcriptHash();
       const intent = await this.api.issue({
+        ...(options.legacySource ? { legacySource: options.legacySource } : {}),
         requestId: intentId,
         displayName,
         deviceInstanceId: hello.deviceInstanceId,
@@ -599,7 +610,8 @@ export class BleDirectClient {
       const expectedReceipt = await this.expectedReceipt(
         grant, controllerSecret, secretDigest,
       );
-      let credential: BleControllerCredential = {
+      const credential: BleControllerCredential = {
+        ...(options.legacySource ? { legacySource: options.legacySource, previousEnrollment } : {}),
         state: 'pending',
         logicalDeviceId: intent.logicalDeviceId,
         deviceInstanceId: hello.deviceInstanceId,
@@ -651,12 +663,7 @@ export class BleDirectClient {
       );
       await this.link.connect(directTarget);
       directSession = await this.authenticate(intent.logicalDeviceId, credential);
-      await this.commit(credential);
-      credential = {
-        ...credential,
-        state: 'active',
-      };
-      await this.store.save(credential);
+      await this.confirmEnrollment(credential);
       await directSession.synchronize();
       controllerSecret.fill(0);
       controllerSecret = undefined;
@@ -674,6 +681,7 @@ export class BleDirectClient {
       else await this.link.disconnect().catch(() => undefined);
       throw error;
     } finally {
+      if (previousEnrollment) clearBleControllerCredentialSecrets(previousEnrollment);
       try { this.link.finishBootstrap?.(); } catch { /* Optional carrier hint. */ }
     }
   }
@@ -726,16 +734,14 @@ export class BleDirectClient {
     logicalDeviceId: string,
     target: BleDirectTarget,
   ): Promise<BleDirectEnrollmentResult> {
-    let credential = await this.requireCredential(logicalDeviceId);
+    const credential = await this.requireCredential(logicalDeviceId);
     let session: BleDirectSession | undefined;
     try {
       if (target.profile.mode !== BleApplicationMode.Direct) {
         throw new Error('BLE_DIRECT_RECOVERY_REQUIRES_INSTALLED_DEVICE');
       }
       session = await this.connectWithCredential(credential, target);
-      await this.commit(credential);
-      credential = { ...credential, state: 'active' };
-      await this.store.save(credential);
+      await this.confirmEnrollment(credential);
       await session.synchronize();
       return {
         logicalDeviceId,
@@ -1025,13 +1031,80 @@ export class BleDirectClient {
     }
   }
 
-  private async cancelPending(deviceInstanceId: Uint8Array, setupEpoch: number): Promise<void> {
+  private async confirmEnrollment(credential: BleControllerCredential): Promise<void> {
+    // A matching receipt plus successful Direct authentication allows the exact
+    // same commit to be replayed without touching the hardware a second time.
+    if (credential.legacySource && !credential.method2Confirmed) {
+      await this.store.save({ ...credential, method2Confirmed: true });
+    }
+    await this.commit(credential);
+    for (let previous = credential.previousEnrollment; previous; previous = previous.previousEnrollment) {
+      if (previous.logicalDeviceId !== credential.logicalDeviceId) await this.store.remove(previous.logicalDeviceId);
+    }
+    await this.store.save({ ...credential, state: 'active', previousEnrollment: undefined });
+  }
+
+  async replayPendingCommit(id: string, source: LegacySource): Promise<boolean> {
+    const credential = await this.requireCredential(id);
+    try {
+      if (credential.legacySource?.sourceId !== source.sourceId
+        || credential.legacySource.sourceCollection !== source.sourceCollection) throw Error('BLE_DIRECT_REPLACEMENT_CONTEXT_MISMATCH');
+      if (credential.state === 'active') return true;
+      if (!credential.method2Confirmed) return false;
+      await this.confirmEnrollment(credential);
+      return true;
+    } finally {
+      clearBleControllerCredentialSecrets(credential);
+    }
+  }
+
+  private async prepareReplacement(
+    id: string, source: LegacySource, deviceInstanceId: Uint8Array, accessEpoch: number,
+  ): Promise<BleControllerCredential> {
+    const credential = await this.requireCredential(id);
+    try {
+      if (credential.state !== 'pending' || !sameBytes(credential.deviceInstanceId, deviceInstanceId)
+        || credential.legacySource?.sourceId !== source.sourceId
+        || credential.legacySource.sourceCollection !== source.sourceCollection
+        || accessEpoch < credential.accessEpoch || (credential.method2Confirmed && accessEpoch === credential.accessEpoch)) {
+        throw Error('BLE_DIRECT_REPLACEMENT_CONTEXT_MISMATCH');
+      }
+      try {
+        if (credential.method2Confirmed) {
+          await this.confirmEnrollment(credential);
+          throw Error('BLE_DIRECT_REPLACEMENT_ALREADY_REGISTERED');
+        }
+        await this.cancelGrant(credential);
+      } catch (error) {
+        if (!(error instanceof GatewayHttpError)
+          || !(credential.method2Confirmed && ['DEVICE_V2_BLE_ENROLLMENT_EXPIRED', 'DEVICE_V2_BLE_ENROLLMENT_CANCELLED'].includes(error.code)
+            || (error.httpStatus === 410 && error.code === 'DEVICE_V2_BLE_ENROLLMENT_DEVICE_RETIRED'
+              && accessEpoch > credential.accessEpoch))) throw error;
+      }
+      return credential;
+    } catch (error) {
+      clearBleControllerCredentialSecrets(credential);
+      throw error;
+    }
+  }
+
+  private async cancelGrant(credential: BleControllerCredential): Promise<void> {
+    const result = await this.api.cancel(credential.intentId);
+    if (!sameBytes(result.intentId, credential.intentId)
+      || result.logicalDeviceId !== credential.logicalDeviceId
+      || !sameBytes(result.deviceInstanceId, credential.deviceInstanceId)
+      || result.accessEpoch !== credential.accessEpoch
+      || !sameBytes(result.controllerId, credential.controllerId)
+      || !['cancelled', 'expired'].includes(result.state)) throw Error('BLE_DIRECT_CANCEL_CONTEXT_MISMATCH');
+  }
+
+  private async cancelPending(deviceInstanceId: Uint8Array, setupEpoch: number, source?: LegacySource): Promise<void> {
     const credential = await this.store.findPending(deviceInstanceId);
     if (!credential) return;
     try {
-      let result;
+      if (source || credential.legacySource) throw Error('BLE_DIRECT_ENROLLMENT_PENDING');
       try {
-        result = await this.api.cancel(credential.intentId);
+        await this.cancelGrant(credential);
       } catch (error) {
         // Only an explicit server retirement plus a new Provisioning epoch can
         // discard this old pending checkpoint. A commit/network failure cannot.
@@ -1040,13 +1113,6 @@ export class BleDirectClient {
           || setupEpoch === credential.accessEpoch) throw error;
         await this.store.remove(credential.logicalDeviceId);
         return;
-      }
-      if (!sameBytes(result.intentId, credential.intentId)
-        || result.logicalDeviceId !== credential.logicalDeviceId
-        || !sameBytes(result.deviceInstanceId, credential.deviceInstanceId)
-        || result.accessEpoch !== credential.accessEpoch
-        || !sameBytes(result.controllerId, credential.controllerId)) {
-        throw new Error('BLE_DIRECT_CANCEL_CONTEXT_MISMATCH');
       }
       await this.store.remove(credential.logicalDeviceId);
     } finally {

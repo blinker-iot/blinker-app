@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "裝置管理",
+    "LEGACY_IMPORT": "原點燈設備遷入",
     "CONNECTION_AND_SERVICES": "連線與服務",
     "TITLE": "用戶中心",
     "USER_AVATAR": "用戶頭像",

@@ -4,21 +4,61 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { BleDeviceGuidePage } from './ble-device.page';
 
 describe('BleDeviceGuidePage', () => {
-  function recoveryFixture() {
+  function recoveryFixture(source?: { sourceCollection: string; sourceId: string }) {
+    const queryParamMap = { get: (key: 'sourceId' | 'sourceCollection') => source?.[key] ?? null };
+    const imports = { enrollmentSource: vi.fn() };
     const changes = new Subject<void>();
     const data = { auth: { accessToken: 'fixture' }, sessionEpoch: 1, authDataChanged: changes };
-    const ble = { pendingEnrollmentLogicalDeviceIds: vi.fn().mockResolvedValue(['ble_pending']),
+    const ble = { replayPendingCommit: vi.fn(), pendingEnrollmentLogicalDeviceIds: vi.fn().mockResolvedValue(['ble_pending']),
       accessRegistrationSources: vi.fn().mockResolvedValue([]), accessRegistrationCheckpoints: vi.fn().mockResolvedValue([]),
       resume: vi.fn(), enroll: vi.fn(), discoverProvisioningDevices: vi.fn() };
     const nav = { navigateRoot: vi.fn().mockResolvedValue(true) };
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const page = new BleDeviceGuidePage(ble as any, data as any, users as any, nav as any,
       { instant: (key: string) => key } as any, { markForCheck: () => {} } as any,
-      { active: new BehaviorSubject(true) } as any);
+      { active: new BehaviorSubject(true) } as any, { snapshot: { queryParamMap } } as any, imports as any);
     const session = { close: vi.fn().mockResolvedValue(undefined),
       store: { snapshot: () => ({ manifest: { fields: [{ key: 'power' }] } }) } };
-    return { page, ble, data, changes, nav, session, users };
+    return { page, ble, data, changes, nav, session, users, imports };
   }
+
+  it('recovers only the selected source and finishes confirmed registrations without a new scan', async () => {
+    const source = { sourceCollection: 'devices', sourceId: 'c'.repeat(24) };
+    const f = recoveryFixture(source);
+    f.imports.enrollmentSource.mockResolvedValue({ ...source, snapshot: { displayName: 'Lamp' } });
+    f.page.ionViewWillEnter();
+    await vi.waitFor(() => expect(f.page.busy).toBe(false));
+    expect(f.ble.pendingEnrollmentLogicalDeviceIds).toHaveBeenCalledWith(source);
+    expect(f.ble.accessRegistrationSources).not.toHaveBeenCalled();
+    await f.page.startDiscovery();
+    expect(f.ble.discoverProvisioningDevices).not.toHaveBeenCalled();
+    f.ble.replayPendingCommit.mockResolvedValue(true);
+    await f.page.resumeEnrollment('ble_pending');
+    expect(f.ble.replayPendingCommit).toHaveBeenCalledWith('ble_pending', source);
+    expect(f.page.phase).toBe('ready');
+    expect(f.ble.resume).not.toHaveBeenCalled();
+  });
+
+  it('limits an already linked disabled device to the matching confirmed receipt without allowing replacement', async () => {
+    const source = { sourceCollection: 'devices', sourceId: 'd'.repeat(24) };
+    const f = recoveryFixture(source);
+    f.imports.enrollmentSource.mockResolvedValue({ ...source, logicalDeviceId: 'ble_pending',
+      snapshot: { displayName: 'Lamp', disabled: true } });
+    f.ble.pendingEnrollmentLogicalDeviceIds.mockResolvedValue(['ble_other', 'ble_pending']);
+    f.page.ionViewWillEnter();
+    await vi.waitFor(() => expect(f.page.pendingEnrollments).toEqual(['ble_pending']));
+    await f.page.startDiscovery();
+    await f.page.startDiscovery('ble_pending');
+    expect(f.ble.discoverProvisioningDevices).not.toHaveBeenCalled();
+    f.ble.replayPendingCommit.mockResolvedValue(false);
+    await f.page.resumeEnrollment('ble_pending');
+    expect(f.ble.resume).not.toHaveBeenCalled();
+    expect(f.page.phase).toBe('failed');
+    f.ble.replayPendingCommit.mockResolvedValue(true);
+    await f.page.resumeEnrollment('ble_pending');
+    expect(f.page.phase).toBe('ready');
+    expect(f.ble.enroll).not.toHaveBeenCalled();
+  });
 
   it('lists pending checkpoints without scanning/connecting; an explicit choice resumes the original identity', async () => {
     const f = recoveryFixture();
@@ -109,6 +149,7 @@ describe('BleDeviceGuidePage', () => {
       {} as any, nav as any, { instant: (key: string) => key } as any,
       { markForCheck: () => undefined } as any,
       { active: new BehaviorSubject(true) } as any,
+      { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any,
     );
     page.phase = 'selecting';
     await page.selectCandidate({} as any);
@@ -135,6 +176,7 @@ describe('BleDeviceGuidePage', () => {
       { instant: (key: string) => key } as any,
       { markForCheck: () => undefined } as any,
       { active: new BehaviorSubject(true) } as any,
+      { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any,
     );
     page.logicalDeviceId = logicalDeviceId;
     (page as any).session = { close };
@@ -167,6 +209,7 @@ describe('BleDeviceGuidePage', () => {
       { instant: (key: string) => key } as any,
       { markForCheck: () => undefined } as any,
       { active: new BehaviorSubject(true) } as any,
+      { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any,
     );
 
     await page.startDiscovery();
@@ -197,6 +240,7 @@ describe('BleDeviceGuidePage', () => {
       { instant: (key: string) => key } as any,
       { markForCheck: () => undefined } as any,
       { active: new BehaviorSubject(true) } as any,
+      { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any,
     );
     page.logicalDeviceId = 'ble_account_a';
     page.phase = 'ready';

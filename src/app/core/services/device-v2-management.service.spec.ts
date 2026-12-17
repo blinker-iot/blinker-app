@@ -10,6 +10,16 @@ import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.
 import { DataService } from './data.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 
+it('adds just the validated import identity to the usual cloud creation request', async () => {
+  const post = vi.fn(() => of({ status: 201, body: { status: 201, data: { device: {} } } }));
+  const client = new DeviceV2ManagementService({ post } as any);
+  const source = { sourceCollection: 'diy_devices' as const, sourceId: 'c'.repeat(24) };
+  const record = { ...source, snapshot: { displayName: 'Lamp' } };
+  await client.createDeviceKeyV2('Lamp', 'request-1', 'diy', record);
+  expect(post).toHaveBeenCalledWith(API.DEVICE_V2.CREATE, { name: 'Lamp', deviceType: 'diy', legacySource: source },
+    { headers: { 'Idempotency-Key': 'request-1' }, observe: 'response' });
+});
+
 describe('Device V2 display metadata CAS', () => {
   const value = { logicalDeviceId: 'device_a', revision: 2, name: '客厅灯',
     capabilities: [{ key: 'power', kind: 0, type: 0, displayName: '电源开关' }] };

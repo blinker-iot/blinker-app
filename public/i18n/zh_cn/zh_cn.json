@@ -362,6 +362,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "设备管理",
+    "LEGACY_IMPORT": "原点灯设备迁入",
     "CONNECTION_AND_SERVICES": "连接与服务",
     "TITLE": "用户中心",
     "USER_AVATAR": "用户头像",

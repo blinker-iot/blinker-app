@@ -64,6 +64,9 @@
       <button type="button" (click)="retryInventory()" [disabled]="retrying">重新加载</button>
     </div>
     }
+    @if (showImports) {
+    <app-legacy-import-cards></app-legacy-import-cards>
+    }
     @if (deviceNum > 0) {
     <div class="device-zone">
       <deviceblock-zone

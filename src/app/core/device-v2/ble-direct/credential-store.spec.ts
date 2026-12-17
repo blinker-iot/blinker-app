@@ -44,6 +44,22 @@ describe('BLE controller credential storage', () => {
     intentId: new Uint8Array(16).fill(7), commitId: new Uint8Array(16).fill(8), receipt: new Uint8Array(16).fill(9),
   });
 
+  it('keeps pending migrations isolated and resumes only the latest replacement for that source', async () => {
+    const store = new CapacitorBleControllerCredentialStore(() => accountA);
+    const source = { sourceCollection: 'devices' as const, sourceId: 'f'.repeat(24) };
+    const original = { ...enrollment(), legacySource: source, method2Confirmed: true };
+    const replacement = { ...enrollment(), logicalDeviceId: 'ble_AgICAgICAgICAgICAgICAg',
+      legacySource: source, previousEnrollment: original };
+    await store.save(original);
+    await store.save(replacement);
+    await expect(store.listPending()).resolves.toEqual([]);
+    await expect(store.listPending({ ...source, sourceCollection: 'diy_devices' })).resolves.toEqual([]);
+    await expect(store.listPending(source)).resolves.toEqual([replacement.logicalDeviceId]);
+    await expect(new CapacitorBleControllerCredentialStore(() => accountB).listPending(source)).resolves.toEqual([]);
+    const restored = await store.load(replacement.logicalDeviceId);
+    expect(restored?.previousEnrollment).toEqual(original);
+  });
+
   it('rekey CAS changes only the confirmed Cloud metadata and preserves the original Admin', async () => {
     const store = new CapacitorBleControllerCredentialStore(() => accountA);
     const value = { ...wifiPending(), state: 'active' as const };

@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "Управление устройствами",
+    "LEGACY_IMPORT": "Импорт старых устройств",
     "CONNECTION_AND_SERVICES": "Подключения и сервисы",
     "TITLE": "Профиль",
     "USER_AVATAR": "Аватар пользователя",

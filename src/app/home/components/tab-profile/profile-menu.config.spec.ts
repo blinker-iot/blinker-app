@@ -21,7 +21,8 @@ describe('profile automation entry', () => {
     const groups = createProfileMenuGroups(stats, (key, params) => `${key}:${JSON.stringify(params)}`);
     expect(groups.map(group => group.id)).toEqual(['devices', 'connections', 'support']);
     expect(groups[0].title).toBe('PROFILE.DEVICE_MANAGEMENT:undefined');
-    expect(groups[0].items.map(item => item.id)).toEqual(['room', 'automation', 'sharing']);
+    expect(groups[0].items.map(item => item.id)).toEqual(['room', 'automation', 'sharing', 'legacy-import']);
+    expect(groups[0].items[3].route).toBe('/legacy-device-migration');
     expect(groups[0].items[0].value).toContain('"count":0');
     expect(groups[1].title).toBe('PROFILE.CONNECTION_AND_SERVICES:undefined');
     expect(groups[1].items.map(item => item.route)).toEqual(['/self-hosted-server', '/third-party-services']);

@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "기기 관리",
+    "LEGACY_IMPORT": "이전 기기 가져오기",
     "CONNECTION_AND_SERVICES": "연결 및 서비스",
     "TITLE": "프로필",
     "USER_AVATAR": "사용자 아바타",

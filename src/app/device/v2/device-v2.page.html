@@ -56,6 +56,13 @@
       </section>
     }
 
+    @if (legacyRecord && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
+      <section class="notice">
+        <span>{{ hasLegacyLayout(legacyRecord) ? '旧布局已保留，尚未自动应用' : '已关联旧设备资料' }}</span>
+        <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
+      </section>
+    }
+
     @if (layoutStale && !customMode) {
       <section class="notice">
         <span>{{ layoutStaleText }}</span>

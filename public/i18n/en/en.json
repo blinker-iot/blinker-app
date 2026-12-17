@@ -362,6 +362,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "Device management",
+    "LEGACY_IMPORT": "Import legacy devices",
     "CONNECTION_AND_SERVICES": "Connections and services",
     "TITLE": "Profile",
     "USER_AVATAR": "User avatar",

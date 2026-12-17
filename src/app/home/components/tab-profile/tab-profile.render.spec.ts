@@ -46,7 +46,7 @@ describe('profile entitlement production template', () => {
       ACCOUNT_REFRESH_FAILED: '更新未完成，当前显示上次获取的数据。', PLAN_LABEL: '当前套餐', PLAN_UNKNOWN: '套餐待查询',
       DEVICE_QUOTA_LABEL: '设备额度', DEVICE_QUOTA_COUNT: '{{used}} / {{limit}} 台',
       DEVICE_QUOTA_UNKNOWN: '待查询', DEVICE_QUOTA_UNLIMITED_COUNT: '已用 {{used}} 台 · 不限量',
-      DEVICE_MANAGEMENT: '设备管理', CONNECTION_AND_SERVICES: '连接与服务',
+      DEVICE_MANAGEMENT: '设备管理', LEGACY_IMPORT: '原点灯设备迁入', CONNECTION_AND_SERVICES: '连接与服务',
       FEEDBACK: '反馈', ABOUT_US: '关于我们', LOGOUT: '退出登录', SETTINGS: '设置', VERSION: '版本 {{version}}',
     } });
     translate.use('zh-profile-test');
@@ -114,7 +114,11 @@ describe('profile entitlement production template', () => {
     expect(h.element.querySelector('[aria-labelledby="profile-group-devices"]')?.textContent).toContain('设备管理');
     expect(h.element.querySelector('[aria-labelledby="profile-group-connections"]')?.textContent).toContain('连接与服务');
     expect(h.element.querySelectorAll('.menu-list--settings')).toHaveLength(3);
-    expect(h.element.querySelectorAll('.menu-row')).toHaveLength(6);
+    expect(h.element.querySelectorAll('.menu-row')).toHaveLength(7);
+    const migration = h.element.querySelector<HTMLButtonElement>('.menu-row:has(.fa-file-import)')!;
+    expect(migration.textContent).toContain('原点灯设备迁入');
+    migration.click();
+    expect(h.navigation.navigateForward).toHaveBeenCalledWith('/legacy-device-migration');
   });
 
   it('groups feedback and about with the installed version and keeps logout separate', async () => {

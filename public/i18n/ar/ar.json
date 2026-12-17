@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "إدارة الأجهزة",
+    "LEGACY_IMPORT": "استيراد الأجهزة القديمة",
     "CONNECTION_AND_SERVICES": "الاتصال والخدمات",
     "TITLE": "الملف الشخصي",
     "USER_AVATAR": "صورة المستخدم",

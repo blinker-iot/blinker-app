@@ -48,6 +48,7 @@ export const API = {
     DELETION_CODE: API_V1_URL + '/account/deletion-code',
     CONNECTION: API_V2_URL + '/account/connection',
     REGIONS: API_V2_URL + '/account/regions',
+    LEGACY_IMPORTS: API_V2_URL + '/account/legacy-imports',
     SELF_HOSTED_SERVER: API_V2_URL + '/account/self-hosted-server',
     SELF_HOSTED_MIGRATION: API_V2_URL + '/account/self-hosted-server/migration',
   },
@@ -190,6 +191,9 @@ export function isGatewayUrl(url: string): boolean {
     || url.startsWith(API_V1_URL + '/account/')
     || url === API_V2_URL + '/account/connection'
     || url === API.ACCOUNT.REGIONS
+    || url === API.ACCOUNT.LEGACY_IMPORTS
+    || (url.startsWith(API.ACCOUNT.LEGACY_IMPORTS + '/')
+      && /^\/(?:preview|sync|(?:devices|diy_devices)\/[0-9a-f]{24})$/.test(url.slice(API.ACCOUNT.LEGACY_IMPORTS.length)))
     || url === API.ACCOUNT.SELF_HOSTED_SERVER
     || url === API.ACCOUNT.SELF_HOSTED_MIGRATION
     || url === API.ACCOUNT.SELF_HOSTED_MIGRATION + '/preview'

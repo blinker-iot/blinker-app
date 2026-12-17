@@ -4,6 +4,9 @@ import {
   Component,
   OnDestroy,
 } from '@angular/core';
+import { ActivatedRoute } from '@angular/router';
+import { LegacySource, legacySource } from '../../../core/model/legacy-import.model';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
 
 import { Clipboard } from '@capacitor/clipboard';
@@ -83,6 +86,8 @@ void loop() {
   createBlockedTitleKey = 'DEVICE_GUIDE.KEY_CREATE_BLOCKED_TITLE';
   phase: KeyDevicePhase = 'idle';
 
+  private sourceLoading = false;
+  private source?: LegacySource;
   private idempotencyKey = '';
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
@@ -97,7 +102,9 @@ void loop() {
     private navController: NavController,
     private toastController: ToastController,
     private translate: TranslateService,
-    private cd: ChangeDetectorRef
+    private cd: ChangeDetectorRef,
+    private route: ActivatedRoute,
+    private legacyImports: LegacyImportService,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.authChangeSubscription = this.dataService.authDataChanged.subscribe(
@@ -108,7 +115,9 @@ void loop() {
         if (!this.dataService.auth || sessionChanged) {
           this.resetProvisioningState();
           this.cd.markForCheck();
-          if (!this.dataService.auth) {
+          if (sessionChanged && this.dataService.auth && this.isMigration) {
+            void this.navController.navigateRoot('/home/device');
+          } else if (!this.dataService.auth) {
             void this.navController.navigateRoot('/login');
           }
         }
@@ -116,8 +125,13 @@ void loop() {
     );
   }
 
+  private get isMigration(): boolean {
+    const params = this.route.snapshot.queryParamMap;
+    return params.get('sourceId') !== null || params.get('sourceCollection') !== null;
+  }
+
   get isBusy(): boolean {
-    return this.phase === 'creating' || this.phase === 'revealing';
+    return this.sourceLoading || this.phase === 'creating' || this.phase === 'revealing';
   }
 
   get showsCreateForm(): boolean {
@@ -129,10 +143,29 @@ void loop() {
     );
   }
 
-  ionViewWillEnter(): void {
+  async ionViewWillEnter(): Promise<void> {
     if (!this.dataService.auth?.accessToken) {
       this.resetProvisioningState();
       void this.navController.navigateRoot('/login');
+      return;
+    }
+    if (!this.isMigration) return;
+    const generation = ++this.operationGeneration;
+    this.sourceLoading = true;
+    try {
+      const record = await this.legacyImports.enrollmentSource(this.route.snapshot.queryParamMap, 'key');
+      if (generation !== this.operationGeneration) return;
+      this.source = legacySource(record);
+      this.deviceName = record.snapshot.displayName;
+    } catch {
+      if (generation !== this.operationGeneration) return;
+      this.phase = 'create-blocked';
+      this.keyError = '旧设备资料不可用，请返回迁入页面核对';
+    } finally {
+      if (generation === this.operationGeneration) {
+        this.sourceLoading = false;
+        this.cd.markForCheck();
+      }
     }
   }
 
@@ -142,6 +175,7 @@ void loop() {
       await this.navController.navigateRoot('/login');
       return;
     }
+    if (this.sourceLoading || (this.isMigration && !this.source)) return;
     if (this.phase !== 'idle' && this.phase !== 'create-failed') return;
 
     const customName =
@@ -165,7 +199,8 @@ void loop() {
       const response = await this.deviceService.createDeviceKeyV2(
         customName,
         this.idempotencyKey,
-        'diy'
+        'diy',
+        ...(this.source ? [this.source] : []),
       );
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       const device = response.data.device;
@@ -182,7 +217,11 @@ void loop() {
         : 'create-failed';
       const failure = this.createFailureKeys(error);
       this.createBlockedTitleKey = failure.title;
-      this.keyError = this.translate.instant(failure.description);
+      this.keyError = this.isErrorCode(error, 'LEGACY_DEVICE_ENROLLMENT_PENDING')
+        ? '这台旧设备有未完成的蓝牙注册，请先恢复注册'
+        : this.isErrorCode(error, 'LEGACY_DEVICE_TARGET_CONFLICT')
+          ? '这台旧设备已接入，请返回迁入页面查看设备'
+          : this.translate.instant(failure.description);
       this.cd.markForCheck();
       return;
     }
@@ -286,6 +325,9 @@ void loop() {
 
   private resetProvisioningState(): void {
     this.operationGeneration += 1;
+    if (this.source) this.deviceName = '';
+    this.source = undefined;
+    this.sourceLoading = false;
     this.clearSecretKey();
     this.revealContext = null;
     this.idempotencyKey = '';

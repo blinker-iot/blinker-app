@@ -217,6 +217,7 @@
   },
   "PROFILE": {
     "DEVICE_MANAGEMENT": "デバイス管理",
+    "LEGACY_IMPORT": "旧デバイスの移行",
     "CONNECTION_AND_SERVICES": "接続とサービス",
     "TITLE": "プロフィール",
     "USER_AVATAR": "ユーザーのアバター",

@@ -14,7 +14,9 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     return { promise, resolve };
   }
 
-  function createHarness() {
+  function createHarness(source?: { sourceCollection: string; sourceId: string }) {
+    const imports = { enrollmentSource: vi.fn() };
+    const queryParamMap = { get: (key: 'sourceId' | 'sourceCollection') => source?.[key] ?? null };
     const authDataChanged = new Subject<void>();
     const dataService = {
       auth: {
@@ -53,11 +55,11 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       navController as any,
       toastController as any,
       translate as any,
-      cd as any
+      cd as any, { snapshot: { queryParamMap } } as any, imports as any,
     );
 
     return {
-      page,
+      page, imports,
       dataService,
       deviceService,
       userService,
@@ -119,6 +121,25 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     expect(navController.navigateRoot).toHaveBeenCalledWith('/login');
     expect(deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(deviceService.revealDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('only submits an imported source after checking its record and blocks creation after account change', async () => {
+    const source = { sourceCollection: 'diy_devices', sourceId: 'c'.repeat(24) };
+    const { page, imports, deviceService, authDataChanged, dataService } = createHarness(source);
+    imports.enrollmentSource.mockResolvedValue({ ...source, snapshot: { displayName: 'Lamp' } });
+    const loading = page.ionViewWillEnter();
+    await page.createKeyDevice();
+    expect(deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
+    await loading;
+    deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    await page.createKeyDevice();
+    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledWith('Lamp', expect.any(String), 'diy', source);
+    dataService.sessionEpoch++;
+    authDataChanged.next();
+    await page.createKeyDevice();
+    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(page.secretKey).toBe('');
   });
 
   it('creates once and reveals with the locked non-secret context', async () => {

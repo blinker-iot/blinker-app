@@ -1,3 +1,4 @@
+import { LegacySource, legacySource } from '../../model/legacy-import.model';
 import { Capacitor } from '@capacitor/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Subject } from 'rxjs';
@@ -58,6 +59,9 @@ export interface WiFiProvKeyRotation {
 }
 
 export interface BleControllerCredential {
+  legacySource?: LegacySource;
+  method2Confirmed?: boolean;
+  previousEnrollment?: BleControllerCredential;
   source?: BleControllerCredentialSource;
   state: BleControllerCredentialState;
   logicalDeviceId: string;
@@ -86,7 +90,7 @@ export interface BleControllerCredentialStore {
   save(credential: BleControllerCredential): Promise<void>;
   load(logicalDeviceId: string): Promise<BleControllerCredential | undefined>;
   findPending(deviceInstanceId: Uint8Array): Promise<BleControllerCredential | undefined>;
-  listPending(): Promise<string[]>;
+  listPending(source?: LegacySource): Promise<string[]>;
   replacePresenceKeys(
     logicalDeviceId: string,
     presenceKeys: readonly BlePresenceCredential[],
@@ -95,6 +99,9 @@ export interface BleControllerCredentialStore {
 }
 
 interface StoredCredential extends SerializedRootCredential {
+  legacySource?: LegacySource;
+  method2Confirmed?: boolean;
+  previousEnrollment?: StoredCredential;
   version: 5 | 6;
   authority: string;
   accountId: string;
@@ -279,23 +286,27 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     }
   }
 
-  async listPending(): Promise<string[]> {
+  async listPending(source?: LegacySource): Promise<string[]> {
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
     const scope = this.currentScope();
     const prefix = scopedPrefix(scope);
     const output: string[] = [];
+    const replaced = new Set<string>();
     for (const storedKey of new Set(await SecureStorage.keys())) {
       if (!storedKey.startsWith(prefix)) continue;
       const logicalDeviceId = storedKey.slice(prefix.length);
       const encoded = await SecureStorage.getItem(storedKey);
       if (encoded === null) continue;
       const stored = parseStoredCredential(await this.references(scope).expand(logicalDeviceId, encoded), scope, logicalDeviceId);
-      if (stored.state === 'pending'
-        && storedCredentialSource(stored) === 'enrollment') {
-        output.push(logicalDeviceId);
+      if (stored.state !== 'pending' || storedCredentialSource(stored) !== 'enrollment'
+        || stored.legacySource?.sourceCollection !== source?.sourceCollection
+        || stored.legacySource?.sourceId !== source?.sourceId) continue;
+      for (let previous = stored.previousEnrollment; previous; previous = previous.previousEnrollment) {
+        if (previous.logicalDeviceId !== logicalDeviceId) replaced.add(previous.logicalDeviceId);
       }
+      output.push(logicalDeviceId);
     }
-    return output.sort();
+    return output.filter(id => !replaced.has(id)).sort();
   }
 
   async replacePresenceKeys(
@@ -634,6 +645,9 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     const source = credential.source ?? 'enrollment';
     const rotation = credential.keyRotation;
     const stored: StoredCredential = {
+      previousEnrollment: credential.previousEnrollment && this.storedForScope(scope, credential.previousEnrollment),
+      legacySource: credential.legacySource && legacySource(credential.legacySource),
+      method2Confirmed: credential.method2Confirmed,
       version: credential.keyRotation ? 6 : 5,
       authority: scope.authority,
       accountId: scope.accountId,
@@ -699,6 +713,11 @@ function parseStoredCredential(
     throw new Error('BLE_DIRECT_CREDENTIAL_CORRUPT');
   }
   const stored = parsed as StoredCredential;
+  validateStoredScope(stored, scope, logicalDeviceId);
+  return stored;
+}
+
+function validateStoredScope(stored: StoredCredential, scope: DeviceV2AccountScope, logicalDeviceId: string): void {
   if ((stored.version !== 5 && stored.version !== 6)
     || (stored.version === 6) !== (stored.keyRotation !== undefined)
     || stored.authority !== scope.authority
@@ -707,7 +726,15 @@ function parseStoredCredential(
     throw new Error('BLE_DIRECT_CREDENTIAL_CORRUPT');
   }
   storedCredentialSource(stored);
-  return stored;
+  if (stored.legacySource !== undefined) legacySource(stored.legacySource);
+  if (stored.previousEnrollment) {
+    const previous = stored.previousEnrollment;
+    if (!stored.legacySource || previous.state !== 'pending' || previous.source !== 'enrollment'
+      || previous.deviceInstanceId !== stored.deviceInstanceId
+      || previous.legacySource?.sourceCollection !== stored.legacySource.sourceCollection
+      || previous.legacySource?.sourceId !== stored.legacySource.sourceId) throw Error('BLE_DIRECT_CREDENTIAL_CORRUPT');
+    validateStoredScope(previous, scope, previous.logicalDeviceId);
+  }
 }
 
 function storedCredentialSource(stored: StoredCredential): BleControllerCredentialSource {
@@ -721,6 +748,9 @@ function storedCredentialSource(stored: StoredCredential): BleControllerCredenti
 function decodeStoredCredential(stored: StoredCredential): BleControllerCredential {
   const source = storedCredentialSource(stored);
   const credential: BleControllerCredential = {
+    previousEnrollment: stored.previousEnrollment && decodeStoredCredential(stored.previousEnrollment),
+    legacySource: stored.legacySource,
+    method2Confirmed: stored.method2Confirmed,
     source,
     state: stored.state,
     logicalDeviceId: stored.logicalDeviceId,
@@ -854,6 +884,7 @@ function validPresenceKeys(
 export function clearBleControllerCredentialSecrets(
   credential: BleControllerCredential,
 ): void {
+  if (credential.previousEnrollment) clearBleControllerCredentialSecrets(credential.previousEnrollment);
   credential.controllerSecret.fill(0);
   for (const presence of credential.presenceKeys ?? []) presence.key.fill(0);
   credential.presenceWriteCandidate?.key.fill(0);

@@ -41,6 +41,8 @@ import {
 } from '@ionic/angular/standalone';
 
 import { Subscription } from 'rxjs';
+import { LegacyImportService } from '../../core/services/legacy-import.service';
+import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -181,6 +183,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   @Input() embedded = false;
 
+  legacyRecord?: LegacyImportRecord;
+  readonly legacyPath = legacyImportPath;
+  readonly hasLegacyLayout = hasLegacyLayout;
+
   accountState: DeviceUiConnectionState = 'idle';
 
   snapshot = emptySnapshot();
@@ -265,6 +271,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     private readonly changeDetector: ChangeDetectorRef = { detectChanges: () => undefined,
       markForCheck: () => undefined } as ChangeDetectorRef,
     private readonly previews?: SessionLayoutPreviews,
+    private readonly legacyImports?: LegacyImportService,
   ) {}
 
   ngOnInit(): void {
@@ -710,7 +717,15 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscriptions = new Subscription();
     this.cloudAccountReady = undefined;
 
+    this.legacyRecord = undefined;
     if (!nextId) return;
+    if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
+      const session = this.host.sessionVersion;
+      this.deviceSubscriptions.add(this.legacyImports.linkedTo(nextId).subscribe(record => {
+        this.legacyRecord = session === this.host.sessionVersion ? record : undefined;
+        this.requestRender();
+      }));
+    }
 
     this.deviceSubscriptions.add(this.device.subject.subscribe(event => {
       if (event.key === 'hiddenEndpointKeys') {

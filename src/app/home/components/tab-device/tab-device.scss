@@ -222,6 +222,10 @@ ion-popover.device-add-popover {
   }
 }
 
+app-legacy-import-cards:not(:empty) + .empty-devices {
+  display: none;
+}
+
 .empty-devices {
   flex: 1;
   padding-bottom: 78px;

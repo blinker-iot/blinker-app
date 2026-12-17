@@ -10,6 +10,7 @@
 <ion-content class="method-ble" fullscreen="true">
   <main [attr.aria-busy]="busy">
     @if (phase !== 'ready') {
+    @if (!isMigration) {
     <button type="button" class="ble-registration-refresh" [disabled]="registrationBlocked" (click)="registration.loadLocal()">
       {{ 'DEVICE_GUIDE.BLE_REGISTRATION_LOAD_RECORDS' | translate }}
     </button>
@@ -85,6 +86,7 @@
     @if (registration.errorKey) {
       <aside class="enrollment-result error" role="alert"><p>{{ registration.errorKey | translate }}</p></aside>
     }
+    }
     @if (pendingEnrollments.length) {
       <section class="setup-card ble-recovery" aria-labelledby="ble-recovery-heading">
         <h2 id="ble-recovery-heading">{{ 'DEVICE_GUIDE.BLE_RECOVERY_TITLE' | translate }}</h2>
@@ -98,10 +100,19 @@
               <small>{{ id }}</small>
             </span>
           </button>
+          @if (isMigration && !replayOnlyId) {
+            <p>如果同一台设备已重新进入配网状态，可终止原授权后重新注册。终止授权不会回滚硬件。</p>
+            <button type="button" [disabled]="busy || phase === 'selecting'" (click)="startDiscovery(id)">核对硬件并重新注册</button>
+          }
         }
         </div>
       </section>
     }
+    @if (replayOnlyId) {
+      @if (!busy && !pendingEnrollments.length) {
+        <p class="method-tip" role="status">本机没有待确认的蓝牙注册，请返回旧设备资料页面查看已注册设备。</p>
+      }
+    } @else {
     <section class="setup-card" aria-labelledby="ble-prepare-heading">
       <h2 id="ble-prepare-heading">{{ 'DEVICE_GUIDE.PREPARE_TITLE' | translate }}</h2>
       <ol class="setup-steps">
@@ -146,6 +157,8 @@
       <p>{{ 'DEVICE_GUIDE.BLE_PAGE_TIP' | translate }}</p>
     </aside>
 
+    }
+
     @if (error) {
       <aside class="enrollment-result error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
@@ -170,7 +183,7 @@
       </section>
     }
 
-    @if (phase !== 'selecting' && !cloudIdentityConflict) {
+    @if (canStart && phase !== 'selecting' && !cloudIdentityConflict) {
     <button type="button" class="primary-action" [disabled]="busy" (click)="startDiscovery()">
       <i [class]="busy ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-radar'" aria-hidden="true"></i>
       {{ actionKey | translate }}

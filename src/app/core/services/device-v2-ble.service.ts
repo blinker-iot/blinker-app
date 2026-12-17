@@ -12,6 +12,7 @@ import { eligibleAdmin } from '../device-v2/ble-direct/network-maintenance';
 import { provisioningJournal, provisioningChanges, provisioningKey } from '../device-v2/ble-direct/provisioning-journal';
 import type { ProvisioningBearer, ProvisioningSwitchResult } from '../device-v2/ble-direct/network-maintenance';
 
+import { LegacySource } from '../model/legacy-import.model';
 import { API } from '../../configs/api.config';
 import {
   BleApplicationMode,
@@ -826,8 +827,9 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   async enroll(
     target: BleDirectTarget,
     options: BleDirectEnrollmentOptions,
+    observer?: BleDirectEnrollmentObserver,
   ): Promise<BleDirectEnrollmentResult> {
-    return this.enrollUsing(new CapacitorBleDirectRecordLink(), target, options);
+    return this.enrollUsing(new CapacitorBleDirectRecordLink(), target, options, observer);
   }
 
   async enrollUsing(
@@ -871,10 +873,15 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     }
   }
 
-  pendingEnrollmentLogicalDeviceIds(): Promise<string[]> {
+  replayPendingCommit(logicalDeviceId: string, source: LegacySource): Promise<boolean> {
+    const context = this.accountContext();
+    return this.accountResult(context, this.client(undefined, context).replayPendingCommit(logicalDeviceId, source));
+  }
+
+  pendingEnrollmentLogicalDeviceIds(source?: LegacySource): Promise<string[]> {
     const context = this.accountContext();
     return this.accountResult(
-      context, this.credentialStore(context).listPending(),
+      context, this.credentialStore(context).listPending(source),
     );
   }
 

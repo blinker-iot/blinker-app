@@ -17,6 +17,7 @@ import { NavigationEnd, Router, RouterModule } from '@angular/router';
 import { TranslatePipe } from '@ngx-translate/core';
 import { BehaviorSubject, combineLatest, distinctUntilChanged, filter, map, merge, of, switchMap } from 'rxjs';
 import { RoomListComponent } from '../room-list/room-list';
+import { LegacyImportCards } from './legacy-import-cards';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
 import { UserService } from '../../../core/services/user.service';
@@ -46,6 +47,7 @@ import { environment } from 'src/environments/environment';
     TranslatePipe,
     RoomListComponent,
     DeviceblockZone,
+    LegacyImportCards,
     DeviceCardSettingsPanel,
   ],
 })
@@ -78,6 +80,10 @@ export class TabDeviceComponent implements OnInit {
   }
 
   @Output() roomidChange = new EventEmitter<number>();
+
+  get showImports(): boolean {
+    return !!this.dataService.auth?.accessToken && this.roomid === -1 && !this.cardEditor.editing();
+  }
 
   get deviceNum() {
     return this.dataService.device?.list?.length || 0;

@@ -52,6 +52,12 @@ export function createProfileMenuGroups(
             : translate('PROFILE.RECEIVED_DEVICE_COUNT', { count: stats.receivedDeviceNum }),
           route: '/share-manager',
         },
+        {
+          id: 'legacy-import',
+          title: translate('PROFILE.LEGACY_IMPORT'),
+          icon: 'fa-file-import',
+          route: '/legacy-device-migration',
+        },
       ],
     },
     {

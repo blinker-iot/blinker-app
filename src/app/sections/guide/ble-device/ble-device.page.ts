@@ -1,3 +1,6 @@
+import { ActivatedRoute } from '@angular/router';
+import { LegacySource, legacySource } from '../../../core/model/legacy-import.model';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
 import {
   ChangeDetectionStrategy,
@@ -64,6 +67,10 @@ export class BleDeviceGuidePage implements OnDestroy {
   endpointCount = 0;
   candidates: BleDirectTarget[] = [];
   pendingEnrollments: string[] = [];
+  private source?: LegacySource;
+  replayOnlyId?: string;
+  private replacingPendingId?: string;
+  private sourceLoading = false;
   readonly registration: BleAccessRegistrationGuide;
   registrationReady = false;
 
@@ -83,6 +90,8 @@ export class BleDeviceGuidePage implements OnDestroy {
     private readonly translate: TranslateService,
     private readonly changeDetector: ChangeDetectorRef,
     appVisibility: AppVisibilityService,
+    private readonly route: ActivatedRoute,
+    private readonly legacyImports: LegacyImportService,
   ) {
     this.registration = new BleAccessRegistrationGuide(ble,
       () => this.foreground && this.viewActive && !!this.data.auth?.accessToken
@@ -96,6 +105,7 @@ export class BleDeviceGuidePage implements OnDestroy {
       if (this.observedSessionEpoch === this.data.sessionEpoch) return;
       this.observedSessionEpoch = this.data.sessionEpoch;
       this.operation += 1;
+      this.clearSource();
       this.registration.retire(true);
       this.registrationReady = false;
       this.recovery?.abort();
@@ -116,13 +126,28 @@ export class BleDeviceGuidePage implements OnDestroy {
       this.foreground = active;
       if (active) return; // No query, scan or authentication on return.
       this.operation++; this.recovery?.abort(); this.registration.retire();
+      this.replacingPendingId = undefined;
+      if (this.sourceLoading) {
+        this.sourceLoading = false;
+        this.source = undefined;
+        this.error = '旧设备资料读取中断，请返回迁入页面重试';
+      }
       this.phase = 'idle'; this.candidates = []; this.logicalDeviceId = ''; this.registrationReady = false;
       void this.closeSession(); this.changeDetector.markForCheck();
     }));
   }
 
+  get isMigration(): boolean {
+    const params = this.route.snapshot.queryParamMap;
+    return params.get('sourceId') !== null || params.get('sourceCollection') !== null;
+  }
+
+  get canStart(): boolean {
+    return !this.isMigration || (!!this.source && !this.replayOnlyId && !this.pendingEnrollments.length);
+  }
+
   get busy(): boolean {
-    return this.registration.busy || this.phase === 'discovering' || this.phase === 'enrolling' || this.phase === 'recovering';
+    return this.sourceLoading || this.registration.busy || this.phase === 'discovering' || this.phase === 'enrolling' || this.phase === 'recovering';
   }
 
   get actionKey(): string {
@@ -145,18 +170,52 @@ export class BleDeviceGuidePage implements OnDestroy {
       void this.navController.navigateRoot('/login');
       return;
     }
-    void this.loadPending(this.operation);
-    void this.registration.loadLocal();
+    if (this.isMigration) {
+      void this.loadSource(this.operation);
+    } else {
+      void this.loadPending(this.operation);
+      void this.registration.loadLocal();
+    }
+  }
+
+  private async loadSource(operation: number): Promise<void> {
+    this.sourceLoading = true;
+    try {
+      const record = await this.legacyImports.enrollmentSource(this.route.snapshot.queryParamMap, 'ble');
+      if (operation !== this.operation) return;
+      // A linked BLE device can only replay its own confirmed commit, even if
+      // a later sync blocked new enrollment. Never grant or replace it again.
+      this.replayOnlyId = record.logicalDeviceId ?? undefined;
+      this.source = legacySource(record);
+      this.deviceName = record.snapshot.displayName;
+      await this.loadPending(operation);
+    } catch {
+      if (operation === this.operation) this.error = '旧设备资料不可用，请返回迁入页面核对';
+    } finally {
+      if (operation === this.operation) {
+        this.sourceLoading = false;
+        this.changeDetector.markForCheck();
+      }
+    }
+  }
+
+  private clearSource(): void {
+    if (this.source) this.deviceName = '';
+    this.source = undefined;
+    this.replayOnlyId = undefined;
+    this.sourceLoading = false;
+    this.replacingPendingId = undefined;
   }
 
   private async loadPending(operation: number): Promise<void> {
     try {
-      const pending = await this.ble.pendingEnrollmentLogicalDeviceIds();
+      const pending = await this.ble.pendingEnrollmentLogicalDeviceIds(this.source);
       if (operation !== this.operation) return;
-      this.pendingEnrollments = pending;
+      this.pendingEnrollments = this.replayOnlyId ? pending.filter(id => id === this.replayOnlyId) : pending;
     } catch {
       if (operation !== this.operation) return;
       this.pendingEnrollments = [];
+      if (this.isMigration) this.clearSource();
       if (!this.error) this.error = this.translate.instant('DEVICE_GUIDE.BLE_RECOVERY_LOAD_FAILED');
     }
     this.changeDetector.markForCheck();
@@ -174,6 +233,24 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.cloudIdentityConflict = false;
     this.changeDetector.markForCheck();
     try {
+      if (this.source) {
+        const committed = await this.ble.replayPendingCommit(logicalDeviceId, this.source);
+        if (operation !== this.operation || recovery.signal.aborted) return;
+        if (committed) {
+          this.registrationReady = true;
+          this.logicalDeviceId = logicalDeviceId;
+          this.phase = 'ready';
+          this.pendingEnrollments = [];
+          this.changeDetector.markForCheck();
+          return;
+        }
+      }
+      if (this.replayOnlyId) {
+        this.phase = 'failed';
+        this.error = '本机没有已验证的注册回执，请返回旧设备资料页面查看已注册设备。';
+        this.changeDetector.markForCheck();
+        return;
+      }
       await this.acceptEnrollment(await this.ble.resume(logicalDeviceId, recovery.signal), operation);
     } catch (error) {
       this.fail(operation, error);
@@ -182,8 +259,11 @@ export class BleDeviceGuidePage implements OnDestroy {
     }
   }
 
-  async startDiscovery(): Promise<void> {
+  async startDiscovery(replacementId?: string): Promise<void> {
     if (this.busy || this.recovery || this.phase === 'ready') return;
+    if (this.replayOnlyId) return;
+    if (replacementId ? !this.source || !this.pendingEnrollments.includes(replacementId) : !this.canStart) return;
+    this.replacingPendingId = replacementId;
     if (!this.data.auth?.accessToken) {
       await this.navController.navigateRoot('/login');
       return;
@@ -241,8 +321,13 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.changeDetector.markForCheck();
 
     const result = await this.ble.enroll(target, {
+      ...(this.source ? { legacySource: this.source, replacePendingLogicalDeviceId: this.replacingPendingId } : {}),
       displayName: this.deviceName.trim()
         || this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME'),
+    }, {
+      pendingCredentialSaved: async () => {
+        if (operation !== this.operation || !this.data.auth?.accessToken) throw Error('BLE_ENROLLMENT_RETIRED');
+      },
     });
     await this.acceptEnrollment(result, operation);
   }
@@ -299,6 +384,7 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.operation += 1;
     this.recovery?.abort();
     this.pendingEnrollments = [];
+    this.clearSource();
     // Ionic can retain this page. Re-entry must not leave an aborted operation
     // displayed as busy or a closed session displayed as ready.
     this.phase = 'idle';
@@ -344,7 +430,14 @@ export class BleDeviceGuidePage implements OnDestroy {
         return this.translate.instant('DEVICE_GUIDE.BLE_OWNER_INACTIVE');
       }
     }
-    const code = error instanceof Error ? error.message : '';
+    const code = error instanceof GatewayHttpError ? error.code : error instanceof Error ? error.message : '';
+    if (code === 'BLE_DIRECT_REPLACEMENT_CONTEXT_MISMATCH') return '请确认是同一台旧设备，并重新进入配网状态。旧注册记录已保留。';
+    if (code === 'BLE_DIRECT_REPLACEMENT_ALREADY_REGISTERED') return '原注册已成功，请返回迁入页面打开设备。';
+    if (code === 'BLE_DIRECT_ENROLLMENT_PENDING') return '设备上次注册尚未完成，请先恢复原注册。';
+    if (code === 'LEGACY_DEVICE_TARGET_CONFLICT') return '旧设备已关联其他设备，请返回迁入页面核对。';
+    if (this.source && /DEVICE_V2_BLE_ENROLLMENT_(EXPIRED|CANCELLED|SUPERSEDED)/.test(code)) {
+      return '原注册授权已失效，请将同一台硬件重新进入配网状态后恢复注册。';
+    }
     if (/permission|denied/i.test(code)) {
       return this.translate.instant('DEVICE_GUIDE.BLE_PERMISSION_FAILED');
     }
