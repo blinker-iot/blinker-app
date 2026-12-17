@@ -7,7 +7,7 @@ import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/con
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
-import { Bbp2ErrorCode, DeviceV2RouteError } from '../../core/protocol/device-v2';
+import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -90,6 +90,33 @@ import {
 const BLE_FOREGROUND_RECONNECT_DELAYS_MS = [1000, 2500, 5000] as const;
 const READY_TIMEOUT_MESSAGE = '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
 const CONSOLE_SYNC_ERROR = '页面布局同步失败';
+const UNKNOWN_COMMAND = '操作结果尚未确认，请先检查设备状态，勿重复操作';
+const MATCHED_STATE = '当前读数已符合目标，指令回执未确认，勿重复操作';
+
+interface CommandNotice {
+  session: number;
+  id: number;
+  valueType: DeviceUiEndpoint['valueType'];
+  manifestType: DeviceUiEndpoint['manifestType'];
+  widgetId?: string;
+  comparison?: { revision: number; target: number | boolean };
+}
+
+// State revisions are device-wide. A newer revision alone does not mean
+// this property changed. Store no prior readings or free-form user input.
+function comparableTarget(field: DeviceUiEndpoint, value: unknown, revision: number | null): CommandNotice['comparison'] {
+  if (field.role !== 'property' || !field.readable || !field.writable
+    || revision === null || !Number.isSafeInteger(revision) || revision < 0) return;
+  if (field.valueType === 'boolean' && typeof value === 'boolean' && typeof field.value === 'boolean') {
+    return value !== field.value ? { revision, target: value } : undefined;
+  }
+  if ((field.valueType !== 'integer' && field.valueType !== 'number') || typeof value !== 'number'
+    || typeof field.value !== 'number' || !Number.isFinite(field.value)) return;
+  const target = field.manifestType === DeviceV2ValueType.Float32 ? Math.fround(value) : value;
+  if (!Number.isFinite(target) || target === field.value || (field.valueType === 'integer'
+    && (!Number.isSafeInteger(target) || !Number.isSafeInteger(field.value)))) return;
+  return { revision, target };
+}
 const ROUTE_ERROR_MESSAGES: Record<Bbp2ErrorCode, string> = {
   [Bbp2ErrorCode.MalformedMessage]: '设备无法识别本次请求，请检查设备固件',
   [Bbp2ErrorCode.AuthenticationRequired]: '设备连接鉴权已失效，请重新连接',
@@ -287,7 +314,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private readonly eventValues = new Map<string, DeviceUiValue | undefined>();
   // The newest value waiting behind a field's command in flight; sent once that
   // settles, so a release (false, stop) is never lost behind its press.
-  private readonly queued = new Map<string, { value: unknown; controlScope?: string; timing: ClientTimingTrace }>();
+  private readonly queued = new Map<string, { value: unknown; controlScope?: string; timing: ClientTimingTrace; widgetId?: string }>();
+  private readonly commandNotices = new Map<string, CommandNotice>();
   private readonly commandTimings = new Map<ClientTimingTrace, () => void>();
   get timingJson(): string { return clientTimings.json('control'); }
   get timingText(): string { return clientTimingSummary('control'); }
@@ -409,13 +437,23 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   get panelCards(): PanelCard[] {
-    return this.widgets.flatMap(widget => {
+    const widgets = this.widgets;
+    return widgets.flatMap(widget => {
       const field = this.endpoint(widget);
+      let error = field ? this.fieldError(field) : '';
+      // A slider and keyboard may bind the same property. Announce the
+      // uncertainty only once, preferably on the originating card.
+      if (field && this.fieldErrors.get(field.key) === UNKNOWN_COMMAND) {
+        const source = this.commandNotices.get(field.key)?.widgetId;
+        const owner = (source && widgets.find(w => w.widgetId === source && w.endpointKey === field.key))
+          || widgets.find(w => w.endpointKey === field.key);
+        if (widget !== owner) error = '';
+      }
 
       return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
         value: this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
-        display: this.display(field), draft: this.draft(field), error: this.fieldError(field),
+        display: this.display(field), draft: this.draft(field), error,
         disabled: !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
         controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
     });
@@ -443,15 +481,15 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     if (action.kind === 'invoke') void this.execute(field);
 
-    else if (action.kind === 'commit') void this.commit(field);
-    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope);
-    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value);
+    else if (action.kind === 'commit') void this.commit(field, action.widgetId);
+    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope, action.widgetId);
+    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, undefined, action.widgetId);
     else if (action.kind === 'select' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
       if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
         || current.valueType !== 'text' || field.valueType !== 'text' || !this.allowedEndpoint(current)
         || !current.choices?.includes(value)) return;
-      void this.send(current, value);
+      void this.send(current, value, undefined, action.widgetId);
     }
     else if (action.kind === 'draft' && typeof value === 'string') {
       const current = this.endpointsByKey.get(field.key);
@@ -609,14 +647,25 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   fieldError(field: DeviceUiEndpoint): string {
-    return this.fieldErrors.get(field.key) ?? '';
+    const error = this.fieldErrors.get(field.key) ?? '';
+    const notice = this.commandNotices.get(field.key);
+    if (error !== UNKNOWN_COMMAND || !notice?.comparison || !this.canControl
+      || notice.session !== this.host.sessionVersion || this.snapshot.stateRevision === null
+      || !Number.isSafeInteger(this.snapshot.stateRevision) || this.snapshot.stateRevision <= notice.comparison.revision) return error;
+    // State is the evidence. A draft, an event or an overriding telemetry
+    // sample cannot establish agreement. Re-evaluate if the value changes.
+    const current = this.endpointsByKey.get(field.key);
+    return current && current.id === notice.id && current.valueType === notice.valueType
+      && current.manifestType === notice.manifestType && current.role === 'property'
+      && current.readable && this.allowedEndpoint(current) && current.value === notice.comparison.target
+      && this.value(current) === current.value ? MATCHED_STATE : error;
   }
 
   async execute(field: DeviceUiEndpoint): Promise<void> {
     await this.send(field, field.valueType === 'null' ? null : true);
   }
 
-  async commit(field: DeviceUiEndpoint): Promise<void> {
+  async commit(field: DeviceUiEndpoint, widgetId?: string): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
     if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
       || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
@@ -630,7 +679,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.setFieldError(field.key, '请选择设备支持的选项');
       return;
     }
-    await this.send(current, value);
+    await this.send(current, value, undefined, widgetId);
   }
 
   retry(): void {
@@ -791,7 +840,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     try {
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(nextId).subscribe(state => {
-        if (this.accountState === 'ready' && state !== 'ready') this.holdEpoch += 1;
+        if (this.accountState === 'ready' && state !== 'ready') {
+          this.holdEpoch += 1;
+          this.commandNotices.clear();
+        }
         this.accountState = state;
 
         this.requestRender();
@@ -813,6 +865,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           const carrier = connectivity.activeTransport;
           if (this.activeTransport !== carrier) {
             this.holdEpoch += 1;
+            this.commandNotices.clear();
             this.activeTransport = carrier;
             this.releaseTelemetry();
             this.refreshTelemetry();
@@ -1429,6 +1482,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   private retireCommands(): void {
     this.commandGeneration += 1;
+    this.commandNotices.clear();
     for (const cancel of this.commandTimings.values()) cancel();
     this.commandTimings.clear();
     this.queued.clear();
@@ -1520,11 +1574,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (resetAttempt) this.bleReconnectAttempt = 0;
   }
 
-  async send(field: DeviceUiEndpoint, value: unknown, controlScope?: string): Promise<void> {
-    return this.sendTimed(field, value, controlScope);
+  async send(field: DeviceUiEndpoint, value: unknown, controlScope?: string, widgetId?: string): Promise<void> {
+    return this.sendTimed(field, value, controlScope, undefined, widgetId);
   }
 
-  private async sendTimed(field: DeviceUiEndpoint, value: unknown, controlScope?: string, queuedTiming?: ClientTimingTrace): Promise<void> {
+  private async sendTimed(field: DeviceUiEndpoint, value: unknown, controlScope?: string, queuedTiming?: ClientTimingTrace, widgetId?: string): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
     if (this.panelEditSession || controlScope !== undefined && controlScope !== this.controlScope
       || !this.allowedEndpoint(field) || !this.logicalDeviceId || !this.canControl
@@ -1539,7 +1593,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       const previous = this.queued.get(field.key)?.timing;
       if (previous) { this.commandTimings.get(previous)?.(); this.commandTimings.delete(previous); }
       this.commandTimings.set(timing, () => timing.finish('cancelled', { queueMs: timing.elapsed() }));
-      this.queued.set(field.key, { value, controlScope, timing });
+      this.queued.set(field.key, { value, controlScope, timing, widgetId });
 
       return;
     }
@@ -1550,6 +1604,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     this.setFieldError(field.key, '');
 
+    // A brief state resync can span the timeout. A new connection, account,
+    // carrier or Manifest must never inherit this comparison.
+    const notice: CommandNotice = {
+      session: this.host.sessionVersion, id: current.id, valueType: current.valueType, manifestType: current.manifestType, widgetId,
+      comparison: comparableTarget(current, value, this.snapshot.stateRevision),
+    };
+    this.commandNotices.set(field.key, notice);
     this.pending = new Set(this.pending).add(field.key);
     const generation = this.commandGeneration;
     const deviceId = this.logicalDeviceId;
@@ -1571,6 +1632,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           ? clientTimingFailureCode(this.errorCode(error) || (error instanceof Error ? error.message : 'OTHER'))
           : 'DEVICE_V2_WIRE_REJECTION',
         wireError,
+        commandStage: error instanceof DeviceV2CommandOutcomeUnknownError ? error.stage : undefined,
+        publishAttempts: error instanceof DeviceV2CommandOutcomeUnknownError ? error.publishAttempts : undefined,
         carrier: this.activeTransport,
         viewReady: this.accountState === 'ready',
         cloudAccountReady: this.cloudAccountReady,
@@ -1579,10 +1642,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         manifestAccepted: this.snapshot.manifestAccepted,
         stateFresh: this.snapshot.stateFresh,
       });
-      if (isCurrent()) this.setFieldError(field.key, this.messageOf(error, '指令发送失败'));
+      if (isCurrent() && notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice) {
+        const message = this.messageOf(error, '指令发送失败');
+        if (message === UNKNOWN_COMMAND) this.fieldErrors.set(field.key, message);
+        else this.setFieldError(field.key, message);
+      }
     } finally {
       this.commandTimings.delete(timing);
       if (!isCurrent()) return;
+      const sameRoute = notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice;
+      if (confirmed && sameRoute) this.commandNotices.delete(field.key);
       const pending = new Set(this.pending);
 
       pending.delete(field.key);
@@ -1594,7 +1663,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         this.queued.delete(field.key);
         // Never turn an unknown/rejected command into an automatic follow-up.
-        if (confirmed) void this.sendTimed(current, next.value, next.controlScope, next.timing);
+        if (confirmed && sameRoute) void this.sendTimed(current, next.value, next.controlScope, next.timing, next.widgetId);
         else { this.commandTimings.get(next.timing)?.(); this.commandTimings.delete(next.timing); }
       }
 
@@ -1619,6 +1688,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private setFieldError(key: string, message: string): void {
+    this.commandNotices.delete(key);
     if (message) this.fieldErrors.set(key, message);
     else this.fieldErrors.delete(key);
   }
@@ -1631,7 +1701,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (code === 'DEVICE_V2_READY_TIMEOUT') return READY_TIMEOUT_MESSAGE;
     if (code === 'DEVICE_V2_READY_RETIRED') return '连接已变化，请重新连接设备';
     if (code === 'DEVICE_V2_READY_CANCELLED') return '';
-    if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return '操作结果尚未确认，请先检查设备状态，勿重复操作';
+    if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return UNKNOWN_COMMAND;
 
     if (message === 'DEVICE_UI_COMMAND_PENDING') return '该控件的上一笔操作尚未结束，请等待结果';
     if (message === 'DEVICE_UI_COMMAND_CAPACITY') return '当前操作较多，请稍后手动重试';

@@ -488,6 +488,23 @@ describe('BleDirectSession', () => {
     await session.close();
   });
 
+  it('reports a missing command receipt after direct writes, without claiming non-execution', async () => {
+    const channel = new FakeDirectChannel();
+    installDevice(channel);
+    const session = new BleDirectSession(channel, undefined, 20);
+    try {
+      await session.synchronize();
+      channel.responder = undefined;
+      await expect(session.command('power', true)).rejects.toMatchObject({
+        code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', stage: 'reply-timeout', publishAttempts: 2,
+      });
+      const commands = channel.sent.filter(frame => frame.kind === Bbp2MessageKind.Command);
+      expect(commands).toHaveLength(2);
+      expect(commands[1]).toEqual(commands[0]);
+      expect(session.state).toBe('closed');
+    } finally { await session.close(); }
+  });
+
   it('retries an AckRequired request with the same BBP/2 frame', async () => {
     const channel = new FakeDirectChannel();
     installDevice(channel);

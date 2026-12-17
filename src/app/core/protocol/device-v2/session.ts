@@ -1,3 +1,4 @@
+import { CommandFailureStage, DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 import {
   bytesToHex,
   BBP2_FEATURE_PRESENCE,
@@ -101,24 +102,19 @@ export class DeviceV2RouteError extends Error {
   }
 }
 
-export class DeviceV2CommandOutcomeUnknownError extends Error {
-  readonly code = 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN';
-  constructor() {
-    super('Device command execution has not been confirmed');
-    this.name = 'DeviceV2CommandOutcomeUnknownError';
-  }
-}
+export { DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 
 interface PendingRoute {
   targetPeerId: Uint8Array;
   sequence: number;
   frame: Uint8Array;
   retries: number;
+  publishAttempts: number;
   release: boolean;
   dispose: () => void;
   timer?: ReturnType<typeof setTimeout>;
   resolve: (result: RouteResult) => void;
-  reject: (error: Error) => void;
+  reject: (error: Error, stage?: CommandFailureStage) => void;
 }
 
 const MAX_PENDING_ROUTES = 16;
@@ -127,6 +123,7 @@ const MAX_PUBLISHES_WITH_RELEASES = 32;
 interface RouteResult {
   sequence: number;
   delivery: Bbp2Delivery;
+  publishAttempts: number;
 }
 
 interface StateConsumer {
@@ -221,7 +218,7 @@ export class DeviceV2Session {
         const peer = this.peerId(target);
         this.store.losePresence(target);
         for (const [id, pending] of this.pending) {
-          if (equalBytes(peer, pending.targetPeerId)) this.rejectPending(id, pending, new DeviceV2TargetUnavailableError());
+          if (equalBytes(peer, pending.targetPeerId)) this.rejectPending(id, pending, new DeviceV2TargetUnavailableError(), 'target-lost');
         }
         this.synchronizing.delete(target);
       },
@@ -383,7 +380,7 @@ export class DeviceV2Session {
           if (ack.acknowledgedSequence !== result.sequence) throw new Error('Command Ack sequence mismatch');
           return ack;
         } catch {
-          throw new DeviceV2CommandOutcomeUnknownError();
+          throw new DeviceV2CommandOutcomeUnknownError('reply-invalid', result.publishAttempts);
         }
       } catch (error) {
         if (attempt === 0 && error instanceof DeviceV2RouteError
@@ -730,15 +727,17 @@ export class DeviceV2Session {
         sequence,
         frame,
         retries: 0,
+        publishAttempts: 0,
         release: options.release === true,
         dispose: () => options.signal?.removeEventListener('abort', abort),
         resolve,
-        reject: error => {
+        reject: (error, stage) => {
           // This slot has been handed to publish. Transport failure, timeout,
           // malformed response or Broker Internal cannot prove non-execution.
           const uncertain = messageKind === Bbp2MessageKind.Command
             && (!(error instanceof DeviceV2RouteError) || error.code === Bbp2ErrorCode.Internal);
-          reject(uncertain ? new DeviceV2CommandOutcomeUnknownError() : error);
+          const failure = stage ?? (error instanceof DeviceV2RouteError ? 'route-internal' : 'reply-invalid');
+          reject(uncertain ? new DeviceV2CommandOutcomeUnknownError(failure, pending.publishAttempts) : error);
         },
       };
       const abort = () => this.rejectPending(requestKey, pending,
@@ -759,29 +758,32 @@ export class DeviceV2Session {
     if (this.pending.get(requestKey) !== pending) return;
     const limit = pending.release ? MAX_PUBLISHES_WITH_RELEASES : MAX_PENDING_ROUTES;
     if (this.publishing >= limit) {
-      this.rejectPending(requestKey, pending, new Error('Device V2 publish limit reached'));
+      this.rejectPending(requestKey, pending, new Error('Device V2 publish limit reached'), 'publish-capacity');
       return;
     }
     let sent = false;
     pending.timer = setTimeout(() => {
       if (this.pending.get(requestKey) !== pending) return;
       if (!sent || pending.retries >= this.routeRetries) {
-        this.rejectPending(requestKey, pending, new Error('Device V2 Route timed out'));
+        this.rejectPending(requestKey, pending, new Error('Device V2 Route timed out'),
+          sent ? 'reply-timeout' : 'publish-timeout');
         return;
       }
       pending.retries += 1;
       this.publishPending(requestKey, pending);
     }, this.requestTimeoutMs);
     ++this.publishing;
+    // Count invocations of the existing channel only, never infer delivery.
+    ++pending.publishAttempts;
     let task: Promise<void>;
     try { task = this.channel.publish(pending.frame); }
     catch (error) {
       --this.publishing;
-      this.rejectPending(requestKey, pending, asError(error, 'Device V2 Route publish failed'));
+      this.rejectPending(requestKey, pending, asError(error, 'Device V2 Route publish failed'), 'publish-rejected');
       return;
     }
     void task.then(() => { sent = true; }, error => this.rejectPending(
-      requestKey, pending, asError(error, 'Device V2 Route publish failed'),
+      requestKey, pending, asError(error, 'Device V2 Route publish failed'), 'publish-rejected',
     )).finally(() => { --this.publishing; });
     // Cancellation ends the Route, not an already submitted MQTT write. Count
     // that underlying Promise until settlement so churn cannot orphan unbounded work.
@@ -858,7 +860,7 @@ export class DeviceV2Session {
         pending.reject(new Error('Route Delivery source does not match the target'));
         return;
       }
-      pending.resolve({ sequence: pending.sequence, delivery });
+      pending.resolve({ sequence: pending.sequence, delivery, publishAttempts: pending.publishAttempts });
       return;
     }
     this.notification(delivery);
@@ -1071,12 +1073,12 @@ export class DeviceV2Session {
     return this.sequence;
   }
 
-  private rejectPending(requestKey: string, pending: PendingRoute, error: Error): void {
+  private rejectPending(requestKey: string, pending: PendingRoute, error: Error, stage?: CommandFailureStage): void {
     if (this.pending.get(requestKey) !== pending) return;
     clearTimeout(pending.timer);
     this.pending.delete(requestKey);
     pending.dispose();
-    pending.reject(error);
+    pending.reject(error, stage);
   }
 
   private routeError(error: ReturnType<typeof decodeErrorBody>): DeviceV2RouteError {
@@ -1112,7 +1114,7 @@ export class DeviceV2Session {
     this.detachMessage = undefined;
     this.detachClose = undefined;
     for (const [requestKey, pending] of this.pending) {
-      this.rejectPending(requestKey, pending, error);
+      this.rejectPending(requestKey, pending, error, 'session-ended');
     }
     this.synchronizing.clear();
     this.presence.close();

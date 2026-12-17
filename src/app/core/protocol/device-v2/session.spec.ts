@@ -249,7 +249,9 @@ describe('DeviceV2Session', () => {
         body: encodeDeliveryBody({ ...request, peerId: new Uint8Array(16).fill(9), messageKind: Bbp2MessageKind.Ack,
           messageFlags: Bbp2FrameFlag.IsResponse, messageBody: ackBody(frame.sequence) }) }));
     };
-    await expect(session.command(id, 'power', false)).rejects.toMatchObject({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' });
+    await expect(session.command(id, 'power', false)).rejects.toMatchObject({
+      code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', stage: 'reply-invalid', publishAttempts: 1,
+    });
     await session.close();
     expect(store.snapshot(id).stateFresh).toBe(false);
 
@@ -535,14 +537,22 @@ describe('DeviceV2Session', () => {
     } finally { await session.close(); }
   });
 
-  it.each(['internal', 'timeout', 'network'])('labels an unconfirmed Command as unknown after %s, without a fresh request', async failure => {
+  it.each([
+    ['internal', 'route-internal', 1], ['timeout', 'reply-timeout', 2],
+    ['network', 'session-ended', 1], ['pending', 'publish-timeout', 1],
+    ['rejected', 'publish-rejected', 1],
+  ] as const)('labels an unconfirmed Command as unknown after %s, without a fresh request', async (failure, stage, publishAttempts) => {
     const channel = new FakeChannel(); installServer(channel, { commandError: Bbp2ErrorCode.Internal });
     const session = new DeviceV2Session(channel, undefined, { requestId: requestIds(), requestTimeoutMs: 5, routeRetries: 1 });
     await session.start(); await session.ensureReady(logicalDeviceId);
     if (failure !== 'internal') channel.responder = async () => {
       if (failure === 'network') await channel.close();
+      if (failure === 'pending') await new Promise<void>(() => {});
+      if (failure === 'rejected') throw Error('private native message');
     };
-    await expect(session.command(logicalDeviceId, 'power', true)).rejects.toMatchObject({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' });
+    const result = await session.command(logicalDeviceId, 'power', true).catch(error => error);
+    expect(result).toMatchObject({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', stage, publishAttempts });
+    expect(JSON.stringify(result)).not.toContain('private');
     const commands = channel.published.filter(payload => {
       const frame = decodeFrame(payload);
       return frame.kind === Bbp2MessageKind.Route && decodeDeliveryBody(frame.body).messageKind === Bbp2MessageKind.Command;

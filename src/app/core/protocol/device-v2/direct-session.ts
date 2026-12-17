@@ -1,6 +1,7 @@
 import { Bbp2ErrorCode, Bbp2Frame, Bbp2FrameFlag, Bbp2MessageKind,
   DeviceV2Ack, DeviceV2Manifest, DeviceV2ManifestField } from './types';
 import { DeviceV2Store } from './store';
+import { DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 import { DirectTimeOptions, DirectTimeResponder } from './direct-time';
 import { DIRECT_FEATURE_TELEMETRY } from './direct-hello';
 import { DeviceV2TelemetryLease, DeviceV2TelemetryManager, DeviceV2TelemetryOptions,
@@ -405,7 +406,11 @@ export class DirectDeviceSession {
           }
           const error = new Error('Device Direct request timed out');
           this.pending = undefined;
-          reject(error);
+          // A command write completed on the direct carrier. Losing its reply
+          // is different from timing out before sending a command.
+          reject(kind === Bbp2MessageKind.Command
+            ? new DeviceV2CommandOutcomeUnknownError('reply-timeout', attempts)
+            : error);
           this.fail(error);
         }, window ? Math.max(1, Math.min(timeoutMs, window.remaining())) : timeoutMs);
       };
