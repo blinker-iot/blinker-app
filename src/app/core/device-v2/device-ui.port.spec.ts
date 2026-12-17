@@ -56,6 +56,109 @@ function inventory() {
 }
 
 describe('DeviceUiPort', () => {
+  describe('cloud card reads on an existing inventory', () => {
+    function cards(count = 1, reachable: boolean | null = false) {
+      const items = Array.from({ length: count }, (_, i) => ({
+        deviceName: 'device-' + i, cloudEnabled: true, data: { cloudReachable: reachable },
+        config: { mode: 'bbp2', disabled: false, isPreview: false }, subject: new Subject<void>(),
+      }));
+      const dict = Object.fromEntries(items.map(d => [d.deviceName, d]));
+      const data = { device: { dict }, sessionEpoch: 1, getDevice: (id: string) => dict[id] };
+      const wait = vi.fn(async (_id: string, _signal: AbortSignal) => {});
+      const service = { waitUntilReady: wait, inventoryCloudPause: undefined as string | undefined };
+      const active = new BehaviorSubject(true);
+      const port = new DeviceUiPort(service as any, {} as any, {} as any, { active } as any, data as any);
+      const controller = new AbortController();
+      const read = () => port.refreshCardStates(Object.keys(dict), controller.signal);
+      function presence(i: number, available: boolean | null) {
+        items[i].data.cloudReachable = available;
+        items[i].subject.next();
+      }
+      return { read, presence, wait, controller, data, items, service, active };
+    }
+
+    it('reads a previously offline device once on return, without waiting for navigation or polling', async () => {
+      const { read, wait, presence, controller, items } = cards(2);
+      await read();
+      expect(wait).not.toHaveBeenCalled();
+      presence(1, true);
+      presence(1, true);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledExactlyOnceWith('device-1', controller.signal));
+      presence(1, true);
+      await Promise.resolve();
+      expect(wait).toHaveBeenCalledOnce();
+      presence(1, false);
+      presence(1, true);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(2));
+      controller.abort();
+      expect(items.every(item => !item.subject.observed)).toBe(true);
+    });
+
+    it.each(['abort', 'account', 'inventory', 'replaced', 'disabled', 'preview', 'direct', 'pause', 'hidden'] as const)(
+      'does not revive a device on a retired or ineligible %s list', async boundary => {
+        const { read, wait, data, items, presence, controller, service, active } = cards();
+        await read();
+        if (boundary === 'abort') controller.abort();
+        if (boundary === 'account') data.sessionEpoch++;
+        if (boundary === 'inventory') data.device = { ...data.device };
+        if (boundary === 'replaced') data.device.dict['device-0'] = { ...items[0] };
+        if (boundary === 'disabled') items[0].config.disabled = true;
+        if (boundary === 'preview') items[0].config.isPreview = true;
+        if (boundary === 'direct') items[0].cloudEnabled = false;
+        if (boundary === 'pause') service.inventoryCloudPause = 'released';
+        if (boundary === 'hidden') active.next(false);
+        presence(0, true);
+        await Promise.resolve(); await Promise.resolve();
+        expect(wait).not.toHaveBeenCalled();
+        controller.abort();
+      });
+
+    it('shares four read slots across initial and returning cards, dropping an offline queued target', async () => {
+      const { read, wait, presence, controller } = cards(7);
+      const release: Array<() => void> = [];
+      wait.mockImplementation(() => new Promise<void>(resolve => release.push(resolve)));
+      for (let i = 0; i < 3; ++i) presence(i, true);
+      const first = read();
+      for (let i = 3; i < 7; ++i) presence(i, true);
+      presence(4, false);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(4));
+      release.shift()!();
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(5));
+      expect(wait.mock.calls[4][0]).toBe('device-5');
+      release.splice(0).forEach(resolve => resolve());
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(6));
+      expect(wait.mock.calls.map(([id]) => id)).toEqual([0, 1, 2, 3, 5, 6].map(i => 'device-' + i));
+      controller.abort();
+      release.splice(0).forEach(resolve => resolve());
+      await first;
+    });
+
+    it('keeps a queued initial read through metadata updates while Presence is unknown', async () => {
+      const { read, wait, items, controller } = cards(5, null);
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      wait.mockImplementation(() => blocked);
+      const first = read();
+      expect(wait).toHaveBeenCalledTimes(4);
+      items[4].subject.next();
+      release();
+      await first;
+      expect(wait).toHaveBeenCalledTimes(5);
+      controller.abort();
+    });
+
+    it('coalesces a late first Presence with the initial read and does not loop on failures', async () => {
+      const { read, wait, presence, controller } = cards(1, null);
+      wait.mockRejectedValueOnce(new Error('offline'));
+      const first = read();
+      presence(0, true);
+      await first;
+      presence(0, true);
+      expect(wait).toHaveBeenCalledOnce();
+      controller.abort();
+    });
+  });
+
   it.each(['offline', 'presence-lost'])('reports target %s and recovery while the account stays ready', reason => {
     let snapshot: DeviceV2TargetSnapshot = rawSnapshot();
     let notify!: (id: string, value: DeviceV2TargetSnapshot) => void;

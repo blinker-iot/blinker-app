@@ -48,13 +48,14 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       this.cancelPress();
       if (this.cardEditor.isEditingView(this.currentRoom)) this.cardEditor.cancel('区域已变化，请重新编辑卡片。');
       this.currentRoom = value;
-      if (this.viewInitialized) this.directory?.reconcileVisible(this.unprojectedList);
+      if (this.viewInitialized) this.reconcileRoom();
     }
   }
   get roomName(): string | undefined { return this.currentRoom; }
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
 
   private cardRead?: AbortController;
+  private stateRead?: { controller: AbortController; members: Set<string>; sessionEpoch: number };
   private navigation?: { id: number; sessionEpoch: number; fromDevices: boolean };
   private readonly directory = registrationDirectoryEnabled()
     ? inject(DeviceRegistrationDirectoryService) : undefined;
@@ -178,7 +179,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => {
         this.cd.markForCheck();
-        if (this.viewInitialized && this.roomName !== undefined) this.directory?.reconcileVisible(this.unprojectedList);
+        if (this.viewInitialized && this.roomName !== undefined) this.reconcileRoom();
       });
 
     this.dataService.deviceDataLoader
@@ -204,7 +205,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
             id: event.id, sessionEpoch: this.dataService.sessionEpoch,
             fromDevices: this.router.url.split(/[?#]/, 1)[0] === '/home/device',
           };
-          this.cardRead?.abort();
+          this.stopCardReads();
           this.directory?.clear();
           this.cancelPress();
         } else if (event instanceof NavigationEnd) {
@@ -237,7 +238,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.viewInitialized = false;
     this.navigation = undefined;
     this.cancelPress();
-    this.cardRead?.abort();
+    this.stopCardReads();
     this.directory?.clear();
     this.sortableGeneration++;
     this.sortable?.destroy();
@@ -387,8 +388,30 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.refresherEnabled.emit(enabled);
   }
 
-  private refreshCardStates(): void {
+  private stopCardReads(): void {
     this.cardRead?.abort();
+    this.stateRead?.controller.abort();
+    this.stateRead = undefined;
+  }
+
+  private reconcileRoom(): void {
+    const ids = this.unprojectedList;
+    this.directory?.reconcileVisible(ids);
+    const previous = this.stateRead;
+    if (!previous || previous.sessionEpoch !== this.dataService.sessionEpoch
+      || previous.members.size === ids.length && ids.every(id => previous.members.has(id))) return;
+    previous.controller.abort();
+    this.watchCardStates(ids);
+  }
+
+  private watchCardStates(ids: string[]): void {
+    const controller = new AbortController();
+    this.stateRead = { controller, members: new Set(ids), sessionEpoch: this.dataService.sessionEpoch };
+    void this.deviceUi.refreshCardStates(ids, controller.signal);
+  }
+
+  private refreshCardStates(): void {
+    this.stopCardReads();
 
     if (!this.viewInitialized || !this.appActive || this.navigation
       || this.router.url.split(/[?#]/, 1)[0] !== '/home/device') return;
@@ -399,12 +422,8 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
 
     // Read both real cards independently. A room can fold only its own visible members.
     const ids = this.unprojectedList;
-    const states = this.deviceUi.refreshCardStates(ids, controller.signal);
-    const directory = this.directory?.refresh(controller.signal, ids);
-    void (directory ? Promise.allSettled([states, directory]) : states)
-      .finally(() => {
-        if (this.cardRead === controller) this.cardRead = undefined;
-      });
+    this.watchCardStates(ids);
+    void this.directory?.refresh(controller.signal, ids);
   }
 
   // The parent tab owns cancellable BLE discovery for the whole inventory.

@@ -1,6 +1,7 @@
 import { Injectable, NgZone } from '@angular/core';
 import { isGatewayRoutedDevice } from './device-routing';
-import { BehaviorSubject, Observable, Subject } from 'rxjs';
+import { BehaviorSubject, Observable, Subject, Subscription } from 'rxjs';
+import type { BlinkerDevice } from '../model/device.model';
 
 import {
   DeviceV2EndpointAccess,
@@ -921,24 +922,53 @@ export class DeviceUiPort {
 
   async refreshCardStates(logicalDeviceIds: readonly string[], signal: AbortSignal): Promise<void> {
     const accountEpoch = this.data.sessionEpoch;
+    const inventory = this.data.device;
+    const current = () => !signal.aborted && this.active && this.data.sessionEpoch === accountEpoch
+      && this.data.device === inventory;
+    const eligible = (row: BlinkerDevice) => row?.config?.mode === 'bbp2' && row.cloudEnabled === true
+      && !row.config.disabled && !row.config.isPreview;
+    if (!current()) return;
 
-    const ids = [...new Set(logicalDeviceIds)].filter(id => {
-      const device = this.data.device?.dict?.[id];
+    // Inventory presence changes update the existing row, not the list loader.
+    // Keep watching those rows until the view aborts, even after initial reads.
+    const listeners = new Subscription();
+    const pending = new Map<string, BlinkerDevice>();
+    const reading = new Set<string>();
+    signal.addEventListener('abort', () => { listeners.unsubscribe(); pending.clear(); }, { once: true });
 
-      return device?.config.mode === 'bbp2' && device.cloudEnabled === true
-        && !device.config.disabled && !device.config.isPreview
-        && device.data?.cloudReachable !== false;
-    });
+    // Initial reads and genuine returns share four slots. Never open a direct
+    // link or acquire StateInterest here. waitUntilReady owns in-flight recovery.
+    const readNext = async (): Promise<void> => {
+      // Each freed slot can start the next card without waiting for a slow peer.
+      while (current() && reading.size < 4 && pending.size) {
+        const [id, row] = pending.entries().next().value!;
+        pending.delete(id);
+        if (reading.has(id) || this.data.getDevice(id) !== row || !eligible(row)
+          || row.data?.cloudReachable === false || this.inventoryCloudPause) continue;
+        reading.add(id);
+        try { await this.deviceV2.waitUntilReady(id, signal); }
+        catch { /* A presence report alone cannot mark a card synchronized. */ }
+        finally { reading.delete(id); }
+      }
+    };
 
-    // Read the broker's cached manifest/state with the account's existing grants.
-    // Do not use openConnection: list reads must not initiate BLE or Hub demand.
-    for (let offset = 0; offset < ids.length; offset += 4) {
-      if (signal.aborted || !this.active || this.data.sessionEpoch !== accountEpoch) return;
-
-      await Promise.allSettled(ids.slice(offset, offset + 4).map(id =>
-        this.deviceV2.waitUntilReady(id, signal),
-      ));
+    for (const id of new Set(logicalDeviceIds)) {
+      const row = this.data.getDevice(id);
+      if (!row || !eligible(row)) continue;
+      let reachable = row.data?.cloudReachable;
+      if (reachable !== false) pending.set(id, row);
+      listeners.add(row.subject?.subscribe(() => {
+        if (!current() || this.data.getDevice(id) !== row) return;
+        const before = reachable;
+        reachable = row.data?.cloudReachable;
+        if (before === reachable) return;
+        if (reachable !== true) { pending.delete(id); return; }
+        if (reading.has(id) || pending.has(id) || this.inventoryCloudPause) return;
+        pending.set(id, row);
+        void readNext();
+      }));
     }
+    await Promise.all(Array.from({ length: Math.min(4, pending.size) }, readNext));
   }
 
   async readStoredSnapshot(logicalDeviceId: string): Promise<DeviceUiSnapshot | undefined> {
