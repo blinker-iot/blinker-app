@@ -24,6 +24,7 @@ export interface MenuListItem {
   iconColor?: string;
   description?: string;
   value?: string;
+  valueDot?: boolean;
   badge?: string;
   route?: string;
   muted?: boolean;

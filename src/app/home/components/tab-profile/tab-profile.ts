@@ -20,10 +20,7 @@ import { UpdateService } from '../../../core/services/update.service';
 import { AuthService } from '../../../core/services/auth.service';
 import { UserService } from '../../../core/services/user.service';
 import { MessageService } from '../../../sections/message/message.service';
-import {
-  MenuListComponent,
-  MenuListItem,
-} from '../../../core/components/menu-list/menu-list';
+import { MenuListComponent } from '../../../core/components/menu-list/menu-list';
 import { createProfileMenuGroups } from './profile-menu.config';
 import { environment } from 'src/environments/environment';
 import { profileEntitlements } from './profile-entitlements';
@@ -55,6 +52,8 @@ export class TabProfileComponent implements OnInit, OnDestroy {
         roomNum: this.roomNum,
         receivedDeviceNum: this.receivedDeviceNum,
         ownedSharedDeviceCount: this.ownedSharedDeviceCount(),
+        currentVersion: this.currentVersion,
+        showNewVersion: this.showNewVersion,
       },
       (key, params) => this.translate.instant(key, params)
     );
@@ -213,14 +212,4 @@ export class TabProfileComponent implements OnInit, OnDestroy {
   logout() {
     this.authService.logout();
   }
-
-  selectMenuItem(item: MenuListItem): void {
-    if (item.id === 'logout') {
-      this.logout();
-      return;
-    }
-
-    this.goto(item.route);
-  }
-
 }

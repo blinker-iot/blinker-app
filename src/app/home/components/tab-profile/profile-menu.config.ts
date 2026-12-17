@@ -5,6 +5,8 @@ export interface ProfileMenuStats {
   roomNum: number;
   receivedDeviceNum: number | null;
   ownedSharedDeviceCount: number | null;
+  currentVersion: string;
+  showNewVersion: boolean;
 }
 
 export interface ProfileMenuGroup {
@@ -76,18 +78,16 @@ export function createProfileMenuGroups(
         {
           id: 'feedback',
           title: translate('PROFILE.FEEDBACK'),
+          icon: 'fa-message-dots',
           route: '/feedback',
         },
         {
           id: 'about',
           title: translate('PROFILE.ABOUT_US'),
+          icon: 'fa-circle-info',
+          value: translate('PROFILE.VERSION', { version: stats.currentVersion }),
+          valueDot: stats.showNewVersion,
           route: '/about',
-        },
-        {
-          id: 'logout',
-          title: translate('PROFILE.LOGOUT'),
-          danger: true,
-          showChevron: false,
         },
       ],
     },

@@ -62,41 +62,15 @@
     </section>
 
     @for (menuGroup of menuGroups; track menuGroup.id) {
-      @if (menuGroup.id === 'support') {
-        <div class="profile-support">
-          <div class="support-links">
-          @for (item of menuGroup.items; track item.id) {
-            @if (!item.danger) {
-              <button type="button" [class.feedback-entry]="item.id === 'feedback'" (click)="selectMenuItem(item)">{{ item.title }}</button>
-            }
-          }
-          </div>
-          @for (item of menuGroup.items; track item.id) {
-            @if (item.danger) {
-              <button type="button" class="support-logout" (click)="selectMenuItem(item)">{{ item.title }}</button>
-            }
-          }
-        </div>
-      } @else {
-        <section class="profile-menu-group" [attr.aria-labelledby]="'profile-group-' + menuGroup.id">
+      <section class="profile-menu-group" [attr.aria-labelledby]="menuGroup.title ? 'profile-group-' + menuGroup.id : null">
+        @if (menuGroup.title) {
           <h2 class="visually-hidden" [id]="'profile-group-' + menuGroup.id">{{ menuGroup.title }}</h2>
-          <app-menu-list appearance="settings" [items]="menuGroup.items"
-            (itemSelected)="selectMenuItem($event)"></app-menu-list>
-        </section>
-      }
+        }
+        <app-menu-list appearance="settings" [items]="menuGroup.items"
+          (itemSelected)="goto($event.route)"></app-menu-list>
+      </section>
     }
 
-    <div class="profile-version">
-      <span>
-        {{
-          'PROFILE.VERSION'
-            | translate: { version: currentVersion }
-        }}
-      </span>
-      @if (showNewVersion) {
-      <span class="version-dot" aria-hidden="true"></span>
-      }
-    </div>
-
+    <button type="button" class="support-logout" (click)="logout()">{{ 'PROFILE.LOGOUT' | translate }}</button>
   </div>
 </ion-content>

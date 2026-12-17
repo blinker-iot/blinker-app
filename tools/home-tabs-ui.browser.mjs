@@ -56,7 +56,7 @@ for (const marker of ['category-tabs', 'inspiration-grid', 'story-card', 'story-
   assert.ok(read(`${paths.community}.html`).includes(marker), `community: update ${marker} fixture`);
 }
 for (const marker of ['tool-section', 'appearance="settings"']) assert.ok(read(`${paths.tools}.html`).includes(marker), `tools: update ${marker} fixture`);
-for (const marker of ['account-card', 'account-entitlements', 'profile-menu-group', 'profile-version']) assert.ok(read(`${paths.profile}.html`).includes(marker), `profile: update ${marker} fixture`);
+for (const marker of ['account-card', 'account-entitlements', 'profile-menu-group', 'support-logout']) assert.ok(read(`${paths.profile}.html`).includes(marker), `profile: update ${marker} fixture`);
 const loginTemplate = read('src/app/sections/login/login.html');
 assert.match(loginTemplate, /<ion-header class="main-tab-header">/);
 assert.doesNotMatch(loginTemplate, /home-tab-header/);
@@ -85,15 +85,18 @@ function header(kind, search) {
   const categories = kind === 'community' ? `<div id="community-search-field">${search ? `<div class="search-field"><i aria-hidden="true">${glyph}</i><input type="search" aria-label="搜索本地示意内容" placeholder="搜索本地静态内容"/></div>` : ''}</div><div class="category-tabs" role="group" aria-label="内容分类">${['推荐', '灵感', '产品', '技巧', '很长的分类标签'].map((text, i) => `<button type="button" class="${i ? '' : 'active'}" aria-pressed="${!i}">${text}</button>`).join('')}</div>` : '';
   return `<ion-header class="${headerClasses[kind]}${search && kind === 'community' ? ' search-visible' : ''}"><ion-toolbar>${title(text)}${actions}</ion-toolbar>${categories}</ion-header>`;
 }
-const menu = entries => `<div class="menu-list menu-list--settings" role="group">${entries.map(([name, description]) => `<button type="button" class="menu-row"><span class="menu-icon" aria-hidden="true"><i>${glyph}</i></span><span class="menu-copy"><span class="menu-title">${name}</span>${description ? `<span class="menu-description">${description}</span>` : ''}</span><i class="menu-arrow" aria-hidden="true">${glyph}</i></button>`).join('')}</div>`;
+const menu = entries => `<div class="menu-list menu-list--settings" role="group">${entries.map(([name, description, value]) => `<button type="button" class="menu-row"><span class="menu-icon" aria-hidden="true"><i>${glyph}</i></span><span class="menu-copy"><span class="menu-title">${name}</span>${description ? `<span class="menu-description">${description}</span>` : ''}</span>${value ? `<span class="menu-value">${value}</span><span class="menu-value-dot" aria-hidden="true"></span>` : ''}<i class="menu-arrow" aria-hidden="true">${glyph}</i></button>`).join('')}</div>`;
 function content(kind) {
   if (kind === 'device') return `<div slot="fixed" class="room-list-fixed"><probe-rooms></probe-rooms></div><div class="device-page"><div class="empty-devices"><div class="empty-icon" aria-hidden="true">${glyph}</div><h2>还没有设备</h2><p>添加设备，开始连接你的智能生活。</p><button type="button" data-last>添加设备</button></div></div>`;
   if (kind === 'community') return `<div class="discover-content"><p class="local-preview-note">本地静态内容预览，不代表真实设备或服务。</p><div id="community-results">${['智能灵感', '使用技巧'].map(label => `<section class="content-section"><div class="section-heading"><h2>${label}</h2><button type="button" class="view-all">查看全部</button></div><div class="inspiration-grid"><article class="story-card"><div class="story-image"><span class="category-label">${label}</span></div><div class="story-copy"><h3>${longName}</h3><p>这是一段需要自然换行的本地静态描述。${longToken}</p></div></article></div></section>`).join('')}<section class="content-section product-section"><div class="section-heading"><h2>产品预览</h2><button type="button" class="view-all">查看全部</button></div><div class="product-list">${[1, 2, 3].map(i => `<article class="product-card" ${i === 3 ? 'data-last' : ''}><div class="product-image" aria-hidden="true"></div><div class="product-copy"><h3>本地产品示意 ${longToken}</h3><p>这是可换行的产品说明。${longToken}</p><small>静态预览，非可购买产品</small></div></article>`).join('')}</div></section></div></div>`;
   if (kind === 'tools') return `<div class="tools-page">${[1, 2, 3].map(i => `<section class="tool-section" ${i === 3 ? 'data-last' : ''}><h2>工具分组 ${i} ${longToken}</h2><app-menu-list data-menu="tools"></app-menu-list></section>`).join('')}</div>`;
-  return `<div class="profile-content"><section class="account-card"><h2 class="visually-hidden">账号与权益</h2><button class="user-info" type="button"><span class="avatar" aria-hidden="true"><span>B</span></span><span class="info"><span class="name">${longName}</span></span><i class="profile-arrow" aria-hidden="true">${glyph}</i></button><div class="account-card-details"><dl class="account-entitlements"><div class="account-plan"><dt class="visually-hidden">套餐</dt><dd><span class="plan-badge">套餐待查询</span></dd></div><div class="account-quota"><dt>自有设备额度</dt><dd class="device-quota">待查询</dd></div></dl><button type="button" class="account-refresh" aria-label="刷新账号权益">${glyph}</button></div><p class="account-hint">共享设备不计入自有设备额度。</p></section>${[1, 2].map(i => `<section class="profile-menu-group"><h2 class="visually-hidden">功能分组 ${i}</h2><app-menu-list data-menu="profile"></app-menu-list></section>`).join('')}<div class="profile-support"><div class="support-links"><button type="button">意见反馈</button><button type="button">关于我们</button></div><button type="button" class="support-logout">退出登录</button></div><div class="profile-version" data-last><span>版本 LOCAL-FIXTURE</span><span class="version-dot" aria-hidden="true"></span></div></div>`;
+  return `<div class="profile-content"><section class="account-card"><h2 class="visually-hidden">账号与权益</h2><button class="user-info" type="button"><span class="avatar" aria-hidden="true"><span>B</span></span><span class="info"><span class="name">${longName}</span></span><i class="profile-arrow" aria-hidden="true">${glyph}</i></button><div class="account-card-details"><dl class="account-entitlements"><div class="account-plan"><dt class="visually-hidden">套餐</dt><dd><span class="plan-badge">套餐待查询</span></dd></div><div class="account-quota"><dt>自有设备额度</dt><dd class="device-quota">待查询</dd></div></dl><button type="button" class="account-refresh" aria-label="刷新账号权益">${glyph}</button></div><p class="account-hint">共享设备不计入自有设备额度。</p></section>${[1, 2, 3].map(i => `<section class="profile-menu-group"><h2 class="visually-hidden">功能分组 ${i}</h2><app-menu-list appearance="settings" data-menu="${i === 3 ? 'support' : 'profile'}"></app-menu-list></section>`).join('')}<button type="button" class="support-logout" data-last>退出登录</button></div>`;
 }
 const fixtures = Object.fromEntries(Object.keys(paths).map(kind => [kind, content(kind)]));
-const menuFixture = menu([[`本地功能 ${longName}`, `说明 ${longToken}`], ['另一项本地功能', '不调用真实功能']]);
+const menuFixture = {
+  standard: menu([[`本地功能 ${longName}`, `说明 ${longToken}`], ['另一项本地功能', '不调用真实功能']]),
+  support: menu([['反馈'], ['关于我们', '', '版本 LOCAL-FIXTURE']]),
+};
 const scaffoldCss = '*{box-sizing:border-box}svg{width:1em;height:1em;fill:none;stroke:currentColor;stroke-width:1.7;vertical-align:middle}button,input{font-family:inherit}';
 
 const server = createServer((request, response) => {
@@ -203,7 +206,7 @@ try {
         tab.append(host);
         host.attachShadow({ mode: 'open' }).innerHTML = `<style>${baseCss}${headerCss}${maskCss}${styles[kind]}${scaffoldCss}:host{position:absolute;inset:0;display:block}</style>${headers[kind]}<ion-content fullscreen><div slot="fixed" class="top-scroll-mask" aria-hidden="true"></div>${fixtures[kind]}</ion-content>`;
         for (const menu of host.shadowRoot.querySelectorAll('app-menu-list')) {
-          menu.attachShadow({ mode: 'open' }).innerHTML = `<style>${menuCss}${scaffoldCss}</style>${menuFixture}`;
+          menu.attachShadow({ mode: 'open' }).innerHTML = `<style>${menuCss}${scaffoldCss}</style>${menu.dataset.menu === 'support' ? menuFixture.support : menuFixture.standard}`;
         }
         const rooms = host.shadowRoot.querySelector('probe-rooms');
         if (rooms) rooms.attachShadow({ mode: 'open' }).innerHTML = `<style>${roomsCss}${scaffoldCss}</style><div class="room-filter"><div class="room-scroll" role="group" aria-label="设备区域">${['全部', '客厅', '卧室'].map((name, i) => `<button class="room-chip ${i ? '' : 'selected'}" aria-pressed="${!i}">${name}</button>`).join('')}</div></div>`;
@@ -238,7 +241,7 @@ try {
         const scroll = await root.querySelector('ion-content').getScrollElement();
         scroll.scrollTop = 0;
         await new Promise(resolve => requestAnimationFrame(resolve));
-        const sectionSelector = kind === 'community' ? '.content-section' : kind === 'tools' ? '.tool-section' : '.account-card,.profile-menu-group,.profile-support,.profile-version';
+        const sectionSelector = kind === 'community' ? '.content-section' : kind === 'tools' ? '.tool-section' : '.account-card,.profile-menu-group,.support-logout';
         const sections = kind === 'device' ? [] : [...root.querySelectorAll(sectionSelector)].map(box);
         const first = root.querySelector(kind === 'community' ? '.local-preview-note' : kind === 'tools' ? '.tool-section' : kind === 'profile' ? '.account-card' : '.empty-devices');
         const text = [...root.querySelectorAll('.story-copy h3,.story-copy p,.product-copy h3,.product-copy p,.product-copy small,.name,.account-hint,.tool-section h2')].map(element => {

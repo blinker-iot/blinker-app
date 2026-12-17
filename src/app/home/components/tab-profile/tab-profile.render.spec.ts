@@ -59,7 +59,6 @@ describe('profile entitlement production template', () => {
     const h = await render(name, limit, 1);
     expect(h.element.querySelector('.plan-badge')?.textContent?.trim()).toBe(name);
     expect(h.element.querySelector('.device-quota')?.textContent?.trim()).toBe(`1 / ${limit} 台`);
-    expect(h.element.querySelectorAll('app-menu-list')).toHaveLength(2);
     expect(h.users.getAllInfo).not.toHaveBeenCalled();
   });
 
@@ -114,23 +113,33 @@ describe('profile entitlement production template', () => {
     expect(h.navigation.navigateForward).toHaveBeenCalledExactlyOnceWith('/settings');
     expect(h.element.querySelector('[aria-labelledby="profile-group-devices"]')?.textContent).toContain('设备管理');
     expect(h.element.querySelector('[aria-labelledby="profile-group-connections"]')?.textContent).toContain('连接与服务');
-    expect(h.element.querySelectorAll('.menu-list--settings')).toHaveLength(2);
-    expect(h.element.querySelectorAll('.menu-row')).toHaveLength(4);
+    expect(h.element.querySelectorAll('.menu-list--settings')).toHaveLength(3);
+    expect(h.element.querySelectorAll('.menu-row')).toHaveLength(6);
   });
 
-  it('retains feedback, about and a separately placed logout without making another service route', async () => {
+  it('groups feedback and about with the installed version and keeps logout separate', async () => {
     const h = await render('Free', 2, 1);
-    const links = h.element.querySelectorAll<HTMLButtonElement>('.support-links button');
-    expect(Array.from(links, button => button.textContent?.trim())).toEqual(['反馈', '关于我们']);
+    const links = h.element.querySelectorAll<HTMLButtonElement>('.profile-menu-group:last-of-type .menu-row');
+    expect(Array.from(links, button => button.querySelector('.menu-title')?.textContent?.trim())).toEqual(['反馈', '关于我们']);
+    expect(links[0].querySelector('.fa-message-dots')).not.toBeNull();
+    expect(links[1].querySelector('.fa-circle-info')).not.toBeNull();
+    expect(links[1].querySelector('.menu-value')?.textContent?.trim()).toBe('版本 3.0.0');
+    expect(h.element.querySelector('.menu-value-dot')).toBeNull();
     links[0].click(); links[1].click();
-    h.element.querySelector<HTMLButtonElement>('.support-logout')!.click();
+    expect(h.auth.logout).not.toHaveBeenCalled();
+    h.element.querySelector<HTMLButtonElement>('.profile-content > .support-logout')!.click();
     expect(h.navigation.navigateForward.mock.calls).toEqual([['/feedback'], ['/about']]);
     expect(h.auth.logout).toHaveBeenCalledOnce();
     expect(h.users.getAllInfo).not.toHaveBeenCalled();
   });
 
-  it('shows an unknown version instead of a fabricated release number', async () => {
+  it('shows the update dot in the about row and keeps the unknown version fallback', async () => {
     const h = await render('Free', 2, 1, '');
-    expect(h.element.querySelector('.profile-version')?.textContent?.trim()).toBe('版本 —');
+    h.update.hasNewVersion = true;
+    h.fixture.changeDetectorRef.markForCheck();
+    await h.fixture.whenStable();
+    const about = h.element.querySelector('.profile-menu-group:last-of-type .menu-row:last-child')!;
+    expect(about.querySelector('.menu-value')?.textContent?.trim()).toBe('版本 —');
+    expect(about.querySelector('.menu-value-dot')).not.toBeNull();
   });
 });

@@ -160,46 +160,14 @@ ion-content {
 
 app-menu-list { display: block; }
 
-.profile-support { text-align: center; }
-
-.support-links {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0 8px;
-}
-
-.support-links button,
 .support-logout {
-  @include settings.icon-button;
+  @include settings.button;
 
-  flex: 0 1 auto;
-  padding: 12px 8px;
-  font-size: 0.8125rem;
-  line-height: 1.5;
-  overflow-wrap: anywhere;
-}
-
-.support-logout { margin-top: 8px; color: var(--ion-color-danger); }
-
-.profile-version {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  color: var(--blinker-text-secondary);
-  font-size: 0.75rem;
-  line-height: 1.5;
-  text-align: center;
-  overflow-wrap: anywhere;
-}
-
-.version-dot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 auto;
-  border-radius: 50%;
-  background: var(--ion-color-primary);
+  border-radius: 22px;
+  background: var(--blinker-surface);
+  color: var(--ion-color-danger);
+  font-size: 0.9375rem;
+  font-weight: 500;
 }
 
 .notice-badge {
@@ -229,20 +197,4 @@ app-menu-list { display: block; }
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
-}
-
-// Give the feedback entry its own visible touch target without changing navigation.
-.support-links button.feedback-entry {
-  min-inline-size: 120px;
-  min-block-size: 48px;
-  padding: 12px 20px;
-  font-size: 1rem;
-  font-weight: 600;
-  color: var(--ion-color-primary);
-  border: 1px solid currentColor;
-  border-radius: 12px;
-}
-.support-links button.feedback-entry:focus-visible {
-  outline: 3px solid var(--ion-color-primary);
-  outline-offset: 3px;
 }

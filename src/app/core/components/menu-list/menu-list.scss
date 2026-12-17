@@ -98,6 +98,13 @@
   flex: 0 0 auto;
 }
 
+.menu-value-dot {
+  flex: 0 0 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ion-color-primary);
+}
+
 .menu-badge {
   padding: 3px 6px;
   border-radius: 6px;

@@ -24,7 +24,7 @@ describe('profile account refresh', () => {
       { instant: (key: string, params?: unknown) => `${key}:${JSON.stringify(params)}` } as any,
       navigation as any, messages as any, users as any, sharingService as any, router as any,
       { active: new BehaviorSubject(true) } as any);
-    return { data, users, component, messages, update, auth, navigation, sharingService, router };
+    return { data, users, component, messages, update, sharingService, router };
   }
 
   it('does not add a new auto-refresh or polling chain on initialization', () => {
@@ -195,15 +195,5 @@ describe('profile account refresh', () => {
     h.update.currentVersion = '3.0.0';
     expect(h.component.roomNum).toBe(1);
     expect(h.component.currentVersion).toBe('3.0.0');
-  });
-
-  it('keeps support navigation and logout on their original handlers', () => {
-    const h = harness();
-    h.component.selectMenuItem({ id: 'feedback', title: 'Feedback', route: '/feedback' });
-    h.component.selectMenuItem({ id: 'about', title: 'About', route: '/about' });
-    h.component.selectMenuItem({ id: 'logout', title: 'Logout', danger: true });
-    expect(h.navigation.navigateForward.mock.calls).toEqual([['/feedback'], ['/about']]);
-    expect(h.auth.logout).toHaveBeenCalledOnce();
-    expect(h.users.getAllInfo).not.toHaveBeenCalled();
   });
 });
