@@ -1,7 +1,7 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
-import { BehaviorSubject, firstValueFrom, map } from 'rxjs';
+import { BehaviorSubject, catchError, firstValueFrom, from, map, of, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource, legacySource, canUseLegacySource } from '../model/legacy-import.model';
 import { DataService } from './data.service';
@@ -64,10 +64,21 @@ export class LegacyImportService {
   }
 
   linkedTo(logicalDeviceId: string) {
-    // The current panel renders a transient default and never needs to wait for
-    // import metadata or write a fallback over the saved source layout.
+    // The inventory carries layout.format but deliberately omits layout.data.
     if (this.loadedEpoch !== this.data.sessionEpoch) void this.load().catch(() => undefined);
     return this.records.pipe(map(records => records.find(record => record.logicalDeviceId === logicalDeviceId)));
+  }
+
+  linkedLayout(logicalDeviceId: string) {
+    return this.linkedTo(logicalDeviceId).pipe(switchMap(record => {
+      if (!record?.snapshot.layout || record.snapshot.layout.format === 'none') return of(record);
+      // Only the open device needs a full source snapshot. Discard late results
+      // after a list, binding or account change. Never sync or re-enroll here.
+      return from(this.detail(record)).pipe(
+        map(detail => detail.logicalDeviceId === logicalDeviceId ? detail : undefined),
+        catchError(() => of(this.loadedEpoch === this.data.sessionEpoch ? record : undefined)),
+      );
+    }));
   }
 
   private async loadPages(epoch: number): Promise<LegacyImportRecord[]> {

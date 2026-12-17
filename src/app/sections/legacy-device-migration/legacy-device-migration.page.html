@@ -13,7 +13,9 @@
       @if (selected; as record) {
         <h1>{{ record.snapshot.displayName || record.snapshot.deviceName }}</h1>
         <p>资料已同步 · {{ record.logicalDeviceId ? '已注册，接入状态请查看设备' : '待接入' }}</p>
-        <p class="notice">配置恢复：待固件适配。已保存的旧布局和参数不会自动覆盖新设备。</p>
+        @if (record.snapshot.layout && record.snapshot.layout.format !== 'none') {
+          <app-imported-layout [record]="record" />
+        }
         <section>
           <h2>设备资料</h2>
           <dl>
@@ -46,7 +48,7 @@
           @for (entry of record.snapshot.display || {} | keyvalue; track entry.key) {
             <p>{{ entry.key }}：{{ entry.value | json }}</p>
           }
-          <details><summary>旧布局 · 待适配</summary><pre>{{ record.snapshot.layout | json }}</pre></details>
+          <details><summary>查看原始布局</summary><pre>{{ record.snapshot.layout | json }}</pre></details>
           <details><summary>设备参数 · 待适配</summary><pre>{{ record.snapshot.parameters | json }}</pre></details>
           <p>低功耗 freq 表示旧端在线有效期，不等同于新版上报周期。参数来源不明的内容不会展示或下发。</p>
         </section>
@@ -137,7 +139,7 @@
           <h2>接入前准备</h2>
           <div class="tips">
             <i class="fa-light fa-microchip" aria-hidden="true"></i>
-            <p>请先为设备安装 V2 固件。<br />旧布局和参数不会自动恢复。</p>
+            <p>选择设备即可查看和编辑旧界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
           </div>
           <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备接入</button>
         }

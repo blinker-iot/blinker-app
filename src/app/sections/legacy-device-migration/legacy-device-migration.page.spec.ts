@@ -63,7 +63,9 @@ describe('legacy device automatic import', () => {
   it('renders the saved source and passes only its identifier to the cloud guide', async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: {
-      ...item.snapshot, layout: { format: 'layouter', data: { version: '2.0.0' } },
+      ...item.snapshot, layout: { format: 'layouter', data: { version: '2.0.0', dashboard: [
+        { type: 'num', key: 'old-humidity', t0: '湿度', x: 0, y: 0, cols: 4, rows: 2 },
+      ] } },
     } }) };
     const nav = { navigateForward: vi.fn() };
     await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
@@ -79,6 +81,7 @@ describe('legacy device automatic import', () => {
     fixture.detectChanges();
     const root: HTMLElement = fixture.nativeElement;
     expect(root.querySelector('details')?.textContent).toContain('2.0.0');
+      expect(root.querySelector('app-imported-layout [data-key="old-humidity"]')).toBeTruthy();
     root.querySelector<HTMLButtonElement>('.actions button')!.click();
     expect(nav.navigateForward).toHaveBeenCalledWith('/guide/key', {
       queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },

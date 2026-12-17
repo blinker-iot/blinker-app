@@ -13,6 +13,7 @@ import {
 } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
+import { ImportedLayoutComponent } from '../../device/imported-layout/imported-layout';
 
 const ISSUE_LABELS: Record<string, string> = {
   source_unavailable: '来源已不可用，请重新核对旧账号设备归属',
@@ -43,7 +44,7 @@ const ISSUE_LABELS: Record<string, string> = {
   selector: 'app-legacy-device-migration',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar],
+  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, ImportedLayoutComponent],
   templateUrl: './legacy-device-migration.page.html',
   styleUrls: ['./legacy-device-migration.page.scss'],
 })

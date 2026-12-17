@@ -43,6 +43,9 @@ import {
 import { Subscription } from 'rxjs';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
+import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
+import { readOriginalDocument } from '../imported-layout/imported-document';
+import { acceptsOriginalCommand, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -131,6 +134,7 @@ function emptySnapshot(): DeviceUiSnapshot {
     TelemetryChartComponent,
     PageLayoutPanelComponent,
     CustomPanelFrameComponent,
+    ImportedLayoutComponent,
     PanelEditorPage,
   ],
   templateUrl: './device-v2.page.html',
@@ -139,11 +143,17 @@ function emptySnapshot(): DeviceUiSnapshot {
 
 export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @ViewChild(PanelEditorPage) panelEditor?: PanelEditorPage;
+  @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
   @Output() panelEditChanged = new EventEmitter<void>();
   panelEditSession?: EmbeddedPanelSession;
   get panelRevision(): number { return this.storedLayout?.revision ?? 0; }
 
   beginPanelEdit(): boolean {
+    if (this.showOriginal && this.originalEditor) {
+      if (!this.canEdit || this.device.config.canEditConsole === false) return false;
+      this.originalEditor.edit();
+      return true;
+    }
     if (this.customMode || !this.canEdit || this.device.config.canEditConsole === false
       || !this.panelLayoutReady || !this.layout || !this.snapshot.manifestAccepted || this.pending.size || this.layoutStale || this.layoutError) return false;
     if (cloudConsole(this.device) && (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion
@@ -184,6 +194,23 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() embedded = false;
 
   legacyRecord?: LegacyImportRecord;
+  hasOriginal = false;
+  useModern = false;
+  editingOriginal = false;
+  get showOriginal(): boolean {
+    return this.hasOriginal && !this.useModern && !this.customMode && !this.device.config.isShared
+      && !this.snapshot.accessInvalidated && !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId;
+  }
+
+  onOriginalCommand(command: ImportedCommand): void {
+    const { field, widget, value, scope } = command;
+    const current = this.endpointsByKey.get(field.key);
+    if (!this.showOriginal || this.editingOriginal || this.legacyRecord?.snapshot.disabled || !this.canControl
+      || scope !== this.controlScope || current !== field || this.pending.has(field.key)
+      || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
+      || !acceptsOriginalCommand(widget, field, value)) return;
+    void this.send(field, value, scope);
+  }
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
 
@@ -258,7 +285,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get timingText(): string { return clientTimingSummary('control'); }
   private history?: EndpointHistory;
   private readonly drafts = new Map<string, string>();
-  private readonly fieldErrors = new Map<string, string>();
+  readonly fieldErrors = new Map<string, string>();
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
   private readonly subscriptions = new Subscription();
   private deviceSubscriptions = new Subscription();
@@ -450,7 +477,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return !this.readOnly && this.connectionReady;
   }
 
-  private get controlScope(): string {
+  get controlScope(): string {
     return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.commandGeneration,
       this.holdEpoch, this.snapshot.manifestFingerprint]);
   }
@@ -718,11 +745,19 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.cloudAccountReady = undefined;
 
     this.legacyRecord = undefined;
+    this.hasOriginal = this.useModern = this.editingOriginal = false;
     if (!nextId) return;
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
-      this.deviceSubscriptions.add(this.legacyImports.linkedTo(nextId).subscribe(record => {
-        this.legacyRecord = session === this.host.sessionVersion ? record : undefined;
+      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
+        const next = session === this.host.sessionVersion ? record : undefined;
+        if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
+          && next.sourceId === this.legacyRecord.sourceId && this.hasOriginal
+          && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
+          && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
+        this.legacyRecord = next;
+        this.editingOriginal = false;
+        this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
         this.requestRender();
       }));
     }

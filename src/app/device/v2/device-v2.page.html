@@ -32,7 +32,7 @@
 
     <small class="client-timing" hidden data-client-timing-page="control" [attr.data-client-timings]="timingJson">{{ timingText }}</small>
 
-    @if (showingSavedPanel) {
+    @if (showingSavedPanel && !showOriginal) {
       <section class="notice connection-note" role="status">
         <i class="fa-light fa-link-slash" aria-hidden="true"></i>
         <div>
@@ -58,12 +58,18 @@
 
     @if (legacyRecord && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
       <section class="notice">
-        <span>{{ hasLegacyLayout(legacyRecord) ? '旧布局已保留，尚未自动应用' : '已关联旧设备资料' }}</span>
+        @if (hasOriginal) {
+          <ion-button size="small" fill="clear" [disabled]="editingOriginal" (click)="useModern = !useModern">
+            {{ useModern ? '查看旧界面' : '切换新版界面' }}
+          </ion-button>
+        } @else {
+          <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
+        }
         <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
       </section>
     }
 
-    @if (layoutStale && !customMode) {
+    @if (layoutStale && !customMode && !showOriginal) {
       <section class="notice">
         <span>{{ layoutStaleText }}</span>
         <ion-button
@@ -82,6 +88,11 @@
         <p>{{ offlineHint }}</p>
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
+    } @else if (showOriginal && legacyRecord) {
+      <app-imported-layout [record]="legacyRecord" [endpoints]="snapshot.endpoints"
+        [editable]="canEdit && device.config.canEditConsole !== false" [controlEnabled]="canControl"
+        [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
+        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event" />
     } @else if (customPanel) {
       <app-custom-panel-frame [document]="customPanel" [cards]="panelCards" [interactive]="canControl"
         [readOnlyScroll]="!canControl" [active]="viewActive" (action)="onPanelAction($event)" />

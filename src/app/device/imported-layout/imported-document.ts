@@ -1,0 +1,179 @@
+import type { LegacyDeviceSnapshot } from '../../core/model/legacy-import.model';
+import { decodeOriginalZipson } from './original-zipson';
+
+export type OriginalWidget = {
+  type: string;
+  key: string;
+  x: number;
+  y: number;
+  cols: number;
+  rows: number;
+  lstyle: number;
+  [key: string]: any;
+};
+
+export type OriginalDocument = {
+  dashboard: OriginalWidget[];
+  config: Record<string, any>;
+  [key: string]: any;
+};
+
+type Fields = Record<string, unknown>;
+
+const COLUMNS = 8;
+const MAX_ROWS = 200;
+const MAX_WIDGETS = 200;
+const blockedNames = new Set(['__proto__', 'prototype', 'constructor']);
+
+function record(value: unknown): value is Fields {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Import data only. Never call a model's getters, toJSON or valueOf. Charge
+// both the outer JSON and any nested JSON strings against the same budget.
+function reader() {
+  let nodes = 32_768;
+  let characters = 1024 * 1024;
+
+  function charge(text: string) {
+    characters -= text.length;
+    if (characters < 0) throw new RangeError();
+  }
+
+  function copy(value: unknown, depth = 0): unknown {
+    if (--nodes < 0 || depth > 20) throw new RangeError();
+    if (typeof value === 'string') charge(value);
+    if (value == null || typeof value === 'string' || typeof value === 'boolean') return value;
+    if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+    if (typeof value !== 'object') throw new TypeError();
+
+    const array = Array.isArray(value);
+    const proto = Object.getPrototypeOf(value);
+    if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) {
+      throw new TypeError();
+    }
+    if (array && value.length > nodes) throw new RangeError();
+    const result: Fields | unknown[] = array ? [] : {};
+    for (const key of Object.keys(value)) {
+      charge(key);
+      if (blockedNames.has(key)) continue;
+      if (array && !/^(0|[1-9]\d*)$/.test(key)) continue;
+      const entry = Object.getOwnPropertyDescriptor(value, key);
+      if (!entry || !('value' in entry)) throw new TypeError();
+      (result as Fields)[key] = copy(entry.value, depth + 1);
+    }
+    return result;
+  }
+
+  function parse(value: unknown): unknown {
+    for (let i = 0; i < 3 && typeof value === 'string'; i++) {
+      const text = value.trim();
+      if (text.startsWith('|') || /^\{[¨´¦]/.test(text)) return copy(decodeOriginalZipson(text));
+      if (!text || !['[', '{', '"'].includes(text[0])) return undefined;
+      value = copy(JSON.parse(text));
+    }
+    return value;
+  }
+
+  return { copy, parse };
+}
+
+function integer(value: unknown, low: number, high: number): number | undefined {
+  const n = typeof value === 'string' && /^-?\d+$/.test(value.trim()) ? Number(value) : value;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= low && n <= high ? n : undefined;
+}
+
+function widgets(items: unknown[]): OriginalWidget[] | undefined {
+  if (items.length > MAX_WIDGETS) return undefined;
+  // Gridster persists bottom, normal and top. Layer 3 is only for dragging.
+  const layers = [new Uint8Array(MAX_ROWS), new Uint8Array(MAX_ROWS), new Uint8Array(MAX_ROWS)];
+  const result: OriginalWidget[] = [];
+  const missing: OriginalWidget[] = [];
+  function reserve(widget: OriginalWidget) {
+    const occupied = layers[widget['layerIndex'] ?? 1];
+    const mask = ((1 << widget.cols) - 1) << widget.x;
+    for (let y = widget.y; y < widget.y + widget.rows; y++) occupied[y] |= mask;
+  }
+
+  for (const source of items) {
+    if (!record(source)) continue;
+    const type = source['type'];
+    const key = source['key'];
+    if (!(typeof type === 'string' && type) && !(typeof key === 'string' && key)) continue;
+    const cols = integer(source['cols'], 1, COLUMNS) ?? 1;
+    const rows = integer(source['rows'], 1, MAX_ROWS) ?? 1;
+    const widget: OriginalWidget = {
+      ...source,
+      type: typeof type === 'string' && type ? type : 'unknown',
+      key: typeof key === 'string' ? key : '',
+      x: integer(source['x'], 0, COLUMNS - cols) ?? -1,
+      y: integer(source['y'], 0, MAX_ROWS - rows) ?? -1,
+      cols, rows,
+      lstyle: integer(source['lstyle'], 0, Number.MAX_SAFE_INTEGER) ?? 0,
+    };
+    if (source['layerIndex'] != null) {
+      widget['layerIndex'] = integer(source['layerIndex'], 0, 2) ?? 1;
+    }
+    result.push(widget);
+    if (widget.x < 0 || widget.y < 0) missing.push(widget);
+    else reserve(widget);
+  }
+
+  // Fixed positions may deliberately overlap. Fill only missing positions,
+  // respecting an existing axis and keeping the original array order.
+  for (const widget of missing) {
+    const occupied = layers[widget['layerIndex'] ?? 1];
+    const left = Math.max(0, widget.x);
+    const top = Math.max(0, widget.y);
+    const right = widget.x < 0 ? COLUMNS - widget.cols : left;
+    const bottom = widget.y < 0 ? MAX_ROWS - widget.rows : top;
+    widget.x = left;
+    widget.y = top;
+    search: for (let y = top; y <= bottom; y++) {
+      for (let x = left; x <= right; x++) {
+        const mask = ((1 << widget.cols) - 1) << x;
+        let row = y;
+        while (row < y + widget.rows && !(occupied[row] & mask)) row++;
+        if (row === y + widget.rows) {
+          widget.x = x;
+          widget.y = y;
+          break search;
+        }
+      }
+    }
+    reserve(widget);
+  }
+  return result.length || !items.length ? result : undefined;
+}
+
+/** Read a saved migration detail or a locally edited copy. The summary
+ * returned by the list/preview APIs has only a format, with no layout data. */
+export function readOriginalDocument(layout: LegacyDeviceSnapshot['layout']): OriginalDocument | undefined {
+  try {
+    const { copy, parse } = reader();
+    const source = copy(layout);
+    if (!record(source) || !['layouter', 'dashboard', 'elements'].includes(source['format'] as string)) {
+      return undefined;
+    }
+    let raw = parse(source['data']);
+    let document: Fields = {};
+    for (let level = 0; level < 5; level++) {
+      if (Array.isArray(raw)) {
+        const dashboard = widgets(raw);
+        if (!dashboard) return undefined;
+        return { ...document, dashboard, config: record(document['config']) ? document['config'] : {} };
+      }
+      if (!record(raw)) return undefined;
+      // The old app stores a JSON string in config.layouter. Prefer a direct
+      // dashboard on subsequent reads so edits always supersede older fields.
+      const config = raw['config'];
+      const body: unknown = raw['dashboard'] ?? raw['elements'] ?? raw['layouter']
+        ?? (record(config) ? config['layouter'] ?? config['dashboard'] ?? config['elements'] : undefined);
+      document = { ...document, ...raw };
+      raw = parse(body);
+    }
+  } catch {
+    // Unsupported data, invalid JSON or a resource limit. Leave the original intact.
+  }
+  return undefined;
+}

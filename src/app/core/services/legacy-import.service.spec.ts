@@ -10,6 +10,40 @@ function harness(get = vi.fn()) {
 }
 
 describe('legacy source inventory', () => {
+  it('reads only the linked detail and leaves the original layout out of the list cache', async () => {
+    const summary = { ...source, logicalDeviceId: 'device_a', snapshot: { ...source.snapshot, layout: { format: 'layouter' } } };
+    const detail = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data: { dashboard: [
+      { type: 'tex', key: 'missing-key', t0: '标题' },
+    ] } } } };
+    const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: { items: [source, summary], nextCursor: null } }))
+      .mockReturnValueOnce(of({ status: 200, data: detail }));
+    const { service } = harness(get);
+    const update = vi.fn();
+    const sub = service.linkedLayout('device_a').subscribe(update);
+    await vi.waitFor(() => expect(update).toHaveBeenLastCalledWith(detail));
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get.mock.calls[1][0]).toBe(API.ACCOUNT.LEGACY_IMPORTS + '/devices/' + source.sourceId);
+    expect(service.records.value[0].snapshot.layout?.data).toBeUndefined();
+    sub.unsubscribe();
+  });
+
+  it('drops the late layout on unlink and a mismatched logical target', async () => {
+    const summary = { ...source, logicalDeviceId: 'device_a', snapshot: { ...source.snapshot, layout: { format: 'dashboard' } } };
+    const late = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: null } }))
+      .mockReturnValueOnce(late).mockReturnValueOnce(of({ status: 200, data: { ...summary, logicalDeviceId: 'device_b' } }));
+    const { service } = harness(get);
+    await service.load();
+    const update = vi.fn();
+    const sub = service.linkedLayout('device_a').subscribe(update);
+    service.records.next([]);
+    late.next({ status: 200, data: summary });
+    service.records.next([summary]);
+    await vi.waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls.every(([record]) => record === undefined)).toBe(true);
+    sub.unsubscribe();
+  });
+
   it('loads all source pages, deduplicates records and marks the routes as authenticated', async () => {
     const get = vi.fn()
       .mockReturnValueOnce(of({ status: 200, data: { items: [source], nextCursor: 'next' } }))

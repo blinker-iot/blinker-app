@@ -1,0 +1,315 @@
+// Render the actual imported Blinker dashboard and its legacy widgets in Angular.
+// A fresh, in-memory browser context owns all drafts. No server or www output.
+import assert from 'node:assert/strict';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
+import ts from 'typescript';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const evidence = process.env.WIDGET_BROWSER_EVIDENCE;
+if (evidence) assert.ok(statSync(evidence).isDirectory(), 'use an existing directory for the two optional screenshots');
+const require = createRequire(import.meta.url);
+const { chromium } = require(process.env.WIDGET_BROWSER_DRIVER || 'playwright');
+const sass = createRequire(require.resolve('@angular/build/package.json'))('sass');
+const css = path => sass.compile(resolve(root, path), {
+  logger: sass.Logger.silent, loadPaths: [resolve(root, 'node_modules')],
+}).css;
+
+// Extract literals only. Do not bootstrap the old app or execute its example actions.
+function originalExample() {
+  const path = resolve(root, 'src/app/device/layouter2/layouter2.ts');
+  const source = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest);
+  const property = source.statements.filter(ts.isClassDeclaration).flatMap(c => [...c.members])
+    .find(member => ts.isPropertyDeclaration(member) && member.name.getText(source) === 'demoDashboard');
+  function literal(node) {
+    if (ts.isStringLiteral(node)) return node.text;
+    if (ts.isNumericLiteral(node)) return Number(node.text);
+    if (ts.isArrayLiteralExpression(node)) return node.elements.map(literal);
+    if (ts.isObjectLiteralExpression(node)) return Object.fromEntries(node.properties.map(entry => {
+      assert.ok(ts.isPropertyAssignment(entry) && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)));
+      return [entry.name.text, literal(entry.initializer)];
+    }));
+    assert.fail('Review new demoDashboard fixture data before using it');
+  }
+  assert.ok(property?.initializer, 'missing original demoDashboard');
+  return literal(property.initializer);
+}
+
+const dashboard = originalExample();
+const record = {
+  sourceCollection: 'diy_devices', sourceId: '0123456789abcdef01234567',
+  snapshot: {
+    displayName: '原点灯入门示例', parameters: { private: 'fixture-only-parameter' },
+    layout: { format: 'layouter', data: { version: '2.0.0', config: {}, dashboard } },
+  },
+};
+
+const fixture = `
+import '@angular/compiler';
+import { Component, ChangeDetectorRef, Renderer2, inject, signal } from '@angular/core';
+import { bootstrapApplication } from '@angular/platform-browser';
+import { Subject } from 'rxjs';
+import { DataService } from './src/app/core/services/data.service';
+import { NativeService } from './src/app/core/services/native.service';
+import { LayouterService } from './src/app/device/layouter.service';
+import { ImportedLayoutComponent } from './src/app/device/imported-layout/imported-layout';
+import { WidgetButtonComponent } from './src/app/device/layouter2/widgets/widget-button/widget-button';
+import { WidgetNumberComponent } from './src/app/device/layouter2/widgets/widget-number/widget-number';
+import { WidgetRangeComponent } from './src/app/device/layouter2/widgets/widget-range/widget-range';
+import { WidgetInputComponent } from './src/app/device/layouter2/widgets/widget-input/widget-input';
+import { BRangeComponent } from './src/app/core/components/b-range/b-range';
+
+// Only constructor metadata missing from this JIT build. The actual templates,
+// inputs, service boundaries, drag handlers and persistence run unchanged.
+for (const [component, deps] of [
+  [WidgetButtonComponent, [Renderer2, NativeService, LayouterService]],
+  [WidgetNumberComponent, [ChangeDetectorRef]],
+  [WidgetRangeComponent, [LayouterService]],
+  [WidgetInputComponent, [LayouterService]],
+  [BRangeComponent, [Renderer2]],
+]) {
+  Object.defineProperty(component, 'ɵfac', { value: () => new component(...deps.map(dep => inject(dep))) });
+}
+const data = { auth: { uuid: 'fixture-owner', accessToken: 'fixture' }, sessionEpoch: 2, authDataChanged: new Subject() };
+const attempts = [];
+const fixture = window.layoutFixture = {
+  record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts,
+  changeOwner(uuid) {
+    data.auth = { uuid, accessToken: 'fixture' };
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+  },
+};
+@Component({
+  standalone: true, selector: 'fixture-root', imports: [ImportedLayoutComponent],
+  template: '<app-imported-layout [record]="model.record()" [endpoints]="model.endpoints()" '
+    + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\\'control\\')" />',
+})
+class Fixture { model = fixture; }
+bootstrapApplication(Fixture, { providers: [
+  { provide: DataService, useValue: data },
+  { provide: LayouterService, useValue: { send: () => attempts.push('legacy command') } },
+  { provide: NativeService, useValue: { vibrate: () => attempts.push('native action') } },
+]}).catch(error => { throw error; });
+`;
+
+const bundle = await build({
+  absWorkingDir: root, bundle: true, write: false, platform: 'browser', format: 'iife',
+  target: 'chrome120', tsconfig: 'tsconfig.app.json', logLevel: 'silent',
+  stdin: { contents: fixture, loader: 'ts', resolveDir: root },
+  plugins: [{ name: 'angular-resources', setup(builder) {
+    builder.onLoad({ filter: /[\\/]src[\\/].*\.ts$/ }, ({ path }) => {
+      if (path.includes('node_modules')) return;
+      const local = file => resolve(dirname(path), file);
+      const contents = readFileSync(path, 'utf8')
+        .replace(/templateUrl:\s*['"](.+?)['"]/g, (_, name) => 'template:' + JSON.stringify(readFileSync(local(name), 'utf8')))
+        .replace(/styleUrls:\s*\[\s*['"](.+?)['"]\s*\]/g, (_, name) => 'styles:[' + JSON.stringify(css(local(name))) + ']')
+        .replace(/styleUrl:\s*['"](.+?)['"]/g, (_, name) => 'styles:[' + JSON.stringify(css(local(name))) + ']');
+      return { loader: 'ts', contents };
+    });
+  } }],
+});
+const globalStyles = ['src/theme/variables.scss', 'src/global.scss'].map(css).join('\n');
+const browser = await chromium.launch({
+  headless: true, args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'],
+  ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}),
+});
+try {
+  const context = await browser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' });
+  const failures = [];
+  const origin = 'http://127.0.0.1/';
+  const icons = resolve(root, 'public/fontawesome6');
+  const fontPaths = new Map(readdirSync(resolve(icons, 'webfonts')).filter(name => name.endsWith('.woff2'))
+    .map(name => [origin + 'fontawesome6/webfonts/' + name, resolve(icons, 'webfonts', name)]));
+  await context.route('**/*', route => {
+    const request = route.request();
+    if (request.isNavigationRequest() && request.url() === origin) {
+      return route.fulfill({ contentType: 'text/html', body: '<!doctype html><html lang="zh"><head>'
+        + '<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
+        + '<meta http-equiv="Content-Security-Policy" content="connect-src \'none\'; object-src \'none\'; frame-src \'none\'">'
+        + '<link rel="stylesheet" href="fontawesome6/css/all.min.css"></head><body><fixture-root></fixture-root></body></html>' });
+    }
+    if (request.url() === origin + 'fontawesome6/css/all.min.css') {
+      return route.fulfill({ contentType: 'text/css', path: resolve(icons, 'css/all.min.css') });
+    }
+    if (fontPaths.has(request.url())) {
+      return route.fulfill({ contentType: 'font/woff2', path: fontPaths.get(request.url()) });
+    }
+    if (!['image', 'font'].includes(request.resourceType())) failures.push('unexpected ' + request.resourceType());
+    return route.abort();
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(6000);
+  page.on('pageerror', error => failures.push(error.message));
+  page.on('console', message => {
+    if (message.type() === 'error' && !message.text().startsWith('Failed to load resource')) {
+      failures.push(message.text().slice(0, 280));
+    }
+  });
+  await page.addInitScript(initial => { window.initialRecord = initial; }, record);
+
+  const layout = page.locator('app-imported-layout');
+  const tile = key => layout.locator('gridster-item[data-key="' + key + '"]');
+  const text = tile('tex-272').locator('widget-text .title');
+  const openEditor = () => layout.locator('.edit-layout').click();
+  const title = layout.locator('input[name="title"]');
+  const savedTitle = '客厅设备';
+  async function capture(state) {
+    if (!evidence) return;
+    await page.mouse.move(1, 1);
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.screenshot({ path: resolve(evidence, 'app30-original-' + state + '.png'), animations: 'disabled' });
+  }
+  async function quiet() {
+    assert.deepEqual(await page.evaluate(() => window.layoutFixture.attempts), [], 'display must never issue a command');
+    assert.deepEqual(failures, []);
+  }
+  async function mount(reload = false) {
+    if (reload) await page.reload(); else await page.goto(origin);
+    // The device sheet normally provides the scrolling viewport.
+    await page.addStyleTag({ content: globalStyles + '\nfixture-root { display:block; box-sizing:border-box; height:100vh; overflow:auto; padding:16px; }' });
+    await page.addScriptTag({ content: bundle.outputFiles[0].text });
+    await text.waitFor().catch(error => { assert.deepEqual(failures, []); throw error; });
+    await quiet();
+  }
+  async function atSize(width, height, moved) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction(({ width, moved }) => {
+      const grid = document.querySelector('gridster')?.getBoundingClientRect();
+      const item = document.querySelector('gridster-item[data-key="tex-272"]')?.getBoundingClientRect();
+      if (!grid || !item || Math.abs(grid.width - (width - 32)) > 2) return false;
+      const expected = moved ? grid.right - item.width : grid.left;
+      return Math.abs(expected - item.left) < 3 && Math.abs(item.width * 2 + 6 - grid.width) < 4
+        && [...document.querySelectorAll('gridster-item')].every(el => !el.getAnimations().length);
+    }, { width, moved }).catch(async error => {
+      console.log('grid did not settle', width, moved, failures, await layout.evaluate(el =>
+        [...el.querySelectorAll('gridster,gridster-item,.properties')].map(item => {
+          const { x, y, width, height } = item.getBoundingClientRect();
+          return [item.dataset.key || item.className, x, y, width, height, item.scrollLeft, item.getAnimations().length];
+        })));
+      throw error;
+    });
+    const info = await layout.evaluate(el => {
+      const cells = Array.from(el.querySelectorAll('gridster-item'), item => {
+        const { x, y, width, height } = item.getBoundingClientRect();
+        return { key: item.dataset.key, x, y, width, height };
+      });
+      return { cells, overflow: el.scrollWidth - el.clientWidth, left: el.querySelector('gridster').scrollLeft };
+    });
+    assert.ok(info.overflow <= 1, 'dashboard overflows by ' + info.overflow + 'px at ' + width);
+    assert.equal(info.left, 0, 'drag must not pan or clip the first column');
+    assert.equal(info.cells.length, dashboard.length);
+    for (const cell of info.cells) {
+      assert.ok(cell.x >= 0 && cell.x + cell.width <= width + 1 && cell.height > 0, cell.key + ' visible');
+    }
+    const box = key => info.cells.find(item => item.key === key);
+    assert.ok(box('num-abc').y > box('tex-272').y && box('debug').y > box('num-abc').y);
+    assert.ok(box('btn-123').x > box('num-abc').x && box('btn-abc').x > box('btn-123').x);
+    console.log('dashboard', width, height, moved ? 'edited' : 'original', info.cells.map(c => c.key));
+  }
+
+  await page.setViewportSize({ width: 320, height: 620 });
+  await mount();
+  assert.equal(await text.innerText(), 'blinker入门示例');
+  assert.equal(await layout.locator('widget-button').count(), 2);
+  assert.equal(await tile('num-abc').locator('widget-number .value').innerText(), '—');
+  assert.match(await tile('debug').locator('.monitor .header').innerText(), /只读/);
+  assert.equal((await tile('debug').locator('.monitor .display').innerText()).trim(), '暂无调试数据');
+  await atSize(320, 620, false);
+  await capture('view');
+  await atSize(390, 844, false);
+  await atSize(320, 620, false);
+  const face = tile('btn-abc').locator('button.face');
+  assert.ok(await face.isDisabled(), 'missing V2 fields must not enable a button');
+  await face.dispatchEvent('click');
+  await quiet();
+
+  // Move the original 4-column title across the empty half of the first row.
+  await openEditor();
+  const handle = tile('tex-272').locator('.original-handle');
+  await handle.waitFor();
+  await atSize(320, 620, false);
+  const start = await handle.boundingBox();
+  const grid = await layout.locator('gridster').boundingBox();
+  const x = start.x + start.width / 2, y = start.y + start.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + (grid.width + 6) / 2, y, { steps: 18 });
+  const dragged = await tile('tex-272').boundingBox();
+  assert.ok(dragged.x > x, 'real pointer movement should move the title across the grid');
+  // Hold briefly at the right-hand edge so Gridster has time to auto-scroll.
+  await page.waitForTimeout(100);
+  await page.mouse.up();
+  // Let Angular process release and the browser's click before any new tap.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.ok(!await title.isVisible(), 'releasing a drag must not open the edit form');
+  await atSize(320, 620, true);
+  await capture('edit');
+  await handle.click();
+  assert.equal(await title.inputValue(), 'blinker入门示例');
+  assert.equal(await layout.getByLabel('左侧空列').inputValue(), '4');
+  assert.equal(await layout.locator('input[name="key"]').inputValue(), 'tex-272');
+  await title.fill(savedTitle);
+  await layout.locator('.apply-widget').click();
+  await text.waitFor();
+  assert.equal(await text.innerText(), savedTitle);
+  assert.equal(await page.evaluate(() => localStorage.length), 0, 'applying only edits a draft');
+  await layout.locator('.save-layout').click();
+  await layout.getByText('已保存到本机', { exact: true }).waitFor();
+  const snapshot = () => page.evaluate(() => Object.entries(localStorage));
+  const saved = await snapshot();
+  assert.equal(saved.length, 1);
+  assert.ok(saved[0][0].startsWith('blinker:original-layout:'));
+  assert.ok(!saved[0][1].includes('fixture-only-parameter'));
+  assert.deepEqual(await page.evaluate(() => window.initialRecord), record);
+  await quiet();
+  await mount(true);
+  assert.equal(await text.innerText(), savedTitle);
+  await atSize(390, 844, true);
+
+  // A stale editor cannot save under either identity after an account change.
+  await openEditor();
+  await layout.locator('.restore').click();
+  await layout.getByText('blinker入门示例', { exact: true }).waitFor();
+  assert.equal(await text.innerText(), 'blinker入门示例');
+  await page.evaluate(() => window.layoutFixture.changeOwner('fixture-other'));
+  await layout.locator('.save-layout').click();
+  await layout.getByText(/账号尚未就绪/).waitFor();
+  assert.deepEqual(await snapshot(), saved);
+  await layout.locator('.cancel-layout').click();
+  await page.evaluate(() => window.layoutFixture.record.set(structuredClone(window.initialRecord)));
+  await page.waitForFunction(() => document.querySelector('widget-text .title')?.textContent === 'blinker入门示例');
+  await atSize(320, 620, false);
+
+  // Repeated display keys retain their positions. Neither an ambiguous V2
+  // binding nor a same-key property of the wrong kind can actuate a button.
+  await page.evaluate(() => {
+    const model = window.layoutFixture;
+    const next = structuredClone(window.initialRecord);
+    next.logicalDeviceId = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    next.snapshot.layout.data.dashboard.push({ type: 'tex', key: 'tex-272', t0: '第二条文字',
+      x: 4, y: 0, cols: 4, rows: 1, lstyle: 1 });
+    const duplicate = { key: 'btn-abc', role: 'action', valueType: 'null', writable: true, manifestKind: 1, manifestType: 0 };
+    model.endpoints.set([{ ...duplicate, id: 1 }, { ...duplicate, id: 2 },
+      { ...duplicate, id: 3, key: 'btn-123', role: 'property', valueType: 'boolean', readable: true, value: true },
+      { key: 'num-abc', id: 4, role: 'property', valueType: 'number', readable: true, value: 0 }]);
+    model.enabled.set(true);
+    model.record.set(next);
+  });
+  await layout.getByText('第二条文字', { exact: true }).waitFor();
+  assert.deepEqual(await text.allTextContents(), ['blinker入门示例', '第二条文字']);
+  assert.equal(await tile('num-abc').locator('widget-number .value').innerText(), '0');
+  for (const key of ['btn-abc', 'btn-123']) {
+    const button = tile(key).locator('button.face');
+    assert.ok(await button.isDisabled(), key + ' rejects ambiguous or incompatible fields');
+    await button.dispatchEvent('click');
+  }
+  assert.deepEqual(await snapshot(), saved);
+  await quiet();
+  console.log('PASS: imported layout, pointer drag, local editing, account isolation and safe bindings');
+} finally {
+  await browser.close();
+}

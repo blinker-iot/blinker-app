@@ -1,0 +1,123 @@
+@for (target of [binding]; track target) {
+  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label">
+    @switch (type) {
+      @case ('tex') {
+        <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor">
+          @if (showTextIcon || display.lstyle === 4) {
+            <i [class]="showTextIcon ? display.ico : 'fal fa-font'" aria-hidden="true"></i>
+          }
+          @if (display.lstyle !== 4) {
+            <div class="contentbox">
+              <widget-text [widget]="display" [device]="displayDevice" [isDemo]="true" />
+              @if (subtitle && (display.lstyle === 2 || display.lstyle === 3 || display.lstyle === 6)) {
+                <div class="subtitle">{{ subtitle }}</div>
+              }
+            </div>
+          }
+        </div>
+      }
+      @case ('num') {
+        <widget-number [widget]="display" [device]="displayDevice" [isDemo]="true" />
+        @if (display.lstyle >= 4) { <strong class="gauge-value">{{ display.val }}</strong> }
+      }
+      @case ('btn') {
+        <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" />
+        <button class="face" type="button" [disabled]="!enabled" [attr.aria-label]="label"
+          [attr.aria-pressed]="toggle ? on : null" (click)="press()"></button>
+      }
+      @case ('ran') {
+        <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" />
+        <div class="slider-controls">
+          @if (display.lstyle === 3) {
+            <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="adjust(-1)"></button>
+          }
+          <input #range type="range" [attr.aria-label]="label" [disabled]="!enabled"
+            [min]="min" [max]="max" [step]="step" [value]="display.val"
+            (input)="changeRange(range.valueAsNumber, false)" (change)="changeRange(range.valueAsNumber, true)" />
+          @if (display.lstyle === 2 || display.lstyle === 3) {
+            <div class="adjust">
+              <button type="button" aria-label="增大数值" [disabled]="!enabled" (click)="adjust(1)"></button>
+              @if (display.lstyle === 2) {
+                <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="adjust(-1)"></button>
+              }
+            </div>
+          }
+        </div>
+      }
+      @case ('inp') {
+        @if (numericInput) {
+          <div class="number-stepper">
+            <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="adjust(-1)">−</button>
+            <div class="number-content">
+              <span>{{ label }}</span>
+              <input type="number" #amount inputmode="decimal" enterkeyhint="done"
+                [disabled]="!enabled" [min]="min" [max]="max" [step]="step"
+                [attr.aria-label]="label" [value]="display.val"
+                (change)="enterNumber(amount)" (keydown.enter)="$event.preventDefault(); amount.blur()" />
+            </div>
+            <button type="button" aria-label="增大数值" [disabled]="!enabled" (click)="adjust(1)">+</button>
+          </div>
+        } @else {
+          <widget-input #entry [widget]="display" [device]="displayDevice" [isDemo]="true"
+            (submit)="submit($event, entry.sendmess)" />
+        }
+      }
+      @case ('col') {
+        <div widget class="color-box">
+          <img src="img/layouter/colorpicker.png" alt="" />
+          <div class="content"><span class="sample" [style.background-color]="color"></span>{{ label }}</div>
+          <input #picker type="color" class="face" [value]="color" [disabled]="!enabled"
+            [attr.aria-label]="label" (change)="chooseColor(picker.value)" />
+        </div>
+      }
+      @case ('deb') {
+        <div class="monitor">
+          <div class="header">Monitor <span>只读</span></div>
+          <div class="display">{{ monitor || '暂无调试数据' }}</div>
+        </div>
+      }
+      @case ('cha') {
+        <div class="history">
+          <div class="series">
+            @for (item of series; track $index) {
+              <span [style.border-color]="item.color">{{ item.label }}</span>
+            }
+          </div>
+          <small>暂无历史记录</small>
+        </div>
+      }
+      @case ('joy') {
+        <div class="joystick-box" aria-hidden="true">
+          <div class="joyout">
+            <span class="direction direction-up"></span><span class="direction direction-right"></span>
+            <span class="direction direction-down"></span><span class="direction direction-left"></span>
+          </div>
+          <div class="stick"></div>
+        </div>
+      }
+      @case ('tim') {
+        <div class="timer">
+          <i class="fal fa-alarm-clock" aria-hidden="true"></i>
+          @if (display.lstyle === 1) { <span>{{ timerLabel }}</span> }
+        </div>
+      }
+      @case ('tab') {
+        <div widget class="tabsbox">
+          @for (item of tabs; track $index) {
+            <div class="tab" [class.selected]="item.selected">
+              <i [class]="item.icon" [style.color]="item.selected ? display.clr : null" aria-hidden="true"></i>
+              <div class="content">{{ item.label }}</div>
+            </div>
+          } @empty { <small>暂无选项</small> }
+        </div>
+      }
+      @default {
+        <div class="placeholder">
+          <i [class]="placeholderIcon" aria-hidden="true"></i>
+          <strong>{{ label }}</strong>
+          <small>{{ placeholder }} · 暂不支持预览</small>
+        </div>
+      }
+    }
+  </fieldset>
+}

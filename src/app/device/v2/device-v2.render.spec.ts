@@ -10,6 +10,8 @@ import { DeviceV2PageLayoutService } from '../../core/services/device-v2-page-la
 import { DeviceConsoleService } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DeviceV2Page } from './device-v2.page';
+import { DataService } from '../../core/services/data.service';
+import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
 
 // Retain the production child/render lifecycle, with an OnPush parent reading
@@ -24,6 +26,43 @@ class EmbeddedDeviceHost {
 
 describe('embedded DeviceV2 asynchronous status rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
+
+  it('opens an authenticated linked legacy layout before any manifest, without a command or V2 save', async () => {
+    const record = { logicalDeviceId: 'test-device', sourceCollection: 'devices', sourceId: 'e'.repeat(24),
+      snapshot: { displayName: 'Lamp', layout: { format: 'layouter', data: { dashboard: [
+        { type: 'tex', key: 'free-form-key', t0: '客厅灯', x: 0, y: 0, cols: 4, rows: 1, lstyle: 1 },
+      ] } } } };
+    const records = new BehaviorSubject<typeof record | undefined>(record);
+    const linkedLayout = vi.fn(() => records);
+    const save = vi.fn(), sendCommand = vi.fn();
+    const port = { appActive: new BehaviorSubject(true), isBleDirect: () => false,
+      watchConnection: () => new BehaviorSubject('idle'), watchConnectivity: () => new Subject(),
+      watchState: () => new Subject(), watchEvents: () => new Subject(), sendCommand,
+      openConnection: (_id: string, signal: AbortSignal) => ({ ready: Promise.reject(new Error('offline')),
+        signal, closed: Promise.resolve(), close: vi.fn() }) };
+    await TestBed.configureTestingModule({ imports: [EmbeddedDeviceHost], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }), { provide: DeviceUiPort, useValue: port },
+      { provide: DeviceV2PageLayoutService, useValue: { get: async () => null, save } },
+      { provide: DeviceConsoleService, useValue: {} },
+      { provide: DataService, useValue: { auth: { uuid: 'owner', accessToken: 'fixture' }, sessionEpoch: 1,
+        authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<void>() } },
+      { provide: LegacyImportService, useValue: { linkedLayout } },
+      { provide: DEVICE_CONSOLE_HOST, useValue: { authenticated: true, sessionVersion: 1 } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(EmbeddedDeviceHost);
+    fixture.autoDetectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    expect(linkedLayout).toHaveBeenCalledWith('test-device');
+    await vi.waitFor(() => expect(root.querySelector('app-imported-layout [data-key="free-form-key"]')).toBeTruthy());
+    expect(root.textContent).not.toContain('字段不兼容');
+    const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
+    expect(child.showOriginal).toBe(true);
+    records.next(undefined);
+    await vi.waitFor(() => expect(root.querySelector('app-imported-layout')).toBeNull());
+    expect(save).not.toHaveBeenCalled();
+    expect(sendCommand).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
 
   it('renders one read-only notice, reconnects on tap and removes the panel after revocation', async () => {
     const state = new BehaviorSubject<DeviceUiSnapshot>({
