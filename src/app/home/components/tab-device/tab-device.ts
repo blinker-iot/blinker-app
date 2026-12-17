@@ -86,9 +86,14 @@ export class TabDeviceComponent implements OnInit {
   retrying = false;
   private retryFailed = false;
 
+  get inventoryBlocked(): boolean {
+    return this.deviceUi.inventoryCloudPause === 'blocked';
+  }
+
   get inventoryNotice(): string {
     const data = this.dataService;
     if (!data.auth?.uuid || this.cardEditor.editing()) return '';
+    if (this.inventoryBlocked) return '配网连接尚未关闭，云端连接已暂停。';
     if (this.retrying) return '正在更新设备列表…';
     const failure = data.userLoadError?.value ?? data.deviceLoadError?.value;
     if (failure || this.retryFailed) {
@@ -98,6 +103,7 @@ export class TabDeviceComponent implements OnInit {
       }
       return this.deviceNum ? '列表未能更新，仍可查看已有设备。' : '暂时无法获取设备列表，请检查网络后重试。';
     }
+    if (this.deviceUi.inventoryCloudPause === 'released') return '云端连接已暂停，重新加载可更新设备状态。';
     if (data.configLoadError?.value) return '部分区域或共享信息未能更新。';
     if (data.ownedDeviceCount === null) {
       if (this.deviceNum) return '当前显示上次获取的设备列表。';
@@ -107,7 +113,8 @@ export class TabDeviceComponent implements OnInit {
   }
 
   async retryInventory(): Promise<void> {
-    if (!this.users || !this.dataService.auth?.uuid || this.cardEditor.editing() || this.retrying) return;
+    if (!this.users || !this.dataService.auth?.uuid || this.cardEditor.editing() || this.retrying || this.inventoryBlocked
+      || !this.homeVisible.value || !this.visibility.active.value) return;
     const epoch = this.dataService.sessionEpoch;
     this.retrying = true;
     this.retryFailed = false;

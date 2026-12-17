@@ -915,6 +915,10 @@ export class DeviceUiPort {
     }
   }
 
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    return this.deviceV2.inventoryCloudPause;
+  }
+
   async refreshCardStates(logicalDeviceIds: readonly string[], signal: AbortSignal): Promise<void> {
     const accountEpoch = this.data.sessionEpoch;
 

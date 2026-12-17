@@ -1,5 +1,5 @@
 import { HttpClient, HttpContext } from '@angular/common/http';
-import { Injectable, NgZone, OnDestroy } from '@angular/core';
+import { Injectable, NgZone, OnDestroy, signal } from '@angular/core';
 import { BehaviorSubject, Observable, Subject, defer, filter, firstValueFrom, forkJoin, fromEvent, switchMap, takeUntil, throwError, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
@@ -52,6 +52,9 @@ export class DeviceV2Service implements OnDestroy {
   private readonly client: DeviceV2AccountClient;
   private accountId?: string;
   private readonly unsubscribeBoundary: () => void;
+  private readonly localPause = signal<{
+    account: string; epoch: number; authority: string; blocked: boolean;
+  } | undefined>(undefined);
   private readonly reads = new Map<object, Promise<DeviceV2Manifest>>();
   private readonly cancelReads = new Subject<void>();
   private readonly unsubscribeAccess: () => void;
@@ -86,7 +89,14 @@ export class DeviceV2Service implements OnDestroy {
     });
     this.unsubscribeAccess = () => access?.unsubscribe();
     this.unsubscribeBoundary = wiFiProvCloudBoundary.subscribe(blocked => {
-      if (blocked) this.cancelReads.next();
+      if (blocked) {
+        this.rememberLocalPause();
+        this.cancelReads.next();
+      } else {
+        // Release is not a new demand for MQTT. Keep the home action until
+        // the user refreshes inventory or another permitted read reconnects.
+        this.localPause.update(pause => pause && { ...pause, blocked: false });
+      }
       void this.client.setSuspended(blocked).catch(() => undefined);
     });
     this.store.subscribe((logicalDeviceId, snapshot) => zone.run(() => {
@@ -112,14 +122,20 @@ export class DeviceV2Service implements OnDestroy {
     data.deviceDataLoader.subscribe(loaded => {
       if (loaded) this.watchInventoryPresence(data);
     });
-    this.client.subscribeState(value => zone.run(() => this.state.next(value)));
+    this.client.subscribeState(value => zone.run(() => {
+      if (value !== 'stopped') this.localPause.set(undefined);
+      this.state.next(value);
+    }));
     this.accountId = data.auth?.uuid;
     data.authDataChanged.subscribe(() => {
       const nextAccountId = data.auth?.uuid;
       const identityChanged = !data.auth
         || (this.accountId !== undefined && nextAccountId !== this.accountId);
       this.accountId = nextAccountId;
-      if (identityChanged) void this.client.reset().catch(() => undefined);
+      if (identityChanged) {
+        this.localPause.set(undefined);
+        void this.client.reset().catch(() => undefined);
+      }
     });
   }
 
@@ -156,6 +172,7 @@ export class DeviceV2Service implements OnDestroy {
   }
 
   stop(): Promise<void> {
+    this.localPause.set(undefined);
     this.cancelReads.next();
     return this.client.stop();
   }
@@ -394,6 +411,29 @@ export class DeviceV2Service implements OnDestroy {
     }
   }
 
+  private rememberLocalPause(): void {
+    const account = this.data.auth?.uuid;
+    this.localPause.set(account ? {
+      account, epoch: this.data.sessionEpoch, authority: API.BASE_URL, blocked: true,
+    } : undefined);
+  }
+
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    const pause = this.localPause();
+    if (!pause || this.state.value !== 'stopped' || pause.account !== this.data.auth?.uuid
+      || pause.epoch !== this.data.sessionEpoch || pause.authority !== API.BASE_URL
+      || !this.data.deviceDataLoader.value) return undefined;
+    for (const id of this.data.device.list) {
+      const row = this.data.getDevice(id);
+      const grant = this.inventoryPresence.get(id);
+      if (row?.config?.mode === 'bbp2' && row.cloudEnabled === true && !row.config.disabled && !row.config.isPreview
+        && grant?.device === row && grant.scope === this.manifestCache.scope(id) && this.manifestCache.canDisplay(id)) {
+        return pause.blocked ? 'blocked' : 'released';
+      }
+    }
+    return undefined;
+  }
+
   private watchInventoryPresence(data: DataService): void {
     const logicalDeviceIds: string[] = [];
     for (const logicalDeviceId of data.device.list) {
@@ -437,6 +477,7 @@ export class DeviceV2Service implements OnDestroy {
         data.updateDeviceV2Presence(logicalDeviceId, current.cloudReachable, current.cloudLastSeenAt);
       }
     }
+    if (wiFiProvCloudBoundary.blocked && logicalDeviceIds.length) this.rememberLocalPause();
     void this.client.watchPresence(logicalDeviceIds).catch(() => undefined);
   }
 }

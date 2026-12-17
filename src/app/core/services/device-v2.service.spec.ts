@@ -13,6 +13,8 @@ import { API, isGatewayUrl } from '../../configs/api.config';
 import { getServiceRegion, setServiceRegion } from '../../configs/service-region.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 import { DataService } from './data.service';
+import { UserService } from './user.service';
+import type { NoticeService } from './notice.service';
 import { DeviceV2Service } from './device-v2.service';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { GatewayHttpError, type DeviceV2PresenceMetadata } from '../model/response.model';
@@ -69,6 +71,65 @@ describe('DeviceV2Service connection contract', () => {
       // Exercise the real DataService, grant cache and Store, with no broker connection.
       localLease = wiFiProvCloudBoundary.enter();
     });
+
+    it('makes a fresh inventory read possible after Local release without silently restarting an offline account', async () => {
+      load(offline);
+      const pause = () => service.inventoryCloudPause;
+      expect(pause()).toBe('blocked');
+      expectPresence(offline);
+      await expect(localLease!.retire(async () => { throw new Error('late close'); })).rejects.toThrow();
+      expect(pause()).toBe('blocked');
+      await localLease!.retire(async () => undefined);
+      expect(pause()).toBe('released');
+      expect(service.state.value).toBe('stopped');
+      expectPresence(offline);
+      http.expectNone(() => true);
+      // Match the tab's explicit reload, all the way through UserService,
+      // DataService and the account client. No device command is involved.
+      const users = new UserService(TestBed.inject(HttpClient), data, {
+        hideLoading: async () => undefined,
+      } as NoticeService);
+      const reloading = users.getAllInfo();
+      http.expectOne(API.AUTH.ME).flush({ data: user() });
+      http.expectOne(API.DEVICE_V2.LIST).flush({ data: { devices: [{ ...device, ...offline }] } });
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ data: { devices: [] } });
+      http.expectOne(API.ACCOUNT.REGIONS).flush({ data: { revision: 0, order: [], rooms: {} } });
+      expect(await reloading).toBe(true);
+      const req = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      expect(req.request.method).toBe('GET');
+      expect(pause()).toBeUndefined();
+      await service.stop();
+      expect(req.cancelled).toBe(true);
+      http.expectNone(() => true);
+    });
+
+    it('offers the same action when Local interrupted an outstanding connection for offline cards', async () => {
+      await localLease!.retire(async () => undefined);
+      load(offline);
+      await Promise.resolve();
+      const req = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);
+      localLease = wiFiProvCloudBoundary.enter();
+      expect(req.cancelled).toBe(true);
+      await localLease.retire(async () => undefined);
+      expect(service.inventoryCloudPause).toBe('released');
+      http.expectNone(() => true);
+    });
+
+    it.each(['empty', 'legacy', 'disabled', 'removed', 'switched', 'logout', 'stopped', 'next-login'] as const)(
+      'never suggests resuming stale or ineligible inventory after %s', async mode => {
+        if (mode !== 'empty') load(offline);
+        if (mode === 'legacy') data.getDevice(id)!.config.mode = 'legacy';
+        if (mode === 'disabled') data.getDevice(id)!.config.disabled = true;
+        if (mode === 'removed') data.loadGatewayData(user(), []);
+        if (mode === 'switched') data.auth = { ...data.auth!, uuid: 'user-b' };
+        if (mode === 'next-login') data.auth = { ...data.auth! };
+        if (mode === 'logout') data.auth = null;
+        if (mode === 'stopped') await service.stop();
+        await localLease!.retire(async () => undefined);
+        expect(service.inventoryCloudPause).toBeUndefined();
+        http.expectNone(() => true);
+      },
+    );
 
     it('keeps the accepted subscription across missing, stale and contradictory directory values', () => {
       load();
