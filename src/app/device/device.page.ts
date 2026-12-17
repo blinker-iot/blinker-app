@@ -124,25 +124,32 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   async returnToPanel(): Promise<void> {
-    if (!this.device || this.switchingMode || this.device.config.isShared) return;
+    const device = this.device;
+    const epoch = this.viewEpoch;
+    if (!device || this.switchingMode || device.config.isShared) return;
 
     this.switchingMode = true;
 
     try {
-      if (this.device.config.mode !== 'bbp2') {
-        await this.panels.setView(this.device, this.device.config.panelMode || 'normal');
+      if (device.config.mode !== 'bbp2') {
+        await this.panels.setView(device, device.config.panelMode || 'normal');
 
         return;
       }
 
       const component = 'DeviceV2';
 
-      if (!this.isPreview && !await this.deviceService.saveDeviceConfig(this.device, { component })) throw new Error();
+      if (!this.isPreview && !await this.deviceService.saveDeviceConfig(device, { component })) throw new Error();
+      if (epoch !== this.viewEpoch || this.device !== device || this.subscriptions.closed) return;
 
-      this.device.config.component = component;
+      device.config.component = component;
 
-      this.device.subject.next({ key: 'component', value: component, source: 'device-header' });
-    } catch { await this.notice.showToast('切换失败，请稍后重试'); }
+      device.subject.next({ key: 'component', value: component, source: 'device-header' });
+    } catch {
+      if (epoch === this.viewEpoch && this.device === device && !this.subscriptions.closed) {
+        await this.notice.showToast('切换失败，请稍后重试');
+      }
+    }
 
     finally { this.switchingMode = false; }
   }
@@ -179,8 +186,10 @@ export class DevicePage implements OnInit, OnDestroy {
   @ViewChild('deviceView', { read: ViewContainerRef })
 
   set deviceView(container: ViewContainerRef | undefined) {
+    if (this.subscriptions.closed) return;
     const containerChanged = this.deviceViewContainer !== container;
 
+    if (containerChanged) this.releaseDeviceView();
     this.deviceViewContainer = container;
 
     if (
@@ -237,10 +246,23 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   async cancelPanelEdit(): Promise<void> {
-    if (!this.panelEditor || !await this.panelEditor.canDeactivate()) return;
-    this.editablePanel?.endPanelEdit?.();
-    this.deviceComponentRef?.changeDetectorRef.detectChanges();
-    this.cd.markForCheck();
+    await this.confirmPanelExit(true);
+  }
+
+  private async confirmPanelExit(refresh: boolean): Promise<boolean> {
+    const panel = this.editablePanel;
+    const editor = panel?.panelEditor;
+    const session = panel?.panelEditSession;
+    if (!panel || !editor || !session || !await editor.canDeactivate()) return false;
+    // The confirmation belongs only to the draft that opened it.
+    if (this.subscriptions.closed || panel !== this.editablePanel
+      || editor !== panel.panelEditor || session !== panel.panelEditSession) return false;
+    panel.endPanelEdit?.();
+    if (refresh) {
+      this.deviceComponentRef?.changeDetectorRef.detectChanges();
+      this.cd.markForCheck();
+    }
+    return true;
   }
 
   async savePanelEdit(): Promise<void> { await this.panelEditor?.save(false); }
@@ -307,13 +329,9 @@ export class DevicePage implements OnInit, OnDestroy {
     this.viewEpoch++;
     this.subscriptions.unsubscribe();
     this.deviceSubject?.unsubscribe();
-    this.panelEditSubscription?.unsubscribe();
-
-    this.deviceHeaderActions = null;
-
-    this.deviceComponentRef?.destroy();
-
-    this.deviceComponentRef = undefined;
+    this.releaseDeviceView();
+    this.deviceViewContainer = undefined;
+    if (this.debugTimer !== undefined) window.clearTimeout(this.debugTimer);
 
     this.disconnectDevice();
     this.debugService.end();
@@ -364,31 +382,35 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   canDeactivate(): Observable<boolean> | Promise<boolean> | boolean {
-    if (this.panelEditing) {
-      const panel = this.editablePanel;
-      const editor = this.panelEditor;
-      if (!editor) return false;
-      return editor.canDeactivate().then(allowed => {
-        if (allowed) panel?.endPanelEdit?.();
-        return allowed;
-      });
-    }
+    if (this.panelEditing) return this.confirmPanelExit(false);
     const component = this.deviceComponentRef?.instance as LoadedDeviceComponent;
 
     return component?.canDeactivate?.() ?? true;
   }
 
+  private releaseDeviceView(): void {
+    this.panelEditSubscription?.unsubscribe();
+    this.panelEditSubscription = undefined;
+    this.deviceHeaderActions = null;
+    this.loadedComponentConfig = '';
+    const ref = this.deviceComponentRef;
+    this.deviceComponentRef = undefined;
+    // Angular may already have destroyed the child when an @if branch disappeared.
+    if (ref && !ref.hostView?.destroyed) ref.destroy();
+  }
+
   private bindDevice(): void {
+    if (this.subscriptions.closed) return;
     const nextDevice = this.dataService.device?.dict?.[this.id] as
       | BlinkerDevice
       | undefined;
 
     if (!nextDevice) {
+      this.viewEpoch++;
       this.deviceSubject?.unsubscribe();
       this.disconnectDevice();
 
-      this.deviceHeaderActions = null;
-      this.loadedComponentConfig = '';
+      this.releaseDeviceView();
       this.device = undefined;
       this.loaded = true;
 
@@ -412,12 +434,7 @@ export class DevicePage implements OnInit, OnDestroy {
     this.deviceSubject?.unsubscribe();
     this.disconnectDevice();
 
-    this.deviceHeaderActions = null;
-
-    this.deviceComponentRef?.destroy();
-
-    this.deviceComponentRef = undefined;
-    this.loadedComponentConfig = '';
+    this.releaseDeviceView();
     this.device = nextDevice;
     this.defaultComponent = undefined;
     this.viewError = '';
@@ -482,7 +499,8 @@ export class DevicePage implements OnInit, OnDestroy {
       this.loaded = true;
 
       this.cd.detectChanges();
-      this.loadDevice();
+      // The ViewChild setter can mount the newly visible branch synchronously.
+      if (!this.deviceComponentRef || this.getComponentConfig() !== this.loadedComponentConfig) this.loadDevice();
     } catch {
       if (epoch === this.viewEpoch) this.viewError = '无法读取设备界面配置，请重试。';
     } finally { if (!this.subscriptions.closed) this.cd.markForCheck(); }
@@ -490,11 +508,13 @@ export class DevicePage implements OnInit, OnDestroy {
 
   private async restorePanelView(device: BlinkerDevice): Promise<void> {
     const original = device.config.component;
+    const epoch = this.viewEpoch;
 
     try {
       const record = await this.panels.get(device);
 
-      if (!record || this.device !== device || device.config.component !== original) return;
+      if (!record || this.subscriptions.closed || epoch !== this.viewEpoch || this.panelEditing
+        || this.device !== device || device.config.component !== original) return;
 
       this.panels.install(device, record);
       this.loadDevice();
@@ -503,7 +523,7 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   private loadDevice(): void {
-    if (this.loadingDevice || !this.loaded || !this.device || !this.deviceViewContainer) return;
+    if (this.subscriptions.closed || this.loadingDevice || !this.loaded || !this.device || !this.deviceViewContainer) return;
 
     this.loadingDevice = true;
 

@@ -34,6 +34,9 @@ describe('DevicePage component switching', () => {
   let device: BlinkerDevice;
   let page: DevicePage;
   let createComponent: ReturnType<typeof vi.fn>;
+  let detectChanges: ReturnType<typeof vi.fn>;
+  let deviceDict: Record<string, BlinkerDevice>;
+  let saveDeviceConfig: ReturnType<typeof vi.fn>;
 
   let componentRefs: Array<{
     instance: Record<string, unknown>;
@@ -80,8 +83,11 @@ describe('DevicePage component switching', () => {
       }),
     } as unknown as ActivatedRoute;
 
+    deviceDict = { 'device-1': device };
+    detectChanges = vi.fn();
+    saveDeviceConfig = vi.fn().mockResolvedValue(true);
     const dataService = {
-      device: { dict: { 'device-1': device } },
+      device: { dict: deviceDict },
       deviceDataLoader: new BehaviorSubject(false),
     } as unknown as DataService;
 
@@ -92,12 +98,13 @@ describe('DevicePage component switching', () => {
         connectDevice: vi.fn(),
         disconnectDevice: vi.fn(),
         queryDevice: vi.fn(),
+        saveDeviceConfig,
       } as never,
       dataService,
       { devicePageIsRoot: false } as never,
       { init: vi.fn(), end: vi.fn() } as unknown as DebugService,
       { create: vi.fn() } as never,
-      { detectChanges: vi.fn(), markForCheck: vi.fn() } as unknown as ChangeDetectorRef,
+      { detectChanges, markForCheck: vi.fn() } as unknown as ChangeDetectorRef,
       { showToast: vi.fn() } as never,
       { get: vi.fn().mockResolvedValue(null) } as never,
     );
@@ -137,6 +144,67 @@ describe('DevicePage component switching', () => {
   it('does not rebuild for unrelated device data events', () => {
     device.subject.next({ key: 'switch', value: true });
     expect(createComponent).toHaveBeenCalledTimes(1);
+  });
+
+  it('mounts only once when change detection reveals the default V2 host synchronously', async () => {
+    device.config.mode = 'bbp2';
+    delete device.config.component;
+    detectChanges.mockImplementationOnce(() => {
+      page.deviceView = { clear: vi.fn(), createComponent } as unknown as ViewContainerRef;
+    });
+    await page.resolveDefaultView();
+    expect(createComponent.mock.calls.filter(([type]) => type === deviceComponentDict['DeviceV2'])).toHaveLength(1);
+    expect(componentRefs[0].destroy).toHaveBeenCalledOnce();
+    expect(componentRefs[1].setInput).toHaveBeenCalledWith('device', device);
+  });
+
+  it('retires the old draft and pending header when the selected device disappears', async () => {
+    componentRefs[0].instance['panelEditSession'] = {};
+    expect(page.panelEditing).toBe(true);
+    delete deviceDict['device-1'];
+    page.ionViewWillEnter();
+    const renders = detectChanges.mock.calls.length;
+    await Promise.resolve();
+    expect(detectChanges).toHaveBeenCalledTimes(renders);
+    expect(componentRefs[0].destroy).toHaveBeenCalledOnce();
+    expect(page.panelEditing).toBe(false);
+    expect(page.device).toBeUndefined();
+    expect(page.deviceHeaderActions).toBeNull();
+    deviceDict['device-1'] = device;
+    page.ionViewWillEnter();
+    expect(createComponent).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['cancel', 'navigation'])('ignores %s confirmation after the active draft changes', async action => {
+    const original = { panelEditSession: {}, panelEditor: { canDeactivate: vi.fn().mockResolvedValue(true) },
+      endPanelEdit: vi.fn() };
+    componentRefs[0].instance = original;
+    const pending = action === 'cancel' ? page.cancelPanelEdit() : page.canDeactivate();
+    device.config.component = 'TestDashboard';
+    device.subject.next({ key: 'component', value: 'TestDashboard' });
+    const replacement = { panelEditSession: {}, endPanelEdit: vi.fn() };
+    componentRefs[1].instance = replacement;
+    const result = await pending;
+    if (action === 'navigation') expect(result).toBe(false);
+    expect(original.panelEditor.canDeactivate).toHaveBeenCalledOnce();
+    expect(original.endPanelEdit).not.toHaveBeenCalled();
+    expect(replacement.endPanelEdit).not.toHaveBeenCalled();
+    expect(componentRefs[1].changeDetectorRef.detectChanges).toHaveBeenCalledOnce();
+  });
+
+  it('does not apply an earlier return-to-panel save to a new device', async () => {
+    device.config.mode = 'bbp2';
+    device.config.isPreview = false;
+    device.config.component = 'TestDashboard';
+    const pending = page.returnToPanel();
+    expect(saveDeviceConfig).toHaveBeenCalledOnce();
+    const replacement = { ...device, config: { ...device.config, isPreview: true }, subject: new Subject() };
+    deviceDict['device-1'] = replacement;
+    page.ionViewWillEnter();
+    await pending;
+    expect(page.device).toBe(replacement);
+    expect(replacement.config.component).toBe('TestDashboard');
+    expect(createComponent).toHaveBeenCalledTimes(2);
   });
 
   it('reloads a changed component when re-entering an Ionic cached page', () => {
@@ -260,6 +328,8 @@ describe('DevicePage delayed BLE connection lifecycle', () => {
   let queryDevice: ReturnType<typeof vi.fn>;
   let resolveBleConnection: (connected: boolean) => void;
   let bleConnection: Promise<boolean>;
+  let installPanel: ReturnType<typeof vi.fn>;
+  let resolvePanel: () => void;
 
   const makeDevice = (
     id: string,
@@ -300,6 +370,8 @@ describe('DevicePage delayed BLE connection lifecycle', () => {
 
     disconnectDevice = vi.fn();
     queryDevice = vi.fn();
+    installPanel = vi.fn();
+    const panel = new Promise(resolve => { resolvePanel = () => resolve({ panel: { view: 'normal' } }); });
 
     page = new DevicePage(
       { paramMap: routeParams } as unknown as ActivatedRoute,
@@ -314,7 +386,7 @@ describe('DevicePage delayed BLE connection lifecycle', () => {
       { create: vi.fn() } as never,
       { detectChanges: vi.fn(), markForCheck: vi.fn() } as unknown as ChangeDetectorRef,
       { showToast: vi.fn() } as never,
-      { get: vi.fn().mockResolvedValue(null) } as never,
+      { get: vi.fn(() => panel), install: installPanel } as never,
     );
 
     page.ngOnInit();
@@ -323,6 +395,25 @@ describe('DevicePage delayed BLE connection lifecycle', () => {
   afterEach(() => {
     page?.ngOnDestroy();
     vi.useRealTimers();
+  });
+
+  it.each(['destroy', 'refresh', 'editing', 'current'])('applies delayed restore only to the original live panel (%s)', async state => {
+    const instance: Record<string, unknown> = {};
+    const createComponent = vi.fn(() => ({ instance, setInput: vi.fn(), destroy: vi.fn(),
+      changeDetectorRef: { detectChanges: vi.fn() } }));
+    page!.deviceView = { clear: vi.fn(), createComponent } as unknown as ViewContainerRef;
+    if (state === 'destroy') {
+      page!.ngOnDestroy();
+      page = undefined;
+    } else if (state === 'refresh') {
+      deviceDict['ble-device'].subject.next({ key: 'component', value: 'Layouter2Component' });
+    } else if (state === 'editing') instance['panelEditSession'] = {};
+    const initialMounts = createComponent.mock.calls.length;
+    resolvePanel();
+    await Promise.resolve();
+    const restored = state === 'current' ? 1 : 0;
+    expect(installPanel).toHaveBeenCalledTimes(restored);
+    expect(createComponent).toHaveBeenCalledTimes(initialMounts + restored);
   });
 
   it('does not query or start a heartbeat after switching devices while BLE connects', async () => {
