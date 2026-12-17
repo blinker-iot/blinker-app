@@ -20,6 +20,7 @@ import { RoomListComponent } from '../room-list/room-list';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
 import { UserService } from '../../../core/services/user.service';
+import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { BlePresenceRefresh } from '../../../core/device-v2/ble-direct/presence-refresh';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -87,7 +88,9 @@ export class TabDeviceComponent implements OnInit {
   private retryFailed = false;
 
   get inventoryBlocked(): boolean {
-    return this.deviceUi.inventoryCloudPause === 'blocked';
+    // A denied or empty inventory can have a generic reload button without
+    // any eligible Presence target. The network boundary still applies.
+    return wiFiProvCloudBoundary.blocked || this.deviceUi.inventoryCloudPause === 'blocked';
   }
 
   get inventoryNotice(): string {
@@ -143,6 +146,7 @@ export class TabDeviceComponent implements OnInit {
     readonly cardControls?: DeviceCardControl,
     private readonly users?: UserService,
   ) {
+    this.destroyRef.onDestroy(wiFiProvCloudBoundary.subscribe(() => this.cd.markForCheck()));
     this.presenceRefresh = new BlePresenceRefresh((ids, signal) => this.deviceUi.refreshBlePresence(ids, signal));
     this.destroyRef.onDestroy(() => {
       this.presenceRefresh.close();

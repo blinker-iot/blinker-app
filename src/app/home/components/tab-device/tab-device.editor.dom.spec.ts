@@ -6,6 +6,7 @@ import { provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslatePipe } from '@ngx-translate/core';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
@@ -131,6 +132,28 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     expect(notice()).toBeNull();
     expect(ui.sendCommand).not.toHaveBeenCalled();
     expect(storage.setItem).not.toHaveBeenCalled();
+  });
+
+  it('holds a generic reload during Local even without an eligible cloud card or a previous pause', async () => {
+    const reload = TestBed.inject(UserService).getAllInfo;
+    const button = () => fixture.nativeElement.querySelector('.inventory-notice button') as HTMLButtonElement | null;
+    data.device.list = [];
+    data.deviceLoadError.next({ httpStatus: 503 });
+    await settled();
+    expect(button()).toBeTruthy();
+    const lease = wiFiProvCloudBoundary.enter();
+    try {
+      await fixture.componentInstance.retryInventory();
+      expect(reload).not.toHaveBeenCalled();
+      await settled();
+      expect(button()).toBeNull();
+    } finally { await lease.retire(async () => undefined); }
+    await settled();
+    expect(reload).not.toHaveBeenCalled();
+    expect(button()).toBeTruthy();
+    button()!.click();
+    expect(reload).toHaveBeenCalledOnce();
+    await settled();
   });
 
   it('keeps the last inventory readable on timeout and distinguishes rejected access from an empty list', async () => {

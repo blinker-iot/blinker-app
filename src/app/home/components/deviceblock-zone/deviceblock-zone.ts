@@ -14,6 +14,7 @@ import {
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 
+import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { UserService } from 'src/app/core/services/user.service';
 import { DataService } from 'src/app/core/services/data.service';
 import PullToRefresh from 'pulltorefreshjs';
@@ -491,6 +492,7 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
       onRefresh: () => this.refresh(),
       shouldPullToRefresh: () => {
         return (
+          !wiFiProvCloudBoundary.blocked &&
           !this.editing &&
           this.refresherEnabled &&
           !!this.scrollElement &&
@@ -502,7 +504,8 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
   }
 
   async refresh() {
-    if (this.destroyed || this.editing || !this.dataService.auth) return;
+    // A pull can have started before the provisioning lease was acquired.
+    if (wiFiProvCloudBoundary.blocked || this.destroyed || this.editing || !this.dataService.auth) return;
     // The pull-to-refresh plugin resets on fulfillment. The inventory service
     // publishes individual read errors to the tab, including timeouts.
     try { await this.userService.getAllInfo(); } catch { /* Always release the gesture. */ }
