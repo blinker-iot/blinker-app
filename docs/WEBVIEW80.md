@@ -91,10 +91,12 @@ node tools/verify-phone-qa.mjs redmi
 先核对当前测试账号、本人持有的纯蓝牙逻辑卡、固件可定时功能数和网关授权模式。云卡编号、串口号和 MAC 均不能代替纯蓝牙卡号。把以下**合成样例**替换为已核对的测试数据，存为仓库外单行紧凑 UTF-8 JSON。不要加入密码、令牌、设备密钥或配对材料。账号和设备标识会进入构建文件，仅在本地保留，不提交。
 
 ```json
-{"contract":"admin-ble-tasks/3","sealed":true,"bindings":[{"authority":"http://192.168.0.195:17000","accountId":"synthetic-owner","deviceId":"ble_AAAAAAAAAAAAAAAAAAAAAA","authorityOperation":1,"snapshotBudget":{"maxTargets":2,"maxRecords":4}}]}
+{"contract":"admin-ble-tasks/3","sealed":true,"bindings":[{"authority":"http://192.168.0.195:17000","accountId":"synthetic-owner","deviceId":"ble_AgICAgICAgICAgICAgICAg","authorityOperation":1,"snapshotBudget":{"maxTargets":2,"maxRecords":4}}]}
 ```
 
 - 将进程环境变量 `BLINKER_HONOR_TIMER_PROFILE` 指向已核对文件的绝对路径。`BLINKER_HONOR_TIMER_SHA256` 填核对时锁定的文件 SHA-256，使用小写十六进制。换文件或更改内容后须重新核对，不在构建中自动接受新摘要。
+- 卡号 `ble_` 之后须为十六字节标识的规范无填充 Base64URL 编码。构建与应用都拒绝全零标识和非规范编码。
 - 只接收单一绑定和 `authorityOperation=1`。网关明确采用预热锚点时，才给这条绑定添加 `"offlineAnchor":"warm"`。目标上限、四个定时槽、三次固定读取及可选的一次元数据请求之和不得超过 32。运行时仍使用正常的凭据检查和逐操作授权。
+- 只有在核对上述纯蓝牙卡对应的 ESP32 固件使用点灯 NimBLE 直连、接收队列至少四片且入队失败返回 ATT 错误后，才可在该绑定中增加 `"att20Pacing":"esp32-nimble-ack"` 并重新锁定文件摘要。默认省略。这个选项无法识别芯片或替代授权。旧广播、无应答写入、配网和普通控制继续使用原有发送间隔。详见 [BLE 定时小包传输说明](ROW13-NORMAL-BLE-TIMER-20261216.md)。
 - 在 App 仓库执行 `node tools/build-webview80.mjs --configuration production,phone-qa-honor-timer`。构建复用荣耀环境，临时生成 Git 已忽略的 `src/environments/environment.tmp.honor-timer.ts`，退出时只清理本次生成且内容和文件身份均未改变的文件。遇到同名遗留文件时先检查归属。
 - 输出位于 `dist/phone-qa/honor-timer`。在同一环境可用 `node tools/verify-phone-qa.mjs honor-timer` 复核最终 JS 中的精确绑定和文件树摘要。用合成配置通过构建只代表配置链可用。真机投递前需另行核对原生壳、上一安装版本、目标固件、网关状态及单机签名计划。

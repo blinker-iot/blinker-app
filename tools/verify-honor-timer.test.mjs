@@ -6,7 +6,7 @@ import { verifyEnvironment, verifyPhone } from './verify-phone-qa.mjs';
 
 const phone = 'honor-timer';
 const gateway = 'http://192.168.0.195:17000';
-const row = { authority: gateway, accountId: 'synthetic-owner', deviceId: 'ble_AAAAAAAAAAAAAAAAAAAAAA',
+const row = { authority: gateway, accountId: 'synthetic-owner', deviceId: 'ble_AgICAgICAgICAgICAgICAg',
   authorityOperation: 1, snapshotBudget: { maxTargets: 2, maxRecords: 4 } };
 const profile = { contract: 'admin-ble-tasks/3', sealed: true, bindings: [row] };
 const carrier = JSON.stringify(profile);
@@ -18,7 +18,7 @@ const honor = 'var d=Object.freeze({notifications:!0,messages:!0,tasks:!0,automa
 const inject = (value, source = honor) => source.replace('deployment:d', 'typedBleTaskCarrier:' + value + ',deployment:d');
 function reject(source, expected = profile, target = phone) {
   assert.throws(() => verifyEnvironment(target, source, expected), error => {
-    assert.doesNotMatch(error.stack + JSON.stringify(error), /synthetic-owner|ble_A{22}|other-owner|ble_B{22}/);
+    assert.doesNotMatch(error.stack + JSON.stringify(error), /synthetic-owner|ble_[A-Za-z0-9_-]{22}|other-owner/);
     return true;
   });
 }
@@ -30,6 +30,10 @@ test('Honor timer accepts only the pinned data, including optimized literal spel
   verifyEnvironment(phone, inject(JSON.stringify(warm)), warm);
   reject(inject(carrier), warm);
   reject(inject(JSON.stringify(warm)));
+  const esp = { ...profile, bindings: [{ ...row, att20Pacing: 'esp32-nimble-ack' }] };
+  verifyEnvironment(phone, inject(JSON.stringify(esp)), esp);
+  reject(inject(carrier), esp);
+  reject(inject(JSON.stringify(esp)));
 });
 
 test('all five regular QA profiles remain closed even if a caller supplies a matching profile', () => {
@@ -78,7 +82,10 @@ test('missing, different or unsupported bindings fail before any bundle read or 
   reject(inject(carrier).replace('labRegistrationDirectory:!0', 'labRegistrationDirectory:!1'));
   reject(inject(carrier).replace('deployment:d', 'labOppoBleAttemptDiagnostics:!0,deployment:d'));
   reject(inject(carrier.replace('synthetic-owner', 'other-owner')));
-  reject(inject(carrier.replace('ble_AAAAAAAAAAAAAAAAAAAAAA', 'ble_BBBBBBBBBBBBBBBBBBBBBB')));
+  reject(inject(carrier.replace(row.deviceId, 'ble_AQEBAQEBAQEBAQEBAQEBAQ')));
+  for (const deviceId of ['ble_AAAAAAAAAAAAAAAAAAAAAA', 'ble_BBBBBBBBBBBBBBBBBBBBBB']) {
+    reject(inject(carrier.replace(row.deviceId, deviceId)), { ...profile, bindings: [{ ...row, deviceId }] });
+  }
   reject(inject(carrier.replace('"maxTargets":2', '"maxTargets":3')));
   for (const invalid of [{ ...profile, bindings: [] }, { ...profile, bindings: [row, row] },
     { ...profile, sealed: false }, { ...profile, bindings: [{ ...row, extra: true }] },

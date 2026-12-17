@@ -11,7 +11,7 @@ import { readHonorTimerProfile, validateHonorTimerProfile, withHonorTimerEnviron
 const config = 'production,phone-qa-honor-timer';
 const row = {
   authority: 'http://192.168.0.195:17000', accountId: 'synthetic-owner',
-  deviceId: 'ble_AAAAAAAAAAAAAAAAAAAAAA', authorityOperation: 1,
+  deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 1,
   snapshotBudget: { maxTargets: 2, maxRecords: 4 },
 };
 const base = { contract: 'admin-ble-tasks/3', sealed: true, bindings: [row] };
@@ -58,12 +58,18 @@ test('timer build is separate and cannot silently run unbound or in a generic QA
 test('exact account, pure BLE card, local authority and one four-slot budget only', () => {
   const candidate = changes => ({ ...base, bindings: [{ ...row, ...changes }] });
   assert.deepEqual(validateHonorTimerProfile(base), base);
+  const esp = candidate({ att20Pacing: 'esp32-nimble-ack' });
+  assert.deepEqual(validateHonorTimerProfile(esp), esp);
+  for (const att20Pacing of [false, true, 'auto', null, 'esp32', undefined]) {
+    assert.throws(() => validateHonorTimerProfile(candidate({ att20Pacing })));
+  }
   for (const malformed of [{ ...base, contract: 'other' }, { ...base, sealed: false }, { ...base, extra: true },
     { ...base, bindings: [] }, { ...base, bindings: [row, row] }]) {
     assert.throws(() => validateHonorTimerProfile(malformed));
   }
   for (const change of [{ accountId: '' }, { accountId: 'a b' }, { accountId: null }, { deviceId: 'ble_short' },
-    { deviceId: 'device_AAAAAAAAAAAAAAAAAAAAAA' }, { authorityOperation: 2 }, { authority: row.authority + '/api/v1' },
+    { deviceId: 'device_AAAAAAAAAAAAAAAAAAAAAA' }, { deviceId: 'ble_AAAAAAAAAAAAAAAAAAAAAA' },
+    { deviceId: 'ble_BBBBBBBBBBBBBBBBBBBBBB' }, { authorityOperation: 2 }, { authority: row.authority + '/api/v1' },
     { offlineAnchor: 'auto' }, { proof: 'ignored' }, { snapshotBudget: { maxTargets: 2, maxRecords: 3 } },
     { snapshotBudget: { maxTargets: 26, maxRecords: 4 } }, { snapshotBudget: { maxTargets: 0.1, maxRecords: 4 } },
     { offlineAnchor: 'warm', snapshotBudget: { maxTargets: 25, maxRecords: 4 } }]) {

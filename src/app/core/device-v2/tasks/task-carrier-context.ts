@@ -1,4 +1,5 @@
 import { InjectionToken } from '@angular/core';
+import {isLogicalDeviceId} from '../../protocol/device-v2/codec';
 import type { DeviceV2AccountContext } from '../account-scope';
 import type { TaskApi, TaskTimingObserver } from './client';
 import type { TaskRequest, TaskResponse, TaskCatalog, TaskRecord } from './contract';
@@ -10,6 +11,7 @@ import type {AdminTaskNonceReservation} from '../ble-direct/admin-task-private-h
 export interface TaskCarrierProfile {
   readonly contract: 'admin-ble-tasks/3'; readonly sealed: boolean;
   readonly bindings: ReadonlyArray<Readonly<{authority:string;accountId:string;deviceId:string;authorityOperation:1|2;offlineAnchor?:'warm';
+    att20Pacing?:'esp32-nimble-ack';
     snapshotBudget?:Readonly<{maxTargets:number;maxRecords:number}>}>>;
 }
 export const TASK_BLE_CARRIER_PROFILE = new InjectionToken<TaskCarrierProfile>('normal Timer BLE carrier', {
@@ -27,7 +29,9 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    if(!rows[i]||!Object.prototype.hasOwnProperty.call(rows[i],'value'))return off();const row=rows[i].value;
    if(!row||Object.getPrototypeOf(row)!==Object.prototype)return off();const r=Object.getOwnPropertyDescriptors(row);
    const required=['authority','accountId','deviceId','authorityOperation'],hasWarm=Object.prototype.hasOwnProperty.call(r,'offlineAnchor'),hasBudget=Object.prototype.hasOwnProperty.call(r,'snapshotBudget');
-   if(Reflect.ownKeys(r).length!==4+Number(hasWarm)+Number(hasBudget)||!required.every(k=>r[k]?.enumerable&&Object.prototype.hasOwnProperty.call(r[k],'value'))
+   const hasPacing=Object.prototype.hasOwnProperty.call(r,'att20Pacing');
+   if(Reflect.ownKeys(r).length!==4+Number(hasWarm)+Number(hasBudget)+Number(hasPacing)||!required.every(k=>r[k]?.enumerable&&Object.prototype.hasOwnProperty.call(r[k],'value'))
+    ||hasPacing&&(!r['att20Pacing']?.enumerable||!Object.prototype.hasOwnProperty.call(r['att20Pacing'],'value')||r['att20Pacing'].value!=='esp32-nimble-ack')
     ||hasWarm&&(!r['offlineAnchor']?.enumerable||!Object.prototype.hasOwnProperty.call(r['offlineAnchor'],'value')||r['offlineAnchor'].value!=='warm'))return off();
    const x=Object.fromEntries(Object.entries(r).map(([k,d])=>[k,d.value]));
    if(hasBudget){
@@ -41,6 +45,11 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    if(typeof x['authority']!=='string'||x['authority'].length>512||!/^https?:\/\//.test(x['authority'])||x['authority'].includes('\0')
     ||typeof x['accountId']!=='string'||!x['accountId']||x['accountId'].length>128||x['accountId'].includes('\0')
     ||typeof x['deviceId']!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x['deviceId'])||![1,2].includes(x['authorityOperation']))return off();
+   // The faster ATT20 path is a reviewed single-board opt-in. Never infer
+   // queue behavior from advertisements, the radio address or the BLE UUID.
+   if(hasPacing&&(!d['sealed'].value||d['bindings'].value.length!==1||x['authorityOperation']!==1
+     ||!x['deviceId'].startsWith('ble_')||!isLogicalDeviceId(x['deviceId'])||!hasBudget||x['snapshotBudget'].maxRecords!==4
+     ||x['snapshotBudget'].maxTargets<1||x['snapshotBudget'].maxTargets+x['snapshotBudget'].maxRecords+3+Number(hasWarm)>32))return off();
    const key=JSON.stringify([x['authority'],x['accountId'],x['deviceId']]);if(keys.has(key))return off();keys.add(key);bindings.push(Object.freeze(x) as any);
   }
   return Object.freeze({contract:'admin-ble-tasks/3',sealed:d['sealed'].value,bindings:Object.freeze(bindings)});

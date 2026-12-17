@@ -148,6 +148,22 @@ describe('actual private holder nonce reservation',()=>{
   const profile={contract:'admin-ble-tasks/3',sealed:true,bindings:[{...binding,snapshotBudget:{maxTargets:7,maxRecords:9}}]};
   expect(readTaskCarrierProfile({value:profile}).bindings[0].snapshotBudget).toEqual({maxTargets:7,maxRecords:9});
  });
+ it('restricts ATT20 pacing to a sealed, single four-slot BLE binding and rejects ambiguous opt-ins',()=>{
+  const row={authority:'https://test',accountId:'owner',deviceId:'ble_AgICAgICAgICAgICAgICAg',
+   authorityOperation:1,att20Pacing:'esp32-nimble-ack',snapshotBudget:{maxTargets:1,maxRecords:4}};
+  const read=(bindings:unknown[],sealed=true)=>readTaskCarrierProfile({value:{contract:'admin-ble-tasks/3',sealed,bindings}});
+  expect(read([row]).bindings[0].att20Pacing).toBe('esp32-nimble-ack');
+  expect(read([row],false).bindings).toHaveLength(0);
+  expect(read([row,{...row,deviceId:'ble_AQEBAQEBAQEBAQEBAQEBAQ'}]).bindings).toHaveLength(0);
+  for(const change of [{att20Pacing:true},{att20Pacing:'auto'},{authorityOperation:2},{deviceId:'device_plain'},
+    {deviceId:'ble_AAAAAAAAAAAAAAAAAAAAAA'},{deviceId:'ble_BBBBBBBBBBBBBBBBBBBBBB'},
+    {snapshotBudget:{maxTargets:1,maxRecords:5}},{snapshotBudget:{maxTargets:0,maxRecords:4}}]){
+   expect(read([{...row,...change}]).bindings).toHaveLength(0);
+  }
+  const getter=vi.fn(()=>row.att20Pacing);
+  expect(read([Object.defineProperty({...row},'att20Pacing',{get:getter})]).bindings).toHaveLength(0);
+  expect(getter).not.toHaveBeenCalled();
+ });
  it('does not abandon another owner or release its nonce reservation', async () => {
   const f = await holderFixture();
   try {

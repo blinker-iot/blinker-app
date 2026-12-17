@@ -116,6 +116,114 @@ describe('BLE Direct transport', () => {
     expect(bleClient.write).toHaveBeenCalledOnce(); await link.disconnect();
   });
 
+  it.each(['ordinary', 'unmarked board', 'no response', 'legacy direct'] as const)('keeps the full ATT20 delay on %s traffic', async mode => {
+    const link = new CapacitorBleDirectRecordLink(undefined, false, mode === 'unmarked board' ? undefined : 'esp32-nimble-ack');
+    vi.useFakeTimers();
+    try {
+      if (mode === 'no response') {
+        const services = await bleClient.getServices();
+        services[0]!.characteristics[0]!.properties.write = false;
+        bleClient.getServices.mockResolvedValueOnce(services);
+      }
+      await link.connect(mode === 'legacy direct' ? { ...target, profile: { ...target.profile, wireVersion: 2 } } : target);
+      const write = mode === 'no response' ? bleClient.writeWithoutResponse : bleClient.write;
+      const guard = mode === 'ordinary' ? undefined : vi.fn();
+      const sending = link.sendRecord(new Uint8Array(17), undefined, guard);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(write).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      await sending;
+      expect(write).toHaveBeenCalledTimes(2);
+      if (guard) expect(guard).toHaveBeenCalledTimes(2);
+    } finally { await link.disconnect(); vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('accounts for ATT20 writes, fixed waits and the separate challenge cooldown (ESP opt-in %s)', async optedIn => {
+    const link = new CapacitorBleDirectRecordLink(undefined, false, optedIn ? 'esp32-nimble-ack' : undefined);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      await link.connect(target);
+      // Model the wide two-page fixture with immediate ACKs. Six Prepare
+      // frames (Catalog, Target, List x2, Metadata, Catalog), each followed
+      // by its own 174-byte typed Grant + 5 carrier + 10 BBP2 + 24 secure.
+      const starts = [65, 94, 61, 82, 64, 65];
+      const send = async (bytes: number) => {
+        const pending = link.sendRecord(new Uint8Array(bytes), undefined, () => {});
+        await vi.runAllTimersAsync();
+        await pending;
+      };
+      let nextChallenge = 0, cooldown = 0;
+      const start = performance.now();
+      for (const bytes of starts) {
+        const remaining = Math.max(0, nextChallenge - performance.now());
+        cooldown += remaining;
+        await vi.advanceTimersByTimeAsync(remaining);
+        await send(bytes);
+        nextChallenge = performance.now() + 250;
+        await send(213);
+      }
+      expect(bleClient.write).toHaveBeenCalledTimes(114);
+      expect(bleClient.writeWithoutResponse).not.toHaveBeenCalled();
+      expect(performance.now() - start - cooldown).toBe(optedIn ? 460 : 3060);
+      expect(cooldown).toBe(optedIn ? 950 : 0);
+    } finally { await link.disconnect(); vi.useRealTimers(); }
+  });
+
+  it('keeps ATT20 task writes serial and limits even fast ACKs to two starts per window', async () => {
+    const link = new CapacitorBleDirectRecordLink(undefined, false, 'esp32-nimble-ack');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      await link.connect(target);
+      const guard = vi.fn();
+      let ack!: () => void;
+      bleClient.write.mockImplementationOnce(() => new Promise<undefined>(resolve => { ack = () => resolve(undefined); }));
+      const sending = link.sendRecord(new Uint8Array(81), undefined, guard);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(bleClient.write).toHaveBeenCalledOnce();
+      ack(); await turn();
+      expect(bleClient.write).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(9);
+      expect(bleClient.write).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(bleClient.write).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(9);
+      expect(bleClient.write).toHaveBeenCalledTimes(5);
+      await vi.advanceTimersByTimeAsync(1);
+      await sending;
+      expect(guard).toHaveBeenCalledTimes(6);
+      expect(bleClient.write).toHaveBeenCalledTimes(6);
+      expect(bleClient.writeWithoutResponse).not.toHaveBeenCalled();
+    } finally { await link.disconnect(); vi.useRealTimers(); }
+  });
+
+  it('checks the original task permit again after a slow ACK before sending another fragment', async () => {
+    const link = new CapacitorBleDirectRecordLink(undefined, false, 'esp32-nimble-ack');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      await link.connect(target);
+      const deadline = performance.now() + 20;
+      const check = () => { if (performance.now() >= deadline) throw Error('TASK_DEADLINE_EXPIRED'); };
+      bleClient.write.mockImplementationOnce(() => new Promise<undefined>(r => setTimeout(() => r(undefined), 20)));
+      const sending = link.sendRecord(new Uint8Array(33), undefined, check).catch(e => e);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(await sending).toMatchObject({ message: 'TASK_DEADLINE_EXPIRED' });
+      expect(bleClient.write).toHaveBeenCalledOnce();
+      expect(bleClient.writeWithoutResponse).not.toHaveBeenCalled();
+    } finally { await link.disconnect(); vi.useRealTimers(); }
+  });
+
+  it('retires on a rejected ATT20 task fragment without replay or fallback', async () => {
+    const link = new CapacitorBleDirectRecordLink(undefined, false, 'esp32-nimble-ack');
+    try {
+      await link.connect(target);
+      bleClient.write.mockResolvedValueOnce(undefined).mockRejectedValueOnce(Error('RX_QUEUE_FULL'));
+      await expect(link.sendRecord(new Uint8Array(33), undefined, vi.fn())).rejects.toThrow('RX_QUEUE_FULL');
+      expect(bleClient.write).toHaveBeenCalledTimes(2);
+      expect(bleClient.writeWithoutResponse).not.toHaveBeenCalled();
+      expect(bleClient.disconnect).toHaveBeenCalledOnce();
+    } finally { await link.disconnect(); }
+  });
+
   it('cancel in the inter-fragment delay prevents subsequent native writes', async () => {
     vi.useFakeTimers();
     try {

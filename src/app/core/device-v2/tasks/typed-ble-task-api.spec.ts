@@ -108,6 +108,7 @@ export interface Stage2FixtureOptions {
  physicalState?:'Empty'|'Bound'|'Fault'|'Retired';
  nativeClose?:()=>Promise<void>;
  normalNativeAcquisition?:boolean;genericSnapshotBudget?:boolean;mtu?:23|247;
+ att20Pacing?:'esp32-nimble-ack';
  database?:ReturnType<typeof createControlledIntentDatabase>;
 }
 // Reusable controlled port harness. The optional issuerTransport can point at a
@@ -116,7 +117,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const originalDeployment=environment.deployment;
  Object.defineProperty(environment,'deployment',{configurable:true,value:{...originalDeployment,directAccess:true,tasks:true}});
  const normalNative=options.normalNativeAcquisition===true,previousNativePort=nativePortBinding.current;
- const binding=options.syntheticBinding,deviceId=binding?.deviceId??SYNTHETIC_BLE_TASK_ID,crypto=new BleDirectCrypto(webcrypto as unknown as Crypto),pair=options.syntheticKeys??{
+ const binding=options.syntheticBinding,deviceId=binding?.deviceId??(options.att20Pacing?'ble_'+base64UrlEncode(bytes(16,2)):SYNTHETIC_BLE_TASK_ID),crypto=new BleDirectCrypto(webcrypto as unknown as Crypto),pair=options.syntheticKeys??{
   adminSecret:bytes(32,6),deviceKey:bytes(32,11),...generateKeyPairSync('ec',{namedCurve:'prime256v1'})};
  const instance=binding?.deviceInstanceId.slice()??bytes(16,2),root=binding?.rootDigest.slice()??bytes(32,4),controllerId=binding?.controllerId.slice()??bytes(16,5),locator=new HostBytes(protocol.deriveDeviceKeyLocator(new HostBytes(pair.deviceKey)));
  let scope=binding?.taskScope?.slice()??bytes(16,3);
@@ -154,6 +155,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  bindAuthSessionScope(data.auth,captureAuthSessionScope(),()=>data.sessionEpoch===authEpoch);
  const profile=readTaskCarrierProfile({value:{contract:'admin-ble-tasks/3',sealed:options.sealed??true,bindings:options.selected===false?[]:
   [{authority:API.BASE_URL,accountId:data.auth.uuid,deviceId,authorityOperation:1,
+   ...(options.att20Pacing?{att20Pacing:options.att20Pacing}:{}),
    ...(options.offlineAnchor?{offlineAnchor:options.offlineAnchor}:{}),
    ...(options.genericSnapshotBudget?{}:{snapshotBudget:{maxTargets:targets.length,maxRecords:4}})}]}});
  const backend:HttpBackend={handle:(request:HttpRequest<unknown>)=>new Observable(subscriber=>{
@@ -360,6 +362,27 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
 
 afterEach(()=>vi.restoreAllMocks());
 describe('normal Timer typed BLE stage2 actual composed source',()=>{
+ it('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline',async()=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,att20Pacing:'esp32-nimble-ack'});
+  try{
+   await f.timer.open(f.deviceId);
+   expect(f.timer.ready,JSON.stringify({error:f.timer.error,timings:f.timer.timings,pages:f.listPages,signatures:f.trace.signatures,fragments:f.nativePortStats})).toBe(true);
+   expect(f.timer.records).toHaveLength(4);expect(f.listPages).toBe(2);
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,12,12,8,10]);
+   expect(f.timer.timings.refreshMs).toBeLessThan(3000);
+   const removed=f.timer.records[0].taskId;
+   expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:removed})).toBe(true);
+   expect(f.timer.timings.submissionMs).toBeLessThan(3000);
+   await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:6000});
+   expect(f.timer.records).toHaveLength(3);
+   expect(f.timer.records.some(row=>row.taskId===removed)).toBe(false);
+   expect(f.timer.timings.refreshMs).toBeLessThan(3000);
+   expect(f.trace.ble.filter(r=>r.op===1)).toHaveLength(1);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+   expect(f.authCount).toBe(1);
+  }finally{await f.close();}
+  expect(f.nativePortStats).toMatchObject({nativeOwnerCount:0,releases:1});
+ },20000);
  it('normal ensureReady uses actual discovery/RecordLink/Method2/Manifest/State and negotiated fragments',async()=>{
   const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:4,wideRecords:true});
   try{

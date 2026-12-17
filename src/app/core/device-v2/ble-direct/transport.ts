@@ -27,6 +27,7 @@ const GATT_MAX_PACKET_SIZE = 244;
 const MAX_RECORD_SIZE = 1048;
 const GATT_INTER_FRAGMENT_DELAY_MS = 30;
 const GATT_LARGE_PACKET_DELAY_MS = 10;
+const GATT_ACK_TASK_WINDOW_MS = 10;
 const GATT_MTU_PROBE_BUDGET_MS = 250;
 
 // One subsequent acquisition uses ATT20 after an unknown larger-write result.
@@ -73,7 +74,9 @@ export interface BleDirectRecordLink {
     timeoutMs?: number,
     matcher?: BleDirectTargetMatcher,
   ): Promise<BleDirectTarget>;
-  sendRecord(record: Uint8Array, writeTimeoutMs?: number): Promise<void>;
+  // Only the authenticated typed task channel supplies the fragment guard.
+  // The guard must also reject expiry or a changed owner between writes.
+  sendRecord(record: Uint8Array, writeTimeoutMs?: number, assertAdminTaskCurrent?: () => void): Promise<void>;
   receiveRecord(timeoutMs?: number): Promise<Uint8Array>;
   // Carrier facts only. The client applies them after an authenticated Hello,
   // before creating the shared DirectSession receive loop.
@@ -181,6 +184,7 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
   constructor(
     private readonly admission?: BleDirectConnectionAdmission,
     private readonly bootstrapPriorityEnabled = false,
+    private readonly att20Pacing?: 'esp32-nimble-ack',
   ) {}
 
   captureGeneration(): () => void {
@@ -331,7 +335,7 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     return scanFor(mode, timeoutMs, deviceId, new Set(), undefined, matcher);
   }
 
-  async sendRecord(record: Uint8Array, writeTimeoutMs?: number): Promise<void> {
+  async sendRecord(record: Uint8Array, writeTimeoutMs?: number, assertAdminTaskCurrent?: () => void): Promise<void> {
     this.admission?.signal.throwIfAborted();
     this.admission?.assertActive();
     if (!this.connected || !this.target || this.disconnected) {
@@ -348,18 +352,29 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     this.sending = true;
     const generation = this.generation;
     const packetSize = this.packetSize;
+    // The ESP typed task peer acknowledges a fragment only after enqueue.
+    // Esp32NimBleLink rejects a full queue. Keep one write in flight, cap
+    // starts within a record to two per 10 ms (half the default four-packet
+    // RX queue). Include time spent waiting for ACKs in the sliding window.
+    // Other traffic and WRITE_NO_RSP retain their original pacing.
+    const acknowledgedTask = this.att20Pacing === 'esp32-nimble-ack' && !!assertAdminTaskCurrent
+      && !this.writeWithoutResponse && packetSize === GATT_PACKET_SIZE
+      && this.target.profile.mode === BleApplicationMode.Direct && this.target.profile.wireVersion === 3;
+    let previousTaskStart: number | undefined;
     try {
       this.frameId = this.frameId === 0xff ? 1 : this.frameId + 1;
       const fragments = fragmentBleRecord(record, packetSize, this.frameId);
       for (let index = 0; index < fragments.length; index += 1) {
         this.admission?.signal.throwIfAborted();
         this.admission?.assertActive();
+        assertAdminTaskCurrent?.();
         if (generation !== this.generation || !this.connected || this.disconnected)
           throw new Error('BLE_DIRECT_NOT_CONNECTED');
         const fragment = fragments[index]!;
         const write = this.writeWithoutResponse
           ? BleClient.writeWithoutResponse.bind(BleClient)
           : BleClient.write.bind(BleClient);
+        const started = acknowledgedTask ? performance.now() : 0;
         try {
           await write(
             this.target.device.deviceId,
@@ -378,12 +393,14 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
         this.admission?.signal.throwIfAborted();
         if (generation !== this.generation || !this.connected || this.disconnected)
           throw new Error('BLE_DIRECT_NOT_CONNECTED');
-        // WRITE_TYPE_DEFAULT confirms controller delivery, not necessarily
-        // consumption by a split-radio RPC host. Preserve that scheduling
-        // slice at20; reduce spacing only after peer packet acceptance.
         if (index + 1 < fragments.length) {
-          await new Promise(resolve => setTimeout(resolve, packetSize > GATT_PACKET_SIZE
-            ? GATT_LARGE_PACKET_DELAY_MS : GATT_INTER_FRAGMENT_DELAY_MS));
+          let delay = packetSize > GATT_PACKET_SIZE ? GATT_LARGE_PACKET_DELAY_MS : GATT_INTER_FRAGMENT_DELAY_MS;
+          if (acknowledgedTask) {
+            delay = previousTaskStart === undefined ? 0
+              : Math.ceil(previousTaskStart + GATT_ACK_TASK_WINDOW_MS - performance.now());
+            previousTaskStart = started;
+          }
+          if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
         }
       }
     } finally { if (generation === this.generation) this.sending = false; }

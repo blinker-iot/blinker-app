@@ -29,12 +29,18 @@ export function validateHonorTimerProfile(profile) {
     && Object.hasOwn(Object.getOwnPropertyDescriptor(bindings, '0') ?? {}, 'value'));
   const row = bindings[0];
   const warm = !!row && Object.hasOwn(row, 'offlineAnchor');
+  const pacing = !!row && Object.hasOwn(row, 'att20Pacing');
   exact(row, ['authority', 'accountId', 'deviceId', 'authorityOperation', 'snapshotBudget',
-    ...(warm ? ['offlineAnchor'] : [])]);
+    ...(warm ? ['offlineAnchor'] : []), ...(pacing ? ['att20Pacing'] : [])]);
   check(row.authority === gateway && row.authorityOperation === 1);
   check(!warm || row.offlineAnchor === 'warm');
+  check(!pacing || row.att20Pacing === 'esp32-nimble-ack');
   check(typeof row.accountId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(row.accountId));
   check(typeof row.deviceId === 'string' && /^ble_[A-Za-z0-9_-]{22}$/.test(row.deviceId));
+  // Match logicalDevicePeerId in the app. A zero peer or a noncanonical
+  // final base64url digit would fail only after the BLE handshake.
+  const peer = Buffer.from(row.deviceId.slice(4), 'base64url');
+  check(peer.length === 16 && peer.some(byte => byte !== 0) && 'ble_' + peer.toString('base64url') === row.deviceId);
   exact(row.snapshotBudget, ['maxTargets', 'maxRecords']);
   const { maxTargets, maxRecords } = row.snapshotBudget;
   check(maxRecords === 4 && Number.isSafeInteger(maxTargets) && maxTargets >= 1

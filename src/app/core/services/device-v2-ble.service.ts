@@ -1943,7 +1943,12 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   }
 
   private typedDeviceAllowed(id:string,context:DeviceV2AccountContext){
-    return this.admittedTypedTasks===true&&this.taskCarrierProfile?.sealed===true&&!!taskCarrierBinding(this.taskCarrierProfile,context,id);
+    return !!this.typedDeviceBinding(id,context);
+  }
+
+  private typedDeviceBinding(id:string,context:DeviceV2AccountContext){
+    return this.admittedTypedTasks===true&&this.taskCarrierProfile?.sealed===true
+      ? taskCarrierBinding(this.taskCarrierProfile,context,id) : undefined;
   }
 
   private accountContext(): DeviceV2AccountContext {
@@ -2300,15 +2305,16 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         this.assertAccount(context);
         signal.throwIfAborted();
         if (generation !== this.generation) throw new Error('BLE_DIRECT_CONNECT_CANCELLED');
+        const taskBinding = this.typedDeviceBinding(logicalDeviceId, context);
         const link = this.trackLink(new CapacitorBleDirectRecordLink(taskBootstrap?.guarded ?? {
           signal: admission?.signal ?? signal,
           assertAcquire: () => admission?.assertAcquire(), assertActive: () => admission?.assertActive(),
           onAcquire: () => admission?.onAcquire?.(),
-        }, environment.deviceV2BleBootstrapPriorityEnabled));
+        }, environment.deviceV2BleBootstrapPriorityEnabled, taskBinding?.att20Pacing));
         const cancelLink = () => { void link.disconnect().catch(() => undefined); };
         signal.addEventListener('abort', cancelLink, { once: true });
         try {
-          const client = this.client(link, context, this.typedDeviceAllowed(logicalDeviceId, context), !taskBootstrap);
+          const client = this.client(link, context, !!taskBinding, !taskBootstrap);
           session = await client.connect(logicalDeviceId, target, taskBootstrap);
           this.taskClients.set(session, client);
           this.trackSession(session, link);
