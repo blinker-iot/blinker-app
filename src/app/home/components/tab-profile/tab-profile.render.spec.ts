@@ -111,6 +111,11 @@ describe('profile entitlement production template', () => {
     expect(headerActions[0].getAttribute('aria-label')).toBe('设置');
     headerActions[0].click();
     expect(h.navigation.navigateForward).toHaveBeenCalledExactlyOnceWith('/settings');
+    const feedback = h.element.querySelector<HTMLElement>('ion-toolbar .feedback-shortcut')!;
+    expect(feedback.getAttribute('aria-label')).toBe('反馈');
+    expect(feedback.textContent?.trim()).toBe('反馈');
+    feedback.click();
+    expect(h.navigation.navigateForward).toHaveBeenLastCalledWith('/feedback');
     expect(h.element.querySelector('[aria-labelledby="profile-group-devices"]')?.textContent).toContain('设备管理');
     expect(h.element.querySelector('[aria-labelledby="profile-group-connections"]')?.textContent).toContain('连接与服务');
     expect(h.element.querySelectorAll('.menu-list--settings')).toHaveLength(3);
