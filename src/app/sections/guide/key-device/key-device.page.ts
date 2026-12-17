@@ -4,7 +4,8 @@ import {
   Component,
   OnDestroy,
 } from '@angular/core';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, Router } from '@angular/router';
+import { takeLegacyKeyRequest } from '../../legacy-device-migration/legacy-key-request';
 import { LegacySource, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
@@ -105,6 +106,7 @@ void loop() {
     private cd: ChangeDetectorRef,
     private route: ActivatedRoute,
     private legacyImports: LegacyImportService,
+    private router?: Router,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.authChangeSubscription = this.dataService.authDataChanged.subscribe(
@@ -149,12 +151,19 @@ void loop() {
       void this.navController.navigateRoot('/login');
       return;
     }
-    if (!this.isMigration) return;
+    if (!this.isMigration || this.isBusy) return;
+    const navigation = this.router?.currentNavigation() ?? this.router?.lastSuccessfulNavigation();
+    const requested = takeLegacyKeyRequest(navigation?.extras.info);
     const generation = ++this.operationGeneration;
     this.sourceLoading = true;
     try {
       const record = await this.legacyImports.enrollmentSource(this.route.snapshot.queryParamMap, 'key');
       if (generation !== this.operationGeneration) return;
+      if (requested && !requested(this.dataService, record)) {
+        this.phase = 'create-blocked';
+        this.keyError = '设备或账号状态已变化，请返回迁入页面重新确认';
+        return;
+      }
       this.source = legacySource(record);
       this.deviceName = record.snapshot.displayName;
     } catch {
@@ -167,6 +176,7 @@ void loop() {
         this.cd.markForCheck();
       }
     }
+    if (requested && generation === this.operationGeneration && this.source) await this.createKeyDevice();
   }
 
   async createKeyDevice(): Promise<void> {
@@ -254,8 +264,11 @@ void loop() {
   }
 
   async finishKeySetup(): Promise<void> {
+    const generation = this.operationGeneration;
+    const epoch = this.dataService.sessionEpoch;
     const logicalDeviceId = this.revealContext?.logicalDeviceId;
     if (logicalDeviceId) await this.userService.getAllInfo().catch(() => false);
+    if (!this.isOperationActive(generation, epoch)) return;
     this.resetProvisioningState();
     await this.navController.navigateRoot(
       logicalDeviceId ? `/device/${encodeURIComponent(logicalDeviceId)}` : '/home/device'

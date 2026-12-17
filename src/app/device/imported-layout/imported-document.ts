@@ -9,6 +9,7 @@ export type OriginalWidget = {
   cols: number;
   rows: number;
   lstyle: number;
+  bg?: number;
   [key: string]: any;
 };
 
@@ -17,6 +18,29 @@ export type OriginalDocument = {
   config: Record<string, any>;
   [key: string]: any;
 };
+
+export interface OriginalSkin {
+  headerColor: 'transparent';
+  headerStyle: 'dark' | 'light';
+  background: { img: string; isFull: boolean };
+}
+
+// The original Blinker background picker also accepted user-entered URLs.
+// Only its bundled images are displayable here, including on offline replay.
+const bundledBackground = /^assets\/img\/(?:headerbg|bg\/f?[1-5])\.jpg$/;
+
+export function originalSkin(document?: OriginalDocument): OriginalSkin {
+  const config = document?.config;
+  const background = config?.['background'];
+  const path = background?.img;
+  const img = typeof path === 'string' && bundledBackground.test(path) ? path : '';
+  return {
+    headerColor: 'transparent',
+    // In the old app "dark" described the background, so it used white text.
+    headerStyle: img && config?.['headerStyle'] !== 'light' ? 'dark' : 'light',
+    background: { img, isFull: !!img && background.isFull === true },
+  };
+}
 
 type Fields = Record<string, unknown>;
 
@@ -83,6 +107,12 @@ function integer(value: unknown, low: number, high: number): number | undefined 
   return typeof n === 'number' && Number.isSafeInteger(n) && n >= low && n <= high ? n : undefined;
 }
 
+// The display default belongs to layouter2, not to the imported document.
+// Preserve a missing flag for round-trips and honour an explicit solid (0).
+export function originalBackground(widget: OriginalWidget): number {
+  return widget.bg ?? (widget.type === 'tex' ? 2 : 0);
+}
+
 function widgets(items: unknown[]): OriginalWidget[] | undefined {
   if (items.length > MAX_WIDGETS) return undefined;
   // Gridster persists bottom, normal and top. Layer 3 is only for dragging.
@@ -114,6 +144,7 @@ function widgets(items: unknown[]): OriginalWidget[] | undefined {
     if (source['layerIndex'] != null) {
       widget['layerIndex'] = integer(source['layerIndex'], 0, 2) ?? 1;
     }
+    if (source['bg'] != null) widget.bg = integer(source['bg'], 0, 3) ?? 0;
     result.push(widget);
     if (widget.x < 0 || widget.y < 0) missing.push(widget);
     else reserve(widget);
@@ -169,7 +200,15 @@ export function readOriginalDocument(layout: LegacyDeviceSnapshot['layout']): Or
       const config = raw['config'];
       const body: unknown = raw['dashboard'] ?? raw['elements'] ?? raw['layouter']
         ?? (record(config) ? config['layouter'] ?? config['dashboard'] ?? config['elements'] : undefined);
+      // A config.layouter wrapper can supply the skin while the nested panel
+      // only supplies widget settings. Explicit inner choices always win.
+      const outer = document['config'];
       document = { ...document, ...raw };
+      if (record(outer) && record(config)) {
+        for (const name of ['headerStyle', 'headerColor', 'background']) {
+          if (!(name in config) && name in outer) config[name] = outer[name];
+        }
+      }
       raw = parse(body);
     }
   } catch {

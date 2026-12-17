@@ -64,9 +64,14 @@ const record = {
   },
 };
 
+// Exercise the actual migrated header slots with navigation replaced by an inert test stub.
+const migration = 'src/app/sections/legacy-device-migration/legacy-device-migration.page';
+const detail = readFileSync(resolve(root, migration + '.html'), 'utf8');
+const header = detail.slice(detail.indexOf('<ion-back-button originalBack'), detail.indexOf('<div originalInfo>'));
+assert.ok(header.includes('获取此设备授权码'));
 const fixture = `
 import '@angular/compiler';
-import { Component, ChangeDetectorRef, Renderer2, inject, signal } from '@angular/core';
+import { Component, ChangeDetectorRef, Renderer2, inject, signal, NO_ERRORS_SCHEMA } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Subject } from 'rxjs';
 import { DataService } from './src/app/core/services/data.service';
@@ -93,7 +98,7 @@ for (const [component, deps] of [
 const data = { auth: { uuid: 'fixture-owner', accessToken: 'fixture' }, sessionEpoch: 2, authDataChanged: new Subject() };
 const attempts = [];
 const fixture = window.layoutFixture = {
-  record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts,
+  record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts, full: signal(false),
   changeOwner(uuid) {
     data.auth = { uuid, accessToken: 'fixture' };
     data.sessionEpoch++;
@@ -102,10 +107,17 @@ const fixture = window.layoutFixture = {
 };
 @Component({
   standalone: true, selector: 'fixture-root', imports: [ImportedLayoutComponent],
-  template: '<app-imported-layout [record]="model.record()" [endpoints]="model.endpoints()" '
-    + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\\'control\\')" />',
+  schemas: [NO_ERRORS_SCHEMA],
+  styles: [${JSON.stringify(css(migration + '.scss'))}],
+  template: '@let record = model.record(); <app-imported-layout [record]="record" [devicePage]="model.full()" [endpoints]="model.endpoints()" '
+    + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\\'control\\')">'
+    + ${JSON.stringify(header)} + '</app-imported-layout>',
 })
-class Fixture { model = fixture; }
+class Fixture {
+  model = fixture;
+  canGetAuthorizationCode(record) { return !record.logicalDeviceId && !record.previewOnly; }
+  getAuthorizationCode() { attempts.push('unexpected navigation'); }
+}
 bootstrapApplication(Fixture, { providers: [
   { provide: DataService, useValue: data },
   { provide: LayouterService, useValue: { send: () => attempts.push('legacy command') } },
@@ -135,7 +147,7 @@ const browser = await chromium.launch({
   ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}),
 });
 try {
-  const context = await browser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce' });
+  const context = await browser.newContext({ serviceWorkers: 'block', reducedMotion: 'reduce', deviceScaleFactor: evidence ? 3 : 1 });
   const failures = [];
   const origin = 'http://127.0.0.1/';
   const icons = resolve(root, 'public/fontawesome6');
@@ -151,6 +163,9 @@ try {
     }
     if (request.url() === origin + 'fontawesome6/css/all.min.css') {
       return route.fulfill({ contentType: 'text/css', path: resolve(icons, 'css/all.min.css') });
+    }
+    if (request.url() === origin + 'assets/img/bg/4.jpg') {
+      return route.fulfill({ contentType: 'image/jpeg', path: resolve(root, 'public/assets/img/bg/4.jpg') });
     }
     if (fontPaths.has(request.url())) {
       return route.fulfill({ contentType: 'font/woff2', path: fontPaths.get(request.url()) });
@@ -361,6 +376,72 @@ try {
     await quiet();
     console.log('PASS: Rust list and detail, original, blank, absent, linked with optional note, offline view');
   }
+  // Reconstruct the old eight-column greenhouse example using only local sample values.
+  const greenhouse = [
+    ...['传感VCC','传感GND','泵1','泵2','泵3','泵4','进水电磁阀','蜂鸣器'].map((t0, i) =>
+      ({ type: 'btn', key: 'sw'+i, x: i%4*2, y: Math.floor(i/4)*2, cols: 2, rows: 2, t0, lstyle: 1, mode: 1, bg: 0 })),
+    ...['补光','风扇','舵机'].map((t0, i) => ({ type: 'ran', key: 'fan'+i, t0, min: 0, max: 100,
+      val: [0,23,27][i], clr: '#00aa00', x: 0, y: i+4, cols: 8, rows: 1, lstyle: 3, bg: 0 })),
+    ...[
+      ['工作模式','手动','内部温度','15℃'],['电池电压','3.7v','内部湿度','53%'],
+      ['开柜报警','无','外部温度','18℃'],['二氧化碳','400ppm','外部湿度','26%'],
+      ['TVOC','0ppm','土壤湿度1','100%'],['CH2O','0ppm','土壤湿度2','0%'],
+      ['土壤温度','20℃','土壤湿度3','0%'],['光照度','187lux','土壤湿度4','0%'],
+    ].flatMap((line, i) => line.map((t0,j) => ({ type: 'tex', key: 'label'+i+j, t0, size: 14,
+      clr: '#000000', x: j*2, y: i+7, cols: 2, rows: 1 }))),
+    { type:'btn', key:'', mode:0, x:4, y:15, cols:2, rows:2, lstyle:0 },
+    { type:'deb', key:'debug', x:0, y:17, cols:8, rows:4, lstyle:0 },
+    { type:'btn', key:'refresh', ico:'fad fa-sync', clr:'#959595', t0:'刷新', mode:0, x:6, y:15, cols:2, rows:2, lstyle:0, bg:0 },
+  ];
+  await page.evaluate(input => {
+    const root = document.querySelector('fixture-root');
+    root.style.padding = '0';
+    root.style.setProperty('--ion-safe-area-top','30px');
+    root.scrollTop = 0;
+    window.layoutFixture.full.set(true);
+    window.layoutFixture.record.set(input);
+  }, { ...record, sourceId:'0123456789abcdef01234568', snapshot:{ displayName:'盆栽养护',
+    layout:{format:'layouter', data:{config:{ headerStyle:'dark', background:{img:'assets/img/bg/4.jpg',isFull:false} },dashboard:greenhouse}}}});
+  await layout.locator('.get-key').waitFor();
+  await layout.locator('.device-bg img').evaluate(img => img.decode());
+  for (const width of [360,320,390]) {
+    await page.setViewportSize({width,height:800});
+    await page.waitForFunction(width => Math.abs(document.querySelector('gridster').offsetWidth -
+      (width <= 340 ? width * .9 : width-36)) < 2, width);
+    await page.evaluate(async () => { await document.fonts.ready; });
+    await page.waitForTimeout(510);
+    const info = await layout.evaluate(host => {
+      const cells = Array.from(host.querySelectorAll('gridster-item'));
+      const labels = Array.from(host.querySelectorAll('.transparent widget-text .title'));
+      const first = cells[0].getBoundingClientRect();
+      return { x:first.x, y:first.y, size:first.width, count:cells.length, labels:labels.length,
+        truncated:labels.filter(el=>el.scrollWidth>el.clientWidth+1).map(el=>el.textContent),
+        status:host.querySelector('.get-key').innerText, bg:host.querySelector('.device-bg img').height,
+        active:host.querySelectorAll('button.face:not(:disabled),input[type="range"]:not(:disabled)').length,
+        shadow:getComputedStyle(host.querySelector('.transparent')).boxShadow,
+        box:getComputedStyle(host.querySelector('.device-box')).backgroundColor,
+        spacer:getComputedStyle(host.querySelector('gridster-item.spacer')).visibility,
+        hidden:host.innerText.includes('旧版界面') || host.innerText.includes('资料已同步') };
+    });
+    console.log('greenhouse', width, info);
+    if (width === 360) await capture('greenhouse');
+    assert.equal(info.status, '获取此设备授权码');
+    assert.equal(info.count,46);
+    assert.equal(info.spacer,'hidden');
+    assert.equal(info.labels,32);
+    assert.deepEqual(info.truncated,[]);
+    assert.equal(info.active,0);
+    assert.equal(info.shadow,'none');
+    assert.equal(info.box,'rgba(0, 0, 0, 0)');
+    assert.equal(info.hidden,false);
+    const inset = width <= 340 ? width * .05 : 18;
+    assert.ok(Math.abs(info.x-inset)<=1 && Math.abs(info.y-(width <= 340 ? 76 : 82))<=1);
+    assert.ok(Math.abs(info.size - ((width-inset*2+5)/4 - 5)) < 2 && Math.abs(info.bg-info.y-info.size+5)<2);
+  }
+  await layout.locator('.more').click();
+  await openEditor();
+  await layout.locator('.cancel-layout').click();
+  await quiet();
   console.log('PASS: imported layout, pointer drag, local editing, account isolation and safe bindings');
 } finally {
   await browser.close();

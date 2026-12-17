@@ -2,6 +2,68 @@
 ion-content { --background: var(--blinker-bg); }
 ion-title { font-size: 18px; }
 ion-content.detail::part(scroll) { top: var(--transparent-page-content-top); }
+ion-content.original-page {
+  --background: #f5f5f5;
+  --padding-top: 0;
+  &::part(scroll) { top: 0; padding: 0; }
+}
+main.original-content {
+  --section-main-padding-top: 0px;
+  --section-main-padding-bottom: 0px;
+  --section-main-padding-inline: 0px;
+  padding: 0;
+  background: #f5f5f5;
+  display: block;
+  max-width: none;
+}
+ion-back-button[originalBack] {
+  display: block;
+  position: relative;
+  width: 44px;
+  height: 44px;
+  color: inherit;
+  --color: var(--legacy-header);
+  --icon-font-size: 0px;
+  --padding-start: 0;
+  --padding-end: 8px;
+  --background: transparent;
+  &::after {
+    content: '';
+    pointer-events: none;
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    left: 13px;
+    top: 14px;
+    border-left: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(45deg);
+  }
+}
+.original-state {
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 12px;
+  min-height: 12px;
+  .header-action {
+    position: relative;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    font-size: 11px;
+    text-shadow: inherit;
+    text-decoration: none;
+    border-radius: 10px;
+    background-color: rgba(110,110,110,.24);
+    border: 1px solid currentColor;
+    min-height: 0;
+    padding: 2px 10px;
+    margin-top: 2px;
+    overflow: visible;
+    &::after { content: ''; position: absolute; inset: -20px -5px -8px; }
+  }
+}
+.detail-error { position: fixed; z-index: 22; top: calc(50px + var(--ion-safe-area-top, 0px)); left: 16px; right: 16px; }
 main:not(.wizard)::before { display: none !important; }
 main { max-width: 760px; margin: auto; padding: 20px 16px calc(36px + var(--ion-safe-area-bottom, 0px)); overflow-wrap: anywhere; }
 h1 { font-size: 22px; } h2 { margin-top: 0; font-size: 17px; }

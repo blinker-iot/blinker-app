@@ -3,7 +3,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { GatewayHttpError } from '../model/response.model';
 import { previewKey } from './legacy-layout-preview';
 import { canUseLegacySource, hasLegacyLayout } from '../model/legacy-import.model';
-import { readOriginalDocument } from '../../device/imported-layout/imported-document';
+import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { LegacyImportService } from './legacy-import.service';
 
@@ -48,6 +48,33 @@ describe('legacy source inventory', () => {
     await service.load();
     await vi.waitFor(() => expect(view).toHaveBeenLastCalledWith(full));
     sub.unsubscribe();
+  });
+
+  it('keeps the bundled skin and tile typography on a cold offline open without caching arbitrary settings', async () => {
+    const background = { img: 'assets/img/bg/4.jpg', isFull: false };
+    const label = { type: 'tex', key: 'mode', bg: 2, size: 14, col: '#222', tex: '工作模式', tex1: '手动' };
+    const data = {
+      config: { headerStyle: 'dark', background: { ...background, secret: 'private' }, token: 'private' },
+      dashboard: [{ ...label, val: 'private', icon: '//private.invalid/icon.png' }],
+    };
+    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data } } };
+    const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
+    await online.service.detail(source);
+    const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).not.toContain('private');
+    const cold = harness(vi.fn().mockImplementation(offline));
+    const cached = await cold.service.detail(source, true);
+    const doc = readOriginalDocument(cached.snapshot.layout)!;
+    expect(cached.previewOnly).toBe(true);
+    expect(doc.config).toEqual({ headerStyle: 'dark', headerColor: 'transparent', background });
+    expect(doc.dashboard[0]).toMatchObject(label);
+
+    // Reapply the display allowlist even when reading old or modified storage.
+    const stored = JSON.parse(localStorage.getItem(key)!);
+    stored[0].snapshot.layout.data.config.background.img = 'https://private.invalid/untrusted.jpg';
+    localStorage.setItem(key, JSON.stringify(stored));
+    const checked = await cold.service.detail(source, true);
+    expect(readOriginalDocument(checked.snapshot.layout)?.config).toEqual(originalSkin());
   });
 
   it('does not reuse a preview across a target change, account, server or access denial', async () => {

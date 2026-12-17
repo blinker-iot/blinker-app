@@ -2,6 +2,7 @@ import { Subject } from 'rxjs';
 
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { KeyDeviceGuidePage } from './key-device.page';
+import { requestLegacyKey } from '../../legacy-device-migration/legacy-key-request';
 
 describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
   const deviceKey = 'A'.repeat(43);
@@ -16,11 +17,13 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
 
   function createHarness(source?: { sourceCollection: string; sourceId: string }) {
     const imports = { enrollmentSource: vi.fn() };
+    const router = { currentNavigation: vi.fn(), lastSuccessfulNavigation: vi.fn() };
     const queryParamMap = { get: (key: 'sourceId' | 'sourceCollection') => source?.[key] ?? null };
     const authDataChanged = new Subject<void>();
     const dataService = {
       auth: {
         accessToken: 'test-access-token',
+        uuid: 'account-a',
       },
       sessionEpoch: 1,
       authDataChanged,
@@ -55,11 +58,11 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       navController as any,
       toastController as any,
       translate as any,
-      cd as any, { snapshot: { queryParamMap } } as any, imports as any,
+      cd as any, { snapshot: { queryParamMap } } as any, imports as any, router as any,
     );
 
     return {
-      page, imports,
+      page, imports, router,
       dataService,
       deviceService,
       userService,
@@ -140,6 +143,98 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     await page.createKeyDevice();
     expect(deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
     expect(page.secretKey).toBe('');
+  });
+
+  const pending = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24),
+    snapshot: { deviceName: 'old', displayName: 'Lamp' } };
+
+  it('consumes the detail tap once, then uses the normal masked reveal and waiting device page', async () => {
+    const { page, imports, router, dataService, deviceService, navController } = createHarness(pending);
+    const info = requestLegacyKey(dataService as any, pending);
+    router.lastSuccessfulNavigation.mockReturnValue({ extras: { info } });
+    const live = deferred<typeof pending>();
+    imports.enrollmentSource.mockReturnValue(live.promise);
+    deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    const opening = page.ionViewWillEnter();
+    await page.ionViewWillEnter();
+    await page.createKeyDevice();
+    expect(imports.enrollmentSource).toHaveBeenCalledOnce();
+    expect(deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
+    live.resolve(pending);
+    await opening;
+    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledExactlyOnceWith('Lamp', expect.any(String), 'diy',
+      { sourceCollection: 'devices', sourceId: pending.sourceId });
+    expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(page.phase).toBe('revealed');
+    expect(page.keyVisible).toBe(false);
+    await page.finishKeySetup();
+    expect(navController.navigateRoot).toHaveBeenCalledWith('/device/logical%2Fdevice%20%231');
+    expect(page.secretKey).toBe('');
+    await page.ionViewWillEnter();
+    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
+  });
+
+  it.each(['url', 'other-source', 'other-session', 'other-account', 'linked', 'offline-preview', 'disabled', 'left'] as const)(
+    'never auto-registers or reveals for %s', async scenario => {
+      const { page, imports, router, dataService, deviceService } = createHarness(pending);
+      const info = requestLegacyKey(dataService as any, pending);
+      router.currentNavigation.mockReturnValue({ extras: {
+        info: scenario === 'url' ? JSON.parse(JSON.stringify(info)) : info,
+        queryParams: { auto: 'true', sourceId: pending.sourceId, sourceCollection: 'devices' },
+      } });
+      if (scenario === 'other-session') dataService.sessionEpoch++;
+      if (scenario === 'other-account') dataService.auth.uuid = 'account-b';
+      imports.enrollmentSource.mockResolvedValue({
+        ...pending,
+        ...(scenario === 'other-source' ? { sourceId: 'b'.repeat(24) } : {}),
+        ...(scenario === 'linked' ? { logicalDeviceId: 'device_exists' } : {}),
+        ...(scenario === 'offline-preview' ? { previewOnly: true } : {}),
+        ...(scenario === 'disabled' ? { snapshot: { ...pending.snapshot, disabled: true } } : {}),
+      });
+      const open = page.ionViewWillEnter();
+      if (scenario === 'left') page.ionViewWillLeave();
+      await open;
+      expect(deviceService.createDeviceKeyV2).not.toHaveBeenCalled();
+      expect(deviceService.revealDeviceKeyV2).not.toHaveBeenCalled();
+      expect(page.secretKey).toBe('');
+    },
+  );
+
+  it('reuses the migration idempotency key on explicit retry and never repeats creation on reveal failure', async () => {
+    const { page, imports, router, dataService, deviceService } = createHarness(pending);
+    router.currentNavigation.mockReturnValue({ extras: { info: requestLegacyKey(dataService as any, pending) } });
+    imports.enrollmentSource.mockResolvedValue(pending);
+    deviceService.createDeviceKeyV2.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(createResponse());
+    deviceService.revealDeviceKeyV2.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(revealResponse());
+    await page.ionViewWillEnter();
+    expect(page.phase).toBe('create-failed');
+    await page.createKeyDevice();
+    expect(deviceService.createDeviceKeyV2.mock.calls[0]).toEqual(deviceService.createDeviceKeyV2.mock.calls[1]);
+    expect(page.phase).toBe('reveal-failed');
+    await page.retryReveal();
+    expect(page.phase).toBe('revealed');
+    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledTimes(2);
+    expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not open the old waiting device after a session change during the final refresh', async () => {
+    const { page, imports, router, dataService, deviceService, userService, navController } = createHarness(pending);
+    router.currentNavigation.mockReturnValue({ extras: { info: requestLegacyKey(dataService as any, pending) } });
+    imports.enrollmentSource.mockResolvedValue(pending);
+    deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    await page.ionViewWillEnter();
+    const refresh = deferred<boolean>();
+    userService.getAllInfo.mockReturnValueOnce(refresh.promise);
+    const finishing = page.finishKeySetup();
+    dataService.sessionEpoch++;
+    dataService.authDataChanged.next();
+    refresh.resolve(true);
+    await finishing;
+    expect(page.secretKey).toBe('');
+    expect(navController.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
   });
 
   it('creates once and reveals with the locked non-secret context', async () => {
@@ -573,7 +668,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     expect(page.secretKey).toBe(deviceKey);
 
     dataService.sessionEpoch += 1;
-    dataService.auth = { accessToken: 'second-session-token' };
+    dataService.auth = { accessToken: 'second-session-token', uuid: 'account-b' };
     authDataChanged.next();
 
     expect(page.phase).toBe('idle');

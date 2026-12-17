@@ -1,5 +1,41 @@
-@if (original) {
-  <section class="original" aria-label="旧版点灯界面">
+<section class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
+  [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
+  (keydown.escape)="menuOpen = false; infoOpen = false">
+  @if (devicePage) {
+    @if (skin.background.img) {
+      <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
+        <img [src]="skin.background.img" alt="" />
+      </div>
+    }
+    <header class="original-header">
+      <ng-content select="[originalBack]" />
+      <div class="original-title">
+        <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
+        <ng-content select="[originalState]" />
+      </div>
+      @if (!editing) {
+        <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
+          (click)="menuOpen = !menuOpen"><span></span></button>
+      }
+    </header>
+    @if (menuOpen && !editing) {
+      <button class="menu-dismiss" type="button" aria-label="关闭设备菜单" (click)="menuOpen = false"></button>
+      <div class="original-menu">
+        @if (original && editable && !record.previewOnly) {
+          <button type="button" class="edit-layout" (click)="edit()">编辑界面</button>
+        }
+        <ng-content select="[originalActions]" />
+        <button type="button" (click)="infoOpen = true; menuOpen = false">设备资料</button>
+      </div>
+    }
+    <div class="device-info" [hidden]="!infoOpen">
+      <button type="button" class="close-info" (click)="infoOpen = false">返回界面</button>
+      <ng-content select="[originalInfo]" />
+    </div>
+  }
+  <div class="device-box" [class.board-edit]="editing || !original" [hidden]="devicePage && infoOpen">
+  @if (original) {
+    @if (editing || !devicePage) {
     <div class="bar">
       @if (editing) {
         <button class="cancel-layout" (click)="cancel()">取消</button>
@@ -15,6 +51,7 @@
         }
       }
     </div>
+    }
     @if (editing && !form) {
       <p class="hint">拖动排列，轻点编辑。保存只影响本机，不会更改原设备。</p>
     }
@@ -27,6 +64,12 @@
           <button class="back" aria-label="返回画布" (click)="closeForm()">返回</button>
         </div>
         <div class="fields">
+          <label class="full">组件背景
+            <select [ngModel]="background(w)" (ngModelChange)="w.bg=$event">
+              <option [ngValue]="0">白色</option><option [ngValue]="1">半透明</option>
+              <option [ngValue]="2">透明</option><option [ngValue]="3">圆形</option>
+            </select>
+          </label>
           <label class="full">标题<input name="title" maxlength="128" [(ngModel)]="w['t0']" /></label>
           <label class="full">数据键名<input name="key" maxlength="128" [(ngModel)]="w.key" autocomplete="off" /></label>
           @if (endpoints.length) {
@@ -90,11 +133,13 @@
       </div>
     } @else {
       @if (cells.length) {
-        <gridster [options]="gridOptions" [class.editing]="editing">
+        <gridster [options]="gridOptions" [class.editing]="editing" [class.offline]="devicePage && !connected && !editing">
           @for (item of cells; track item) {
             @let w = item.widget;
             @let target = field(w);
-            <gridster-item [item]="item.grid" [attr.data-key]="w.key">
+            <gridster-item [item]="item.grid" [attr.data-key]="w.key"
+              [class.spacer]="!editing && isSpacer(w)"
+              [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
               <app-original-tile [widget]="w" [value]="target?.readable ? target?.value : undefined"
                 [interactive]="enabled(w, target)" (command)="emit(item, $event)" />
               @if (editing) {
@@ -116,13 +161,17 @@
         <button class="restore" (click)="restore()">恢复导入时布局</button>
       } @else {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
-        @if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }
+        @if (devicePage) {
+          <ng-content select="[originalFooter]" />
+        } @else if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }
         @else if (!record.logicalDeviceId) { <p class="hint">可直接编辑界面，接入设备后再使用控制功能。</p> }
         @else if (!controlEnabled) { <p class="hint">当前仅预览旧界面。</p> }
         @else if (hasUnlinked()) { <p class="hint">未关联的组件仍保留原样。编辑组件时可选择设备功能。</p> }
       }
     }
-  </section>
-} @else {
-  <p class="hint">这份资料没有可显示的旧版布局，仍可查看设备资料。</p>
-}
+  } @else {
+    <p class="hint">这份资料没有可显示的旧版布局，仍可查看设备资料。</p>
+    @if (devicePage) { <button type="button" (click)="infoOpen = true">查看设备资料</button> }
+  }
+  </div>
+</section>

@@ -1,3 +1,4 @@
+@if (!detail || !selected || busy) {
 <ion-header>
   <ion-toolbar>
     @if (!busy || detail) {
@@ -6,23 +7,34 @@
     <ion-title>原点灯设备迁入</ion-title>
   </ion-toolbar>
 </ion-header>
-<ion-content fullscreen="true" [class.detail]="detail">
-  <main [class.wizard]="!detail">
+}
+<ion-content fullscreen="true" [class.detail]="detail" [class.original-page]="detail && selected && !busy">
+  <main [class.wizard]="!detail" [class.original-content]="detail && selected && !busy">
     @if (detail) {
-      @if (error) { <p class="notice" role="alert">{{ error }}</p> }
+      @if (error && !selected) { <p class="notice" role="alert">{{ error }}</p> }
       @if (busy) {
         <p role="status">正在读取旧设备资料…</p>
       } @else if (selected; as record) {
-        <h1>{{ record.snapshot.displayName || record.snapshot.deviceName }}</h1>
-        @if (record.previewOnly) {
-          <p role="status">暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。</p>
-          <button type="button" (click)="refresh()">重新读取资料</button>
-          <app-imported-layout [record]="record" [editable]="false" />
-        } @else {
-        <p>资料已同步 · {{ record.logicalDeviceId ? '已注册，接入状态请查看设备' : '待接入' }}</p>
-        @if (record.snapshot.layout && record.snapshot.layout.format !== 'none') {
-          <app-imported-layout [record]="record" />
-        }
+        <app-imported-layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly">
+          <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
+          <div originalState class="original-state">
+            @if (record.previewOnly) {
+              <button type="button" class="header-action" (click)="refresh()">离线预览 · 重新读取</button>
+            } @else if (canGetAuthorizationCode(record)) {
+              <button class="header-action get-key" type="button" (click)="getAuthorizationCode()" [disabled]="openingAuthorizationCode">
+                {{ openingAuthorizationCode ? '正在打开…' : '获取此设备授权码' }}
+              </button>
+            } @else if (record.logicalDeviceId && !record.snapshot.disabled) {
+              <a class="header-action" [routerLink]="['/device', record.logicalDeviceId]">打开已注册设备</a>
+            } @else {
+              <span>{{ record.snapshot.disabled ? '（已禁用）' : needsCheck(record) ? '（待核对）' : '（待接入）' }}</span>
+            }
+          </div>
+          <div originalInfo>
+          @if (record.previewOnly) {
+            <p role="status">暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。</p>
+            <button type="button" (click)="refresh()">重新读取资料</button>
+          } @else {
         <section>
           <h2>设备资料</h2>
           <dl>
@@ -50,8 +62,8 @@
             <p>已删除或撤销的目标不能重新创建；云开通未完成可继续原接入流程。</p>
           }
           <div class="actions">
-            @if (!record.logicalDeviceId?.startsWith('ble_')) {
-              <button type="button" [disabled]="!canUse(record, 'key')" (click)="connect('key')">{{ record.logicalDeviceId ? '继续云开通' : '云接入' }}</button>
+            @if (record.logicalDeviceId && !record.logicalDeviceId.startsWith('ble_')) {
+              <button type="button" [disabled]="!canUse(record, 'key')" (click)="connect('key')">继续云开通</button>
             }
             @if (allowBle && (!record.logicalDeviceId || record.logicalDeviceId.startsWith('ble_'))) {
               <button type="button" [disabled]="!canUse(record, 'ble')" (click)="connect('ble')">{{ record.logicalDeviceId ? '恢复蓝牙注册' : '蓝牙接入' }}</button>
@@ -76,7 +88,10 @@
         </section>
         }
         <a routerLink="/legacy-device-migration" info="reverify">重新验证并补齐资料</a>
-        }
+          }
+          </div>
+        </app-imported-layout>
+        @if (error && !record.previewOnly) { <p class="notice detail-error" role="alert">{{ error }}</p> }
       } @else { <button type="button" (click)="refresh()">重新读取资料</button> }
     } @else {
       <ol class="steps" aria-label="迁入步骤">

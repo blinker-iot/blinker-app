@@ -6,6 +6,7 @@ import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-i
 import { WidgetNumberComponent } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
+import { normalizeTextWidgetFontSize } from '../layouter2/widgets/widget-text/widget-text-layout';
 import type { OriginalWidget } from './imported-document';
 
 const SPECIAL = new Map([
@@ -87,6 +88,8 @@ export class OriginalTileComponent implements DoCheck {
   placeholderIcon = '';
   subtitle = '';
   textColor?: string;
+  captionUnits = 1;
+  captionCols = 1;
   showTextIcon = false;
   numericInput = false;
   timerLabel = '';
@@ -112,7 +115,7 @@ export class OriginalTileComponent implements DoCheck {
     const w = this.widget;
     // The layout editor changes individual properties on the same widget.
     // Observe just the consumed scalars, never serialize a whole imported record.
-    const inputs = [this.value, this.interactive, w?.type, w?.key, w?.lstyle, w?.['t0'],
+    const inputs = [this.value, this.interactive, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
       w?.['t1'], w?.['tex'], w?.['text'], w?.['mode'], w?.['swi'], w?.['switch'],
       w?.['min'], w?.['max'], w?.['step'], w?.['clr'], w?.['col'], w?.['color'],
       w?.['val'], w?.['value'], w?.['ico'], w?.['icon'], w?.['align'], w?.['size'], w?.['uni'], w?.['unit'],
@@ -154,7 +157,7 @@ export class OriginalTileComponent implements DoCheck {
       (!(this.type === 'ran' || this.numericInput) || validRange) && (this.type !== 'btn' || mode === 0 || this.toggle);
     // A new target must never receive a late click or an old text draft.
     this.binding = JSON.stringify([this.type, key, mode, min, max, step, this.enabled, this.numericInput]);
-    const clr = this.textColor ?? '#389bee';
+    const clr = this.textColor ?? (this.type === 'btn' && !this.toggle ? '#959595' : '#389bee');
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
     const v = numeric(this.value ?? w?.['val'] ?? w?.['value']);
     const style = numeric(w?.lstyle) ?? 0;
@@ -165,12 +168,23 @@ export class OriginalTileComponent implements DoCheck {
       lstyle: Number.isInteger(style) && style >= 0 && style <= maxStyle ? style : 0,
       t0: this.type === 'tex' ? liveText || this.label : this.label,
       ico: icon(w?.['ico'] ?? w?.['icon']), clr,
-      align: text(w?.['align']), size: numeric(w?.['size']) ?? 14,
+      align: text(w?.['align']), size: normalizeTextWidgetFontSize(numeric(w?.['size'])),
       val: this.type === 'ran' || this.numericInput
         ? Math.min(this.max, Math.max(this.min, v ?? (this.numericInput ? 0 : this.min))) : v ?? '—',
       uni: text(w?.['uni'] ?? w?.['unit']), min: this.min, max: this.max,
       swi: this.on ? 'on' : 'off', mode,
     };
+    if (this.type === 'tex') {
+      this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
+      // Fit the original single-line labels to the space left after the icon.
+      // A CJK glyph occupies one em, a digit or Latin letter usually less.
+      this.captionUnits = Math.max(1, Array.from(this.display.t0)
+        .reduce((width, char) => width + (/^[0-9a-z ]$/.test(char) ? .6 : 1), 0));
+    }
+  }
+
+  get rangePercent(): number {
+    return ((Number(this.display.val) - this.min) / (this.max - this.min)) * 100;
   }
 
   press(): void {

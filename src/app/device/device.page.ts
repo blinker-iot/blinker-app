@@ -55,6 +55,7 @@ import { readDevicePanelMode } from './device-panel-mode';
 import type { PanelEditorPage } from '../sections/device/panel-editor/panel-editor.page';
 
 interface LoadedDeviceComponent {
+  readonly showOriginal?: boolean;
   device?: BlinkerDevice;
   customizerUrl?: string;
 
@@ -213,6 +214,9 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   get panelEditing(): boolean { return !!this.editablePanel?.panelEditSession; }
+  get originalDeviceHeader(): boolean {
+    return this.usesV2DevicePage && !this.panelEditing && !!this.editablePanel?.showOriginal;
+  }
   get panelEditor(): PanelEditorPage | undefined { return this.editablePanel?.panelEditor; }
 
   async beginPanelEdit(): Promise<void> {

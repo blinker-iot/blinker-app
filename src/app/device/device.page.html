@@ -1,4 +1,5 @@
 @if (device) {
+@if (!originalDeviceHeader) {
 <ion-header class="control-page-header" [class.debug-header]="debugMode">
   <ion-toolbar color="transparent">
     <ion-buttons slot="start">
@@ -86,6 +87,7 @@
     </ion-buttons>
   </ion-toolbar>
 </ion-header>
+}
 <ion-modal class="device-theme-modal" [isOpen]="themePickerOpen && !customMode"
   (didDismiss)="themePickerOpen = false" aria-label="设备主题选择">
 

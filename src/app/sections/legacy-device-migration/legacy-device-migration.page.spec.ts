@@ -8,6 +8,7 @@ import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { HttpErrorResponse } from '@angular/common/http';
 import { Subject } from 'rxjs';
 import { LegacyDeviceMigrationPage } from './legacy-device-migration.page';
+import { takeLegacyKeyRequest } from './legacy-key-request';
 
 const item = { sourceCollection: 'devices', sourceId: 'a'.repeat(24), snapshot: { deviceName: 'old', displayName: 'Lamp' } };
 const previewPage = (nextPage: number | null) => ({
@@ -81,13 +82,19 @@ describe('legacy device automatic import', () => {
     fixture.detectChanges();
     const root: HTMLElement = fixture.nativeElement;
     expect(root.querySelector('app-imported-layout [data-key="my-lamp"]')).toBeTruthy();
-    expect(root.querySelector('.actions,.layout-source,.edit-layout')).toBeNull();
+    root.querySelector<HTMLButtonElement>('.more')?.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.actions,.layout-source,.edit-layout,.get-key')).toBeNull();
+    await page.getAuthorizationCode();
     await page.connect('key');
     expect(nav.navigateForward).not.toHaveBeenCalled();
     await page.refresh();
     fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeNull();
+    expect(root.querySelector('.get-key')?.textContent).toContain('获取此设备授权码');
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
     expect(root.querySelector('.edit-layout')).toBeTruthy();
-    expect(root.querySelector('.actions')).toBeTruthy();
     expect(imports.detail).toHaveBeenCalledTimes(2);
     fixture.destroy();
   });
@@ -129,15 +136,54 @@ describe('legacy device automatic import', () => {
     fixture.detectChanges();
     expect(root.querySelector('[role="alert"]')?.textContent).toContain('暂时无法接入');
     expect(notes.open).toBe(true);
-    expect(root.querySelector<HTMLButtonElement>('.actions button')!.disabled).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('.get-key:not(:disabled)')).toBeNull();
     saved.snapshot.issues!.pop();
     fixture.changeDetectorRef.markForCheck();
     fixture.detectChanges();
-    root.querySelector<HTMLButtonElement>('.actions button')!.click();
+    const button = root.querySelector<HTMLButtonElement>('.get-key')!;
+    expect(button.textContent).toContain('获取此设备授权码');
+    expect(root.querySelectorAll('.get-key')).toHaveLength(1);
+    button.click();
+    button.click();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
     expect(nav.navigateForward).toHaveBeenCalledWith('/guide/key', {
       queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+      info: {},
     });
     fixture.destroy();
+  });
+
+  it('releases a cancelled key request, then reads the actual association on return without creating again', async () => {
+    const data = { auth: { uuid: 'account', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const imports = { detail: vi.fn().mockResolvedValueOnce(item)
+      .mockResolvedValueOnce({ ...item, logicalDeviceId: 'device_linked' }) };
+    const nav = { navigateForward: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true) };
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);
+    await page.ionViewWillEnter();
+    await page.getAuthorizationCode();
+    expect(takeLegacyKeyRequest(nav.navigateForward.mock.calls[0][1].info)).toBeUndefined();
+    expect(page.error).toContain('重试');
+    expect(page.openingAuthorizationCode).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(page.error).toBe('');
+    const info = nav.navigateForward.mock.calls[1][1].info;
+    expect(JSON.stringify(info)).toBe('{}');
+    page.ionViewWillLeave();
+    expect(takeLegacyKeyRequest(info)?.(data as any, item as any)).toBe(true);
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    await page.ionViewWillEnter();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    expect(page.selected?.logicalDeviceId).toBe('device_linked');
+    expect(page.canGetAuthorizationCode(page.selected!)).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    await page.connect('key');
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/guide/key', {
+      queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+    });
+    page.ngOnDestroy();
   });
 
   it('separates missing preferences from a blocked enrollment without surfacing internal codes', () => {

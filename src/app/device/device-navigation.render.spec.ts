@@ -17,7 +17,7 @@ import { DevicePage } from './device.page';
   template: '<ion-router-outlet><app-device /></ion-router-outlet>' })
 class DeviceNavigationHost {}
 
-async function render() {
+async function mountOutlet() {
   const deviceService = { connectDevice: vi.fn(), disconnectDevice: vi.fn(), queryDevice: vi.fn() };
   await TestBed.configureTestingModule({ imports: [DeviceNavigationHost], providers: [
     provideRouter([]), provideIonicAngular({ animated: false }),
@@ -31,6 +31,11 @@ async function render() {
   const shellElement = fixture.debugElement.query(By.directive(DevicePage));
   const shell = shellElement.componentInstance as DevicePage;
   vi.spyOn(shell as any, 'loadDevice').mockImplementation(() => undefined);
+  await fixture.whenStable();
+  return { fixture, shellElement, shell, deviceService };
+}
+
+function showDevice({ fixture, shellElement, shell, deviceService }: Awaited<ReturnType<typeof mountOutlet>>) {
   shell.id = 'device-one';
   shell.device = { id: shell.id, deviceName: shell.id, config: { mode: 'bbp2', customName: '测试设备' },
     data: {}, subject: new Subject() } as BlinkerDevice;
@@ -44,10 +49,14 @@ async function render() {
 }
 
 describe('DevicePage production navigation under the standalone App outlet', () => {
+  // Mount the real Ionic outlet in setup. Cold component registration can take
+  // longer than the complete navigation check on the Windows build host.
+  let outlet: Awaited<ReturnType<typeof mountOutlet>>;
+  beforeEach(async () => { outlet = await mountOutlet(); }, 20_000);
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
   it.each([true, false])('injects the actual ancestor outlet and uses the normal back handler when history=%s', async history => {
-    const f = await render();
+    const f = showDevice(outlet);
     expect(f.back).toBeInstanceOf(IonBackButton);
     expect((f.back as any).routerOutlet).toBe(f.outlet);
     const canGoBack = vi.spyOn(f.outlet, 'canGoBack').mockReturnValue(history);
@@ -68,7 +77,7 @@ describe('DevicePage production navigation under the standalone App outlet', () 
   });
 
   it('retains the existing forward RouterLink direction for the real settings button', async () => {
-    const f = await render();
+    const f = showDevice(outlet);
     const settings = f.fixture.debugElement.query(By.css('ion-button[aria-label="设备设置"]'));
     expect(settings.nativeElement.tagName).toBe('ION-BUTTON');
     expect(settings.injector.get(IonRouterLink)).toBeInstanceOf(IonRouterLink);
@@ -83,10 +92,28 @@ describe('DevicePage production navigation under the standalone App outlet', () 
   });
 
   it('resolves the shell overlay from the real standalone root without module or mock providers', async () => {
-    const f = await render();
+    const f = showDevice(outlet);
     const shell = f.fixture.debugElement.query(By.directive(DevicePage)).componentInstance as DevicePage;
     expect((shell as any).modalCtrl).toBe(TestBed.inject(ModalController));
     expect(TestBed.inject(ModalController)).toBeInstanceOf(ModalController);
+    f.fixture.destroy();
+  });
+
+  it('hands the header to the imported panel and restores the normal back button on switching back', () => {
+    const f = showDevice(outlet);
+    const host = f.fixture.debugElement.query(By.directive(DevicePage));
+    const shell = host.componentInstance as DevicePage;
+    const panel = { showOriginal: true };
+    vi.spyOn(shell as any, 'editablePanel', 'get').mockReturnValue(panel);
+    const paint = () => {
+      host.injector.get(ChangeDetectorRef).markForCheck();
+      f.fixture.detectChanges();
+      return host.query(By.css('ion-header ion-back-button'));
+    };
+    expect(paint()).toBeNull();
+    panel.showOriginal = false;
+    expect(paint().componentInstance).toBeInstanceOf(IonBackButton);
+    expect(f.deviceService.connectDevice).not.toHaveBeenCalled();
     f.fixture.destroy();
   });
 });

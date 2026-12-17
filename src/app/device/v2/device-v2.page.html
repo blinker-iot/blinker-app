@@ -1,4 +1,4 @@
-@if (!embedded) {
+@if (!embedded && !showOriginal) {
 <ion-header class="control-page-header">
   <ion-toolbar color="transparent">
     <ion-buttons slot="start">
@@ -23,7 +23,8 @@
 }
 
 <ion-content [fullscreen]="true" [scrollY]="!customPanel || !!panelEditSession">
-  <main class="v2-content content-under-header" [class.custom-panel-view]="!!customPanel && !panelEditSession">
+  <main class="v2-content" [class.content-under-header]="!showOriginal"
+    [class.original-content]="showOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
 
     @if (panelEditSession; as session) {
       <app-panel-editor [embeddedSession]="session" [liveSnapshot]="snapshot" [hostRevision]="panelRevision"
@@ -56,7 +57,7 @@
       </section>
     }
 
-    @if (legacyRecord && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
+    @if (legacyRecord && !showOriginal && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
       <section class="notice">
         @if (hasOriginal) {
           <ion-button size="small" fill="clear" [disabled]="editingOriginal" (click)="useModern = !useModern">
@@ -69,14 +70,6 @@
       </section>
     }
 
-    @if (showOriginal && legacyRecord?.previewOnly) {
-      <section class="notice connection-note" role="status">
-        <span>旧界面尚未同步，当前仅显示本机预览。</span>
-        <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal">
-          {{ refreshingOriginal ? '读取中' : '重新读取' }}
-        </button>
-      </section>
-    }
     @if (layoutStale && !customMode && !showOriginal) {
       <section class="notice">
         <span>{{ layoutStaleText }}</span>
@@ -97,11 +90,27 @@
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
     } @else if (showOriginal && legacyRecord) {
-      <app-imported-layout [record]="legacyRecord" [endpoints]="legacyRecord.previewOnly ? [] : snapshot.endpoints"
+      <app-imported-layout [record]="legacyRecord" [devicePage]="true" [connected]="connectionReady && !legacyRecord.previewOnly"
+        [endpoints]="legacyRecord.previewOnly ? [] : snapshot.endpoints"
         [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
         [controlEnabled]="!legacyRecord.previewOnly && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
-        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event" />
+        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
+        <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
+        <div originalState class="original-state">
+          @if (legacyRecord.previewOnly) {
+            <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
+              {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
+            </button>
+          } @else { ({{ stateLabel }}) }
+        </div>
+        <button originalActions class="original-action" type="button" (click)="useModern = true">切换新版界面</button>
+        <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">设备设置</a>
+        <div originalInfo class="original-links">
+          <p>{{ device.config.customName }} · {{ stateLabel }}</p>
+          <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
+        </div>
+      </app-imported-layout>
     } @else if (customPanel) {
       <app-custom-panel-frame [document]="customPanel" [cards]="panelCards" [interactive]="canControl"
         [readOnlyScroll]="!canControl" [active]="viewActive" (action)="onPanelAction($event)" />

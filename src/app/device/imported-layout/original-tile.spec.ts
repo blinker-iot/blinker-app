@@ -73,6 +73,34 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it('fits short labels in a two-column text tile and recalculates after a live reading', () => {
+    const t = render('tex', { t0: '工作模式', cols: 2, rows: 1 });
+    const box = t.host.querySelector<HTMLElement>('.textbox')!;
+    expect(box.style.getPropertyValue('--caption-units')).toBe('4');
+    expect(box.style.getPropertyValue('--caption-size')).toBe('14px');
+    t.set('value', '进水电磁阀');
+    expect(box.style.getPropertyValue('--caption-units')).toBe('5');
+    expect(box.querySelector('widget-text .title')?.textContent).toBe('进水电磁阀');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('restores the master switch and full range display without enabling offline controls', () => {
+    const t = render('btn', { mode: 1, lstyle: 1, cols: 2, rows: 2, swi: 'off' });
+    expect(t.host.querySelector('widget-button .toggle-inner.off')).not.toBeNull();
+    expect(t.host.querySelector('widget-button .content')?.textContent).toBe('照明');
+    expect(t.host.querySelector<HTMLButtonElement>('.face')?.disabled).toBe(true);
+    t.set('widget', { ...t.widget, type: 'ran', lstyle: 3, min: -10, max: 30, val: 5, clr: '#168ab2' });
+    const range = t.host.querySelector<HTMLElement>('widget-range')!;
+    expect(range.querySelectorAll('.jj-btn').length).toBe(2);
+    expect(range.querySelector('.rangebox.full .textbox span:last-child')?.textContent).toBe('5');
+    expect(range.style.getPropertyValue('--range-color')).toBe('#168ab2');
+    expect(range.style.getPropertyValue('--range-percent')).toBe('37.5%');
+    t.set('value', 10);
+    expect(range.style.getPropertyValue('--range-percent')).toBe('50%');
+    expect(t.host.querySelector<HTMLInputElement>('input[type="range"]')?.disabled).toBe(true);
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('updates the preview as the editor changes a widget in place', () => {
     const fixture = TestBed.createComponent(EditingHost);
     fixture.detectChanges();

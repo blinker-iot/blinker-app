@@ -2,7 +2,9 @@
   <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label">
     @switch (type) {
       @case ('tex') {
-        <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor">
+        <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor"
+          [style.--caption-size]="display.size + 'px'" [style.--caption-units]="captionUnits"
+          [style.--caption-cols]="captionCols">
           @if (showTextIcon || display.lstyle === 4) {
             <i [class]="showTextIcon ? display.ico : 'fal fa-font'" aria-hidden="true"></i>
           }
@@ -26,7 +28,8 @@
           [attr.aria-pressed]="toggle ? on : null" (click)="press()"></button>
       }
       @case ('ran') {
-        <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" />
+        <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
+          [style.--range-percent]="rangePercent + '%'" [style.--range-color]="display.clr" />
         <div class="slider-controls">
           @if (display.lstyle === 3) {
             <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="adjust(-1)"></button>

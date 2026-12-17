@@ -1,9 +1,17 @@
 import { LAYOUTER2_PREVIEW_DATA } from '../layouter2/layouter2-preview.data';
-import { readOriginalDocument } from './imported-document';
+import { originalBackground, originalSkin, readOriginalDocument } from './imported-document';
 
 const read = (data: unknown, format = 'layouter') => readOriginalDocument({ format, data });
 
 describe('readOriginalDocument', () => {
+  it('displays old labels without a backdrop but respects an explicit solid background', () => {
+    const label = { type: 'tex', t0: '土壤湿度1', key: 'soil', cols: 2, rows: 1, size: 14 };
+    const doc = read({ dashboard: [label, { ...label, bg: 0 }, { ...label, bg: '1' }, { type: 'btn' }] })!;
+    expect(doc.dashboard.map(originalBackground)).toEqual([2, 0, 1, 0]);
+    expect(doc.dashboard[0]).not.toHaveProperty('bg');
+    expect(label).not.toHaveProperty('bg');
+  });
+
   it('restores the built-in Blinker Zipson example with exact positions and text', () => {
     // Blinker master, sections/devcenter/pages/editlayouter/ieconfig/ieconfig.page.ts, IeconfigPage.default
     const original = '{¨config¨{¨headerColor¨¨transparent¨¨headerStyle¨¨light¨¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨«}}¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}{ßA¨tex¨ßF¨blinker入门示例¨ßHßIßJËßC´´ßKÍßLÊßM¨tex-272¨´x´É´y´ÉßO|÷ßPÊ¨clr¨¨#FFF¨}{ßA¨num¨ßF¨点击按键¨ßC¨fal fa-comment-dots¨ßT¨#389BEE¨¨min¨É¨max¨¢1c¨uni¨´次´ßJÉßKËßLËßM¨num-abc¨´x´É´y´ÊßO|÷}{ßAßBßC¨fal fa-pencil-alt¨ßEÉßF¨点我计数¨ßHßIßJÉßKËßLËßM¨btn-123¨´x´Í´y´ÊßO|÷ßPÉßT¨#595959¨}÷}';
@@ -12,6 +20,7 @@ describe('readOriginalDocument', () => {
       headerColor: 'transparent', headerStyle: 'light',
       background: { img: 'assets/img/headerbg.jpg', isFull: false },
     });
+    expect(originalSkin(doc)).toEqual(doc.config);
     expect(doc.dashboard).toMatchObject([
       { type: 'btn', key: 'btn-abc', x: 6, y: 1, cols: 2, rows: 2, lstyle: 0, t0: '点我开关灯' },
       { type: 'tex', key: 'tex-272', x: 0, y: 0, cols: 4, rows: 1, lstyle: 1, t0: 'blinker入门示例' },
@@ -21,6 +30,37 @@ describe('readOriginalDocument', () => {
     expect(read(JSON.stringify(original))).toEqual(doc);
     expect(read(JSON.stringify(doc))).toEqual(doc);
     expect(read(original.slice(0, -1))).toBeUndefined();
+  });
+
+  it('retains the original header and tile styles across nested panel wrappers', () => {
+    const config = { headerStyle: 'dark', background: { img: 'assets/img/bg/4.jpg', isFull: false } };
+    const dashboard = [0, '1', 2, '3', 4, 'url(bad)'].map((bg, i) =>
+      ({ type: 'tex', key: 'label-' + i, bg, size: 14, clr: '#123456', t0: '工作模式', t1: '手动' }));
+    const doc = read({ config: { ...config, layouter: JSON.stringify({ config: {}, dashboard }) } })!;
+    expect(originalSkin(doc)).toEqual({ ...config, headerColor: 'transparent' });
+    expect(doc.dashboard.map(w => w.bg)).toEqual([0, 1, 2, 3, 0, 0]);
+    expect(doc.dashboard[2]).toMatchObject(dashboard[2]);
+    const cleared = read({ config: { ...config, layouter: { config: { background: { img: '' } }, dashboard } } });
+    expect(originalSkin(cleared)).toEqual(originalSkin());
+  });
+
+  it('restricts the skin to the built-in Blinker images and header styles', () => {
+    const skin = (img: unknown) => originalSkin(read({
+      config: { headerStyle: 'url(bad)', headerColor: 'url(bad)', background: { img, isFull: true, token: 'private' } },
+      dashboard: [],
+    }));
+    expect(originalSkin()).toEqual({ headerColor: 'transparent', headerStyle: 'light', background: { img: '', isFull: false } });
+    for (const prefix of ['', 'f']) {
+      for (let i = 1; i <= 5; i++) {
+        const img = 'assets/img/bg/' + prefix + i + '.jpg';
+        expect(skin(img)).toEqual({ headerColor: 'transparent', headerStyle: 'dark', background: { img, isFull: true } });
+      }
+    }
+    for (const img of ['http://example.invalid/a.jpg', '//example.invalid/4.jpg', 'data:image/png;base64,AAAA',
+      'assets/img/bg/4.jpg?token=private', 'assets/img/bg/4.jpg#fragment', 'assets/img/bg/6.jpg',
+      'assets/img/bg/../4.jpg', 'assets/img/bg/%34.jpg', 'assets/img/bg/thumbnail/4.jpg', ['assets/img/bg/4.jpg']]) {
+      expect(skin(img)).toEqual(originalSkin());
+    }
   });
 
   it('decodes repeated rows as independent widgets, including nested templates and references', () => {

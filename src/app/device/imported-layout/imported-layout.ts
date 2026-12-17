@@ -5,7 +5,7 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { configList, styleList, widgetList } from '../layouter2/widgets/config';
-import { readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { originalBackground, originalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import { entriesOf, originalDraftKey, restoreOriginalDraft, storeOriginalDraft, type DraftEntry } from './original-draft';
 import { OriginalTileComponent } from './original-tile';
@@ -21,7 +21,7 @@ function options(edit: boolean): GridsterConfig {
   return {
     gridType: GridType.ScrollVertical, setGridSize: true, mobileBreakpoint: 0,
     minCols: 8, maxCols: 8, minRows: edit ? 8 : 1, maxRows: 200,
-    maxItemCols: 8, maxItemRows: 200, maxItemArea: 1600, margin: 6, outerMargin: false,
+    maxItemCols: 8, maxItemRows: 200, maxItemArea: 1600, margin: 5, outerMargin: false,
     displayGrid: edit ? DisplayGrid.Always : DisplayGrid.None,
     allowMultiLayer: true, defaultLayerIndex: 1, maxLayerIndex: 2, baseLayerIndex: 2,
     draggable: { enabled: edit, ignoreContent: true, dragHandleClass: 'original-handle' },
@@ -40,6 +40,12 @@ function options(edit: boolean): GridsterConfig {
 export class ImportedLayoutComponent implements OnChanges {
   private readonly data = inject(DataService);
   @Input({ required: true }) record!: LegacyImportRecord;
+  @Input() devicePage = false;
+  @Input() connected = false;
+  skin = originalSkin();
+  readonly background = originalBackground;
+  menuOpen = false;
+  infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
   @Input() controlScope = '';
   @Input() controlEnabled = false;
@@ -82,11 +88,13 @@ export class ImportedLayoutComponent implements OnChanges {
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record']) {
+      this.menuOpen = this.infoOpen = false;
       this.status = '';
       this.customized = false;
       this.epoch = this.data.sessionEpoch;
       this.storageKey = originalDraftKey(this.record, this.data.auth);
       this.original = readOriginalDocument(this.record.snapshot.layout);
+      this.skin = originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
         try {
@@ -111,6 +119,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   edit(): void {
+    this.menuOpen = this.infoOpen = false;
     if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
     this.resetBoard(true);
     this.status = '';
@@ -153,6 +162,13 @@ export class ImportedLayoutComponent implements OnChanges {
 
   field(w: OriginalWidget): DeviceUiEndpoint | undefined {
     return this.hiddenKeys.includes(w.key) ? undefined : originalField(w, this.endpoints);
+  }
+
+  // Old panels sometimes include an empty button as a spacer. Preserve its
+  // grid coordinates so it remains recoverable when editing the layout.
+  isSpacer(w: OriginalWidget): boolean {
+    return w.type === 'btn' && !w.key && !w['t0'] && !w['t1'] && !w['tex'] && !w['text']
+      && !w['ico'] && !w['icon'] && !w.lstyle && !Number(w['mode'] ?? 0) && w.bg == null;
   }
 
   compatible(widget: OriginalWidget, field: DeviceUiEndpoint): boolean {

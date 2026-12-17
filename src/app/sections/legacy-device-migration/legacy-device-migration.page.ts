@@ -14,6 +14,7 @@ import {
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { ImportedLayoutComponent } from '../../device/imported-layout/imported-layout';
+import { requestLegacyKey, takeLegacyKeyRequest } from './legacy-key-request';
 
 const ISSUE_LABELS: Record<string, string> = {
   source_unavailable: '来源已不可用，请重新核对旧账号设备归属',
@@ -60,6 +61,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   readonly steps = ['验证账号', '同步资料', '接入设备'];
   sheet?: '选择设备接入' | '待核对资料' | '保存失败';
   selected?: LegacyImportRecord;
+  openingAuthorizationCode = false;
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
   private generation = 0;
@@ -105,6 +107,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   async refresh(): Promise<void> {
     const generation = ++this.generation;
+    this.openingAuthorizationCode = false;
     this.selected = undefined;
     this.busy = true;
     this.changeDetector?.markForCheck();
@@ -205,8 +208,40 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
   }
 
+  canGetAuthorizationCode(record: LegacyImportRecord): boolean {
+    return record.logicalDeviceId == null && this.canUse(record, 'key');
+  }
+
+  async getAuthorizationCode(): Promise<void> {
+    const record = this.selected;
+    if (!record || this.busy || this.openingAuthorizationCode || !this.data.auth?.accessToken ||
+      !this.canGetAuthorizationCode(record)) return;
+    const generation = this.generation;
+    this.openingAuthorizationCode = true;
+    this.error = '';
+    this.changeDetector?.markForCheck();
+    let info: object | undefined;
+    try {
+      const source = legacySource(record);
+      const params = this.route.snapshot.paramMap;
+      if (params.get('sourceId') !== source.sourceId || params.get('collection') !== source.sourceCollection) {
+        throw new Error('Source changed');
+      }
+      info = requestLegacyKey(this.data, record);
+      if (await this.nav.navigateForward('/guide/key', { queryParams: { ...source }, info })) return;
+    } catch {
+      // Keep the live layout editable and allow another explicit tap.
+    }
+    takeLegacyKeyRequest(info);
+    if (generation === this.generation) {
+      this.openingAuthorizationCode = false;
+      this.error = '暂时无法打开授权码页面，请重试';
+      this.changeDetector?.markForCheck();
+    }
+  }
+
   async connect(method: 'key' | 'ble'): Promise<void> {
-    if (!this.selected || (method === 'ble' && !this.allowBle)) return;
+    if (!this.selected || this.openingAuthorizationCode || (method === 'ble' && !this.allowBle)) return;
     if (!this.canUse(this.selected, method)) return;
     await this.nav.navigateForward('/guide/' + method, {
       queryParams: {
@@ -282,6 +317,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   reset(): void {
     this.generation += 1;
+    this.openingAuthorizationCode = false;
     this.password = '';
     this.phone = '';
     this.selected = undefined;

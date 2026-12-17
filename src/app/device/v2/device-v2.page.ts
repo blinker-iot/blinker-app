@@ -499,7 +499,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       this.holdEpoch, this.snapshot.manifestFingerprint]);
   }
 
-  private get connectionReady(): boolean {
+  protected get connectionReady(): boolean {
     // Both signals are scoped to the selected carrier by DeviceUiPort. Its
     // fresh snapshot already fences offline/lost cloud presence and stale
     // manifests. Inventory presence is only a hint, not LAN readiness or ACL.

@@ -1,12 +1,12 @@
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
 import { legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
-import { readOriginalDocument } from '../../device/imported-layout/imported-document';
+import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
 
 const MAX_LENGTH = 256 * 1024;
 const MAX_RECORDS = 12;
 const visual = ['type', 'key', 'x', 'y', 'cols', 'rows', 'layerIndex', 'lstyle', 't0', 't1', 't2', 't3', 't4',
-  'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
-  'step', 'mode', 'inputMode', 'tex', 'text', 'icon', 'color', 'unit'] as const;
+  'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'bg', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
+  'step', 'mode', 'inputMode', 'tex', 'tex1', 'text', 'icon', 'col', 'color', 'unit'] as const;
 
 export function previewKey(auth: { uuid?: string } | null, authority: string): string | undefined {
   const scope = deviceV2AccountCacheScope({ auth }, authority);
@@ -31,13 +31,13 @@ function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
     for (const name of visual) {
       const v = widget[name];
       if (typeof v === 'number' && Number.isFinite(v)) out[name] = v;
-      else if (typeof v === 'string' && v.length <= 256 && !/(?:\w+:\/\/|^data:)/i.test(v)) out[name] = v;
+      else if (typeof v === 'string' && v.length <= 256 && !/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v)) out[name] = v;
     }
     return out;
   });
   return { ...legacySource(record), logicalDeviceId: id, previewOnly: true, snapshot: {
     displayName: snapshot.displayName.slice(0, 160), disabled: true,
-    layout: { format: 'dashboard', data: { dashboard } },
+    layout: { format: 'dashboard', data: { config: originalSkin(doc), dashboard } },
   } };
 }
 

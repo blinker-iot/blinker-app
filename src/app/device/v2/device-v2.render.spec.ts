@@ -63,7 +63,11 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(child.beginPanelEdit()).toBe(false);
     records.next(record);
     await vi.waitFor(() => expect(root.textContent).not.toContain('本机预览'));
+    expect(root.querySelector('.device-page .original-header')).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
     expect(root.querySelector('.edit-layout')).toBeTruthy();
+    expect(root.querySelector('.original-menu')?.textContent).toContain('切换新版界面');
     records.next(undefined);
     await vi.waitFor(() => expect(root.querySelector('app-imported-layout')).toBeNull());
     expect(save).not.toHaveBeenCalled();
