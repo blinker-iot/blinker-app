@@ -356,6 +356,134 @@ describe('AR-3f real Page and original allocation chain with explicit SoftAP sta
   });
 });
 
+describe('isolated result cleanup after one local Wi-Fi invocation', () => {
+  const timedOut = () => Object.assign(Error('fixture close timeout'), { code: 'WIFIPROV_CLOSE_UNCONFIRMED' });
+  async function terminal(failure: 'worker' | 'state', receipt: 'confirmed' | 'unknown' | 'rejected' = 'confirmed') {
+    // Keep a permanently blocked case from poisoning later tests. The lease,
+    // close implementation and page calls still run on the real boundary.
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementation(() => boundary.enter());
+    vi.spyOn(wiFiProvCloudBoundary, 'blocked', 'get').mockImplementation(() => boundary.blocked);
+    const f = setup(); await f.connect();
+    const pending = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud'); f.page.continueHandoff(); await turn();
+    expect(f.state()).toBe('await-local'); expect(boundary.blocked).toBe(false);
+    const clears = vi.mocked(WiFiProv.clearState).mock.calls.length;
+    const reads = native.getProvisioningNetworkState.mock.calls.length;
+    if (failure === 'worker') vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(timedOut());
+    else native.getProvisioningNetworkState.mockRejectedValueOnce(Error('temporary state bridge failure'));
+    if (receipt === 'unknown') vi.mocked(WiFiProv.provision).mockRejectedValueOnce(Error('PROVISIONING_RESULT_UNKNOWN'));
+    if (receipt === 'rejected') vi.mocked(WiFiProv.provision).mockResolvedValueOnce({ success: false });
+    f.page.continueHandoff(); await pending; await turn();
+    expect(f.page.completion?.officialReceipt).toBe(receipt);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(clears + 1);
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(reads + (failure === 'state' ? 1 : 0));
+    expect(boundary.blocked).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false);
+    expect(f.page.canOperate).toBe(false);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    return { ...f, boundary, clears, reads };
+  }
+
+  it.each(['worker', 'state'] as const)('can finish only the failed %s step without replaying Wi-Fi or starting Cloud', async failure => {
+    const f = await terminal(failure), page = f.page;
+    await page.checkCompletionCloud(); await page.startOver(); await page.provision();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 1);
+    expect(f.boundary.blocked).toBe(true);
+    expect(page.canRetryCompletionClose).toBe(true);
+    await page.retryCompletionClose();
+    expect(f.boundary.blocked).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + (failure === 'state' ? 1 : 2));
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads + (failure === 'state' ? 2 : 1));
+    expect(WiFiProv.stopBleScan).toHaveBeenCalledOnce();
+    expect(page.completion?.officialReceipt).toBe('confirmed');
+    expect(page.canOperate).toBe(false);
+    expect(page.canCheckCompletion).toBe(true);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    await page.checkCompletionCloud();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['unknown', 'rejected'] as const)('keeps a %s receipt across cleanup and does not promote it', async receipt => {
+    const f = await terminal('worker', receipt);
+    expect(f.page.canRetryCompletionClose).toBe(true);
+    await f.page.retryCompletionClose(); await f.page.retryCompletionClose();
+    expect(f.boundary.blocked).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 2);
+    expect(f.page.completion).toMatchObject({ officialReceipt: receipt, cloud: 'unconfirmed' });
+    expect(f.page.canRetryCompletionClose).toBe(false);
+    expect(f.page.canCheckCompletion).toBe(receipt === 'unknown');
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    await f.page.checkCompletionCloud(); await f.page.provision(); await f.page.startOver();
+    expect(f.page.completion?.officialReceipt).toBe(receipt);
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(receipt === 'unknown' ? 1 : 0);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+  });
+
+  it('joins a double click and lifecycle cleanup while the original worker closes', async () => {
+    const f = await terminal('worker'), death = deferred<void>();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(death.promise);
+    const retry = tracked(f.page.retryCompletionClose());
+    try {
+      await turn(); expect(f.page.retryingCompletionClose).toBe(true);
+      expect(f.page.canReturnToDeviceList).toBe(false);
+      await f.page.retryCompletionClose(); await f.page.returnToDeviceList();
+      await f.page.checkCompletionCloud(); f.page.ionViewWillLeave(); await turn();
+      expect(f.boundary.blocked).toBe(true);
+      expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 2);
+      expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads);
+    } finally { death.resolve(); await retry; }
+    expect(f.page.canCheckCompletion).toBe(false);
+    expect(f.boundary.blocked).toBe(false);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+
+  it('retains the lease on a second timeout and performs only the missing state read after death', async () => {
+    const f = await terminal('worker');
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(timedOut());
+    await f.page.retryCompletionClose();
+    expect(f.page.canRetryCompletionClose).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false); expect(f.boundary.blocked).toBe(true);
+    const delayed = deferred<{ softApAttempted: boolean }>();
+    native.getProvisioningNetworkState.mockReturnValueOnce(delayed.promise);
+    const retry = tracked(f.page.retryCompletionClose());
+    await turn(); await vi.advanceTimersByTimeAsync(3001); await retry;
+    delayed.resolve({ softApAttempted: false }); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 3);
+    expect(f.page.canRetryCompletionClose).toBe(true); expect(f.boundary.blocked).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false);
+    await f.page.retryCompletionClose();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 3);
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads + 2);
+    expect(f.boundary.blocked).toBe(false); expect(f.page.canCheckCompletion).toBe(true);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+
+  it.each(['account', 'identity', 'owner', 'process marker', 'scan close'] as const)('does not bypass a changed %s', async change => {
+    if (change === 'scan close') vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(Error('scan close failed'));
+    const f = await terminal('worker'), page = f.page;
+    if (change === 'account') f.data.sessionEpoch++;
+    if (change === 'identity') (page as any).confirmedIdentityContext = { ...context, credentialVersion: 2 };
+    if (change === 'owner') (page as any).softApIsolatedOwner = { ...f.model.device.localOwner, session: sessions[0] };
+    if (change === 'process marker') native.getProvisioningNetworkState.mockResolvedValueOnce({ softApAttempted: true });
+    await page.retryCompletionClose(); await page.retryCompletionClose(); await page.checkCompletionCloud();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + (change === 'process marker' ? 2 : 1));
+    expect(f.boundary.blocked).toBe(true);
+    expect(page.canRetryCompletionClose).toBe(false);
+    expect(page.canCheckCompletion).toBe(false);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+});
+
 describe('AR-4i Page handoff retirement and fresh-context guard', () => {
   async function suspended(stage: 'cloud' | 'local' = 'cloud') {
     const f = setup();

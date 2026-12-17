@@ -385,6 +385,8 @@
             <span class="completion-message">
               @if (completed.outcome === 'ready') {
                 {{ completed.officialReceipt === 'unknown' ? '已通过云端确认设备在线。' : 'Wi-Fi 连接和云端上线均已确认。' }}
+              } @else if (completed.cloud === 'blocked' && (canRetryCompletionClose || retryingCompletionClose)) {
+                手机尚未确认热点连接已关闭。可单独核对关闭状态，不会重发配置。
               } @else if (completed.cloud === 'blocked') {
                 核对条件已变化或连接退出尚未确认，请检查账号与网络后重新进入；不会重发配置。
               } @else if (completed.outcome === 'failed') {
@@ -423,7 +425,10 @@
           @if (canOpenCompletion) {
             <button type="button" class="primary-button" (click)="openCompletionDevice()">进入设备</button>
           }
-          @if (completed.officialReceipt !== 'rejected' && completed.outcome !== 'ready' && (!usesRekeyPilot || canCheckCompletion)) {
+          @if (canRetryCompletionClose || retryingCompletionClose) {
+            <button type="button" class="retry-button" data-action="check-close" [disabled]="retryingCompletionClose"
+              (click)="retryCompletionClose()">{{ retryingCompletionClose ? '正在核对…' : '核对热点关闭状态' }}</button>
+          } @else if (completed.officialReceipt !== 'rejected' && completed.outcome !== 'ready' && (!usesRekeyPilot || canCheckCompletion)) {
             <button type="button" class="retry-button" [disabled]="!canCheckCompletion" (click)="checkCompletionCloud()">{{ completionChecking ? '正在检查…' : '再次检查状态' }}</button>
           }
           @if (completed.outcome !== 'ready') {

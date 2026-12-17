@@ -178,6 +178,15 @@ interface CompletionAttempt extends WiFiProvUnknownWiFiReceipt {
   readonly rekey?: true;
 }
 
+interface CompletionClose {
+  readonly attempt: CompletionAttempt;
+  readonly owner: ReturnType<typeof isolatedWiFiProvOwner>;
+  readonly lease: WiFiProvCloudLease;
+  readonly finish: () => void;
+  cleared: boolean;
+  blocked?: WiFiProvCompletionResult;
+}
+
 @Component({
   selector: 'app-esp32-provision',
   templateUrl: './esp32-provision.page.html',
@@ -351,6 +360,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private completionNavigationAbort?: AbortController;
   private completionAttempt?: CompletionAttempt;
   private completionOpening = false;
+  private pendingCompletionClose?: CompletionClose;
+  retryingCompletionClose = false;
   private nativeWiFiFailureReason?: WiFiProvWiFiFailureReason;
   private unknownHintsAbort?: AbortController;
   private unknownHintsAccount?: DeviceV2AccountContext;
@@ -518,7 +529,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
   get canReturnToDeviceList(): boolean {
     return !!this.completion && this.completion.outcome !== 'ready' && this.current(this.generation)
-      && !this.completionChecking && !this.isProvisioning && !this.completionOpening && !this.checkpointSaving;
+      && !this.completionChecking && !this.isProvisioning && !this.completionOpening && !this.checkpointSaving
+      && !this.retryingCompletionClose;
   }
   get completionFailureMessage(): string {
     return this.nativeWiFiFailureReason === 'AUTH_FAILED' ? 'Wi-Fi 密码或认证失败，请核对路由器设置。'
@@ -1327,9 +1339,53 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
+  private matchesCompletionClose(pending: CompletionClose): boolean {
+    const context = this.confirmedIdentityContext ?? this.reconfigureContext;
+    return this.completionAttempt === pending.attempt && this.completionAccountCurrent()
+      && !!context && sameAllocationContext(context, pending.attempt.identity);
+  }
+
+  get canRetryCompletionClose(): boolean {
+    const pending = this.pendingCompletionClose;
+    if (!pending || !this.completion || this.completion.outcome === 'ready' || this.operationBusy
+      || this.retryingCompletionClose || !this.closeFailed || this.nativeRestartRequired || this.softApNetworkUnconfirmed
+      || this.recoveryBlocked || this.checkpointSaving || !this.current(this.generation)
+      || this.softApCloudLease !== pending.lease || this.softApIsolatedOwner !== pending.owner
+      || this.provisioningOwnedElsewhere) return false;
+    return this.matchesCompletionClose(pending);
+  }
+
+  /** Explicitly finish the original owner's cleanup. This never resumes a write or starts a Cloud read. */
+  async retryCompletionClose(): Promise<void> {
+    const pending = this.pendingCompletionClose;
+    if (!pending || !this.canRetryCompletionClose) return;
+    const generation = this.generation;
+    this.retryingCompletionClose = true;
+    this.completionActionMessage = '';
+    // Lifecycle cleanup must join this same operation, including its failure.
+    this.pluginRelease = this.retireSoftApLocal(pending).then(pending.finish);
+    try {
+      await this.pluginRelease;
+      this.pendingCompletionClose = undefined;
+      this.closeFailed = false;
+      if (!this.matchesCompletionClose(pending)) return;
+      if (this.completion && this.completion === pending.blocked) {
+        this.completion = wiFiProvCompletionResult(this.completion.officialReceipt, 'unconfirmed');
+      }
+      if (this.current(generation)) this.completionActionMessage = '热点连接已关闭，未重发配置。';
+    } catch (error) {
+      if (!this.retryableCloseError(pending, error)) this.pendingCompletionClose = undefined;
+      if (this.current(generation)) this.completionActionMessage = '仍无法确认热点连接已关闭，未重发配置。';
+    } finally {
+      this.retryingCompletionClose = false;
+      if (this.current(generation)) this.cdr.detectChanges();
+    }
+  }
+
   /** Only a read may be repeated explicitly; the result page has no WiFi write continuation. */
   async checkCompletionCloud(): Promise<void> {
     if (!this.canCheckCompletion) return;
+    this.completionActionMessage = '';
     if (this.unknownWiFi) { await this.checkUnknownWiFiCloud(); return; }
     await this.confirmCompletion(this.completion!.officialReceipt, this.generation);
   }
@@ -1379,7 +1435,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (!context || !sameAllocationContext(context, attempt.identity)) throw Error('WIFIPROV_KEY_CONTEXT_CHANGED');
       if (closeConfirmed && wiFiProvCloudBoundary.blocked) throw Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
     };
-    let observer: WiFiProvCloudObservation | undefined;
+    let observer: WiFiProvCloudObservation | undefined, failedClose: CompletionClose | undefined;
     try {
       if (officialReceipt === 'rejected') {
         // Preserve a precise device rejection even if local cleanup is uncertain.
@@ -1392,7 +1448,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             diagnostic,
             closeLocal: async () => {
               try { await this.releasePlugin(); }
-              catch { this.closeFailed = true; throw unconfirmedCompletionClose(); }
+              catch {
+                this.closeFailed = true;
+                failedClose = this.pendingCompletionClose;
+                throw unconfirmedCompletionClose();
+              }
               if (this.softApCloudLease || wiFiProvCloudBoundary.blocked) throw unconfirmedCompletionClose();
               closeConfirmed = true;
             },
@@ -1401,7 +1461,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           }),
         });
         check(); this.completion = result;
-        if (result.cloud === 'blocked') this.recoveryBlocked = true;
+        if (result.cloud === 'blocked') {
+          // Never clear a general context/CAS fence when a local close later succeeds.
+          if (failedClose?.attempt === attempt) failedClose.blocked = result;
+          else this.recoveryBlocked = true;
+        }
         if (officialReceipt === 'unknown') this.wifiCloudState = result.cloud === 'blocked' ? 'error' : result.cloud;
       }
       check();
@@ -1853,21 +1917,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     catch { this.softApNetworkUnconfirmed = true; }
   }
 
-  private async retireSoftApLocal(): Promise<void> {
+  private retryableCloseError(pending: CompletionClose, error: unknown): boolean {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === (pending.cleared ? 'WIFIPROV_NETWORK_STATE_UNCONFIRMED' : 'WIFIPROV_CLOSE_UNCONFIRMED');
+  }
+
+  private async retireSoftApLocal(pending?: CompletionClose): Promise<void> {
     const lease = this.softApCloudLease;
     if (!lease) {
-      if (this.provisioningOwnedElsewhere) throw new Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
+      if (pending || this.provisioningOwnedElsewhere) throw new Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
       await WiFiProv.clearState(); return;
     }
     const owner = this.softApIsolatedOwner;
+    const assertOwner = () => {
+      if (!owner || this.softApCloudLease !== lease || this.softApIsolatedOwner !== owner
+        || (pending && (pending.owner !== owner || pending.lease !== lease))) throw new Error('WIFIPROV_CLOSE_UNCONFIRMED');
+    };
     await lease.retire(async () => {
-      await WiFiProv.clearState();
-      if (!owner || this.softApCloudLease !== lease || this.softApIsolatedOwner?.session !== owner.session) {
-        throw new Error('WIFIPROV_CLOSE_UNCONFIRMED');
-      }
+      if (pending) assertOwner();
+      // Once native has confirmed death, only re-read the sticky process marker.
+      if (!pending?.cleared) await WiFiProv.clearState();
+      assertOwner();
+      if (pending) pending.cleared = true;
       // An isolated worker's death cannot erase an older main-process hazard.
       // Cleanup uses its own bounded read; a cancelled UI signal is not proof.
       const attempted = await readWiFiProvSoftApAttempt(WiFiProv, new AbortController().signal);
+      assertOwner();
       this.softApNetworkUnconfirmed = this.softApNetworkUnconfirmed || attempted;
       if (this.softApNetworkUnconfirmed) assertWiFiProvCloudTransport('softap');
     });
@@ -3009,15 +3084,27 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const foreign = this.provisioningOwnedElsewhere || (!release && bleScanner.hasExclusiveOwner);
     if (!foreign && !release && !this.softApCloudLease) Esp32ProvisionPage.idleClose = this.pageOwner;
     try {
-      const close = foreign ? [] : [WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal()];
+      const finish = () => {
+        this.listeners = [];
+        release?.();
+        this.discoveryLease = undefined;
+      };
+      const pending: CompletionClose | undefined = !foreign && !this.stageClosing && this.completion && this.completionAttempt
+        && this.provisionTransport === 'softap' && this.softApCloudLease && this.softApIsolatedOwner
+        ? { attempt: this.completionAttempt, lease: this.softApCloudLease, owner: this.softApIsolatedOwner, cleared: false, finish }
+        : undefined;
+      const close = foreign ? [] : [WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal(pending)];
       const results = await Promise.allSettled([...close, ...this.listeners.map(listener => listener.remove())]);
-      // An uncertain native close must not let Presence/Direct start over it.
+      // Only a known isolated session with all other cleanup already confirmed
+      // may finish its missing step. Never infer release from a timeout or a new page.
+      if (pending && results[1]?.status === 'rejected' && this.retryableCloseError(pending, results[1].reason)
+        && results.every((result, index) => index === 1 || result.status === 'fulfilled')) {
+        this.pendingCompletionClose = pending;
+      }
       if ((foreign && (release || this.softApCloudLease)) || results.some(result => result.status === 'rejected')) {
         throw new Error('BLE_SCAN_CLOSE_FAILED');
       }
-      this.listeners = [];
-      release?.();
-      this.discoveryLease = undefined;
+      finish();
     } finally {
       if (Esp32ProvisionPage.idleClose === this.pageOwner) Esp32ProvisionPage.idleClose = undefined;
     }

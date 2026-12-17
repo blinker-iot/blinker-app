@@ -199,6 +199,23 @@ describe('onboarding completion real production template', () => {
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled(); expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
   });
 
+  it('offers separate close verification only for a recoverable local release, never configuration replay', async () => {
+    const f = await render('confirmed', 'blocked', 'context-changed');
+    expect(f.card.querySelector('[data-action="check-close"]')).toBeNull();
+    vi.spyOn(f.page, 'canRetryCompletionClose', 'get').mockReturnValue(true);
+    const close = vi.spyOn(f.page, 'retryCompletionClose').mockResolvedValue(undefined);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const action = f.card.querySelector<HTMLButtonElement>('[data-action="check-close"]')!;
+    expect(action.textContent).toContain('核对热点关闭状态');
+    expect(f.card.textContent).not.toContain('再次检查状态');
+    action.click(); expect(close).toHaveBeenCalledOnce();
+    f.page.retryingCompletionClose = true;
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(action.disabled).toBe(true);
+    action.click(); expect(close).toHaveBeenCalledOnce();
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
+  });
+
   it('keeps reset guidance folded and separates restart, network reset and identity erasure', async () => {
     const f = await render('rejected', 'unconfirmed');
     const help = f.element.querySelector<HTMLDetailsElement>('.recovery-help');
