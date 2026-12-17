@@ -165,9 +165,22 @@
   position: absolute;
   right: 0;
   bottom: calc(100% + 2px);
+  // The image starts 2px inside the footer's left edge. Keep each label
+  // intact, letting the cache marker use a second line on compact tiles.
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: calc(100% - var(--device-image-size) - 6px);
+  pointer-events: none;
   color: var(--blinker-text-secondary);
-  font-size: 0.625rem;
+  font-size: min(0.6875rem, 12px);
   line-height: 12px;
+  white-space: nowrap;
+
+  span + .cache-label {
+    margin-left: 5px;
+    color: var(--blinker-text-tertiary);
+  }
 }
 
 .device-metric {

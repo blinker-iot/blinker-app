@@ -79,6 +79,7 @@ describe('device card production template (state/connectivity/image doubles)', (
     device.subject.next({ cloudReachable: false });
     fixture.detectChanges();
     expect(label()).toBe('离线');
+    expect(card().querySelector('.device-data-hint')).toBeNull();
     device.data.cloudReachable = true;
     device.subject.next({ cloudReachable: true });
     fixture.detectChanges();
@@ -101,6 +102,37 @@ describe('device card production template (state/connectivity/image doubles)', (
     const footer = card().querySelector('.device-metrics') as HTMLElement;
     expect(footer.style.gridTemplateColumns).toContain('repeat(4,');
     expect(footer.querySelectorAll('.device-metric').length).toBe(1);
+  });
+
+  it('shows cloud reconnection on a populated touch card when only cached capabilities survive', () => {
+    const hint = () => card().querySelector('.device-data-hint')?.textContent?.trim();
+    const fresh = state.value;
+    const device = { ...source(), data: { cloudReachable: null as boolean | null } };
+    fixture.componentRef.setInput('device', device);
+    fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);
+    state.next({ ...fresh, fromCache: true, stateRevision: null, stateFresh: false,
+      endpoints: fresh.endpoints.map(field => ({ ...field, value: undefined })) });
+    for (const [cloudSessionState, label] of [
+      ['retrying', '云端重连中'], ['connecting', '云端连接中'], ['stopped', '云端未连接'],
+    ] as const) {
+      connectivity.next({ ...connectivity.value, cloudSessionState });
+      fixture.detectChanges();
+      expect(hint()).toBe(label);
+      expect(card().querySelector('.device-metrics')?.getAttribute('aria-label')).toBe('设备数据，缓存状态，暂无读数');
+      expect(card().querySelector('.device-metric strong')?.textContent?.trim()).toBe('—');
+      expect(card().querySelector('.device-empty-status')).toBeNull();
+    }
+    fixture.componentRef.setInput('editing', true);
+    fixture.detectChanges();
+    expect(hint()).toBeUndefined();
+    fixture.componentRef.setInput('editing', false);
+    device.data.cloudReachable = true;
+    device.subject.next({ cloudReachable: true });
+    connectivity.next({ ...connectivity.value, cloudSessionState: 'ready' });
+    state.next(fresh);
+    fixture.detectChanges();
+    expect(hint()).toBeUndefined();
+    expect(card().querySelector('.device-metric strong')?.textContent?.trim()).toBe('0');
   });
 
   it.each([2, 3])('distributes %i ordinary blocks across the row without changing admission capacity', count => {
@@ -457,6 +489,23 @@ describe('device card production template (state/connectivity/image doubles)', (
     return element;
   }
 
+  it('keeps one reconnect hint beside a narrow More-only row and clears it on a local route', () => {
+    controlFixture();
+    Object.assign(fixture.componentInstance, { measuredWidth: 120 });
+    fixture.componentRef.setInput('bindings', [controls[2]]);
+    connectivity.next({ ...connectivity.value, cloudSessionState: 'retrying' });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-metric-more')).not.toBeNull();
+    expect(card().querySelector('.device-empty-status')).toBeNull();
+    expect(card().querySelector('.device-data-hint')?.textContent).toBe('云端重连中');
+    for (const activeTransport of ['ble', 'lan'] as const) {
+      connectivity.next({ ...connectivity.value, activeTransport });
+      fixture.detectChanges();
+      expect(card().querySelector('.device-data-hint')).toBeNull();
+      expect(card().querySelector('.device-metric-more')).not.toBeNull();
+    }
+  });
+
   it.each([
     ['retrying', '云端重连中'], ['stopped', '云端未连接'],
   ] as const)('keeps old readings as cache during a %s cloud session without switching to nearby BLE', (cloudSessionState, text) => {
@@ -470,6 +519,11 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelector('.device-nearby')).not.toBeNull();
     expect(card().matches('.status-offline,.status-reachable,.status-ready')).toBe(false);
     expect(card().querySelector('.device-data-hint')?.textContent).toContain('缓存');
+    const hint = card().querySelector('.device-data-hint')!;
+    expect(Array.from(hint.children, child => child.textContent)).toEqual([text, '缓存']);
+    expect(card().querySelector('.device-metrics')?.getAttribute('aria-label')).toBe('设备数据，缓存状态');
+    expect(card().textContent?.split(text).length).toBe(2);
+    expect(card().querySelector('.device-data-hint')?.getAttribute('aria-hidden')).toBe('true');
     expect(card().querySelector('input[type=range]')).toBeNull();
     for (const control of card().querySelectorAll<HTMLButtonElement>('button.device-control,.device-range-prepare')) {
       control.click();
@@ -494,6 +548,7 @@ describe('device card production template (state/connectivity/image doubles)', (
     fixture.detectChanges();
     expect(card().querySelector('.device-status')?.getAttribute('title')).toBe('离线');
     expect(card().querySelector('.device-data-hint')?.textContent).toContain('缓存');
+    expect(card().querySelector('.device-data-hint')?.textContent).toContain('离线');
     connectivity.next({ ...connectivity.value, activeTransport: 'lan', cloudSessionState: 'stopped' });
     fixture.detectChanges();
     expect(card().querySelector('.device-status')?.getAttribute('title')).toBe('局域网已同步');

@@ -29,11 +29,15 @@
     <b-device-img [filename]="device.config.image"></b-device-img>
   </div>
 
+  @let hint = dataHint;
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
-    [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
-    @if (cachedReadings) {
-      <span class="device-data-hint">缓存</span>
+    [attr.aria-label]="stale ? (hint?.cached ? '设备数据，缓存状态' : '设备数据，缓存状态，暂无读数') : '设备数据'">
+    @if (hint) {
+      <span class="device-data-hint" aria-hidden="true">
+        @if (hint.status) { <span>{{ hint.status }}</span> }
+        @if (hint.cached) { <span class="cache-label">缓存</span> }
+      </span>
     }
     @for (metric of visibleMetrics; track metric.key) {
       @if (editing || metric.mode === 'read') {
