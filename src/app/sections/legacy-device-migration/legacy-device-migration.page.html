@@ -1,13 +1,15 @@
 <ion-header>
   <ion-toolbar>
-    <ion-buttons slot="start"><ion-back-button defaultHref="/home/profile" text=""></ion-back-button></ion-buttons>
+    @if (!busy) {
+      <ion-buttons slot="start"><ion-back-button defaultHref="/home/profile" text=""></ion-back-button></ion-buttons>
+    }
     <ion-title>原点灯设备迁入</ion-title>
   </ion-toolbar>
 </ion-header>
-<ion-content fullscreen="true">
-  <main>
-    @if (error) { <p class="notice" role="alert">{{ error }}</p> }
+<ion-content fullscreen="true" [class.detail]="detail">
+  <main [class.wizard]="!detail">
     @if (detail) {
+      @if (error) { <p class="notice" role="alert">{{ error }}</p> }
       @if (selected; as record) {
         <h1>{{ record.snapshot.displayName || record.snapshot.deviceName }}</h1>
         <p>资料已同步 · {{ record.logicalDeviceId ? '已注册，接入状态请查看设备' : '待接入' }}</p>
@@ -48,62 +50,124 @@
           <details><summary>设备参数 · 待适配</summary><pre>{{ record.snapshot.parameters | json }}</pre></details>
           <p>低功耗 freq 表示旧端在线有效期，不等同于新版上报周期。参数来源不明的内容不会展示或下发。</p>
         </section>
-        <a routerLink="/legacy-device-migration">重新验证并补齐资料</a>
+        <a routerLink="/legacy-device-migration" info="reverify">重新验证并补齐资料</a>
       } @else { <button type="button" (click)="refresh()">重新读取资料</button> }
     } @else {
-      <h1>同步旧账号的全部自有设备</h1>
-      <p>使用点灯旧账号的手机号和密码验证，预览后再确认同步。同步资料不占设备额度。</p>
-      <form (ngSubmit)="beginPreview()">
-        <label>旧手机号<input name="phone" type="tel" autocomplete="off" [(ngModel)]="phone" [disabled]="busy" required /></label>
-        <label>旧密码<input name="password" type="password" autocomplete="off" [(ngModel)]="password" [disabled]="busy" required /></label>
-        <button type="submit" [disabled]="busy || !phone || !password">验证并预览全部设备</button>
-      </form>
-      @if (busy) { <p role="status"><ion-spinner name="dots"></ion-spinner>正在处理，请保持页面打开…</p> }
-      @if (preview; as view) {
-        <section>
-          <h2>{{ view.previewComplete ? '全部设备预览' : '预览尚未完成' }}</h2>
-          <p>已读取 {{ view.items.length }} 台{{ view.previewComplete ? '，本轮总数 ' + view.total : '' }}。</p>
-          @if (expired) { <p class="notice">本次授权已过期，请重新验证、预览并确认；已保存资料仍然保留。</p> }
-          @for (item of view.items; track path(item)) {
-            <p>{{ item.snapshot.displayName || item.snapshot.deviceName }}
-              @if (item.snapshot.disabled) { <span> · 已禁用，暂缓接入</span> }
-              @if (item.snapshot.issues?.length) { <span> · {{ item.snapshot.issues!.length }} 项需核对</span> }
-            </p>
-          }
-          @for (issue of view.issues; track $index) { <p class="notice">{{ issueText(issue) }}</p> }
-          @if (!view.previewComplete) {
-            <button type="button" [disabled]="busy || expired" (click)="continuePreview()">继续读取全部设备</button>
-          } @else if (!syncResult?.summary?.complete && view.total) {
-            <button type="button" [disabled]="!canConfirm" (click)="confirmSync()">{{ confirmed ? '继续同步' : '确认同步全部设备' }}</button>
-          }
-        </section>
-      }
-      @if (syncResult; as sync) {
-        <section aria-live="polite">
-          <h2>{{ sync.summary.complete ? '全部资料同步完成' : '资料部分完成' }}</h2>
-          <p>已处理 {{ sync.summary.processed }} / {{ sync.summary.total }}，已保存 {{ sync.summary.saved }}，失败 {{ sync.summary.failed }}，未完整 {{ sync.summary.incomplete }}。</p>
-          <p>同步后，请在下方选择设备并完成接入。</p>
-          @for (result of sync.results; track $index) {
-            @if (result.code || result.incomplete) {
-              <p class="notice">{{ result.record?.snapshot?.displayName || result.sourceId || '无法识别的来源记录' }}：{{ result.code ? issueText({ code: result.code }) : '部分资料待核对' }}
-                @for (issue of result.record?.snapshot?.issues || []; track $index) { <span>{{ issueText(issue) }} </span> }
-              </p>
-            }
-          }
-        </section>
-      }
-      <section>
-        <h2>已同步资料</h2>
-        <button type="button" [disabled]="busy" (click)="refresh()">刷新列表</button>
-        @for (record of imports.records | async; track path(record)) {
-          <a class="source" [routerLink]="path(record)">
-            <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
-            <span>{{ record.logicalDeviceId ? '已注册 · 查看接入与恢复' : '已同步，待接入' }}</span>
-          </a>
-        } @empty {
-          <p>还没有同步过旧设备。</p>
+      <ol class="steps" aria-label="迁入步骤">
+        @for (label of steps; track label; let i = $index) {
+          <li [class.active]="i < step" [attr.aria-current]="i + 1 === step ? 'step' : null">
+            <span aria-hidden="true">
+              @if (i + 1 < step) { <i class="fa-solid fa-check"></i> } @else { {{ i + 1 }} }
+            </span>
+            {{ label }}
+          </li>
         }
-      </section>
+      </ol>
+
+      @if (step === 1) {
+        <form (ngSubmit)="sync()">
+          <img class="art account" src="img/legacy-import/account.webp" alt="" />
+          <h1>验证点灯账号</h1>
+          <p>验证后自动同步全部自有设备资料<br />同步资料不占设备额度</p>
+          <div class="fields">
+            <label>
+              <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>
+              <input name="phone" type="tel" autocomplete="off" aria-label="点灯账号手机号"
+                placeholder="点灯账号手机号" [(ngModel)]="phone" required />
+            </label>
+            <div class="password">
+              <i class="fa-light fa-lock" aria-hidden="true"></i>
+              <input name="password" [type]="showPassword ? 'text' : 'password'" autocomplete="off"
+                aria-label="账号密码" placeholder="账号密码" [(ngModel)]="password" required />
+              <button class="icon" type="button" [attr.aria-label]="showPassword ? '隐藏密码' : '显示密码'"
+                (click)="showPassword = !showPassword">
+                <i class="fa-light" [class.fa-eye]="!showPassword" [class.fa-eye-slash]="showPassword" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+          @if (error) { <p class="error" role="alert">{{ error }}</p> }
+          <button class="primary" type="submit" [disabled]="!phone.trim() || !password">验证并同步</button>
+        </form>
+      } @else if (step === 2) {
+        <div class="progress" role="status">
+          <img class="art" [class.syncing]="busy" src="img/legacy-import/sync.webp" alt="" />
+          @if (busy) {
+            <h1>正在同步设备资料</h1>
+            <ion-progress-bar [type]="syncResult ? 'determinate' : 'indeterminate'"
+              [value]="syncResult ? syncResult.summary.processed / syncResult.summary.total : 0"
+              aria-label="同步进度"></ion-progress-bar>
+            @if (syncResult; as sync) {
+              <p>已处理 <strong>{{ sync.summary.processed }}</strong> / {{ sync.summary.total }} 台</p>
+            } @else if (preview) {
+              <p>已读取 <strong>{{ preview.total }}</strong> 台，{{ preview.previewComplete ? '正在保存' : '继续读取中' }}</p>
+            } @else {
+              <p>正在验证点灯账号</p>
+            }
+          } @else {
+            <h1>同步中断</h1>
+            <p class="error" role="alert">{{ error }}</p>
+            <button type="button" (click)="sync()">继续同步</button>
+            <button type="button" class="link" (click)="reset()">重新验证</button>
+          }
+        </div>
+      } @else if (syncResult; as sync) {
+        @if (sync.summary.saved) {
+          <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
+          <h1>已保存 <strong>{{ sync.summary.saved }}</strong> 台设备资料</h1>
+          <p>请逐台完成设备接入。</p>
+        } @else {
+          <h1>未能保存设备资料</h1>
+        }
+        @if (sync.summary.incomplete) {
+          <button type="button" class="review" (click)="sheet = '待核对资料'">
+            <i class="fa-regular fa-circle-exclamation" aria-hidden="true"></i>
+            <span>{{ sync.summary.incomplete }} 台设备有资料待核对<small>查看未复制的内容及原因</small></span>
+            <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+          </button>
+        }
+        @if (sync.summary.failed) {
+          <button type="button" class="review" (click)="sheet = '保存失败'">
+            <i class="fa-regular fa-circle-exclamation" aria-hidden="true"></i>
+            <span>{{ sync.summary.failed }} 台设备保存失败<small>查看失败原因</small></span>
+            <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+          </button>
+          <button type="button" class="link" (click)="reset()">重新验证并同步</button>
+        }
+        @if (sync.summary.saved) {
+          <h2>接入前准备</h2>
+          <div class="tips">
+            <i class="fa-light fa-microchip" aria-hidden="true"></i>
+            <p>请先为设备安装 V2 固件。<br />旧布局和参数不会自动恢复。</p>
+          </div>
+          <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备接入</button>
+        }
+        <ion-modal [isOpen]="!!sheet" (didDismiss)="sheet = undefined" [attr.aria-label]="sheet">
+          <ng-template>
+            <div class="sheet">
+              <header>
+                <h2>{{ sheet }}</h2>
+                <button class="icon" type="button" aria-label="关闭" (click)="sheet = undefined">
+                  <i class="fa-light fa-xmark" aria-hidden="true"></i>
+                </button>
+              </header>
+              @for (result of sync.results; track $index) {
+                @if (sheet === '保存失败') {
+                  @if (result.code) {
+                    <p class="notice">{{ result.sourceId || '无法识别的设备' }} · {{ issueText({ code: result.code }) }}</p>
+                  }
+                } @else if (result.record && (sheet === '选择设备接入' || result.incomplete)) {
+                  @let record = result.record;
+                  <a class="source" [routerLink]="path(record)" (click)="sheet = undefined">
+                    <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
+                    <span>{{ record.snapshot.deviceName || record.sourceId }} · {{ record.logicalDeviceId ? '已注册' : record.snapshot.disabled ? '已禁用' : '待接入' }}</span>
+                    @if (sheet === '待核对资料') { <span>{{ reviewText(record) }}</span> }
+                  </a>
+                }
+              }
+            </div>
+          </ng-template>
+        </ion-modal>
+      }
     }
   </main>
 </ion-content>
