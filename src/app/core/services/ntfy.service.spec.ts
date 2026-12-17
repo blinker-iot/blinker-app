@@ -245,6 +245,86 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  it.each(['open', 'message', 'tap'] as const)(
+    'rechecks an overlapping %s when a foreground status read captured an earlier disconnect', async hint => {
+      inherit();
+      const incoming = message('event', { sequence_id: 'overlap' });
+      const ids: string[] = [], taps: string[] = [];
+      service.messageIds$.subscribe(id => ids.push(id));
+      service.notificationActions$.subscribe(id => taps.push(id));
+      let finish!: (status: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+      const init = service.init();
+      await settle();
+      if (hint === 'message') messageListener?.(incoming);
+      else if (hint === 'tap') {
+        vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: incoming });
+        actionListener?.();
+      } else statusListener?.(running);
+      expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      finish(disconnected);
+      await init;
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      expect(service.confirmationPending()).toBe(false);
+      expect(ids).toEqual(hint === 'message' ? ['overlap'] : []);
+      expect(taps).toEqual(hint === 'tap' ? ['overlap'] : []);
+      assertUntouched();
+    },
+  );
+
+  it('lets a tap request a status read after an unseen reconnect, without trusting the event', async () => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+    const taps: string[] = [];
+    service.notificationActions$.subscribe(id => taps.push(id));
+    await service.init();
+    vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({message: message('tap', {sequence_id: 'real'})});
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+    actionListener?.();
+    await settle();
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    actionListener?.();
+    await settle();
+    expect(taps).toEqual(['real']);
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['disconnected', 'topic', 'source', 'hide', 'exit', 'new-account'] as const)(
+    'bounds coalesced reads and rejects stale notification hints after %s', async change => {
+      inherit();
+      const ids: string[] = [];
+      service.messageIds$.subscribe(id => ids.push(id));
+      let finish!: (status: NtfyStatus) => void, retry!: (status: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus)
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockImplementationOnce(() => new Promise(resolve => { retry = resolve; }));
+      const init = service.init();
+      await settle();
+      const incoming = message('queued', {sequence_id: 'queued'});
+      messageListener?.(incoming);
+      statusListener?.(running);
+      finish(disconnected);
+      await settle();
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      statusListener?.(running);
+      actionListener?.();
+      messageListener?.(incoming);
+      if (change === 'hide') active.next(false);
+      if (change === 'exit') statusListener?.(disconnected);
+      if (change === 'new-account') dataService.sessionEpoch++;
+      retry(change === 'disconnected' ? disconnected : change === 'topic' ? {...running, topics: ['other']}
+        : change === 'source' ? {...running, baseUrl: 'https://other.example'} : running);
+      await init;
+      expect(ids).toEqual([]);
+      expect(service.confirmationPending()).toBe(true);
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
   it('rechecks the first valid live message after a failed open without another native open event', async () => {
     inherit();
     vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);

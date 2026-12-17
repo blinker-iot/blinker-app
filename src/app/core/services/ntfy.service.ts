@@ -118,7 +118,7 @@ export class NtfyService {
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
-  private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string> } | null = null;
+  private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean } | null = null;
   private readonly tapReads = new Set<{ revision: number }>();
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
@@ -175,7 +175,8 @@ export class NtfyService {
         }),
       );
       this.listeners.push(await Ntfy.addListener('notificationAction', () => {
-        void this.consumeNotificationAction();
+        if (this.verifiedStream) void this.consumeNotificationAction();
+        else this.nativeStateChanged('tap');
       }));
       try {
         this.listeners.push(await Ntfy.addListener('statusChanged', status => this.nativeStateChanged(status)));
@@ -255,7 +256,11 @@ export class NtfyService {
   }
 
   private connectedTo(status: NtfyStatus, credentials: NtfyCredentials): boolean {
-    if (status?.running !== true || status.connected !== true || status.state !== 'connected') return false;
+    return status?.running === true && status.connected === true && status.state === 'connected'
+      && this.matchesDestination(status, credentials);
+  }
+
+  private matchesDestination(status: NtfyStatus, credentials: NtfyCredentials): boolean {
     if (typeof status.baseUrl !== 'string' || !Array.isArray(status.topics)
       || status.topics.length !== 1 || status.topics[0] !== credentials.topic) return false;
     try {
@@ -280,7 +285,7 @@ export class NtfyService {
 
   // An Android stream can reconnect without a new foreground or login event.
   // Never use an event as proof of ownership or as permission to provision.
-  private nativeStateChanged(status: NtfyStatus | null, message?: NtfyMessage): void {
+  private nativeStateChanged(status: NtfyStatus | 'tap' | null, message?: NtfyMessage): void {
     const record = this.storedInstallation;
     const epoch = this.dataService.sessionEpoch;
     if (!this.initialized || !this.isAndroid() || this.sessionCleanupInFlight || this.revokeInFlight
@@ -289,27 +294,40 @@ export class NtfyService {
     const credentials = record.ntfy;
     if (message) {
       if (!this.currentMessageId(message, { credentials, epoch })) return;
-    } else if (!status || !this.connectedTo(status, credentials)) {
+    } else if (status !== 'tap' && (!status || !this.connectedTo(status, credentials))) {
       this.statusRevision++;
       this.opening = null;
       this.clearVerifiedStream();
       this.pending.set(true);
       return;
     }
-    if (!this.visibility.active.value || (this.verifiedStream?.epoch === epoch && this.verifiedStream.credentials === credentials)
-      || (this.opening?.revision === this.statusRevision && this.opening.credentials === credentials && this.opening.epoch === epoch)) return;
+    if (!this.visibility.active.value
+      || (this.verifiedStream?.epoch === epoch && this.verifiedStream.credentials === credentials)) return;
+    const opening = this.opening;
+    if (opening?.revision === this.statusRevision && opening.credentials === credentials && opening.epoch === epoch) {
+      // The native read may already have captured a disconnected state before
+      // delivering this event. Coalesce overlapping hints into one follow-up.
+      opening.recheck = true;
+      return;
+    }
     void this.verifyNativeStream(record, credentials, epoch);
   }
 
   private async verifyNativeStream(record: StoredInstallation, credentials: NtfyCredentials, epoch: number): Promise<void> {
-    const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>() };
+    const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false };
     this.opening = opening;
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
       && this.visibility.active.value && this.isCurrentSession(record.ownerAccountId, epoch)
       && !this.sessionCleanupInFlight && !this.revokeInFlight && record.state === 'active'
       && !!record.scope && this.matchesScope(record) && record.ntfy === credentials;
     try {
-      const snapshot = await firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      const read = () => firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      let snapshot = await read();
+      if (!current()) return;
+      if (opening.recheck && snapshot?.running === true && snapshot.connected === false
+        && this.matchesDestination(snapshot, credentials)) {
+        snapshot = await read();
+      }
       if (!current() || !this.connectedTo(snapshot, credentials)) return;
       this.confirmStream(credentials, epoch, snapshot);
       // An open and its first message can arrive in the same native dispatch.
