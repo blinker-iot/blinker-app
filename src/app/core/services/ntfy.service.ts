@@ -93,10 +93,12 @@ const PERMISSION_REQUIRED = '请先在系统设置中允许点灯发送通知，
 export interface NotificationRecovery {
   readonly label: string;
   readonly cleanupOnly?: boolean;
+  readonly renewOnly?: boolean;
   confirm(signal: AbortSignal): Promise<string>;
 }
 
-interface StoppedSubscription {
+interface ReviewableSubscription {
+  rejection?: 'ntfy HTTP 401' | 'ntfy HTTP 403';
   origin: string;
   topic: string;
   cursor?: string;
@@ -340,19 +342,21 @@ export class NtfyService {
     finally { if (this.opening === opening) this.opening = null; }
   }
 
-  // Reviewing the stopped destination is read-only. Android retains its old
-  // address after stop(), including on logout and after a manual stop.
-  private async readStoppedSubscription(): Promise<StoppedSubscription | string> {
+  // A stopped destination may outlive logout. A running subscription can
+  // only be reviewed for same-installation renewal after an explicit denial.
+  private async readReviewableSubscription(): Promise<ReviewableSubscription | string> {
     const [status, permission] = await firstValueFrom(from(Promise.all([
       Ntfy.getStatus(), Ntfy.getNotificationPermission(),
     ])).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
     if (permission.state !== 'granted' || status.notificationPermission !== 'granted') return PERMISSION_REQUIRED;
-    if (status.state !== 'stopped' || status.running !== false || status.connected !== false) {
+    const rejection = status.state === 'reconnecting' && status.running === true && status.connected === false
+      && (status.lastError === 'ntfy HTTP 401' || status.lastError === 'ntfy HTTP 403') ? status.lastError : undefined;
+    if (!rejection && (status.state !== 'stopped' || status.running !== false || status.connected !== false)) {
       return status.running === true && status.connected === false
         ? '正在等待通知服务连接，您可以先查看站内消息。'
         : '通知状态正在更新，您可以先查看站内消息。';
     }
-    if (status.baseUrl === undefined && status.topics === undefined && status.lastMessageId === undefined) {
+    if (!rejection && status.baseUrl === undefined && status.topics === undefined && status.lastMessageId === undefined) {
       return { origin: '', topic: '' };
     }
     if (typeof status.baseUrl !== 'string' || !Array.isArray(status.topics) || status.topics.length !== 1
@@ -361,7 +365,9 @@ export class NtfyService {
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
       return CHECK_LATER;
     }
-    return { origin: url.origin, topic: status.topics[0], cursor: status.lastMessageId };
+    if (rejection && status.lastMessageId !== undefined
+      && (typeof status.lastMessageId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(status.lastMessageId))) return CHECK_LATER;
+    return { origin: url.origin, topic: status.topics[0], cursor: status.lastMessageId, rejection };
   }
 
   async prepareNotificationRecovery(): Promise<NotificationRecovery | string> {
@@ -387,9 +393,12 @@ export class NtfyService {
     if (!current() || this.provisionInFlight || this.opening
       || (record && (!record.scope || !this.matchesScope(record) || record.ownerAccountId !== account
         || !['active', 'provisioning'].includes(record.state)))) return CHECK_LATER;
-    const previous = await this.readStoppedSubscription().catch(() => CHECK_LATER);
+    const previous = await this.readReviewableSubscription().catch(() => CHECK_LATER);
     if (typeof previous === 'string') return previous;
     if (!current() || this.provisionInFlight) return REVIEW_AGAIN;
+    const renewOnly = !!previous.rejection;
+    if (renewOnly && (cleanup || record?.state !== 'active' || !record.ntfy || !record.serverInstallationId
+      || !/^[A-Za-z0-9_-]{1,128}$/.test(record.serverInstallationId) || !previous.origin)) return CHECK_LATER;
     // An older installation may have no saved authority. Require a stopped
     // destination on this host and a separate, explicit decision to retire it.
     // Never guess a server id by POSTing the old idempotency key.
@@ -401,7 +410,7 @@ export class NtfyService {
     }
     if (record?.ntfy && previous.origin && (previous.origin !== new URL(record.ntfy.baseUrl).origin
       || previous.topic !== record.ntfy.topic)) return CHECK_LATER;
-    if (record?.ntfy && previous.cursor !== undefined) return '此订阅仍关联旧消息，请先使用站内消息。';
+    if (!renewOnly && record?.ntfy && previous.cursor !== undefined) return '此订阅仍关联旧消息，请先使用站内消息。';
     const region = { China: '中国区', Global: '国际区', Development: '开发环境' }[scope.region];
     const label = `账号尾号 ${account.length > 4 ? account.slice(-4) : '••••'} · ${region}（${new URL(scope.authority).host}）`;
     let used = false;
@@ -412,10 +421,10 @@ export class NtfyService {
       // Returning to the foreground is not confirmation to register.
       this.manualReviewOwner = { account, epoch };
       const recheck = async () => {
-        const fresh = await this.readStoppedSubscription();
+        const fresh = await this.readReviewableSubscription();
         if (typeof fresh === 'string') return fresh;
         if (!valid() || previous.origin !== fresh.origin || previous.topic !== fresh.topic
-          || previous.cursor !== fresh.cursor) return REVIEW_AGAIN;
+          || previous.cursor !== fresh.cursor || previous.rejection !== fresh.rejection) return REVIEW_AGAIN;
         return null;
       };
       if (cleanup?.serverInstallationId) {
@@ -458,12 +467,24 @@ export class NtfyService {
               record = await this.saveCurrent({ ...record!, serverInstallationId: response.installation.id });
             });
           }
-          reason = valid() ? '正在创建订阅，请稍后再点“启用通知”确认进度。' : REVIEW_AGAIN;
+          reason = !valid() ? REVIEW_AGAIN : renewOnly
+            ? '正在更新通知凭据，请稍后再点“启用通知”确认进度。'
+            : '正在创建订阅，请稍后再点“启用通知”确认进度。';
           return false;
         }
         if (response.installation.state !== 'active' || !response.ntfy) return false;
         const credentials = response.ntfy;
         if (previous.origin && new URL(credentials.baseUrl).origin !== previous.origin) return false;
+        // Only a new credential from the authenticated gateway may refresh
+        // this exact subscriber. A different destination needs a separate flow.
+        if (renewOnly) {
+          if (!record.ntfy || credentials.topic !== previous.topic || credentials.username !== record.ntfy.username
+            || credentials.baseUrl !== record.ntfy.baseUrl) return false;
+          if (credentials.token === record.ntfy.token) {
+            reason = '服务暂未提供新的通知凭据，请稍后再试。站内消息仍可使用。';
+            return false;
+          }
+        }
         // Android uses its saved cursor before initialSince. Never resume a
         // foreign or previously read stream under the new account.
         if (credentials.topic === previous.topic && !record.ntfy) {
@@ -490,10 +511,12 @@ export class NtfyService {
           // A completed write is not an Android start. Keep the same server
           // identity for explicit review, without binding a new topic to a
           // stopped native destination that has never received these credentials.
-          if (record !== intent && intent.state === 'provisioning') {
+          if (record !== intent && (intent.state === 'provisioning' || renewOnly)) {
             await this.mutateStorage(async () => {
               if (this.storedInstallation !== record) return;
-              record = await this.saveCurrent({ ...intent, serverInstallationId: response.installation.id,
+              // No native call was made. Restore the prior identity so a
+              // later explicit renewal can still distinguish the new token.
+              record = await this.saveCurrent(renewOnly ? intent : { ...intent, serverInstallationId: response.installation.id,
                 manualReviewRequired: true });
             });
           }
@@ -502,11 +525,13 @@ export class NtfyService {
         return this.startSubscription(credentials, account, epoch, true);
       };
       const started = await this.trackProvision(account, epoch, perform().catch(() => false));
-      return started ? '已请求启用通知，正在等待连接。' : reason;
+      if (!started) return reason;
+      return renewOnly ? '已请求续订，正在等待连接。' : '已请求启用通知，正在等待连接。';
     };
     return {
       label: cleanup && !cleanup.scope ? label + '（旧记录未保存服务区）' : label,
       cleanupOnly: !!cleanup,
+      renewOnly,
       confirm: async signal => {
         if (used) return REVIEW_AGAIN;
         used = true;

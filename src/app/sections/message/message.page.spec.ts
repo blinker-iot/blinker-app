@@ -113,6 +113,25 @@ describe('MessagePage', () => {
     expect(banner.textContent).toContain('正在等待连接');
   });
 
+  it('explains renewal of the current subscription without offering a replacement or revocation', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', renewOnly: true, confirm});
+    createFixture();
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(banner.textContent).toContain('当前订阅');
+    expect(banner.textContent).not.toContain('替换');
+    expect(banner.textContent).not.toContain('撤销');
+    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    expect(button.textContent?.trim()).toBe('确认续订');
+    expect(confirm).not.toHaveBeenCalled();
+    button.click(); button.click();
+    expect(confirm).toHaveBeenCalledOnce();
+    await Promise.resolve();
+  });
+
   it('reviews old subscription removal separately and waits for a fresh enable request', async () => {
     service.notificationPending = true;
     const label = '账号尾号 1234 · 中国区';

@@ -594,6 +594,161 @@ describe('NtfyService backend installation', () => {
     return review;
   }
 
+  const expired = { ...disconnected, lastError: 'ntfy HTTP 401', lastMessageId: 'same-cursor' };
+  const renewed = { ...credentials, token: 'renewed-token' };
+
+  async function loadRejectedStream(status: NtfyStatus = expired) {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(status);
+    await service.init();
+    expect(service.confirmationPending()).toBe(true);
+    assertUntouched();
+  }
+
+  it.each(['401', '403'])('renews only the exact confirmed Android installation after HTTP %s', async code => {
+    await loadRejectedStream({ ...expired, lastError: 'ntfy HTTP ' + code });
+    const first = await reviewRecovery();
+    expect(first.renewOnly).toBe(true);
+    expect(first.label).not.toContain(credentials.topic);
+    assertUntouched();
+    const attempt = first.confirm(new AbortController().signal);
+    await settle();
+    const pending = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(pending.request.body).toEqual({ installationId: 'client-installation', platform: 'android' });
+    expect(pending.request.headers.get('Idempotency-Key')).toBe('operation-key');
+    expect(pending.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    pending.flush(installationEnvelope(202, 'client-installation', 'server-installation', 'provisioning'),
+      noStoreResponse(202, 'Accepted'));
+    expect(await attempt).toContain('更新');
+    await first.confirm(new AbortController().signal);
+    active.next(false); active.next(true);
+    await settle();
+    assertUntouched();
+    const second = await reviewRecovery();
+    const done = second.confirm(new AbortController().signal);
+    await settle();
+    const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(request.request.headers.get('Idempotency-Key')).toBe('operation-key');
+    vi.mocked(Ntfy.start).mockResolvedValueOnce({ ...running, connected: false, state: 'starting' });
+    request.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', renewed),
+      noStoreResponse(200, 'OK'));
+    expect(await done).toContain('等待连接');
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+    expect(Ntfy.start).toHaveBeenCalledWith(expect.objectContaining({
+      topics: [credentials.topic], token: renewed.token, username: credentials.username, initialSince: '0s',
+    }));
+    expect(Ntfy.stop).not.toHaveBeenCalled();
+    expect(Ntfy.clearMessages).not.toHaveBeenCalled();
+    expect(Ntfy.getMessages).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+  });
+
+  it.each(['network', 'live', 'stopped', 'other-topic', 'other-server', 'unsupported', 'status-only',
+    'missing-id', 'unknown-owner', 'no-native-topic', 'cleanup'] as const)(
+    'does not offer renewal of a disconnected installation based on %s', async mode => {
+      const record = storedActiveInstallation();
+      const state = storedState(record, []);
+      if (mode === 'missing-id') Reflect.deleteProperty(state.current!, 'serverInstallationId');
+      if (mode === 'cleanup') state.pendingCleanup.push({ ownerAccountId: record.ownerAccountId,
+        installationId: record.installationId, idempotencyKey: record.idempotencyKey });
+      inherit(mode === 'unknown-owner' ? storedState(null, []) : state);
+      const status: NtfyStatus = { ...expired };
+      if (mode === 'live') Object.assign(status, running);
+      if (mode === 'stopped') Object.assign(status, stopped);
+      if (mode === 'other-topic') status.topics = ['foreign'];
+      if (mode === 'no-native-topic') delete status.topics;
+      if (mode === 'other-server') status.baseUrl = 'https://other.example';
+      if (mode === 'network') status.lastError = 'ntfy HTTP 503';
+      if (mode === 'unsupported') status.lastError = 'ntfy HTTP 401 invalid';
+      if (mode === 'status-only') status.running = false;
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(status);
+      await service.init();
+      expect(typeof await service.prepareNotificationRecovery()).toBe('string');
+      assertUntouched();
+    },
+  );
+
+  it.each(['same-token', 'changed-topic', 'changed-user', 'changed-origin', 'changed-id', 'no-store',
+    'native-open', 'native-stop', 'permission', 'cursor', 'other-account', 'logout', 'write-failure'] as const)(
+    'does not replace the Android stream after renewal encountered %s', async mode => {
+      await loadRejectedStream();
+      const review = await reviewRecovery();
+      const controller = new AbortController();
+      const result = review.confirm(controller.signal);
+      await settle();
+      const request = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+      const fresh = { ...renewed };
+      if (mode === 'same-token') fresh.token = credentials.token;
+      if (mode === 'changed-topic') fresh.topic = 'foreign';
+      if (mode === 'changed-user') fresh.username = 'other';
+      if (mode === 'changed-origin') fresh.baseUrl = 'https://other.example';
+      if (mode === 'native-open') vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+      if (mode === 'native-stop') vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+      if (mode === 'permission') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'denied' });
+      if (mode === 'cursor') vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...expired, lastMessageId: 'moved' });
+      if (mode === 'other-account') dataService.sessionEpoch++;
+      if (mode === 'logout') dataService.auth = null;
+      if (mode === 'write-failure') vi.mocked(SecureStorage.set).mockRejectedValueOnce(new Error('no space'));
+      request.flush(installationEnvelope(200, 'client-installation',
+        mode === 'changed-id' ? 'other-installation' : 'server-installation', 'active', fresh),
+        mode === 'no-store' ? { status: 200, statusText: 'OK' } : noStoreResponse(200, 'OK'));
+      expect(await result).not.toContain('已请求');
+      expect(service.confirmationPending()).toBe(true);
+      if (mode !== 'write-failure') expect(SecureStorage.set).not.toHaveBeenCalled();
+      expect(Ntfy.stop).not.toHaveBeenCalled();
+      expect(Ntfy.start).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['permission', 'abort', 'native'] as const)(
+    'keeps an explicit renewal retry possible after a pre-start %s change while saving', async mode => {
+      await loadRejectedStream();
+      const controller = new AbortController();
+      const review = await reviewRecovery();
+      vi.mocked(SecureStorage.set).mockImplementationOnce(async () => {
+        if (mode === 'abort') controller.abort();
+        if (mode === 'native') vi.mocked(Ntfy.getStatus).mockResolvedValue(stopped);
+        if (mode === 'permission') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'denied' });
+      });
+      const flush = () => httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION)
+        .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', renewed),
+          noStoreResponse(200, 'OK'));
+      const work = review.confirm(controller.signal);
+      await settle();
+      flush();
+      await work;
+      expect(Ntfy.start).not.toHaveBeenCalled();
+      expect(SecureStorage.set).toHaveBeenCalledTimes(2);
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+      vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'granted' });
+      const next = await reviewRecovery();
+      const retry = next.confirm(new AbortController().signal);
+      await settle();
+      flush();
+      await retry;
+      expect(Ntfy.start).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('retires a renewal decision if the service is stopped or reconnects before confirmation', async () => {
+    await loadRejectedStream();
+    const first = await reviewRecovery();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...stopped, lastMessageId: expired.lastMessageId });
+    await first.confirm(new AbortController().signal);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+    const second = await reviewRecovery();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    await second.confirm(new AbortController().signal);
+    expect(service.confirmationPending()).toBe(false);
+    assertUntouched();
+  });
+
   it.each(['account-a', 'account-b'])('recovers only after explicit confirmation following logout into %s', async id => {
     await stoppedAfterLogout(id);
     const review = await reviewRecovery();
