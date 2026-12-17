@@ -322,6 +322,73 @@ describe('MessageService', () => {
     expect(service.unreadTotal).toBe(0);
   });
 
+  it.each(['read', 'delete'] as const)(
+    'keeps the pushed row and fresh badge when a %s overtakes the list and notification detail',
+    async operation => {
+      const initialized = service.init();
+      const summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' };
+      flushFirstPage([message('old')], null, summary);
+      await initialized;
+      const detail = service.getMessage('old');
+      const lateDetail = httpTesting.expectOne(API.MESSAGE.DETAIL('old'));
+      ntfyMessageIds.next('new');
+      await settleAsync();
+      const list = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+      const oldSummary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+
+      const mutation = operation === 'read' ? service.markRead('old') : service.deleteMessage('old');
+      httpTesting.expectOne(operation === 'read' ? API.MESSAGE.READ('old') : API.MESSAGE.DETAIL('old'))
+        .flush(envelope(operation === 'read' ? { id: 'old', readAt: 42 } : { id: 'old', deletedAt: 42 }));
+      await settleAsync();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ ...summary, beforeCursor: 'new' }));
+      await mutation;
+
+      list.flush(envelope<MessagePage>({ items: [message('new'), message('old')], nextCursor: 'cursor' }));
+      if (operation === 'read') {
+        oldSummary.flush(envelope({ total: 2, categories: { device_sharing: 2 }, beforeCursor: 'stale' }));
+      } else {
+        oldSummary.flush(null, { status: 503, statusText: 'Unavailable' });
+      }
+      await settleAsync();
+      lateDetail.flush(envelope(message('old')));
+      const result = await detail;
+      expect(service.items[0]).toMatchObject({ id: 'new', unread: true });
+      if (operation === 'read') {
+        expect(result).toMatchObject({ id: 'old', readAt: 42, unread: false });
+        expect(service.items[1]).toMatchObject({ id: 'old', readAt: 42, unread: false });
+      } else {
+        expect(result).toBeNull();
+        expect(service.items).toHaveLength(1);
+      }
+      expect(service.nextCursor).toBe('cursor');
+      expect(service.summary).toEqual({ ...summary, beforeCursor: 'new' });
+      expect(service.errorMessage).toBeNull();
+      expect(service.loading).toBe(false);
+    },
+  );
+
+  it('keeps unread pagination moving when a notification detail is read before its page arrives', async () => {
+    const first = service.loadFirst({ unread: true });
+    flushFirstPage([message('first')], 'page-2', {
+      total: 3, categories: { device_sharing: 3 }, beforeCursor: 'first',
+    });
+    await first;
+    const more = service.loadMore();
+    const list = httpTesting.expectOne(req => req.params.get('cursor') === 'page-2');
+    const read = service.markRead('linked');
+    httpTesting.expectOne(API.MESSAGE.READ('linked')).flush(envelope({ id: 'linked', readAt: 42 }));
+    await settleAsync();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+      total: 2, categories: { device_sharing: 2 }, beforeCursor: 'first',
+    }));
+    await read;
+    list.flush(envelope<MessagePage>({ items: [message('linked'), message('last')], nextCursor: null }));
+    await more;
+    expect(service.items.map(item => item.id)).toEqual(['first', 'last']);
+    expect(service.loadingMore).toBe(false);
+    expect(service.nextCursor).toBeNull();
+  });
+
   it('uses the summary snapshot for mark-all and refreshes newer messages', async () => {
     const first = service.loadFirst();
     flushFirstPage(

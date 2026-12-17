@@ -44,6 +44,10 @@ export class MessageService {
   private generation = 0;
   private listRequestId = 0;
   private summaryRequestId = 0;
+  // Overlay only changes acknowledged while a snapshot is in flight.
+  // A timestamp means read, null means removed, absence means unchanged.
+  private readonly pageChanges = new Map<string, number | null>();
+  private readonly pendingDetails = new Set<{ id: string; readAt?: number | null }>();
   private initialized = false;
   private restoredEpoch?: number | null;
   private lifecycleRefreshQueued = false;
@@ -143,6 +147,7 @@ export class MessageService {
     const context = this.requestContext();
     const listRequestId = ++this.listRequestId;
     const summaryRequestId = ++this.summaryRequestId;
+    this.pageChanges.clear();
     this.firstPageLoading = true;
     this.nextPageLoading = false;
     this.currentErrorMessage = null;
@@ -155,16 +160,19 @@ export class MessageService {
         )),
         firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
           API.MESSAGE.UNREAD_SUMMARY,
-        )),
+        )).catch(error => {
+          if (summaryRequestId !== this.summaryRequestId) return null;
+          throw error;
+        }),
       ]);
-      if (!this.isCurrent(context)
-        || listRequestId !== this.listRequestId
-        || summaryRequestId !== this.summaryRequestId) return;
+      if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
 
       const page = this.responseData(pageResponse);
-      this.currentItems = this.dedupe([], page.items);
+      this.currentItems = this.dedupe([], page.items, normalizedFilters);
       this.currentNextCursor = page.nextCursor;
-      this.currentSummary = this.responseData(summaryResponse);
+      if (summaryResponse && summaryRequestId === this.summaryRequestId) {
+        this.currentSummary = this.responseData(summaryResponse);
+      }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
     } catch (error) {
@@ -175,6 +183,7 @@ export class MessageService {
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
+        this.pageChanges.clear();
         this.firstPageLoading = false;
       }
     }
@@ -188,6 +197,7 @@ export class MessageService {
 
     const context = this.requestContext();
     const requestId = ++this.listRequestId;
+    this.pageChanges.clear();
     this.nextPageLoading = true;
     this.currentErrorMessage = null;
 
@@ -199,7 +209,7 @@ export class MessageService {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
 
       const page = this.responseData(response);
-      this.currentItems = this.dedupe(this.currentItems, page.items);
+      this.currentItems = this.dedupe(this.currentItems, page.items, this.currentFilters);
       this.currentNextCursor = page.nextCursor;
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
@@ -213,6 +223,7 @@ export class MessageService {
       throw error;
     } finally {
       if (this.isCurrent(context) && requestId === this.listRequestId) {
+        this.pageChanges.clear();
         this.nextPageLoading = false;
       }
     }
@@ -226,29 +237,36 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
+    const pending: { id: string; readAt?: number | null } = { id: messageId };
+    this.pendingDetails.add(pending);
     this.currentErrorMessage = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
         API.MESSAGE.DETAIL(messageId),
       ));
-      if (!this.isCurrent(context)) return null;
+      if (!this.isCurrent(context) || pending.readAt === null) return null;
       const value = this.responseData(response);
       if (value.id !== messageId) throw new Error('Message identity mismatch');
       const item = { ...value, action: value.type === 'share.invitation' && value.category === 'device_sharing'
         ? parseMessageAction(value.action) : null };
+      if (pending.readAt !== undefined) {
+        item.readAt = pending.readAt;
+        item.unread = false;
+      }
       this.replaceLocalItem(item);
       return item;
     } catch (error) {
-      if (!this.isCurrent(context)) return null;
+      if (!this.isCurrent(context) || pending.readAt === null) return null;
       if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
         await this.bestEffortUnreadSummary();
         return null;
       }
       this.currentErrorMessage = this.errorMessageFor(error);
       throw error;
+    } finally {
+      this.pendingDetails.delete(pending);
     }
   }
 
@@ -265,22 +283,23 @@ export class MessageService {
       ));
       if (!this.isCurrent(context)) return null;
       const result = this.responseData(response);
+      this.recordChange(messageId, result.readAt);
       const item = this.currentItems.find(value => value.id === messageId);
       const wasUnread = item?.unread === true;
-      if (item) {
+      if (item && this.currentFilters.unread === true) {
+        this.currentItems = this.currentItems.filter(value => value.id !== messageId);
+      } else if (item) {
         this.currentItems = this.currentItems.map(value => value.id === messageId
           ? { ...value, readAt: result.readAt, unread: false }
           : value);
       }
       if (wasUnread) this.decrementUnread(item.category);
-      this.invalidateEarlierStateRequests();
       await this.bestEffortUnreadSummary();
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
       if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
         await this.bestEffortUnreadSummary();
         return null;
       }
@@ -339,14 +358,12 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       const result = this.responseData(response);
       this.removeLocalItem(messageId);
-      this.invalidateEarlierStateRequests();
       await this.bestEffortUnreadSummary();
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
       if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
         await this.bestEffortUnreadSummary();
         return null;
       }
@@ -357,6 +374,8 @@ export class MessageService {
 
   reset(): void {
     this.generation += 1;
+    this.pageChanges.clear();
+    this.pendingDetails.clear();
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -487,10 +506,24 @@ export class MessageService {
     return response.data;
   }
 
-  private dedupe(existing: readonly MessageItem[], incoming: readonly MessageItem[]): MessageItem[] {
+  private recordChange(id: string, readAt: number | null): void {
+    // A late read receipt cannot undo a deletion. Keep unrelated rows and
+    // the cursor from the pending push/foreground refresh or next page.
+    if ((this.firstPageLoading || this.nextPageLoading) && this.pageChanges.get(id) !== null) {
+      this.pageChanges.set(id, readAt);
+    }
+    for (const detail of this.pendingDetails) {
+      if (detail.id === id && detail.readAt !== null) detail.readAt = readAt;
+    }
+  }
+
+  private dedupe(existing: readonly MessageItem[], incoming: readonly MessageItem[], filters: MessageListFilters): MessageItem[] {
     const merged = [...existing];
     const indexes = new Map(merged.map((item, index) => [item.id, index]));
-    for (const item of incoming) {
+    for (const value of incoming) {
+      const readAt = this.pageChanges.get(value.id);
+      if (readAt === null || (readAt !== undefined && filters.unread === true)) continue;
+      const item = readAt === undefined ? value : { ...value, readAt, unread: false };
       const index = indexes.get(item.id);
       if (index === undefined) {
         indexes.set(item.id, merged.length);
@@ -508,6 +541,7 @@ export class MessageService {
   }
 
   private removeLocalItem(messageId: string): void {
+    this.recordChange(messageId, null);
     const item = this.currentItems.find(value => value.id === messageId);
     this.currentItems = this.currentItems.filter(value => value.id !== messageId);
     if (item?.unread) this.decrementUnread(item.category);
@@ -526,6 +560,7 @@ export class MessageService {
   }
 
   private invalidateEarlierStateRequests(): void {
+    this.pageChanges.clear();
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.firstPageLoading = false;
