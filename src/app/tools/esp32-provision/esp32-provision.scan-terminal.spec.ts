@@ -1,4 +1,5 @@
 import '@angular/compiler';
+import { Capacitor } from '@capacitor/core';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WiFiProv } from 'capacitor-wifiprov';
@@ -88,6 +89,28 @@ describe('normal provisioning scan terminal boundaries', () => {
       expect(f.identity).not.toHaveBeenCalled();
       expect(admission.operate).toBe(false); expect(admission.provision).toBe(false);
       expect(admission.message).not.toContain('手动输入 SSID');
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'WIFIPROV_SCOPE_QUARANTINED'])(
+    'requires an app restart after Android quarantines the first Wi-Fi scan over BLE (%s)', async code => {
+      vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+      const f = setup();
+      f.page.provisioningPoP = 'fixture-only';
+      vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('lost scan'), { code }));
+      await f.page.selectBleDevice(device);
+      expect(WiFiProv.connect).toHaveBeenCalledOnce();
+      expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
+      expect(f.page.nativeRestartRequired).toBe(true);
+      expect(f.page.sessionReady).toBe(false);
+      expect(f.page.statusMessage).toContain('重新打开 App');
+      await f.page.startOver();
+      await f.page.selectBleDevice(device);
+      await f.page.provision();
+      expect(f.page.canOperate).toBe(false);
+      expect(WiFiProv.selectDevice).toHaveBeenCalledOnce();
+      expect(f.identity).not.toHaveBeenCalled();
       expect(WiFiProv.provision).not.toHaveBeenCalled();
     },
   );

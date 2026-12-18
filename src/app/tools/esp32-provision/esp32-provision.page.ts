@@ -1155,6 +1155,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         || code === 'WIFIPROV_SCOPE_QUARANTINED' || code === 'PROVISIONING_RESULT_UNKNOWN') {
         // A rejected bridge promise is not proof that the native scan stopped.
         this.closeFailed = true;
+        // Android failRpc(uncertain) quarantines the BLE process and clears
+        // connected. A page restart cannot recover it. Isolated AP owners differ.
+        if (this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android'
+          && code !== 'PROVISIONING_RESULT_UNKNOWN') {
+          this.nativeSessionQuarantined = true;
+          this.selectedDevice = undefined;
+          this.networks = [];
+          this.clearProvisioningPoP();
+        }
         this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
         return;
       }
@@ -2978,7 +2987,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
                 return;
               }
             }
-            if (event.state === 'disconnected' && this.phase === 'ready' && this.softApCloudLease
+            // A failed identity check can leave the hotspot connected and
+            // permits a fresh Wi-Fi scan. Retire that scan on link loss too.
+            if (event.state === 'disconnected' && this.softApCloudLease
+                && (this.phase === 'ready' || (this.phase === 'error' && selected?.transport === 'softap'
+                  && selected.connected && !this.completionAttempt))
                 && !this.isProvisioning && !this.pendingWiFi && !this.unknownWiFi) {
               this.suspendPage('与设备热点的连接已断开，请确认热点后手动重新开始。');
               return;

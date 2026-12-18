@@ -325,6 +325,41 @@ describe('WiFiProv bounded page lifecycle and operation gates', () => {
       close.resolve(); f.page.ngOnDestroy(); await f.page['releasePlugin']();
     }
   });
+  it('retires a lost SoftAP even after the identity check has put the page in error', async () => {
+    const f = setup(), scan = deferred<Awaited<ReturnType<typeof WiFiProv.scanWifiNetworks>>>();
+    try {
+      const { connection } = await readySoftAp(f);
+      f.page.ssid = 'fixture-network';
+      f.page.password = '';
+      // Valid GetInfo: access state without a Wi-Fi device key. Registration
+      // is unsupported here, but the isolated worker remains in its local stage.
+      const info = new Uint8Array(24);
+      info.set([2, BlinkerConfigOperation.GetInfo, 0, 6]); info.fill(1, 4, 20); info[23] = 1;
+      const read = vi.spyOn(f.page['rawProvisioningTransport'], 'request').mockResolvedValueOnce(info);
+      await f.page.provision();
+      expect(read).toHaveBeenCalledOnce();
+      expect(f.page.phase).toBe('error');
+      expect(f.page.sessionReady).toBe(true);
+      connection({ state: 'disconnected', device: { transport: 'ble' } });
+      expect(f.page.sessionReady).toBe(true);
+
+      vi.mocked(WiFiProv.scanWifiNetworks).mockReturnValueOnce(scan.promise);
+      const pending = f.page.scanWifiNetworks(); await turn();
+      expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledTimes(2);
+      connection({ state: 'disconnected' });
+      scan.resolve({ networks: [{ ssid: 'late', rssi: -40, security: 1 }] });
+      await pending; await turn();
+      expect(f.page.networks).toEqual([]);
+      expect(f.page.sessionReady).toBe(false);
+      expect(f.page.canProvision).toBe(false);
+      expect(f.page.statusMessage).toContain('断开');
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+      expect(wiFiProvCloudBoundary.blocked).toBe(false);
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    } finally {
+      scan.resolve({ networks: [] }); f.page.ngOnDestroy(); await f.page['releasePlugin']();
+    }
+  });
   it('discards a scan arriving after SoftAP loss and keeps an unconfirmed close fenced until explicit retry', async () => {
     const f = setup(), scan = deferred<Awaited<ReturnType<typeof WiFiProv.scanWifiNetworks>>>();
     try {
