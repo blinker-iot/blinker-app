@@ -1,0 +1,184 @@
+import { HTTP_INTERCEPTORS, HttpBackend, HttpClient, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { Capacitor } from '@capacitor/core';
+import { NavController } from '@ionic/angular/standalone';
+import { firstValueFrom } from 'rxjs';
+import { API } from '../../configs/api.config';
+import { DataService } from '../services/data.service';
+import { ServerInterceptor } from './server.interceptor';
+
+vi.mock('@aparajita/capacitor-secure-storage', () => ({
+  SecureStorage: { setKeyPrefix: vi.fn(), get: vi.fn(), set: vi.fn(), remove: vi.fn() },
+}));
+
+describe('Native refresh persistence across HTTP requests and cold starts', () => {
+  const old = { uuid: 'owner', accessToken: 'access-a', refreshToken: 'refresh-a', tokenType: 'bearer' };
+  const pair = { accessToken: 'access-b', refreshToken: 'refresh-b', tokenType: 'bearer' };
+  const rotated = { status: 200, data: { access_token: pair.accessToken, refresh_token: pair.refreshToken } };
+  const unauthorized = { status: 401, statusText: 'Unauthorized' };
+  const write = vi.mocked(SecureStorage.set);
+  let stored: Record<string, unknown> | null;
+  let data: DataService;
+  let http: HttpClient;
+  let backend: HttpTestingController;
+  const navigateRoot = vi.fn();
+
+  beforeEach(async () => {
+    localStorage.clear();
+    sessionStorage.clear();
+    vi.clearAllMocks();
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.setKeyPrefix).mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.get).mockImplementation(async () => stored as any);
+    vi.mocked(SecureStorage.remove).mockImplementation(async () => { stored = null; return true; });
+    write.mockReset().mockImplementation(async (_key, value) => { stored = structuredClone(value as any); });
+    (ServerInterceptor as any).ctorParameters = () => [
+      { type: HttpBackend }, { type: NavController }, { type: DataService },
+    ];
+    TestBed.configureTestingModule({
+      providers: [DataService, { provide: NavController, useValue: { navigateRoot } },
+        { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+        provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting()],
+    });
+    stored = { ...old, authority: API.BASE_URL, region: 'China' };
+    data = TestBed.inject(DataService);
+    http = TestBed.inject(HttpClient);
+    backend = TestBed.inject(HttpTestingController);
+    await data.init();
+    expect(data.isAuthCommitted).toBe(true);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    backend.verify();
+    vi.restoreAllMocks();
+    localStorage.clear();
+    sessionStorage.clear();
+  });
+
+  const read = () => firstValueFrom(http.get(API.AUTH.ME)).catch(error => error);
+  const refresh = () => {
+    const request = backend.expectOne(API.AUTH.ME);
+    expect(request.request.headers.get('Authorization')).toBe('Bearer access-a');
+    request.flush({}, unauthorized);
+    const renewal = backend.expectOne(API.AUTH.REFRESH);
+    expect(renewal.request.body).toEqual({ refresh_token: old.refreshToken });
+    return renewal;
+  };
+
+  it('keeps one rotation after temporary network and storage failures, then restores it on restart', async () => {
+    const initial = read();
+    refresh().flush({}, { status: 503, statusText: 'Unavailable' });
+    expect(await initial).toMatchObject({ httpStatus: 503 });
+    expect(data.auth).toMatchObject(old);
+    expect(write).not.toHaveBeenCalled();
+    const renewals = vi.fn();
+    data.authTokensRenewed.subscribe(renewals);
+    const request = read();
+    const parallel = firstValueFrom(http.get(API.DEVICE_V2.LIST)).catch(error => error);
+    const exchange = refresh();
+    backend.expectOne(API.DEVICE_V2.LIST).flush({}, unauthorized);
+    write.mockRejectedValueOnce(Error('temporary storage interruption'));
+    exchange.flush(rotated);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(write.mock.calls[0]).toEqual(write.mock.calls[1]);
+    expect(data.isAuthCommitted).toBe(true);
+    expect(renewals).toHaveBeenCalledTimes(1);
+    for (const url of [API.AUTH.ME, API.DEVICE_V2.LIST]) {
+      const replay = backend.expectOne(url);
+      expect(replay.request.headers.get('Authorization')).toBe('Bearer access-b');
+      replay.flush({ ok: true });
+    }
+    expect(await Promise.all([request, parallel])).toEqual([{ ok: true }, { ok: true }]);
+    backend.expectNone(API.AUTH.REFRESH);
+    expect(navigateRoot).not.toHaveBeenCalled();
+    const restored = new DataService();
+    await restored.init();
+    expect(restored.auth).toMatchObject({ ...pair, uuid: old.uuid });
+    expect(restored.isAuthCommitted).toBe(true);
+  });
+
+  it('stops after the second local failure without replaying the operation or signing out', async () => {
+    const renewals = vi.fn();
+    data.authTokensRenewed.subscribe(renewals);
+    write.mockRejectedValue(Error('storage unavailable'));
+    const request = read();
+    refresh().flush(rotated);
+    expect(await request).toMatchObject({ httpStatus: 0 });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(renewals).not.toHaveBeenCalled();
+    expect(data.auth).toMatchObject(old);
+    expect(navigateRoot).not.toHaveBeenCalled();
+    backend.expectNone(API.AUTH.REFRESH);
+    backend.expectNone(API.AUTH.ME);
+  });
+
+  it('checks the session again during the retry delay even if a new login has the same pair', async () => {
+    vi.useFakeTimers();
+    write.mockRejectedValueOnce(Error('temporary storage interruption'));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(data.isAuthCommitted).toBe(false);
+    backend.expectNone(API.AUTH.ME);
+    await data.setAuthData({ ...pair, uuid: 'other' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(stored?.['uuid']).toBe('other');
+    expect(data.isAuthCommitted).toBe(true);
+    backend.expectNone(API.AUTH.ME);
+  });
+
+  it('repairs a late second write that finishes after logout', async () => {
+    vi.useFakeTimers();
+    let complete!: () => void;
+    write.mockRejectedValueOnce(Error('transient')).mockImplementationOnce((_key, value) =>
+      new Promise<void>(resolve => {
+        complete = () => { stored = structuredClone(value as any); resolve(); };
+      }));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(data.isAuthCommitted).toBe(false);
+    backend.expectNone(API.AUTH.ME);
+    await data.removeAuthData();
+    complete();
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    expect(stored).toBeNull();
+    expect(data.auth).toBeNull();
+    backend.expectNone(API.AUTH.ME);
+  });
+
+  it('does not retry a failed login write', async () => {
+    write.mockRejectedValueOnce(Error('interrupted login'));
+    await expect(data.setAuthData({ ...pair, uuid: 'other' })).rejects.toThrow('interrupted login');
+    expect(data.auth).toMatchObject(old);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['logout', 'region', 'replacement'])('never retries a stale pair after %s', async change => {
+    let fail!: () => void;
+    write.mockImplementationOnce(() => new Promise<void>((_resolve, reject) => {
+      fail = () => reject(Error('interrupted'));
+    }));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    if (change === 'logout') await data.removeAuthData();
+    if (change === 'region') localStorage.setItem('service-region', 'Global');
+    if (change === 'replacement') await data.setAuthData({ ...old, uuid: 'other', accessToken: 'access-c', refreshToken: 'refresh-c' });
+    fail();
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    expect(write.mock.calls.filter(([,value]) => (value as any).accessToken === pair.accessToken)).toHaveLength(1);
+    backend.expectNone(API.AUTH.ME);
+    const restored = new DataService();
+    await restored.init();
+    if (change === 'replacement') expect(restored.auth?.uuid).toBe('other');
+    else expect(restored.auth).toBeNull();
+  });
+});

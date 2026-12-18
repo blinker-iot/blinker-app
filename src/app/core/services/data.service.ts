@@ -210,7 +210,7 @@ export class DataService {
     this.authDataChanged.next();
 
     try {
-      await this.persistAuthData(next, scope);
+      await this.persistAuthData(next, scope, epoch);
 
       if (this._sessionEpoch !== epoch || !this.authMatches(next) || !isAuthSessionScopeCurrent(scope)) {
         if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -716,7 +716,7 @@ export class DataService {
     this.user.avatar = this.user.avatar.split('?')[0] + '?date=' + Date.now();
   }
 
-  private async persistAuthData(auth: AuthData, scope = this.authScope): Promise<void> {
+  private async persistAuthData(auth: AuthData, scope = this.authScope, rotationEpoch?: number): Promise<void> {
     if (!scope || !isAuthSessionScopeCurrent(scope)) return;
     this.removeLegacyAuthData();
 
@@ -729,10 +729,21 @@ export class DataService {
     await this.configureSecureStorage();
     if (!isAuthSessionScopeCurrent(scope)) return;
 
-    await SecureStorage.set(
-      AUTH_STORAGE_KEY,
-      { ...auth, authority: scope.authority, region: scope.region },
+    const save = (pair: AuthData) => SecureStorage.set(
+      AUTH_STORAGE_KEY, { ...pair, authority: scope.authority, region: scope.region },
     );
+    try {
+      await save(auth);
+    } catch (error) {
+      // The server may already have retired the old refresh token. Retry
+      // only this local write, never the grant exchange or a new login.
+      const current = () => rotationEpoch !== undefined && this._sessionEpoch === rotationEpoch &&
+        this.authScope === scope && isAuthSessionScopeCurrent(scope) && this.authMatches(auth);
+      if (!current()) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+      if (!current() || !this._auth) throw error;
+      await save(this._auth);
+    }
   }
 
   private async persistCurrentAuth(): Promise<void> {
