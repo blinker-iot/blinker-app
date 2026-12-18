@@ -240,6 +240,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   progress = 0;
   result?: ProvisionResult;
   capabilities?: PlatformCapabilities;
+  private capabilityRead?: 'pending' | 'failed';
   readonly nativeSupported = Capacitor.isNativePlatform();
   readonly provisioningDiagnosticsEnabled = !environment.production;
   readonly oppoBle = androidLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
@@ -456,7 +457,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     return !!this.selectedDevice?.connected;
   }
 
-  get nativeRestartRequired(): boolean { return this.nativeSessionQuarantined; }
+  get nativeRestartRequired(): boolean {
+    // Without an owner, even a successful clear cannot prove this lease retired.
+    // Repeating the same close from this page can never supply the missing owner.
+    return this.nativeSessionQuarantined || (this.closeFailed && !!this.softApCloudLease && !this.softApIsolatedOwner);
+  }
 
   get canOperate(): boolean {
     return !this.nativeRestartRequired && !this.completion && !this.unknownWiFi
@@ -478,10 +483,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get automaticSoftApUnavailable(): boolean {
-    return this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false;
+    return (Capacitor.getPlatform() === 'android' && this.capabilityRead !== undefined)
+      || (this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false);
   }
 
-  readonly automaticSoftApNotice = '当前手机不支持自动连接热点，请改用蓝牙配网或支持此功能的手机。';
+  get automaticSoftApNotice(): string {
+    if (this.capabilityRead === 'pending') return '正在检查热点连接能力，请稍候。';
+    if (this.capabilityRead === 'failed') return '无法确认热点连接能力，请重新开始或改用蓝牙配网。';
+    return '当前手机不支持自动连接热点，请改用蓝牙配网或支持此功能的手机。';
+  }
 
   get canDiscoverNearbySoftAp(): boolean {
     return this.offersNearbySoftAp && this.transport === 'softap' && this.phase === 'idle'
@@ -619,6 +629,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private async preparePage(): Promise<void> {
     const generation = this.generation;
+    if (this.nativeSupported && this.reconfigureTarget === null) this.capabilityRead = 'pending';
     if (this.reconfigureTarget === null) {
       await this.loadUnknownRecoveries();
       if (this.current(generation)) await this.loadSealedRecoveries();
@@ -632,13 +643,25 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.current(generation)) return;
     if (!this.nativeSupported) return;
 
+    this.capabilities = undefined;
+    this.capabilityRead = 'pending';
     await this.bindPluginEvents();
     if (!this.current(generation)) return;
     try {
       const capabilities = await WiFiProv.getCapabilities();
-      if (this.current(generation)) this.capabilities = capabilities;
+      if (!this.current(generation)) return;
+      if (Capacitor.getPlatform() === 'android'
+        && (capabilities?.platform !== 'android' || typeof capabilities.softApProvisioning !== 'boolean')) {
+        throw new ProvisioningNotice('手机返回的配网信息不完整，请重新开始。');
+      }
+      this.capabilities = capabilities;
+      this.capabilityRead = undefined;
+      this.cdr.detectChanges();
     } catch (error) {
-      if (this.current(generation)) this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+      if (this.current(generation)) {
+        this.capabilityRead = 'failed';
+        this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+      }
     }
   }
 
@@ -738,6 +761,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     // local reads only. Keep the paused/error card and its explicit restart
     // until a fresh owner read can re-enable BLE and managed SoftAP.
     if (localOnly) return;
+    if (transport === 'softap' && this.capabilityRead === 'failed' && this.automaticSoftApUnavailable) {
+      this.setError(this.automaticSoftApNotice);
+      return;
+    }
     this.phase = 'idle';
     this.statusMessage =
       transport === 'ble'
@@ -1122,7 +1149,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     } catch (error) {
       if (this.current(generation)) {
         this.setError(this.errorMessage(error, 'SoftAP 连接失败'));
-        if (manualWrite) this.suspendPage(this.statusMessage);
+        if (manualWrite || (this.softApCloudLease && !this.softApIsolatedOwner)) this.suspendPage(this.statusMessage);
         else this.clearProvisioningPoP();
       }
     } finally {
@@ -1614,7 +1641,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try {
       // Reentry may drain a close, but only an active explicit restart may retry it.
       if (this.pluginRelease) await this.pluginRelease.catch(error => {
-        if (source === 'reentry' || !this.current(generation)) throw error;
+        if (source === 'reentry' || !this.current(generation) || this.nativeRestartRequired) throw error;
         this.pluginRelease = undefined;
         this.stageClosing = undefined; // Explicit retry still requires native close proof.
       });
@@ -2842,6 +2869,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       }
       this.reconfigureContext ??= context;
       this.reconfigureReady = true;
+      if (this.nativeSupported) this.capabilityRead = 'pending';
       this.phase = 'idle';
       this.statusMessage = this.transport === 'softap'
         ? '请确认原设备已进入热点配网模式，再选择或填写设备热点。'
@@ -3128,9 +3156,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private setError(message: string): void {
     this.phase = 'error';
-    this.statusMessage = this.nativeRestartRequired
+    this.statusMessage = this.nativeSessionQuarantined
       ? '当前蓝牙配网会话无法在本次运行中恢复。请完全退出并重新打开 App，不要清除数据。'
-      : message;
+      : this.nativeRestartRequired
+        ? '热点配网连接关闭尚未确认。请完全退出并重新打开 App，不要清除数据。'
+        : message;
     if (this.current(this.generation)) this.cdr.detectChanges();
   }
 

@@ -51,6 +51,8 @@ async function render(preferredTransport?: string, verify = false) {
   const element = fixture.nativeElement as HTMLElement;
   const buttons = () => element.querySelectorAll<HTMLButtonElement>('.transport-switch button');
   const restart = () => element.querySelector<HTMLButtonElement>('.status-card .retry-button');
+  const automatic = () => [...element.querySelectorAll<HTMLButtonElement>('button.primary-button')]
+    .find(item => item.textContent?.includes('连接 ESP32 热点'))!;
   const read = async () => vi.waitFor(() => http.expectOne({ method: 'GET', url: API.DEVICE_V2.DETAIL(id) }));
   const settle = async () => {
     // The native capability and release promises are not Angular pending tasks.
@@ -60,7 +62,7 @@ async function render(preferredTransport?: string, verify = false) {
     fixture.detectChanges();
   };
   fixture.detectChanges();
-  return { active, element, buttons, restart, read, settle, http, page: fixture.componentInstance };
+  return { active, element, buttons, restart, automatic, read, settle, http, page: fixture.componentInstance };
 }
 
 describe('same-device BLE and SoftAP recovery on the production page', () => {
@@ -215,8 +217,7 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     await f.settle();
     const input = f.element.querySelector<HTMLInputElement>('#' + id)!;
     input.value = value; input.dispatchEvent(new Event('input')); await f.settle();
-    const button = [...f.element.querySelectorAll<HTMLButtonElement>('button.primary-button')]
-      .find(item => item.textContent?.includes('连接 ESP32 热点'))!;
+    const button = f.automatic();
     const initialCloses = bridge.clearState.mock.calls.length;
     expect(button.disabled).toBe(false);
     button.click(); await f.settle();
@@ -232,6 +233,63 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.requestPermissions).not.toHaveBeenCalled();
     expect(bridge.createDevice).not.toHaveBeenCalled();
     expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses);
+    f.http.expectNone(() => true);
+  });
+
+  it('waits for the Android capability result before offering automatic hotspot selection', async () => {
+    let finish!: (value: Awaited<ReturnType<typeof bridge.getCapabilities>>) => void;
+    bridge.getCapabilities.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    expect(f.automatic().disabled).toBe(true);
+    expect(f.element.textContent).toContain('正在检查热点');
+    f.automatic().click();
+    await f.page.connectSoftAp();
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    finish({ platform: 'android', bleProvisioning: true, softApProvisioning: true, softApSystemConnectedReadOnly: false,
+      softApSystemConnectedConfigInfoRead: false, softApSystemConnectedWifiReconfigure: false });
+    await f.settle();
+    expect(f.automatic().disabled).toBe(false);
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
+  it.each(['rejected', 'incomplete'])('invalidates stale Android hotspot support on %s refresh until explicit retry', async result => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    expect(f.automatic().disabled).toBe(false);
+    if (result === 'rejected') bridge.getCapabilities.mockRejectedValueOnce(new Error('private-bridge-error'));
+    else bridge.getCapabilities.mockResolvedValueOnce({ platform: 'android' } as Awaited<ReturnType<typeof bridge.getCapabilities>>);
+    const retry = f.page.startOver();
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await retry;
+    await f.settle();
+    expect(f.automatic().disabled).toBe(true);
+    expect(f.page.canBeginWifiReconfigure).toBe(false);
+    expect(f.element.textContent).not.toContain('private-bridge-error');
+    expect(f.element.textContent).toContain('无法确认热点');
+    f.buttons()[0].click(); await f.settle();
+    expect(f.page.transport).toBe('ble');
+    f.buttons()[1].click(); await f.settle();
+    expect(f.restart()?.disabled).toBe(false);
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    f.automatic().click();
+    await f.page.connectSoftAp();
+    window.dispatchEvent(new Event('online'));
+    await f.settle();
+    f.http.expectNone(() => true);
+    expect(bridge.getCapabilities).toHaveBeenCalledTimes(2);
+    f.restart()!.click();
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    expect(f.automatic().disabled).toBe(false);
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
     f.http.expectNone(() => true);
   });
 
@@ -253,6 +311,17 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(boundary.blocked).toBe(true);
     expect(f.page.canOperate).toBe(false);
     expect(f.page.statusMessage).toContain('关闭尚未确认');
+    await f.settle();
+    expect(f.element.textContent).toContain('重新打开 App');
+    expect(f.restart()).toBeNull();
+    f.page.ionViewWillLeave();
+    await f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.textContent).toContain('重新打开 App');
+    expect(f.restart()).toBeNull();
+    expect(f.buttons()[0].disabled).toBe(true);
+    await f.page.startOver();
+    expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses + 1);
     expect(bridge.connect).not.toHaveBeenCalled();
     f.http.expectNone(() => true);
   });
@@ -265,8 +334,7 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     const f = await render('softap');
     (await f.read()).flush({ status: 200, data: context }, { headers });
     await f.settle();
-    const button = [...f.element.querySelectorAll<HTMLButtonElement>('button.primary-button')]
-      .find(item => item.textContent?.includes('连接 ESP32 热点'))!;
+    const button = f.automatic();
     expect(button.disabled).toBe(!supported);
     if (!supported) {
       expect(f.element.textContent).toContain('不支持自动连接热点');
