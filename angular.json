@@ -93,6 +93,18 @@
                 }
               ]
             },
+            "cloud-ios-qa": {
+              "fileReplacements": [
+                {
+                  "replace": "src/environments/environment.ts",
+                  "with": "src/environments/environment.cloud-ios-qa.ts"
+                },
+                {
+                  "replace": "src/app/core/services/ntfy.service.ts",
+                  "with": "src/app/core/services/ios-push.service.ts"
+                }
+              ]
+            },
             "cloud-phone-qa": {
               "browser": "src/main.phone-qa.ts",
               "tsConfig": "tsconfig.cloud-phone-qa.json",
