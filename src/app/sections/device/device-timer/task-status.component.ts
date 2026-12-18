@@ -71,13 +71,18 @@ export class TaskStatusComponent {
   readonly operationText = taskOperationText;
   constructor(@Inject(AlertController) private readonly alerts: AlertController) {}
   async initialize(): Promise<void> {
-    if (!this.timer.canInitialize) return;
-    const expected = JSON.stringify(this.timer.journal);
-    const message = this.timer.pending
+    const timer = this.timer;
+    if (!timer.canInitialize) return;
+    const { id, editScope } = timer;
+    const expected = JSON.stringify(timer.journal);
+    const message = timer.pending
       ? '仅同步当前所有者的任务授权。保留并暂停重提原未确认操作，不能据此判断它是否执行；同步后需查询核对，不会自动重新开始任务。'
       : '将初始化或同步当前所有者的任务授权。任务由设备本地执行，退出 App 不会取消。';
-    if (await this.confirm('启用/同步本机任务？', message) && expected === JSON.stringify(this.timer.journal))
-      await this.timer.write({ operation: 'initialize' });
+    if (!await this.confirm('启用/同步本机任务？', message)) return;
+    // A replacement timer or BLE grant can have the same generation and empty journal.
+    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope
+        || !timer.canInitialize || expected !== JSON.stringify(timer.journal)) return;
+    await timer.write({ operation: 'initialize' });
   }
   async retry(): Promise<void> {
     if (!this.timer.canRetry) return;

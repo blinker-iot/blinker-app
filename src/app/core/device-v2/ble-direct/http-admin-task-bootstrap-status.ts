@@ -18,6 +18,8 @@ export function parseBootstrapStatus(value:unknown,id:string,input:BootstrapStat
  const e=exact(value,['status','data']);need(e.status===200);const v=exact(e.data,['contract','logicalDeviceId','requestId','peer','scopeStatus','proofStatus']);
  need(v.contract===BOOTSTRAP_STATUS_CONTRACT&&v.logicalDeviceId===id&&v.requestId===input.requestId);
  need(JSON.stringify(snapshotDigestPeer(v.peer))===JSON.stringify(input.peer));
+ // A single-element array would stringify to a valid tag but bypass strict status checks.
+ need(typeof v.scopeStatus==='string'&&typeof v.proofStatus==='string');
  need(['ABSENT/CURRENT_SESSION','ACTIVE/CURRENT_SESSION','ACTIVE/MATCHED_ANCHOR','ACTIVE/METADATA_REQUIRED','UNKNOWN/UNKNOWN'].includes(v.scopeStatus+'/'+v.proofStatus));
  return Object.freeze({scopeStatus:v.scopeStatus,proofStatus:v.proofStatus});
 }

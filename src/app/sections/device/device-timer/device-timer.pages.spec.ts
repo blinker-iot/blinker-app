@@ -261,6 +261,21 @@ describe('V2 task pages', () => {
     f.dismissal.mockImplementationOnce(async () => { f.timer.generation++; return { role: 'confirm' }; });
     await status.initialize(); expect(f.timer.write).not.toHaveBeenCalled();
   });
+  it.each(['timer', 'device', 'grant', 'eligibility'])('rejects an Init confirmation after a same-generation change of %s', async change => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const timer = Object.assign(f.timer, { canInitialize: true, editScope: {} });
+    status.timer = timer as any;
+    f.dismissal.mockImplementationOnce(async () => {
+      if (change === 'timer') status.timer = { ...timer } as any;
+      if (change === 'device') timer.id = 'device_b';
+      if (change === 'grant') timer.editScope = {};
+      if (change === 'eligibility') timer.canInitialize = false;
+      return { role: 'confirm' };
+    });
+    await status.initialize();
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    expect(timer.write).not.toHaveBeenCalled();
+  });
   it('pending panel requires review and confirmation and keeps intent unchanged on cancelled retry', async () => {
     const f = setup(), status = new TaskStatusComponent(f.alerts as any); status.timer = f.timer as any;
     f.timer.pending = { operation: 'start', requestId: 'original' };

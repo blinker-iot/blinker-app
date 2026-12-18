@@ -9,7 +9,7 @@ import { BleDirectCrypto } from './crypto';
 import { taskOperationDeadline } from '../tasks/task-carrier-context';
 import { ADMIN_TASK_DIGEST_CONTRACT, type DigestRequest } from './admin-task-digest-contract';
 import { HttpAdminTaskDigestIssuer } from './http-admin-task-digest-issuer';
-import { BOOTSTRAP_STATUS_CONTRACT, HttpAdminTaskBootstrapStatus } from './http-admin-task-bootstrap-status';
+import { BOOTSTRAP_STATUS_CONTRACT, HttpAdminTaskBootstrapStatus, ownBootstrapStatusRequest, parseBootstrapStatus } from './http-admin-task-bootstrap-status';
 
 const token = (byte: number) => base64UrlEncode(new Uint8Array(16).fill(byte));
 const request: DigestRequest = {
@@ -33,6 +33,23 @@ async function checkFailure(failure: unknown, expected = 'TASK_ISSUER_UNAVAILABL
   expect(post.mock.calls[0][2].context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
   expect(post.mock.calls[0][2].context.get(GATEWAY_PRESERVE_CONFLICT)).toBe(true);
 }
+
+describe('HTTP Admin BLE bootstrap status', () => {
+  it.each([
+    ['ABSENT', 'CURRENT_SESSION'], ['ACTIVE', 'CURRENT_SESSION'], ['ACTIVE', 'MATCHED_ANCHOR'],
+    ['ACTIVE', 'METADATA_REQUIRED'], ['UNKNOWN', 'UNKNOWN'],
+  ])('accepts only literal status strings for %s/%s', (scopeStatus, proofStatus) => {
+    const id = 'fixture_device';
+    const input = ownBootstrapStatusRequest({ contract: BOOTSTRAP_STATUS_CONTRACT, peer: request.peer, requestId: token(6) });
+    const parse = (scope: unknown, proof: unknown) => parseBootstrapStatus({
+      status: 200, data: { ...input, logicalDeviceId: id, scopeStatus: scope, proofStatus: proof },
+    }, id, input);
+    expect(parse(scopeStatus, proofStatus)).toEqual({ scopeStatus, proofStatus });
+    expect(() => parse([scopeStatus], proofStatus)).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
+    expect(() => parse(scopeStatus, [proofStatus])).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
+    expect(() => parse([scopeStatus], [proofStatus])).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
+  });
+});
 
 describe('HTTP Admin BLE task digest conflicts', () => {
   it.each([404, 405, 501])('does not offer to initialize when the authorization endpoint returns %i', async status => {
