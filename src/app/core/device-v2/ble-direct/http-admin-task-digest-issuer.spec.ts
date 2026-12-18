@@ -36,7 +36,7 @@ async function checkFailure(failure: unknown, expected = 'TASK_ISSUER_UNAVAILABL
 
 describe('HTTP Admin BLE bootstrap status', () => {
   it.each([
-    ['ABSENT', 'CURRENT_SESSION'], ['ACTIVE', 'CURRENT_SESSION'], ['ACTIVE', 'MATCHED_ANCHOR'],
+    ['ABSENT', 'CURRENT_SESSION'], ['NEEDS_REBIND', 'CURRENT_SESSION'], ['ACTIVE', 'CURRENT_SESSION'], ['ACTIVE', 'MATCHED_ANCHOR'],
     ['ACTIVE', 'METADATA_REQUIRED'], ['UNKNOWN', 'UNKNOWN'],
   ])('accepts only literal status strings for %s/%s', (scopeStatus, proofStatus) => {
     const id = 'fixture_device';
@@ -48,6 +48,16 @@ describe('HTTP Admin BLE bootstrap status', () => {
     expect(() => parse([scopeStatus], proofStatus)).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
     expect(() => parse(scopeStatus, [proofStatus])).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
     expect(() => parse([scopeStatus], [proofStatus])).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
+  });
+  it.each([
+    ['NEEDS_REBIND', 'MATCHED_ANCHOR'], ['NEEDS_REBIND', 'METADATA_REQUIRED'], ['NEEDS_REBIND', 'UNKNOWN'],
+    ['UNKNOWN', 'CURRENT_SESSION'], ['REBIND', 'CURRENT_SESSION'],
+  ])('rejects unsupported authority prompts %s/%s', (scopeStatus, proofStatus) => {
+    const id = 'fixture_device';
+    const input = ownBootstrapStatusRequest({ contract: BOOTSTRAP_STATUS_CONTRACT, peer: request.peer, requestId: token(6) });
+    expect(() => parseBootstrapStatus({
+      status: 200, data: { ...input, logicalDeviceId: id, scopeStatus, proofStatus },
+    }, id, input)).toThrow('TASK_BOOTSTRAP_STATUS_INVALID');
   });
 });
 

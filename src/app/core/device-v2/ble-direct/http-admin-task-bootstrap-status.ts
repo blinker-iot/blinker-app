@@ -7,7 +7,7 @@ import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-c
 import {adminTaskEndpointUnavailable} from './admin-task-http-error';
 export const BOOTSTRAP_STATUS_CONTRACT='admin-ble-bootstrap-status/1';
 export interface BootstrapStatusRequest {readonly contract:typeof BOOTSTRAP_STATUS_CONTRACT;readonly requestId:string;readonly peer:Readonly<DigestPeer>;}
-export interface BootstrapStatus {readonly scopeStatus:'ABSENT'|'ACTIVE'|'UNKNOWN';readonly proofStatus:'CURRENT_SESSION'|'MATCHED_ANCHOR'|'METADATA_REQUIRED'|'UNKNOWN';}
+export interface BootstrapStatus {readonly scopeStatus:'ABSENT'|'ACTIVE'|'NEEDS_REBIND'|'UNKNOWN';readonly proofStatus:'CURRENT_SESSION'|'MATCHED_ANCHOR'|'METADATA_REQUIRED'|'UNKNOWN';}
 export interface BootstrapStatusPort {request(id:string,body:BootstrapStatusRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<BootstrapStatus>>;}
 function need(v:unknown):asserts v{if(!v)throw Error('TASK_BOOTSTRAP_STATUS_INVALID');}
 function exact(v:any,keys:string[]):any{need(v&&Object.getPrototypeOf(v)===Object.prototype);const d=Object.getOwnPropertyDescriptors(v);
@@ -20,7 +20,7 @@ export function parseBootstrapStatus(value:unknown,id:string,input:BootstrapStat
  need(JSON.stringify(snapshotDigestPeer(v.peer))===JSON.stringify(input.peer));
  // A single-element array would stringify to a valid tag but bypass strict status checks.
  need(typeof v.scopeStatus==='string'&&typeof v.proofStatus==='string');
- need(['ABSENT/CURRENT_SESSION','ACTIVE/CURRENT_SESSION','ACTIVE/MATCHED_ANCHOR','ACTIVE/METADATA_REQUIRED','UNKNOWN/UNKNOWN'].includes(v.scopeStatus+'/'+v.proofStatus));
+ need(['ABSENT/CURRENT_SESSION','NEEDS_REBIND/CURRENT_SESSION','ACTIVE/CURRENT_SESSION','ACTIVE/MATCHED_ANCHOR','ACTIVE/METADATA_REQUIRED','UNKNOWN/UNKNOWN'].includes(v.scopeStatus+'/'+v.proofStatus));
  return Object.freeze({scopeStatus:v.scopeStatus,proofStatus:v.proofStatus});
 }
 export class HttpAdminTaskBootstrapStatus implements BootstrapStatusPort{

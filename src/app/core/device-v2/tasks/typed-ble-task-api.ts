@@ -119,7 +119,16 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
    const status=await this.bootstrap.request(c.deviceId,{contract:BOOTSTRAP_STATUS_CONTRACT,requestId:base64UrlEncode(this.random()),peer},signal,c.deadline);
    this.check(c,signal);connection.assertCurrent();need(status.scopeStatus!=='UNKNOWN','TASK_BOOTSTRAP_STATUS_UNKNOWN');
-   if(status.scopeStatus==='ABSENT')need(request.operation==='initialize','TASK_SCOPE_REQUIRED');
+   // Status may prompt the owner, but cannot select a different authority operation.
+   if(status.scopeStatus==='ABSENT'||status.scopeStatus==='NEEDS_REBIND'){
+    const required=status.scopeStatus==='ABSENT'?1:2;
+    need(status.proofStatus==='CURRENT_SESSION'&&c.authorityOperation===required
+     &&taskCarrierBinding(this.profile,c.account,c.deviceId)?.authorityOperation===required,'TASK_BOOTSTRAP_PROFILE_MISMATCH');
+    need(request.operation==='initialize',required===1?'TASK_SCOPE_REQUIRED':'TASK_AUTHORITY_REQUIRED');
+   }else{
+    need(status.scopeStatus==='ACTIVE','TASK_BOOTSTRAP_STATUS_INVALID');
+    need(request.operation!=='initialize'||c.authorityOperation===1,'TASK_BOOTSTRAP_PROFILE_MISMATCH');
+   }
    if(status.proofStatus==='MATCHED_ANCHOR'||status.proofStatus==='METADATA_REQUIRED')need(c.offlineAnchor==='warm','TASK_BOOTSTRAP_PROFILE_MISMATCH');
    if(status.proofStatus==='METADATA_REQUIRED'){
     need(c.offlineAnchor==='warm'&&request.operation!=='initialize','TASK_BOOTSTRAP_PROFILE_MISMATCH');
