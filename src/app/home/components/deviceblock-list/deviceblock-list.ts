@@ -15,7 +15,9 @@ import {
 } from '@angular/core';
 
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationStart, Router } from '@angular/router';
+import {
+  NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationSkipped, NavigationStart, Router,
+} from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
@@ -56,7 +58,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
 
   private cardRead?: AbortController;
   private stateRead?: { controller: AbortController; members: Set<string>; sessionEpoch: number };
-  private navigation?: { id: number; sessionEpoch: number; fromDevices: boolean };
+  private navigation?: { id: number; sessionEpoch: number; fromDevices: boolean; replacing?: boolean };
   private readonly directory = registrationDirectoryEnabled()
     ? inject(DeviceRegistrationDirectoryService) : undefined;
   private appActive = true;
@@ -212,6 +214,13 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
           if (this.navigation && this.navigation.id !== event.id) return;
           this.navigation = undefined;
           this.refreshCardStates();
+        } else if (event instanceof NavigationSkipped) {
+          // Re-selecting the current tab during an exit can supersede it without
+          // emitting another Start/End. A normal reselect has no reads to restore.
+          const pending = this.navigation;
+          if (!pending?.replacing || event.id <= pending.id) return;
+          this.navigation = undefined;
+          if (pending.sessionEpoch === this.dataService.sessionEpoch) this.refreshCardStates();
         } else if (event instanceof NavigationCancel || event instanceof NavigationError) {
           const pending = this.navigation;
           if (!pending || pending.id !== event.id) return;
@@ -220,7 +229,10 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
           // Read both members afresh, never restore the pre-navigation proof.
           if (!pending.fromDevices || pending.sessionEpoch !== this.dataService.sessionEpoch) return;
           if (event instanceof NavigationCancel && (event.code === NavigationCancellationCode.Redirect
-            || event.code === NavigationCancellationCode.SupersededByNewNavigation)) return;
+            || event.code === NavigationCancellationCode.SupersededByNewNavigation)) {
+            this.navigation = { ...pending, replacing: true };
+            return;
+          }
           this.refreshCardStates();
         }
       });

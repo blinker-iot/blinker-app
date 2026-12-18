@@ -3,7 +3,10 @@ import { DestroyRef, ElementRef } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { HttpClient, HttpErrorResponse, HttpHeaders, HttpRequest, HttpResponse } from '@angular/common/http';
 import { Capacitor } from '@capacitor/core';
-import { NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationStart } from '@angular/router';
+import {
+  NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationSkipped, NavigationSkippedCode,
+  NavigationStart, provideRouter, Router, type Routes,
+} from '@angular/router';
 import { BehaviorSubject, firstValueFrom, from, map, of, Subject, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API } from '../../configs/api.config';
@@ -21,7 +24,7 @@ import { environment as honor } from '../../../environments/environment.phone-qa
 const cloud = 'device_11111111-1111-4111-8111-111111111111', ble = 'ble_AgICAgICAgICAgICAgICAg';
 const ids = [ble, cloud];
 const card = (id: string) => ({ id, tenantId: 'same', cloudEnabled: id === cloud, config: { mode: 'bbp2', isShared: false } });
-function setup(android: boolean, agree: boolean, room?: string[]) {
+function setup(android: boolean, agree: boolean, room?: string[], routes?: Routes) {
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(android);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(android ? 'android' : 'web');
   let region = 'Development';
@@ -67,21 +70,23 @@ function setup(android: boolean, agree: boolean, room?: string[]) {
   const interceptor = new ServerInterceptor(backend as any, { navigateRoot: vi.fn() } as any, data);
   const http = new HttpClient({ handle: request => interceptor.intercept(request, backend) });
   const directory = new DeviceRegistrationDirectoryService(http, data, { active } as any);
-  TestBed.configureTestingModule({ providers: [{ provide: DeviceRegistrationDirectoryService, useValue: directory }] });
+  TestBed.configureTestingModule({ providers: [{ provide: DeviceRegistrationDirectoryService, useValue: directory },
+    ...(routes ? [provideRouter(routes)] : [])] });
   const navigate = vi.fn();
-  const events = new Subject<NavigationStart | NavigationEnd | NavigationCancel | NavigationError>();
+  const events = new Subject<NavigationStart | NavigationEnd | NavigationCancel | NavigationError | NavigationSkipped>();
   const router = { url: '/home/device', events, navigate };
   let editing = false;
+  const reads = vi.fn(async (_ids: string[], _signal: AbortSignal) => undefined);
   const view = TestBed.runInInjectionContext(() => new DeviceblockListComponent(
-    router as any, data,
-    { isOnline: () => false, appActive: active, refreshCardStates: async () => undefined } as any,
+    routes ? TestBed.inject(Router) : router as any, data,
+    { isOnline: () => false, appActive: active, refreshCardStates: reads } as any,
     { markForCheck: vi.fn() } as any, TestBed.inject(DestroyRef),
     { editing: () => editing, isEditingView: () => editing, active: () => true, saving: () => false, generation: () => 0,
       settingsId: () => undefined, order: (_: unknown, order: string[]) => order, setDragging: vi.fn() } as any, {} as any));
   view.sortbox = new ElementRef(document.createElement('div'));
   if (room) view.roomName = 'Lab';
   view.ngAfterViewInit();
-  return { view, requests, data, active, navigate, persist, http, router, events,
+  return { view, requests, data, active, navigate, persist, http, router, events, reads,
     edit(value: boolean) { editing = value; },
     renew: (id = 'next') => data.replaceAuthData(data.auth!, tokens(id)),
     changeRegion() { region = 'Global'; },
@@ -107,6 +112,86 @@ describe('Honor foreground registration directory', () => {
       && 'labRegistrationDirectory' in environment && environment.labRegistrationDirectory === true)) {
     const next = '/home/profile';
     const reject = (id: number) => new NavigationCancel(id, next, 'fixture', NavigationCancellationCode.GuardRejected);
+
+    it('rechecks the pair and resumes state reads if Angular skips the navigation superseding an exit', async () => {
+      const production = environment.production;
+      environment.production = true;
+      const leaving = new Subject<boolean>();
+      let started!: () => void;
+      const inGuard = new Promise<void>(resolve => { started = resolve; });
+      const h = setup(true, true, undefined, [
+        { path: 'home/device', children: [] },
+        { path: 'home/profile', children: [], canActivate: [() => { started(); return leaving; }] },
+      ]);
+      const router = TestBed.inject(Router);
+      const events: Array<NavigationCancel | NavigationSkipped> = [];
+      const sub = router.events.subscribe(e => {
+        if (e instanceof NavigationCancel || e instanceof NavigationSkipped) events.push(e);
+      });
+      const home = '/home/device';
+      try {
+        expect(await router.navigateByUrl(home)).toBe(true);
+        await settle();
+        const initial = h.view.registeredBle(cloud);
+        expect(initial?.ble).toBe(ble);
+        const watcher = h.reads.mock.calls.at(-1)![1];
+        const pending = router.navigateByUrl(next);
+        await inGuard;
+        expect(watcher.aborted).toBe(true);
+        expect(h.view.registeredBle(cloud)).toBeUndefined();
+        expect(await router.navigateByUrl(home)).toBe(false);
+        expect(await pending).toBe(false);
+        await settle();
+        expect(events.map(e => e.code)).toEqual([
+          NavigationCancellationCode.SupersededByNewNavigation, NavigationSkippedCode.IgnoredSameUrlNavigation,
+        ]);
+        expect(router.url).toBe(home);
+        expect(h.requests).toHaveLength(4);
+        expect(h.view.deviceDataList).toEqual([cloud]);
+        expect(h.view.registeredBle(cloud)).not.toBe(initial);
+        expect(h.reads.mock.calls.at(-1)![1].aborted).toBe(false);
+        // An ordinary reselect never tore down a watcher or a proof.
+        await router.navigateByUrl(home);
+        await settle();
+        expect(h.requests).toHaveLength(4);
+        expect(h.reads).toHaveBeenCalledTimes(2);
+      } finally {
+        sub.unsubscribe(); leaving.complete(); h.view.ngOnDestroy(); environment.production = production;
+      }
+    });
+
+    it.each(['disagree', 'background', 'account', 'away', 'newer'] as const)(
+      'only restores a current visible pair when a redirected exit is skipped (%s)', async reason => {
+        const production = environment.production;
+        environment.production = true;
+        const h = setup(true, true);
+        try {
+          await settle();
+          const old = h.view.registeredBle(cloud)!;
+          expect(old?.ble).toBe(ble);
+          h.events.next(new NavigationStart(10, next));
+          if (reason === 'background') h.active.next(false);
+          if (reason === 'account') {
+            h.data.auth = { ...h.data.auth!, uuid: 'another-user' };
+            h.replace(ble);
+          }
+          h.events.next(new NavigationCancel(10, next, 'fixture', NavigationCancellationCode.Redirect));
+          if (reason === 'disagree') h.disagree();
+          if (reason === 'away') h.router.url = next;
+          if (reason === 'newer') h.events.next(new NavigationStart(12, '/settings'));
+          h.events.next(new NavigationSkipped(11, '/home/device', 'fixture', NavigationSkippedCode.IgnoredSameUrlNavigation));
+          await settle();
+          expect(h.view.registeredBle(cloud)).toBeUndefined();
+          h.view.openRegisteredBle(old, new Event('click'));
+          expect(h.navigate).not.toHaveBeenCalled();
+          expect(h.requests).toHaveLength(reason === 'disagree' ? 4 : 2);
+          if (reason === 'newer') {
+            h.events.next(reject(12));
+            await settle();
+            expect(h.view.deviceDataList).toEqual([cloud]);
+          }
+        } finally { h.view.ngOnDestroy(); environment.production = production; }
+      });
 
     it.each(['cancel', 'error', 'disagree'] as const)(
       'reads both proofs again after an interrupted exit (%s) without reviving the old link', async reason => {
