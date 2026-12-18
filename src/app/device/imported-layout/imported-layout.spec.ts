@@ -43,6 +43,28 @@ const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueTy
 describe('original Blinker document editing and safe endpoint binding', () => {
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
 
+  it('retains explicit defaults, background and layer after reopening an edited document', () => {
+    const { page, create } = fixture();
+    page.edit();
+    page.openBackground();
+    const chosen = { ...page.skin, background: { img: 'assets/img/bg/f2.jpg', isFull: true } };
+    page.finishBackground(chosen);
+    page.select(page.cells[2]);
+    Object.assign(page.form!, { min: null, max: null, step: null, layerIndex: 2 });
+    page.apply();
+    page.save();
+    const reopened = create();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.cells[2].widget).toMatchObject({ min: 0, max: 100, step: 1, layerIndex: 2 });
+    expect(reopened.cells[2].grid.layerIndex).toBe(2);
+    reopened.edit();
+    reopened.openBackground();
+    reopened.skin = { ...chosen, background: { img: '', isFull: false } };
+    reopened.finishBackground();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.showKeys).toBe(false);
+  });
+
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',

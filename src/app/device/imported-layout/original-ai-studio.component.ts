@@ -10,12 +10,13 @@ import { componentRequest, InterfaceGenerationService } from '../../sections/dev
 import { originalAiExport } from './original-ai-export';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import type { DraftEntry } from './original-draft';
-import { OriginalTileComponent } from './original-tile';
+import { OriginalBoardComponent, cell, type Cell } from './original-board';
+import { originalSkin, type OriginalSkin } from './imported-document';
 
 @Component({
   selector: 'app-original-ai-studio',
   standalone: true,
-  imports: [FormsModule, OriginalTileComponent, GenerationCreditsComponent],
+  imports: [FormsModule, OriginalBoardComponent, GenerationCreditsComponent],
   templateUrl: './original-ai-studio.component.html',
   styleUrls: ['./original-ai-studio.component.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -26,6 +27,9 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() active = true;
   @Input() offerApply = false;
   @Input() allowAi = true;
+  @Input() skin: OriginalSkin = originalSkin();
+  @Input() offline = false;
+  @Input() deviceName = '';
   @Output() readonly accept = new EventEmitter<DraftEntry[]>();
   @Output() readonly closed = new EventEmitter<void>();
 
@@ -42,7 +46,13 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   private owner = '';
   private source: InterfaceTile[] = [];
   private basic: DraftEntry[] = [];
-  entries: DraftEntry[] = [];
+  cells: Cell[] = [];
+  private arrangement: DraftEntry[] = [];
+  get entries(): DraftEntry[] { return this.arrangement; }
+  set entries(next: DraftEntry[]) {
+    this.arrangement = next;
+    this.cells = next.map(cell);
+  }
   values = new Map<string, unknown>();
   prompt = '';
   message = '';
@@ -141,7 +151,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     const entries = this.entries;
     let layout: string;
     try {
-      layout = originalAiExport(entries);
+      layout = originalAiExport(entries, this.skin);
     } catch (error) {
       this.message = error instanceof Error && error.message === 'ORIGINAL_AI_EXPORT_GRID'
         ? '原版编辑器最多支持 20 行，请减少组件后再复制。'

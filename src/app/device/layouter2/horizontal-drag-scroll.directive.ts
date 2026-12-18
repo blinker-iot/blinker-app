@@ -2,6 +2,7 @@ import {
   Directive,
   ElementRef,
   HostListener,
+  Inject,
   OnDestroy,
 } from '@angular/core';
 
@@ -22,7 +23,7 @@ export class HorizontalDragScrollDirective implements OnDestroy {
   private suppressNextClick = false;
   private clickSuppressionTimer?: number;
 
-  constructor(private readonly elementRef: ElementRef<HTMLElement>) {
+  constructor(@Inject(ElementRef) private readonly elementRef: ElementRef<HTMLElement>) {
     this.element.addEventListener('click', this.onClickCapture, true);
   }
 

@@ -6,8 +6,7 @@ import { WidgetInputComponent } from '../layouter2/widgets/widget-input/widget-i
 import { WidgetNumberComponent } from '../layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
-import { normalizeTextWidgetFontSize } from '../layouter2/widgets/widget-text/widget-text-layout';
-import type { OriginalWidget } from './imported-document';
+import { originalSkin, type OriginalWidget } from './imported-document';
 
 const SPECIAL = new Map([
   ['map', ['地图', 'fal fa-map']], ['vid', ['视频', 'fal fa-video']],
@@ -41,23 +40,54 @@ function rgb(value: unknown): string | undefined {
 
 function icon(value: unknown): string {
   const name = text(value);
-  return /^(?:fa[slrbtd]?|fa-(?:light|regular|solid|brands|duotone|thin)) fa-[a-z0-9-]{1,48}$/.test(name)
+  if (value === '') return ''; // The first entry in the original icon picker clears the icon.
+  if (/^(?:iconfont|original-icons) icon-n[1-5]$/.test(name)) return 'original-icons ' + name.split(' ')[1];
+  return /^(?:fa[slrbtd]?|fa-(?:light|regular|solid|brands|duotone|thin)) fa-[a-z0-9-]{1,48}(?: r(?:45|135|225))?$/.test(name)
     ? name : 'fal fa-circle';
 }
 
+function textSize(value: unknown): number {
+  // The ordinary 3.0 text widget has a narrower range. Keep the original
+  // editor value, including old exports with an explicit px suffix.
+  const size = numeric(typeof value === 'string' ? value.trim().replace(/px$/i, '') : value);
+  return Math.max(8, Math.min(72, size ?? 14));
+}
+
+function imageSource(w: OriginalWidget, value: unknown): string {
+  const index = numeric(value ?? w['img'] ?? 0);
+  if (index === undefined || !Number.isInteger(index) || index < 0 || index >= 20 || !Array.isArray(w['list'])) return '';
+  const path = w['list'][index]?.url;
+  // Use the same bundled-only image policy as the original page background.
+  // Never preload a remote or inactive image from an imported configuration.
+  return originalSkin({ dashboard: [], config: { background: { img: path } } }).background.img;
+}
+
+// Original number styles 2–5. SVG geometry is fixed locally and the amount
+// shown is derived from the same reading and bounds as the numeric label.
+const gaugeArcs: Record<number, string> = {
+  2: 'M10 45 A40 40 0 0 1 90 45',
+  3: 'M90 5 A40 40 0 0 1 10 5',
+  4: 'M21.716 78.284 A40 40 0 1 1 78.284 78.284',
+  5: 'M50 10 A40 40 0 1 1 49.999 10',
+};
+
 function chartSeries(w: OriginalWidget) {
   const colors = ['#389bee', '#ef984a', '#34b88d'];
-  const sources: unknown[] = Array.isArray(w['series']) && w['series'].length
-    ? w['series'].slice(0, 16)
-    : [0, 1, 2].map(i => ({
-      key: w['key' + i], label: w['t' + i], color: w['clr' + (i || '')],
-    }));
-  return sources.flatMap((source, i) => {
-    if (!source || typeof source !== 'object' || Array.isArray(source)) return [];
-    const item = source as Record<string, unknown>;
-    const key = text(item['key']);
-    return key ? [{ label: text(item['label']) || key, color: rgb(item['color']) ?? colors[i % 3] }] : [];
-  });
+  const sources: unknown[] = Array.isArray(w['series']) ? w['series'] : [];
+  const result: { label: string; color: string }[] = [];
+  // Match by original slot, not by the index after filtering out empty keys.
+  // Local drafts keep only three scalar overrides, never the imported series.
+  for (let i = 0; i < Math.min(16, Math.max(3, sources.length)); i++) {
+    const source = sources[i];
+    const item = source && typeof source === 'object' && !Array.isArray(source)
+      ? source as Record<string, unknown> : undefined;
+    const key = text((i < 3 ? w['key' + i] : undefined) ?? item?.['key']);
+    if (!key) continue;
+    const label = (i < 3 ? w['t' + i] : undefined) ?? item?.['label'];
+    const color = (i < 3 ? w['clr' + (i || '')] : undefined) ?? item?.['color'];
+    result.push({ label: typeof label === 'string' ? text(label) : key, color: rgb(color) ?? colors[i % 3] });
+  }
+  return result;
 }
 
 // The original widgets receive a fresh, local display model. Even a legacy
@@ -93,6 +123,9 @@ export class OriginalTileComponent implements DoCheck {
   showTextIcon = false;
   numericInput = false;
   timerLabel = '';
+  image = '';
+  brightness = 0;
+  gaugeArc = '';
   monitor = '';
   series: { label: string; color: string }[] = [];
   tabs: { label: string; icon: string; selected: boolean }[] = [];
@@ -121,16 +154,25 @@ export class OriginalTileComponent implements DoCheck {
       w?.['val'], w?.['value'], w?.['ico'], w?.['icon'], w?.['align'], w?.['size'], w?.['uni'], w?.['unit'],
       w?.['tex1'], w?.['inputMode'], w?.['series'], w?.['clr1'], w?.['clr2'], w?.['key0'], w?.['key1'], w?.['key2'],
       w?.['ico1'], w?.['ico2'], w?.['ico3'], w?.['ico4'], w?.['t2'], w?.['t3'], w?.['t4'],
-      w?.['icon1'], w?.['icon2'], w?.['icon3'], w?.['icon4'], w?.['tex2'], w?.['tex3'], w?.['tex4']];
+      w?.['icon1'], w?.['icon2'], w?.['icon3'], w?.['icon4'], w?.['tex2'], w?.['tex3'], w?.['tex4'],
+      w?.['brightness']];
+    const image = w?.type === 'img' ? imageSource(w, this.value) : '';
+    if (w?.type === 'img') inputs.push(image);
+    if (w?.type === 'col' && Array.isArray(this.value)) inputs.push(...this.value.slice(0, 4));
+    if (w?.type === 'cha' && Array.isArray(w['series'])) {
+      for (const s of w['series'].slice(0, 16)) inputs.push(s?.key, s?.label, s?.color);
+    }
     if (inputs.length === this.previous.length && inputs.every((v, i) => Object.is(v, this.previous[i]))) return;
     this.previous = inputs;
     this.type = text(w?.type);
     const key = text(w?.key);
-    this.label = text(w?.['t0']) || text(w?.['tex']) || text(w?.['text']) || key || '未命名组件';
+    const caption = w?.['t0'] ?? w?.['tex'] ?? w?.['text'];
+    this.label = caption === '' ? '' : text(caption) || key || '未命名组件';
     [this.placeholder, this.placeholderIcon] = SPECIAL.get(this.type) || ['未知组件', 'fal fa-layer-group'];
     this.numericInput = this.type === 'inp' && w['inputMode'] === 'number';
     this.timerLabel = text(w?.['t0']) || '定时任务';
-    this.subtitle = text(w?.['t1']) || text(w?.['tex1']);
+    this.subtitle = text(w?.['t1'] ?? w?.['tex1']);
+    this.image = image;
     this.showTextIcon = !!text(w?.['ico'] ?? w?.['icon']);
     this.textColor = rgb(w?.['clr'] ?? w?.['col'] ?? w?.['color']);
     this.monitor = this.type === 'deb' ? reading(this.value ?? w['val'] ?? w['value']) : '';
@@ -139,13 +181,14 @@ export class OriginalTileComponent implements DoCheck {
     this.tabs = this.type === 'tab' ? [0, 1, 2, 3, 4].flatMap(i => {
       const suffix = i || '';
       const symbol = text(w['ico' + suffix] ?? w['icon' + suffix]);
-      const label = text(w['t' + i]) || text(w['tex' + suffix]);
+      const label = text(w['t' + i] ?? w['tex' + suffix]);
       return symbol || label ? [{ icon: icon(symbol), label, selected: mask[i] === '1' }] : [];
     }) : [];
     const mode = numeric(w?.['mode']) ?? 0;
     this.toggle = mode === 1;
     const state = this.value ?? w?.['swi'] ?? w?.['switch'];
     this.on = state === true || state === 'on' || state === 1;
+    if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
     if (this.type === 'btn' && this.toggle && this.on) this.label = text(w?.['t1']) || this.label;
     const min = numeric(w?.['min']) ?? 0, max = numeric(w?.['max']) ?? 100;
     const step = numeric(w?.['step']) ?? 1;
@@ -159,6 +202,13 @@ export class OriginalTileComponent implements DoCheck {
     this.binding = JSON.stringify([this.type, key, mode, min, max, step, this.enabled, this.numericInput]);
     const clr = this.textColor ?? (this.type === 'btn' && !this.toggle ? '#959595' : '#389bee');
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
+    if (this.type === 'col') {
+      const channels = Array.isArray(this.value) ? this.value : [];
+      if (channels.length >= 3 && channels.slice(0, 3).every(c => Number.isInteger(c) && c >= 0 && c <= 255)) {
+        this.color = rgb((channels[0] << 16) | (channels[1] << 8) | channels[2])!;
+      }
+      this.brightness = Math.min(255, Math.max(0, numeric(channels[3] ?? w['brightness']) ?? 0));
+    }
     const v = numeric(this.value ?? w?.['val'] ?? w?.['value']);
     const style = numeric(w?.lstyle) ?? 0;
     const maxStyle = this.type === 'tex' ? 6 : this.type === 'btn' ? 4 : 5;
@@ -168,12 +218,13 @@ export class OriginalTileComponent implements DoCheck {
       lstyle: Number.isInteger(style) && style >= 0 && style <= maxStyle ? style : 0,
       t0: this.type === 'tex' ? liveText || this.label : this.label,
       ico: icon(w?.['ico'] ?? w?.['icon']), clr,
-      align: text(w?.['align']), size: normalizeTextWidgetFontSize(numeric(w?.['size'])),
+      align: text(w?.['align']), size: textSize(w?.['size']),
       val: this.type === 'ran' || this.numericInput
         ? Math.min(this.max, Math.max(this.min, v ?? (this.numericInput ? 0 : this.min))) : v ?? '—',
       uni: text(w?.['uni'] ?? w?.['unit']), min: this.min, max: this.max,
       swi: this.on ? 'on' : 'off', mode,
     };
+    this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
       this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
       // Fit the original single-line labels to the space left after the icon.
@@ -185,6 +236,10 @@ export class OriginalTileComponent implements DoCheck {
 
   get rangePercent(): number {
     return ((Number(this.display.val) - this.min) / (this.max - this.min)) * 100;
+  }
+
+  get gaugePercent(): number {
+    return typeof this.display.val === 'number' ? Math.min(100, Math.max(0, this.rangePercent)) : 0;
   }
 
   press(): void {

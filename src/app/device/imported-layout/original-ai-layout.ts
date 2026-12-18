@@ -91,9 +91,9 @@ function makeWidget({ endpoint: field, tile }: Candidate, proposal: InterfaceTil
       if (field.valueType === 'number' || field.valueType === 'integer') {
         return { ...widget, type: 'num', lstyle: 1, ico: 'fal fa-chart-line', uni: field.unit ?? '' };
       }
-      // lstyle 3 keeps the caption visible when the original text tile
-      // replaces t0 with the live reading.
-      return { ...widget, cols: 8, rows: 1, t1: title, lstyle: 3, size: 14, align: 'left' };
+      // Original two-line style 6 spans the full board. The first line
+      // receives the live value while the second retains the label.
+      return { ...widget, cols: 8, rows: 2, t1: title, lstyle: 6, size: 14, align: 'left' };
   }
 }
 

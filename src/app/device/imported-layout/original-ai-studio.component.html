@@ -1,21 +1,21 @@
 <section aria-label="旧版组件预览">
   @if (entries.length) {
+    <div class="canvas" [class.standalone]="!offerApply">
+      @if (!offerApply) {
+        <div class="preview-heading">
+          <strong>{{ deviceName || '旧版界面' }}</strong>
+          <span>（预览）</span>
+        </div>
+      }
+      <app-original-board [cells]="cells" [endpoints]="endpoints" [offline]="offline" />
+    </div>
     <div class="heading">
       <strong>{{ generated ? 'AI 布局' : '基础布局' }} · {{ entries.length }} 个组件</strong>
       @if (generated) {
         <button type="button" [disabled]="busy" (click)="reset()">恢复基础布局</button>
       }
     </div>
-    <p>已按设备能力匹配旧版组件。预览只显示数据，操作不会发送到设备。</p>
-    <div class="canvas">
-      @for (entry of entries; track entry.widget.key) {
-        @let w = entry.widget;
-        <app-original-tile [widget]="w" [value]="values.get(w.key)" [interactive]="false"
-          [class.plain]="w.type === 'tex'"
-          [style.gridColumn]="(w.x + 1) + ' / span ' + w.cols"
-          [style.gridRow]="(w.y + 1) + ' / span ' + w.rows" />
-      }
-    </div>
+    <p>预览只显示数据，操作不会发送到设备。</p>
     @if (creditScope; as scope) {
       <div class="prompt">
         <label for="original-ai-prompt">想怎么排版？</label>

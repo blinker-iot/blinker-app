@@ -1,8 +1,9 @@
 import type { DraftEntry } from './original-draft';
+import { checkedOriginalSkin, type OriginalSkin } from './imported-document';
 
 const bytes = new TextEncoder();
 const digits = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
-type LayoutData = string | number | false | LayoutData[] | { [name: string]: LayoutData };
+type LayoutData = string | number | boolean | LayoutData[] | { [name: string]: LayoutData };
 
 function invalid(reason = 'INVALID'): never {
   throw new Error('ORIGINAL_AI_EXPORT_' + reason);
@@ -31,7 +32,7 @@ function numeric(value: number): string {
 function encode(value: LayoutData): string {
   if (typeof value === 'string') return '´' + value.replace(/[\\´]/g, '\\$&') + '´';
   if (typeof value === 'number') return numeric(value);
-  if (value === false) return '«';
+  if (typeof value === 'boolean') return value ? '»' : '«';
   if (Array.isArray(value)) return '|' + value.map(encode).join('') + '÷';
   return '{' + Object.entries(value).map(([key, item]) => encode(key) + encode(item)).join('') + '}';
 }
@@ -49,8 +50,13 @@ function label(value: unknown, allowEmpty = false): string {
 }
 
 /** Copy a freshly generated layout, never a saved draft, device snapshot or live display. */
-export function originalAiExport(entries: readonly DraftEntry[]): string {
+export function originalAiExport(entries: readonly DraftEntry[], skin?: OriginalSkin): string {
   if (!Array.isArray(entries) || !entries.length || entries.length > 64) invalid();
+  const config = checkedOriginalSkin(skin === undefined ? {
+    headerColor: 'transparent', headerStyle: 'dark',
+    background: { img: 'assets/img/headerbg.jpg', isFull: false },
+  } : skin);
+  if (!config) invalid();
   const dashboard: LayoutData[] = [];
   const used = new Set<string>();
   const occupied = new Uint8Array(20);
@@ -106,7 +112,7 @@ export function originalAiExport(entries: readonly DraftEntry[]): string {
         dashboard.push({ ...item, ico: 'fal fa-chart-line', uni: label(get('uni'), true) });
         break;
       case 'tex':
-        if (lstyle !== 3) invalid();
+        if (lstyle !== 6 || cols !== 8 || rows !== 2) invalid();
         dashboard.push({ ...item, t1: t0, size: 14, align: 'left' });
         break;
       default: invalid();
@@ -114,10 +120,7 @@ export function originalAiExport(entries: readonly DraftEntry[]): string {
   }
   return encode({
     version: '2.0.0',
-    config: {
-      headerColor: 'transparent', headerStyle: 'dark',
-      background: { img: 'assets/img/headerbg.jpg', isFull: false },
-    },
+    config: { ...config },
     dashboard, actions: [], triggers: [],
   });
 }

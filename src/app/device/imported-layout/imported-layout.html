@@ -1,19 +1,48 @@
 <section class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
   [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
-  (keydown.escape)="menuOpen = false; infoOpen = false">
+  [class.is-editing]="editing" (keydown.escape)="menuOpen = false; infoOpen = false; finishBackground()">
   @if (devicePage) {
     @if (skin.background.img) {
       <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
         <img [src]="skin.background.img" alt="" />
       </div>
     }
-    <header class="original-header">
-      <ng-content select="[originalBack]" />
+    <header class="original-header" [class.edit-header]="editing" [attr.inert]="form || choosingSkin ? '' : null">
+      @if (editing) {
+        <div class="left-actions">
+          <button type="button" class="cancel-layout" aria-label="取消编辑" (click)="cancel()"><i class="fal fa-xmark"></i></button>
+          @if (!studio && !choosingSkin) {
+            <button type="button" class="toggle-keys" aria-label="显示组件键名" [attr.aria-pressed]="showKeys"
+              (click)="showKeys = !showKeys"><i [class]="showKeys ? 'original-icons icon-eye-open' : 'original-icons icon-eye-close'"></i></button>
+          }
+        </div>
+      } @else {
+        <ng-content select="[originalBack]" />
+      }
       <div class="original-title">
         <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
-        <ng-content select="[originalState]" />
+        @if (editing) {
+          <span class="mode-label">{{ studio ? '（预览）' : '（编辑）' }}</span>
+        } @else {
+          <ng-content select="[originalState]" />
+        }
       </div>
-      @if (!editing) {
+      @if (editing) {
+        <div class="right-actions">
+          @if (canGenerate && !studio) {
+            <button type="button" class="generate-layout" aria-label="按设备能力生成" (click)="openStudio()">
+              <i class="fal fa-wand-magic-sparkles"></i>
+            </button>
+          }
+          @if (!studio && !choosingSkin) {
+            <button type="button" class="edit-background" aria-label="背景设置" (click)="openBackground()">
+              <i class="original-icons icon-pic"></i>
+            </button>
+          }
+          <button type="button" class="save-layout" aria-label="保存布局" [disabled]="!!form || !!studio || !!choosingSkin"
+            (click)="save()"><i class="original-icons icon-lock"></i></button>
+        </div>
+      } @else {
         <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
           (click)="menuOpen = !menuOpen"><span></span></button>
       }
@@ -33,9 +62,9 @@
       <ng-content select="[originalInfo]" />
     </div>
   }
-  <div class="device-box" [class.board-edit]="editing || !original" [hidden]="devicePage && infoOpen">
+  <div #boardBox class="device-box" [hidden]="devicePage && infoOpen" [attr.inert]="form ? '' : null">
   @if (original) {
-    @if (editing || !devicePage) {
+    @if (!devicePage) {
     <div class="bar">
       @if (editing) {
         <button class="cancel-layout" (click)="cancel()">取消</button>
@@ -52,123 +81,38 @@
       }
     </div>
     }
-    @if (!studio && (editing || !cells.length) && canGenerate) {
-      <button type="button" class="generate-layout" (click)="openStudio()">
-        <i class="fa-light fa-wand-magic-sparkles" aria-hidden="true"></i> 按设备能力生成
-      </button>
-    }
-    @if (editing && !form && !studio) {
-      <p class="hint">拖动排列，轻点编辑。保存只影响本机，不会更改原设备。</p>
-    }
-    @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
-
     @if (studio; as request) {
       <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
-        [scopeKey]="request.scopeKey" [offerApply]="true"
+        [scopeKey]="request.scopeKey" [offerApply]="true" [skin]="skin" [offline]="devicePage && !connected"
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
-    } @else if (form; as w) {
-      <div class="properties">
-        <div class="bar">
-          <strong>{{ selected ? '编辑组件' : '添加组件' }}</strong>
-          <button class="back" aria-label="返回画布" (click)="closeForm()">返回</button>
-        </div>
-        <div class="fields">
-          <label class="full">组件背景
-            <select [ngModel]="background(w)" (ngModelChange)="w.bg=$event">
-              <option [ngValue]="0">白色</option><option [ngValue]="1">半透明</option>
-              <option [ngValue]="2">透明</option><option [ngValue]="3">圆形</option>
-            </select>
-          </label>
-          <label class="full">标题<input name="title" maxlength="128" [(ngModel)]="w['t0']" /></label>
-          <label class="full">数据键名<input name="key" maxlength="128" [(ngModel)]="w.key" autocomplete="off" /></label>
-          @if (endpoints.length) {
-            <label class="full">选择设备功能
-              <select [ngModel]="w.key" (ngModelChange)="w.key = $event">
-                @if (!field(w)) { <option [value]="w.key">保留原键名</option> }
-                @for (item of endpoints; track item.id) {
-                  @if (compatible(w, item)) { <option [value]="item.key">{{ item.key }}</option> }
-                }
-              </select>
-            </label>
-          }
-          @if (w.type === 'btn') {
-            <label class="full">按键模式
-              <select [(ngModel)]="w['mode']">
-                <option [ngValue]="0">点按</option><option [ngValue]="1">开关</option>
-                @if (+w['mode'] === 2) { <option [ngValue]="2">原自定义指令（仅显示）</option> }
-              </select>
-            </label>
-            <label class="full">开启时文字<input maxlength="128" [(ngModel)]="w['t1']" /></label>
-          }
-          @if (w.type === 'num') {
-            <label>单位<input maxlength="24" [(ngModel)]="w['uni']" /></label>
-          }
-          @if (w.type === 'tex') {
-            <label class="full">第二行文字<input maxlength="128" [(ngModel)]="w['t1']" /></label>
-            <label>字号<input type="number" min="8" max="72" [(ngModel)]="w['size']" /></label>
-            <label>对齐<select [(ngModel)]="w['align']"><option value="left">左</option><option value="center">中</option><option value="right">右</option></select></label>
-          }
-          @if (w.type === 'inp') {
-            <label class="full">输入方式
-              <select [ngModel]="w['inputMode'] || 'text'" (ngModelChange)="inputMode(w, $event)">
-                <option value="text">文字</option><option value="number">数字</option>
-              </select>
-            </label>
-          }
-          @if (w.type === 'ran' || w.type === 'num' || w['inputMode'] === 'number') {
-            <label>最小值<input type="number" [(ngModel)]="w['min']" /></label>
-            <label>最大值<input type="number" [(ngModel)]="w['max']" /></label>
-          }
-          @if (w.type === 'ran' || w['inputMode'] === 'number') { <label>步长<input type="number" min="0" [(ngModel)]="w['step']" /></label> }
-          <label>颜色<input type="color" [ngModel]="w['clr'] || '#389bee'" (ngModelChange)="w['clr']=$event" /></label>
-          @if (availableStyles(w).length > 1) {
-            <label>样式<select [ngModel]="w.lstyle" (ngModelChange)="setStyle(w, $event)">
-              @for (style of availableStyles(w); track $index) { <option [ngValue]="$index">样式 {{ $index + 1 }} · {{ style.cols }}×{{ style.rows }}</option> }
-            </select></label>
-          }
-          <label>左侧空列<input type="number" min="0" max="7" [(ngModel)]="w.x" /></label>
-          <label>上方空行<input type="number" min="0" max="199" [(ngModel)]="w.y" /></label>
-          <label>宽度（列）<input type="number" min="1" max="8" [(ngModel)]="w.cols" /></label>
-          <label>高度（行）<input type="number" min="1" max="200" [(ngModel)]="w.rows" /></label>
-          @if (w.type === 'btn' || w.type === 'num' || w.type === 'tex') {
-            <label class="full">图标<input [(ngModel)]="w['ico']" maxlength="80" placeholder="fal fa-power-off" /></label>
-          }
-        </div>
-        @if (status) { <p class="hint" role="alert">{{ status }}</p> }
-        <div class="bar">
-          @if (selected) { <button class="delete" (click)="remove()">移除组件</button> }
-          <button class="apply-widget primary" (click)="apply()">应用</button>
-        </div>
-      </div>
     } @else {
       @if (cells.length) {
-        <gridster [options]="gridOptions" [class.editing]="editing" [class.offline]="devicePage && !connected && !editing">
-          @for (item of cells; track item) {
-            @let w = item.widget;
-            @let target = field(w);
-            <gridster-item [item]="item.grid" [attr.data-key]="w.key"
-              [class.spacer]="!editing && isSpacer(w)"
-              [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
-              <app-original-tile [widget]="w" [value]="target?.readable ? target?.value : undefined"
-                [interactive]="enabled(w, target)" (command)="emit(item, $event)" />
-              @if (editing) {
-                <button type="button" class="original-handle" [attr.aria-label]="'编辑 ' + (w['t0'] || w.key || w.type)"
-                  (pointerdown)="beginPress($event)" (click)="select(item, $event)"></button>
-              } @else if (pending.has(w.key) && target) {
-                <span class="pending">发送中</span>
-              }
-            </gridster-item>
-          }
-        </gridster>
-      } @else { <p class="hint">这里还没有组件。</p> }
-      @if (editing) {
-        <nav aria-label="添加旧版组件">
-          @for (item of palette; track item.type) {
-            <button (click)="add(item.type)"><i [class]="item.icon" aria-hidden="true"></i>{{ item.name }}</button>
-          }
-        </nav>
-        <button class="restore" (click)="restore()">{{ allowBlank ? '清空画布' : '恢复导入时布局' }}</button>
+        <app-original-board [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+          [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
+          [enabled]="canControl" (command)="emit($event.item, $event.value)"
+          (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
       } @else {
+        <p class="hint">这里还没有组件。</p>
+        @if (!editing && canGenerate) {
+          <button class="generate-layout empty-generate" type="button" (click)="openStudio()">
+            <i class="fal fa-wand-magic-sparkles"></i> 按设备能力生成
+          </button>
+        }
+      }
+      @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
+      @if (editing && !form && !choosingSkin) {
+        <nav appHorizontalDragScroll aria-label="添加旧版组件">
+          @for (item of palette; track item.type) {
+            <button type="button" (click)="add(item.type)">
+              <span class="block"><i [class]="item.icon" aria-hidden="true"></i></span>{{ item.name }}
+            </button>
+          }
+          <button type="button" class="restore" (click)="restore()">
+            <span class="block"><i class="original-icons icon-trash" aria-hidden="true"></i></span>
+            {{ allowBlank ? '清空画布' : '恢复原版' }}
+          </button>
+        </nav>
+      } @else if (!editing) {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
         @if (devicePage) {
           <ng-content select="[originalFooter]" />
@@ -183,4 +127,16 @@
     @if (devicePage) { <button type="button" (click)="infoOpen = true">查看设备资料</button> }
   }
   </div>
+  @if (form; as w) {
+    <div class="properties" role="dialog" aria-label="组件编辑" aria-modal="true">
+      @let endpoint = field(w);
+      <app-original-widget-editor [boardBox]="boardBox" [widget]="w" [endpoints]="editorEndpoints" [editing]="!!selected"
+        [value]="endpoint?.readable ? endpoint?.value : undefined" [error]="status"
+        (confirmed)="apply()" (cancelled)="closeForm()" (removed)="remove()" />
+    </div>
+  }
+  @if (choosingSkin; as initialSkin) {
+    <app-original-background-picker [skin]="initialSkin" (preview)="skin = $event"
+      (confirmed)="finishBackground($event)" (cancelled)="finishBackground()" />
+  }
 </section>

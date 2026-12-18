@@ -1,41 +1,32 @@
 import { Component, EventEmitter, Input, OnChanges, Output, SimpleChanges, inject } from '@angular/core';
-import { FormsModule } from '@angular/forms';
-import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
+import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
+import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
+import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
+import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
-import { configList, styleList, widgetList } from '../layouter2/widgets/config';
-import { originalBackground, originalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
+import { configList, widgetList } from '../layouter2/widgets/config';
+import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
-import { entriesOf, originalDraftKey, restoreOriginalDraft, storeOriginalDraft, type DraftEntry } from './original-draft';
-import { OriginalTileComponent } from './original-tile';
+import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
-type Cell = DraftEntry & { grid: GridsterItemConfig };
 type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
-const positions = ({ x, y, cols, rows }: GridsterItemConfig) => ({ x, y, cols, rows });
-function cell(entry: DraftEntry): Cell {
-  // Gridster options and callbacks must never come from imported data.
-  const layerIndex = entry.widget['layerIndex'] === 2 ? 2 : entry.widget['layerIndex'] === 0 ? 0 : 1;
-  return { ...entry, grid: { ...positions(entry.widget), layerIndex } };
-}
-function options(edit: boolean): GridsterConfig {
-  return {
-    gridType: GridType.ScrollVertical, setGridSize: true, mobileBreakpoint: 0,
-    minCols: 8, maxCols: 8, minRows: edit ? 8 : 1, maxRows: 200,
-    maxItemCols: 8, maxItemRows: 200, maxItemArea: 1600, margin: 5, outerMargin: false,
-    displayGrid: edit ? DisplayGrid.Always : DisplayGrid.None,
-    allowMultiLayer: true, defaultLayerIndex: 1, maxLayerIndex: 2, baseLayerIndex: 2,
-    draggable: { enabled: edit, ignoreContent: true, dragHandleClass: 'original-handle' },
-    resizable: { enabled: false }, pushItems: edit, swap: edit, swapWhileDragging: edit,
-    scrollToNewItems: false, disableScrollHorizontal: true,
-  };
-}
+
+// The original Blinker listbar uses iconfont for its first-party symbols.
+const symbols: Record<string, string> = {
+  tex: 'text', btn: 'button', num: 'number', ran: 'slider', col: 'color',
+  tim: 'timer', deb: 'debug', cha: 'chart', map: 'map',
+};
+const tools = widgetList.filter(w => !['wea', 'air'].includes(w.type));
+tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '定时', icon: '' });
 
 @Component({
   standalone: true,
   selector: 'app-imported-layout',
-  imports: [FormsModule, Gridster, GridsterItem, OriginalTileComponent, OriginalAiStudioComponent],
+  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent],
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
@@ -45,7 +36,11 @@ export class ImportedLayoutComponent implements OnChanges {
   @Input() devicePage = false;
   @Input() connected = false;
   skin = originalSkin();
-  readonly background = originalBackground;
+  private savedSkin = originalSkin();
+  choosingSkin?: OriginalSkin;
+  showKeys = false;
+  editorEndpoints: readonly DeviceUiEndpoint[] = [];
+  readonly canControl = (widget: OriginalWidget, field?: DeviceUiEndpoint) => this.enabled(widget, field);
   menuOpen = false;
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
@@ -61,13 +56,11 @@ export class ImportedLayoutComponent implements OnChanges {
   @Output() readonly control = new EventEmitter<ImportedCommand>();
   @Output() readonly editingChange = new EventEmitter<boolean>();
 
-  readonly palette = widgetList.filter(w => ['tex','btn','num','ran','col','inp'].includes(w.type));
-  availableStyles(w: OriginalWidget): { cols: number; rows: number }[] {
-    if (w.type === 'tex') return [[2,1],[4,1],[2,2],[4,2],[2,2],[8,1],[8,2]].map(([cols, rows]) => ({ cols, rows }));
-    if (w.type === 'deb' || w.type === 'cha') return [{ cols: 8, rows: 3 }, { cols: 8, rows: 4 }];
-    if (w.type === 'tim') return [{ cols: 2, rows: 2 }, { cols: 1, rows: 1 }];
-    return Object.prototype.hasOwnProperty.call(styleList, w.type) ? styleList[w.type] : [];
-  }
+  readonly palette = tools.map(w => ({
+    ...w, icon: symbols[w.type] ? 'original-icons icon-' + symbols[w.type] : w.icon,
+  }));
+
+  availableStyles(w: OriginalWidget) { return originalStyles(w.type); }
 
   setStyle(w: OriginalWidget, index: number): void {
     const size = this.availableStyles(w)[index];
@@ -80,7 +73,6 @@ export class ImportedLayoutComponent implements OnChanges {
   }
   original?: OriginalDocument;
   cells: Cell[] = [];
-  gridOptions = options(false);
   editing = false;
   customized = false;
   selected?: Cell;
@@ -104,20 +96,25 @@ export class ImportedLayoutComponent implements OnChanges {
       if (this.allowBlank && this.devicePage && this.record.logicalDeviceId && !hasLegacyLayout(this.record)) {
         this.original = { dashboard: [], config: {} };
       }
-      this.skin = originalSkin(this.original);
+      this.savedSkin = originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
         try {
           const raw = localStorage.getItem(this.storageKey);
           if (raw) {
             const local = restoreOriginalDraft(raw, this.original);
-            if (local) { this.saved = local; this.customized = true; }
+            if (local) {
+              this.saved = local;
+              this.savedSkin = restoreOriginalSkin(raw, this.original) ?? this.savedSkin;
+              this.customized = true;
+            }
             else this.status = '原布局有变化，已显示新同步的版本。';
           }
         } catch { this.status = '本机存储暂不可用，已显示原布局。'; }
       }
       this.resetBoard(false);
     }
+    if (changes['hiddenKeys'] || changes['endpoints']) this.editorEndpoints = this.visibleEndpoints();
     if (this.editing && (!this.editable || this.record.previewOnly)) this.cancel();
     if (this.generatedScope && this.generatedScope !== this.currentScope()) {
       this.cancel();
@@ -132,7 +129,9 @@ export class ImportedLayoutComponent implements OnChanges {
     this.studio = this.generatedScope = undefined;
     this.selected = this.form = undefined;
     this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
-    this.gridOptions = options(editing);
+    this.choosingSkin = undefined;
+    this.skin = this.savedSkin;
+    this.showKeys = false;
     this.editing = editing;
   }
 
@@ -150,6 +149,16 @@ export class ImportedLayoutComponent implements OnChanges {
     this.editingChange.emit(false);
   }
 
+  openBackground(): void {
+    if (this.editing && !this.studio && !this.form) this.choosingSkin = this.skin;
+  }
+
+  finishBackground(next?: OriginalSkin): void {
+    if (!this.choosingSkin) return;
+    this.skin = next ?? this.choosingSkin;
+    this.choosingSkin = undefined;
+  }
+
   private draftKey(): string | undefined {
     const key = originalDraftKey(this.record, this.data.auth);
     // A missing original has no dashboard identity. Keep this board separate
@@ -164,7 +173,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   get canGenerate(): boolean {
-    return this.generationActive && this.hasGenerationAccess() && !this.form
+    return this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
       && this.endpoints.some(field => !this.hiddenKeys.includes(field.key));
   }
 
@@ -214,16 +223,17 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   save(): void {
-    if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.record.previewOnly) return;
+    if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
     if (!this.sameOwner()) { this.status = '账号尚未就绪，请重新打开旧界面。'; return; }
     if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
-      storeOriginalDraft(this.storageKey!, this.original, entries);
+      storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);
     } catch {
       this.status = '未能保存到本机，请检查可用空间后重试。';
       return;
     }
+    this.savedSkin = this.skin;
     this.saved = entries;
     this.customized = true;
     this.cancel();
@@ -233,6 +243,7 @@ export class ImportedLayoutComponent implements OnChanges {
   restore(): void {
     if (!this.editable || !this.editing || !this.original || this.studio) return;
     this.generatedScope = undefined;
+    this.skin = originalSkin(this.original);
     this.cells = entriesOf(this.original).map(cell);
     this.form = this.selected = undefined;
     this.status = '已载入原布局，保存后生效。';
@@ -240,17 +251,6 @@ export class ImportedLayoutComponent implements OnChanges {
 
   field(w: OriginalWidget): DeviceUiEndpoint | undefined {
     return this.hiddenKeys.includes(w.key) ? undefined : originalField(w, this.endpoints);
-  }
-
-  // Old panels sometimes include an empty button as a spacer. Preserve its
-  // grid coordinates so it remains recoverable when editing the layout.
-  isSpacer(w: OriginalWidget): boolean {
-    return w.type === 'btn' && !w.key && !w['t0'] && !w['t1'] && !w['tex'] && !w['text']
-      && !w['ico'] && !w['icon'] && !w.lstyle && !Number(w['mode'] ?? 0) && w.bg == null;
-  }
-
-  compatible(widget: OriginalWidget, field: DeviceUiEndpoint): boolean {
-    return !this.hiddenKeys.includes(field.key) && !!originalField({ ...widget, key: field.key }, [field]);
   }
 
   hasUnlinked(): boolean {
@@ -285,7 +285,7 @@ export class ImportedLayoutComponent implements OnChanges {
   select(item: Cell, event?: MouseEvent): void {
     const start = this.press;
     this.press = undefined;
-    if (!this.editing || (event?.detail && start &&
+    if (!this.editing || this.form || this.studio || this.choosingSkin || (event?.detail && start &&
       Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6)) return;
     this.selected = item;
     this.form = { ...item.widget, ...positions(item.grid) };
@@ -293,13 +293,18 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   add(type: string): void {
-    if (!this.editing || !this.palette.some(w => w.type === type)) return;
+    if (!this.editing || this.form || this.studio || this.choosingSkin || !this.palette.some(w => w.type === type)) return;
     if (this.cells.length >= 200) { this.status = '已达到旧布局的组件数量上限。'; return; }
-    const defaults = configList[type];
+    const defaults = type === 'tim' ? { type } : configList[type];
     const { cols, rows } = this.availableStyles(defaults)[0];
     let id = 1;
     while (this.cells.some(c => c.widget.key === type + '-' + id)) id++;
-    const form = { ...defaults, cols, rows, lstyle: 0, x: 0, y: 0, key: type + '-' + id };
+    const reserved: Record<string, string> = { deb: 'debug', vid: 'video', tim: 'timing' };
+    if (reserved[type] && this.cells.some(c => c.widget.type === type)) {
+      this.status = '画布上已有该组件，轻点它即可编辑。'; return;
+    }
+    const form = { ...defaults, ...(type === 'tex' ? { t0: '文本1', t1: '文本2', size: 14, ico: 'fal fa-font' } : {}),
+      bg: 0, cols, rows, lstyle: 0, x: 0, y: 0, key: reserved[type] ?? type + '-' + id };
     for (let y = 0; y + rows <= 200; y++) {
       for (let x = 0; x + cols <= 8; x++) {
         if (!this.free({ ...form, x, y })) continue;
@@ -317,15 +322,6 @@ export class ImportedLayoutComponent implements OnChanges {
     this.status = '';
   }
 
-  inputMode(w: OriginalWidget, mode: string): void {
-    w['inputMode'] = mode;
-    if (mode === 'number') {
-      w['min'] ??= 0;
-      w['max'] ??= 100;
-      w['step'] ??= 1;
-    }
-  }
-
   private free(w: OriginalWidget, skip?: Cell): boolean {
     return this.cells.every(item => {
       const p = item.grid;
@@ -337,12 +333,17 @@ export class ImportedLayoutComponent implements OnChanges {
   apply(): void {
     if (!this.form || !this.editing) return;
     const w = this.form;
+    // A numeric input emits null when cleared. Persist the same defaults
+    // the preview shows so an older value cannot reappear on the next open.
+    for (const [key, fallback] of Object.entries({ size: 14, min: 0, max: 100, step: 1 })) {
+      if (w[key] === null) w[key] = fallback;
+    }
     if (![w.x, w.y, w.cols, w.rows].every(Number.isInteger)
         || w.x < 0 || w.y < 0 || w.cols < 1 || w.rows < 1 || w.x + w.cols > 8 || w.y + w.rows > 200) {
       this.status = '请将组件放在 8 列、200 行的画布内。'; return;
     }
     const old = this.selected?.grid;
-    if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows)
+    if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows || old.layerIndex !== (w['layerIndex'] ?? 1))
         && !this.free(w, this.selected)) { this.status = '这里已有组件，请调整位置或大小。'; return; }
     if ((w.type === 'ran' || w['inputMode'] === 'number')
       && (!(Number(w['min'] ?? 0) < Number(w['max'] ?? 100)) || !(Number(w['step'] ?? 1) > 0))) {

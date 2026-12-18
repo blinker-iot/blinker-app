@@ -1,0 +1,20 @@
+<button class="backdrop" type="button" aria-label="取消背景选择" (click)="cancel()"></button>
+<section class="popup" role="dialog" aria-modal="true" aria-label="编辑背景" (keydown.escape)="cancel()">
+  <div class="actions"><button type="button" (click)="cancel()">取消</button><strong>编辑背景</strong><button type="button" (click)="confirm()">确定</button></div>
+  <div class="scroll"><div class="item-box">
+    @for (item of options; track item.img) {
+      <button type="button" class="item" [class.selected]="draft.background.img === item.img" [attr.aria-pressed]="draft.background.img === item.img" [attr.aria-label]="item.label" (click)="select(item.img)">
+        <img [src]="item.thumbnail" alt="" /><span class="check" aria-hidden="true">✓</span>
+        <span class="label">{{ item.label }}</span>
+      </button>
+    }
+  </div></div>
+  <fieldset [disabled]="!draft.background.img"><legend>背景位置</legend><div class="select-box">
+    <button type="button" [class.active]="draft.background.isFull" [attr.aria-pressed]="draft.background.isFull" (click)="position(true)">全屏</button>
+    <button type="button" [class.active]="!draft.background.isFull" [attr.aria-pressed]="!draft.background.isFull" (click)="position(false)">顶部</button>
+  </div></fieldset>
+  <fieldset [disabled]="!draft.background.img"><legend>顶部风格</legend><div class="select-box">
+    <button type="button" [class.active]="draft.headerStyle === 'dark'" [attr.aria-pressed]="draft.headerStyle === 'dark'" (click)="style('dark')">Dark</button>
+    <button type="button" [class.active]="draft.headerStyle === 'light'" [attr.aria-pressed]="draft.headerStyle === 'light'" (click)="style('light')">Light</button>
+  </div></fieldset>
+</section>

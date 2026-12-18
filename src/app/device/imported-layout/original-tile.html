@@ -1,12 +1,12 @@
 @for (target of [binding]; track target) {
-  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label">
+  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key">
     @switch (type) {
       @case ('tex') {
         <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor"
           [style.--caption-size]="display.size + 'px'" [style.--caption-units]="captionUnits"
           [style.--caption-cols]="captionCols">
-          @if (showTextIcon || display.lstyle === 4) {
-            <i [class]="showTextIcon ? display.ico : 'fal fa-font'" aria-hidden="true"></i>
+          @if (showTextIcon) {
+            <i [class]="display.ico" aria-hidden="true"></i>
           }
           @if (display.lstyle !== 4) {
             <div class="contentbox">
@@ -19,8 +19,15 @@
         </div>
       }
       @case ('num') {
-        <widget-number [widget]="display" [device]="displayDevice" [isDemo]="true" />
-        @if (display.lstyle >= 4) { <strong class="gauge-value">{{ display.val }}</strong> }
+        @if (gaugeArc) {
+          <svg class="gauge" aria-hidden="true" [attr.viewBox]="display.lstyle < 4 ? '0 0 100 50' : '0 0 100 100'">
+            <path class="dial" [attr.d]="gaugeArc" />
+            <path class="amount" [attr.d]="gaugeArc" [attr.stroke]="display.clr" pathLength="100"
+              [attr.stroke-dasharray]="gaugePercent + ' 100'" />
+          </svg>
+        }
+        <widget-number #number [widget]="display" [device]="displayDevice" [isDemo]="true" />
+        @if (display.lstyle >= 4) { <strong class="gauge-value">{{ number.value }}</strong> }
       }
       @case ('btn') {
         <widget-button class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true" />
@@ -67,15 +74,23 @@
       }
       @case ('col') {
         <div widget class="color-box">
-          <img src="img/layouter/colorpicker.png" alt="" />
-          <div class="content"><span class="sample" [style.background-color]="color"></span>{{ label }}</div>
+          <img [class.full]="display.lstyle === 2 || display.lstyle === 3" src="img/layouter/colorpicker.png" alt="" />
+          @if (display.lstyle === 0 || display.lstyle === 1) {
+            <div class="brightness" aria-hidden="true">
+              <i class="fal fa-minus"></i>
+              <div class="track" [style.--rgb]="color"><span [style.left.%]="100 * brightness / 255"></span></div>
+              <i class="fal fa-plus"></i>
+            </div>
+            <div class="content">{{ label }}</div>
+          }
           <input #picker type="color" class="face" [value]="color" [disabled]="!enabled"
             [attr.aria-label]="label" (change)="chooseColor(picker.value)" />
         </div>
       }
       @case ('deb') {
         <div class="monitor">
-          <div class="header">Monitor <span>只读</span></div>
+          <div class="header"><span>Monitor</span><i class="fal fa-sync" aria-hidden="true"></i>
+            <i class="fal fa-trash-alt" aria-hidden="true"></i></div>
           <div class="display">{{ monitor || '暂无调试数据' }}</div>
         </div>
       }
@@ -83,8 +98,9 @@
         <div class="history">
           <div class="series">
             @for (item of series; track $index) {
-              <span [style.border-color]="item.color">{{ item.label }}</span>
+              <span [class.selected]="$first" [style.--series-color]="item.color">{{ item.label }}</span>
             }
+            <span class="period">最近1小时<i aria-hidden="true" class="fal fa-angle-down"></i></span>
           </div>
           <small>暂无历史记录</small>
         </div>
@@ -92,15 +108,14 @@
       @case ('joy') {
         <div class="joystick-box" aria-hidden="true">
           <div class="joyout">
-            <span class="direction direction-up"></span><span class="direction direction-right"></span>
-            <span class="direction direction-down"></span><span class="direction direction-left"></span>
+            <img src="img/layouter/joyout.png" alt="" />
           </div>
           <div class="stick"></div>
         </div>
       }
       @case ('tim') {
         <div class="timer">
-          <i class="fal fa-alarm-clock" aria-hidden="true"></i>
+          <i class="fal fa-alarm-clock" [class.has-task]="on" aria-hidden="true"></i>
           @if (display.lstyle === 1) { <span>{{ timerLabel }}</span> }
         </div>
       }
@@ -115,11 +130,15 @@
         </div>
       }
       @default {
-        <div class="placeholder">
-          <i [class]="placeholderIcon" aria-hidden="true"></i>
-          <strong>{{ label }}</strong>
-          <small>{{ placeholder }} · 暂不支持预览</small>
-        </div>
+        @if (image) {
+          <img class="bundled-image" [src]="image" [alt]="label" />
+        } @else {
+          <div class="placeholder">
+            <i [class]="placeholderIcon" aria-hidden="true"></i>
+            <strong>{{ label }}</strong>
+            <small>{{ placeholder }} · 暂不支持预览</small>
+          </div>
+        }
       }
     }
   </fieldset>

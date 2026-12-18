@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
-import { readOriginalDocument } from './imported-document';
+import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { originalAiExport } from './original-ai-export';
 import { decodeOriginalZipson } from './original-zipson';
@@ -43,6 +43,30 @@ describe('copy a new AI dashboard into the original Blinker editor', () => {
     expect(readOriginalDocument({ format: 'layouter', data })).toEqual(expected);
     expect(data).toContain('¥-0,123456789');
     expect(data).toContain('¥0,000000125');
+  });
+
+  it('copies the exact preview background and two-row text layout without private config', () => {
+    const entries = generate();
+    const skin: OriginalSkin = {
+      headerColor: 'transparent', headerStyle: 'dark',
+      background: { img: 'assets/img/bg/f2.jpg', isFull: true },
+    };
+    for (const choice of [originalSkin(), skin, { ...skin, headerStyle: 'light' } as const]) {
+      const input = { ...choice, extra: 'private', background: { ...choice.background, token: 'private' } };
+      const encoded = originalAiExport(entries, input);
+      expect(encoded).not.toContain('private');
+      const restored = readOriginalDocument({ format: 'layouter', data: encoded })!;
+      expect(restored.config).toEqual(choice);
+      expect(restored.dashboard.find(w => w.type === 'tex')).toMatchObject({
+        cols: 8, rows: 2, lstyle: 6, bg: 2,
+      });
+    }
+    for (const img of ['https://private.invalid/img', 'assets/img/bg/../1.jpg', 'assets/img/bg/1.jpg?token=secret']) {
+      expect(() => originalAiExport(entries, { ...skin, background: { img, isFull: true } }))
+        .toThrow('ORIGINAL_AI_EXPORT_INVALID');
+    }
+    const unsafe = Object.defineProperty({}, 'background', { get: () => { throw Error('live read'); } });
+    expect(() => originalAiExport(entries, unsafe as OriginalSkin)).toThrow('ORIGINAL_AI_EXPORT_INVALID');
   });
 
   it('projects only generated controls and never evaluates extra live or identity fields', () => {

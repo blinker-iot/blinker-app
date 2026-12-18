@@ -29,17 +29,40 @@ export interface OriginalSkin {
 // Only its bundled images are displayable here, including on offline replay.
 const bundledBackground = /^assets\/img\/(?:headerbg|bg\/f?[1-5])\.jpg$/;
 
-export function originalSkin(document?: OriginalDocument): OriginalSkin {
-  const config = document?.config;
-  const background = config?.['background'];
-  const path = background?.img;
-  const img = typeof path === 'string' && bundledBackground.test(path) ? path : '';
+export function isOriginalImagePath(value: unknown): value is string {
+  return typeof value === 'string' && bundledBackground.test(value);
+}
+
+function dataField(source: unknown, name: string): unknown {
+  return record(source) ? Object.getOwnPropertyDescriptor(source, name)?.value : undefined;
+}
+
+function skinFrom(config: unknown): OriginalSkin {
+  const background = dataField(config, 'background');
+  const path = dataField(background, 'img');
+  const img = isOriginalImagePath(path) ? path : '';
   return {
     headerColor: 'transparent',
     // In the old app "dark" described the background, so it used white text.
-    headerStyle: img && config?.['headerStyle'] !== 'light' ? 'dark' : 'light',
-    background: { img, isFull: !!img && background.isFull === true },
+    headerStyle: img && dataField(config, 'headerStyle') !== 'light' ? 'dark' : 'light',
+    background: { img, isFull: !!img && dataField(background, 'isFull') === true },
   };
+}
+
+export function originalSkin(document?: OriginalDocument): OriginalSkin {
+  return skinFrom(dataField(document, 'config'));
+}
+
+// Legacy imports tolerate missing settings. A new edit or a copied preview
+// must instead reproduce the chosen appearance exactly and contain no extras.
+export function checkedOriginalSkin(source: unknown): OriginalSkin | undefined {
+  const skin = skinFrom(source);
+  const background = dataField(source, 'background');
+  if (dataField(source, 'headerColor') !== skin.headerColor ||
+    dataField(source, 'headerStyle') !== skin.headerStyle ||
+    dataField(background, 'img') !== skin.background.img ||
+    dataField(background, 'isFull') !== skin.background.isFull) return undefined;
+  return skin;
 }
 
 type Fields = Record<string, unknown>;

@@ -103,7 +103,7 @@ const data = { auth: { uuid: 'fixture-owner', accessToken: 'fixture' }, sessionE
 const attempts = [];
 const fixture = window.layoutFixture = {
   record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts, full: signal(false),
-  create: signal(false),
+  create: signal(false), proposal: false, generations: 0,
   signedIn() {
     data.isAuthCommitted = true;
     data.user = { id: data.auth.uuid, subscriptionPlan: { status: 'active', name: 'pro' } };
@@ -130,7 +130,11 @@ class Fixture {
   getAuthorizationCode() { attempts.push('unexpected navigation'); }
 }
 bootstrapApplication(Fixture, { providers: [
-  { provide: InterfaceGenerationService, useValue: { generate: () => attempts.push('unexpected model request') } },
+  { provide: InterfaceGenerationService, useValue: { generate: async (prompt, source) => {
+    if (!fixture.proposal) throw Error('unexpected model request ' + attempts.push('unrequested'));
+    fixture.generations++;
+    return { tiles: [...source].reverse().map((t,i) => ({...t, title: i === 0 ? '留言' : t.title})) };
+  } } },
   { provide: HttpClient, useValue: { get: () => of({ status: 200, data: {
     available_micros: 5000000, balance_micros: 5000000, reserved_micros: 0,
   } }) } },
@@ -179,9 +183,13 @@ try {
     if (request.url() === origin + 'fontawesome6/css/all.min.css') {
       return route.fulfill({ contentType: 'text/css', path: resolve(icons, 'css/all.min.css') });
     }
-    if (request.url() === origin + 'assets/img/bg/4.jpg') {
-      return route.fulfill({ contentType: 'image/jpeg', path: resolve(root, 'public/assets/img/bg/4.jpg') });
-    }
+  if (request.url() === origin + 'assets/ownfonts/original-layouter.woff2') {
+    return route.fulfill({ contentType: 'font/woff2', path: resolve(root, 'public/assets/ownfonts/original-layouter.woff2') });
+  }
+  const localPath = request.url().slice(origin.length);
+  if (request.url().startsWith(origin) && /^assets\/img\/(?:headerbg|bg\/(?:thumbnail\/)?(?:f?[0-5]|99))\.jpg$/.test(localPath)) {
+    return route.fulfill({ contentType: 'image/jpeg', path: resolve(root, 'public', localPath) });
+  }
     if (fontPaths.has(request.url())) {
       return route.fulfill({ contentType: 'font/woff2', path: fontPaths.get(request.url()) });
     }
@@ -202,13 +210,14 @@ try {
   const tile = key => layout.locator('gridster-item[data-key="' + key + '"]');
   const text = tile('tex-272').locator('widget-text .title');
   const openEditor = () => layout.locator('.edit-layout').click();
-  const title = layout.locator('input[name="title"]');
+  const title = layout.locator('input[name="title"]').first();
   const savedTitle = '客厅设备';
   async function capture(state) {
     if (!evidence) return;
     await page.mouse.move(1, 1);
     await page.evaluate(async () => { await document.fonts.ready; });
     await page.screenshot({ path: resolve(evidence, 'app30-original-' + state + '.png'), animations: 'disabled' });
+    await page.screenshot({ path: resolve(evidence, 'compact-' + state + '.png'), animations: 'disabled', scale: 'css' });
   }
   async function quiet() {
     assert.deepEqual(await page.evaluate(() => window.layoutFixture.attempts), [], 'display must never issue a command');
@@ -263,7 +272,9 @@ try {
   assert.equal(await text.innerText(), 'blinker入门示例');
   assert.equal(await layout.locator('widget-button').count(), 2);
   assert.equal(await tile('num-abc').locator('widget-number .value').innerText(), '—');
-  assert.match(await tile('debug').locator('.monitor .header').innerText(), /只读/);
+  assert.equal(await tile('debug').locator('.monitor .header').innerText(), 'Monitor');
+  assert.equal(await tile('debug').locator('fieldset:disabled').count(), 1);
+  assert.equal(await tile('debug').locator('.monitor button, .monitor input').count(), 0);
   assert.equal((await tile('debug').locator('.monitor .display').innerText()).trim(), '暂无调试数据');
   await atSize(320, 620, false);
   await capture('view');
@@ -296,7 +307,10 @@ try {
   await atSize(320, 620, true);
   await capture('edit');
   await handle.click();
+  await layout.locator('.properties .apply-widget').waitFor().catch(err => { console.log(failures);throw err; });
+  await capture('text-settings');
   assert.equal(await title.inputValue(), 'blinker入门示例');
+  await layout.locator('details summary').click();
   assert.equal(await layout.getByLabel('左侧空列').inputValue(), '4');
   assert.equal(await layout.locator('input[name="key"]').inputValue(), 'tex-272');
   await title.fill(savedTitle);
@@ -455,7 +469,90 @@ try {
   }
   await layout.locator('.more').click();
   await openEditor();
+  const wholeBoard = async () => {
+    await page.evaluate(() => document.querySelector('fixture-root').scrollTop = 0);
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForFunction(() => [...document.querySelectorAll('app-original-board gridster-item')]
+      .every(el => el.clientWidth > 0 && !el.getAnimations().length));
+    const board = layout.locator('app-original-board');
+    await board.evaluate(async host => {
+      await Promise.all([...document.images].map(image => image.decode().catch(() => {})));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      await Promise.allSettled(host.getAnimations({ subtree: true }).filter(a => a.effect.getTiming().iterations !== Infinity).map(a => a.finished));
+    });
+    const frame = await board.boundingBox();
+    const cells = await board.locator('gridster-item').evaluateAll(items => items.map(item => {
+      const {x, y, width, height} = item.getBoundingClientRect();
+      return [item.dataset.key, x, y, width, height, getComputedStyle(item).backgroundColor];
+    }));
+    const clip = { ...frame, height: Math.min(frame.height, page.viewportSize().height - frame.y - 90) };
+    return { cells, pixels: await page.screenshot({ clip, animations: 'disabled', scale: 'css' }) };
+  };
+  const compareBoard = async (expected, name) => {
+    const next = await wholeBoard();
+    assert.deepEqual(next.cells, expected.cells, name + ' coordinates');
+    const diff = await page.evaluate(async images => {
+      const pixels = await Promise.all(images.map(async image => {
+        const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(image), c => c.charCodeAt(0))], {type:'image/png'}));
+        const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+        const c = canvas.getContext('2d');
+        c.drawImage(bitmap, 0, 0);
+        return c.getImageData(0, 0, bitmap.width, bitmap.height);
+      }));
+      const [a,b] = pixels;
+      let count = 0, max = 0, x0=a.width, y0=a.height, x1=0, y1=0;
+      if (a.width !== b.width || a.height !== b.height) throw Error('viewport changed');
+      for (let i=0;i<a.data.length;i+=4) {
+        const delta=Math.max(...[0,1,2,3].map(k=>Math.abs(a.data[i+k]-b.data[i+k])));
+        if (delta === 0) continue;
+        const x=i/4%a.width, y=Math.floor(i/4/a.width);
+        count++; max=Math.max(max,delta);
+        x0=Math.min(x0,x);x1=Math.max(x1,x);y0=Math.min(y0,y);y1=Math.max(y1,y);
+      }
+      return {count,max,x0,y0,x1,y1};
+    }, [expected.pixels.toString('base64'), next.pixels.toString('base64')]);
+    console.log('pixels', name, JSON.stringify(diff));
+    // CSS-size captures average the three physical pixels per axis. Allow
+    // single-channel rounding at isolated edges of the background only.
+    if (name === 'key overlay off') assert.ok(diff.count <= 10 && diff.max <= 1, name);
+    else assert.equal(diff.count, 0, name + ' should render the same component pixels');
+    console.log('same board', name, next.cells.length);
+  };
+  const greenhouseEdit = await wholeBoard();
+  await capture('greenhouse-edit');
+  await layout.locator('.toggle-keys').click();
+  await layout.locator('.original-handle .key').first().waitFor();
+  await layout.locator('.toggle-keys').click();
+  await layout.locator('.original-handle .key').first().waitFor({ state: 'detached' });
+  await compareBoard(greenhouseEdit, 'key overlay off');
+  await layout.locator('.edit-background').click();
+  const picker = layout.locator('app-original-background-picker');
+  await picker.getByLabel('全屏背景 2', {exact:true}).click();
+  assert.equal(await layout.locator('.device-bg img').getAttribute('src'), 'assets/img/bg/f2.jpg');
+  await picker.getByText('取消', {exact:true}).click();
+  assert.equal(await layout.locator('.device-bg img').getAttribute('src'), 'assets/img/bg/4.jpg');
+  await layout.locator('gridster-item .original-handle').first().click();
+  await layout.locator('.choose-style').first().waitFor();
+  await capture('button-settings');
+  const properties = layout.locator('.properties');
+  assert.equal(await properties.locator('.choose-style').count(), 5);
+  await properties.locator('.choose-style').first().click();
+  await properties.locator('.colors button[aria-label="#EA0909"]').first().click();
+  await title.fill('预览测试');
+  await properties.locator('.sample').first().getByText('预览测试').first().waitFor();
+  await layout.locator('.properties .back').click();
+  assert.ok((await tile('sw0').innerText()).includes('传感VCC'));
+  await tile('fan1').locator('.original-handle').click();
+  assert.equal(await properties.locator('.choose-style').count(), 6);
+  await page.waitForFunction(() => {
+    const frame = document.querySelector('.properties .scrollHeight')?.getBoundingClientRect();
+    const selected = document.querySelector('.properties .choose-style[aria-pressed="true"]')?.getBoundingClientRect();
+    return frame && selected && selected.left >= frame.left - 1 && selected.right <= frame.right + 1;
+  });
+  await capture('slider-settings');
+  await properties.locator('.back').click();
   await layout.locator('.cancel-layout').click();
+  await compareBoard(greenhouseEdit, 'greenhouse view vs edit');
   await quiet();
   // An explicitly linked device with no imported layout may draft from its
   // visible manifest. The page must not pay for AI, command or persist on entry.
@@ -463,6 +560,7 @@ try {
   const before = await snapshot();
   await page.evaluate(() => {
     const m = window.layoutFixture;
+    document.querySelector('fixture-root').style.padding = '0';
     m.signedIn();
     m.full.set(true);
     m.create.set(true);
@@ -484,13 +582,19 @@ try {
   for (const width of [320, 360, 412]) {
     await page.setViewportSize({ width, height: 800 });
     await page.evaluate(() => document.fonts.ready);
+    // Wait for Gridster's resize pass, not merely for the CSS viewport change.
+    await page.waitForFunction(width => {
+      const range = document.querySelector('gridster-item[data-key="level"]');
+      return range && Math.abs(range.getBoundingClientRect().width - (width <= 340 ? width * .9 : width - 36)) <= 1
+        && [...document.querySelectorAll('app-original-board gridster-item')].every(el => el.clientWidth > 0 && !el.getAnimations().length);
+    }, width);
     const info = await studio.evaluate(el => {
       const tiles = [...el.querySelectorAll('app-original-tile')];
       const nodes = [...tiles, ...el.querySelectorAll('.actions button, .ai, textarea')];
       const knob = el.querySelector('.slider .knob').getBoundingClientRect();
       const fill = el.querySelector('.slider .activebar').getBoundingClientRect();
       const title = document.querySelector('.original-title strong').getBoundingClientRect();
-      const link = document.querySelector('.original-state .header-action').getBoundingClientRect();
+      const link = document.querySelector('.original-title .mode-label').getBoundingClientRect();
       return { count: tiles.length, disabled: el.querySelectorAll('fieldset:disabled').length,
         knobOffset: Math.abs(knob.x + knob.width / 2 - fill.right), headerGap: link.top - title.bottom,
         fits: nodes.every(node => {
@@ -502,7 +606,7 @@ try {
     assert.equal(info.disabled, 6);
     assert.ok(info.fits, 'original generation fits ' + width);
     assert.ok(info.knobOffset <= 1, 'range thumb tracks fill at ' + width + ': ' + info.knobOffset);
-    assert.ok(info.headerGap >= 0, 'device link below title at ' + width);
+    assert.ok(info.headerGap >= 0, 'preview caption below title at ' + width);
     assert.match(info.text, /23\.5/);
     assert.match(info.text, /自动模式/);
     if (width === 360) {
@@ -510,11 +614,60 @@ try {
       await capture('capabilities');
     }
   }
+  await page.evaluate(() => { window.layoutFixture.proposal = true; });
+  await studio.locator('.ai').click();
+  await studio.locator('.heading').getByText(/AI 布局/).waitFor();
+  assert.equal(await page.evaluate(() => window.layoutFixture.generations), 1);
+  await page.setViewportSize({width:412,height:940});
+  await capture('generated');
+  const generatedBoard = await wholeBoard();
   await studio.locator('.primary').click();
   await tile('power').waitFor();
+  await compareBoard(generatedBoard, 'generated preview vs adopted draft');
+  await capture('adopted');
+  const palette = layout.locator('nav button:not(.restore)');
+  const names = ['文字','按键','数据','滑块','颜色','摇杆','定时','调试','图表','地图','视频','输入框','图片'];
+  assert.deepEqual((await palette.allTextContents()).map(s => s.trim()), names);
+  await page.setViewportSize({width:320, height:600});
+  for (const name of names) {
+    await layout.locator('nav').getByText(name,{exact:true}).click();
+    await properties.locator('.apply-widget').waitFor();
+    assert.ok(await properties.locator('.choose-style').count(), name);
+    const details = properties.locator('details');
+    await details.locator('summary').click();
+    const overflow = await properties.locator('.setting-content').evaluate(el => el.scrollWidth - el.clientWidth);
+    assert.ok(overflow <= 1, name + ' settings overflow by ' + overflow);
+    if (name === '图表') {
+      await properties.locator('input[name="key1"]').fill('humidity');
+      await properties.locator('input[name="t1"]').fill('湿度');
+      await properties.locator('.sample').first().getByText('湿度').first().waitFor();
+      await capture('chart-settings');
+    }
+    await properties.locator('.back').click();
+  }
+  console.log('palette settings', names.length);
   assert.deepEqual(await snapshot(), before);
   await layout.locator('.cancel-layout').click();
   assert.deepEqual(await snapshot(), before);
+  await quiet();
+  await page.evaluate(next => {
+    const m = window.layoutFixture;
+    m.create.set(false);
+    m.record.set(next);
+  }, { ...record, sourceId:'0123456789abcdef01234569', snapshot:{ displayName:'叠放',
+    layout:{format:'layouter',data:{config:{},dashboard:['below','above'].map(key => ({
+      type:'tex', key, t0:key, x:1, y:1, cols:2, rows:1, lstyle:0, bg:0,
+    }))}}}});
+  await tile('above').waitFor();
+  await layout.locator('.more').click();
+  await openEditor();
+  await tile('below').locator('.original-handle').waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll('gridster-item')].every(t=>t.clientWidth>0 && !t.getAnimations().length));
+  assert.deepEqual(await tile('below').boundingBox(), await tile('above').boundingBox());
+  await layout.locator('.save-layout').click();
+  const stored = (await snapshot()).filter(([key]) => key.endsWith('0123456789abcdef01234569'));
+  assert.equal(stored.length, 1);
+  assert.deepEqual(JSON.parse(stored[0][1]).items.map(i => [i.props.x, i.props.y, i.props.layerIndex]), [[1,1,undefined],[1,1,undefined]]);
   await quiet();
   console.log('PASS: imported layout, pointer drag, local editing, account isolation, safe bindings and capability preview');
 } finally {

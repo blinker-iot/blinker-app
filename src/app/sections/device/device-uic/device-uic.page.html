@@ -56,7 +56,7 @@
         </div>
       }
       @if (showingOriginal) {
-        <app-original-ai-studio [endpoints]="originalEndpoints" [scopeKey]="originalScope"
+        <app-original-ai-studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
           (closed)="originalMode = false" />

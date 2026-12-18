@@ -1,3 +1,4 @@
+@use './original-icons';
 :host {
   --ink: var(--blinker-text-primary, var(--ion-text-color, #1d2535));
   --muted: var(--blinker-text-secondary, #647286);
@@ -29,7 +30,7 @@ button {
   border-radius: 12px;
 }
 button:disabled { opacity: .48; }
-button.generate-layout {
+button.empty-generate {
   display: block;
   width: 100%;
   margin: 8px 0;
@@ -42,63 +43,58 @@ button.primary { color: var(--ion-color-primary-contrast, white); background: va
 button.delete { color: var(--ion-color-danger); }
 .hint, .muted { color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .hint { margin: 6px 0 10px; }
-gridster {
-  background: transparent;
-  width: 100% !important;
-  min-height: 48px;
-  overflow: hidden;
-  overflow: clip;
-}
-.device-page gridster:not(.editing) { overflow: visible; }
-gridster-item {
-  overflow: hidden;
-  background: #fff;
-  border-radius: 5px;
-  border: 0;
-  box-shadow: 0 0 10px rgba(0,0,0,.1);
-  color: #333;
-  &.translucent { background-color: rgba(255,255,255,.5); }
-  &.transparent { background: none; box-shadow: none; }
-  &.round { border-radius: 50%; }
-  &.spacer { visibility: hidden; pointer-events: none; }
-}
-.editing gridster-item {
-  border: 1px dashed var(--accent);
-  app-original-tile { pointer-events: none; }
-}
-.original-handle {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  min-height: 0;
-  border-radius: inherit;
-  touch-action: none;
-  z-index: 3;
-  cursor: grab;
-}
-.original-handle:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
-.pending {
-  position: absolute;
-  right: 3px;
-  bottom: 2px;
-  font-size: 11px;
-  color: var(--muted);
-  background: var(--card);
-}
 nav {
   display: flex;
-  background: var(--card);
-  border-radius: 16px;
-  margin: 14px 0 4px;
-  padding: 8px 4px;
+  align-items: flex-start;
+  position: sticky;
+  z-index: 18;
+  bottom: 0;
+  padding: 5px 5px calc(3px + var(--ion-safe-area-bottom, 0px));
+  color: #595959;
+  background: #f8f8f8;
+  border-top: 1px solid #dcdcdc;
   overflow-x: auto;
-  border: 1px solid var(--line);
-  button { flex: 1 0 60px; font-size: 12px; color: var(--ink); }
-  i { display: block; color: var(--accent); font-size: 22px; margin-bottom: 6px; }
+  scrollbar-width: none;
+  &::-webkit-scrollbar { display: none; }
+  button {
+    flex: 0 0 clamp(48px,15vw,85px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    font-size: 12px;
+    color: inherit;
+    line-height: 18px;
+    padding: 0;
+  }
+  .block {
+    display: grid;
+    place-items: center;
+    width: 45px;
+    height: 45px;
+    border-radius: 6px;
+    box-shadow: 0 0 10px #0000001a;
+    background: white;
+    color: #585858;
+    margin-bottom: 3px;
+    font-size: 33px;
+    &:active { transform: scale(.95); }
+    .fal { font-size: 28px; }
+  }
 }
-.restore { display: block; margin: auto; }
-
+.properties {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  overscroll-behavior: contain;
+}
+.properties {
+  height: 100%;
+  background: #f5f5f5;
+  color-scheme: light;
+  color: #333;
+}
 // Blinker layouter2 uses 5px of device-box padding and 13px grid insets.
 // Keep them outside Gridster so the drag coordinates match the drawing area.
 .device-page {
@@ -124,7 +120,7 @@ nav {
     position: relative;
     padding: 10px max(18px, var(--ion-safe-area-right, 0px)) 5px max(18px, var(--ion-safe-area-left, 0px));
   }
-  .board-edit, .hint, .device-info { background: #f5f5f5; }
+  .hint, .device-info { background: #f5f5f5; }
   .hint { padding: 10px; border-radius: 5px; }
   .device-info { position: relative; padding: 0 16px 20px; }
   [hidden] { display: none !important; }
@@ -187,25 +183,40 @@ nav {
   border-radius: 6px;
   button { color: #333; }
 }
-.fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0,1fr));
-  gap: 12px;
-  padding: 10px 0;
-  label { font-size: 13px; color: var(--muted); min-width: 0; }
-  .full { grid-column: 1 / -1; }
-  input, select {
-    display: block;
-    width: 100%;
-    box-sizing: border-box;
-    margin-top: 4px;
-    min-height: 44px;
-    padding: 6px 10px;
-    font: inherit;
-    font-size: 16px;
-    color: var(--ink);
-    background: var(--card);
-    border: 1px solid var(--line);
-    border-radius: 10px;
+
+.device-page.is-editing {
+  padding-bottom: calc(87px + var(--ion-safe-area-bottom, 0px));
+  nav {
+    position: fixed;
+    bottom: 0;
+    left: 50%;
+    width: min(100%, 760px);
+    transform: translateX(-50%);
   }
+}
+.edit-header {
+  grid-template-columns: 88px minmax(0,1fr) 88px;
+  .left-actions, .right-actions {
+    display: flex;
+    position: absolute;
+    top: var(--legacy-top);
+    height: 42px;
+    z-index: 1;
+    button {
+      color: inherit;
+      padding: 0;
+      min-height: 42px;
+      width: 37px;
+      font-size: 21px;
+      text-shadow: inherit;
+    }
+  }
+  .left-actions { left: 1px; }
+  .right-actions { right: 1px; }
+  .original-title { padding-inline: 21px; }
+  .mode-label { display: block; font-size: 11px; line-height: 14px; }
+}
+@media (max-width: 359px) {
+  .edit-header .left-actions button, .edit-header .right-actions button { width: 33px; }
+  .edit-header .original-title { padding-inline: 12px; }
 }

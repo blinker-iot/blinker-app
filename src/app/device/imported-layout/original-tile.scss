@@ -1,7 +1,16 @@
 @use '../layouter2/widgets/parentDynamic.component';
 @use '../layouter2/widgets/widget-color/widget-color';
-@use '../layouter2/widgets/widget-joystick/widget-joystick';
-@use '../layouter2/widgets/widget-tab/widget-tab.component';
+@use './original-icons';
+
+// Use these glyphs even when the icon is drawn inside a child widget.
+:host ::ng-deep {
+  @include original-icons.original-icon-glyphs;
+  i.r45 { transform: rotate(45deg); }
+  i.r135 { transform: rotate(135deg); }
+  i.r225 { transform: rotate(225deg); }
+}
+
+:host { color-scheme: light; }
 
 fieldset {
   position: relative;
@@ -13,11 +22,13 @@ fieldset {
   margin: 0;
   padding: 0;
   border: 0;
-  color: var(--blinker-text-primary);
+  color: #333;
+  font-weight: 400;
+  line-height: normal;
   background: transparent;
   border-radius: inherit;
 }
-fieldset:disabled, .visual { pointer-events: none; }
+fieldset:disabled, .visual { pointer-events: none; opacity: 1; }
 fieldset:focus-within {
   outline: 2px solid var(--ion-color-primary);
   outline-offset: -2px;
@@ -50,7 +61,7 @@ fieldset:focus-within {
     padding: .2rem;
     gap: 0;
     color: #959595;
-    i { font-size: 2.1rem; }
+    i { font-size: 2.1rem; line-height: 1; }
     i.bigger { font-size: 5rem !important; }
     .content {
       position: absolute;
@@ -70,6 +81,7 @@ fieldset:focus-within {
     border-radius: 13.5px;
     background-color: #e0e0e0;
     .toggle-inner { width: 21px; height: 21px; background: #fff; box-shadow: none; }
+    .toggle-inner.off { right: calc(100% - 22px); }
   }
 }
 :host fieldset:enabled:active ::ng-deep widget-button.visual .action {
@@ -85,18 +97,24 @@ fieldset:focus-within {
   }
   .rangebox {
     flex: 0 1 100%;
-    .textbox { color: #959595; font-size: 11px; font-weight: 400; }
+    .textbox { color: #959595; font-size: .7rem; font-weight: 400; }
     .textbox > * { font-size: inherit; font-weight: 400; }
     .slider .bar, .slider .activebar { border-radius: 4px; }
     .slider .activebar {
       width: var(--range-percent) !important;
       background-color: var(--range-color) !important;
     }
+    &:not(.full) .textbox { left: 5%; width: 90%; }
+    &:not(.full) .textbox.top { display: none; }
+    &:not(.full) .slider { padding: 0 10px; min-height: 20px; }
     &:not(.full) .slider .bar { background: #d8d8d8 !important; height: 8px; }
-    // The legacy component can measure a zero-width bar on first render.
-    // Match the fill after resize, with a 20px knob and 12px side padding.
+    // Derive both fill and knob from the live bounds, even when a style
+    // preview was measured at zero width while the dialog was opening.
     &:not(.full) .slider .knob {
-      left: calc(2px + (100% - 24px) * var(--range-fraction)) !important;
+      left: calc((100% - 20px) * var(--range-fraction)) !important;
+      border: 0;
+      background: #fff;
+      box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
       transition: none !important;
     }
     &.full {
@@ -112,9 +130,27 @@ fieldset:focus-within {
   }
 }
 .color-box {
-  img { width: 100%; flex: 1 1 0; min-height: 0; object-fit: contain; }
-  .content { max-width: 100%; overflow: hidden; white-space: nowrap; }
-  .sample { width: 12px; height: 12px; border-radius: 50%; margin-right: 6px; }
+  img { width: calc(70% - 5px); height: 70%; object-fit: contain; }
+  img.full { width: calc(100% - 10px); height: 100%; }
+  .content { max-width: 100%; overflow: hidden; white-space: nowrap; color: #898989; }
+  .brightness { color: #a3a3a3; }
+  .track {
+    position: relative;
+    width: calc(80% - 20px);
+    height: 8px;
+    border-radius: 4px;
+    margin: 0 15px;
+    background: linear-gradient(to right, #333, var(--rgb));
+    span {
+      position: absolute;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      width: 20px; height: 20px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
+    }
+  }
 }
 :host fieldset ::ng-deep widget-number {
   .numbox {
@@ -130,15 +166,29 @@ fieldset:focus-within {
       .value { font-size: 1.3rem; font-weight: bold; color: #3c3c3c; }
       .unit { color: #898989; font-size: .7rem; line-height: .9rem; }
     }
-    .content { position: absolute; left: .5rem; bottom: .25rem; font-size: .7rem; }
+    .content { position: absolute; left: .5rem; bottom: .25rem; width: calc(100% - 1rem); font-size: .7rem; }
+  }
+  .content { color: #959595; }
+  .numbox1 {
+    .right-box { gap: 0; padding-right: 0; }
+    .valuebox { align-items: flex-end; }
   }
   .gauge-box .label, .gauge-box .label2 { color: #999; }
   .gauge-box span.value { color: #3c3c3c; }
-  .gauge-box svg > path.dial { stroke: #dcdcdc; }
+  .gauge-box .label2 { font-size: 1rem; }
+}
+.gauge {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  fill: none;
+  stroke-width: 5px;
+  .dial { stroke: #dcdcdc; }
 }
 .gauge-value {
   position: absolute; inset: 50% 0 auto;
   transform: translateY(-50%); text-align: center;
+  color: #3c3c3c;
+  font-size: 1.5rem;
   font-variant-numeric: tabular-nums;
 }
 .textbox {
@@ -152,14 +202,14 @@ fieldset:focus-within {
   i { font-size: 15px; }
   &[data-style='2'] {
     flex-direction: column; justify-content: space-between; align-items: flex-start;
-    padding-block: 2vw;
+    padding-top: 2vw;
     i { font-size: 1.5rem; }
     .contentbox { flex: 0 1 auto; width: 100%; }
   }
   &[data-style='3'], &[data-style='6'] { i { font-size: 2.5rem; } }
   &[data-style='4'] { padding: 0; justify-content: center; i { font-size: 4rem; } }
   .contentbox { min-width: 0; flex: 1; max-height: 100%; overflow: hidden; container-type: inline-size; }
-  .subtitle { margin-top: 4px; color: #898989; font-size: 3vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .subtitle { color: #898989; font-size: 3vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 }
 :host fieldset .textbox ::ng-deep widget-text .text-widget[widget] {
   padding: 0;
@@ -168,20 +218,52 @@ fieldset:focus-within {
     line-height: normal;
     letter-spacing: normal;
     // Pre-container-query WebViews use the original 90vw grid and 5px gutters.
-    font-size: clamp(10px, (11.25vw * var(--caption-cols) - 2vw - 5px) / var(--caption-units), var(--caption-size)) !important;
+    font-size: var(--caption-size) !important;
+    font-size: clamp(8px, (11.25vw * var(--caption-cols) - 2vw - 5px) / var(--caption-units), var(--caption-size)) !important;
     @supports (width: 1cqw) {
-      font-size: clamp(10px, (100cqw - 1px) / var(--caption-units), var(--caption-size)) !important;
+      font-size: clamp(8px, (100cqw - 1px) / var(--caption-units), var(--caption-size)) !important;
     }
   }
+}
+:host fieldset ::ng-deep widget-input {
+  .inputbox { padding: 0; }
+  .send-box { justify-content: center; }
+  .send {
+    width: 95%; height: 3rem; padding: 0;
+    margin: 6px 0 5px;
+    background: rgba(255, 255, 255, .5);
+    border: 1px solid #e6e6e6;
+    border-radius: 1.5rem;
+    box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
+  }
+  .input {
+    height: 90%; margin-left: 16px; font-size: 1.2rem;
+    color: inherit;
+    &::placeholder { color: #959595; }
+  }
+  .btn, .btn:disabled {
+    flex: 0 0 2.6rem; height: 2.6rem; margin-right: 2px;
+    opacity: 1; padding: 0;
+    font-size: 1.5rem; border: 1px solid rgba(0, 0, 0, .5);
+    background: transparent; color: rgba(0, 0, 0, .5);
+  }
+}
+// iOS dims native disabled controls unless both opacity and fill are set.
+// Preview is isolated by fieldset and inert, independent of its appearance.
+:host fieldset:disabled ::ng-deep widget-input input,
+:host fieldset:disabled .number-stepper input,
+:host fieldset:disabled .number-stepper button {
+  -webkit-text-fill-color: currentColor;
+  opacity: 1;
 }
 .number-stepper {
   display: grid;
   grid-template-columns: min(25%, 42px) minmax(0, 1fr) min(25%, 42px);
   height: 100%;
-  button { background: transparent; border: 0; color: var(--blinker-text-secondary, #555); font-size: 17px; }
+  button { background: transparent; border: 0; color: #666; font-size: 17px; }
   .number-content {
     display: flex; gap: 4px; align-items: center; justify-content: space-between;
-    color: var(--blinker-text-secondary, #666); font-size: var(--device-type-sm, 12px);
+    color: #333; font-size: 12px;
   }
   span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   input {
@@ -193,29 +275,53 @@ fieldset:focus-within {
 .monitor {
   display: flex; flex-direction: column; height: 100%;
   .header {
-    display: flex; justify-content: space-between; align-items: center;
-    color: white; background: #959595; font-size: 12px; height: 30px; padding: 0 10px;
+    display: flex; align-items: center; flex-shrink: 0;
+    color: white; background: #959595; font-size: 12px; height: 30px; padding: 3px 8px;
+    span { margin-right: auto; }
+    i { margin-left: 32px; font-size: 16px; }
   }
-  .display { flex: 1; overflow: hidden; padding: 8px; font: 12px/1.45 monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .display { flex: 1; overflow: hidden; padding: 5px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .history {
   height: 100%; display: flex; flex-direction: column;
-  .series { display: flex; gap: 6px; padding: 10px; font-size: var(--device-type-sm, 13px); }
+  .series { display: flex; gap: 3vw; padding: 10px; font-size: 13px; color: #666; }
   span {
-    padding-inline: 8px; border: 1px solid; border-radius: 4px; line-height: 20px;
+    width: 16vw; text-align: center;
+    border: 1px solid #ccc; border-radius: 4px; line-height: 20px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
-  small { flex: 1; display: grid; place-items: center; color: var(--blinker-text-secondary); }
+  .selected { background: var(--series-color); border-color: transparent; color: #fff; }
+  .period { margin-left: auto; flex: 0 0 min(100px, 30%); i { margin-left: 6px; } }
+  small { flex: 1; display: grid; place-items: center; color: #666; font-size: 13px; }
 }
 .timer {
-  display: flex; align-items: center; justify-content: center; gap: 6px; height: 100%;
-  i { color: #959595; font-size: 2.6rem; }
-  span { width: 50%; font-size: var(--device-type-sm, 12px); text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  display: flex; align-items: center; justify-content: center; height: 100%; color: #959595;
+  i { font-size: 2.6rem; }
+  .has-task { color: #389bee; }
+  span { width: 50%; font-size: 12px; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
-.tabsbox .tab.selected { background: var(--blinker-surface-active); color: var(--blinker-text-primary); }
-@container (max-height: 120px) or (max-width: 120px) {
-  .stick { transform: scale(.5); }
+.tabsbox {
+  --widget-direction: row;
+  .tab {
+    width: 18vw; min-width: 0;
+    display: flex; align-items: center; flex-direction: column;
+    i { color: #ddd; font-size: 42px; }
+    .content {
+      margin-top: 5px; color: #999; font-size: .8rem;
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+  }
 }
+.joystick-box {
+  height: 100%; position: relative; display: grid; place-items: center;
+  .joyout { position: absolute; width: 85%; height: 85%; }
+  img { width: 100%; height: 100%; object-fit: contain; }
+  .stick {
+    position: absolute; width: 70px; height: 70px;
+    background: rgba(56, 156, 238, .8); border-radius: 50%;
+  }
+}
+.bundled-image { width: 100%; height: 100%; object-fit: contain; }
 .placeholder {
   display: flex;
   flex-direction: column;

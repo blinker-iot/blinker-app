@@ -1,0 +1,209 @@
+import { NgTemplateOutlet } from '@angular/common';
+import {
+  AfterViewChecked, AfterViewInit, ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener,
+  Input, OnChanges, OnDestroy, Output, ViewChild, inject,
+} from '@angular/core';
+import { FormsModule } from '@angular/forms';
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
+import { originalBackground, type OriginalWidget } from './imported-document';
+import { originalField } from './original-binding';
+import { originalImages } from './original-background-picker.component';
+import { editorFields, isChoice, type EditorField } from './original-editor-fields';
+import { originalIcons } from './original-editor-icons';
+import { originalStyles } from './original-editor-styles';
+import { OriginalTileComponent } from './original-tile';
+
+@Component({
+  selector: 'app-original-widget-editor',
+  standalone: true,
+  imports: [FormsModule, NgTemplateOutlet, HorizontalDragScrollDirective, OriginalTileComponent],
+  templateUrl: './original-widget-editor.component.html',
+  styleUrls: ['./original-widget-editor.component.scss'],
+})
+export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, AfterViewChecked, OnDestroy {
+  @Input({ required: true }) widget!: OriginalWidget;
+  @Input() boardBox?: HTMLElement;
+  @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() value?: unknown;
+  @Input() editing = false;
+  @Input() error = '';
+  @Output() readonly confirmed = new EventEmitter<void>();
+  @Output() readonly cancelled = new EventEmitter<void>();
+  @Output() readonly removed = new EventEmitter<void>();
+
+  @ViewChild('strip') private strip?: ElementRef<HTMLElement>;
+  private readonly host = inject<ElementRef<HTMLElement>>(ElementRef);
+  private readonly changes = inject(ChangeDetectorRef);
+  private observer?: ResizeObserver;
+
+  readonly icons = originalIcons;
+  readonly images = originalImages;
+  readonly weights = [['fad', '双色'], ['fas', '实体'], ['far', '常规'], ['fal', '纤细']];
+  readonly colors = ['#595959', '#FFF', '#EA0909', '#00A90C', '#076EEF', '#6010E4', '#FBA613'];
+  readonly selected = isChoice;
+  readonly background = originalBackground;
+
+  picking = '';
+  weight = 'fad';
+  previews: OriginalWidget[] = [];
+  options: DeviceUiEndpoint[] = [];
+  parameters: EditorField[] = [];
+  extra: EditorField[] = [];
+  scale = 1;
+  pitch = 41;
+  bound?: DeviceUiEndpoint;
+
+  ngOnChanges(): void { this.sync(); }
+
+  ngAfterViewInit(): void {
+    if (typeof ResizeObserver !== 'undefined') {
+      this.observer = new ResizeObserver(() => this.measure());
+      this.observer.observe(this.strip!.nativeElement);
+      if (this.boardBox) this.observer.observe(this.boardBox);
+    } else {
+      queueMicrotask(() => this.measure());
+    }
+  }
+
+  private revealCurrent = true;
+
+  ngAfterViewChecked(): void {
+    if (!this.revealCurrent || this.picking) return;
+    const strip = this.strip?.nativeElement;
+    if (!strip?.clientWidth) return;
+    this.revealCurrent = false;
+    const sample = strip.querySelectorAll<HTMLElement>('.sample')[this.widget.lstyle];
+    if (!sample) return;
+    const frame = strip.getBoundingClientRect();
+    const item = sample.getBoundingClientRect();
+    if (item.left < frame.left || item.right > frame.right) {
+      // Scroll only the horizontal picker. Moving a page or Ionic sheet
+      // would also move the component underneath it.
+      strip.scrollLeft += item.left - frame.left + (item.width - frame.width) / 2;
+    }
+  }
+
+  ngOnDestroy(): void { this.observer?.disconnect(); }
+
+  // Match the board's eight columns and the original sample scales. On short
+  // screens let the largest variant fit instead of cutting off its lower half.
+  @HostListener('window:resize')
+  measure(): void {
+    const strip = this.strip?.nativeElement;
+    const width = this.host.nativeElement.clientWidth;
+    if (!strip?.clientHeight || width < 80) return;
+    // The board uses 5vw below 341px and accommodates safe areas on
+    // landscape phones. Also works when the first cell has not been added.
+    let boardWidth = width <= 340 ? width * .9 : Math.min(width, 760) - 36;
+    if (this.boardBox?.clientWidth) {
+      const style = getComputedStyle(this.boardBox);
+      boardWidth = this.boardBox.clientWidth - (parseFloat(style.paddingLeft) || 0) - (parseFloat(style.paddingRight) || 0);
+    }
+    this.revealCurrent = true;
+    this.pitch = (boardWidth + 5) / 8;
+    const type = this.widget.type;
+    const normal = type === 'tex' ? 1 : type === 'vid' ? .42 : type === 'img' || type === 'col' ? .355 : .7;
+    const rows = Math.max(1, ...this.previews.map(v => v.rows));
+    this.scale = Math.min(normal, Math.max(30, strip.clientHeight - 10) / (rows * this.pitch - 5));
+    this.changes.markForCheck();
+  }
+
+  private sync(): void {
+    const w = this.widget;
+    const variants = originalStyles(w.type);
+    this.previews = variants.map(({ cols, rows }, lstyle) => ({ ...w, cols, rows, lstyle }));
+    this.bound = originalField(w, this.endpoints);
+    // Do not offer duplicate keys. Each preview must resolve back to exactly
+    // the same endpoint as it would on the live panel.
+    const counts = new Map<string, number>();
+    for (const field of this.endpoints) counts.set(field.key, (counts.get(field.key) ?? 0) + 1);
+    this.options = this.endpoints.filter(e =>
+      counts.get(e.key) === 1 && originalField({ ...w, key: e.key }, [e]) === e);
+    const config = editorFields(w, this.options.length > 0);
+    this.parameters = config.fields;
+    this.extra = config.extra;
+  }
+
+  get previewValue(): unknown {
+    if (this.endpoints.length) return this.bound?.readable ? this.bound.value : undefined;
+    return this.value;
+  }
+
+  changeStyle(index: number): void {
+    const size = originalStyles(this.widget.type)[index];
+    if (!size) return;
+    this.revealCurrent = true;
+    this.widget.lstyle = index;
+    this.widget.cols = size.cols;
+    this.widget.rows = size.rows;
+    this.widget.x = Math.min(this.widget.x, 8 - size.cols);
+    this.widget.y = Math.min(this.widget.y, 200 - size.rows);
+    this.sync();
+  }
+
+  fieldValue(field: EditorField): string | number | boolean {
+    const value = this.widget[field.key];
+    if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return value;
+    return field.fallback ?? '';
+  }
+
+  customColor(field: EditorField): string {
+    const color = String(this.fieldValue(field));
+    if (/^#[0-9a-f]{6}$/i.test(color)) return color;
+    if (/^#[0-9a-f]{3}$/i.test(color)) return color.replace(/[0-9a-f]/gi, c => c + c);
+    return '#389bee';
+  }
+
+  // Only the component draft supplied by the parent changes here. No
+  // LayouterService, native endpoint, URL loader or device command is used.
+  update(key: string, value: string | number | boolean | null): void {
+    this.widget[key] = value;
+    if (key === 'inputMode' && value === 'number') {
+      this.widget['min'] ??= 0;
+      this.widget['max'] ??= 100;
+      this.widget['step'] ??= 1;
+    }
+    this.sync();
+  }
+
+  choose(field: EditorField, value: string | number | boolean): void {
+    this.update(field.key, field.key === 'rt' ? !isChoice(this.fieldValue(field), true) : value);
+  }
+
+  imageAt(index: number): string {
+    const list = this.widget['list'];
+    const path = Array.isArray(list) ? list[index]?.url ?? '' : '';
+    return this.images.some(item => item.img === path) ? path : 'retained';
+  }
+
+  chooseImage(index: number, path: string): void {
+    if (this.widget.type !== 'img' || !Number.isInteger(index) || index < 0 || index >= 5 ||
+        !this.images.some(item => item.img === path)) return;
+    // The editor receives a shallow copy. Neither a URL nor an index can
+    // leak through a cancelled draft into the imported device document.
+    const source = this.widget['list'];
+    const list = Array.isArray(source) ? source.slice() : [];
+    while (list.length <= index) list.push({ url: '' });
+    const old = list[index];
+    list[index] = { ...(old && typeof old === 'object' ? old : {}), url: path };
+    this.widget['list'] = list;
+    this.widget['img'] = index;
+    this.sync();
+  }
+
+  iconClass(source: string): string {
+    return source.replace(/^fad /, this.weight + ' ');
+  }
+
+  pick(source: string): void {
+    if (!this.picking) return;
+    this.update(this.picking, this.iconClass(source));
+    this.picking = '';
+  }
+
+  close(): void {
+    if (this.picking) this.picking = '';
+    else this.cancelled.emit();
+  }
+}

@@ -246,17 +246,124 @@ describe('imported original Blinker tiles', () => {
     expect(t.host.querySelector('canvas,svg,iframe')).toBeNull();
   });
 
+  it('overlays individual chart fields by slot and leaves later imported groups read-only', () => {
+    const series = Object.freeze([
+      Object.freeze({ key: 'temperature', label: '温度', color: '#112233' }),
+      Object.freeze({ key: 'pressure', label: '气压', color: '#223344' }),
+      Object.freeze({ key: 'humidity', color: '#334455' }),
+      Object.freeze({ key: 'wind', label: '风速', color: '#445566' }),
+    ]);
+    const t = render('cha', { series, t0: undefined });
+    const labels = () => Array.from(t.host.querySelectorAll('.series span:not(.period)'), el => el.textContent);
+    expect(labels()).toEqual(['温度', '气压', 'humidity', '风速']);
+    t.set('widget', { ...t.widget, key0: '', t1: '当地气压', clr1: '#123abc',
+      key2: 'relative', key3: '', t3: '只读', clr3: '#000000' });
+    expect(labels()).toEqual(['当地气压', 'relative', '风速']);
+    expect(t.fixture.componentInstance.series.map(item => item.color)).toEqual(['#123abc', '#334455', '#445566']);
+    t.set('widget', { ...t.widget, t0: '', clr: '', t1: '', key2: '' });
+    expect(labels()).toEqual(['', '', '风速']);
+    expect(t.fixture.componentInstance.series[0].color).not.toBe('#112233');
+    t.set('widget', { ...t.widget, series: [series[0]], key2: 'added', t2: '新增组', clr2: '#456789' });
+    expect(labels()).toEqual(['温度', '新增组']);
+    expect(t.fixture.componentInstance.series[1].color).toBe('#456789');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('keeps cleared tab labels and icons empty without shifting later selection bits', () => {
+    const t = render('tab', { t0: '', tex: '旧文本', ico: '', icon: 'fal fa-font', t1: '调光', val: '01' });
+    expect(t.host.querySelectorAll('.tab')).toHaveLength(1);
+    expect(t.host.querySelector('.tab.selected')?.textContent).toContain('调光');
+    expect(t.host.textContent).not.toContain('旧文本');
+    expect(t.host.querySelector('.fa-font')).toBeNull();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('keeps the joystick, timer and tab selector read-only', () => {
     const t = render('joy', {}, undefined, true);
-    expect(t.host.querySelectorAll('.joyout .direction')).toHaveLength(4);
+    expect(t.host.querySelector('.joyout img')?.getAttribute('src')).toBe('img/layouter/joyout.png');
     expect(t.host.querySelector('.joystick-box .stick')).not.toBeNull();
     t.set('widget', { ...t.widget, type: 'tim', lstyle: 1 });
     expect(t.host.querySelector('.timer .fa-alarm-clock')).not.toBeNull();
     expect(t.host.querySelector('.timer')?.textContent).toContain('照明');
+    t.set('value', '010');
+    expect(t.host.querySelector('.timer .has-task')).not.toBeNull();
+    t.set('value', '000');
+    expect(t.host.querySelector('.timer .has-task')).toBeNull();
+    t.set('value', undefined);
     t.set('widget', { ...t.widget, type: 'tab', t1: '调光', val: '01' });
     expect(t.host.querySelector('.tab.selected')?.textContent).toContain('调光');
     expect(t.host.querySelector('fieldset')!.disabled).toBe(true);
     expect(t.host.querySelector('button,input,a')).toBeNull();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1, 2, 3, 4])('preserves button style %i between a live display and a disabled editor preview', lstyle => {
+    const t = render('btn', { mode: 1, lstyle, t1: '已开启', ico: 'fad fa-arrow-alt-up r45', clr: '#45a343' }, true, true);
+    const rendered = () => t.host.querySelector('widget-button .btnbox')!;
+    const before = rendered().innerHTML;
+    const toggle = lstyle === 1 || lstyle === 3;
+    expect(!!rendered().querySelector('.toggle-inner.on')).toBe(toggle);
+    expect(!!rendered().querySelector('.fa-arrow-alt-up.r45')).toBe(!toggle);
+    expect(!!rendered().querySelector('.content')).toBe(lstyle < 3);
+    t.set('interactive', false);
+    expect(rendered().innerHTML).toBe(before);
+    t.host.querySelector<HTMLButtonElement>('button.face')!.click();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('honours font sizes, numeric icon glyphs and explicitly cleared fields in classic style previews', () => {
+    const t = render('tex', { lstyle: 3, t0: '', tex: 'old text', ico: 'iconfont icon-n4', size: '32px' });
+    expect(t.host.querySelector('.textbox .original-icons.icon-n4')).not.toBeNull();
+    expect(t.host.querySelector('.title')?.textContent).toBe('');
+    expect(t.host.querySelector<HTMLElement>('.textbox')!.style.getPropertyValue('--caption-size')).toBe('32px');
+    t.set('widget', { ...t.widget, ico: '', icon: 'fal fa-question', size: 8 });
+    expect(t.host.querySelector('.textbox i')).toBeNull();
+    expect(t.host.querySelector<HTMLElement>('.textbox')!.style.getPropertyValue('--caption-size')).toBe('8px');
+    t.set('widget', { ...t.widget, type: 'num', lstyle: 0, ico: 'iconfont icon-n6' });
+    expect(t.host.querySelector('.icon-n6')).toBeNull();
+    t.set('widget', { ...t.widget, type: 'num', lstyle: 1 });
+    expect(t.host.querySelector('.numbox1 .original-icons.icon-n4')).not.toBeNull();
+  });
+
+  it.each([2, 3, 4, 5])('shows a bounded original number dial in style %i without creating any test reading', lstyle => {
+    const t = render('num', { lstyle, min: -10, max: 30, uni: '°C', clr: '#0a88f0' });
+    const gauge = () => t.host.querySelector('.gauge .amount')!;
+    expect(gauge().getAttribute('stroke-dasharray')).toBe('0 100');
+    expect(gauge().getAttribute('stroke')).toBe('#0a88f0');
+    expect(t.host.textContent).toContain('—');
+    expect(t.host.textContent).toContain('°C');
+    t.set('value', 10);
+    expect(gauge().getAttribute('stroke-dasharray')).toBe('50 100');
+    t.set('value', 100);
+    expect(gauge().getAttribute('stroke-dasharray')).toBe('100 100');
+    expect(t.host.textContent).toContain('100');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1, 2, 3])('keeps the original brightness bar only on the labelled color picker styles (%i)', lstyle => {
+    const t = render('col', { lstyle }, [1, 2, 3, 51]);
+    expect(!!t.host.querySelector('.color-box img.full')).toBe(lstyle >= 2);
+    expect(!!t.host.querySelector('.brightness')).toBe(lstyle < 2);
+    if (lstyle < 2) {
+      const track = t.host.querySelector<HTMLElement>('.brightness .track')!;
+      expect(track.style.getPropertyValue('--rgb')).toBe('#010203');
+      expect(track.querySelector('span')!.style.left).toBe('20%');
+    }
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('renders only the selected bundled image and never activates imported URLs', () => {
+    const list = [{ url: 'https://invalid.example/1.png' }, { url: 'assets/img/bg/f1.jpg' }];
+    const t = render('img', { list, img: 1 }, undefined, true);
+    expect(t.host.querySelector('img')?.getAttribute('src')).toBe('assets/img/bg/f1.jpg');
+    expect(t.host.innerHTML).not.toContain('invalid.example');
+    for (const value of [0, -1, 5, '1/../image', 1.2]) {
+      t.set('value', value);
+      expect(t.host.querySelector('img,[src],a,button')).toBeNull();
+    }
+    t.set('widget', { ...t.widget, list: [{ url: 'assets/img/bg/1.jpg?redirect=https://invalid.example' }] });
+    t.set('value', 0);
+    expect(t.host.querySelector('[src]')).toBeNull();
     expect(t.command).not.toHaveBeenCalled();
   });
 
