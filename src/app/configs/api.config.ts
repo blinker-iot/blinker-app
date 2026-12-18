@@ -17,6 +17,7 @@ export const API = {
   INTERFACE_REFINE: API_V1_URL + '/interface/refine',
   INTERFACE_WORKFLOW: API_V1_URL + '/interface/workflow',
   INTERFACE_GENERATE: API_V1_URL + '/interface/generate',
+  CREDITS_ME: API_V1_URL + '/credits/me',
   LOGIN: API_V1_URL + '/user/login',
   REGISTER: API_V1_URL + '/web/register',
   RETRIEVE: API_V1_URL + '/web/password',
@@ -187,6 +188,7 @@ export function isGatewayUrl(url: string): boolean {
     || url.startsWith(API_V2_URL + '/device-panels/')
     || url === API.INTERFACE_WORKFLOW
     || url === API.INTERFACE_GENERATE
+    || url === API.CREDITS_ME
     || url.startsWith(API_V1_URL + '/auth/')
     || url === API_V1_URL + '/account'
     || url.startsWith(API_V1_URL + '/account/')

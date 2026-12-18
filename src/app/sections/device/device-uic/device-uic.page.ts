@@ -1,6 +1,7 @@
 import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
 import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
+import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
@@ -56,6 +57,7 @@ const PREVIEW_HISTORY_LIMIT = 240;
                                                   PageLayoutPanelComponent,
                                                   CustomPanelEditorComponent,
                                                   GenerationDurationComponent,
+    GenerationCreditsComponent,
                                                 ],
   templateUrl: './device-uic.page.html', styleUrls: ['./device-uic.page.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -145,6 +147,14 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private legacyRecord?: DevicePanelRecord | null;
 
   @ViewChild(CustomPanelEditorComponent) private customEditor?: CustomPanelEditorComponent;
+  @ViewChild(GenerationCreditsComponent) private credits?: GenerationCreditsComponent;
+  get creditScope(): string | undefined {
+    return this.generationActive && this.device && this.canEdit && !this.device.config.isPreview && !this.device.config.isShared
+      ? generationCreditScope(this.data) : undefined;
+  }
+  generationChanged(running: boolean): void {
+    if (this.creditScope) this.credits?.refresh(!running);
+  }
   get customReady() { return this.layoutReady; }
   get customRecord() { return this.legacyRecord; }
   get generationActive(): boolean { return !this.destroyed && this.pageVisible && this.appActive; }
@@ -237,8 +247,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.bindDevice();
     // Account reset emits false before restored inventory. Retire the previous
     // generation then, not only when the new account finishes loading.
-    this.subscriptions.add(this.data.userDataLoader.subscribe(() => this.bindDevice()));
-    this.subscriptions.add(this.data.authDataChanged?.subscribe(() => this.bindDevice()));
+    this.subscriptions.add(this.data.userDataLoader.subscribe(() => { this.bindDevice(); this.render(); }));
+    this.subscriptions.add(this.data.authDataChanged?.subscribe(() => { this.bindDevice(); this.render(); }));
     this.subscriptions.add(this.data.deviceDataLoader?.subscribe(() => this.bindDevice()));
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
@@ -252,6 +262,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ionViewWillEnter(): void {
     this.pageVisible = true;
+    this.render();
 
     this.bindDevice();
 
@@ -280,6 +291,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   ngOnDestroy(): void {
+    this.pageVisible = false;
     this.cancelGeneration();
 
     this.destroyed = true;
@@ -428,6 +440,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previewCount = 0;
     this.progressMessage = '';
     this.generating = true;
+    this.generationChanged(true);
     this.generated = false;
     this.generationWarning = undefined;
     this.summary = '';
@@ -479,7 +492,14 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         this.error = interfaceGenerationErrorMessage(error)
           + (this.generated ? '上一次预览已保留。' : '');
       }
-    } finally { if (epoch === this.epoch) { this.generating = false; this.generationController = undefined; this.render(); } }
+    } finally {
+      if (epoch === this.epoch) {
+        this.generating = false;
+        this.generationController = undefined;
+        this.generationChanged(false);
+        this.render();
+      }
+    }
   }
 
   cancelGeneration(): void {
@@ -490,6 +510,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     this.generationController = undefined;
     this.generating = false;
+    this.generationChanged(false);
     this.previewCount = 0;
 
     this.restoreDraft();

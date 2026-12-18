@@ -43,7 +43,9 @@
     } @else if (selected === 'custom') {
       <app-custom-panel-editor [device]="device" [cards]="panelCards" [ready]="customReady" [record]="customRecord" [consoleRevision]="consoleRevision"
           [active]="generationActive" [manifestFingerprint]="snapshot?.manifestAccepted ? snapshot?.manifestFingerprint || '' : ''"
-          (busy)="saving = $event" />
+          (busy)="saving = $event" (generatingChange)="generationChanged($event)">
+        @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
+      </app-custom-panel-editor>
     } @else {
       <div class="workspace">
         <section class="workspace-controls" [class.generation-form]="selected === 'ai'">
@@ -73,6 +75,7 @@
             @if (selected === 'ai') {
               <button class="generate-button" type="button" [disabled]="!generationActive || generating || saving || waitingForLegacyPanel" (click)="generate()"><i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>{{ generating ? '正在生成…' : generated ? '重新生成' : '生成界面' }}</button>
 
+              @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
               @if (waitingForLegacyPanel && loading) {
                 <p class="generate-requirement" role="status">正在读取已保存的组件面板…</p>
               } @else if (!sourceTiles.length && !error && !consoleRefreshRequired) {

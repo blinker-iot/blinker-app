@@ -37,6 +37,7 @@
       {{ generating ? '正在生成…' : preview ? '调整界面' : '生成界面' }}
     </button>
 
+    <ng-content />
     @if (error) { <p class="generate-feedback" role="alert">{{ error }}</p> }
   </section>
 

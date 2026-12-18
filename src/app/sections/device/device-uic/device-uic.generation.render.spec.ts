@@ -1,10 +1,17 @@
-import { HttpResponse } from '@angular/common/http';
+import { HTTP_INTERCEPTORS, HttpBackend, HttpResponse, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { API } from '../../../configs/api.config';
+import { getServiceRegion, setServiceRegion } from '../../../configs/service-region.config';
+import { ServerInterceptor } from '../../../core/injectable/server.interceptor';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../../core/services/auth-session-scope';
+import { DEVICE_CONSOLE_HOST } from '../../../core/device-v2/console-host';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
 import { InterfaceGenerationService, type InterfaceGenerationOptions } from './interface-generation.service';
+import { availableCredits } from './generation-credits.component';
 import type { InterfaceTile } from './interface-draft';
 import { readLegacyPanel } from '../../../core/device-v2/legacy-panel';
 import { DataService } from '../../../core/services/data.service';
@@ -28,11 +35,17 @@ describe('QA5 AI component generation original template ownership', () => {
   beforeEach(() => vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true }))));
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
-  async function mount(cloud = false, legacyRead?: () => Promise<DevicePanelRecord | null>) {
+  async function mount(cloud = false, legacyRead?: () => Promise<DevicePanelRecord | null>, method = 'ai', signedIn = false) {
     const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
       deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1,
       auth: { accessToken: 'fixture' } };
     model.cloudEnabled = cloud;
+    if (signedIn) {
+      Object.assign(data.auth, { uuid: 'credit-owner', refreshToken: 'fixture-renew', tokenType: 'bearer' });
+      Object.assign(data, { isAuthCommitted: true, user: { id: 'credit-owner',
+        subscriptionPlan: { name: 'pro', status: 'active' }, entitlements: { 'ai.advanced_models': false } } });
+      bindAuthSessionScope(data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+    }
     if (legacyRead) Object.assign(model.config, { mode: 'mqtt', showSwitch: true });
     const appActive = new BehaviorSubject(true), state = new BehaviorSubject(snapshot);
     const writes = { saveDeviceConfig: vi.fn(), saveCandidate: vi.fn(), save: vi.fn(), sendCommand: vi.fn() };
@@ -50,7 +63,13 @@ describe('QA5 AI component generation original template ownership', () => {
       new Promise((resolve, reject) => calls.push({ options, resolve, reject })));
     await TestBed.configureTestingModule({ imports: [DeviceUicPage], providers: [
       provideRouter([]), provideIonicAngular({ animated: false }),
-      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => 'device-a' }, data: { method: 'ai' } } } },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => 'device-a' }, data: { method } } } },
+      provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
+      { provide: HTTP_INTERCEPTORS, multi: true, deps: [HttpBackend, NavController],
+        useFactory: (backend: HttpBackend, navigation: NavController) =>
+          new ServerInterceptor(backend, navigation, data as unknown as DataService) },
+      { provide: DEVICE_CONSOLE_HOST, useValue: { authenticated: signedIn, sessionVersion: 1,
+        activeChanges: appActive, sessionChanges: data.authDataChanged } },
       { provide: NavController, useValue: nav },
       { provide: DataService, useValue: data }, { provide: DeviceService, useValue: writes },
       { provide: NoticeService, useValue: { showToast: vi.fn() } },
@@ -79,6 +98,161 @@ describe('QA5 AI component generation original template ownership', () => {
     return { fixture, page: fixture.componentInstance, data, appActive, calls, writes, generate, click, result, complete,
       consoles, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
+
+  const credits = API.BASE_URL + '/api/v1/credits/me';
+  const snapshotOf = (available: unknown) => ({ status: 200,
+    data: { available_micros: available, balance_micros: 8_000_000, reserved_micros: 1_000_000 } });
+
+  it('reads the signed-in balance without inferring a charge, and supersedes the pre-generation read', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    const first = http.expectOne(credits);
+    expect(first.request.method).toBe('GET');
+    expect(first.request.headers.get('Authorization')).toBe('Bearer fixture');
+    expect(first.request.headers.get('x-region')).toBe(getServiceRegion());
+    first.flush(snapshotOf(1_234_567)); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('1.234567');
+    expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).toContain('Pro');
+    const call = t.click(), before = http.expectOne(credits);
+    await t.complete(call);
+    expect(before.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(1)); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('0.000001');
+    expect(t.fixture.nativeElement.textContent).not.toContain('已扣');
+    expect(t.page.canApply).toBe(true);
+    http.verify();
+  });
+
+  it('does not let a balance failure refresh the login, hide the prompt or replay generation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(credits).flush({}, { status: 401, statusText: 'Unauthorized' });
+    t.fixture.detectChanges();
+    http.expectNone(API.AUTH.REFRESH);
+    expect(t.fixture.nativeElement.textContent).toContain('额度暂时查不到');
+    const call = t.click();
+    http.expectOne(credits).flush(snapshotOf(0));
+    call.reject(new Error('failed'));
+    await vi.waitFor(() => expect(t.page.generating).toBe(false));
+    http.expectOne(credits).flush(snapshotOf(2_500_000)); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('2.5');
+    expect(t.calls).toHaveLength(1);
+    http.verify();
+  });
+
+  it('keeps exact signed microcredits and rejects incomplete or unsafe snapshots', () => {
+    expect(availableCredits(snapshotOf(0))).toBe('0');
+    expect(availableCredits(snapshotOf(-500))).toBe('-0.0005');
+    expect(availableCredits(snapshotOf(Number.MAX_SAFE_INTEGER))).toBe('9007199254.740991');
+    for (const amount of [null, undefined, 0.2, false, Number.MAX_SAFE_INTEGER + 1, '0']) {
+      expect(availableCredits(snapshotOf(amount))).toBeUndefined();
+    }
+    expect(availableCredits({ ...snapshotOf(10), status: 403 })).toBeUndefined();
+    expect(availableCredits({ status: 200, data: { available_micros: 1 } })).toBeUndefined();
+    expect(availableCredits({ status: 200, data: { ...snapshotOf(10).data, reserved_micros: 0.2 } })).toBeUndefined();
+  });
+
+  it('cancels on exit, reads again on return and removes a prior balance on logout', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    const read = http.expectOne(credits);
+    t.page.ionViewDidLeave(); t.fixture.detectChanges();
+    expect(read.cancelled).toBe(true);
+    t.page.ionViewWillEnter(); t.fixture.detectChanges();
+    http.expectOne(credits).flush(snapshotOf(9_980_000)); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('9.98');
+    t.appActive.next(false); t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).not.toContain('9.98');
+    t.appActive.next(true); t.fixture.detectChanges();
+    const pending = http.expectOne(credits);
+    t.data.sessionEpoch++;
+    Object.assign(t.data, { auth: null });
+    t.data.authDataChanged.next(); t.fixture.detectChanges();
+    expect(pending.cancelled).toBe(true);
+    expect(t.fixture.nativeElement.querySelector('app-generation-credits')).toBeNull();
+    http.verify();
+  });
+
+  it('allows a manual retry after invalid data and refreshes on cancellation without sending again', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(credits).flush(snapshotOf('0')); t.fixture.detectChanges();
+    const line = t.fixture.nativeElement.querySelector('app-generation-credits');
+    expect(line.textContent).toContain('额度暂时查不到');
+    line.querySelector('button').click(); t.fixture.detectChanges();
+    http.expectOne(credits).flush(snapshotOf(0)); t.fixture.detectChanges();
+    expect(line.textContent).toContain('0 Credits');
+    t.click();
+    const prior = http.expectOne(credits);
+    t.page.cancelGeneration(); t.fixture.detectChanges();
+    expect(prior.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(200_000)); t.fixture.detectChanges();
+    expect(line.textContent).toContain('0.2');
+    expect(t.calls).toHaveLength(1);
+    http.verify();
+  });
+
+  it('projects a live balance into the custom editor and updates it after a failed workflow', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ script: '', styles: '' }) })));
+    const t = await mount(false, undefined, 'custom', true);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(credits).flush(snapshotOf(4_500_000)); t.fixture.detectChanges();
+    const editor = t.fixture.nativeElement.querySelector('app-custom-panel-editor');
+    expect(editor.querySelector('app-generation-credits').textContent).toContain('4.5');
+    const button = editor.querySelector('.generate-button');
+    expect(button.disabled).toBe(false);
+    button.click(); t.fixture.detectChanges();
+    const read = http.expectOne(credits);
+    http.expectOne(API.INTERFACE_WORKFLOW).flush('{"type":"error","code":"INTERFACE_AI_ACCESS_DENIED"}\n');
+    expect(read.cancelled).toBe(true);
+    http.expectOne(credits).flush(snapshotOf(4_250_000)); t.fixture.detectChanges();
+    expect(editor.querySelector('app-generation-credits').textContent).toContain('4.25');
+    http.verify();
+  });
+
+  it('drops stale responses after a region change instead of showing another region’s credits', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    const read = http.expectOne(credits);
+    const stored = localStorage.getItem('service-region');
+    try {
+      setServiceRegion(getServiceRegion() === 'Global' ? 'China' : 'Global');
+      read.flush(snapshotOf(6_543_210)); t.fixture.detectChanges();
+      expect(t.fixture.nativeElement.textContent).not.toContain('6.54321');
+      expect(t.fixture.nativeElement.querySelector('app-generation-credits')).toBeNull();
+      http.verify();
+    } finally {
+      if (stored === null) localStorage.removeItem('service-region');
+      else localStorage.setItem('service-region', stored);
+    }
+  });
+
+  it('gives up a slow balance check without blocking generation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(credits).flush(snapshotOf(1_000_000));
+    t.fixture.detectChanges();
+    vi.useFakeTimers();
+    try {
+      const call = t.click();
+      const pending = http.expectOne(credits);
+      vi.advanceTimersByTime(5001);
+      t.fixture.detectChanges();
+      expect(pending.cancelled).toBe(true);
+      expect(t.fixture.nativeElement.textContent).toContain('额度暂时查不到');
+      expect(t.page.generating).toBe(true);
+      await t.complete(call);
+      http.expectOne(credits).flush(snapshotOf(500_000));
+      t.fixture.detectChanges();
+      expect(t.page.canApply).toBe(true);
+      http.verify();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('avoids credit reads on the automatic layout', async () => {
+    await mount(false, undefined, 'automatic', true);
+    TestBed.inject(HttpTestingController).expectNone(credits);
+  });
 
   it('waits for the MQTT panel before generating from local fields when there is no saved layout', async () => {
     let finish!: (record: null) => void;
