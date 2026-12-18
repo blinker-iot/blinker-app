@@ -62,8 +62,9 @@ async function bindControlledNativePort(){
  for(const name of ['getMtu','requestConnectionPriority'])vi.spyOn(implementation,name).mockImplementation(method('BluetoothLe',name));
 }
 
-// ng test runs from the App checkout; the reviewed service checkout is its sibling.
-const I=resolve(process.cwd(),'../aily-blinker-services');
+// Use reviewed Node protocol fixtures only. Independent worktrees can point
+// at the same source without linking the server into the App checkout.
+const I=resolve(process.cwd(), process.env['BLINKER_TASK_SERVER_FIXTURE_ROOT'] || '../aily-blinker-services');
 const requireSource=createRequire(import.meta.url);
 // Load unchanged public CJS source in one server realm. JSDOM replaces global
 // Uint8Array; normal Node Buffer must retain its native constructor relationship.

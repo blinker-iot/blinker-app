@@ -81,8 +81,9 @@ export class TaskStatusComponent {
   }
   async retry(): Promise<void> {
     if (!this.timer.canRetry) return;
+    const expected = this.timer.journal;
     if (await this.confirm('恢复原请求？', '使用原请求号和参数重新提交；如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。'))
-      await this.timer.retry();
+      await this.timer.retry(expected);
   }
   async forget(): Promise<void> {
     const expected = this.timer.journal;

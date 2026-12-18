@@ -258,7 +258,8 @@ export class TimerService implements OnDestroy {
     return this.canAct && !this.recoveryUnsupported
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
-  get canRetry(): boolean { return this.canAct && !!this.pending && !this.journal.held && !this.canInitialize && !this.recoveryUnsupported; }
+  get canRetry(): boolean { return this.canAct && !!this.pending && !this.journal.held && !this.canInitialize
+    && !this.recoveryUnsupported && this.lastCode !== 'TASK_JOURNAL_CHANGED'; }
   private get recoveryUnsupported(): boolean { return this.lastCode === 'TASK_AUTHORITY_RECOVERY_UNSUPPORTED'; }
   private lastCode = '';
   private directAllowed(): boolean {
@@ -536,10 +537,13 @@ export class TimerService implements OnDestroy {
       ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch, undefined, deadline)
       : this.client.submit(this.id, intent, signal, onDispatch, undefined, deadline), refreshAfter, authorityRecovery, intent.operation);
   }
-  async retry(): Promise<boolean> {
+  async retry(expected: TaskPendingState = this.journal): Promise<boolean> {
     this.checkIdleConnection();
     if (!this.canRetry) return false;
-    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline), true, false, 'retry');
+    if (JSON.stringify(expected) !== JSON.stringify(this.journal)) {
+      this.fail(new Error('TASK_JOURNAL_CHANGED')); return false;
+    }
+    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline, expected), true, false, 'retry');
   }
   // UI must first show the fresh table and explicitly explain that this is NOT
   // a device cancellation. Exact request comparison prevents clearing a new intent.
@@ -647,9 +651,8 @@ export class TimerService implements OnDestroy {
           if (performance.now() >= deadline) { reject(new Error(code)); child.abort(); }
           else resolve(value);
         }, error => {
-          // The BLE deadline check may win the race against our timeout.
-          if (this.displayedCarrier() === 'ble-typed-v3' && error instanceof Error
-              && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
+          // A carrier deadline check may win the race against our timeout.
+          if (error instanceof Error && error.message === 'TASK_DEADLINE_EXPIRED' && performance.now() >= deadline) {
             reject(new Error(code)); child.abort();
           } else reject(error);
         });

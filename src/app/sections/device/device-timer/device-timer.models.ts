@@ -64,6 +64,7 @@ export function taskErrorText(error: unknown): string {
   if (taskErrorCode(error) === 'TASK_READBACK_TIMEOUT') return '3 秒内未收到完整任务列表，请手动查询。';
   const code = taskErrorCode(error);
   const messages: Record<string, string> = {
+    TASK_JOURNAL_CHANGED: '请求记录已变化，请重新查询并核对当前任务。',
     TASK_SCOPE_REQUIRED: '设备尚未启用本机任务，请明确确认后启用。',
     TASK_AUTHORITY_REQUIRED: '任务授权尚未就绪，请确认后启用/同步授权。',
     TASK_AUTHORITY_ALREADY_CURRENT: '当前任务授权已有确认，请重新查询核对；不会自动清除未确认请求。',

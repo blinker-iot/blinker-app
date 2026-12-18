@@ -20,7 +20,7 @@ export interface TaskApiTiming {
 }
 export type TaskTimingObserver = (timing: TaskApiTiming) => void;
 // A local HTTP-start observation, not proof of Broker delivery or device receipt.
-export interface TaskApi { execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse>;
+export interface TaskApi { execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse>;
   supportsSnapshot?(id: string): boolean;
   snapshot?(id: string, request: TaskSnapshotRequest, signal: AbortSignal, onTiming?: TaskTimingObserver): Promise<unknown>;
 }
@@ -28,13 +28,20 @@ export interface TaskApi { execute(id: string, request: TaskRequest, signal: Abo
 function notifyDispatch(callback?: () => void): void {
   try { callback?.(); } catch { /* Diagnostics must not change request or journal outcomes. */ }
 }
+// A WebView may resume an IDB or pacing continuation before servicing the
+// page's overdue timeout callback. Never let that continuation start more I/O.
+function assertCloudDispatch(signal: AbortSignal, limitMonotonic?: number): void {
+  signal.throwIfAborted();
+  if (limitMonotonic !== undefined && !(performance.now() < limitMonotonic)) throw new Error('TASK_DEADLINE_EXPIRED');
+}
 export class HttpTaskApi implements TaskApi {
   private nextAt = 0;
   private pacedReadDevice?: string;
   private active = 0;
   private canNegotiateRead = false;
   constructor(private readonly http: HttpClient) {}
-  async execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void): Promise<TaskResponse> {
+  async execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, _onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
+    assertCloudDispatch(signal, limitMonotonic);
     const pacedDevice = this.pacedReadDevice;
     this.pacedReadDevice = undefined;
     // Consume on the next attempt; overlapping calls cannot renew the hint.
@@ -50,10 +57,10 @@ export class HttpTaskApi implements TaskApi {
       if (delay > 0 && !(read && pacedDevice === id)) {
         await firstValueFrom(timer(delay).pipe(takeUntil(fromEvent(signal, 'abort'))));
       }
-      signal.throwIfAborted();
+      assertCloudDispatch(signal, limitMonotonic);
       try {
         notifyDispatch(onDispatch);
-        signal.throwIfAborted();
+        assertCloudDispatch(signal, limitMonotonic);
         const response = await firstValueFrom(this.http.post<{ status: number; data: unknown }>(
           API.DEVICE_V2.TASKS(id), owned, { observe: 'response' },
         ).pipe(timeout(20000), takeUntil(fromEvent(signal, 'abort'))));
@@ -141,11 +148,12 @@ export class DeviceTaskClient {
         }finally{selected.nonceReservation?.release();}
       }
       // The storage port must resolve only after its durable commit, not a JS cache write.
+      assertCloudDispatch(signal, limitMonotonic);
       await this.storage.setItem(key, JSON.stringify(request));
-      return this.send(account, key, id, request, signal, 'pending', onDispatch, onTiming);
+      return this.send(account, key, id, request, signal, 'pending', onDispatch, onTiming, limitMonotonic);
     });
   }
-  async retry(id: string, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
+  async retry(id: string, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number, expected?: TaskPendingState): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     const deadline = taskOperationDeadline(limitMonotonic);
@@ -153,13 +161,16 @@ export class DeviceTaskClient {
       const state = this.carrierFor(id) === 'ble-typed-v3'
         ? await this.storageWithin(key, deadline, signal, () => this.load(key))
         : await this.load(key);
+      // Another retained view may have replaced the journal during the
+      // confirmation dialog. Only the reviewed request is authorized.
+      if (expected && !same(state, expected)) throw new Error('TASK_JOURNAL_CHANGED');
       if (!state.pending) throw new Error('TASK_NO_PENDING_INTENT');
       if(state.carrierRecord){
         assertTaskOperation(deadline, signal);
         const selected=carrierApi(this.api)?.captureCarrier(id,account,deadline);if(!selected||selected.carrier!=='ble-typed-v3')throw Error('TASK_CARRIER_CHANGED');
         return this.sendBle(account,key,id,state.carrierRecord,signal,'pending',selected,onDispatch,onTiming,true);}
       if (state.held) throw new Error('TASK_INTENT_HELD');
-      return this.send(account, key, id, state.pending, signal, 'pending', onDispatch, onTiming);
+      return this.send(account, key, id, state.pending, signal, 'pending', onDispatch, onTiming, limitMonotonic);
     });
   }
   // Called only after an explicit UI confirmation of authority recovery. Freeze
@@ -197,10 +208,10 @@ export class DeviceTaskClient {
         const authority = taskRequest({ contract: 'device-tasks/1', operation: 'initialize', requestId: base64UrlEncode(this.random()) });
         if (authority.requestId === state.pending.requestId) throw new Error('TASK_JOURNAL_CHANGED');
         state.authority = authority; state.held = true;
-        signal.throwIfAborted(); this.assertAccount(account);
+        assertCloudDispatch(signal, limitMonotonic); this.assertAccount(account);
         await this.saveRecovery(key, state);
       }
-      return this.send(account, key, id, state.authority, signal, 'authority', onDispatch, onTiming);
+      return this.send(account, key, id, state.authority, signal, 'authority', onDispatch, onTiming, limitMonotonic);
     });
   }
   async read(id: string, expectedRevision = 0, index: number | null = null, signal = new AbortController().signal): Promise<TaskResponse> {
@@ -234,9 +245,9 @@ export class DeviceTaskClient {
         return result;
       } finally { selected.nonceReservation?.release(); }
     });
-    const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
+    const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity, limitMonotonic);
     signal.throwIfAborted(); this.assertAccount(account);
-    const table = await this.readRecords(id, revision, count, signal, account);
+    const table = await this.readRecords(id, revision, count, signal, account, limitMonotonic);
     signal.throwIfAborted(); this.assertAccount(account);
     return { catalog, table };
   }
@@ -250,21 +261,21 @@ export class DeviceTaskClient {
       const journal=await this.inspect(id);signal.throwIfAborted();this.assertAccount(account);
       return {catalog,revision:table.revision,count:table.records.length,records:journal.pending?table.records:undefined,journal};
     }
-    const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity);
+    const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity, limitMonotonic);
     signal.throwIfAborted(); this.assertAccount(account);
     let journal = await this.inspect(id), records: TaskRecord[] | undefined;
     signal.throwIfAborted(); this.assertAccount(account);
     if (journal.pending) {
-      ({ records } = await this.readRecords(id, revision, count, signal, account));
+      ({ records } = await this.readRecords(id, revision, count, signal, account, limitMonotonic));
       journal = await this.inspect(id);
     }
     signal.throwIfAborted(); this.assertAccount(account);
     return { catalog, revision, count, records, journal };
   }
-  private async readCatalog(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void): Promise<{ catalog: TaskCatalog; revision: number; count: number }> {
+  private async readCatalog(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void, limitMonotonic?: number): Promise<{ catalog: TaskCatalog; revision: number; count: number }> {
     const account = this.capture(), key = this.key(account, id), generation = this.catalogGeneration;
     try {
-      const metadata = await this.query(id, { operation: 'catalog', fingerprint: null, index: null }, signal);
+      const metadata = await this.query(id, { operation: 'catalog', fingerprint: null, index: null }, signal, undefined, limitMonotonic);
       signal.throwIfAborted();
       this.assertAccount(account);
       if (metadata.evidence !== 'fresh' || metadata.result?.kind !== 'catalog') throw new Error('TASK_CATALOG_UNAVAILABLE');
@@ -280,7 +291,7 @@ export class DeviceTaskClient {
       this.catalogs.delete(key);
       const targets: Array<TaskCatalog['targets'][number]> = [];
       for (let index = 0; index < total; ++index) {
-        const response = await this.query(id, { operation: 'catalog', fingerprint, index }, signal);
+        const response = await this.query(id, { operation: 'catalog', fingerprint, index }, signal, undefined, limitMonotonic);
         this.assertAccount(account);
         const page = response.result;
         if (response.evidence !== 'fresh' || page?.kind !== 'target' || page.total !== total || page.capacity !== capacity
@@ -309,10 +320,10 @@ export class DeviceTaskClient {
     if (response.evidence !== 'fresh' || metadata?.kind !== 'metadata') throw new Error('TASK_TABLE_UNAVAILABLE');
     return this.readRecords(id, metadata.tableRevision, metadata.count, signal, account);
   }
-  private async readRecords(id: string, revision: number, count: number, signal: AbortSignal, account: DeviceV2AccountContext): Promise<TaskTable> {
+  private async readRecords(id: string, revision: number, count: number, signal: AbortSignal, account: DeviceV2AccountContext, limitMonotonic?: number): Promise<TaskTable> {
     const records: TaskRecord[] = [];
     for (let index = 0; index < count; ++index) {
-      const response = await this.read(id, revision, index, signal);
+      const response = await this.query(id, { operation: 'read', expectedRevision: revision, index }, signal, undefined, limitMonotonic);
       this.assertAccount(account);
       const page = response.result;
       if (response.evidence !== 'fresh' || page?.kind !== 'record' || page.count !== count
@@ -322,11 +333,11 @@ export class DeviceTaskClient {
     signal.throwIfAborted(); this.assertAccount(account);
     return { revision, records };
   }
-  private query(id: string, intent: Extract<TaskIntent, { operation: 'read' | 'catalog' }>, signal: AbortSignal, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
+  private query(id: string, intent: Extract<TaskIntent, { operation: 'read' | 'catalog' }>, signal: AbortSignal, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
     signal.throwIfAborted();
     const account = this.capture(), key = this.key(account, id);
     const request = taskRequest({ contract: 'device-tasks/1', requestId: base64UrlEncode(this.random()), ...intent });
-    const routed=carrierApi(this.api),deadline=taskOperationDeadline(),ble=routed?.selectCarrier(id,account)==='ble-typed-v3';
+    const routed=carrierApi(this.api),deadline=taskOperationDeadline(limitMonotonic),ble=routed?.selectCarrier(id,account)==='ble-typed-v3';
     const initial=ble?routed!.captureCarrier(id,account,deadline):undefined;initial?.assertCurrent();
     if(ble)return this.exclusive(key,async()=>{
       assertTaskOperation(deadline,signal);
@@ -338,25 +349,31 @@ export class DeviceTaskClient {
       this.assertAccount(account);assertTaskOperation(deadline,signal);return response;}
       finally{selected.nonceReservation?.release();}
     });
-    return this.exclusive(key, () => this.send(account, key, id, request, signal, undefined, undefined, onTiming));
+    return this.exclusive(key, () => this.send(account, key, id, request, signal, undefined, undefined, onTiming, limitMonotonic));
   }
   private async exclusive<T>(key: string, action: () => Promise<T>): Promise<T> {
     if (this.active.has(key)||this.storagePending.has(key)) throw new Error('TASK_BUSY');
     this.active.add(key);
     try { return await action(); } finally { this.active.delete(key); }
   }
-  private async send(account: DeviceV2AccountContext, key: string, id: string, request: TaskRequest, signal: AbortSignal, lane?: 'pending' | 'authority', onDispatch?: () => void, onTiming?: TaskTimingObserver): Promise<TaskResponse> {
+  private async send(account: DeviceV2AccountContext, key: string, id: string, request: TaskRequest, signal: AbortSignal, lane?: 'pending' | 'authority', onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
+      assertCloudDispatch(signal, limitMonotonic);
       const before = lane ? await this.load(key) : undefined;
       if (lane && (!same(before?.[lane], request) || (lane === 'pending' && before?.held))) throw new Error('TASK_JOURNAL_CHANGED');
-      signal.throwIfAborted(); this.assertAccount(account);
+      assertCloudDispatch(signal, limitMonotonic); this.assertAccount(account);
       // An authority operation may alter device access even when its outcome
       // is unknown. Forget display targets, never the durable intent, and keep
       // an older in-flight directory from repopulating the cache afterwards.
       if (request.operation === 'initialize') this.clearCatalogs();
       const routed=carrierApi(this.api);
-      const response = taskResponse(await (routed?routed.executeCloud(id,request,signal,onDispatch ? () => notifyDispatch(onDispatch) : undefined,onTiming):this.api.execute(id, request, signal,
-        onDispatch ? () => notifyDispatch(onDispatch) : undefined, onTiming)), id, request);
+      const dispatch = onDispatch ? () => notifyDispatch(onDispatch) : undefined;
+      const response = taskResponse(await (routed
+        ? routed.executeCloud(id, request, signal, dispatch, onTiming, limitMonotonic)
+        : this.api.execute(id, request, signal, dispatch, onTiming, limitMonotonic)), id, request);
       signal.throwIfAborted(); this.assertAccount(account);
+      // A completed write must still settle its exact verified journal. Reads
+      // have no such obligation and must not advance an expired snapshot.
+      if (!lane) assertCloudDispatch(signal, limitMonotonic);
       if (lane) {
         const retained = await this.load(key);
         if (!same(retained, before)) throw new Error('TASK_JOURNAL_CHANGED');

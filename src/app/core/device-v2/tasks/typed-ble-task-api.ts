@@ -68,12 +68,14 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    this.budgets.set(choice,{metadata:0});return choice;
   }catch(error){context.reservation.release();throw error;}
  }
- execute(id:string,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver){
-  const choice=this.captureCarrier(id,this.account());
-  if(choice.carrier==='cloud-v1')return this.cloud.execute(id,request,signal,onDispatch,onTiming);
+ execute(id:string,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,limitMonotonic?:number){
+  const choice=this.captureCarrier(id,this.account(),taskOperationDeadline(limitMonotonic));
+  if(choice.carrier==='cloud-v1')return this.executeCloud(id,request,signal,onDispatch,onTiming,limitMonotonic);
   return this.executeCarrier(choice,request,signal,onDispatch,onTiming);
  }
- executeCloud(id:string,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver){return this.cloud.execute(id,request,signal,onDispatch,onTiming);}
+ executeCloud(id:string,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,limitMonotonic?:number){
+  return this.cloud.execute(id,request,signal,onDispatch,onTiming,limitMonotonic);
+ }
  supportsSnapshot(id:string){return this.selectCarrier(id,this.account())==='cloud-v1'?this.cloud.supportsSnapshot?.(id)===true:false;}
  snapshot(id:string,request:any,signal:AbortSignal,onTiming?:TaskTimingObserver){
   const c=this.captureCarrier(id,this.account());need(c.carrier==='cloud-v1'&&this.cloud.snapshot,'TASK_CARRIER_MISMATCH');return this.cloud.snapshot!(id,request,signal,onTiming);
