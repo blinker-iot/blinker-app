@@ -31,7 +31,7 @@ export const timerBleRouteProvider = {
         && environment.deployment.directAccess && Capacitor.isNativePlatform()
         && route.snapshot.paramMap.get('id') === id && !!taskCarrierBinding(profile, account, id),
       hasCredential: id => injector.get(DeviceV2BleService).hasActiveCredential(id),
-      open: (id, signal) => injector.get(DeviceUiPort).openConnection(id, signal),
+      open: (id, signal) => injector.get(DeviceUiPort).openTaskDirectConnection(id, signal),
       ready: id => !!injector.get(DeviceV2BleService).captureAdminTaskPrivateContext(id),
       changes: id => {
         const ble = injector.get(DeviceV2BleService);

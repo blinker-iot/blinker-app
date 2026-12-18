@@ -19,6 +19,12 @@ import {constantTimeEqual} from '../ble-direct/crypto';
 import {BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
 
 function need(v:unknown,code='TASK_OUTCOME_UNKNOWN'):asserts v {if(!v)throw Error(code);}
+function assertBeginWindow(expiresAt: number): void {
+  // Begin has not issued a grant. A server deadline outside its entire
+  // lifetime is a timing problem, not evidence of a lost device result.
+  const now = Date.now();
+  need(expiresAt > now && expiresAt <= now + 15000, 'TASK_BLE_TIME_WINDOW_INVALID');
+}
 type Evidence=Awaited<ReturnType<AdminTaskPrivateLease['commit']>>;
 type BlePorts=Pick<DeviceV2BleService,'captureAdminTaskPrivateLease'|'captureAdminTaskPrivateContext'|'prepareAdminTaskConnection'>;
 interface RamEvidence {lease:AdminTaskPrivateLease;pair:Evidence;challenge:Uint8Array;request:TaskRequest;peer:Readonly<DigestPeer>;attemptId:string;expiresAt:number;operationClass:number;timer:ReturnType<typeof setTimeout>;}
@@ -161,7 +167,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    let taskChallengeAt:number|undefined;
    if(request.operation==='initialize'){
     begin=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'begin',operationClass:tag,peer,requestId:request.requestId});
-    need(begin.authority&&begin.expiresAt!>Date.now());const auth=begin.authority;
+    need(begin.authority);assertBeginWindow(begin.expiresAt!);const auth=begin.authority;
     const authorityWall=Math.min(c.deadline.wall,begin.expiresAt!);
     const authorityDeadline={wall:authorityWall,monotonic:Math.min(c.deadline.monotonic,performance.now()+authorityWall-Date.now())};check();
     publicationDeadline=authorityDeadline;
@@ -185,7 +191,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    // Publish only after the existing checkpoints. Authority begins before its
    // own challenge, so keep its original timestamp here.
    this.nextChallenge.set(peer.sessionId,(taskChallengeAt??performance.now())+250);
-   need(begin.expiresAt!>Date.now()&&begin.expiresAt!<=Date.now()+15000);const wall=Math.min(publicationDeadline.wall,begin.expiresAt!);
+   assertBeginWindow(begin.expiresAt!);const wall=Math.min(publicationDeadline.wall,begin.expiresAt!);
    lease.restrictDeadline?.({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});check();
    const issued=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'issue',operationClass:tag,peer,attemptId:begin.attemptId,exactChallenge:base64UrlEncode(challenge)});
    need(issued.requestId===request.requestId);await save({phase:'issued'});check();

@@ -100,6 +100,7 @@ export function taskErrorText(error: unknown): string {
     TASK_INTENT_HELD: '原操作已暂停重提，请查询任务并明确核对。同步授权不会重发原操作。',
     TASK_REQUEST_CONFLICT: '本次操作与原请求冲突。请先查询原请求的结果，核对设备和任务设置，勿重复提交。',
     TASK_BLE_AUTHORITY_CHANGED: '蓝牙定时授权已变化，请先核对当前设备的绑定账号，再查询原请求的结果。',
+    TASK_BLE_TIME_WINDOW_INVALID: '蓝牙定时授权时间异常。请开启手机自动设置时间，检查网络后手动查询。',
     TASK_ISSUER_UNAVAILABLE: '暂时无法确认蓝牙定时授权。请检查手机网络，稍后查询任务结果，勿重复提交。',
     TASK_BLE_AUTH_SERVICE_UNAVAILABLE: '无法访问此设备的蓝牙定时授权服务。请核对设备绑定和服务版本，勿重复下发。',
     TASK_BOOTSTRAP_STATUS_UNAVAILABLE: '蓝牙定时需要手机联网确认授权。请检查手机网络，稍后手动查询。',

@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readCloudSnapshotProfile } from '../src/app/core/device-v2/tasks/cloud-snapshot-profile.ts';
+import { cloudPhoneTimerProfile } from '../src/environments/cloud-phone-timer.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const presets = new Map([
@@ -18,31 +19,63 @@ function check(ok) {
   if (!ok) throw Error('Invalid timer snapshot preset or pinned external profile');
 }
 
-export function validateTimerProfile(preset, text) {
+function timerPreset(preset) {
   const entry = presets.get(preset);
   check(entry);
   const base = readFileSync(join(root, 'src/environments/environment.' + entry[1] + '.ts'), 'utf8');
   const origins = [...base.matchAll(/\bgatewayBaseUrl:\s*['"]([^'"]+)['"]/g)];
-  const bindings = readCloudSnapshotProfile(text);
-  check(origins.length === 1 && bindings.length > 0 && bindings.every(row => row.authority === origins[0][1]));
-  return entry[0];
+  check(origins.length === 1);
+  return { configuration: entry[0], origin: origins[0][1] };
 }
 
-export function timerBuildArgs(preset, env) {
-  const path = env.BLINKER_CLOUD_TIMER_PROFILE, pin = env.BLINKER_CLOUD_TIMER_SHA256;
+export function validateTimerProfile(preset, text) {
+  const { configuration, origin } = timerPreset(preset);
+  const bindings = readCloudSnapshotProfile(text);
+  check(bindings.length > 0 && bindings.every(row => row.authority === origin));
+  return configuration;
+}
+
+function pinnedText(path, pin, limit) {
   check(typeof path === 'string' && isAbsolute(path) && typeof pin === 'string' && /^[a-f0-9]{64}$/.test(pin));
   const stat = lstatSync(path);
-  check(stat.isFile() && stat.size > 0 && stat.size <= 4096);
+  check(stat.isFile() && stat.size > 0 && stat.size <= limit);
   const rel = relative(realpathSync(root), realpathSync(path));
   check(isAbsolute(rel) || rel.startsWith('..' + sep));
   const bytes = readFileSync(path);
-  check(createHash('sha256').update(bytes).digest('hex') === pin);
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes).trim();
-  const configuration = validateTimerProfile(preset, text);
+  check(bytes.length === stat.size && createHash('sha256').update(bytes).digest('hex') === pin);
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes).trim();
+}
+
+// The two selectors can be built independently. A partial pair or an
+// overlapping card must never produce a different build from the one requested.
+export function timerBuildArgs(preset, env) {
+  const { configuration, origin } = timerPreset(preset);
+  const cloud = env.BLINKER_CLOUD_TIMER_PROFILE !== undefined || env.BLINKER_CLOUD_TIMER_SHA256 !== undefined;
+  const ble = env.BLINKER_CLOUD_BLE_TIMER_PROFILE !== undefined || env.BLINKER_CLOUD_BLE_TIMER_SHA256 !== undefined;
+  check((cloud || ble) && (!ble || preset === 'cloud-phone-qa'));
+  const flags = [];
+  let snapshots;
+  if (cloud) {
+    const text = pinnedText(env.BLINKER_CLOUD_TIMER_PROFILE, env.BLINKER_CLOUD_TIMER_SHA256, 4096);
+    validateTimerProfile(preset, text);
+    snapshots = readCloudSnapshotProfile(text);
+    flags.push('--define=BLINKER_CLOUD_TASK_SNAPSHOT=' + JSON.stringify(text));
+  }
+  if (ble) {
+    const build = JSON.parse(readFileSync(join(root, 'angular.json'), 'utf8')).projects.app.architect.build;
+    const selected = build.configurations[preset];
+    const files = selected.fileReplacements;
+    check(selected.browser === 'src/main.phone-qa.ts' && files.length === 1
+      && files[0].replace === 'src/environments/environment.ts'
+      && files[0].with === 'src/environments/environment.cloud-phone-qa.ts');
+    const text = pinnedText(env.BLINKER_CLOUD_BLE_TIMER_PROFILE, env.BLINKER_CLOUD_BLE_TIMER_SHA256, 2048);
+    cloudPhoneTimerProfile(text, origin, snapshots);
+    flags.push('--define=BLINKER_CLOUD_BLE_TIMER=' + JSON.stringify(text));
+  }
   const output = 'dist/task-snapshot-qa/' + preset + '-' + randomUUID();
   return { output, args: [join(root, 'node_modules/@angular/cli/bin/ng.js'), 'build', 'app',
     '--configuration=' + configuration, '--output-path=' + output, '--delete-output-path=false',
-    '--define=BLINKER_CLOUD_TASK_SNAPSHOT=' + JSON.stringify(text)] };
+    ...flags] };
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

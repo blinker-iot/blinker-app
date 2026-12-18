@@ -792,6 +792,20 @@ function decodeStoredCredential(stored: StoredCredential): BleControllerCredenti
   }
 }
 
+// A paired Cloud card retains its WiFiProv material and may refer to a shared
+// root. The registration created from it is a separate grant, never a source.
+export function isOriginalWiFiProvTaskAdmin(c: Partial<BleControllerCredential>, id: string): boolean {
+  if (c.logicalDeviceId !== id || !id.startsWith('device_') || c.source !== 'wifiprov'
+    || c.state !== 'active' || c.keyRotation || !c.cloudContext || c.registrationContext !== undefined
+    || (c.presenceBinding && c.presenceBinding.materialOwnerLogicalDeviceId !== id)) return false;
+  try {
+    // Reuse persistence checks including the independent Cloud key version,
+    // locator, admin version, permissions and root reference consistency.
+    validateCredential(c as BleControllerCredential);
+    return logicalDevicePeerId(id).some(Boolean);
+  } catch { return false; }
+}
+
 function validateCredential(credential: BleControllerCredential): void {
   try {
     logicalDevicePeerId(credential.logicalDeviceId);

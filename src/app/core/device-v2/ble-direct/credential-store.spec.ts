@@ -20,6 +20,7 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({
 import {
   BleControllerCredential,
   CapacitorBleControllerCredentialStore,
+  isOriginalWiFiProvTaskAdmin,
 } from './credential-store';
 import { base64UrlEncode } from './wire';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
@@ -37,6 +38,25 @@ describe('BLE controller credential storage', () => {
     credentialVersion: 1, permissions: 15,
     cloudContext: { credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ' },
     intentId: new Uint8Array(), commitId: new Uint8Array(), receipt: new Uint8Array(),
+  });
+
+  it('accepts only the active WiFiProv owner of the requested original card', () => {
+    const pending = wifiPending(), id = pending.logicalDeviceId;
+    const active = { ...pending, state: 'active' as const };
+    expect(isOriginalWiFiProvTaskAdmin(active, id)).toBe(true);
+    expect(isOriginalWiFiProvTaskAdmin(active, id.slice(0, -1) + '2')).toBe(false);
+    const alias = 'ble_AAECAwQFBgcICQoLDA0ODw';
+    expect(isOriginalWiFiProvTaskAdmin({ ...active, logicalDeviceId: alias }, alias)).toBe(false);
+    for (const change of [
+      pending, { permissions: 1 }, { credentialVersion: 2 }, { cloudContext: undefined },
+      { cloudContext: { credentialVersion: 0, locator: active.cloudContext!.locator } },
+      { cloudContext: { credentialVersion: 2, locator: 'AAAAAAAAAAAAAAAAAAAAAA' } },
+      { source: 'access-registration' }, { keyRotation: { phase: 'prepared' } },
+      { registrationContext: {} }, { presenceBinding: { materialOwnerLogicalDeviceId: alias } },
+      { deviceInstanceId: new Uint8Array(16) }, { intentId: new Uint8Array(16) },
+    ]) {
+      expect(isOriginalWiFiProvTaskAdmin({ ...active, ...change } as BleControllerCredential, id)).toBe(false);
+    }
   });
 
   const enrollment = (): BleControllerCredential => ({

@@ -12,6 +12,7 @@ import {
   BleControllerCredential,
   BleControllerCredentialStore,
   clearBleControllerCredentialSecrets,
+  isOriginalWiFiProvTaskAdmin,
 } from './credential-store';
 import {
   BleDirectCrypto,
@@ -785,7 +786,8 @@ export class BleDirectClient {
     const ordinary = credential as Partial<BleControllerCredential>;
     const requestTyped = !registration && this.typedAdminTasksEnabled === true && !!checkTransport && !!checkScope
       && ordinary.state === 'active' && ordinary.permissions === 15 && !ordinary.keyRotation
-      && !ordinary.cloudContext && (ordinary.source ?? 'enrollment') === 'enrollment';
+      && ((!ordinary.cloudContext && (ordinary.source ?? 'enrollment') === 'enrollment')
+        || isOriginalWiFiProvTaskAdmin(ordinary, logicalDeviceId));
     const requestMode = !registration && this.maintenanceEnabled && !!checkScope && !!checkTransport &&
       !!this.link.captureRetirementOwner && eligibleAdmin(ordinary) && ordinary.logicalDeviceId === logicalDeviceId;
     const check = () => { registration?.check(); if (requestTyped || requestMode) { checkTransport!(); checkScope!(); this.checkAccount?.(); } };
@@ -1127,7 +1129,10 @@ export class BleDirectClient {
     const scope = this.typedAdminTasksEnabled || this.maintenanceEnabled ? this.store.captureScope?.(logicalDeviceId) : undefined;
     const credential = await this.store.load(logicalDeviceId);
     if (!credential) throw new Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
-    try { scope?.(); } catch (error) { clearBleControllerCredentialSecrets(credential); throw error; }
+    try {
+      scope?.();
+      if (credential.logicalDeviceId !== logicalDeviceId) throw Error('BLE_DIRECT_TARGET_MISMATCH');
+    } catch (error) { clearBleControllerCredentialSecrets(credential); throw error; }
     if (scope) this.credentialScopes.set(credential, scope);
     return credential;
   }

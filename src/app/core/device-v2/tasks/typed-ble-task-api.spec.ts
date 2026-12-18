@@ -97,6 +97,7 @@ function rowBytes(r:any){return a([u(r.taskId),u(r.definitionRevision),u(r.consu
 
 export interface Stage2IssuerTransportReply {status:number;headers:Record<string,string>;body:unknown;}
 export interface Stage2FixtureOptions {
+ beginRemainingMs?: number;
  additionalTarget?:boolean;
  count?:number;sealed?:boolean;selected?:boolean;listEnabled?:boolean;loseComplete?:boolean;mutateAfterFirstList?:boolean;wideRecords?:boolean;
  issuerTransport?:(id:string,body:DigestRequest)=>Promise<Stage2IssuerTransportReply>;
@@ -145,12 +146,17 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const previousStorage=Object.getOwnPropertyDescriptor(globalThis,'localStorage'),storageValues=new Map<string,string>();
  Object.defineProperty(globalThis,'localStorage',{configurable:true,value:{getItem:(k:string)=>storageValues.get(k)??null,setItem:(k:string,v:string)=>storageValues.set(k,v),removeItem:(k:string)=>storageValues.delete(k)}});
  const presenceKey=bytes(16,31);
- const credential={state:'active' as const,source:'enrollment' as const,logicalDeviceId:deviceId,deviceInstanceId:instance,accessEpoch,controllerId,
-  controllerSecret:pair.adminSecret,credentialVersion,permissions,intentId:bytes(16,7),commitId:bytes(16,8),receipt:bytes(1,9),
+ const original=deviceId.startsWith('device_');
+ const credential={state:'active' as const,logicalDeviceId:deviceId,deviceInstanceId:instance,accessEpoch,controllerId,
+  controllerSecret:pair.adminSecret,credentialVersion,permissions,
+  ...(original?{source:'wifiprov' as const,cloudContext:{credentialVersion:2,locator:base64UrlEncode(new Uint8Array(locator))},
+   intentId:new Uint8Array(),commitId:new Uint8Array(),receipt:new Uint8Array()}:
+   {source:'enrollment' as const,intentId:bytes(16,7),commitId:bytes(16,8),receipt:bytes(1,9)}),
   ...(normalNative?{presenceKeys:[{state:'current' as const,accessEpoch,version:1,key:presenceKey}]}:{})};
  const authDataChanged=new Subject<void>(),visibility={active:new BehaviorSubject(true)};
  const data:any={auth:{uuid:binding?.accountId??'synthetic-owner',accessToken:'synthetic-access',refreshToken:'synthetic-refresh'},sessionEpoch:1,authDataChanged,
-  deviceDataLoader:new BehaviorSubject(false),device:{dict:{[deviceId]:{deviceType:'ble',config:{mode:'bbp2',customName:'synthetic'}}}},getDevice:(id:string)=>data.device.dict[id]};
+  deviceDataLoader:new BehaviorSubject(false),device:{dict:{[deviceId]:{deviceType:original?'diy':'ble',cloudEnabled:original,
+    config:{mode:'bbp2',customName:'synthetic',disabled:false,isShared:false}}}},getDevice:(id:string)=>data.device.dict[id]};
  const manifests:any={load:vi.fn(()=>undefined),save:vi.fn()};
  const authEpoch=data.sessionEpoch;
  bindAuthSessionScope(data.auth,captureAuthSessionScope(),()=>data.sessionEpoch===authEpoch);
@@ -179,7 +185,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
    const common={contract:input.contract,action:input.action,logicalDeviceId:deviceId,operationClass:input.operationClass,requestId:input.requestId??attempts.get(input.attemptId)?.requestId};
    let result:any;
    if(input.action==='begin'){
-    const attemptId=randomUUID(),expiresAt=Date.now()+10000,authority=input.operationClass<=2?{taskScope:base64UrlEncode(scope),expectedRoot:base64UrlEncode(bytes(32,0)),replacementRoot:base64UrlEncode(root)}:null;
+    const attemptId=randomUUID(),expiresAt=Date.now()+(options.beginRemainingMs??10000),authority=input.operationClass<=2?{taskScope:base64UrlEncode(scope),expectedRoot:base64UrlEncode(bytes(32,0)),replacementRoot:base64UrlEncode(root)}:null;
     attempts.set(attemptId,{...input,attemptId,expiresAt,requestId:input.requestId,state:'PREPARED',resultDigest:null});result={...common,attemptId,expiresAt,authority};
    }else if(input.action==='lookup'){
     const row=[...attempts.values()].find(r=>r.requestId===input.requestId&&r.operationClass===input.operationClass&&r.operationDigest===input.operationDigest);if(!row)throw Error('not found');
@@ -409,6 +415,29 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   }finally{await f.close();}
   expect(f.nativePortStats).toMatchObject({nativeOwnerCount:0,releases:1});
  },20000);
+ it.each([-1000,16000])('reports an invalid authorization window (%i ms) before issue, without cloud fallback',async beginRemainingMs=>{
+  const f=await createNormalTimerBleFixture({beginRemainingMs});
+  try{
+   await f.timer.open(f.deviceId);
+   expect(f.timer.ready).toBe(false);
+   expect(f.timer.error).toContain('自动设置时间');
+   expect(f.trace.http.map(entry=>entry.action)).toEqual(['begin']);
+   expect(f.trace.signatures).toBe(0);
+  }finally{await f.close();}
+ });
+ it('stops a clock-skewed authority initialization before sending any BLE preparation',async()=>{
+  const f=await createNormalTimerBleFixture({beginRemainingMs:16000,syntheticBinding:{
+   accountId:'synthetic-owner',deviceId:SYNTHETIC_BLE_TASK_ID,deviceInstanceId:bytes(16,2),
+   controllerId:bytes(16,5),taskScope:null,rootDigest:bytes(32,4),accessEpoch:1,
+   credentialVersion:1,permissions:15,serverKeyId:1,algorithm:2,
+  }});
+  try{
+   await expect(f.client.submit(f.deviceId,{operation:'initialize'})).rejects.toThrow('TASK_BLE_TIME_WINDOW_INVALID');
+   expect(f.trace.http.map(entry=>entry.action)).toEqual(['begin']);
+   expect(f.trace.ble).toHaveLength(0);
+   expect(f.trace.signatures).toBe(0);
+  }finally{await f.close();}
+ });
  it('normal factory uses actual DI profile gate, completes fresh directory/List/all records/final closure on one connection',async()=>{
   const f=await createNormalTimerBleFixture();try{await f.timer.open(f.deviceId);expect(f.timer.ready,JSON.stringify({code:f.timer.error,http:f.trace.http.map(x=>x.action),errors:f.backendErrors.map(e=>(e as Error).stack)})).toBe(true);expect(f.timer.records).toHaveLength(4);expect(f.timer.capacity).toBe(4);
    expect(f.listPages).toBeGreaterThanOrEqual(1);expect(f.trace.ble.some(r=>r.tag===12)).toBe(true);expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===8)).toHaveLength(1);

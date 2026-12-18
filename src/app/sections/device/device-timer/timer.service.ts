@@ -3,6 +3,7 @@ import { Inject, Injectable, InjectionToken, OnDestroy, Optional, inject, signal
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
+import { directTaskCard } from '../../../core/device-v2/device-routing';
 import { DeviceTaskClient, HttpTaskApi, TaskPendingState } from '../../../core/device-v2/tasks/client';
 import { cloudSnapshotSelector } from '../../../core/device-v2/tasks/cloud-snapshot-profile';
 import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
@@ -129,7 +130,7 @@ export class TimerService implements OnDestroy {
     return parts.join('；');
   }
   private controller?: AbortController;
-  private direct?: { scope: object; link?: DeviceUiConnection; changes?: Subscription; checkingJournal?: boolean };
+  private direct?: { scope: object; card: 'ble' | 'diy'; link?: DeviceUiConnection; changes?: Subscription; checkingJournal?: boolean };
   private readonly interrupted = signal(false);
   get reconnectRequired(): boolean { return this.interrupted(); }
   // The editor compares this opaque identity only. A replacement grant may
@@ -140,7 +141,7 @@ export class TimerService implements OnDestroy {
   get timingJson(): string { return clientTimings.json('timer'); }
   get clientTimingText(): string { return clientTimingSummary('timer'); }
   private resumeId?: string;
-  private resumeGrant?: object;
+  private resumeGrant?: Pick<NonNullable<TimerService['direct']>, 'scope' | 'card'>;
   private account?: DeviceV2AccountContext;
   // Only describe the carrier selected during a validated open. Rendering and
   // error recovery must never initiate account capture or choose a fallback.
@@ -171,7 +172,7 @@ export class TimerService implements OnDestroy {
     }
     if (visibility) this.subscription.add(visibility.active.subscribe(active => {
       if (!active && (this.controller || this.readFailed)) {
-        const id = this.id, account = this.account, grant = this.direct?.scope;
+        const id = this.id, account = this.account, grant = this.direct && { scope: this.direct.scope, card: this.direct.card };
         // Preserve a failed read as a manual recovery state, not a foreground
         // retry trigger. Still abort and release all work while hidden.
         if (this.readFailed) {
@@ -186,7 +187,8 @@ export class TimerService implements OnDestroy {
         const id = this.resumeId, grant = this.resumeGrant;
         this.resumeId = undefined; this.resumeGrant = undefined;
         if (this.account && !this.sameAccount) { this.accountChanged(); return; }
-        if (grant && (!this.manifests.canDisplay(id) || grant !== this.manifests.scope(id))) {
+        if (grant && (!this.manifests.canDisplay(id) || grant.scope !== this.manifests.scope(id)
+          || grant.card !== directTaskCard(this.data.device?.dict?.[id]))) {
           this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
           return;
         }
@@ -279,8 +281,7 @@ export class TimerService implements OnDestroy {
   private directAllowed(): boolean {
     const device = this.data.device?.dict?.[this.id];
     return !!this.account && this.sameAccount && this.foreground && this.entryAvailable
-      && device?.deviceType === 'ble' && device.cloudEnabled === false
-      && device.config?.isShared === false && device.config.disabled === false
+      && !!this.direct && directTaskCard(device) === this.direct.card
       && this.bleRoute?.allowed(this.id, this.account) === true
       && this.manifests.canDisplay(this.id) && this.manifests.scope(this.id) === this.direct?.scope;
   }
@@ -378,10 +379,11 @@ export class TimerService implements OnDestroy {
       this.displayedCarrier.set(carrier);
       // Capture the grant before the first journal await. Re-adding a device
       // with the same id cannot inherit the original route's authorization.
-      if (carrier === 'ble-typed-v3' && this.bleRoute && this.data.device.dict[id]?.deviceType === 'ble') {
+      if (carrier === 'ble-typed-v3' && this.bleRoute) {
+        const card = directTaskCard(this.data.device.dict[id]);
         const scope = this.manifests.scope(id);
-        if (!scope) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
-        this.direct = { scope };
+        if (!card || !scope) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+        this.direct = { scope, card };
         this.assertCurrent(controller);
       }
       journalStarted = performance.now(); timing.update(preparation());

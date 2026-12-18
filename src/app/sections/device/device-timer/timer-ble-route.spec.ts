@@ -14,7 +14,7 @@ import { DeviceTaskClient } from '../../../core/device-v2/tasks/client';
 import { newTaskCarrierJournal } from '../../../core/device-v2/tasks/task-carrier-journal';
 import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
 import { TASK_BLE_CARRIER_PROFILE, readTaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
-import { ADMITTED_ADMIN_BLE_TYPED_TASKS, admittedTypedBleTasksFactory } from '../../../core/services/device-v2-ble.service';
+import { ADMITTED_ADMIN_BLE_TYPED_TASKS, admittedTypedBleTasksFactory, DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { TimerService } from './timer.service';
 import { TIMER_BLE_ROUTE, timerBleRouteProvider } from './timer-ble-route';
 import { DeviceTimerPage } from './device-timer.page';
@@ -30,11 +30,12 @@ function deferred() {
 
 // The panel and Timer own separate scopes in the same real DeviceUiPort.
 // Only the native radio and the task API are replaced at the process boundary.
-function fixture() {
-  const device = { deviceType: 'ble', cloudEnabled: false, config: { mode: 'bbp2', disabled: false, isShared: false } };
+function fixture(kind: 'ble' | 'diy' = 'ble', targetId = id) {
+  const device = { deviceType: String(kind), cloudEnabled: kind === 'diy', gatewayRouted: false,
+    config: { mode: 'bbp2', disabled: false, isShared: false } };
   const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
-    deviceDataLoader: new BehaviorSubject(true), device: { dict: { [id]: device } },
-    getDevice: (target: string) => target === id ? device : undefined };
+    deviceDataLoader: new BehaviorSubject(true), device: { dict: { [targetId]: device } },
+    getDevice: (target: string) => target === targetId ? device : undefined };
   const visibility = { active: new BehaviorSubject(true) };
   let connected = false;
   const changes = new Subject<void>();
@@ -43,10 +44,13 @@ function fixture() {
     ensureReady: vi.fn(async () => { connected = true; }),
     releaseIdleOrdinary: vi.fn(async (_id: string, inUse: () => boolean) => { if (!inUse()) connected = false; }),
   };
-  const ui = new DeviceUiPort({} as any, radio as any, {} as any, visibility as any, data as any);
+  const cloud = { acquireStateInterest: vi.fn(), waitUntilReady: vi.fn() };
+  const lan = { available: vi.fn(() => kind === 'diy') };
+  const ui = new DeviceUiPort(cloud as any, radio as any, {} as any, visibility as any, data as any,
+    undefined, undefined, lan as any);
   const route = {
     allowed: vi.fn(() => true), hasCredential: vi.fn(async () => true),
-    open: vi.fn((target: string, signal: AbortSignal) => ui.openConnection(target, signal)),
+    open: vi.fn((target: string, signal: AbortSignal) => ui.openTaskDirectConnection(target, signal)),
     ready: vi.fn(() => connected),
     changes: vi.fn(() => changes.asObservable()),
   };
@@ -66,7 +70,7 @@ function fixture() {
   };
   const timer = new TimerService(client as any, data as any, manifests as any, visibility as any, route);
   const page = new DeviceTimerPage(timer, { snapshot: { paramMap: { get: () => id } } } as any, {} as any, {} as any);
-  return { timer, page, data, device, radio, ui, route, client, manifests, visibility, changes,
+  return { timer, page, data, device, radio, ui, route, client, manifests, visibility, changes, cloud, lan,
     dropNative: (notify = true) => { connected = false; if (notify) changes.next(); },
     restoreNative: () => { connected = true; changes.next(); }, connected: () => connected };
 }
@@ -578,9 +582,120 @@ describe('Timer route BLE ownership', () => {
     f.timer.ngOnDestroy();
   });
 
+  it('resolves the native route and keeps a device_ original on its own Direct session', async () => {
+    const original = 'device_11111111-2222-4333-8444-555555555555';
+    const f = fixture('diy', original), previous = environment.deployment;
+    const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const route = Injector.create({ providers: [
+      timerBleRouteProvider,
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => original } } } },
+      { provide: ADMITTED_ADMIN_BLE_TYPED_TASKS, useFactory: admittedTypedBleTasksFactory },
+      { provide: TASK_BLE_CARRIER_PROFILE, useValue: readTaskCarrierProfile({ value: {
+        contract: 'admin-ble-tasks/3', sealed: true,
+        bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: original, authorityOperation: 1,
+          offlineAnchor: 'warm', snapshotBudget: { maxTargets: 1, maxRecords: 4 } }],
+      } }) },
+      { provide: DeviceUiPort, useValue: f.ui },
+      { provide: DeviceV2BleService, useValue: {
+        hasActiveCredential: async (target: string) => target === original,
+        captureAdminTaskPrivateContext: (target: string) => f.connected() && target === original ? {} : undefined,
+        watchConnection: () => f.changes, watchCredentialChanges: () => new Subject<void>(),
+      } },
+    ] }).get(TIMER_BLE_ROUTE);
+    const timer = new TimerService(f.client as any, f.data as any, f.manifests as any, f.visibility as any, route);
+    try {
+      environment.deployment = { ...previous, tasks: true, directAccess: true };
+      await timer.open(original);
+      expect(timer.ready).toBe(true);
+      expect(f.radio.ensureReady).toHaveBeenCalledWith(original);
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+      expect(f.lan.available).not.toHaveBeenCalled();
+      expect(f.cloud.acquireStateInterest).not.toHaveBeenCalled();
+      f.dropNative();
+      expect(timer.canWrite).toBe(false);
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally {
+      timer.ngOnDestroy(); f.timer.ngOnDestroy();
+      native.mockRestore(); environment.deployment = previous;
+    }
+  });
+
+  it('waits only for authenticated Direct on an original DIY card even when LAN and Cloud are available', async () => {
+    const f = fixture('diy'), scan = deferred(), started = deferred();
+    f.radio.ensureReady.mockImplementationOnce(async () => {
+      started.resolve(); await scan.promise; f.restoreNative();
+    });
+    try {
+      const opening = f.timer.open(id);
+      await started.promise;
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      expect(f.lan.available).not.toHaveBeenCalled();
+      expect(f.cloud.acquireStateInterest).not.toHaveBeenCalled();
+      expect(f.cloud.waitUntilReady).not.toHaveBeenCalled();
+      scan.resolve(); await opening;
+      expect(f.timer.ready).toBe(true);
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+      expect(f.ui.isBleDirect(id)).toBe(false); // The Timer did not switch the panel's transport.
+      f.timer.close(); await Promise.resolve();
+      expect(f.radio.releaseIdleOrdinary).toHaveBeenCalledOnce();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('does not fall back to a nearby or cloud transport after a DIY scan failure', async () => {
+    const f = fixture('diy');
+    f.radio.ensureReady.mockRejectedValueOnce(Error('TASK_BLE_CONNECTION_REQUIRED'));
+    try {
+      await f.timer.open(id);
+      expect(f.radio.ensureReady).toHaveBeenCalledOnce();
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.lan.available).not.toHaveBeenCalled();
+      expect(f.cloud.waitUntilReady).not.toHaveBeenCalled();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.client.snapshot).toHaveBeenCalledOnce();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it.each(['gateway', 'shared', 'disabled', 'no-cloud', 'no-key', 'wrong-binding', 'unsupported'])(
+    'rejects %s on a selected DIY card before any transport opens', async reason => {
+      const f = fixture('diy');
+      if (reason === 'gateway') f.device.gatewayRouted = true;
+      if (reason === 'shared') f.device.config.isShared = true;
+      if (reason === 'disabled') f.device.config.disabled = true;
+      if (reason === 'no-cloud') f.device.cloudEnabled = false;
+      if (reason === 'no-key') f.route.hasCredential.mockResolvedValue(false);
+      if (reason === 'wrong-binding') f.route.allowed.mockReturnValue(false);
+      if (reason === 'unsupported') f.device.deviceType = 'wifi';
+      try {
+        await f.timer.open(id);
+        expect(f.route.open).not.toHaveBeenCalled();
+        expect(f.client.snapshot).not.toHaveBeenCalled();
+        expect(f.timer.canWrite).toBe(false);
+      } finally { f.timer.ngOnDestroy(); }
+    });
+
+  it.each(['radio', 'background'])('retires the original DIY grant if the card changes during %s', async step => {
+    const f = fixture('diy'), started = deferred(), scan = deferred();
+    try {
+      if (step === 'radio') f.radio.ensureReady.mockImplementationOnce(async () => {
+        started.resolve(); await scan.promise; f.restoreNative();
+      });
+      const opening = f.timer.open(id);
+      if (step === 'radio') await started.promise;
+      else { await opening; f.visibility.active.next(false); f.client.snapshot.mockClear(); }
+      f.device.deviceType = 'ble'; f.device.cloudEnabled = false;
+      if (step === 'radio') { scan.resolve(); await opening; }
+      else { f.visibility.active.next(true); await Promise.resolve(); }
+      expect(f.route.open).toHaveBeenCalledOnce();
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it('does not acquire a radio for normal Cloud tasks', async () => {
     const f = fixture();
-    f.device.deviceType = 'wifi';
+    f.device.deviceType = 'diy';
     f.device.cloudEnabled = true;
     f.client.carrierFor.mockReturnValue('cloud-v1');
     f.client.snapshot.mockResolvedValue({ catalog: { targets: [], capacity: 2 }, table: { revision: 1, records: [] } });

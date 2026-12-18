@@ -15,8 +15,15 @@ export interface TaskCarrierProfile {
     snapshotBudget?:Readonly<{maxTargets:number;maxRecords:number}>}>>;
 }
 export const TASK_BLE_CARRIER_PROFILE = new InjectionToken<TaskCarrierProfile>('normal Timer BLE carrier', {
-  providedIn:'root',factory:()=>readTaskCarrierProfile(Object.getOwnPropertyDescriptor(environment,'typedBleTaskCarrier')),
+  providedIn:'root',factory:()=>environmentTaskCarrierProfile(environment),
 });
+export function environmentTaskCarrierProfile(source:object):TaskCarrierProfile {
+  const local=Object.getOwnPropertyDescriptor(source,'typedBleTaskCarrier');
+  const company=Object.getOwnPropertyDescriptor(source,'cloudPhoneBleTaskCarrier');
+  const profile=readTaskCarrierProfile(company??local);
+  if(company&&(local||!profile.sealed||profile.bindings.length!==1))throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+  return profile;
+}
 export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):TaskCarrierProfile {
  const off=()=>Object.freeze({contract:'admin-ble-tasks/3' as const,sealed:false,bindings:Object.freeze([])});
  try{if(!descriptor||!Object.prototype.hasOwnProperty.call(descriptor,'value'))return off();const v=descriptor.value;

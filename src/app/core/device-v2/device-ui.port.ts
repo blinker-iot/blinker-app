@@ -1,5 +1,5 @@
 import { Injectable, NgZone } from '@angular/core';
-import { isGatewayRoutedDevice } from './device-routing';
+import { directTaskCard, isGatewayRoutedDevice } from './device-routing';
 import { BehaviorSubject, Observable, Subject, Subscription } from 'rxjs';
 import type { BlinkerDevice } from '../model/device.model';
 
@@ -268,16 +268,22 @@ export class DeviceUiPort {
 
   // Page scopes own Cloud interest and the demand for an ordinary Direct link.
   async connect(logicalDeviceId: string, signal?: AbortSignal): Promise<void> {
-    const scope = this.createConnection(logicalDeviceId, false, signal);
+    const scope = this.createConnection(logicalDeviceId, 'once', signal);
 
     try { await scope.ready; } finally { scope.close(); }
   }
 
   openConnection(logicalDeviceId: string, signal?: AbortSignal): DeviceUiConnection {
-    return this.createConnection(logicalDeviceId, true, signal);
+    return this.createConnection(logicalDeviceId, 'page', signal);
   }
 
-  private createConnection(logicalDeviceId: string, persistent: boolean, signal?: AbortSignal): DeviceUiConnectionScope {
+  // Share the ordinary BLE lifetime with an open panel. Its Cloud/LAN
+  // readiness cannot satisfy a Timer acquisition, even on the same card.
+  openTaskDirectConnection(logicalDeviceId: string, signal: AbortSignal): DeviceUiConnection {
+    return this.createConnection(logicalDeviceId, 'task-direct', signal);
+  }
+
+  private createConnection(logicalDeviceId: string, mode: 'once' | 'page' | 'task-direct', signal?: AbortSignal): DeviceUiConnectionScope {
     let group = this.connections.get(logicalDeviceId);
     const accountEpoch = this.data.sessionEpoch;
     let releaseOrdinaryDirect = false;
@@ -293,7 +299,19 @@ export class DeviceUiPort {
 
     if (!group) this.connections.set(logicalDeviceId, group = { scopes: new Set(), releaseOrdinaryDirect });
 
-    const scope = new DeviceUiConnectionScope(current => this.connectTarget(logicalDeviceId, current, group, persistent), signal);
+    const card = mode === 'task-direct' && directTaskCard(this.data.getDevice(logicalDeviceId));
+    const scope = new DeviceUiConnectionScope(async current => {
+      if (mode !== 'task-direct') return this.connectTarget(logicalDeviceId, current, group, mode === 'page');
+      const check = () => {
+        current.signal.throwIfAborted();
+        if (!card || this.data.sessionEpoch !== accountEpoch || this.directHandoffs.has(logicalDeviceId)
+          || directTaskCard(this.data.getDevice(logicalDeviceId)) !== card) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+      };
+      check();
+      group.releaseOrdinaryDirect = true;
+      await this.ble.ensureReady(logicalDeviceId);
+      check();
+    }, signal);
 
     group.scopes.add(scope);
 
