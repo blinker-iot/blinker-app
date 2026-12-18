@@ -1,8 +1,8 @@
 import { TaskCatalog, TaskDefinition, TaskIntent, TaskRecord } from '../../../core/device-v2/tasks/contract';
-import { DeviceV2Manifest, DeviceV2ManifestConstraints } from '../../../core/protocol/device-v2/types';
+import { DeviceV2EndpointAccess, DeviceV2EndpointKind, DeviceV2Manifest, DeviceV2ManifestConstraints } from '../../../core/protocol/device-v2/types';
 
 export type TaskTarget = TaskCatalog['targets'][number] & { constraints?: DeviceV2ManifestConstraints };
-const types: readonly string[] = ['boolean', 'int', 'uint', 'float32', 'float64'];
+const types: readonly TaskDefinition['valueType'][] = ['boolean', 'int', 'uint', 'float32', 'float64'];
 const operationLabels: Record<TaskIntent['operation'], string> = {
   initialize: '启用/同步任务授权', read: '查询任务', catalog: '读取任务能力',
   create: '创建任务', replace: '修改任务', remove: '删除任务', start: '开始倒计时', enable: '修改任务启停状态',
@@ -29,6 +29,20 @@ export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected
   else if (typedBleSelected) return { available: true, description: '任务数据仅通过当前认证蓝牙连接读取和下发，手机联网完成授权。' };
   else return { available: true, description: '设备本地执行，通过云端查询和管理；容量以设备查询结果为准。' };
   return { available: false, description };
+}
+
+// At most one complete candidate, in manifest order. Never send property
+// values, permutations, subsets or a caller-provided fingerprint.
+export function taskManifestCandidate(manifest?: DeviceV2Manifest): TaskCatalog['targets'] | undefined {
+  const rows: TaskCatalog['targets'][number][] = [];
+  for (const field of manifest?.fields ?? []) {
+    if (field.kind !== DeviceV2EndpointKind.Property || !Number.isSafeInteger(field.access) || field.access < 0
+        || !(field.access & DeviceV2EndpointAccess.Write) || !Number.isInteger(field.type)
+        || !types[field.type]) continue;
+    if (rows.length >= 32 || rows.some(row => row.key === field.key)) return undefined;
+    rows.push({ key: field.key, valueType: types[field.type] });
+  }
+  return rows.length ? rows : undefined;
 }
 
 // Cached Manifest constraints are display hints, never scheduling permission.
@@ -65,6 +79,20 @@ export function taskErrorText(error: unknown): string {
   const code = taskErrorCode(error);
   const messages: Record<string, string> = {
     TASK_JOURNAL_CHANGED: '请求记录已变化，请重新查询并核对当前任务。',
+    TASK_SNAPSHOT_DISABLED: '当前设备的合并查询权限已变化，请重新进入定时页。',
+    TASK_SNAPSHOT_NOT_ADMITTED: '当前设备还未获准合并查询，请核对设备和服务配置。',
+    TASK_SNAPSHOT_INVALID: '没有收到可核对的完整定时列表，请手动重新查询。',
+    TASK_SNAPSHOT_TABLE_MISMATCH: '设备任务已变化，请手动重新查询。',
+    TASK_SNAPSHOT_CATALOG_MISMATCH: '设备定时目录已变化，请手动重新查询。',
+    TASK_SNAPSHOT_CONTEXT_CHANGED: '当前设备连接已变化，请重新查询。',
+    TASK_SNAPSHOT_SESSION_RENEWED: '登录已续期，本次查询未自动重发。请手动查询定时任务。',
+    TASK_SNAPSHOT_REFRESH_UNAVAILABLE: '登录暂时无法续期，请检查网络后手动查询定时任务。',
+    TASK_SNAPSHOT_AUTH_REQUIRED: '未能确认登录状态，请确认已登录后手动查询定时任务。',
+    TASK_LIST_UNVERIFIED: '任务列表未能核实，请稍后手动查询。',
+    TASK_SNAPSHOT_UNVERIFIED: '未能核实完整的定时目录和任务列表，请稍后手动查询。',
+    TASK_LIST_PROOF_INVALID: '任务列表校验失败，请手动查询后再操作。',
+    TASK_SNAPSHOT_CANCELLED_OR_EXPIRED: '本次定时查询已取消或超时，请手动重新查询。',
+    TASK_SNAPSHOT_INVALID_INPUT: '定时查询参数不符合服务要求，请核对应用版本后重新进入定时页。',
     TASK_SCOPE_REQUIRED: '设备尚未启用本机任务，请明确确认后启用。',
     TASK_AUTHORITY_REQUIRED: '任务授权尚未就绪，请确认后启用/同步授权。',
     TASK_AUTHORITY_ALREADY_CURRENT: '当前任务授权已有确认，请重新查询核对；不会自动清除未确认请求。',

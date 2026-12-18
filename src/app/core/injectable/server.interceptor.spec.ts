@@ -22,13 +22,16 @@ import { GatewayHttpError } from '../model/response.model';
 import { DataService, WEB_AUTH_STORAGE_KEY } from '../services/data.service';
 import { DeviceV2SharingService } from '../services/device-v2-sharing.service';
 import { environment } from '../../../environments/environment';
-import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from './server.interceptor';
+import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_TASK_SNAPSHOT_RENEW, ServerInterceptor } from './server.interceptor';
 import { authDiagnostics } from './auth-diagnostics';
 import { bindAuthSessionScope, getAuthSessionBinding } from '../services/auth-session-scope';
 import { HttpAdminTaskDigestIssuer } from '../device-v2/ble-direct/http-admin-task-digest-issuer';
 import { taskOperationDeadline } from '../device-v2/tasks/task-carrier-context';
 import { base64UrlEncode } from '../device-v2/base64url';
 import { HttpAutomationApi } from '../device-v2/automation/http';
+import { DeviceTaskClient, HttpTaskApi } from '../device-v2/tasks/client';
+import { TimerService } from '../../sections/device/device-timer/timer.service';
+import { taskErrorText } from '../../sections/device/device-timer/device-timer.models';
 
 import { collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
 
@@ -1756,6 +1759,161 @@ describe('ServerInterceptor', () => {
     expect(dataService.auth?.accessToken).toBe('old-access');
     expect(navigateRoot).not.toHaveBeenCalled();
     httpTesting.expectNone(url); httpTesting.expectNone(API.AUTH.REFRESH);
+  });
+
+  describe('one-shot cloud task snapshots', () => {
+    const id = 'fixture_timer', url = API.DEVICE_V2.TASK_SNAPSHOT(id);
+    const denied = { status: 401, statusText: 'Unauthorized' };
+    const renewed = { data: { access_token: 'new-access', refresh_token: 'new-refresh' } };
+    const requestId = (n: number) => base64UrlEncode(new Uint8Array(16).fill(n));
+    function snapshot(signal = new AbortController().signal) {
+      return new HttpTaskApi(http, () => 4).snapshot(id, {
+        contract: 'device-task-snapshot/1', requestId: requestId(1), catalogRequestId: requestId(2),
+        listRequestId: requestId(3), catalogCandidates: [],
+      }, signal).catch(error => error);
+    }
+
+    it('renews the actual timer page session once, keeps the pending write and asks for a manual read', async () => {
+      dataService.auth = { ...dataService.auth!, uuid: 'fixture_owner' };
+      dataService.device.dict[id] = { config: { mode: 'bbp2' } } as never;
+      dataService.authRestoreCompleted.next(true);
+      dataService.initCompleted.next(true);
+      const epoch = dataService.sessionEpoch;
+      const pending = { contract: 'device-tasks/1', operation: 'remove', taskId: 1,
+        expectedRevision: 9, requestId: requestId(8) };
+      const storage = { getItem: () => JSON.stringify(pending), setItem: vi.fn(), removeItem: vi.fn() };
+      let nextId = 0;
+      const client = new DeviceTaskClient(new HttpTaskApi(http, () => 4), storage,
+        () => ({ authority: API.BASE_URL, accountId: dataService.auth!.uuid!, sessionEpoch: dataService.sessionEpoch }),
+        () => new Uint8Array(16).fill(++nextId));
+      const page = new TimerService(client, dataService, { load: () => undefined } as never);
+      try {
+        const work = page.open(id);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(page.error).toBe('');
+        const first = httpTesting.expectOne(url);
+        expect(first.request.method).toBe('POST');
+        expect(first.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+        first.flush({}, denied);
+        httpTesting.expectOne(API.AUTH.REFRESH).flush(renewed);
+        await work;
+        expect(page.error).toContain('登录已续期');
+        expect(page.error).toContain('手动查询');
+        expect(page.canRefresh).toBe(true); expect(page.canWrite).toBe(false);
+        expect(page.pending).toEqual(pending);
+        expect(storage.removeItem).not.toHaveBeenCalled(); expect(storage.setItem).not.toHaveBeenCalled();
+        expect(dataService.sessionEpoch).toBe(epoch);
+        expect(dataService.auth?.accessToken).toBe('new-access');
+        expect(navigateRoot).not.toHaveBeenCalled();
+        httpTesting.expectNone(url); httpTesting.expectNone(API.DEVICE_V2.TASKS(id));
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it('shares a concurrent GET refresh, accepts a late 401 in that epoch and replays only the GET', async () => {
+      const get = firstValueFrom(http.get(API.AUTH.ME));
+      const concurrent = snapshot(), later = snapshot();
+      const [first, late] = httpTesting.match(url);
+      httpTesting.expectOne(API.AUTH.ME).flush({}, denied);
+      first.flush({}, denied);
+      httpTesting.expectOne(API.AUTH.REFRESH).flush(renewed);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      httpTesting.expectOne(API.AUTH.ME).flush({});
+      await get;
+      late.flush({}, denied);
+      for (const response of await Promise.all([concurrent, later])) {
+        expect(response).toMatchObject({ httpStatus: 401, code: 'TASK_SNAPSHOT_SESSION_RENEWED' });
+      }
+      httpTesting.expectNone(API.AUTH.REFRESH); httpTesting.expectNone(url);
+    });
+
+    it('never applies the refresh to another epoch, even with the same credentials', async () => {
+      const work = snapshot();
+      httpTesting.expectOne(url).flush({}, denied);
+      const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+      dataService.auth = { ...dataService.auth! };
+      refresh.flush(renewed);
+      expect(await work).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      expect(dataService.auth?.accessToken).toBe('old-access');
+      httpTesting.expectNone(url); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('does not even start renewal if the epoch changed before the first 401', async () => {
+      const work = snapshot();
+      dataService.auth = { ...dataService.auth! };
+      httpTesting.expectOne(url).flush({}, denied);
+      expect(await work).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+      httpTesting.expectNone(API.AUTH.REFRESH); httpTesting.expectNone(url);
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('keeps login and fails only the query if the refresh service is temporarily missing', async () => {
+      const work = snapshot();
+      httpTesting.expectOne(url).flush({}, denied);
+      httpTesting.expectOne(API.AUTH.REFRESH).flush({}, {status: 404, statusText: 'Not Found'});
+      const error = await work;
+      expect(error).toMatchObject({ httpStatus: 404 });
+      expect(taskErrorText(error)).toContain('暂时无法续期');
+      expect(dataService.auth?.accessToken).toBe('old-access');
+      httpTesting.expectNone(url); expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('retains the existing expiry policy for an explicit refresh denial', async () => {
+      const work = snapshot();
+      httpTesting.expectOne(url).flush({}, denied);
+      httpTesting.expectOne(API.AUTH.REFRESH).flush({}, denied);
+      const error = await work;
+      expect(error).toMatchObject({ httpStatus: 401 });
+      expect(taskErrorText(error)).toContain('确认已登录');
+      expect(dataService.auth).toBeNull();
+      expect(navigateRoot).toHaveBeenCalledWith('/login');
+      httpTesting.expectNone(url);
+    });
+
+    it.each([
+      ['POST', url, ''],
+      ['POST', url, 'other_device'],
+      ['GET', url, id],
+      ['POST', API.DEVICE_V2.TASKS(id), id],
+      ['POST', API.DEVICE_V2.BLE_ENROLLMENT_COMMIT(id), id],
+    ])('does not renew a missing or mismatched one-shot marker on %s %s (%s)', async (method, target, marker) => {
+      const context = new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true);
+      if (marker) context.set(GATEWAY_TASK_SNAPSHOT_RENEW, marker);
+      const work = firstValueFrom(http.request(method, target, { context }));
+      httpTesting.expectOne(target).flush({}, denied);
+      await expect(work).rejects.toMatchObject({ httpStatus: 401 });
+      httpTesting.expectNone(API.AUTH.REFRESH); httpTesting.expectNone(target);
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+    it('allows an already shared renewal to settle after cancellation without reviving the snapshot', async () => {
+      const abort = new AbortController();
+      const work = snapshot(abort.signal);
+      httpTesting.expectOne(url).flush({}, denied);
+      const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+      abort.abort();
+      expect(await work).toBeInstanceOf(Error);
+      refresh.flush(renewed);
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(dataService.auth?.accessToken).toBe('new-access');
+      httpTesting.expectNone(url); httpTesting.expectNone(API.AUTH.REFRESH);
+    });
+
+    it('does not restart the three-second deadline while awaiting renewal', async () => {
+      vi.useFakeTimers();
+      try {
+        const work = snapshot();
+        const request = httpTesting.expectOne(url);
+        await vi.advanceTimersByTimeAsync(2500);
+        request.flush({}, denied);
+        const refresh = httpTesting.expectOne(API.AUTH.REFRESH);
+        await vi.advanceTimersByTimeAsync(500);
+        expect(await work).toMatchObject({ name: 'TimeoutError' });
+        refresh.flush(renewed);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(dataService.auth?.accessToken).toBe('new-access');
+        httpTesting.expectNone(url); httpTesting.expectNone(API.AUTH.REFRESH);
+      } finally { vi.useRealTimers(); }
+    });
   });
 
   it('drops remembered refresh lineage when local auth is cleared', async () => {

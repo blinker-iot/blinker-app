@@ -1,11 +1,13 @@
-import { HttpClient } from '@angular/common/http';
-import { firstValueFrom, fromEvent, takeUntil, timeout, timer } from 'rxjs';
+import { HttpClient, HttpContext } from '@angular/common/http';
+import { firstValueFrom, from, fromEvent, takeUntil, throwError, timeout, timer } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext, deviceV2AccountStoragePrefix, validateDeviceV2AccountScope } from '../account-scope';
 import { base64UrlEncode } from '../base64url';
 import { IntentStorage } from '../intent-storage';
 import { TaskCatalog, TaskIntent, TaskRecord, TaskRequest, TaskResponse, taskDeviceId, taskRequest, taskResponse } from './contract';
-import type {TaskSnapshotRequest} from './snapshot-contract';
+import { snapshotRequest, snapshotResponse, type TaskSnapshotRequest } from './snapshot-contract';
+import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_TASK_SNAPSHOT_RENEW } from '../../injectable/server.interceptor';
+import { GatewayHttpError } from '../../model/response.model';
 import {carrierApi,TaskCarrierChoice,TaskCarrierCheckpoint,TaskOperationDeadline,assertTaskOperation,taskOperationDeadline} from './task-carrier-context';
 import {TaskCarrierJournalRecord,newTaskCarrierJournal,parseTaskCarrierJournal} from './task-carrier-journal';
 
@@ -22,7 +24,8 @@ export type TaskTimingObserver = (timing: TaskApiTiming) => void;
 // A local HTTP-start observation, not proof of Broker delivery or device receipt.
 export interface TaskApi { execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse>;
   supportsSnapshot?(id: string): boolean;
-  snapshot?(id: string, request: TaskSnapshotRequest, signal: AbortSignal, onTiming?: TaskTimingObserver): Promise<unknown>;
+  snapshot?(id: string, request: TaskSnapshotRequest, signal: AbortSignal, onTiming?: TaskTimingObserver,
+    limitMonotonic?: number, current?: () => void): Promise<unknown>;
 }
 
 function notifyDispatch(callback?: () => void): void {
@@ -39,7 +42,54 @@ export class HttpTaskApi implements TaskApi {
   private pacedReadDevice?: string;
   private active = 0;
   private canNegotiateRead = false;
-  constructor(private readonly http: HttpClient) {}
+  constructor(private readonly http: HttpClient, private readonly snapshotCapacity: (id: string) => number | undefined = () => undefined) {}
+  supportsSnapshot(id: string): boolean {
+    taskDeviceId(id);
+    const capacity = this.snapshotCapacity(id);
+    return Number.isInteger(capacity) && capacity >= 1 && capacity <= 10;
+  }
+  async snapshot(id: string, request: TaskSnapshotRequest, signal: AbortSignal, _onTiming?: TaskTimingObserver,
+    limitMonotonic = performance.now() + 3000, current?: () => void): Promise<unknown> {
+    assertCloudDispatch(signal, limitMonotonic);
+    if (!this.supportsSnapshot(id)) throw Error('TASK_SNAPSHOT_DISABLED');
+    const capacity = this.snapshotCapacity(id), body = snapshotRequest(request);
+    // A broker-v1 hint covers a single ordinary read, never a multi-page
+    // snapshot. Consume it conservatively and preserve post-request pacing.
+    this.pacedReadDevice = undefined;
+    this.canNegotiateRead = false;
+    ++this.active;
+    try {
+      const delay = this.nextAt - performance.now();
+      if (delay > 0) await firstValueFrom(timer(delay).pipe(takeUntil(fromEvent(signal, 'abort'))));
+      const check = () => {
+        current?.();
+        if (capacity !== this.snapshotCapacity(id)) throw Error('TASK_SNAPSHOT_DISABLED');
+        assertCloudDispatch(signal, limitMonotonic);
+      };
+      check();
+      try {
+        const response = await firstValueFrom(this.http.post<{
+          status: number; data: { catalog?: { receipt?: { result?: { capacity?: number } } } };
+        }>(API.DEVICE_V2.TASK_SNAPSHOT(id), body, {
+          observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true)
+            .set(GATEWAY_TASK_SNAPSHOT_RENEW, id),
+        }).pipe(timeout(Math.max(1, Math.ceil(limitMonotonic - performance.now()))), takeUntil(fromEvent(signal, 'abort'))));
+        check();
+        if (response.status !== 200 || response.body?.status !== 200 || Object.keys(response.body).length !== 2
+            || !/(?:^|,)\s*no-store\s*(?:,|$)/i.test(response.headers.get('Cache-Control') ?? '')
+            || response.body.data?.catalog?.receipt?.result?.capacity !== capacity
+            || new TextEncoder().encode(JSON.stringify(response.body.data)).length > 65536) throw Error('TASK_SNAPSHOT_INVALID');
+        return response.body.data; // DeviceTaskClient verifies both receipts and the catalog fingerprint.
+      } catch (error) {
+        if (error instanceof GatewayHttpError && error.httpStatus === 401 &&
+            error.code !== 'TASK_SNAPSHOT_SESSION_RENEWED' && error.code !== 'AUTH_SESSION_CHANGED') {
+          throw new GatewayHttpError({ httpStatus: 401, code: 'TASK_SNAPSHOT_AUTH_REQUIRED',
+            message: 'The task snapshot requires a valid login.' });
+        }
+        throw error;
+      } finally { this.nextAt = performance.now() + 550; }
+    } finally { --this.active; }
+  }
   async execute(id: string, request: TaskRequest, signal: AbortSignal, onDispatch?: () => void, _onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
     assertCloudDispatch(signal, limitMonotonic);
     const pacedDevice = this.pacedReadDevice;
@@ -100,7 +150,8 @@ export class DeviceTaskClient {
   private catalogGeneration = 0;
   constructor(private readonly api: TaskApi, private readonly storage: IntentStorage,
     private readonly context: () => DeviceV2AccountContext,
-    private readonly random: () => Uint8Array = () => crypto.getRandomValues(new Uint8Array(16))) {}
+    private readonly random: () => Uint8Array = () => crypto.getRandomValues(new Uint8Array(16)),
+    private readonly manifestTargets?: (id: string) => TaskCatalog['targets'] | undefined) {}
 
   async pending(id: string): Promise<TaskRequest | undefined> {
     return (await this.inspect(id)).pending;
@@ -245,6 +296,52 @@ export class DeviceTaskClient {
         return result;
       } finally { selected.nonceReservation?.release(); }
     });
+    if (this.api.supportsSnapshot?.(id) === true) {
+      const budget = taskOperationDeadline(Math.min(deadline.monotonic, performance.now() + 3000));
+      return this.exclusive(selectedKey, async () => {
+        const generation = this.catalogGeneration;
+        const current = () => {
+          assertTaskOperation(budget, signal);
+          this.assertAccount(selectedAccount);
+          if (generation !== this.catalogGeneration) throw Error('TASK_CATALOG_CHANGED');
+          if (this.api.supportsSnapshot?.(id) !== true) throw Error('TASK_SNAPSHOT_DISABLED');
+        };
+        try {
+          current();
+          if (!this.api.snapshot) throw Error('TASK_SNAPSHOT_DISABLED');
+          const query = { contract: 'device-task-snapshot/1', requestId: base64UrlEncode(this.random()),
+            catalogRequestId: base64UrlEncode(this.random()), listRequestId: base64UrlEncode(this.random()) };
+          let request = snapshotRequest({ ...query, catalogCandidates: [] });
+          // Directory hints contain keys/types only. Reject malformed or
+          // oversized hints locally; the server can still obtain real targets.
+          const append = (targets?: TaskCatalog['targets']) => {
+            if (targets && !request.catalogCandidates.some(candidate => same(targets, candidate))) {
+              request = snapshotRequest({ ...query, catalogCandidates: [...request.catalogCandidates, targets] });
+            }
+          };
+          try { append(this.catalogs.get(selectedKey)?.targets); } catch { /* optional hint */ }
+          try { append(this.manifestTargets?.(id)); } catch { /* optional hint */ }
+          current();
+          const raw = await this.api.snapshot(id, request, signal, onTiming, budget.monotonic, current);
+          current();
+          // WebCrypto itself is not abortable. Stop waiting and release the
+          // device immediately on view cancellation. Late hashes own no state.
+          const result = await firstValueFrom(from(snapshotResponse(raw, id, request)).pipe(
+            takeUntil(fromEvent(signal, 'abort')),
+            timeout({ first: Math.max(1, Math.ceil(budget.monotonic - performance.now())),
+              with: () => throwError(() => Error('TASK_DEADLINE_EXPIRED')) }),
+          ));
+          current();
+          onCapacity?.(result.catalog.capacity);
+          current();
+          this.rememberCatalog(selectedKey, result.catalog);
+          return result;
+        } catch (error) {
+          this.catalogs.delete(selectedKey);
+          throw error; // Never retry or switch carriers after snapshot dispatch.
+        }
+      });
+    }
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity, limitMonotonic);
     signal.throwIfAborted(); this.assertAccount(account);
     const table = await this.readRecords(id, revision, count, signal, account, limitMonotonic);

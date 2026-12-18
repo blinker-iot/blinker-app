@@ -49,6 +49,9 @@ const REQUEST_AUTH_BINDING = new HttpContextToken<AuthSessionBinding | null>(() 
 const REQUEST_AUTH_EPOCH = new HttpContextToken<number>(() => -1);
 // Opt-in for management operations whose caller must reconcile explicitly.
 export const GATEWAY_NO_AUTH_REPLAY = new HttpContextToken<boolean>(() => false);
+// The admitted one-shot read can repair its own session, never repeat the POST.
+// Bind the opt-in to the logical device so copied contexts cannot enable it elsewhere.
+export const GATEWAY_TASK_SNAPSHOT_RENEW = new HttpContextToken<string>(() => '');
 // A typed caller may need the original wire fields to validate a conflict.
 // Normalization drops extra fields, aliases "code" and coerces values to strings.
 export const GATEWAY_PRESERVE_CONFLICT = new HttpContextToken<boolean>(() => false);
@@ -173,6 +176,9 @@ export class ServerInterceptor implements HttpInterceptor {
       catchError((error: unknown) => {
         authDiagnostics.record('request-error', error instanceof HttpErrorResponse ? error.status : 0);
         if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
+        const snapshotId = prepared.context.get(GATEWAY_TASK_SNAPSHOT_RENEW);
+        const renewSnapshot = !!snapshotId && prepared.method === 'POST' &&
+          prepared.urlWithParams === API.DEVICE_V2.TASK_SNAPSHOT(snapshotId);
         if (
           error instanceof HttpErrorResponse &&
           error.status === 401 &&
@@ -180,7 +186,7 @@ export class ServerInterceptor implements HttpInterceptor {
           !this.isConsoleViewUrl(prepared.url) &&
           !this.isAccountDeletionTokenMissing(prepared.url, error) &&
           !prepared.context.get(REQUEST_RETRIED) &&
-          !prepared.context.get(GATEWAY_NO_AUTH_REPLAY) &&
+          (!prepared.context.get(GATEWAY_NO_AUTH_REPLAY) || renewSnapshot) &&
           !!this.dataService.auth?.refreshToken
         ) {
           const recovery = this.tokensForUnauthorized(prepared);
@@ -205,6 +211,10 @@ export class ServerInterceptor implements HttpInterceptor {
                 prepared.headers.get('x-region') === getServiceRegion();
               if ((matchesCurrent || joinedCurrentSession) && !this.isRefreshRejection(normalized)) {
                 authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
+                if (renewSnapshot) return throwError(() => new GatewayHttpError({
+                  httpStatus: normalized.httpStatus, code: 'TASK_SNAPSHOT_REFRESH_UNAVAILABLE',
+                  message: 'The task snapshot could not renew its session.',
+                }));
                 return throwError(() => normalized);
               }
               if (matchesCurrent) {
@@ -220,6 +230,10 @@ export class ServerInterceptor implements HttpInterceptor {
                 authDiagnostics.record('session-retained', 401, 'AUTH_SESSION_CHANGED');
                 return throwError(() => this.normalizeError(error));
               }
+              if (renewSnapshot) return throwError(() => new GatewayHttpError({
+                httpStatus: 401, code: 'TASK_SNAPSHOT_SESSION_RENEWED',
+                message: 'Session renewed. The task snapshot was not replayed.',
+              }));
               const replay = prepared.clone({
                 headers: prepared.headers.set(
                   'Authorization',

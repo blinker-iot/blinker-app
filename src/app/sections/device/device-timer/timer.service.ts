@@ -4,6 +4,7 @@ import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { DeviceTaskClient, HttpTaskApi, TaskPendingState } from '../../../core/device-v2/tasks/client';
+import { cloudSnapshotSelector } from '../../../core/device-v2/tasks/cloud-snapshot-profile';
 import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
 import { TASK_BLE_CARRIER_PROFILE } from '../../../core/device-v2/tasks/task-carrier-context';
@@ -15,7 +16,7 @@ import { DataService } from '../../../core/services/data.service';
 import { DeviceV2ManifestCache } from '../../../core/services/device-v2-manifest-cache.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { capabilityBooleanLabel, capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
-import { TaskTarget, taskEntryState, taskErrorCode, taskErrorText, taskTargets } from './device-timer.models';
+import { TaskTarget, taskEntryState, taskErrorCode, taskErrorText, taskTargets, taskManifestCandidate } from './device-timer.models';
 import { waitForTaskPageBootstrap } from './task-page-bootstrap';
 import { TIMER_BLE_ROUTE, type TimerBleRoute } from './timer-ble-route';
 import type { DeviceUiConnection } from '../../../core/device-v2/connection-scope';
@@ -29,11 +30,19 @@ function context(data: DataService): DeviceV2AccountContext {
 export function normalTimerTaskClientFactory(): DeviceTaskClient {
     const data = inject(DataService);
     const http = inject(HttpClient);
-    const api = new TypedBleTaskApi(new HttpTaskApi(http), new HttpAdminTaskDigestIssuer(http),
+    const manifests = inject(DeviceV2ManifestCache);
+    const select = cloudSnapshotSelector(() => context(data));
+    const cloud = new HttpTaskApi(http, id => {
+      const capacity = select(id);
+      if (capacity === undefined) return undefined;
+      return taskEntryState(data.device?.dict?.[id]).available && manifests.canDisplay(id) ? capacity : undefined;
+    });
+    const api = new TypedBleTaskApi(cloud, new HttpAdminTaskDigestIssuer(http),
       inject(DeviceV2BleService), inject(TASK_BLE_CARRIER_PROFILE), () => context(data), undefined,
       new HttpAdminTaskBootstrapStatus(http));
     return new DeviceTaskClient(api,
-      new IndexedDbIntentStorage('blinker-device-tasks', 'TASK_JOURNAL_UNAVAILABLE'), () => context(data));
+      new IndexedDbIntentStorage('blinker-device-tasks', 'TASK_JOURNAL_UNAVAILABLE'), () => context(data), undefined,
+      id => taskManifestCandidate(manifests.load(id)));
 }
 export const TASK_CLIENT = new InjectionToken<DeviceTaskClient>('task client', {
   providedIn: 'root', factory: normalTimerTaskClientFactory,

@@ -13,7 +13,7 @@ import {localTaskResponse,localListPage} from '../ble-direct/admin-task-local-pr
 import {decodeUnverifiedAdminTaskResult,decodeAdminTaskChallenge,TaskWireResult} from '../ble-direct/admin-task-result';
 import {base64UrlEncode,base64UrlDecode} from '../base64url';
 import {encodeCanonicalArray as a,encodeCanonicalByteString as b,encodeCanonicalUnsigned as u} from '../../protocol/device-v2/codec';
-import {snapshotRequest,snapshotResponse} from './snapshot-contract';
+import {snapshotRequest,snapshotResponse,type TaskSnapshotRequest} from './snapshot-contract';
 import {constantTimeEqual} from '../ble-direct/crypto';
 import {BootstrapStatusPort,BOOTSTRAP_STATUS_CONTRACT} from '../ble-direct/http-admin-task-bootstrap-status';
 
@@ -77,8 +77,10 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   return this.cloud.execute(id,request,signal,onDispatch,onTiming,limitMonotonic);
  }
  supportsSnapshot(id:string){return this.selectCarrier(id,this.account())==='cloud-v1'?this.cloud.supportsSnapshot?.(id)===true:false;}
- snapshot(id:string,request:any,signal:AbortSignal,onTiming?:TaskTimingObserver){
-  const c=this.captureCarrier(id,this.account());need(c.carrier==='cloud-v1'&&this.cloud.snapshot,'TASK_CARRIER_MISMATCH');return this.cloud.snapshot!(id,request,signal,onTiming);
+ snapshot(id:string,request:TaskSnapshotRequest,signal:AbortSignal,onTiming?:TaskTimingObserver,limitMonotonic?:number,current?:()=>void){
+  const c=this.captureCarrier(id,this.account(),taskOperationDeadline(limitMonotonic));
+  need(c.carrier==='cloud-v1'&&this.cloud.snapshot,'TASK_CARRIER_MISMATCH');
+  return this.cloud.snapshot!(id,request,signal,onTiming,limitMonotonic,()=>{c.assertCurrent();current?.();});
  }
  private check(c:TaskCarrierChoice,signal:AbortSignal){c.assertCurrent();assertTaskOperation(c.deadline,signal);need(c.carrier==='ble-typed-v3','TASK_CARRIER_MISMATCH');
   need(this.profile.contract==='admin-ble-tasks/3'&&this.profile.sealed===true,'TASK_ISSUER_UNSEALED');}
