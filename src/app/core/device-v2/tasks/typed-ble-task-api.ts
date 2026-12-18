@@ -30,7 +30,8 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  private directory=new WeakMap<Readonly<DigestPeer>,{scope:string;catalog:TaskCatalog}>();
  private readonly budgets=new WeakMap<TaskCarrierChoice,{metadata:number}>();
  constructor(private readonly cloud:TaskApi,private readonly issuer:DigestIssuer,private readonly ble:BlePorts,private readonly profile:TaskCarrierProfile,
-  private readonly account:()=>DeviceV2AccountContext,private readonly random:()=>Uint8Array=()=>crypto.getRandomValues(new Uint8Array(16)),private readonly bootstrap?:BootstrapStatusPort){}
+  private readonly account:()=>DeviceV2AccountContext,private readonly random:()=>Uint8Array=()=>crypto.getRandomValues(new Uint8Array(16)),private readonly bootstrap?:BootstrapStatusPort,
+  private readonly manifestTargets?:(id:string)=>TaskCatalog['targets']|undefined){}
  captureCarrier(id:string,account:DeviceV2AccountContext,originalDeadline?:TaskOperationDeadline):TaskCarrierChoice {
   taskDeviceId(id);const captured=Object.freeze({...account}),binding=taskCarrierBinding(this.profile,captured,id),deadline=originalDeadline??taskOperationDeadline();
   const checkAccount=()=>{const now=this.account();need(now.authority===captured.authority&&now.accountId===captured.accountId&&now.sessionEpoch===captured.sessionEpoch,'TASK_ACCOUNT_CHANGED');};
@@ -179,7 +180,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    lease.restrictDeadline?.({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});check();
    const issued=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'issue',operationClass:tag,peer,attemptId:begin.attemptId,exactChallenge:base64UrlEncode(challenge)});
    need(issued.requestId===request.requestId);await save({phase:'issued'});check();
-   pair=await lease.commit(digestBytes(issued.exactGrant!,base64UrlDecode(issued.exactGrant!).length,false),signal);check();
+   // Decode the same canonical grant once. The issuer checks its schema
+   // and the private lease still checks the full grant against the challenge.
+   const grant=base64UrlDecode(issued.exactGrant!);
+   need(grant.length<=197,'TASK_DIGEST_CONTRACT_INVALID');
+   pair=await lease.commit(grant,signal);check();
    const resultDigest=base64UrlEncode(pair.resultSha256);await save({phase:'result-observed',resultDigest});
    this.retain(c,request,lease,pair,challenge,begin,peer,tag);
    const complete=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'complete',operationClass:tag,peer,attemptId:begin.attemptId,
@@ -248,9 +253,17 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    if(c.snapshotBudget)need(header.total<=c.snapshotBudget.maxTargets&&header.count<=c.snapshotBudget.maxRecords,'TASK_NONCE_BUDGET_EXCEEDED');
    need(header.total+Math.max(1,header.count)+3+(this.budgets.get(c)?.metadata??0)<=32,'TASK_NONCE_BUDGET_EXCEEDED');
    const candidate=previous?.scope===scope?previous.catalog:undefined;
-   const verified=candidate&&candidate.capacity===header.capacity&&candidate.targets.length===header.total
-    &&candidate.fingerprint===header.fingerprint?await verifyBleTaskWithin(c.deadline,signal,
-     ()=>verifyTaskCatalogCandidates([candidate.targets],header)):undefined;
+   // A freshly connected device has already sent its Manifest. Its writable
+   // properties are only a guess: the scheduler may expose different targets.
+   // Require the complete ordered directory to match this authenticated header.
+   let hint:TaskCatalog['targets']|undefined;
+   if(candidate&&candidate.capacity===header.capacity&&candidate.targets.length===header.total
+    &&candidate.fingerprint===header.fingerprint)hint=candidate.targets;
+   else if(header.total){
+    try{hint=this.manifestTargets?.(c.deviceId);}catch{ /* use authenticated Target reads */ }
+   }
+   const verified=hint?await verifyBleTaskWithin(c.deadline,signal,
+    ()=>verifyTaskCatalogCandidates([hint],header)):undefined;
    this.check(c,signal);connection.assertCurrent();
    const targets:Array<TaskCatalog['targets'][number]>=verified?[...verified]:[];
    for(let index=0;!verified&&index<header.total;index++){

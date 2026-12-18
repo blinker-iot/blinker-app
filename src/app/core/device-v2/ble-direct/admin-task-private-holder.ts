@@ -2,7 +2,7 @@ import { CborReader, encodeCanonicalArray as a, encodeCanonicalUnsigned as u, en
 import { BleDirectCrypto, constantTimeEqual } from './crypto';
 import { AdminTaskIntent, inspectAdminTaskIntent, decodeTypedAdminTaskGrant } from './admin-task-typed-grant';
 import { bindAdminTaskIntent, decodeAdminTaskChallenge, decodeUnverifiedAdminTaskResult } from './admin-task-result';
-import { matchUnverifiedAdminTaskDeviceProof } from './admin-task-device-proof';
+import { correlatedAdminTaskResultDigest } from './admin-task-device-proof';
 import {snapshotDigestPeer,DigestPeer} from './admin-task-digest-contract';
 import {base64UrlEncode} from '../base64url';
 
@@ -130,12 +130,13 @@ export function createAdminTaskPrivateHolder(input: {
       live(); const w = waiting; check(w && w.sequence === sequence && !w.result);
       const r = new CborReader(body); check(r.readArraySize(3) === 3 && r.readUnsigned() === 1);
       check(r.readUnsigned(9) === (w.operation === 3 ? 5 : 4)); const raw = r.readBytes(197); r.finish();
-      check(raw.length > 0); w.result = raw.slice();
+      // Own the bytes even when a native adapter supplies a view whose slice aliases its input.
+      check(raw.length > 0); w.result = new Uint8Array(raw);
       if (w.operation !== 3 || w.proof) w.resolve({result: w.result.slice(), ...(w.proof ? {proof: w.proof.slice()} : {})});
     },
     observeDeviceProof(body, sequence) {
       live(); const w = waiting; check(w && w.operation === 3 && w.sequence === sequence && !w.proof && body.length === 138);
-      w.proof = body.slice(); if (w.result) w.resolve({result: w.result.slice(), proof: w.proof.slice()});
+      w.proof = new Uint8Array(body); if (w.result) w.resolve({result: w.result.slice(), proof: w.proof.slice()});
     }, close,
   };
   const lease = Object.freeze({
@@ -178,10 +179,10 @@ export function createAdminTaskPrivateHolder(input: {
         check(constantTimeEqual(digest, bound.operationDigest));
         const mac = await bounded(signal, () => input.crypto.hmac(secret, decoded.transcript));
         check(constantTimeEqual(mac, decoded.proof));
-        await bounded(signal, () => matchUnverifiedAdminTaskDeviceProof(pair.proof!, {
+        const resultSha256 = await bounded(signal, () => correlatedAdminTaskResultDigest(pair.proof!, {
           challenge:context.challenge!, role2Result:pair.result, committedSessionBinding:binding,
         }, input.crypto));
-        const resultSha256 = await bounded(signal, () => input.crypto.sha256(pair.result)); live();
+        live();
         // RAM evidence only. A future issuer confirmation must match this digest;
         // this result explicitly does not claim independent DeviceKey verification.
         const output = Object.freeze({state:'admin-client-verified' as const, deviceKeyVerified:false as const,

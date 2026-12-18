@@ -37,9 +37,13 @@ export function normalTimerTaskClientFactory(): DeviceTaskClient {
       if (capacity === undefined) return undefined;
       return taskEntryState(data.device?.dict?.[id]).available && manifests.canDisplay(id) ? capacity : undefined;
     });
+    const ble = inject(DeviceV2BleService);
     const api = new TypedBleTaskApi(cloud, new HttpAdminTaskDigestIssuer(http),
-      inject(DeviceV2BleService), inject(TASK_BLE_CARRIER_PROFILE), () => context(data), undefined,
-      new HttpAdminTaskBootstrapStatus(http));
+      ble, inject(TASK_BLE_CARRIER_PROFILE), () => context(data), undefined,
+      new HttpAdminTaskBootstrapStatus(http), id => {
+        const live = ble.snapshot(id);
+        return live.manifestAccepted && live.manifest ? taskManifestCandidate(live.manifest) : undefined;
+      });
     return new DeviceTaskClient(api,
       new IndexedDbIntentStorage('blinker-device-tasks', 'TASK_JOURNAL_UNAVAILABLE'), () => context(data), undefined,
       id => taskManifestCandidate(manifests.load(id)));

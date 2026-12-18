@@ -369,7 +369,11 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    await f.timer.open(f.deviceId);
    expect(f.timer.ready,JSON.stringify({error:f.timer.error,timings:f.timer.timings,pages:f.listPages,signatures:f.trace.signatures,fragments:f.nativePortStats})).toBe(true);
    expect(f.timer.records).toHaveLength(4);expect(f.listPages).toBe(2);
-   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,12,12,8,10]);
+   console.info('ATT20 cold read',JSON.stringify({refreshMs:f.timer.timings.refreshMs,signatures:f.trace.signatures,
+    issuerRequests:f.trace.http.length,writes:f.nativePortStats?.writes,notifications:f.nativePortStats?.notifications}));
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,12,8,10]);
+   expect(f.trace.signatures).toBe(5);
+   expect(f.trace.http).toHaveLength(15);
    expect(f.timer.timings.refreshMs).toBeLessThan(3000);
    const removed=f.timer.records[0].taskId;
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:removed})).toBe(true);
@@ -378,6 +382,8 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.timer.records).toHaveLength(3);
    expect(f.timer.records.some(row=>row.taskId===removed)).toBe(false);
    expect(f.timer.timings.refreshMs).toBeLessThan(3000);
+   console.info('ATT20 mutation and full readback',JSON.stringify({submissionMs:f.timer.timings.submissionMs,
+    readbackMs:f.timer.timings.refreshMs,remaining:f.timer.records.length}));
    expect(f.trace.ble.filter(r=>r.op===1)).toHaveLength(1);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
    expect(f.authCount).toBe(1);
@@ -397,7 +403,7 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
    await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:6000});
    expect(f.timer.records).toHaveLength(3);expect(f.authCount).toBe(1);
-   expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===11)).toHaveLength(1);
+   expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===11)).toHaveLength(0);
    expect(f.timer.timings.refreshMs).toBeLessThan(3000);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
   }finally{await f.close();}
@@ -422,6 +428,34 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.trace.ble.filter(r=>r.op!==3&&r.tag===12)).toHaveLength(3);
   }finally{await f.close();}
  },20000);
+ it('keeps authenticated Target reads for a different same-size device catalog and rejects changed closing evidence',async()=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:0});
+  try{
+   const read=()=>f.client.snapshot(f.deviceId);
+   const tags=()=>f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag);
+   await f.renameLastTarget('fan');
+   expect((await read()).catalog.targets).toEqual([{key:'fan',valueType:'boolean'}]);
+   expect(tags()).toEqual([10,11,12,8,10]);
+   await f.reconnect();
+   await f.renameLastTarget('power');
+   f.changeOnList('light');
+   await expect(read()).rejects.toThrow('TASK_CATALOG_CHANGED');
+   expect(tags().slice(5)).toEqual([10,12,8,10]);
+   expect((await read()).catalog.targets).toEqual([{key:'light',valueType:'boolean'}]);
+   expect(tags().slice(9)).toEqual([10,11,12,8,10]);
+  }finally{await f.close();}
+ },20000);
+ it('never skips the Target page for a Manifest that has not been accepted',async()=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:0});
+  try{
+   const live=f.service.snapshot(f.deviceId);
+   expect(live.manifestAccepted).toBe(true);
+   expect(live.manifest?.fields.some(field=>field.key==='power')).toBe(true);
+   vi.spyOn(f.service,'snapshot').mockReturnValue({...live,manifestAccepted:false});
+   expect((await f.client.snapshot(f.deviceId)).catalog.targets).toEqual([{key:'power',valueType:'boolean'}]);
+   expect(f.trace.ble.filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,11,12,8,10]);
+  }finally{await f.close();}
+ },15000);
  it('snapshot rejection before/after active acquisition never latches TASK_BUSY',async()=>{
   const f=await createNormalTimerBleFixture({count:0});try{f.setAvailable(false);await expect(f.client.snapshot(f.deviceId)).rejects.toThrow('TASK_BLE_CONNECTION_REQUIRED');
    f.setAvailable(true);expect((await f.client.snapshot(f.deviceId)).table.records).toHaveLength(0);
