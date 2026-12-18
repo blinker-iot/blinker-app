@@ -46,6 +46,7 @@ export class MessageService {
   private generation = 0;
   private listRequestId = 0;
   private summaryRequestId = 0;
+  private markAllRequestId = 0;
   // Overlay only changes acknowledged while a snapshot is in flight.
   // A timestamp means read, null means removed, absence means unchanged.
   private readonly pageChanges = new Map<string, number | null>();
@@ -252,11 +253,22 @@ export class MessageService {
       if (value.id !== messageId) throw new Error('Message identity mismatch');
       const item = { ...value, action: value.type === 'share.invitation' && value.category === 'device_sharing'
         ? parseMessageAction(value.action) : null };
-      if (pending.readAt !== undefined) {
-        item.readAt = pending.readAt;
+      const listed = this.currentItems().find(row => row.id === messageId);
+      // There is no mark-unread operation. A delayed GET cannot undo a read
+      // already observed from a newer list or another detail.
+      const readAt = pending.readAt ?? (listed?.unread === false ? listed.readAt : null);
+      if (readAt != null && (pending.readAt !== undefined || item.unread)) {
+        item.readAt = readAt;
         item.unread = false;
       }
-      this.replaceLocalItem(item);
+      if (!item.unread && item.readAt != null && pending.readAt === undefined) {
+        // Another client may have read it. Reconcile without sending a duplicate POST.
+        this.applyRead(item.id, item.readAt, item);
+        if (listed?.unread || this.firstPageLoading || this.nextPageLoading
+          || (!listed && this.unreadTotal > 0)) void this.bestEffortUnreadSummary();
+      } else {
+        this.replaceLocalItem(item);
+      }
       return item;
     } catch (error) {
       if (!this.isCurrent(context) || pending.readAt === null) return null;
@@ -285,17 +297,7 @@ export class MessageService {
       ));
       if (!this.isCurrent(context)) return null;
       const result = this.responseData(response);
-      this.recordChange(messageId, result.readAt);
-      const item = this.currentItems().find(value => value.id === messageId);
-      const wasUnread = item?.unread === true;
-      if (item && this.currentFilters.unread === true) {
-        this.currentItems.update(items => items.filter(value => value.id !== messageId));
-      } else if (item) {
-        this.currentItems.update(items => items.map(value => value.id === messageId
-          ? { ...value, readAt: result.readAt, unread: false }
-          : value));
-      }
-      if (wasUnread) this.decrementUnread(item.category);
+      this.applyRead(messageId, result.readAt);
       await this.bestEffortUnreadSummary();
       return this.isCurrent(context) ? result : null;
     } catch (error) {
@@ -314,8 +316,9 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
+    const requestId = ++this.markAllRequestId;
     const snapshot = await this.refreshUnreadSummary();
-    if (!snapshot || !this.isCurrent(context) || !this.dataService.auth) return null;
+    if (!snapshot || !this.isCurrent(context) || requestId !== this.markAllRequestId || !this.dataService.auth) return null;
     const beforeCursor = snapshot.beforeCursor;
     if (!beforeCursor) {
       if (this.loaded) await this.refresh();
@@ -441,13 +444,15 @@ export class MessageService {
       const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
         API.MESSAGE.UNREAD_SUMMARY,
       ));
-      if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
+      if (!this.isCurrent(context)) return null;
       const summary = this.responseData(response);
-      this.currentSummary.set(summary);
+      // A push can replace the badge, but the user's mark-all action still
+      // needs exactly its own beforeCursor, never the newer push snapshot.
+      if (requestId === this.summaryRequestId) this.currentSummary.set(summary);
       return summary;
     } catch (error) {
-      if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      if (!this.isCurrent(context)) return null;
+      if (requestId === this.summaryRequestId) this.currentErrorMessage = this.errorMessageFor(error);
       throw error;
     }
   }
@@ -549,6 +554,18 @@ export class MessageService {
   private replaceLocalItem(item: MessageItem): void {
     if (!this.currentItems().some(value => value.id === item.id)) return;
     this.currentItems.update(items => items.map(value => value.id === item.id ? item : value));
+  }
+
+  private applyRead(messageId: string, readAt: number, detail?: MessageItem): void {
+    this.recordChange(messageId, readAt);
+    const item = this.currentItems().find(row => row.id === messageId);
+    if (!item) return;
+    if (this.currentFilters.unread === true) {
+      this.currentItems.update(items => items.filter(row => row.id !== messageId));
+    } else {
+      this.replaceLocalItem(detail ?? { ...item, readAt, unread: false });
+    }
+    if (item.unread) this.decrementUnread(item.category);
   }
 
   private removeLocalItem(messageId: string): void {

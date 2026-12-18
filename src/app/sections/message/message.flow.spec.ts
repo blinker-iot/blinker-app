@@ -233,6 +233,65 @@ describe('MessagePage with MessageService', () => {
     expect(page.detailItem).toMatchObject({id: 'first', unread: false});
   });
 
+  it('opens just the latest notification when Ionic updates a retained route before showing the inbox', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    page.ionViewWillLeave();
+    f.server.items = [item('second'), item('third')];
+    f.routeTo('second');
+    await tick();
+    f.routeTo('third');
+    await tick();
+    expect(f.calls.filter(c => c.url.includes('/second') || c.url.includes('/third'))).toEqual([]);
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.detailItem).toMatchObject({ id: 'third', unread: false });
+    expect(f.calls.filter(c => c.method === 'POST').map(c => c.url)).toEqual([api.READ('third')]);
+    expect(f.calls.some(c => c.url === api.DETAIL('second'))).toBe(false);
+  });
+
+  it.each(['cancel', 'switch'] as const)('discards a retained notification before enter on %s', async reason => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    page.ionViewWillLeave();
+    f.routeTo('other');
+    await tick();
+    if (reason === 'cancel') f.routeTo('');
+    else f.changeAccount();
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.some(c => c.url.includes('/other') || c.method !== 'GET')).toBe(false);
+  });
+
+  it('retires the unread badge if another phone already read the notification', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    expect(page.unreadTotal).toBe(1);
+    f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem?.readAt).toBe(123);
+    page.closeDetail();
+    await tick();
+    expect(page.messages[0].unread).toBe(false);
+    expect(page.unreadTotal).toBe(0);
+    expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+  });
+
+  it('does not post a second receipt when a refreshed list confirms the read before an older detail returns', async () => {
+    const f = inbox(), page = f.enter(), detail = new Subject<HttpEvent<unknown>>();
+    await tick();
+    f.server.override = req => req.url === api.DETAIL('first') ? detail : undefined;
+    const opening = page.openMessage(page.messages[0]);
+    f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+    await f.service.refresh();
+    detail.next(response(item('first')));
+    await opening;
+    expect(page.detailItem).toMatchObject({ id: 'first', unread: false, readAt: 123 });
+    expect(page.unreadTotal).toBe(0);
+    expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+  });
+
   it('ties the snapshot and mark-all request to the same account even across microtasks', async () => {
     const f = inbox(), page = f.enter();
     await tick();

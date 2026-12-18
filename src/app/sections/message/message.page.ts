@@ -101,6 +101,7 @@ export class MessagePage implements OnInit, OnDestroy {
   private detailRequestId = 0;
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
+  private linkOnEnter?: number;
   private routeSubscription: Subscription | null = null;
   private notificationReview?: {
     epoch: number;
@@ -188,20 +189,25 @@ export class MessagePage implements OnInit, OnDestroy {
       }
       const request = ++this.detailRequestId;
       void initialization.then(() => {
-        if (!this.restoreFailed && this.detailRequestId === request && this.currentLink === messageId) {
-          return this.openMessageById(messageId);
-        }
+        if (this.destroyed || this.restoreFailed || this.detailRequestId !== request) return;
+        // Ionic updates a retained view's route before its enter transition.
+        // Keep only that navigation, without opening or reading a hidden message.
+        if (!this.visible) this.linkOnEnter = request;
+        else if (this.currentLink === messageId) return this.openMessageById(messageId);
       });
     });
   }
 
   ionViewWillEnter(): void {
     this.visible = true;
+    const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
+    this.linkOnEnter = undefined;
+    if (link) void this.openMessageById(link);
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
     // Push is optional. Reconcile an existing list on return, without
     // competing with initial load, pagination or notification detail reads.
-    if (refresh && !this.destroyed && !this.routeMessageId && !this.detailItem
+    if (refresh && !this.destroyed && !this.currentLink && !this.detailItem
       && !this.messageService.loading && !this.messageService.loadingMore
       && !this.markingAllRead && !this.deletingMessageId) {
       void this.messageService.refresh().catch(() => undefined);

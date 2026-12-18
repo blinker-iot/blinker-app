@@ -434,6 +434,70 @@ describe('MessageService', () => {
     expect(service.summary.beforeCursor).toBe('snapshot-2');
   });
 
+  it('preserves the mark-all snapshot when a push refreshes the badge before the snapshot returns', async () => {
+    const first = service.init();
+    const before = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' };
+    flushFirstPage([message('old')], null, before);
+    await first;
+    const marked = service.markAllRead();
+    const snapshot = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    ntfyMessageIds.next('new');
+    await settleAsync();
+    flushFirstPage([message('new'), message('old')], null, {
+      total: 2, categories: { device_sharing: 2 }, beforeCursor: 'new',
+    });
+    await settleAsync();
+    snapshot.flush(envelope({ ...before, beforeCursor: 'user-action' }));
+    await settleAsync();
+    expect(service.unreadTotal).toBe(2);
+    const post = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
+    expect(post.request.body).toEqual({ beforeCursor: 'user-action' });
+    post.flush(envelope({ marked: 1, readAt: 5 }));
+    await settleAsync();
+    flushFirstPage([message('new'), message('old', { unread: false, readAt: 5 })], null,
+      { ...before, beforeCursor: 'new' });
+    await marked;
+    expect(service.items.map(x => x.unread)).toEqual([true, false]);
+    expect(service.unreadTotal).toBe(1);
+  });
+
+  it('does not commit an older mark-all request after a newer action took its place', async () => {
+    const older = service.markAllRead();
+    const previous = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    const latest = service.markAllRead();
+    const current = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    current.flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
+    await latest;
+    previous.flush(envelope({ total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' }));
+    await expect(older).resolves.toBeNull();
+    httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
+    expect(service.unreadTotal).toBe(0);
+  });
+
+  it('keeps an externally read detail out of an in-flight unread page and its stale badge', async () => {
+    const unread = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' };
+    const first = service.loadFirst({ unread: true });
+    flushFirstPage([message('old')], null, unread);
+    await first;
+    const refresh = service.refresh();
+    const list = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    const oldSummary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    const detail = service.getMessage('old');
+    httpTesting.expectOne(API.MESSAGE.DETAIL('old')).flush(envelope(message('old', { unread: false, readAt: 42 })));
+    await settleAsync();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+      total: 0, categories: {}, beforeCursor: null,
+    }));
+    await detail;
+    expect(service.items).toEqual([]);
+    list.flush(envelope({ items: [message('old')], nextCursor: 'next' }));
+    oldSummary.flush(envelope(unread));
+    await refresh;
+    expect(service.items).toEqual([]);
+    expect(service.unreadTotal).toBe(0);
+    expect(service.nextCursor).toBe('next');
+  });
+
   it('drops stale responses after an account switch', async () => {
     const stalePending = service.loadFirst();
     const staleList = httpTesting.expectOne(request =>
