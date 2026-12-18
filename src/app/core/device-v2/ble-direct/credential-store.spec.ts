@@ -401,6 +401,86 @@ describe('BLE controller credential storage', () => {
     for (const value of loaded?.presenceKeys ?? []) value.key.fill(0);
   });
 
+  describe('presence refresh on an existing Admin', () => {
+    const keys = () => [
+      { state: 'current' as const, accessEpoch: 1, version: 2, key: new Uint8Array(16).fill(8) },
+      { state: 'previous' as const, accessEpoch: 1, version: 1, key: new Uint8Array(16).fill(4) },
+    ];
+    const active = () => ({ ...wifiPending(), state: 'active' as const, presenceKeys: keys() });
+
+    it('does not retire a live Direct owner for the same bytes, even in the other order', async () => {
+      const reader = new CapacitorBleControllerCredentialStore(() => accountA), admin = active();
+      const writer = new CapacitorBleControllerCredentialStore(() => accountA), id = admin.logicalDeviceId;
+      await reader.save(admin);
+      const current = reader.captureScope(id), close = vi.fn(), detach = reader.subscribeChanges(id, close);
+      try {
+        vi.mocked(SecureStorage.setItem).mockClear();
+        await Promise.all([reader.replacePresenceKeys(id, keys()), writer.replacePresenceKeys(id, keys().reverse())]);
+        expect(SecureStorage.setItem).not.toHaveBeenCalled();
+        expect(close).not.toHaveBeenCalled();
+        expect(current).not.toThrow();
+        expect((await reader.load(id))?.presenceKeys).toEqual(keys());
+      } finally { detach(); }
+    });
+
+    it.each(['bytes', 'version', 'state', 'previous-removed'])('retires a Direct owner for changed %s', async reason => {
+      const store = new CapacitorBleControllerCredentialStore(() => accountA), admin = active();
+      await store.save(admin);
+      const id = admin.logicalDeviceId, current = store.captureScope(id), next = keys();
+      if (reason === 'bytes') next[1].key[15] = 3;
+      if (reason === 'version') next[0].version++;
+      if (reason === 'state') { next[0].state = 'previous'; next[1].state = 'current'; }
+      if (reason === 'previous-removed') next.pop();
+      vi.mocked(SecureStorage.setItem).mockClear();
+      const expected = next.map(value => ({ ...value, key: value.key.slice() }));
+      const writing = store.replacePresenceKeys(id, next);
+      next[0].key.fill(0); next[0].version = 99;
+      await writing;
+      expect(SecureStorage.setItem).toHaveBeenCalledOnce();
+      expect(current).toThrow('BLE_DIRECT_CREDENTIAL_SCOPE_CHANGED');
+      expect((await store.load(id))?.presenceKeys).toEqual(expected);
+    });
+
+    it.each(['remove', 'replacement'])('does not resurrect an Admin during concurrent %s', async action => {
+      const a = new CapacitorBleControllerCredentialStore(() => accountA), admin = active();
+      const b = new CapacitorBleControllerCredentialStore(() => accountA), id = admin.logicalDeviceId;
+      await a.save(admin);
+      const sync = a.replacePresenceKeys(id, [keys()[0]]);
+      const newer = { ...active(), controllerId: new Uint8Array(16).fill(9) };
+      const update = action === 'remove' ? b.remove(id) : b.save(newer);
+      await Promise.allSettled([sync]);
+      await update;
+      const saved = await a.load(id);
+      if (action === 'remove') expect(saved).toBeUndefined();
+      else {
+        expect(saved?.controllerId).toEqual(newer.controllerId);
+        expect(saved?.presenceKeys).toEqual(newer.presenceKeys);
+      }
+    });
+
+    it('revalidates account, generation and material before accepting a no-op', async () => {
+      let account = accountA;
+      const store = new CapacitorBleControllerCredentialStore(() => account), admin = active();
+      const id = admin.logicalDeviceId;
+      await store.save(admin);
+      const stale = store.captureScope(id);
+      await store.save({ ...admin, controllerId: new Uint8Array(16).fill(7) });
+      vi.mocked(SecureStorage.setItem).mockClear();
+      await expect(store.replacePresenceKeys(id, keys(), stale)).rejects.toThrow('SCOPE_CHANGED');
+      const changed = store.replacePresenceKeys(id, keys());
+      account = accountB;
+      await expect(changed).rejects.toThrow('SCOPE_CHANGED');
+      account = accountA;
+      for (const bad of [[], [keys()[0], keys()[0]], [{ ...keys()[0], accessEpoch: 2 }],
+        [{ ...keys()[0], key: new Uint8Array(16) }]]) {
+        await expect(store.replacePresenceKeys(id, bad)).rejects.toThrow('BLE_DIRECT_CREDENTIAL_INVALID');
+      }
+      expect(SecureStorage.setItem).not.toHaveBeenCalled();
+      await store.save({ ...admin, state: 'pending' });
+      await expect(store.replacePresenceKeys(id, keys())).rejects.toThrow('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+    });
+  });
+
   it('does not expose one account credential to another account or authority', async () => {
     const logicalDeviceId = 'ble_AAECAwQFBgcICQoLDA0ODw';
     const storeA = new CapacitorBleControllerCredentialStore(() => accountA);

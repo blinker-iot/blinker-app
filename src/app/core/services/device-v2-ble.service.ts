@@ -417,7 +417,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         this.trackSession(session, link); check();
         if (session.logicalDeviceId !== credential.logicalDeviceId || session.state !== 'ready')
           throw Error('ACCESS_REGISTRATION_ROOT_OPERATION_PENDING');
-        await this.installPresenceBundle(bundle, context, this.accountPresenceApi(context, check), false, { session, check }); check();
+        await this.installPresenceBundle(bundle, context, this.accountPresenceApi(context, check), { fresh: { session, check } }); check();
         const confirmed = await this.presenceApi.reveal(credential.logicalDeviceId);
         try {
           check();
@@ -536,7 +536,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
           || bundle.current.accessEpoch !== intent.expectedRoot.accessEpoch
           || (bundle.previous && bundle.previous.accessEpoch !== intent.expectedRoot.accessEpoch))
           throw Error('ACCESS_REGISTRATION_PRESENCE_CONTEXT_CHANGED');
-        await this.installPresenceBundle(bundle, context, api, false, { session, check }); check();
+        await this.installPresenceBundle(bundle, context, api, { fresh: { session, check } }); check();
         owner = await this.readRegistrationPresence(intent.sourceLogicalDeviceId, context, signal);
         match(owner, intent.sourceLogicalDeviceId, true);
         if (!owner.keys.some(key => key.version === bundle.current.version
@@ -1485,31 +1485,45 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     }
   }
 
+  private async capturePresenceWriter(
+    logicalDeviceId: string,
+    context: DeviceV2AccountContext,
+    rotate: boolean,
+  ): Promise<(() => void) | undefined> {
+    const store = this.credentialStore(context);
+    const current = store.captureScope(logicalDeviceId);
+    const credential = await store.load(logicalDeviceId);
+    try {
+      this.assertAccount(context); current();
+      if (credential?.state !== 'active') throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+      if (!credential.rootCredentialRef) return current;
+    } finally { if (credential) clearBleControllerCredentialSecrets(credential); }
+    const binding = await this.readRegistrationPresence(logicalDeviceId, context);
+    if (!binding.canWritePresence) {
+      if (rotate) throw Error('ACCESS_REGISTRATION_SHARED_ROOT_OPERATION_REQUIRED');
+      if (!binding.keys.length) throw Error('ACCESS_REGISTRATION_PRESENCE_SETUP_REQUIRED');
+      return; // A registered alias never allocates or installs another key.
+    }
+    // Resolving shared presence may itself have published an updated binding.
+    return store.captureScope(logicalDeviceId);
+  }
+
   private async performPresenceSync(
     logicalDeviceId: string,
     context: DeviceV2AccountContext,
   ): Promise<void> {
-    const credential = await this.credentialStore(context).load(logicalDeviceId);
-    let registered = false;
-    try { this.assertAccount(context); registered = credential?.rootCredentialRef !== undefined; }
-    finally { if (credential) clearBleControllerCredentialSecrets(credential); }
-    if (registered) {
-      const binding = await this.readRegistrationPresence(logicalDeviceId, context);
-      if (!binding.canWritePresence) {
-        if (!binding.keys.length) throw Error('ACCESS_REGISTRATION_PRESENCE_SETUP_REQUIRED');
-        return; // A registered alias never allocates or installs another key.
-      }
-    }
-    const api = this.accountPresenceApi(context);
+    let current = await this.capturePresenceWriter(logicalDeviceId, context, false);
+    if (!current) return;
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const bundle = await syncOrAllocateBlePresenceKey(
-        api,
+        this.accountPresenceApi(context, current),
         logicalDeviceId,
         newPresenceOperationId(),
       );
       try {
-        await this.installPresenceBundle(bundle, context, api);
+        await this.installPresenceBundle(bundle, context, this.accountPresenceApi(context), { beforeSave: current });
         if (bundle.current.deviceConfirmed) return;
+        current = this.credentialStore(context).captureScope(logicalDeviceId);
       } finally {
         clearBlePresenceKeyBundleSecrets(bundle);
       }
@@ -1522,17 +1536,13 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     idempotencyKey: string,
   ): Promise<void> {
     const context = this.accountContext();
-    const credential = await this.credentialStore(context).load(logicalDeviceId);
-    let registered = false;
-    try { this.assertAccount(context); registered = credential?.rootCredentialRef !== undefined; }
-    finally { if (credential) clearBleControllerCredentialSecrets(credential); }
-    if (registered && !(await this.readRegistrationPresence(logicalDeviceId, context)).canWritePresence)
-      throw Error('ACCESS_REGISTRATION_SHARED_ROOT_OPERATION_REQUIRED');
-    const api = this.accountPresenceApi(context);
+    const current = await this.capturePresenceWriter(logicalDeviceId, context, true);
+    if (!current) throw Error('ACCESS_REGISTRATION_SHARED_ROOT_OPERATION_REQUIRED');
+    const api = this.accountPresenceApi(context, current);
     const existing = await api.sync(logicalDeviceId);
     try {
       if (!existing.current.deviceConfirmed) {
-        await this.installPresenceBundle(existing, context, api, true);
+        await this.installPresenceBundle(existing, context, this.accountPresenceApi(context), { acquireConnection: true, beforeSave: current });
         await this.performPresenceSync(logicalDeviceId, context);
         return;
       }
@@ -1540,7 +1550,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         logicalDeviceId, existing.current.version, idempotencyKey,
       );
       try {
-        await this.installPresenceBundle(rotated, context, api, true);
+        await this.installPresenceBundle(rotated, context, this.accountPresenceApi(context), { acquireConnection: true, beforeSave: current });
       } finally {
         clearBlePresenceKeyBundleSecrets(rotated);
       }
@@ -2153,12 +2163,19 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     bundle: Awaited<ReturnType<HttpBlePresenceKeyApi['reveal']>>,
     context: DeviceV2AccountContext,
     api: Pick<HttpBlePresenceKeyApi, 'confirm'>,
-    acquireConnection = false,
-    fresh?: { session: BleDirectSession; check(): void },
+    { acquireConnection, fresh, beforeSave }: {
+      acquireConnection?: boolean;
+      fresh?: { session: BleDirectSession; check(): void };
+      beforeSave?: () => void;
+    } = {},
   ): Promise<void> {
-    const check = () => { this.assertAccount(context); fresh?.check(); };
+    // A real key replacement advances the store revision. Pin each request
+    // to its own generation, including the subsequent confirmation.
+    let revision = beforeSave;
+    const check = () => { this.assertAccount(context); fresh?.check(); revision?.(); };
     check();
-    await this.savePresenceBundle(bundle, context);
+    await this.savePresenceBundle(bundle, context, check);
+    if (beforeSave) revision = this.credentialStore(context).captureScope(bundle.logicalDeviceId);
     check();
     if (bundle.current.deviceConfirmed) return;
     const expectedVersion = bundle.previous?.version ?? 0;
@@ -2198,8 +2215,8 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         const confirmed = await api.confirm(bundle.logicalDeviceId, receipt.encoded);
         try {
           check();
-          await this.savePresenceBundle(confirmed, context);
-          check();
+          await this.savePresenceBundle(confirmed, context, check);
+          this.assertAccount(context); fresh?.check();
         } finally {
           clearBlePresenceKeyBundleSecrets(confirmed);
         }
@@ -2219,10 +2236,11 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
   private async savePresenceBundle(
     bundle: Awaited<ReturnType<HttpBlePresenceKeyApi['reveal']>>,
     context: DeviceV2AccountContext,
+    check: () => void,
   ): Promise<void> {
     const store = this.credentialStore(context), credential = await store.load(bundle.logicalDeviceId);
     try {
-      this.assertAccount(context);
+      check();
       const keys = [
         {
           state: 'current' as const,
@@ -2237,7 +2255,7 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
           key: bundle.previous.key,
         }] : []),
       ];
-      if (!credential?.rootCredentialRef) return await store.replacePresenceKeys(bundle.logicalDeviceId, keys);
+      if (!credential?.rootCredentialRef) return await store.replacePresenceKeys(bundle.logicalDeviceId, keys, check);
       if (bundle.current.deviceConfirmed) return await store.replaceRegistrationPresenceKeys(bundle.logicalDeviceId,
         keys.filter(key => key.state === 'current' || bundle.previous?.deviceConfirmed));
       // Keep the writer's unresolved install material for explicit recovery,

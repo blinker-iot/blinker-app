@@ -361,24 +361,50 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
   async replacePresenceKeys(
     logicalDeviceId: string,
     presenceKeys: readonly BlePresenceCredential[],
+    assertCurrent?: () => void,
   ): Promise<void> {
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
-    const scope = this.currentScope();
-    const credential = await this.loadForScope(scope, logicalDeviceId);
-    if (!credential || credential.state !== 'active') {
-      if (credential) clearBleControllerCredentialSecrets(credential);
-      throw new Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
-    }
+    const scope = this.currentScope(), storedKey = key(scope, logicalDeviceId);
+    const unchanged = this.captureScope(logicalDeviceId);
+    assertCurrent?.();
+    if (!Array.isArray(presenceKeys) || !presenceKeys.every(value => exactNonZero(value?.key, 16)))
+      throw Error('BLE_DIRECT_CREDENTIAL_INVALID');
     const replacement = presenceKeys.map(value => ({
       state: value.state,
       accessEpoch: value.accessEpoch,
       version: value.version,
-      key: value.key.slice(),
+      key: Uint8Array.from(value.key),
     }));
     try {
-      await this.saveForScope(scope, { ...credential, presenceKeys: replacement });
+      // Read under the same account lock as removal and replacement. Never
+      // enqueue a complete Admin snapshot obtained before a competing write.
+      await mutateCredentialScope(scope, async () => {
+        this.assertScope(scope); assertCurrent?.();
+        const encoded = await SecureStorage.getItem(storedKey);
+        this.assertScope(scope); assertCurrent?.();
+        if (encoded === null) throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+        if (this.references(scope).isReference(encoded)) throw Error('ACCESS_REGISTRATION_SHARED_ROOT_OPERATION_REQUIRED');
+        const credential = decodeStoredCredential(parseStoredCredential(encoded, scope, logicalDeviceId));
+        try {
+          if (credential.state !== 'active') throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+          if (credential.rootCredentialRef !== undefined || credential.registrationContext || credential.presenceBinding)
+            throw Error('BLE_DIRECT_ROOT_REFERENCE_CORRUPT');
+          if (!validPresenceKeys(replacement, credential.accessEpoch)) throw Error('BLE_DIRECT_CREDENTIAL_INVALID');
+          // Background sync often returns the exact confirmed keys. A write
+          // would retire an authenticated task/maintenance session for nothing.
+          const previous = credential.presenceKeys;
+          if (previous?.length === replacement.length && replacement.every(next => previous.some(prior =>
+            prior.state === next.state && prior.accessEpoch === next.accessEpoch && prior.version === next.version
+            && sameBytes(prior.key, next.key)))) return;
+          unchanged();
+          const stored = this.storedForScope(scope, { ...credential, presenceKeys: replacement });
+          changed(scope, logicalDeviceId);
+          await SecureStorage.setItem(storedKey, JSON.stringify(stored));
+          this.assertScope(scope);
+          credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId }));
+        } finally { clearBleControllerCredentialSecrets(credential); }
+      });
     } finally {
-      clearBleControllerCredentialSecrets(credential);
       for (const value of replacement) value.key.fill(0);
     }
   }
