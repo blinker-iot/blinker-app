@@ -1,7 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { ModeWidgetComponent } from './mode-widget';
 import type { PanelCard } from '../widget-kit';
-import { parsePageWidgets } from '../../../../core/device-v2/page-layout';
+import { parsePageLayout, parsePageWidgets } from '../../../../core/device-v2/page-layout';
+import { WIDGET_PRESETS, presetMatchesField } from '../../../../core/device-v2/widget-presets';
+import { DeviceUiPort } from '../../../../core/device-v2/device-ui.port';
+import { bytesToHex, decodeManifestPageBody, decodeStatePageBody, encodeCommandBody, hexToBytes } from '../../../../core/protocol/device-v2/codec';
+import { BehaviorSubject } from 'rxjs';
 import { WidgetInspectorComponent } from '../../../../sections/device/widget-inspector/widget-inspector';
 
 describe('native dropdown mode presentation', () => {
@@ -21,6 +25,35 @@ describe('native dropdown mode presentation', () => {
     const select: HTMLSelectElement = fixture.nativeElement.querySelector('select');
     return { fixture, select, act, choose(value: string) { select.value = value; select.dispatchEvent(new Event('change', { bubbles: true })); fixture.detectChanges(); } };
   }
+  it('round trips the gateway dropdown-layout fixture from wire Manifest to preset, selection and wire Command', async () => {
+    const fp = '22ad131304703f3bcfc836e8557fba418aa05c0fda5e9d78881535be854fbbce';
+    const encoded = 'a600696d6f64652e7465787401000205030704010a84646175746f66e79c81e794b56132623130';
+    const manifest = decodeManifestPageBody(hexToBytes('a60001015820' + fp + '0200030104010581' + encoded));
+    const initial = decodeStatePageBody(hexToBytes('a5000101000201030104a101646175746f'), manifest.fields);
+    const port = new DeviceUiPort({ readStoredManifest: async () => ({
+      revision: manifest.revision, fingerprint: bytesToHex(manifest.fingerprint), fields: manifest.fields,
+    }) } as any, {} as any, {} as any, { active: new BehaviorSubject(true) } as any, {} as any);
+    const snapshot = (await port.readStoredSnapshot('fixture'))!;
+    const field = snapshot.endpoints[0];
+    const { width, height, type, variant, options } = WIDGET_PRESETS['mode-dropdown'];
+    expect(presetMatchesField(WIDGET_PRESETS['mode-dropdown'], field)).toBe(true);
+    const layout = parsePageLayout({ schemaVersion: 1, revision: 1, columns: 8, manifestFingerprint: fp, widgets: [{
+      widgetId: 'mode-1', type, variant, options, title: '模式', endpointKey: field.key,
+      grid: { x: 0, y: 0, width, height },
+    }] }, snapshot.endpoints);
+    const restored = parsePageLayout(JSON.parse(JSON.stringify(layout)), snapshot.endpoints);
+    const model = { ...card(), field, widget: restored.widgets[0], value: initial.values[field.key].value };
+    const t = create(model);
+    expect(Array.from(t.select.options, option => option.value)).toEqual(['auto', '省电', '2', '10']);
+    expect(t.select.value).toBe('auto');
+    t.choose('省电');
+    t.choose('2');
+    expect(t.act.mock.calls.map(([result]) => bytesToHex(encodeCommandBody(manifest.fields[0], result.value))))
+      .toEqual(['a10166e79c81e794b5', 'a1016132']);
+    expect(() => encodeCommandBody(manifest.fields[0], 2)).toThrow();
+    expect(() => encodeCommandBody(manifest.fields[0], 'eco')).toThrow();
+    expect(t.select.value).toBe('auto');
+  });
   it.each([1, 2])('uses a native select with the actual choices in %i rows', rows => {
     const t = create(card(rows));
     expect(t.select.getAttribute('aria-label')).toBe('模式选择');
@@ -89,10 +122,41 @@ describe('native dropdown mode presentation', () => {
     expect(t.fixture.nativeElement.querySelector('select').value).toBe('');
     t.fixture.componentInstance.pick('省电'); expect(t.act).not.toHaveBeenCalled();
   });
+  it.each([
+    { before: undefined, after: '自动', expected: '省电' },
+    { before: '性能', after: undefined, expected: '自动' },
+  ])('retires a picker when a report shifts the placeholder index: $before → $after', ({ before, after, expected }) => {
+    const t = create({ ...card(), value: before });
+    const original = t.select.options[1].value;
+    t.fixture.componentRef.setInput('card', { ...card(), value: after });
+    t.fixture.detectChanges();
+    const fresh: HTMLSelectElement = t.fixture.nativeElement.querySelector('select');
+    expect(fresh).not.toBe(t.select);
+    expect(fresh.options[1].value).toBe(expected);
+    expect(expected).not.toBe(original);
+    t.select.selectedIndex = 1;
+    t.select.dispatchEvent(new Event('change'));
+    expect(t.act).not.toHaveBeenCalled();
+    fresh.selectedIndex = 1;
+    fresh.dispatchEvent(new Event('change'));
+    fresh.dispatchEvent(new Event('change'));
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: expected });
+    expect(fresh.value).toBe(after ?? '');
+  });
+  it('retires a pending picker on panel changes even when another card binds the same enum', () => {
+    const t = create(), next = card();
+    next.widget = { ...next.widget, widgetId: 'other-panel-select' };
+    t.fixture.componentRef.setInput('card', next); t.fixture.detectChanges();
+    t.choose('性能');
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.fixture.nativeElement.querySelector('select')).not.toBe(t.select);
+  });
   it('retires an open native picker on reorder but preserves it on equivalent reports', () => {
     const t = create();
+    t.select.focus();
     t.fixture.componentRef.setInput('card', { ...card(), value: '性能' }); t.fixture.detectChanges();
     expect(t.fixture.nativeElement.querySelector('select')).toBe(t.select);
+    expect(t.select.ownerDocument.activeElement).toBe(t.select);
     expect(t.select.value).toBe('性能');
     t.fixture.componentRef.setInput('card', { ...card(), field: { ...card().field, choices: ['自动', '调试', '性能', '省电'] } });
     t.fixture.detectChanges();
