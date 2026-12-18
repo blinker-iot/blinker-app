@@ -31,8 +31,8 @@ const id = 'device_11111111-1111-4111-8111-111111111111';
 const context = { logicalDeviceId: id, credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ', state: 'active', cloudEnabled: true };
 const headers = { 'Cache-Control': 'private, no-store' };
 
-async function render(preferredTransport?: string, verify = false) {
-  vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+async function render(preferredTransport?: string, verify = false, platform: 'android' | 'ios' = 'android') {
+  vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
   const active = new BehaviorSubject(true);
   const query = new Map([['mode', 'reconfigure'], ['logicalDeviceId', id]]);
   if (preferredTransport) query.set('preferredTransport', preferredTransport);
@@ -254,6 +254,73 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     await f.settle();
     expect(f.automatic().disabled).toBe(false);
     expect(bridge.createDevice).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
+  it.each(['permissions', 'scanning'] as const)('keeps BLE %s in control when the hotspot capability fails late', async phase => {
+    let incomplete!: () => void;
+    bridge.getCapabilities.mockReturnValueOnce(new Promise((resolve, reject) => {
+      incomplete = phase === 'permissions'
+        ? () => resolve({ platform: 'android' } as Awaited<ReturnType<typeof bridge.getCapabilities>>)
+        : () => reject(new Error('private-bridge-error'));
+    }));
+    const f = await render('ble');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    let resume!: () => void;
+    if (phase === 'permissions') {
+      bridge.requestPermissions.mockReturnValueOnce(new Promise(resolve => {
+        resume = () => resolve({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+      }));
+      bridge.startBleScan.mockResolvedValueOnce(undefined);
+    } else {
+      bridge.startBleScan.mockReturnValueOnce(new Promise<void>(resolve => { resume = resolve; }));
+    }
+    const scanning = f.page.startBleScan();
+    await f.settle();
+    expect(f.page.phase).toBe(phase);
+    incomplete(); await f.settle();
+    const disabled = f.buttons()[1].disabled;
+    f.buttons()[1].click(); await f.settle();
+    const afterClick = { disabled, phase: f.page.phase, transport: f.page.transport };
+    resume(); await scanning; await f.settle();
+    const stillScanning = f.page.isScanning;
+    await f.page.stopBleScan(); await f.settle();
+    expect(afterClick).toEqual({ disabled: true, phase, transport: 'ble' });
+    expect(stillScanning).toBe(true);
+    expect(bridge.startBleScan).toHaveBeenCalledOnce();
+    expect(bridge.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'ble' });
+    f.buttons()[1].click(); await f.settle();
+    expect(f.automatic().disabled).toBe(true);
+    expect(f.element.textContent).toContain('无法确认热点');
+    expect(f.restart()?.disabled).toBe(false);
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
+  it('preserves iOS automatic hotspot access and its native permission gate after a late capability rejection', async () => {
+    let fail!: () => void, deny!: () => void;
+    bridge.getCapabilities.mockReturnValueOnce(new Promise((_, reject) => {
+      fail = () => reject(new Error('private-bridge-error'));
+    }));
+    bridge.requestPermissions.mockReturnValueOnce(new Promise(resolve => {
+      deny = () => resolve({ bluetooth: 'granted', location: 'denied', nearbyWifi: 'granted' });
+    }));
+    const f = await render('softap', false, 'ios');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    expect(f.automatic().disabled).toBe(false);
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    const connecting = f.page.connectSoftAp();
+    fail(); await f.settle();
+    const pending = { phase: f.page.phase, disabled: f.buttons()[0].disabled };
+    deny(); await connecting; await f.settle();
+    expect(pending).toEqual({ phase: 'permissions', disabled: true });
+    expect(bridge.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap' });
+    expect(f.page.statusMessage).toContain('配网所需权限');
+    expect(f.automatic().disabled).toBe(false);
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
     f.http.expectNone(() => true);
   });
 

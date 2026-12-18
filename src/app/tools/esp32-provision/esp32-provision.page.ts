@@ -660,7 +660,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     } catch (error) {
       if (this.current(generation)) {
         this.capabilityRead = 'failed';
-        this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+        // A late capability result must not unlock transport switching or
+        // replace the state of a permission prompt, scan or active session.
+        if (this.phase === 'idle' && !this.operationBusy && !this.sessionReady) {
+          this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+        } else this.cdr.detectChanges();
       }
     }
   }
