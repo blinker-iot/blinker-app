@@ -209,7 +209,14 @@ try {
   const layout = page.locator('app-imported-layout');
   const tile = key => layout.locator('gridster-item[data-key="' + key + '"]');
   const text = tile('tex-272').locator('widget-text .title');
-  const openEditor = () => layout.locator('.edit-layout').click();
+  const openEditor = async () => {
+    await layout.locator('.edit-layout').click();
+    await layout.locator('.original.is-editing .save-layout').waitFor();
+  };
+  const cancelEditor = async () => {
+    await layout.locator('.cancel-layout').click();
+    await layout.locator('.original:not(.is-editing)').waitFor({ state: 'attached' });
+  };
   const title = layout.locator('input[name="title"]').first();
   const savedTitle = '客厅设备';
   async function capture(state) {
@@ -315,7 +322,9 @@ try {
   assert.equal(await layout.locator('input[name="key"]').inputValue(), 'tex-272');
   await title.fill(savedTitle);
   await layout.locator('.apply-widget').click();
-  await text.waitFor();
+  // The old tile is still visible while Angular applies the edited draft.
+  // Wait for this tile's update rather than its pre-existing visibility.
+  await text.filter({ hasText: savedTitle }).waitFor({ timeout: 2500 });
   assert.equal(await text.innerText(), savedTitle);
   assert.equal(await page.evaluate(() => localStorage.length), 0, 'applying only edits a draft');
   await layout.locator('.save-layout').click();
@@ -340,7 +349,7 @@ try {
   await layout.locator('.save-layout').click();
   await layout.getByText(/账号尚未就绪/).waitFor();
   assert.deepEqual(await snapshot(), saved);
-  await layout.locator('.cancel-layout').click();
+  await cancelEditor();
   await page.evaluate(() => window.layoutFixture.record.set(structuredClone(window.initialRecord)));
   await page.waitForFunction(() => document.querySelector('widget-text .title')?.textContent === 'blinker入门示例');
   await atSize(320, 620, false);
@@ -386,7 +395,7 @@ try {
     await layout.locator('nav button').first().click();
     await layout.locator('.apply-widget').click();
     await count(1);
-    await layout.locator('.cancel-layout').click();
+    await cancelEditor();
     await count(0);
     await show(absent.detail);
     await layout.getByText(/没有可显示的旧版布局/).waitFor();
@@ -397,7 +406,7 @@ try {
     assert.equal(await text.innerText(), 'blinker入门示例');
     assert.ok(!/字段不兼容|重新验证/.test(await layout.innerText()));
     await openEditor();
-    await layout.locator('.cancel-layout').click();
+    await cancelEditor();
     await show({ ...noted.detail, previewOnly: true });
     await page.waitForFunction(() => !document.querySelector('.edit-layout'));
     await count(5);
@@ -472,8 +481,10 @@ try {
   const wholeBoard = async () => {
     await page.evaluate(() => document.querySelector('fixture-root').scrollTop = 0);
     await page.evaluate(() => document.fonts.ready);
-    await page.waitForFunction(() => [...document.querySelectorAll('app-original-board gridster-item')]
-      .every(el => el.clientWidth > 0 && !el.getAnimations().length));
+    await page.waitForFunction(() => {
+      const items = [...document.querySelectorAll('app-original-board gridster-item')];
+      return items.length > 0 && items.every(el => el.clientWidth > 0 && !el.getAnimations().length);
+    });
     const board = layout.locator('app-original-board');
     await board.evaluate(async host => {
       await Promise.all([...document.images].map(image => image.decode().catch(() => {})));
@@ -527,22 +538,32 @@ try {
   await compareBoard(greenhouseEdit, 'key overlay off');
   await layout.locator('.edit-background').click();
   const picker = layout.locator('app-original-background-picker');
+  // Angular reuses the same <img> for preview and cancel. Wait for the new
+  // binding and decoded image, not just the already-visible old element.
   await picker.getByLabel('全屏背景 2', {exact:true}).click();
+  await layout.locator('.device-bg.full img[src="assets/img/bg/f2.jpg"]').evaluate(img => img.decode());
   assert.equal(await layout.locator('.device-bg img').getAttribute('src'), 'assets/img/bg/f2.jpg');
   await picker.getByText('取消', {exact:true}).click();
+  await picker.waitFor({ state: 'detached' });
+  await layout.locator('.device-bg:not(.full) img[src="assets/img/bg/4.jpg"]').evaluate(img => img.decode());
   assert.equal(await layout.locator('.device-bg img').getAttribute('src'), 'assets/img/bg/4.jpg');
   await layout.locator('gridster-item .original-handle').first().click();
   await layout.locator('.choose-style').first().waitFor();
   await capture('button-settings');
   const properties = layout.locator('.properties');
+  const closeProperties = async () => {
+    await properties.locator('.back').click();
+    await properties.waitFor({ state: 'detached' });
+  };
   assert.equal(await properties.locator('.choose-style').count(), 5);
   await properties.locator('.choose-style').first().click();
   await properties.locator('.colors button[aria-label="#EA0909"]').first().click();
   await title.fill('预览测试');
   await properties.locator('.sample').first().getByText('预览测试').first().waitFor();
-  await layout.locator('.properties .back').click();
+  await closeProperties();
   assert.ok((await tile('sw0').innerText()).includes('传感VCC'));
   await tile('fan1').locator('.original-handle').click();
+  await properties.locator('.choose-style').first().waitFor();
   assert.equal(await properties.locator('.choose-style').count(), 6);
   await page.waitForFunction(() => {
     const frame = document.querySelector('.properties .scrollHeight')?.getBoundingClientRect();
@@ -550,8 +571,8 @@ try {
     return frame && selected && selected.left >= frame.left - 1 && selected.right <= frame.right + 1;
   });
   await capture('slider-settings');
-  await properties.locator('.back').click();
-  await layout.locator('.cancel-layout').click();
+  await closeProperties();
+  await cancelEditor();
   await compareBoard(greenhouseEdit, 'greenhouse view vs edit');
   await quiet();
   // An explicitly linked device with no imported layout may draft from its
@@ -622,6 +643,9 @@ try {
   await capture('generated');
   const generatedBoard = await wholeBoard();
   await studio.locator('.primary').click();
+  // The preview already contains a power tile. Its replacement must belong
+  // to the editable board before the coordinate and pixel comparisons.
+  await studio.waitFor({ state: 'detached' });
   await tile('power').waitFor();
   await compareBoard(generatedBoard, 'generated preview vs adopted draft');
   await capture('adopted');
@@ -643,11 +667,11 @@ try {
       await properties.locator('.sample').first().getByText('湿度').first().waitFor();
       await capture('chart-settings');
     }
-    await properties.locator('.back').click();
+    await closeProperties();
   }
   console.log('palette settings', names.length);
   assert.deepEqual(await snapshot(), before);
-  await layout.locator('.cancel-layout').click();
+  await cancelEditor();
   assert.deepEqual(await snapshot(), before);
   await quiet();
   await page.evaluate(next => {
@@ -665,6 +689,7 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('gridster-item')].every(t=>t.clientWidth>0 && !t.getAnimations().length));
   assert.deepEqual(await tile('below').boundingBox(), await tile('above').boundingBox());
   await layout.locator('.save-layout').click();
+  await layout.getByText('已保存到本机', { exact: true }).waitFor();
   const stored = (await snapshot()).filter(([key]) => key.endsWith('0123456789abcdef01234569'));
   assert.equal(stored.length, 1);
   assert.deepEqual(JSON.parse(stored[0][1]).items.map(i => [i.props.x, i.props.y, i.props.layerIndex]), [[1,1,undefined],[1,1,undefined]]);
