@@ -26,6 +26,7 @@ import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
 import { API } from 'src/app/configs/api.config';
 import { DeviceCardEditor } from '../../device-card-editor.service';
 import { Deviceblock } from '../deviceblock/deviceblock';
+import { LegacyCardIndex } from './legacy-card-index';
 import { getDeviceRoute } from './device-navigation';
 import { DeviceCardControl } from '../../device-card-control.service';
 import { HomeCardControlIntent } from '../../device-card-control.models';
@@ -41,6 +42,7 @@ import { HomeCardControlIntent } from '../../device-card-control.models';
 })
 
 export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
+  readonly legacyCards = inject(LegacyCardIndex, { optional: true });
   @Output() swipeEnabled = new EventEmitter<boolean>();
   @Output() refresherEnabled = new EventEmitter<boolean>();
   private currentRoom?: string;

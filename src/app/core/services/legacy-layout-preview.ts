@@ -18,6 +18,14 @@ export function sameSource(a: LegacySource, b: LegacySource): boolean {
   return a.sourceCollection === b.sourceCollection && a.sourceId === b.sourceId;
 }
 
+function cardSummary(snapshot: LegacyImportRecord['snapshot']) {
+  return {
+    displayName: snapshot.displayName.slice(0, 160), disabled: true,
+    display: { image: legacyDeviceImage(snapshot) },
+    ...(snapshot.mode === 'ble' ? { mode: 'ble' } : {}),
+  };
+}
+
 // Never persist the raw import, command values, URLs, enrollment parameters,
 // account metadata or telemetry. Rebuild through the same allowlist on read.
 function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
@@ -37,9 +45,7 @@ function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
     return out;
   });
   return { ...legacySource(record), logicalDeviceId: id, previewOnly: true, snapshot: {
-    displayName: snapshot.displayName.slice(0, 160), disabled: true,
-    display: { image: legacyDeviceImage(snapshot) },
-    ...(snapshot.mode === 'ble' ? { mode: 'ble' } : {}),
+    ...cardSummary(snapshot),
     layout: { format: 'dashboard', data: { config: originalSkin(doc), dashboard } },
   } };
 }
@@ -80,8 +86,20 @@ export function rememberPreview(key: string | undefined, source: LegacySource, d
 export function keepListedPreviews(key: string | undefined, inventory: LegacyImportRecord[]): void {
   if (!key) return;
   const known = previews(key);
-  const kept = known.filter(row => inventory.some(entry => sameSource(row, entry)
-    && (row.logicalDeviceId ?? null) === (entry.logicalDeviceId ?? null) && !entry.snapshot.disabled
-    && !!entry.snapshot.layout && entry.snapshot.layout.format !== 'none'));
-  if (kept.length !== known.length) write(key, kept);
+  const kept: LegacyImportRecord[] = [];
+  let changed = false;
+  for (const row of known) {
+    const listed = inventory.find(entry => sameSource(row, entry)
+      && (row.logicalDeviceId ?? null) === (entry.logicalDeviceId ?? null));
+    const snapshot = listed?.snapshot;
+    if (!snapshot?.layout || snapshot.layout.format === 'none' || snapshot.disabled ||
+      typeof snapshot.displayName !== 'string') continue;
+    // The directory owns the card summary. Only a detail read can replace the layout.
+    const next = cardSummary(snapshot);
+    const old = row.snapshot;
+    if (next.displayName !== old.displayName || next.mode !== old.mode ||
+      next.display.image !== old.display?.['image']) changed = true;
+    kept.push({ ...row, snapshot: { ...next, layout: old.layout } });
+  }
+  if (changed || kept.length !== known.length) write(key, kept);
 }

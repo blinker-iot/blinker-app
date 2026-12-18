@@ -3,8 +3,10 @@
   #sortbox
 >
   @for (deviceId of deviceDataList; track deviceId) {
+  @let artwork = legacyCards?.artwork()?.get(deviceId);
   <div
     class="deviceblock device-card-item"
+    [class.legacy-item]="!!artwork"
     #item
     [class.editing]="editing"
     [class.sortable-card]="interactiveEditor"
@@ -26,6 +28,7 @@
     (keydown.arrowdown)="moveDevice(deviceId, 1, $event)"
   >
     <deviceblock #card [device]="deviceDataDict[deviceId]" [wide]="cardWidthOverride(deviceId)"
+      [linkedArtwork]="artwork"
       (wideChange)="item.classList.toggle('wide-device', $event)"
       [bindings]="cardEditor.bindings(deviceId)" [editing]="editing"
       [controlsEnabled]="controlsEnabled" [controlStates]="cardControls.states(deviceId)"

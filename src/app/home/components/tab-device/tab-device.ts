@@ -19,6 +19,7 @@ import { TranslatePipe } from '@ngx-translate/core';
 import { BehaviorSubject, combineLatest, distinctUntilChanged, filter, map, merge, of, switchMap } from 'rxjs';
 import { RoomListComponent } from '../room-list/room-list';
 import { LegacyImportCards } from './legacy-import-cards';
+import { LegacyCardIndex } from '../deviceblock-list/legacy-card-index';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
 import { UserService } from '../../../core/services/user.service';
@@ -38,7 +39,7 @@ import { environment } from 'src/environments/environment';
   styleUrls: ['tab-device.scss'],
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  providers: [DeviceCardEditor, DeviceCardControl],
+  providers: [DeviceCardEditor, DeviceCardControl, LegacyCardIndex],
   host: {
     '[class.card-editing]': 'cardEditor.editing()',
     '[class.card-editor-error]': '!!cardEditor.error()',

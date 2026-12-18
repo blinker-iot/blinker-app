@@ -34,10 +34,11 @@ const cards = [
 const fixture = `
 import '@angular/compiler';
 import { AsyncPipe } from '@angular/common';
-import { Component, DestroyRef, inject } from '@angular/core';
+import { Component, ChangeDetectorRef, DestroyRef, inject } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Router, RouterModule, provideRouter } from '@angular/router';
-import { BehaviorSubject, map, Subject } from 'rxjs';
+import { BehaviorSubject, map, Subject, of } from 'rxjs';
+import { Deviceblock } from './src/app/home/components/deviceblock/deviceblock';
 import { LegacyImportCards } from './src/app/home/components/tab-device/legacy-import-cards';
 import { LegacyDeviceCard, LegacyDeviceGrid } from './src/app/core/components/legacy-device-card/legacy-device-card.component';
 import { legacyImportPath } from './src/app/core/model/legacy-import.model';
@@ -49,6 +50,28 @@ const data = { auth: {uuid: 'fixture', accessToken: 'fixture'}, sessionEpoch: 1,
 window.replaceDirectory = ids => { data.device.list = ids; data.deviceDataLoader.next(true); };
 Object.defineProperty(LegacyImportCards, 'ɵfac', {value: () =>
   new LegacyImportCards(imports, data, inject(Router), inject(DestroyRef))});
+const port = {
+  watchConnectivity: () => of({ activeTransport: 'cloud', cloudSessionState: 'ready', bleState: 'idle' }),
+  watchState: () => of({ manifestAccepted: true, manifestRevision: 1, manifestFingerprint: 'fixture',
+    stateFresh: false, fromCache: true,
+    endpoints: [{ id: 1, key: 'temperature', role: 'property', valueType: 'number',
+      manifestKind: 0, manifestType: 3, readable: true, writable: false, value: 23 }] }),
+};
+Object.defineProperty(Deviceblock, 'ɵfac', {value: () =>
+  new Deviceblock(port, inject(ChangeDetectorRef), inject(DestroyRef))});
+@Component({
+  standalone: true, selector: 'fixture-root', imports: [Deviceblock],
+  template: '<div class="device-list">@for (row of rows; track row.deviceName) {<deviceblock [device]="row" [wide]="false" [linkedArtwork]="row.art" />}</div>',
+  styles: [${JSON.stringify(css(app+'home/components/deviceblock-list/deviceblock-list.scss'))}],
+})
+class Registered {
+  rows = window.records.map(({snapshot:s}, i) => ({
+    deviceName: 'fixture-' + i, name: s.displayName, cloudEnabled: true,
+    data: { cloudReachable: false }, subject: new Subject(),
+    config: { mode: 'bbp2', card: { metrics: i === 1 ? [{key:'temperature'}] : [] } },
+    art: { name: s.displayName, image: 'img/legacy-import/devices/' + s.display.image + '.png' },
+  }));
+}
 @Component({
   standalone: true, selector: 'fixture-root', imports: [LegacyImportCards],
   template: '<main class="device-page"><app-legacy-import-cards /></main>',
@@ -68,15 +91,22 @@ class Picker {
   issueText() { return ''; }
   reviewText() { return ''; }
 }
-bootstrapApplication(window.picker ? Picker : Home, {providers: [provideRouter([])]}).catch(error => { throw error; });
+bootstrapApplication(window.registered ? Registered : window.picker ? Picker : Home,
+  {providers: [provideRouter([])]}).catch(error => { throw error; });
 `;
 const bundle = await build({
   absWorkingDir: root, bundle: true, write: false, platform: 'browser', format: 'iife',
   tsconfig: 'tsconfig.app.json', stdin: { contents: fixture, loader: 'ts', resolveDir: root },
   plugins: [{ name: 'card-resources', setup(builder) {
+    builder.onLoad({filter: /[\\/](deviceblock|b-device-img\.component)\.ts$/}, ({path}) => {
+      const dir = path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')) + 1);
+      return {loader:'ts', contents:read(path)
+        .replace(/templateUrl: '([^']+)'/, (_, file) => 'template: '+JSON.stringify(read(dir+file)))
+        .replace(/styleUrls: \['([^']+)'\]/, (_, file) => 'styles: ['+JSON.stringify(css(dir+file))+']')};
+    });
     builder.onLoad({filter: /legacy-device-card\.component\.ts$/}, ({path}) => ({
-      loader: 'ts', contents: read(path).replace(/styleUrl: '[^']+'/, 'styles: [' +
-        JSON.stringify(css(app+'core/components/legacy-device-card/legacy-device-card.component.scss')) + ']'),
+    loader: 'ts', contents: read(path).replace(/styleUrl: '\.\/([^']+)'/g, (_, file) => 'styles: [' +
+      JSON.stringify(css(app+'core/components/legacy-device-card/' + file)) + ']'),
     }));
   } }],
 });
@@ -109,37 +139,40 @@ try {
     if (['fetch','xhr','image'].includes(req.resourceType())) failures.push(req.resourceType());
     return route.abort();
   });
-  for (const kind of ['home', 'picker']) {
+  for (const kind of ['home', 'picker', 'registered']) {
     const tab = await scope.newPage();
     tab.setDefaultTimeout(6000);
     tab.on('pageerror', err => failures.push(err.message));
     await tab.setViewportSize({width:360,height:800});
     await tab.goto(origin);
     await tab.addStyleTag({content:styles});
-    await tab.evaluate(({records,picker}) => {
+    await tab.evaluate(({records,picker,registered}) => {
       if (picker) for (const row of records) delete row.previewOnly;
-      Object.assign(window,{records,picker});
-    }, {records:cards,picker:kind==='picker'});
+      Object.assign(window,{records,picker,registered});
+    }, {records:cards,picker:kind==='picker',registered:kind==='registered'});
     await tab.addScriptTag({content:bundle.outputFiles[0].text});
-    await tab.locator('a.source').first().waitFor().catch(err => {console.error(failures);throw err;});
+    const selector = kind==='registered' ? 'article.legacy-linked' : 'a.source';
+    await tab.locator(selector).first().waitFor().catch(err => {console.error(failures);throw err;});
     await tab.evaluate(async () => {
       await Promise.all([...document.querySelectorAll('img')].map(img => img.decode()));
       await document.fonts.ready;
     });
     for (const width of [320,360,390,768]) {
       await tab.setViewportSize({width,height:800});
-      const info = await tab.locator('a.source').evaluateAll(list => list.map(a => {
+      const info = await tab.locator(selector).evaluateAll(list => list.map(a => {
         const box = a.getBoundingClientRect(), img = a.querySelector('img'), name = a.querySelector('.device-name');
         const art = img.getBoundingClientRect(), label = name.getBoundingClientRect();
         const status = a.querySelector('.device-state').getBoundingClientRect();
+        const footer = a.querySelector('footer,aside')?.getBoundingClientRect();
         return {x:box.x, y:box.y, width:box.width, height:box.height, href:a.getAttribute('href'),
           image:img.getAttribute('src'), name:name.textContent, loaded:img.naturalWidth>0,
-          clean:art.right <= status.left && art.bottom <= label.top && name.scrollWidth <= name.clientWidth
+          clean:(!footer || (footer.top >= label.bottom && footer.bottom <= box.bottom))
+            && art.right <= status.left && Math.max(art.bottom,status.bottom) <= label.top && name.scrollWidth <= name.clientWidth
             && a.scrollWidth <= a.clientWidth && box.left>=0 && box.right<=innerWidth};
       }));
       assert.equal(info.length,cards.length);
       info.forEach((item,i) => {
-        assert.equal(item.href, '/legacy-device-migration/devices/'+cards[i].sourceId);
+        if (kind!=='registered') assert.equal(item.href, '/legacy-device-migration/devices/'+cards[i].sourceId);
         assert.equal(item.image, directory+cards[i].snapshot.display.image+'.png');
         assert.equal(item.name, cards[i].snapshot.displayName);
         assert.ok(item.clean && item.loaded, JSON.stringify(item));
@@ -147,16 +180,22 @@ try {
       if (width<600) {
         assert.equal(info[0].y,info[1].y);
         assert.equal(info[0].x,info[2].x);
-        assert.equal(info[1].x-info[0].x-info[0].width,10);
+        assert.equal(info[1].x-info[0].x-info[0].width,kind==='registered' ? 12 : 10);
       }
       assert.equal(await tab.locator('a.source button, .switch, [role="switch"]').count(),0);
       console.log(kind,width,info[0].width,info[0].height);
       if (width===360 && process.env.WIDGET_BROWSER_EVIDENCE) {
-        const area = tab.locator(kind==='home' ? '.device-page' : '.sheet');
+        const area = tab.locator(kind==='home' ? '.device-page' : kind==='registered' ? '.device-list' : '.sheet');
         await area.screenshot({path:resolve(process.env.WIDGET_BROWSER_EVIDENCE, 'legacy-cards-'+kind+'.png')});
       }
     }
-    if (kind === 'home') {
+    if (kind === 'registered') {
+      assert.equal((await tab.locator('article .device-state').first().textContent()).trim(), '离线');
+      assert.equal(await tab.locator('article footer,article aside').count(), 0);
+      const cached = await tab.locator('article').nth(1).innerText();
+      assert.ok(cached.includes('23') && cached.includes('缓存'), cached);
+      console.log('PASS: registered cards with live offline status and cached values');
+    } else if (kind === 'home') {
       await tab.setViewportSize({width:320,height:620});
       const first = tab.locator('a.source').first();
       const light = await first.evaluate(el => getComputedStyle(el).backgroundColor);

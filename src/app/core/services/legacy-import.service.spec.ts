@@ -84,6 +84,46 @@ describe('legacy source inventory', () => {
     expect(checked.snapshot.mode).toBeUndefined();
   });
 
+  it('refreshes only the offline card summary when a list update keeps the same import and binding', async () => {
+    const { service, get, data } = harness(vi.fn().mockImplementation(offline));
+    get.mockReturnValueOnce(of({ status: 200, data: full }));
+    await service.detail(source);
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    const before = JSON.parse(localStorage.getItem(key)!)[0].snapshot.layout;
+    const other = previewKey({ uuid: 'other' }, API.ACCOUNT.LEGACY_IMPORTS)!;
+    localStorage.setItem(other, 'unrelated');
+    get.mockReturnValueOnce(page([{ ...summary, snapshot: {
+      ...summary.snapshot, displayName: '阳台', display: { image: 'plant2.png', url: 'https://private.invalid' },
+      mode: 'ble', parameters: { password: 'private-secret' }, deviceMac: 'private-mac',
+    } }]));
+    await service.load();
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    expect(cold.service.records.value[0]).toMatchObject({ previewOnly: true, logicalDeviceId: 'device_a',
+      snapshot: { displayName: '阳台', disabled: true, display: { image: 'plant2' }, mode: 'ble' } });
+    const cached = await cold.service.detail(source, true);
+    expect(cached.snapshot.layout).toEqual(before);
+    expect(canUseLegacySource(cached, 'ble')).toBe(false);
+    expect(localStorage.getItem(key)).not.toContain('private');
+    expect(localStorage.getItem(other)).toBe('unrelated');
+  });
+
+  it('retires stale BLE and artwork without accepting inventory data as a new cached layout', async () => {
+    const { service, get, data } = harness(vi.fn().mockImplementation(offline));
+    get.mockReturnValueOnce(of({ status: 200, data: { ...full,
+      snapshot: { ...full.snapshot, mode: 'ble', display: { image: 'plant1' } } } }));
+    await service.detail(source);
+    get.mockReturnValueOnce(page([{ ...summary, snapshot: { ...summary.snapshot, mode: 'wifi',
+      display: { image: 'https://private.invalid' }, layout: { format: 'layouter',
+        data: { dashboard: [{ type: 'btn', key: 'swapped', t0: 'private' }] } } } }]));
+    await service.load();
+    const cached = await service.detail(source, true);
+    expect(cached.snapshot.mode).toBeUndefined();
+    expect(cached.snapshot.display).toEqual({ image: 'ownlight' });
+    expect(readOriginalDocument(cached.snapshot.layout)?.dashboard[0]).toMatchObject({ key: 'lamp', t0: '客厅' });
+    expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!)).not.toContain('private');
+  });
+
   it('does not reuse a preview across a target change, account, server or access denial', async () => {
     const { service, get, data } = harness(vi.fn().mockImplementation(offline));
     const seed = async () => {

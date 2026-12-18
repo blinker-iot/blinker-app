@@ -17,21 +17,26 @@ import { legacyDeviceImage } from '../../model/legacy-device-image';
 })
 export class LegacyDeviceGrid {}
 
-// Keep navigation on the anchor. A legacy snapshot carries no live power or presence data.
 @Component({
-  selector: 'a[legacyDeviceCard]',
+  selector: 'app-legacy-device-face',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div class="card-face">
       <div class="art-row">
-        <img class="device-art" [src]="image" alt="" loading="lazy" decoding="async" />
-        <span class="device-state" [class.registered]="status === '已注册'">
+        @if (image) {
+          <img class="device-art" [src]="image" alt="" loading="lazy" decoding="async" />
+        } @else {
+          <div class="device-art" aria-hidden="true"><ng-content select="[customArt]" /></div>
+        }
+        <span class="device-state" [class.registered]="active">
           @if (status === '待接入') { <span class="sr-only">已同步，</span> }{{ status }}
+          <ng-content select="[cardReading]" />
         </span>
       </div>
       <div class="name-row">
         <strong class="device-name" [title]="name">{{ name }}</strong>
+        <ng-content />
         @if (bluetooth) {
           <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>
           <span class="sr-only">蓝牙设备</span>
@@ -41,6 +46,27 @@ export class LegacyDeviceGrid {}
         }
       </div>
     </div>
+  `,
+  styleUrl: './legacy-device-face.scss',
+})
+export class LegacyDeviceFace {
+  @Input({ required: true }) name!: string;
+  @Input({ required: true }) image!: string;
+  @Input({ required: true }) status!: string;
+  @Input() active = false;
+  @Input() bluetooth = false;
+  @Input() hasNote = false;
+}
+
+// Keep navigation on the anchor. A legacy snapshot carries no live power or presence data.
+@Component({
+  selector: 'a[legacyDeviceCard]',
+  standalone: true,
+  imports: [LegacyDeviceFace],
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <app-legacy-device-face [name]="name" [image]="image" [status]="status" [active]="status === '已注册'"
+      [bluetooth]="bluetooth" [hasNote]="hasNote" />
     @if (identifier) { <span class="device-id" [title]="identifier">{{ identifier }}</span> }
     @if (note) { <span class="device-note">{{ note }}</span> }
     <span class="sr-only">{{ action }}</span>

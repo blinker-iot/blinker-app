@@ -24,6 +24,7 @@ class CardStub {
   @Output() wideChange = new EventEmitter<boolean>();
   ngOnChanges() { this.wideChange.emit(this.wide === true); }
   @Input() controlsEnabled = false; @Input() controlStates: any;
+  @Input() linkedArtwork?: import('./legacy-card-index').LinkedArtwork;
   @Output() configure = new EventEmitter<string | undefined>();
   @Output() capacityChange = new EventEmitter<number>();
   @Output() rangeCapacityChange = new EventEmitter<boolean>();

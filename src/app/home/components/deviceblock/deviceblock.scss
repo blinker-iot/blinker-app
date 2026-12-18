@@ -209,6 +209,32 @@
   line-height: 1.4;
 }
 
+// The same face as the source card. Only the live directory owns readings,
+// editing and controls, which keep the measured 3.0 footer below the face.
+.device-card.legacy-linked {
+  --device-card-radius: 8px;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: 0 0 10px rgba(0, 0, 0, .1);
+  .device-status { width: 16px; height: 16px; flex-basis: 16px; }
+  .device-extension { margin: 0; padding: 0 12px 10px; }
+  .device-metrics { position: relative; margin: 0 12px 8px; left: auto; right: auto; bottom: auto; }
+  .linked-cache { display: block; margin: 0 12px 4px; color: var(--blinker-text-secondary); font-size: .6875rem; }
+  .linked-reading {
+    display: block;
+    min-height: 0;
+    min-width: 0;
+    margin-top: 3px;
+    text-align: end;
+    color: var(--blinker-text-secondary);
+    small, strong { display: block; line-height: 1.2; }
+    small { font-size: 10px; }
+  }
+  b-device-img[customArt] { display: block; width: 100%; height: 100%; }
+}
+
 .device-data-hint {
   position: absolute;
   right: 0;

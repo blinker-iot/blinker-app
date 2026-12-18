@@ -1,6 +1,8 @@
 import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, DestroyRef, ElementRef, EventEmitter, Input, Output, ViewChild } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-device-img.component';
+import { LegacyDeviceFace } from '../../../core/components/legacy-device-card/legacy-device-card.component';
+import type { LinkedArtwork } from '../deviceblock-list/legacy-card-index';
 
 import {
   DeviceUiConnectivitySnapshot,
@@ -36,10 +38,11 @@ const RANGE_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '
   templateUrl: 'deviceblock.html',
   styleUrls: ['deviceblock.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [BDeviceImgComponent],
+  imports: [BDeviceImgComponent, LegacyDeviceFace],
 })
 
 export class Deviceblock implements AfterViewInit {
+  @Input() linkedArtwork?: LinkedArtwork;
   @ViewChild('cardElement') private cardElement?: ElementRef<HTMLElement>;
   private current?: BlinkerDevice;
   private snapshot?: DeviceUiSnapshot;
@@ -198,7 +201,16 @@ export class Deviceblock implements AfterViewInit {
     return this.wide ? this.readings : this.readings.slice(0, 1);
   }
 
-  get displayName(): string { return deviceDisplayName(this.current); }
+  get displayName(): string { return deviceDisplayName(this.current, this.linkedArtwork?.name); }
+
+  get linkedReading() {
+    if (!this.linkedArtwork || this.editing) return;
+    const automatic = this.automaticMetrics;
+    if (automatic.length) return automatic.length === 1 ? automatic[0] : undefined;
+    const { visible, hasMore } = this.row;
+    const field = visible[0];
+    if (!hasMore && visible.length === 1 && field.mode === 'read' && !field.unavailable) return field;
+  }
 
   get canControl(): boolean {
     const routeReady = this.connectivity.activeTransport === 'lan'
