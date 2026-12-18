@@ -23,6 +23,11 @@ const accountMessages = {
   wechatLoginFailed: '微信登录未完成，请重试或使用邮箱验证码。',
   emailBindingFailed: '请检查邮箱验证码后重试。',
   emailLoginFailed: '邮箱登录失败，请检查验证码。',
+  needValidPhone: '请输入有效的中国大陆手机号。',
+  needSmsCode: '请输入 6 位短信验证码。',
+  smsCodeSent: '短信验证码已发送。',
+  phoneLoginFailed: '手机号登录失败，请检查验证码后重试。',
+  phoneAccountReviewRequired: '请使用原登录方式核验账号，或联系支持。',
   emailChangeFailed: '更换邮箱失败，请检查验证码和新邮箱。',
   emailChanged: '邮箱已更换，请重新登录。',
   wechatBinding: '等待微信授权…',
@@ -89,7 +94,7 @@ export class NoticeService {
   async showToast(code, delay = 5000) {
     this.hideLoading();
     if (Object.hasOwn(accountMessages, code)) {
-      const type = code === 'emailChanged' ? 'success' : code.endsWith('Failed') ? 'error' : 'warn';
+      const type = code === 'emailChanged' || code === 'smsCodeSent' ? 'success' : code.endsWith('Failed') ? 'error' : 'warn';
       this.tipService.show({ message: this.accountText(code, accountMessages[code]), type });
     } else if (['needValidEmail', 'needVerifyCode', 'codeSent', 'sendCodeFailed'].includes(code)) {
       this.tipService.show({ ...this.mess[code], message: this.accountText(code, this.mess[code].message) });
@@ -153,7 +158,7 @@ export class NoticeService {
       message: `登录中...`
     },
     "cancelAccount": {
-      message: `正在验证并注销账号...`
+      message: `正在注销 Blinker 服务账号...`
     },
     "load": {
       message: `加载中...`

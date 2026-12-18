@@ -9,7 +9,7 @@ import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
-import { ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
+import { getServiceRegion, ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
 
 import {
   AilyResponse,
@@ -43,6 +43,8 @@ interface LoginAttempt {
   readonly epoch: number;
   readonly scope: AuthSessionScope;
 }
+
+type CodeSendResult = boolean | { retryAfterSeconds: number };
 
 export const GITHUB_CALLBACK_URL = 'tech.diandeng.iot://auth/github';
 const GITHUB_PENDING_KEY = 'github-login';
@@ -233,13 +235,38 @@ export class AuthService {
     }
   }
 
+  sendPhoneCode(phone: string, guard?: EmailCodeGuard): Promise<CodeSendResult> {
+    return this.sendCodeOnce({ phone }, guard);
+  }
+
+  async loginWithPhoneCode(phone: string, code: string, guard?: LoginGuard): Promise<boolean | 'review_required'> {
+    if (getServiceRegion() !== 'China' || this.wechatBindingRunning
+      || this.emailNeedsWechatBinding || this.wechatNeedsBinding || (guard && !guard.isCurrent())) return false;
+    const attempt = this.beginLogin(guard);
+    try {
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.PHONE_LOGIN, {
+          phone, code, device_id: this.dataService.getInstallationId(),
+        }),
+      );
+      const tokens = response?.status === 200 ? this.toTokenPair(response.data) : null;
+      return !!tokens && await this.storeLoginAuth(tokens, attempt);
+    } catch (error) {
+      if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError
+        && error.httpStatus === 409 && error.code === 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED') {
+        return 'review_required';
+      }
+      return false;
+    }
+  }
+
   sendEmailCode(email: string, guard?: EmailCodeGuard): Promise<boolean> {
     const pending = this.emailCodeRequest;
     if (pending && !pending.guard?.signal.aborted) {
       // A different page or address must not inherit the original receipt.
       return pending.email === email && pending.guard === guard ? pending.result : Promise.resolve(false);
     }
-    const result = this.sendEmailCodeOnce(email, guard).finally(() => {
+    const result = this.sendCodeOnce({ email }, guard).then(sent => sent === true).finally(() => {
       if (this.emailCodeRequest?.result === result) this.emailCodeRequest = undefined;
     });
     this.emailCodeRequest = { email, guard, result };
@@ -652,8 +679,9 @@ export class AuthService {
     }
   }
 
-  private async sendEmailCodeOnce(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+  private async sendCodeOnce(recipient: { email: string } | { phone: string }, guard?: EmailCodeGuard): Promise<CodeSendResult> {
     const scope = captureAuthSessionScope();
+    if ('phone' in recipient && scope.region !== 'China') return false;
     const eligible = () => isAuthSessionScopeCurrent(scope)
       && (!guard || (!guard.signal.aborted && guard.canSend()));
     try {
@@ -683,11 +711,19 @@ export class AuthService {
       });
       // After dispatch, wait for one authoritative response even if hidden.
       guard?.onSending();
-      const response = await firstValueFrom(
-        this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { email, altcha }),
-      );
+      if (!isAuthSessionScopeCurrent(scope)) return false;
+      const response = await firstValueFrom('phone' in recipient
+        ? this.http.post<AilyResponse<null>>(API.AUTH.PHONE_CODE, {
+          ...recipient, altcha, device_id: this.dataService.getInstallationId(),
+        })
+        : this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
       return response?.status === 200;
-    } catch {
+    } catch (error) {
+      if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
+        && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
+        && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        return { retryAfterSeconds: error.retryAfterSeconds };
+      }
       return false;
     }
   }

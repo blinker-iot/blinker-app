@@ -82,6 +82,10 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
     });
     await page.goto('http://localhost/', {waitUntil:'domcontentloaded', timeout:30000});
     try {
+      if (!phone) {
+        await page.waitForSelector('app-login form.form-box input[name=phone]', {visible:true, timeout:20000});
+        await page.click('app-login .social-buttons button[value=email]');
+      }
       await page.waitForSelector('app-root[ng-version] app-login form.form-box input[name=email]',
         {visible:true, timeout:20000});
     } catch (err) {

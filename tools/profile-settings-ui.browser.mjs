@@ -58,7 +58,7 @@ function settingsFixture() {
 }
 
 function userFixture() {
-  return `<main class="editor-content"><section class="account-card"><div class="account-identity"><div class="avatar-preview" aria-hidden="true"><span>B</span></div><div class="account-copy"><h1>${longName}</h1><p>资料仅支持查看</p></div></div><dl class="account-details"><div class="read-row"><dt>昵称</dt><dd>${longName}</dd></div><div class="read-row"><dt>邮箱</dt><dd>css-fixture-${'long-name-'.repeat(5)}@example.invalid</dd></div></dl></section><section class="security-section"><h2 class="section-label">账户安全</h2>${menu([['注销账号', '', true]])}<p class="section-help">注销需先解除全部设备绑定，并完成专用邮箱验证码验证。</p></section></main>`;
+  return `<main class="editor-content"><section class="account-card"><div class="account-identity"><div class="avatar-preview" aria-hidden="true"><span>B</span></div><div class="account-copy"><h1>${longName}</h1><p>资料仅支持查看</p></div></div><dl class="account-details"><div class="read-row"><dt>昵称</dt><dd>${longName}</dd></div><div class="read-row"><dt>邮箱</dt><dd>css-fixture-${'long-name-'.repeat(5)}@example.invalid</dd></div></dl></section><section class="security-section"><h2 class="section-label">账户安全</h2>${menu([['注销账号', '', true]])}<p class="section-help">注销 Blinker 服务账号前，请先解绑全部设备。你的 Aily 账号会保留。</p></section></main>`;
 }
 
 function serverFixture(invalid) {

@@ -32,6 +32,8 @@ export const API = {
     GITHUB_LOGIN: API_V1_URL + '/auth/github/login',
     WECHAT_LOGIN: API_V1_URL + '/user/oauth/wechat',
     ALTCHA_CHALLENGE: API_V1_URL + '/auth/altcha/challenge',
+    PHONE_CODE: API_V1_URL + '/auth/phone/code',
+    PHONE_LOGIN: API_V1_URL + '/auth/phone/login',
     EMAIL_CODE: API_V1_URL + '/auth/email/code',
     EMAIL_LOGIN: API_V1_URL + '/auth/email/login',
     EMAIL_CHANGE_CODE: API_V1_URL + '/auth/me/send-email-change-code',
@@ -46,7 +48,6 @@ export const API = {
   },
   ACCOUNT: {
     ROOT: API_V1_URL + '/account',
-    DELETION_CODE: API_V1_URL + '/account/deletion-code',
     CONNECTION: API_V2_URL + '/account/connection',
     REGIONS: API_V2_URL + '/account/regions',
     LEGACY_IMPORTS: API_V2_URL + '/account/legacy-imports',

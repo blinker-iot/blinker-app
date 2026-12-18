@@ -5,7 +5,6 @@ import { firstValueFrom, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import {
-  AccountDeletionCodeData,
   AilyResponse,
   BlinkerResponse,
   CurrentUser,
@@ -18,6 +17,8 @@ import {
 } from '../model/response.model';
 import { DataService } from './data.service';
 import { NoticeService } from './notice.service';
+
+export const ACCOUNT_DELETION_CONFIRMATION = '我确认要注销';
 
 interface SessionFence {
   epoch: number;
@@ -229,18 +230,18 @@ export class UserService {
       .catch(this.handleError);
   }
 
-  async cancelBlinkerAccount(code: string): Promise<DeletedAccountResponse> {
+  async cancelBlinkerAccount(confirmation: string): Promise<DeletedAccountResponse> {
     const session = this.requireSession();
-    if (!/^D-\d{6}$/.test(code)) {
+    if (confirmation !== ACCOUNT_DELETION_CONFIRMATION) {
       throw new GatewayHttpError({
         httpStatus: 400,
-        code: 'ACCOUNT_DELETION_CODE_INVALID',
-        message: 'The account-deletion code format is invalid.',
+        code: 'ACCOUNT_DELETION_CONFIRMATION_INVALID',
+        message: 'Account deletion requires the exact confirmation text.',
       });
     }
     const response = await firstValueFrom(
       this.http.delete<DeletedAccountResponse>(API.ACCOUNT.ROOT, {
-        body: { code },
+        body: { confirmation },
         observe: 'response',
       }),
     );
@@ -252,31 +253,6 @@ export class UserService {
       throw this.invalidAccountDeletionResponse();
     }
     return response.body;
-  }
-
-  async requestAccountDeletionCode(): Promise<AccountDeletionCodeData> {
-    const session = this.requireSession();
-    const response = await firstValueFrom(
-      this.http.post<AilyResponse<AccountDeletionCodeData>>(
-        API.ACCOUNT.DELETION_CODE,
-        {},
-        { observe: 'response' },
-      ),
-    );
-    this.assertSessionMatches(session);
-    const body = response.body;
-    const data = body?.data;
-    if (
-      response.status !== 200
-      || body?.status !== 200
-      || data?.purpose !== 'account_deletion'
-      || !Number.isFinite(data.expiresIn)
-      || data.expiresIn <= 0
-      || !data.maskedEmail?.trim()
-    ) {
-      throw this.invalidAccountDeletionResponse();
-    }
-    return data;
   }
 
   cancelAccount(password): Promise<boolean> {

@@ -61,6 +61,7 @@ function setup() {
     { hasPending: false } as any, { snapshot: { queryParamMap: { get: () => null } } } as any,
     { markForCheck: vi.fn() } as any, { active } as any);
   page.ionViewWillEnter();
+  page.selectMethod('email');
   onTestFinished(() => page.ngOnDestroy());
   page.email = 'fixture@example.invalid';
   page.code = '000000';
