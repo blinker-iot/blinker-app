@@ -14,6 +14,7 @@ export interface AppUpdaterPort {
   list(options: { raw: true }): Promise<{ bundles: AppBundle[] }>;
   getNextBundle(): Promise<AppBundle | null | undefined>;
   isAutoUpdateEnabled(): Promise<{ enabled: boolean }>;
+  triggerUpdateCheck?(): Promise<{ status: 'queued' | 'already_running' | 'unavailable'; queued: boolean }>;
   getLatest(): Promise<AppLatest>;
   download(options: { version: string; url: string; checksum?: string; sessionKey?: string; manifest?: AppLatest['manifest'] }): Promise<AppBundle>;
   next(options: { id: string }): Promise<void>;
@@ -22,6 +23,9 @@ export interface AppUpdaterPort {
 }
 export interface AppUpdateHost {
   available(): boolean;
+  // Only a host with independent evidence of a configured manual endpoint may opt in.
+  // Capgo 8 exposes no updateUrl getter. The shipping profiles use native auto or no feed.
+  readonly manualFeedVerified?: boolean;
   readPreference(): boolean | null;
   writePreference(value: boolean): void;
   onActive(listener: (active: boolean) => void): Promise<PluginListenerHandle>;

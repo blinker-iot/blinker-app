@@ -27,7 +27,8 @@ function harness(options={}) {
   next:async params=>{calls.push(['next',params]);},reload:async()=>{calls.push(['reload']);},
   addListener:async(name,callback)=>{events.set(name,callback);return{remove:async()=>{events.delete(name);calls.push(['remove',name]);}};},
  };
- const host={available:()=>options.available??true,readPreference:()=>saved,writePreference:value=>{saved=value;calls.push(['preference',value]);},onActive:async callback=>{activeListener=callback;callback(options.active??true);return{remove:async()=>calls.push(['remove-active'])};}};
+ // Manual-feed fixtures explicitly model a host with a verified native endpoint.
+ const host={manualFeedVerified:true,available:()=>options.available??true,readPreference:()=>saved,writePreference:value=>{saved=value;calls.push(['preference',value]);},onActive:async callback=>{activeListener=callback;callback(options.active??true);return{remove:async()=>calls.push(['remove-active'])};}};
  const module={exports:{}};
  const context=vm.createContext({console,Promise,setTimeout,clearTimeout});
  const require=name=>{
@@ -45,12 +46,121 @@ function harness(options={}) {
 register('ordinary check uses the native configured feed and reports availability',async()=>{
  const h=harness();const result=await h.service.checkForUpdate();assert.equal(result,true);assert.equal(h.calls.filter(c=>c[0]==='getLatest').length,1);
 });
-register('default is manual with no eager query and preserves native mode',async()=>{
+register('verified manual mode has no eager query and preserves native mode',async()=>{
  const h=harness();await h.service.init();assert.equal(h.service.state.automatic,false);assert.equal(h.calls.length,0);
  const legacy=harness({nativeAuto:true});await legacy.service.init();assert.equal(legacy.service.state.nativeAutomatic,true);assert.equal(await legacy.service.setAutomatic(false),false);await legacy.service.checkUpdate();assert.equal(legacy.calls.length,0);
 });
 register('unsupported host never calls the native plugin',async()=>{
  const h=harness({available:false});h.native.current=()=>{throw Error('must not call');};await h.service.init();await h.service.checkUpdate();assert.equal(h.service.state.phase,'unsupported');assert.equal(h.calls.length,0);
+});
+register('native plugin presence alone cannot authorize an unconfigured channel even with a saved preference',async()=>{
+ for (const saved of [true,null]) {
+  const h=harness({saved});delete h.host.manualFeedVerified;
+    h.native.list=async()=>{throw Error('no feed must not inspect cached updates');};
+    h.native.getNextBundle=async()=>{throw Error('no feed must not invoke native next reconciliation');};
+    h.host.readPreference=()=>{throw Error('no feed must not use a local opt-in');};
+  h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+  await h.service.init();await turn();
+  await h.service.checkUpdate(true);await h.service.downloadUpdate(true);await h.service.applyUpdate();
+  assert.equal(await h.service.setAutomatic(true),false);
+  assert.equal(h.service.state.currentVersion,'1.0');
+  assert.equal(h.service.state.phase,'unsupported');assert.equal(h.service.state.supported,false);
+  assert.equal(h.service.state.automatic,null);assert.deepEqual(h.calls,[]);
+ }
+});
+register('a native foreground check uses one native queue and never treats enqueue as current',async()=>{
+ for(const status of ['queued','already_running']){
+  const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;
+  h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status,queued:status==='queued'};};
+  await h.service.init();await h.service.checkUpdate();
+  assert.deepEqual(h.calls,[]);
+  await Promise.all([h.service.checkUpdate(true),h.service.checkUpdate(true)]);
+  await h.service.checkUpdate(true);
+  assert.deepEqual(h.calls,[['trigger']]);assert.equal(h.service.state.phase,'checking');
+  h.events.get('updateCheckResult')({kind:'up_to_date',bundle:{...h.active,id:'stale'}});
+  assert.equal(h.service.state.phase,'checking');
+  h.events.get('updateCheckResult')({kind:'up_to_date',bundle:h.active});
+  assert.equal(h.service.state.phase,'current');
+  h.service.ngOnDestroy();
+ }
+});
+register('native offline failure can be retried without manual downloading and ready requires actual next',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+ await h.service.init();await h.service.checkUpdate(true);
+ h.events.get('updateCheckResult')({kind:'failed',bundle:h.active});
+ h.events.get('downloadFailed')({version:'1.0'});
+ assert.equal(h.service.state.error,'check');
+ await h.service.checkUpdate(true);
+ h.native.list=async()=>({bundles:[h.active,h.candidate]});
+ h.events.get('updateAvailable')({bundle:h.candidate});await turn();
+ assert.notEqual(h.service.state.phase,'ready');
+ h.native.getNextBundle=async()=>h.candidate;
+ t.mock.timers.tick(1000);await turn();
+ assert.equal(h.service.state.phase,'ready');
+ await h.service.checkUpdate(true);await h.service.applyUpdate();
+ assert.deepEqual(h.calls,[['trigger'],['trigger']]);
+ h.native.getNextBundle=async()=>null;await h.service.refreshStatus();
+ assert.notEqual(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'');
+ h.service.ngOnDestroy();
+});
+register('missing or unavailable native queue cannot fall back to an unverified manual feed',async()=>{
+ for(const result of [undefined,{status:'unavailable',queued:false},{status:'queued',queued:false}]){
+  const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;
+  if(result)h.native.triggerUpdateCheck=async()=>result;
+  await h.service.init();await h.service.checkUpdate(true);
+  assert.equal(h.service.state.error,'check');assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ }
+});
+register('a native queue with no result expires observation and permits a later explicit check',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness({nativeAuto:true});
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'already_running',queued:false};};
+ await h.service.init();await h.service.checkUpdate(true);
+ t.mock.timers.tick(15000);await turn();
+ assert.equal(h.service.state.error,'check');assert.equal(h.service.state.busy,false);
+ await h.service.checkUpdate(true);assert.equal(h.calls.length,2);h.service.ngOnDestroy();
+});
+register('a new native queue cannot inherit an older check deadline after a background visit',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness({nativeAuto:true});
+  h.native.triggerUpdateCheck=async()=>({status:'queued',queued:true});
+  await h.service.init();await h.service.checkUpdate(true);
+  t.mock.timers.tick(10000);h.pause();h.resume();await turn();await h.service.checkUpdate(true);
+  t.mock.timers.tick(5001);await turn();
+  assert.equal(h.service.state.phase,'checking');
+  h.events.get('updateCheckResult')({kind:'blocked',bundle:h.active});
+  assert.equal(h.service.state.error,'check');h.service.ngOnDestroy();
+});
+register('a native check that finishes before the queue reply cannot be overwritten by a late timeout',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness({nativeAuto:true});
+  h.native.triggerUpdateCheck=async()=>{
+    h.events.get('updateCheckResult')({kind:'up_to_date',bundle:h.active});
+    return{status:'queued',queued:true};
+  };
+  await h.service.init();await h.service.checkUpdate(true);
+  t.mock.timers.tick(15000);await turn();
+  assert.equal(h.service.state.phase,'current');assert.equal(h.service.state.error,null);h.service.ngOnDestroy();
+});
+register('native background activation reports the running version without claiming it is the latest',async()=>{
+  const h=harness({nativeAuto:true});
+  h.native.list=async()=>({bundles:[h.active,h.candidate]});h.native.getNextBundle=async()=>h.candidate;
+  await h.service.init();h.pause();
+  h.native.current=async()=>({bundle:h.candidate});h.native.getNextBundle=async()=>null;
+  h.resume();await turn();
+  assert.equal(h.service.state.currentVersion,'2.0');assert.notEqual(h.service.state.phase,'current');
+  assert.equal(h.service.state.availableVersion,'');h.service.ngOnDestroy();
+});
+register('a reused bundle ID with different content cannot confirm native activation',async()=>{
+  const h=harness({nativeAuto:true});
+  h.native.list=async()=>({bundles:[h.active,h.candidate]});h.native.getNextBundle=async()=>h.candidate;
+  await h.service.init();h.pause();
+  h.native.current=async()=>({bundle:{...h.candidate,version:'3.0',checksum:'different'}});
+  h.native.getNextBundle=async()=>null;h.resume();await turn();
+  assert.equal(h.service.state.currentVersion,'3.0');assert.equal(h.service.state.phase,'idle');
+  assert.equal(h.service.state.availableVersion,'');h.service.ngOnDestroy();
 });
 register('duplicate checks share one flight and a successful session query is reused',async()=>{
  const h=harness(),d=deferred();h.native.getLatest=()=>{h.calls.push(['getLatest']);return d.promise;};
@@ -229,7 +339,7 @@ register('foreground refreshes the actual pending bundle in native automatic mod
  assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'2.0');
  h.pause();h.native.getNextBundle=async()=>null;
  h.native.current=async()=>({bundle:{...h.candidate,status:'success'}});h.resume();await turn();
- assert.equal(h.service.state.phase,'current');assert.equal(h.service.state.availableVersion,'');
+  assert.equal(h.service.state.phase,'activated');assert.equal(h.service.state.currentVersion,'2.0');assert.equal(h.service.state.availableVersion,'');
  assert.equal(h.calls.length,0);
 });
 register('rejects the same next ID with a changed version or failed state at final apply',async()=>{

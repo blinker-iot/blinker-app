@@ -1,13 +1,42 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+import ts from 'typescript';
 import { appOtaProfile } from './app-ota-profile.mjs';
+import { bc5Profile, cloudBetaEnvironment } from './sync-cloud-beta.mjs';
 
 const pub = bits => generateKeyPairSync('rsa', { modulusLength: bits })
   .publicKey.export({ type: 'pkcs1', format: 'pem' });
 const publicKey = pub(2048);
 const feed = 'https://lab.example.invalid/updates';
 const settings = (url, key) => appOtaProfile({ BLINKER_OTA_UPDATE_URL: url, BLINKER_OTA_PUBLIC_KEY: key });
+
+test('production and company beta both require the explicit OTA pair at native config resolution', () => {
+  const src = readFileSync(new URL('../capacitor.config.ts', import.meta.url), 'utf8');
+  const compiled = ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText;
+  const resolve = env => {
+    const sandbox = { exports: {}, process: { env }, require: name => {
+      if (name === './tools/app-ota-profile.mjs') return { appOtaProfile };
+      assert.equal(name, './tools/sync-cloud-beta.mjs');
+      return { bc5Profile };
+    }};
+    vm.runInNewContext(compiled, sandbox);
+    return sandbox.exports.default;
+  };
+  const pair = { BLINKER_OTA_UPDATE_URL: feed, BLINKER_OTA_PUBLIC_KEY: publicKey };
+  for (const [appId, profile] of [['iot.diandeng.tech', env => env], ['iot.diandeng.tech.beta', cloudBetaEnvironment]]) {
+    const disabled = resolve(profile({}));
+    assert.equal(disabled.appId, appId);
+    assert.deepEqual(disabled.plugins.CapacitorUpdater, appOtaProfile({}));
+    assert.throws(() => resolve(profile({ BLINKER_OTA_UPDATE_URL: feed })));
+    assert.throws(() => resolve(profile({ BLINKER_OTA_PUBLIC_KEY: publicKey })));
+    const enabled = resolve(profile(pair));
+    assert.equal(enabled.appId, appId);
+    assert.deepEqual(enabled.plugins.CapacitorUpdater, appOtaProfile(pair));
+  }
+});
 
 test('no default feed, background network, analytics or URL mutation', () => {
   const cfg = appOtaProfile();

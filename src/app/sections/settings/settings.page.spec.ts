@@ -62,6 +62,7 @@ describe('Settings grouped production UI and existing preference actions', () =>
       SERVICE_REGION: '服务地区', SERVICE_REGION_HINT: '切换后需要重新登录',
       LANGUAGE_SAVE_FAILED: '未能应用语言，请重试', REGION_CHANGE_FAILED: '切换未完成，请核对后重试',
       UPDATE: { TITLE: '应用更新', AUTOMATIC: '自动检查并下载', CHECK: '检查更新', REFRESH: '刷新状态',
+        NO_FEED: '此安装包未启用更新通道', NATIVE_READY: '保存操作后，请将应用切到后台再返回。',
         STOP_WAITING: '停止等待', DOWNLOAD: '下载更新', RESTART: '重启并应用', STATE_idle: '尚未检查',
         STATE_checking: '正在检查', STATE_waiting: '等待原请求', ERROR_check: '检查未完成' },
     } });
@@ -113,12 +114,38 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(f.auth.logout).not.toHaveBeenCalled();
   });
 
+  it('shows the installed version without offering checks on an unconfigured package', async () => {
+    const f = await render();
+    f.updates.state$.next({ ...f.updates.state$.value, supported: false, phase: 'unsupported' });
+    f.fixture.detectChanges();
+    const panel = f.element.querySelector('#app-update-heading')?.closest('details');
+    expect(panel?.textContent).toContain('1.0');
+    expect(panel?.textContent).toContain('此安装包未启用更新通道');
+    expect(panel?.querySelector('input,button')).toBeNull();
+  });
+
+  it('offers an explicit native check, locking it while the native queue runs', async () => {
+    const f = await render();
+    f.updates.state$.next({ ...f.updates.state$.value, nativeAutomatic: true });
+    f.fixture.detectChanges();
+    const check = f.element.querySelector<HTMLButtonElement>('.update-actions button')!;
+    expect(check.textContent).toContain('检查更新');
+    check.click();
+    expect(f.updates.checkUpdate).toHaveBeenCalledWith(true);
+    f.updates.state$.next({ ...f.updates.state$.value, phase: 'checking' });
+    f.fixture.detectChanges();
+    expect(check.disabled).toBe(true);
+    expect(f.element.querySelector('.update-actions')?.textContent).not.toContain('停止等待');
+    expect(f.element.querySelector('.update-choice')).toBeNull();
+  });
+
   it('only offers a status refresh when the native shell owns a pending automatic update', async () => {
     const f = await render();
     f.updates.state$.next({ ...f.updates.state$.value, nativeAutomatic: true, phase: 'ready', availableVersion: '2.0' });
     f.fixture.detectChanges();
     const buttons = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.update-actions button'));
     expect(buttons.map(button => button.textContent?.trim())).toEqual(['刷新状态']);
+    expect(f.element.textContent).toContain('切到后台再返回');
     expect(f.element.querySelector('.update-choice')).toBeNull();
     buttons[0].click();
     expect(f.updates.refreshStatus).toHaveBeenCalledOnce();

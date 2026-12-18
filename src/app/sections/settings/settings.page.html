@@ -109,7 +109,7 @@
           @if (update.supported) {
           @if (update.nativeAutomatic === true) {
           <p class="help">{{ 'SETTINGS.UPDATE.NATIVE_MODE' | translate }}</p>
-          } @else {
+          } @else if (update.nativeAutomatic === false) {
           <label class="update-choice">
             <input type="checkbox" [checked]="update.preference ?? update.automatic ?? false"
               [disabled]="update.saving || update.nativeAutomatic !== false" (change)="updates.setAutomatic($any($event.target).checked)" />
@@ -123,12 +123,15 @@
           </p>
           @if (update.error) { <p class="error" role="alert">{{ ('SETTINGS.UPDATE.ERROR_' + update.error) | translate }}</p> }
           @if (update.phase === 'waiting') { <p class="help">{{ 'SETTINGS.UPDATE.WAIT_HINT' | translate }}</p> }
+          @if (update.nativeAutomatic === true && update.phase === 'ready') {
+            <p class="help">{{ 'SETTINGS.UPDATE.NATIVE_READY' | translate }}</p>
+          }
           <div class="update-actions">
-            @if (update.nativeAutomatic === false) {
-            <button type="button" [disabled]="update.busy || update.nativeWorking || update.saving || update.nativeAutomatic !== false || update.phase === 'applying'" (click)="updates.checkUpdate(true)">{{ 'SETTINGS.UPDATE.CHECK' | translate }}</button>
+            @if (update.nativeAutomatic === false || (update.nativeAutomatic === true && update.phase !== 'ready')) {
+            <button type="button" [disabled]="update.busy || update.nativeWorking || update.saving || update.phase === 'checking' || update.phase === 'applying'" (click)="updates.checkUpdate(true)">{{ 'SETTINGS.UPDATE.CHECK' | translate }}</button>
             }
             <button type="button" [disabled]="update.busy || update.saving" (click)="updates.refreshStatus()">{{ 'SETTINGS.UPDATE.REFRESH' | translate }}</button>
-            @if (update.phase === 'checking') {
+            @if (update.nativeAutomatic === false && update.phase === 'checking') {
             <button type="button" (click)="updates.cancelCheck()">{{ 'SETTINGS.UPDATE.STOP_WAITING' | translate }}</button>
             }
             @if (update.nativeAutomatic === false && (update.phase === 'available' || (update.phase === 'error' && update.error === 'download' && update.availableVersion))) {
@@ -138,7 +141,9 @@
             <button type="button" [disabled]="update.busy || update.nativeWorking" (click)="updates.applyUpdate()">{{ 'SETTINGS.UPDATE.RESTART' | translate }}</button>
             }
           </div>
-          } @else { <p class="help">{{ 'SETTINGS.UPDATE.UNSUPPORTED' | translate }}</p> }
+          } @else if (update.phase === 'unsupported') {
+            <p class="help">{{ (update.currentVersion ? 'SETTINGS.UPDATE.NO_FEED' : 'SETTINGS.UPDATE.UNSUPPORTED') | translate }}</p>
+          }
         </div>
       </details>
     </section>
