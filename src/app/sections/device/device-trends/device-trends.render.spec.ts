@@ -46,6 +46,53 @@ async function editRecordingDraft(f: Awaited<ReturnType<typeof render>>): Promis
 }
 describe('Online trends production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it('lets the owner replace four obsolete fields in a disabled policy after reviewing them', async () => {
+    const f = await render({ empty: true });
+    const keys = ['old_a', 'old_b', 'old_c', 'old_d'];
+    const policy = { ...f.detail.policy, keys, revision: 7, enabled: false, manifestFingerprint: 'b'.repeat(64) };
+    f.history.detail.mockResolvedValueOnce({ ...f.detail, policy, runtime: { phase: 'disabled', failures: 0 } });
+    await f.page.refresh(); await f.fixture.whenStable();
+    const field = f.element.querySelector<HTMLInputElement>('fieldset input')!;
+    expect(field.disabled).toBe(false);
+    expect(f.page.state().draftKeys).toEqual([]);
+    expect(f.page.state().detail!.policy!.keys).toEqual(keys);
+    for (const key of keys) expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain(key);
+    expect(f.page.canSave).toBe(false);
+    field.click();
+    f.element.querySelector<HTMLInputElement>('.enabled-control input')!.click();
+    await f.fixture.whenStable();
+    expect(f.history.save).not.toHaveBeenCalled();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...f.detail.policy, revision: 8 } });
+    f.element.querySelector<HTMLButtonElement>('.save-recording-action')!.click(); await f.fixture.whenStable();
+    expect(f.history.save).toHaveBeenCalledTimes(1);
+    expect(f.history.save.mock.calls[0][1]).toEqual({ expectedRevision: 7, enabled: true, manifestFingerprint: hash, keys: ['reading'] });
+    expect(f.element.querySelector('.unavailable-fields')).toBeNull();
+  });
+  it('disables the exact previous policy, then re-enables only available fields at the new revision', async () => {
+    const f = await render({ secondField: true, empty: true });
+    const policy = { ...f.detail.policy, revision: 2, keys: ['removed', 'reading'], manifestFingerprint: 'c'.repeat(64) };
+    f.history.detail.mockResolvedValueOnce({ ...f.detail, policy, runtime: { phase: 'manifest-changed', failures: 0 } });
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().draftKeys).toEqual(['reading']);
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain('removed');
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).not.toContain('reading');
+    const enable = f.element.querySelector<HTMLInputElement>('.enabled-control input')!;
+    const save = f.element.querySelector<HTMLButtonElement>('.save-recording-action')!;
+    enable.click(); await f.fixture.whenStable();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...policy, enabled: false, revision: 3 } });
+    save.click(); await f.fixture.whenStable();
+    expect(f.history.save.mock.calls[0][1]).toEqual({ expectedRevision: 2, enabled: false,
+      manifestFingerprint: policy.manifestFingerprint, keys: ['removed', 'reading'] });
+    expect(f.page.state().draftKeys).toEqual(['reading']);
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain('removed');
+    enable.click();
+    f.element.querySelectorAll<HTMLInputElement>('fieldset input')[1].click(); await f.fixture.whenStable();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...f.detail.policy, keys: ['reading', 'humidity'], revision: 4 } });
+    save.click(); await f.fixture.whenStable();
+    expect(f.history.save).toHaveBeenCalledTimes(2);
+    expect(f.history.save.mock.calls[1][1]).toEqual({ expectedRevision: 3, enabled: true,
+      manifestFingerprint: hash, keys: ['reading', 'humidity'] });
+  });
   it.each(['window', 'filter', 'refresh'] as const)('DS-5 keeps an unsaved settings draft after an unrelated %s query at the same revision', async query => {
     const f = await render({ secondField: true, empty: true });
     await editRecordingDraft(f);

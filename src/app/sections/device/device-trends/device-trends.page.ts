@@ -91,6 +91,15 @@ export class DeviceTrendsPage implements OnDestroy {
     return this.canQuery && !this.state().busy && !!this.state().to && !!shiftHistoryWindow(this.state(), direction);
   }
   get phaseLabel(): string { const detail = this.state().detail; return detail ? PHASE_LABELS[detail.runtime.phase] : '尚未读取记录状态'; }
+  get unavailableFields(): string {
+    const detail = this.state().detail;
+    if (!detail?.manifestFingerprint || !detail.policy) return '';
+    return detail.policy.keys.filter(key => !detail.fields.some(field => field.key === key)).join('、');
+  }
+  private editableKeys(detail: PeriodicHistoryDetail, keys = detail.policy?.keys ?? []): string[] {
+    // Keep the original policy intact for an exact disable, without spending draft slots on hidden fields.
+    return keys.filter(key => detail.fields.some(field => field.key === key));
+  }
   get curves() { return periodicHistoryCurves(this.state().rows); }
   get keyOptions(): { key: string; type: number }[] {
     const fields = new Map((this.state().detail?.fields ?? []).map(field => [field.key, field]));
@@ -176,7 +185,7 @@ export class DeviceTrendsPage implements OnDestroy {
       const preserveDraft = !recovered && samePolicy && previous?.canConfigure && detail.canConfigure
         && !this.data.device?.dict?.[this.id]?.config.isShared;
       this.state.update(s => ({ ...s, detail, ready: true, rows: page.items, nextCursor: page.nextCursor,
-        draftKeys: preserveDraft ? baseline.draftKeys : [...(detail.policy?.keys ?? [])],
+        draftKeys: this.editableKeys(detail, preserveDraft ? baseline.draftKeys : undefined),
         draftEnabled: preserveDraft ? baseline.draftEnabled : detail.policy?.enabled ?? false, writeBlocked: false,
         notice: recovered ? '已只读刷新服务器设置，请核对当前内容；不会自动重发之前的保存。'
           : previous && (!samePolicy || previous.canConfigure !== detail.canConfigure)
@@ -245,7 +254,7 @@ export class DeviceTrendsPage implements OnDestroy {
     try {
       const detail = await this.history.save(this.id, input, request.controller.signal);
       this.assertCurrent(request); this.needsConfirmation = false;
-      this.state.update(s => ({ ...s, detail, draftEnabled: detail.policy!.enabled, draftKeys: [...detail.policy!.keys],
+      this.state.update(s => ({ ...s, detail, draftEnabled: detail.policy!.enabled, draftKeys: this.editableKeys(detail),
         writeBlocked: false, notice: '服务器已确认记录设置。此确认不保证每个样本都已送达或持久化。' }));
       // No list refresh on save: the accepted result is immediately visible,
       // while the runtime phase and sample history remain separate facts.
@@ -262,7 +271,8 @@ export class DeviceTrendsPage implements OnDestroy {
   private input(): PeriodicHistoryPolicyInput | undefined {
     const s = this.state(), detail = s.detail; if (!detail || detail.policy?.revision === 0xffffffff) return;
     // A changed Manifest must not prevent the owner disabling the exact old policy.
-    if (!s.draftEnabled && detail.policy && detail.manifestFingerprint !== detail.policy.manifestFingerprint) {
+    if (!s.draftEnabled && detail.policy && (detail.manifestFingerprint !== detail.policy.manifestFingerprint || this.unavailableFields)) {
+      if (!detail.policy.enabled) return;
       return { expectedRevision: detail.policy.revision, enabled: false,
         manifestFingerprint: detail.policy.manifestFingerprint, keys: [...detail.policy.keys] };
     }

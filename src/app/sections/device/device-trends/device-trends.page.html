@@ -30,6 +30,16 @@
         <a class="history-link" [routerLink]="['/device-manager', id, 'storage']">查看状态历史</a>
       }
       @if (canConfigure) {
+        @if (unavailableFields; as missing) {
+          <p class="policy-note unavailable-fields" role="status">
+            旧设置中的以下项目当前无法记录：{{ missing }}。
+            @if (detail.policy?.enabled && !state().draftEnabled) {
+              保存只会关闭记录，保留原来的项目。
+            } @else if (detail.fields.length) {
+              启用并保存后，只有下方勾选的项目会继续记录。
+            }
+          </p>
+        }
         @if (detail.fields.length || detail.policy?.enabled) {
         <label class="enabled-control"><input type="checkbox" [ngModel]="state().draftEnabled" (ngModelChange)="setEnabled($event)" [disabled]="state().busy || state().writeBlocked" /><span>启用在线记录</span></label>
         @if (detail.fields.length) {

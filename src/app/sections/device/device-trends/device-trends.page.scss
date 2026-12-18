@@ -4,6 +4,7 @@
 .source-summary, .source-note, .policy-note, .range-note, .bounded-note, .empty-state,
 .readonly-note, .window-pending, small { color: var(--blinker-text-secondary); font-size: 14px; line-height: 1.6; }
 .policy-card { display: grid; gap: 12px; }
+.unavailable-fields { overflow-wrap: anywhere; }
 .sampling-help { font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
 .sampling-help summary, .history-link { color: var(--ion-color-primary); cursor: pointer; padding-block: 10px; }
 .sampling-help p { margin: 4px 0 8px; }
