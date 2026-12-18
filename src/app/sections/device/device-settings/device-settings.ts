@@ -42,7 +42,7 @@ import { taskEntryState } from '../device-timer/device-timer.models';
 import { TASK_BLE_CARRIER_PROFILE, taskCarrierBinding, type TaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 
 import { readDevicePanelMode, saveSharedDevicePanelMode } from 'src/app/device/device-panel-mode';
-import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, leaveShareFailure } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ManagementService } from 'src/app/core/services/device-v2-management.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
@@ -140,6 +140,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   supportsWifiProvisioning = false;
   provisioningSwitch?: ProvisioningSwitch;
   private settingsActive = true;
+  private viewGeneration = 0;
+  private unbinding = false;
   supportsGatewayEnrollment = false;
   displayOpen = false;
   displayBusy = false;
@@ -395,7 +397,10 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     this.subscriptions.add(this.visibility?.active.subscribe(() => this.bindProvisioningSwitch()));
     this.subscriptions.add(this.activatedRoute.paramMap.subscribe(params => {
       const nextId = params.get('id') ?? '';
-      if (nextId !== this.id) this.closePanelModeSelector(true);
+      if (nextId !== this.id) {
+        this.viewGeneration++;
+        this.closePanelModeSelector(true);
+      }
       if (this.id && nextId !== this.id) this.cardEditor?.cancel();
       this.id = nextId;
       this.logicalDeviceId = this.id;
@@ -651,6 +656,8 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.settingsActive = false;
+    this.viewGeneration++;
+    if (this.unbinding) void this.confirmDialog?.dismiss();
     this.bindProvisioningSwitch();
     // Ionic may cache this page rather than destroy it on navigation.
     this.clearSecret();
@@ -1223,41 +1230,83 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     this.showUnbindConfirm();
   }
 
-  async showUnbindConfirm() {
-    this.confirmDialog = await this.alertCtrl.create({
-      header: this.isSharedDevice ? '确认退出分享' : '确认移除设备',
-      message: this.isSharedDevice ? '退出后，你将失去该设备的分享权限'
-        : '移除后，云端归属和分享权限将失效；如有设备 Key，也会失效。蓝牙或局域网设备交给他人前仍需现场重置授权，再重新添加。仅重启或移除云端记录不代表本地权限已清除。',
-      buttons: [
-        {
-          text: '取消',
-          handler: () => { },
-        },
-        {
-          text: this.isSharedDevice ? '退出分享' : '移除设备',
-          handler: async () => {
-            if (this.isSharedDevice) {
-              try {
-                const result = await this.sharing.leaveShare(this.device.id);
+  async showUnbindConfirm(): Promise<void> {
+    const device = this.device, id = this.logicalDeviceId, shared = this.isSharedDevice;
+    const account = this.dataService.auth?.uuid, epoch = this.dataService.sessionEpoch;
+    const authority = API.BASE_URL, view = this.viewGeneration;
+    if (this.unbinding || !account || !this.dataService.auth?.accessToken
+      || !id || !device || !this.settingsActive || this.destroyed) return;
 
-                await this.noticeService.showToast(result.realtimeRefreshPending
-                  ? '已退出分享，通信权限同步中' : '已退出分享');
-                this.navCtrl.navigateRoot('/');
-              } catch (error) {
-                console.error('Failed to leave Device V2 share', error);
-              }
+    const sameAccount = () => !!this.dataService.auth?.accessToken && this.dataService.auth.uuid === account
+      && this.dataService.sessionEpoch === epoch && API.BASE_URL === authority;
+    const current = () => sameAccount() && !this.destroyed && this.settingsActive
+      && this.viewGeneration === view && this.logicalDeviceId === id;
+    const sameCard = () => current() && this.device === device && this.dataService.getDevice(id) === device
+      && (device.id || device.deviceName) === id && shared === this.isSharedDevice;
+    if (!sameCard()) return;
 
-              this.userService.getAllInfo();
-            } else if (await this.removeOwnedDevice()) {
-              this.navCtrl.navigateRoot('/');
-              this.userService.getAllInfo();
-            }
-          },
-        },
-      ],
-    });
+    this.unbinding = true;
+    try {
+      // A cached card may predate grant IDs. Resolve it before presenting the
+      // confirmation, never by looking up the latest grant after confirmation.
+      const initial = shared ? device.data?.shareId : undefined;
+      let shareId = initial;
+      let name = device.config.customName || device.name || id;
+      if (shared && !shareId) {
+        const rows = (await this.sharing.listReceived()).filter(
+          row => row.logicalDeviceId === id && row.share.state === 'active',
+        );
+        if (!sameCard()) return;
+        if (rows.length !== 1 || !rows[0].share.shareId) {
+          await this.noticeService.showToast('未能确认这份共享，请刷新设备列表后核对');
+          return;
+        }
+        shareId = rows[0].share.shareId;
+        name = rows[0].name;
+      }
+      const matches = () => sameCard() && (!shared || (device.data?.shareId === initial
+        && !this.dataService.share.received.some(row => row.logicalDeviceId === id && row.share.shareId !== shareId)));
+      if (!matches()) {
+        if (current()) await this.noticeService.showToast('设备共享已变更，请刷新列表后重新确认');
+        return;
+      }
+      const confirmed = await this.confirmAction(
+        shared ? '确认退出分享' : '确认移除设备',
+        shared ? '退出后，你将失去该设备的分享权限'
+          : '移除后，云端归属和分享权限将失效；如有设备 Key，也会失效。蓝牙或局域网设备交给他人前仍需现场重置授权，再重新添加。仅重启或移除云端记录不代表本地权限已清除。',
+        shared ? '退出分享' : '移除设备',
+        matches, name,
+      );
+      if (!confirmed || !current()) return;
+      if (!matches()) {
+        await this.noticeService.showToast('设备信息已变更，请刷新列表后重新确认');
+        return;
+      }
 
-    await this.confirmDialog.present();
+      if (!shared) {
+        if (await this.removeOwnedDevice() && current()) {
+          this.navCtrl.navigateRoot('/');
+          void this.userService.getAllInfo();
+        }
+        return;
+      }
+
+      const result = await this.sharing.leaveShare(id, shareId);
+      if (!sameAccount()) return;
+      if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('退出共享未确认');
+      const stillDisplayed = matches();
+      this.dataService.forgetReceivedShare(id, shareId);
+      if (!stillDisplayed || !current()) return;
+      await this.noticeService.showToast(result.realtimeRefreshPending
+        ? '已退出分享，通信权限同步中' : '已退出分享');
+      if (!current() || (this.dataService.getDevice(id) && !matches())) return;
+      this.navCtrl.navigateRoot('/');
+      void this.userService.getAllInfo().catch(() => false);
+    } catch (error) {
+      if (current()) await this.noticeService.showToast(shared ? leaveShareFailure(error) : '移除设备未确认，请刷新设备列表后核对');
+    } finally {
+      this.unbinding = false;
+    }
   }
 
   private async removeOwnedDevice(): Promise<boolean> {
@@ -1342,9 +1391,12 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     header: string,
     message: string,
     confirmText: string,
+    current?: () => boolean,
+    subHeader?: string,
   ): Promise<boolean> {
-    this.confirmDialog = await this.alertCtrl.create({
+    const dialog = await this.alertCtrl.create({
       header,
+      subHeader,
       message,
       buttons: [
         { text: '取消', role: 'cancel' },
@@ -1352,13 +1404,15 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       ],
     });
 
-    await this.confirmDialog.present();
-
-    const result = await this.confirmDialog.onDidDismiss();
-
-    this.confirmDialog = undefined;
-
-    return result.role === 'confirm';
+    if (current && !current()) { dialog.remove(); return false; }
+    this.confirmDialog = dialog;
+    try {
+      await dialog.present();
+      if (current && !current()) { await dialog.dismiss(); return false; }
+      return (await dialog.onDidDismiss()).role === 'confirm';
+    } finally {
+      if (this.confirmDialog === dialog) this.confirmDialog = undefined;
+    }
   }
 
   private keyErrorMessage(error: unknown, fallback: string): string {

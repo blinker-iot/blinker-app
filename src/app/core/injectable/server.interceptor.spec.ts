@@ -704,7 +704,7 @@ describe('ServerInterceptor', () => {
       API.DEVICE_V2.SHARE(context.logicalDeviceId, 'share-1'),
       API.DEVICE_V2.ACCEPT_SHARE,
       API.DEVICE_V2.RECEIVED_SHARES,
-      API.DEVICE_V2.RECEIVED_SHARE(context.logicalDeviceId),
+      API.DEVICE_V2.RECEIVED_SHARE(context.logicalDeviceId, 'share-1'),
     ];
     const deviceUrls = [
       API.BASE_URL + '/api/v2/device-auth/challenges',

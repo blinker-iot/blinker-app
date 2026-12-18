@@ -57,7 +57,8 @@ describe('DeviceSettingsPage V2 access flow', () => {
       paramMap: new BehaviorSubject<{ get: (name: string) => string | null }>({ get: (name: string) => name === 'id' ? logicalDeviceId : null }),
     };
     const data = {
-      auth: { uuid: 'owner' }, sessionEpoch: 1,
+      auth: { uuid: 'owner', accessToken: 'test' }, sessionEpoch: 1,
+      share: { received: [] as any[] }, forgetReceivedShare: vi.fn(),
       authDataChanged: new BehaviorSubject<void>(undefined),
       deviceDataLoader: new BehaviorSubject(true),
       getDevice: vi.fn(() => device),
@@ -76,10 +77,12 @@ describe('DeviceSettingsPage V2 access flow', () => {
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const alert = {
       present: vi.fn().mockResolvedValue(undefined),
+      dismiss: vi.fn().mockResolvedValue(true),
       onDidDismiss: vi.fn().mockResolvedValue({ role: confirmRole }),
     };
     const alerts = { create: vi.fn().mockResolvedValue(alert) };
-    const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
+    const nav = { navigateForward: vi.fn().mockResolvedValue(true), navigateRoot: vi.fn() };
+    const sharing = { leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]) };
     const notice = { showToast: vi.fn().mockResolvedValue(undefined) };
     const cd = { markForCheck: vi.fn() };
     const page = new DeviceSettingsPage(
@@ -90,7 +93,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
       alerts as any,
       nav as any,
       {} as any,
-      {} as any,
+      sharing as any,
       management as any,
       { isAvailable: false } as any,
       notice as any,
@@ -102,7 +105,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
       taskProfile,
     );
     page.ngOnInit();
-    return { page, device, data, management, users, alerts, nav, notice, route };
+    return { page, device, data, management, users, alerts, alert, nav, notice, route, sharing };
   }
 
   it('shows BLE tasks only for the current service, owner and device, and rechecks on tap', () => {
@@ -585,8 +588,9 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
   it.each([false, true])('distinguishes cloud owner removal from shared-member exit: shared=%s', async shared => {
-    const { page, device, alerts, management } = harness();
+    const { page, device, alerts, management, sharing } = harness('cancel');
     device.config.isShared = shared;
+    device.data.shareId = 'legacy_before';
     (page as any).bindDevice();
     await page.showUnbindConfirm();
     const options = alerts.create.mock.calls[0][0];
@@ -594,6 +598,112 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(options.buttons[1].text).toBe(shared ? '退出分享' : '移除设备');
     if (!shared) expect(options.message).toContain('仅重启或移除云端记录不代表本地权限已清除');
     expect(management.deleteDeviceV2).not.toHaveBeenCalled();
+    expect(sharing.leaveShare).not.toHaveBeenCalled();
+  });
+
+  it.each(['owner', 'new-grant', 'account', 'device', 'cached-view'])(
+    'does not redirect an open exit confirmation after a change of %s', async change => {
+      const f = harness();
+      f.device.config.isShared = true;
+      f.device.data.shareId = 'before';
+      const remove = vi.spyOn(f.page as any, 'removeOwnedDevice').mockResolvedValue(true);
+      f.alert.present.mockImplementation(async () => {
+        if (change === 'owner') f.device.config.isShared = false;
+        if (change === 'new-grant') f.device.data.shareId = 'new-grant';
+        if (change === 'account') f.data.sessionEpoch++;
+        if (change === 'device') f.device.id = 'other';
+        if (change === 'cached-view') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+      });
+      await f.page.showUnbindConfirm();
+      expect(f.alert.present).toHaveBeenCalledOnce();
+      expect(remove).not.toHaveBeenCalled();
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      expect(f.data.forgetReceivedShare).not.toHaveBeenCalled();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    },
+  );
+
+  it('binds a shared card exit to the displayed grant and forgets that grant on confirmed success', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.device.data.shareId = 'legacy_before';
+    f.sharing.leaveShare.mockResolvedValue({ logicalDeviceId, share: { shareId: 'legacy_before', state: 'revoked' } });
+    await f.page.showUnbindConfirm();
+    expect(f.alert.onDidDismiss).toHaveBeenCalledOnce();
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_before');
+    expect(f.sharing.listReceived).not.toHaveBeenCalled();
+    expect(f.data.forgetReceivedShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_before');
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('resolves an older shared card without a grant ID before asking for confirmation', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.sharing.listReceived.mockResolvedValue([{ logicalDeviceId, name: 'Desk light',
+      share: { state: 'active', shareId: 'legacy_grant' } }]);
+    f.sharing.leaveShare.mockResolvedValue({ logicalDeviceId, share: { shareId: 'legacy_grant', state: 'revoked' } });
+    await f.page.showUnbindConfirm();
+    expect(f.sharing.listReceived).toHaveBeenCalledBefore(f.alerts.create);
+    expect(f.alerts.create.mock.calls[0][0].subHeader).toBe('Desk light');
+    expect(f.alert.onDidDismiss).toHaveBeenCalledBefore(f.sharing.leaveShare);
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_grant');
+  });
+
+  it('ignores duplicate exit taps and drops a late grant lookup after switching accounts', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    let release!: (rows: any[]) => void;
+    f.sharing.listReceived.mockReturnValue(new Promise<any[]>(resolve => { release = resolve; }));
+    const first = f.page.showUnbindConfirm();
+    const second = f.page.showUnbindConfirm();
+    f.data.auth.uuid = 'other-account';
+    f.data.sessionEpoch++;
+    release([{ logicalDeviceId, name: 'Desk light', share: { state: 'active', shareId: 'old' } }]);
+    await Promise.all([first, second]);
+    expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not launch the owner action when an owned card becomes shared during confirmation', async () => {
+    const f = harness();
+    const remove = vi.spyOn(f.page as any, 'removeOwnedDevice').mockResolvedValue(true);
+    f.alert.onDidDismiss.mockImplementation(async () => {
+      f.device.config.isShared = true;
+      f.device.data.shareId = 'new';
+      return { role: 'confirm' };
+    });
+    await f.page.showUnbindConfirm();
+    expect(remove).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not open a confirmation if no active grant is available for an old card', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    await f.page.showUnbindConfirm();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('刷新'));
+  });
+
+  it.each(['replaced', 'wrong-receipt', 'account'])('protects the new card on %s before the exit response', async change => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.device.data.shareId = 'before';
+    f.sharing.leaveShare.mockImplementation(async () => {
+      if (change === 'replaced') f.device.data.shareId = 'after';
+      if (change === 'account') f.data.sessionEpoch++;
+      return { logicalDeviceId, share: { shareId: change === 'wrong-receipt' ? 'after' : 'before', state: 'revoked' } };
+    });
+    await f.page.showUnbindConfirm();
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'before');
+    if (change === 'replaced') expect(f.data.forgetReceivedShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'before');
+    else expect(f.data.forgetReceivedShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
   });
 
   it('unsupported mixed/gateway removal does not pretend the device was removed', async () => {

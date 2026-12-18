@@ -111,8 +111,8 @@ export const API = {
     INVITATION_INBOX: API_V2_URL + '/share-invitations/received',
     SHARE_SUMMARY: API_V2_URL + '/shares/summary',
     RECEIVED_SHARES: API_V2_URL + '/shares/received',
-    RECEIVED_SHARE: (logicalDeviceId: string) =>
-      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId),
+    RECEIVED_SHARE: (logicalDeviceId: string, shareId: string) =>
+      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId) + '/' + encodeURIComponent(shareId),
     BLE_ENROLLMENT_INTENTS: API_V2_URL + '/ble-enrollment/intents',
     BLE_ENROLLMENT_COMMIT: (intentId: string) =>
       API_V2_URL + '/ble-enrollment/intents/' + encodeURIComponent(intentId) + '/commit',

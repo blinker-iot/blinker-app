@@ -16,6 +16,7 @@ import {
   DeviceV2ShareRole,
   DeviceV2InvitationInbox,
   DeviceV2PendingInvitation,
+  GatewayHttpError,
 } from '../model/response.model';
 
 interface OwnerSharesResponse {
@@ -34,6 +35,16 @@ interface ShareMutationResponse {
 }
 
 export type ShareInvitationReference = string | { invitationId: string };
+
+export function leaveShareFailure(error: unknown): string {
+  if (error instanceof GatewayHttpError) {
+    if (error.code === 'DEVICE_V2_SHARE_REPLACED') return '设备共享已变更，请刷新列表后重新确认';
+    if (error.httpStatus === 404 || error.httpStatus === 405) {
+      return '未找到这份共享或服务暂不支持退出，请刷新列表后核对';
+    }
+  }
+  return '尚未确认退出结果，请刷新设备列表后核对';
+}
 
 @Injectable({ providedIn: 'root' })
 
@@ -276,14 +287,25 @@ export class DeviceV2SharingService {
     return this.mutation(this.body(response).data, id);
   }
 
-  async leaveShare(logicalDeviceId: string): Promise<DeviceV2ShareMutation> {
+  async leaveShare(logicalDeviceId: string, shareId: string): Promise<DeviceV2ShareMutation> {
     const id = this.deviceId(logicalDeviceId);
+    const grant = this.text(shareId, 64);
+    // A dot segment can collapse this URL to the legacy device-only DELETE.
+    for (const segment of [id, grant]) {
+      if (segment === '.' || segment === '..' || /[\/\\\u0000-\u001f\u007f]/.test(segment)) {
+        throw new Error('共享参数无效');
+      }
+    }
 
+    // Never retry on a gateway that only supports leaving by device ID.
     const response = await firstValueFrom(this.http.delete<ShareMutationResponse>(
-      API.DEVICE_V2.RECEIVED_SHARE(id),
+      API.DEVICE_V2.RECEIVED_SHARE(id, grant),
     ));
-
-    return this.mutation(this.body(response).data, id);
+    const result = this.mutation(this.body(response).data, id);
+    if (result.share.state !== 'revoked' || result.share.shareId !== grant) {
+      throw new Error('退出共享未确认');
+    }
+    return result;
   }
 
   private mutation(value: ShareMutationResponse['data'], expectedId?: string): DeviceV2ShareMutation {

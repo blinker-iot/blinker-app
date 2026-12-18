@@ -1,5 +1,6 @@
 import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
 
@@ -14,7 +15,7 @@ describe('ShareManagerPage input and inventory', () => {
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const notices = { showToast: vi.fn() };
     const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
-      onDidDismiss: () => new Promise(() => {}) }) };
+      onDidDismiss: async () => ({ role: 'confirm' }) }) };
     const invitation = { stage: vi.fn().mockReturnValue(true), stageDirected: vi.fn().mockReturnValue(true), code: 'A'.repeat(43) };
     const nav = { navigateForward: vi.fn() };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
@@ -27,6 +28,61 @@ describe('ShareManagerPage input and inventory', () => {
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  it('keeps one exit pending through repeated taps and a same-session token renewal', async () => {
+    const f = fixture(), result = deferred<any>();
+    const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };
+    f.data.share.received = [grant];
+    f.sharing.listReceived.mockResolvedValue([grant]);
+    f.sharing.leaveShare.mockReturnValue(result.promise);
+    f.page.ngOnInit();
+    try {
+      const first = f.page.leaveShare('shared', 'prior');
+      await f.page.leaveShare('shared', 'prior');
+      await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledOnce());
+      f.data.auth.accessToken = 'renewed';
+      f.data.authDataChanged.next();
+      await f.page.leaveShare('shared', 'prior');
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith('shared', 'prior');
+      result.resolve({ share: { shareId: 'prior', state: 'revoked' } });
+      await first;
+      expect(f.page.busyDeviceId).toBe('');
+      expect(f.page.receivedDevices).toEqual([]);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['cancel', 'account', 'regranted', 'missing', 'closed'])('does not exit on %s while confirming', async change => {
+    const f = fixture();
+    const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };
+    f.data.share.received = [grant];
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss: async () => true,
+      onDidDismiss: async () => {
+        if (change === 'account') f.data.sessionEpoch++;
+        if (change === 'regranted') grant.share.shareId = 'fresh';
+        if (change === 'closed') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+        return { role: change === 'cancel' ? 'cancel' : 'confirm' };
+      },
+    });
+    await f.page.leaveShare('shared', change === 'missing' ? '' : 'prior');
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    if (change === 'missing') expect(f.alerts.create).not.toHaveBeenCalled();
+  });
+
+  it.each([404, 409])('retains grants and asks to refresh after rejected leave (%s)', async httpStatus => {
+    const f = fixture();
+    const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };
+    f.data.share.received = [grant];
+    f.sharing.leaveShare.mockRejectedValue(new GatewayHttpError({
+      httpStatus, code: httpStatus === 409 ? 'DEVICE_V2_SHARE_REPLACED' : 'NOT_FOUND', message: 'unavailable',
+    }));
+    await f.page.leaveShare('shared', 'prior');
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith('shared', 'prior');
+    expect(f.page.receivedDevices).toEqual([grant]);
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('刷新'));
+  });
+
   it.each(['left', 'regranted', 'owned', 'unconfirmed'])('updates the home and offline catalogs after leave (%s)', async mode => {
     const state = new DataService();
     const scope = { authority: API.BASE_URL, accountId: 'catalog-reader' };
@@ -41,7 +97,8 @@ describe('ShareManagerPage input and inventory', () => {
       const f = fixture(state), pending = deferred<any>();
       f.sharing.leaveShare.mockReturnValueOnce(pending.promise);
       f.users.getAllInfo.mockRejectedValueOnce(Error('connection lost'));
-      const leave = f.page.leaveShare('shared');
+      const leave = f.page.leaveShare('shared', 'prior');
+      await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith('shared', 'prior'));
       if (mode === 'regranted') refresh('next');
       if (mode === 'owned') refresh('', true);
       pending.resolve({ share: { shareId: 'prior', state: mode === 'unconfirmed' ? 'active' : 'revoked' } });
@@ -68,10 +125,14 @@ describe('ShareManagerPage input and inventory', () => {
   });
   it.each(['account', 'destroy'])('retires leave callbacks on %s before another account is refreshed', async change => {
     const f = fixture(); f.page.ngOnInit();
-    f.sharing.leaveShare.mockResolvedValue({ share: { state: 'revoked', shareId: 'prior' }, realtimeRefreshPending: false });
-    const task = f.page.leaveShare('shared');
+    f.data.share.received = [{ logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } }];
+    const pending = deferred<any>();
+    f.sharing.leaveShare.mockReturnValueOnce(pending.promise);
+    const task = f.page.leaveShare('shared', 'prior');
+    await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith('shared', 'prior'));
     if (change === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
     else f.page.ngOnDestroy();
+    pending.resolve({ share: { state: 'revoked', shareId: 'prior' }, realtimeRefreshPending: false });
     await task;
     expect(f.data.hasLeftShare('shared', 'prior')).toBe(change === 'destroy');
     expect(f.users.getAllInfo).not.toHaveBeenCalled();
@@ -86,7 +147,7 @@ describe('ShareManagerPage input and inventory', () => {
     const loading = f.page.loadShares();
     f.sharing.leaveShare.mockResolvedValue({ share: { state: 'revoked', shareId: 's' }, realtimeRefreshPending: false });
     f.users.getAllInfo.mockRejectedValue(new Error('offline'));
-    await f.page.leaveShare('shared');
+    await f.page.leaveShare('shared', 's');
     stale.resolve([item]); await loading;
     expect(f.page.receivedDevices).toEqual([{ logicalDeviceId: 'other' }]);
     expect(f.sharing.leaveShare).toHaveBeenCalledTimes(1);
