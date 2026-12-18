@@ -27,6 +27,69 @@ describe('bounded feedback diagnostic snapshots', () => {
     expect(Object.isFrozen(snapshot)).toBe(true); expect(Object.isFrozen(snapshot.events)).toBe(true);
     expect(Object.isFrozen(snapshot.events[0])).toBe(true); expect(Object.isFrozen(snapshot.viewport)).toBe(true);
   });
+  it('classifies current Gateway routes by operation, ignoring identifier and query text', async () => {
+    const { API } = await import('../../configs/api.config');
+    const d = API.DEVICE_V2;
+    const id = 'PRIVATE_SEGMENT';
+    const cases: [string, string][] = [
+      [d.TASKS(id), 'tasks'], [d.TASK_SNAPSHOT(id), 'tasks'], [d.TASK_BOOTSTRAP_STATUS(id), 'tasks'],
+      ['/api/v2/devices/id/tasks', 'tasks'], ['/api/v2/devices/id/tasks:admin-ble-digest', 'tasks'],
+      [d.CONSOLE_LINK(id), 'console'], [d.CONSOLE(id), 'console'], [d.LOCATION_LATEST(id), 'maps'],
+      [d.SHARES(id), 'sharing'], [d.SHARE_INVITATION(id, id), 'sharing'], [d.ACCEPT_SHARE, 'sharing'],
+      [d.RECEIVED_SHARES, 'sharing'], [d.ENABLE_CLOUD, 'devices'], [API.AUTOMATION.LIST, 'automation'],
+      [API.NOTIFICATION_INSTALLATIONS.COLLECTION, 'messages'], [API.MESSAGE.MARK_ALL_READ, 'messages'],
+      [API.AUTH.LOGIN, 'auth'], [API.AUTH.REFRESH, 'auth'], [API.AUTH.CHECK, 'auth'],
+      [API.CONSOLE_LINK_RESOLVE, 'console'], [API.CONSOLE_VIEW_SESSIONS, 'console'],
+      [d.STATE('tasks'), 'devices'], [d.STATE('console'), 'devices'], [d.STATE(id), 'devices'],
+      [API.FEEDBACK.SUBMIT, 'feedback'], [API.INTERFACE_GENERATE, 'interface'],
+      ['/api/v2/devices/id/tasks:PRIVATE_OPERATION', 'devices'], ['/api/v2/PRIVATE_GROUP', 'other-api'],
+      ['/unknown', 'external'],
+    ];
+    const before = (await model.collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
+    for (const [url] of cases) model.recordFeedbackHttpEvent({
+      url: url + '?query=PRIVATE_QUERY', method: 'POST', status: 503, durationMs: 19, outcome: 'error',
+    });
+    const captured = await model.collectFeedbackDiagnosticSnapshot();
+    expect(captured.events.filter(e => e.kind === 'http' && e.sequence > before).map(e => e.endpoint))
+      .toEqual(cases.map(([, label]) => label));
+    expect(renderFeedbackDiagnosticSnapshot(captured)).not.toContain('PRIVATE_');
+  });
+
+  it('cannot mix either feedback format across a session change during native metadata collection', async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>(done => { finish = done; });
+    info.getInfo.mockReturnValueOnce(pending).mockReturnValueOnce(pending);
+    model.recordFeedbackFailure(503);
+    const snapshot = model.collectFeedbackDiagnosticSnapshot();
+    const legacy = model.collectFeedbackDiagnostics();
+    model.resetFeedbackHistory();
+    model.recordFeedbackFailure(429);
+    finish();
+    expect(await snapshot).toBeNull();
+    expect(await legacy).toBe('');
+    const current = await model.collectFeedbackDiagnostics();
+    expect(current).toContain('HTTP_CLIENT_ERROR');
+    expect(current).not.toContain('HTTP_SERVER_ERROR');
+  });
+
+  it('never runs error name getters or copies bundle-like names from unrelated paths', async () => {
+    const name = vi.fn(() => 'TypeError');
+    const error = Object.defineProperty({}, 'name', { get: name });
+    const emit = (file: string, value: unknown) => window.dispatchEvent(new ErrorEvent('error', {
+      error: value, filename: new URL(file, document.baseURI).href,
+    }));
+    emit('private/chunk-PRIVATE1.js', error);
+    emit('https://example.invalid/main-PRIVATE2.js', new Error());
+    emit('main-ABCDEF12.js?query=PRIVATE3', new TypeError());
+    const captured = await model.collectFeedbackDiagnosticSnapshot();
+    expect(name).not.toHaveBeenCalled();
+    expect(captured.events.slice(-3)).toMatchObject([
+      { errorName: 'other', asset: null }, { errorName: 'Error', asset: null },
+      { errorName: 'TypeError', asset: 'main-ABCDEF12.js' },
+    ]);
+    expect(renderFeedbackDiagnosticSnapshot(captured)).not.toContain('PRIVATE');
+  });
+
   it('keeps preview immutable while later requests continue', async () => {
     const before = await model.collectFeedbackDiagnosticSnapshot(); const preview = renderFeedbackDiagnosticSnapshot(before);
     model.recordFeedbackAction('FEEDBACK_SUBMIT_STARTED');
@@ -82,5 +145,10 @@ describe('bounded feedback diagnostic snapshots', () => {
     expect(model.classifyFeedbackRoute('/device-manager/SECRET/settings?token=SECRET')).toBe('device-settings');
     expect(model.classifyFeedbackRoute('/device/SECRET/timer')).toBe('timer');
     expect(model.classifyFeedbackRoute('/unknown/SECRET')).toBe('other');
+    expect(model.classifyFeedbackRoute('/tools/esp32-provision?name=SECRET')).toBe('provisioning');
+    expect(model.classifyFeedbackRoute('/tools/esp8266-provision')).toBe('provisioning');
+    expect(model.classifyFeedbackRoute('/device/SECRET/edit/custom')).toBe('console');
+    expect(model.classifyFeedbackRoute('/device/SECRET/edit/widget/timer')).toBe('console');
+    expect(model.classifyFeedbackRoute('/device/timer')).toBe('device');
   });
 });

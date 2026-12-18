@@ -40,7 +40,7 @@ import {
 import { DataService } from '../services/data.service';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../services/auth-session-scope';
 import { authDiagnostics } from './auth-diagnostics';
-import { recordFeedbackFailure, recordFeedbackHttpEvent } from '../../sections/feedback/feedback-diagnostics';
+import { feedbackHistoryVersion, recordFeedbackFailure, recordFeedbackHttpEvent, resetFeedbackHistory } from '../../sections/feedback/feedback-diagnostics';
 
 type AuthSessionBinding = NonNullable<ReturnType<typeof getAuthSessionBinding>>;
 const REQUEST_RETRIED = new HttpContextToken<boolean>(() => false);
@@ -87,7 +87,19 @@ export class ServerInterceptor implements HttpInterceptor {
     private dataService: DataService,
   ) {
     this.rawHttp = new HttpClient(httpBackend);
+    let previousEpoch = this.dataService.sessionEpoch;
+    let previousUser = this.dataService.auth?.uuid;
+    let hadSession = !!this.dataService.auth;
     this.dataService.authDataChanged.subscribe(() => {
+      // Preserve sign-in diagnostics and an ordinary token rotation. Retire
+      // the old history on logout, account replacement or login rollback.
+      const auth = this.dataService.auth;
+      if (hadSession && (!auth || previousEpoch !== this.dataService.sessionEpoch
+        || (previousUser && previousUser !== auth.uuid))) resetFeedbackHistory();
+      previousEpoch = this.dataService.sessionEpoch;
+      previousUser = auth?.uuid;
+      hadSession = !!auth;
+
       if (
         this.lastRefresh &&
         (!this.tokensMatchCurrentSession(this.lastRefresh.tokens) ||
@@ -130,6 +142,7 @@ export class ServerInterceptor implements HttpInterceptor {
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
     // Keep admission and session capture synchronous; do not move them into defer.
+    const history = feedbackHistoryVersion();
     const source = this.interceptOwned(request, next);
     return defer(() => {
       const started = performance.now();
@@ -145,8 +158,12 @@ export class ServerInterceptor implements HttpInterceptor {
             } catch { status = null; }
           },
         }),
-        finalize(() => recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
-          durationMs: performance.now() - started, outcome })),
+        finalize(() => {
+          if (history !== feedbackHistoryVersion()) return;
+          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
+          recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
+            durationMs: performance.now() - started, outcome });
+        }),
       );
     });
   }
@@ -629,7 +646,6 @@ export class ServerInterceptor implements HttpInterceptor {
   }
 
   private normalizeError(error: unknown): GatewayHttpError {
-    recordFeedbackFailure(error instanceof HttpErrorResponse ? error.status : error instanceof TimeoutError ? 0 : -1);
     if (error instanceof GatewayHttpError) return error;
     if (error instanceof TimeoutError) {
       return new GatewayHttpError({

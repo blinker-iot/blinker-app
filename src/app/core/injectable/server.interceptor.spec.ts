@@ -33,7 +33,7 @@ import { DeviceTaskClient, HttpTaskApi } from '../device-v2/tasks/client';
 import { TimerService } from '../../sections/device/device-timer/timer.service';
 import { taskErrorText } from '../../sections/device/device-timer/device-timer.models';
 
-import { collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
+import { collectFeedbackDiagnostics, collectFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot } from '../../sections/feedback/feedback-diagnostics';
 
 describe('ServerInterceptor', () => {
   let http: HttpClient;
@@ -171,6 +171,41 @@ describe('ServerInterceptor', () => {
     expect(observed).toHaveLength(1);
     expect(observed[0]).toMatchObject({ code: 'HTTP_RESPONSE', status: 200, method: 'GET' });
     expect(renderFeedbackDiagnosticSnapshot(snapshot)).not.toContain('PRIVATE_');
+  });
+
+  it.each(['logout', 'switch', 'same-user login'] as const)(
+    'isolates both feedback histories and discards late HTTP activity across %s', async change => {
+      const url = API.AUTH.ME;
+      dataService.auth = { ...dataService.auth!, uuid: 'first' };
+      const fail = () => http.get(url).subscribe({ error: () => undefined });
+      fail();
+      httpTesting.expectOne(url).flush({}, { status: 503, statusText: 'Unavailable' });
+      expect(await collectFeedbackDiagnostics()).toContain('HTTP_SERVER_ERROR');
+      fail();
+      const late = httpTesting.expectOne(url);
+      const pending = fail();
+      const cancelled = httpTesting.expectOne(url);
+      if (change === 'logout') await dataService.removeAuthData();
+      else dataService.auth = { ...dataService.auth!, uuid: change === 'switch' ? 'second' : 'first' };
+      late.flush({}, { status: 503, statusText: 'Late' });
+      pending.unsubscribe();
+      expect(cancelled.cancelled).toBe(true);
+      expect((await collectFeedbackDiagnosticSnapshot()).events.filter(e => e.kind === 'http')).toEqual([]);
+      expect(await collectFeedbackDiagnostics()).not.toContain('HTTP_SERVER_ERROR');
+    },
+  );
+
+  it('keeps the signed-out login error and the current session on ordinary renewal', async () => {
+    http.get(API.AUTH.ME).subscribe();
+    httpTesting.expectOne(API.AUTH.ME).flush({});
+    await dataService.removeAuthData();
+    http.post(API.AUTH.EMAIL_LOGIN, {}).subscribe({ error: () => undefined });
+    httpTesting.expectOne(API.AUTH.EMAIL_LOGIN).flush({}, { status: 429, statusText: 'Slow down' });
+    const pair = { accessToken: 'new', refreshToken: 'renew', tokenType: 'bearer', uuid: 'second' };
+    await dataService.setAuthData(pair);
+    await dataService.replaceAuthData(pair, { ...pair, accessToken: 'rotated' });
+    expect((await collectFeedbackDiagnosticSnapshot()).events.filter(e => e.kind === 'http').map(e => e.status)).toEqual([429]);
+    expect(await collectFeedbackDiagnostics()).toContain('HTTP_CLIENT_ERROR');
   });
 
   it('keeps the HTTP status after Gateway error normalization', async () => {

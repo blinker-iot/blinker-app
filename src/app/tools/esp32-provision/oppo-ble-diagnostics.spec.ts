@@ -50,4 +50,29 @@ describe('OPPO BLE diagnostic observer', () => {
     expect(remove).toHaveBeenCalledOnce();
     expect(observer.jsEvents).toEqual([]);
   });
+
+  it.each(['WIFIPROV_CONNECT_FAILED', 'WIFIPROV_CONNECT_TIMEOUT', 'WIFIPROV_CONNECT_LOST',
+    'WIFIPROV_PERMISSION_REQUIRED', 'WIFIPROV_SERVICE_REQUIRED', 'WIFIPROV_OPERATION_CANCELLED'])(
+    'keeps only the known %s rejection when there is no native observation', async code => {
+      const observer = new OppoBleDiagnostics();
+      const getter = vi.fn(() => 'private');
+      const error = Object.defineProperty({ code, device: 'private' }, 'message', { get: getter });
+      const connect = vi.fn(async () => { throw error; });
+      await expect(observer.observe(connect)).rejects.toBe(error);
+      expect(connect).toHaveBeenCalledExactlyOnceWith(undefined);
+      expect(observer.jsEvents).toEqual([{ attemptId: 1, phase: 'connect', outcome: 'failure',
+        elapsedMs: expect.any(Number), code }]);
+      expect(observer.nativeEvents).toEqual([]);
+      expect(getter).not.toHaveBeenCalled();
+    });
+
+  it('does not use a getter or a matching prefix as a bridge failure code', async () => {
+    const observer = new OppoBleDiagnostics();
+    const getter = vi.fn(() => 'WIFIPROV_CONNECT_TIMEOUT');
+    for (const error of [Object.defineProperty({}, 'code', { get: getter }), { code: 'WIFIPROV_CONNECT_FAILED_private' }]) {
+      await expect(observer.observe(async () => { throw error; })).rejects.toBe(error);
+    }
+    expect(observer.jsEvents.map(e => e.code)).toEqual(['OTHER', 'OTHER']);
+    expect(getter).not.toHaveBeenCalled();
+  });
 });

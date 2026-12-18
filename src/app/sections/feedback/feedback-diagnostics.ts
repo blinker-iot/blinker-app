@@ -8,6 +8,14 @@ const legacyEvents: string[] = [];
 const timeline: FeedbackDiagnosticEvent[] = [];
 let sequence = 0;
 let truncated = false;
+let historyVersion = 0;
+export function feedbackHistoryVersion(): number { return historyVersion; }
+export function resetFeedbackHistory(): void {
+  ++historyVersion;
+  legacyEvents.length = timeline.length = 0;
+  sequence = 0;
+  truncated = false;
+}
 function legacy(code: string): void { legacyEvents.push(code); if (legacyEvents.length > 12) legacyEvents.shift(); }
 export function classifyFeedbackRoute(raw: string): FeedbackRoute {
   try {
@@ -16,9 +24,11 @@ export function classifyFeedbackRoute(raw: string): FeedbackRoute {
     if (/^\/(?:home\/)?profile\/?$/.test(path)) return 'profile';
     if (/^\/(?:home(?:\/device)?|)\/?$/.test(path)) return 'home';
     if (/^\/settings\/?$/.test(path)) return 'settings';
-    if (/\/(?:timer|timers)(?:\/|$)/.test(path)) return 'timer';
     if (/^\/(?:device|device-manager)\/[^/]+\/settings\/?$/.test(path)) return 'device-settings';
     if (/^\/(?:device|device-manager)\/[^/]+\/?$/.test(path)) return 'device';
+    if (/^\/device\/[^/]+\/edit(?:\/|$)/.test(path)) return 'console';
+    if (/^\/tools\/(?:esp32|esp8266)-provision\/?$/.test(path)) return 'provisioning';
+    if (/\/(?:timer|timers)(?:\/|$)/.test(path)) return 'timer';
     if (/\/(?:login|register|password)(?:\/|$)/.test(path)) return 'login';
     if (/\/(?:guide|provision|provisioning)(?:\/|$)/.test(path)) return 'provisioning';
     if (/\/ai(?:\/|$)/.test(path)) return 'ai';
@@ -42,17 +52,29 @@ function boundedInt(value: unknown, max: number): number | null {
 }
 function safeErrorName(value: unknown): string | null {
   if (!value || typeof value !== 'object') return null;
-  try { const name = (value as { name?: unknown }).name; return typeof name === 'string' && ERROR_NAMES.includes(name) ? name : 'other'; }
-  catch { return 'other'; }
+  try {
+    // Standard Error names are inherited. Never invoke a thrown object's name getter.
+    let object: object | null = value;
+    for (let i = 0; object && i < 6; i++, object = Object.getPrototypeOf(object)) {
+      const field = Object.getOwnPropertyDescriptor(object, 'name');
+      if (field) return typeof field.value === 'string' && ERROR_NAMES.includes(field.value) ? field.value : 'other';
+    }
+  } catch { /* An inaccessible object carries no trusted error class. */ }
+  return 'other';
 }
 function runtime(code: 'APP_RUNTIME_ERROR' | 'APP_UNHANDLED_REJECTION', error: unknown, filename?: string, line?: unknown, column?: unknown): void {
   legacy(code);
   let asset: string | null = null;
   try {
-    const url = new URL(filename || '', typeof location === 'undefined' ? 'http://localhost' : location.href);
-    const localOrigin = typeof location === 'undefined' ? 'http://localhost' : location.origin;
-    const basename = url.pathname.split('/').pop() || '';
-    if (url.origin === localOrigin && /^(?:main|polyfills|runtime|chunk)(?:-[A-Za-z0-9]{6,16})?\.js$/.test(basename)) asset = basename;
+    if (filename) {
+      const local = new URL(typeof location === 'undefined' ? 'http://localhost/' : location.href);
+      const base = new URL(typeof document === 'undefined' ? '/' : document.baseURI, local);
+      const url = new URL(filename, base);
+      const basename = url.pathname.split('/').pop() || '';
+      // Nested URLs can end in a bundle-like filename containing private path data.
+      if (url.protocol === local.protocol && url.host === local.host && url.pathname === new URL(basename, base).pathname
+        && /^(?:main|polyfills|runtime|chunk)(?:-[A-Za-z0-9]{6,16})?\.js$/.test(basename)) asset = basename;
+    }
   } catch { /* Do not include arbitrary script URLs. */ }
   event('runtime', code, { errorName: safeErrorName(error), asset,
     line: boundedInt(line, 10000000), column: boundedInt(column, 1000000) });
@@ -74,20 +96,40 @@ export function recordFeedbackFailure(status: number): void {
   if (code) legacy(code);
 }
 export function recordFeedbackAction(code: string): void { if (CODES['feedback'].includes(code)) event('feedback', code); }
+function feedbackEndpoint(path: string): string {
+  // Classify route positions, never the identifier, request parameters or body.
+  const [, api, version, group, resource, operation] = path.split('/', 6);
+  if (api !== 'api' || (version !== 'v1' && version !== 'v2') || !group) return 'external';
+  switch (group) {
+    case 'auth': case 'users': return 'auth';
+    case 'user': return resource === 'device' ? 'devices' : 'auth';
+    case 'web': return ['register', 'password', 'sms'].includes(resource) ? 'auth' : 'other-api';
+    case 'feedback': return 'feedback';
+    case 'maps': case 'location': return 'maps';
+    case 'messages': case 'messages:mark-all-read': case 'notification-installations': return 'messages';
+    case 'automation': case 'automations': return 'automation';
+    case 'share': case 'sharing': case 'grants': case 'shares': case 'share-invitations':
+    case 'share-invitations:accept': case 'share-invitations:preview': case 'share-invitations:decline': return 'sharing';
+    case 'interface': case 'interfaces': return 'interface';
+    case 'console-links:resolve': case 'console-view-sessions': return 'console';
+    case 'devices:install-status': case 'devices:resolve-instance': case 'devices:enable-cloud':
+    case 'ble-enrollment': case 'access-registrations': case 'edge-gateway': return 'devices';
+    case 'devices':
+      switch (operation) {
+        case 'tasks': case 'tasks:execute': case 'tasks:snapshot':
+        case 'tasks:admin-ble-digest': case 'tasks:admin-ble-bootstrap-status': return 'tasks';
+        case 'console': case 'console-link': return 'console';
+        case 'shares': case 'share-invitations': return 'sharing';
+        case 'location': return 'maps';
+        default: return 'devices';
+      }
+    default: return 'other-api';
+  }
+}
 export function recordFeedbackHttpEvent(input: { url: string; method: string; status: number | null; durationMs: number; outcome: 'response' | 'error' | 'cancelled' }): void {
   try {
     const url = new URL(input.url, typeof location === 'undefined' ? 'http://localhost' : location.href);
-    let endpoint = 'external';
-    const match = /^\/api\/v[12]\/([^/]+)(?:\/|$)/.exec(url.pathname);
-    if (match) {
-      const group = match[1];
-      endpoint = group === 'auth' || group === 'users' ? 'auth' : group === 'feedback' ? 'feedback'
-        : group === 'maps' || group === 'location' ? 'maps' : group === 'messages' ? 'messages'
-        : group === 'automation' ? 'automation' : /^(?:share|sharing|grants)$/.test(group) ? 'sharing'
-        : /^(?:interface|interfaces)$/.test(group) ? 'interface' : group === 'devices'
-          ? /\/tasks(?:\/|$)/.test(url.pathname) ? 'tasks' : /\/console(?:\/|$)/.test(url.pathname) ? 'console' : 'devices'
-        : 'other-api';
-    }
+    const endpoint = feedbackEndpoint(url.pathname);
     event('http', input.outcome === 'response' ? 'HTTP_RESPONSE' : input.outcome === 'error' ? 'HTTP_ERROR' : 'HTTP_CANCELLED', {
       endpoint, method: METHODS.includes(input.method) ? input.method : 'OTHER',
       status: Number.isInteger(input.status) && input.status >= 0 && input.status <= 599 ? input.status : null,
@@ -111,8 +153,10 @@ function environment(info: { version?: string; build?: string } | null) {
 }
 export async function collectFeedbackDiagnosticSnapshot(): Promise<FeedbackDiagnosticSnapshot | null> {
   try {
+    const version = historyVersion;
     let info = null;
     try { info = await metadata(); } catch { /* Missing metadata does not prevent a safe snapshot. */ }
+    if (version !== historyVersion) return null;
     const env = environment(info);
     const ua = typeof navigator === 'undefined' ? '' : navigator.userAgent;
     const chrome = /(?:Chrome|CriOS)\/(\d{1,3})\./.exec(ua);
@@ -137,7 +181,9 @@ export async function collectFeedbackDiagnosticSnapshot(): Promise<FeedbackDiagn
 }
 export async function collectFeedbackDiagnostics(): Promise<string> {
   try {
+    const version = historyVersion;
     const env = environment(await metadata());
+    if (version !== historyVersion) return '';
     return '\n\n[App diagnostics v1]\n' + JSON.stringify({ appVersion: env.appVersion, native: env.native,
       os: env.os, osVersion: env.osVersion, recentErrors: legacyEvents.slice() });
   } catch { return ''; }

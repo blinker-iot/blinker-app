@@ -1,6 +1,9 @@
 // Actual WiFiProvPlugin ABI at 38fc193; no inferred subphase.
 const PHASES = ['connect'] as const;
 const CODES = ['WIFIPROV_CONNECT_FAILED', 'WIFIPROV_CONNECT_TIMEOUT', 'WIFIPROV_CONNECT_LOST', 'WIFIPROV_PERMISSION_REQUIRED', 'WIFIPROV_SERVICE_REQUIRED', 'WIFIPROV_OPERATION_CANCELLED'] as const;
+export function isNativeConnectFailure(value: unknown): value is typeof CODES[number] {
+  return CODES.some(code => code === value);
+}
 export interface NativePhaseObservation {
   readonly attemptId: number;
   readonly phase: typeof PHASES[number];
@@ -42,7 +45,7 @@ export class NativePhaseAdapter {
       const elapsed = fields['elapsedMs'].value, code = fields['code']?.value;
       if (id !== b.operationId || !PHASES.includes(phase) || !['started', 'success', 'failure'].includes(outcome)
         || !(elapsed === null || (typeof elapsed === 'number' && Number.isFinite(elapsed) && elapsed >= 0 && elapsed <= 180000))
-        || (Object.hasOwn(fields, 'code') && !CODES.includes(code))) return false;
+        || (Object.hasOwn(fields, 'code') && !isNativeConnectFailure(code))) return false;
       this.rows = [...this.rows.slice(-63), { attemptId: b.attemptId, phase, outcome,
         nativeElapsedMs: elapsed, ...(code !== undefined ? { code } : {}) }];
       if (outcome !== 'started') this.retire();
