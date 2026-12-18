@@ -93,6 +93,12 @@ fieldset:focus-within {
       background-color: var(--range-color) !important;
     }
     &:not(.full) .slider .bar { background: #d8d8d8 !important; height: 8px; }
+    // The legacy component can measure a zero-width bar on first render.
+    // Match the fill after resize, with a 20px knob and 12px side padding.
+    &:not(.full) .slider .knob {
+      left: calc(2px + (100% - 24px) * var(--range-fraction)) !important;
+      transition: none !important;
+    }
     &.full {
       container-type: inline-size;
       .textbox { box-sizing: border-box; color: #333; padding: 0 15px; }

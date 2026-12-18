@@ -71,6 +71,10 @@ const header = detail.slice(detail.indexOf('<ion-back-button originalBack'), det
 assert.ok(header.includes('获取此设备授权码'));
 const fixture = `
 import '@angular/compiler';
+import { HttpClient } from '@angular/common/http';
+import { of } from 'rxjs';
+import { bindAuthSessionScope, captureAuthSessionScope } from './src/app/core/services/auth-session-scope';
+import { InterfaceGenerationService } from './src/app/sections/device/device-uic/interface-generation.service';
 import { Component, ChangeDetectorRef, Renderer2, inject, signal, NO_ERRORS_SCHEMA } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Subject } from 'rxjs';
@@ -99,6 +103,12 @@ const data = { auth: { uuid: 'fixture-owner', accessToken: 'fixture' }, sessionE
 const attempts = [];
 const fixture = window.layoutFixture = {
   record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts, full: signal(false),
+  create: signal(false),
+  signedIn() {
+    data.isAuthCommitted = true;
+    data.user = { id: data.auth.uuid, subscriptionPlan: { status: 'active', name: 'pro' } };
+    bindAuthSessionScope(data.auth, captureAuthSessionScope(), () => true);
+  },
   changeOwner(uuid) {
     data.auth = { uuid, accessToken: 'fixture' };
     data.sessionEpoch++;
@@ -110,6 +120,7 @@ const fixture = window.layoutFixture = {
   schemas: [NO_ERRORS_SCHEMA],
   styles: [${JSON.stringify(css(migration + '.scss'))}],
   template: '@let record = model.record(); <app-imported-layout [record]="record" [devicePage]="model.full()" [endpoints]="model.endpoints()" '
+    + '[allowBlank]="model.create()" [generationActive]="model.create()" generationScope="fixture-accepted" '
     + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\\'control\\')">'
     + ${JSON.stringify(header)} + '</app-imported-layout>',
 })
@@ -119,6 +130,10 @@ class Fixture {
   getAuthorizationCode() { attempts.push('unexpected navigation'); }
 }
 bootstrapApplication(Fixture, { providers: [
+  { provide: InterfaceGenerationService, useValue: { generate: () => attempts.push('unexpected model request') } },
+  { provide: HttpClient, useValue: { get: () => of({ status: 200, data: {
+    available_micros: 5000000, balance_micros: 5000000, reserved_micros: 0,
+  } }) } },
   { provide: DataService, useValue: data },
   { provide: LayouterService, useValue: { send: () => attempts.push('legacy command') } },
   { provide: NativeService, useValue: { vibrate: () => attempts.push('native action') } },
@@ -442,7 +457,66 @@ try {
   await openEditor();
   await layout.locator('.cancel-layout').click();
   await quiet();
-  console.log('PASS: imported layout, pointer drag, local editing, account isolation and safe bindings');
+  // An explicitly linked device with no imported layout may draft from its
+  // visible manifest. The page must not pay for AI, command or persist on entry.
+  await mount(true);
+  const before = await snapshot();
+  await page.evaluate(() => {
+    const m = window.layoutFixture;
+    m.signedIn();
+    m.full.set(true);
+    m.create.set(true);
+    m.record.set({ ...window.initialRecord, logicalDeviceId: 'example',
+      snapshot: { displayName: '室内环境', layout: { format: 'none' } } });
+    const prop = { role: 'property', readable: true, writable: true, manifestKind: 0, notifies: true };
+    m.endpoints.set([
+      { ...prop, id: 1, key: 'power', valueType: 'boolean', manifestType: 0, value: true },
+      { ...prop, id: 2, key: 'refresh', role: 'action', manifestKind: 1, valueType: 'null', manifestType: 9, readable: false },
+      { ...prop, id: 3, key: 'temperature', valueType: 'number', manifestType: 3, unit: '°C', writable: false, value: 23.5 },
+      { ...prop, id: 4, key: 'level', valueType: 'number', manifestType: 3, minimum: 0, maximum: 100, step: 1, value: 42 },
+      { ...prop, id: 5, key: 'statusText', valueType: 'text', manifestType: 5, value: '自动模式' },
+      { ...prop, id: 6, key: 'note', valueType: 'text', manifestType: 5, readable: false },
+    ]);
+  });
+  const studio = layout.locator('app-original-ai-studio');
+  await layout.locator('.generate-layout').click();
+  await studio.locator('widget-number .value').waitFor();
+  for (const width of [320, 360, 412]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.evaluate(() => document.fonts.ready);
+    const info = await studio.evaluate(el => {
+      const tiles = [...el.querySelectorAll('app-original-tile')];
+      const nodes = [...tiles, ...el.querySelectorAll('.actions button, .ai, textarea')];
+      const knob = el.querySelector('.slider .knob').getBoundingClientRect();
+      const fill = el.querySelector('.slider .activebar').getBoundingClientRect();
+      const title = document.querySelector('.original-title strong').getBoundingClientRect();
+      const link = document.querySelector('.original-state .header-action').getBoundingClientRect();
+      return { count: tiles.length, disabled: el.querySelectorAll('fieldset:disabled').length,
+        knobOffset: Math.abs(knob.x + knob.width / 2 - fill.right), headerGap: link.top - title.bottom,
+        fits: nodes.every(node => {
+          const r = node.getBoundingClientRect();
+          return r.left >= 0 && r.right <= innerWidth + 1 && r.height >= 24 && r.width >= 44;
+        }), text: el.innerText };
+    });
+    assert.equal(info.count, 6);
+    assert.equal(info.disabled, 6);
+    assert.ok(info.fits, 'original generation fits ' + width);
+    assert.ok(info.knobOffset <= 1, 'range thumb tracks fill at ' + width + ': ' + info.knobOffset);
+    assert.ok(info.headerGap >= 0, 'device link below title at ' + width);
+    assert.match(info.text, /23\.5/);
+    assert.match(info.text, /自动模式/);
+    if (width === 360) {
+      await page.setViewportSize({ width, height: 940 });
+      await capture('capabilities');
+    }
+  }
+  await studio.locator('.primary').click();
+  await tile('power').waitFor();
+  assert.deepEqual(await snapshot(), before);
+  await layout.locator('.cancel-layout').click();
+  assert.deepEqual(await snapshot(), before);
+  await quiet();
+  console.log('PASS: imported layout, pointer drag, local editing, account isolation, safe bindings and capability preview');
 } finally {
   await browser.close();
 }

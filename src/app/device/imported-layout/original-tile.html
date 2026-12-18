@@ -29,7 +29,7 @@
       }
       @case ('ran') {
         <widget-range class="visual" inert aria-hidden="true" [widget]="display" [device]="displayDevice" [isDemo]="true"
-          [style.--range-percent]="rangePercent + '%'" [style.--range-color]="display.clr" />
+          [style.--range-percent]="rangePercent + '%'" [style.--range-fraction]="rangePercent / 100" [style.--range-color]="display.clr" />
         <div class="slider-controls">
           @if (display.lstyle === 3) {
             <button type="button" aria-label="减小数值" [disabled]="!enabled" (click)="adjust(-1)"></button>
