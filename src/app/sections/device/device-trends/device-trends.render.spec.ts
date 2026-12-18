@@ -3,6 +3,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceTrendsPage } from './device-trends.page';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -46,6 +47,40 @@ async function editRecordingDraft(f: Awaited<ReturnType<typeof render>>): Promis
 }
 describe('Online trends production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it.each(['history', 'policy', 'save'] as const)('removes the selected field and local window after %s access loss', async source => {
+    const f = await render();
+    f.page.changeRange(3600000); await f.fixture.whenStable();
+    f.page.changeKey('reading'); await f.fixture.whenStable();
+    f.page.editEnd('2023-09-17T00:00'); await f.fixture.whenStable();
+    const field = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    const end = f.element.querySelector<HTMLInputElement>('.window-end')!;
+    expect(field.value).toBe('reading');
+    expect(end.value).toContain('2023-09-17');
+    const denied = new GatewayHttpError({ httpStatus: source === 'history' ? 404 : 403,
+      code: 'ACCESS_CHANGED', message: 'denied' });
+    if (source === 'save') {
+      f.history.save.mockRejectedValueOnce(denied);
+      await f.page.save();
+    } else {
+      if (source === 'history') f.history.read.mockRejectedValueOnce(denied);
+      else f.history.detail.mockRejectedValueOnce(denied);
+      await f.page.refresh();
+    }
+    await f.fixture.whenStable();
+    expect(f.page.state().error).toContain('权限');
+    expect(field.options).toHaveLength(1);
+    expect(field.value).toBe('');
+    expect(end.value).toBe('');
+    expect(f.page.state()).toMatchObject({ rangeMs: 86400000, from: 0, to: 0, nextCursor: null });
+    expect(f.page.canSave).toBe(false);
+    await f.page.refresh();
+    const query = f.history.read.mock.calls.at(-1)![1];
+    expect(query.key).toBeUndefined();
+    expect(query.before).toBeUndefined();
+    expect(query.to - query.from).toBe(86400000);
+    expect(f.history.save).toHaveBeenCalledTimes(source === 'save' ? 1 : 0);
+  });
+
   it('lets the owner replace four obsolete fields in a disabled policy after reviewing them', async () => {
     const f = await render({ empty: true });
     const keys = ['old_a', 'old_b', 'old_c', 'old_d'];

@@ -17,6 +17,7 @@ import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 86400000;
+const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
 const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = {
   disabled: '记录未启用', waiting: '设置已保存，等待在线样本', active: '已收到归档样本',
   capacity: '暂未记录：资源或报文容量受限', cadence: '暂未记录：当前采样频率不兼容',
@@ -32,7 +33,7 @@ export class DeviceTrendsPage implements OnDestroy {
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, detail: null as PeriodicHistoryDetail | null,
-    rows: [] as PeriodicHistoryItem[], rangeMs: DAY, key: '', from: 0, to: 0, endInput: '', nextCursor: null as string | null,
+    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null,
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
@@ -114,8 +115,6 @@ export class DeviceTrendsPage implements OnDestroy {
   localText(at: number): string { return historyLocalText(at); }
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
-    this.appliedEndInput = '';
-    this.state.update(s => ({ ...s, rangeMs: DAY, from: 0, to: 0, endInput: '' }));
     const controller = this.bootstrap = new AbortController();
     void this.openWhenReady(controller);
   }
@@ -143,9 +142,11 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   private clear(preserveFilter = false): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
-    if (!preserveFilter) this.readFailed = false;
-    this.state.update(s => ({ ...s, busy: false, ready: false, detail: null, rows: [], nextCursor: null,
-      draftKeys: [], draftEnabled: false, key: preserveFilter ? s.key : '', writeBlocked: this.needsConfirmation,
+    // Only a pause within the same access context may retain a field or a local time draft.
+    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
+    this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
+      busy: false, ready: false, detail: null, rows: [], nextCursor: null,
+      draftKeys: [], draftEnabled: false, writeBlocked: this.needsConfirmation,
       error: preserveFilter && this.readFailed ? s.error : '', notice: '' }));
   }
   selectField(key: string, selected: boolean): void {
@@ -259,9 +260,10 @@ export class DeviceTrendsPage implements OnDestroy {
       // No list refresh on save: the accepted result is immediately visible,
       // while the runtime phase and sample history remain separate facts.
     } catch (error) {
+      if (!this.current(request)) return;
       const denied = error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
-      if (this.current(request)) this.state.update(s => ({ ...s, writeBlocked: true,
-        ...(denied ? { detail: null, rows: [], ready: false, nextCursor: null, draftKeys: [], draftEnabled: false } : {}),
+      if (denied) this.clear();
+      this.state.update(s => ({ ...s, writeBlocked: true,
         error: error instanceof GatewayHttpError && error.httpStatus === 409
           ? '设置版本或设备能力已变化，请只读刷新后核对；旧版本禁止再次保存。'
           : denied ? '设备不存在或设置权限已变化，请只读刷新后核对；不会自动重发。'
@@ -301,9 +303,10 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   private fail(request: { id: string; generation: number; controller: AbortController }, error: unknown): void {
     if (!this.current(request)) return;
-    this.readFailed = true;
     const denied = error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, ...(denied ? { detail: null, draftKeys: [], draftEnabled: false } : {}),
+    if (denied) this.clear();
+    this.readFailed = true;
+    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null,
       error: denied ? '设备不存在或访问权限已变化，请返回设备列表。' : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));
   }
   private accountCurrent(): boolean {

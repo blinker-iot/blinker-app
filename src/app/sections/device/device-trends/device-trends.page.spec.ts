@@ -273,6 +273,35 @@ describe('Online trends page lifecycle and save confirmation', () => {
     await f.instance.refresh(); expect(f.instance.state().detail).toBeNull(); expect(f.instance.state().rows).toEqual([]);
     expect(f.instance.canConfigure).toBe(false); expect(f.instance.state().error).toContain('权限'); f.instance.ngOnDestroy();
   });
+  it.each(['account', 'retired', 'page-denied'] as const)('clears the applied range and pending end on %s', async reason => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const f = await opened();
+    try {
+      f.instance.changeRange(3600000); await settled(f.instance);
+      f.instance.shiftWindow(-1); await settled(f.instance);
+      f.history.read.mockImplementationOnce(async (_id, q) => page(q, [row(q)], 'YWJj'));
+      f.instance.changeKey('reading'); await settled(f.instance);
+      f.instance.editEnd('2023-09-17T00:00');
+      expect(f.instance.state()).toMatchObject({ key: 'reading', to: now - 3600000, nextCursor: 'YWJj' });
+      if (reason === 'account') {
+        f.data.sessionEpoch++; f.data.authDataChanged.next();
+      } else if (reason === 'retired') {
+        f.device.config.disabled = true; f.data.deviceDataLoader.next(true);
+      } else {
+        f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: 'denied' }));
+        await f.instance.loadMore();
+      }
+      expect(f.instance.state()).toMatchObject({ key: '', from: 0, to: 0, endInput: '', rangeMs: 86400000,
+        ready: false, rows: [], nextCursor: null, detail: null });
+      expect(f.instance.keyOptions).toEqual([]);
+      expect(f.instance.canLoadMore).toBe(false);
+      expect(f.instance.windowPending).toBe(false);
+      const calls = f.history.read.mock.calls.length;
+      f.visibility.active.next(false); f.visibility.active.next(true); await settled(f.instance);
+      expect(f.history.read).toHaveBeenCalledTimes(calls);
+      expect(f.history.save).not.toHaveBeenCalled();
+    } finally { f.instance.ngOnDestroy(); }
+  });
 });
 
 describe('Online trends manual read recovery', () => {
