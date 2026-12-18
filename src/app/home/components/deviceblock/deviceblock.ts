@@ -115,7 +115,7 @@ export class Deviceblock implements AfterViewInit {
 
     const subscription = this.deviceUi.watchState(id).subscribe(snapshot => {
       const interaction = this.rangeInteraction;
-      if (interaction && (!snapshot.manifestAccepted || !snapshot.stateFresh
+      if (interaction && (snapshot.accessInvalidated || !snapshot.manifestAccepted || !snapshot.stateFresh
         || snapshot.manifestFingerprint !== interaction.fingerprint || snapshot.stateRevision !== interaction.revision
         || !homeCardBindingField(snapshot, interaction.binding))) this.cancelRange();
       if (this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint
@@ -219,6 +219,10 @@ export class Deviceblock implements AfterViewInit {
     if (!hasMore && visible.length === 1 && field.mode === 'read' && !field.unavailable) return field;
   }
 
+  // Access ends the current State subscription. Its independent connectivity
+  // stream can still announce a nearby radio or a connected route.
+  get accessInvalidated(): boolean { return this.snapshot?.accessInvalidated === true; }
+
   get canControl(): boolean {
     const routeReady = this.connectivity.activeTransport === 'lan'
       || (this.connectivity.activeTransport === 'ble'
@@ -231,6 +235,7 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get status(): DeviceCardStatus {
+    if (this.accessInvalidated) return 'unknown';
     if (this.connectivity.activeTransport === 'lan') return this.canControl ? 'ready' : 'reachable';
     if (this.blePrimary) {
       if (this.connectivity.bleAdapterEnabled === false) return 'offline';
@@ -246,19 +251,21 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get transportIcon(): string {
+    if (this.accessInvalidated) return 'fa-light fa-lock';
     if (this.connectivity.activeTransport === 'lan') return 'fa-light fa-network-wired';
     return this.blePrimary ? 'fa-brands fa-bluetooth-b' : 'fa-light fa-wifi';
   }
 
   get showBleNearby(): boolean {
     const config = this.current?.config;
-    return !!config && !config.disabled && !config.isPreview && this.appActive && !this.blePrimary
+    return !this.accessInvalidated && !!config && !config.disabled && !config.isPreview && this.appActive && !this.blePrimary
       && this.connectivity.bleAdapterEnabled !== false
       && (this.connectivity.bleNearbyOnly === true
         || (this.connectivity.bleAccess === true && this.connectivity.bleNearby === true));
   }
 
   get statusText(): string {
+    if (this.accessInvalidated) return '暂时无法访问';
     if (this.connectivity.activeTransport === 'lan') return this.canControl ? '局域网已同步' : '局域网已连接';
     if (this.status === 'ready') return this.blePrimary
       ? '蓝牙已连接'
@@ -281,14 +288,15 @@ export class Deviceblock implements AfterViewInit {
     return '状态未知';
   }
 
-  get metrics() { return deviceCardMetrics(this.current, this.snapshot, this.bindings); }
+  get metrics() { return this.accessInvalidated ? [] : deviceCardMetrics(this.current, this.snapshot, this.bindings); }
 
   get columns(): number { return deviceCardColumns(this.measuredWidth, this.wide, this.tileMinimum); }
   get rangeFits(): boolean { return deviceCardRangeFits(this.measuredWidth, this.columns); }
 
   private get row() {
     const configured = this.bindings ?? this.current?.config.card?.metrics;
-    return homeCardRow(this.metrics, this.columns, this.rangeFits, Array.isArray(configured) && configured.length > 4);
+    return homeCardRow(this.metrics, this.columns, this.rangeFits,
+      !this.accessInvalidated && Array.isArray(configured) && configured.length > 4);
   }
   get hasMore(): boolean { return this.row.hasMore; }
 
@@ -322,7 +330,7 @@ export class Deviceblock implements AfterViewInit {
   }
 
   configureMetric(event: Event, key?: string): void {
-    if (!this.editing) return;
+    if (!this.editing || this.accessInvalidated) return;
     event.preventDefault();
     event.stopPropagation();
     this.configure.emit(key);
@@ -346,7 +354,8 @@ export class Deviceblock implements AfterViewInit {
   }
   canInteract(metric: DeviceCardMetric): boolean {
     const status = this.controlStates[metric.key];
-    return metric.mode !== 'read' && !this.editing && this.controlsEnabled && this.appActive && !metric.unavailable && !!metric.field
+    return !this.accessInvalidated && metric.mode !== 'read' && !this.editing && this.controlsEnabled && this.appActive
+      && !metric.unavailable && !!metric.field
       && canWriteDeviceEndpoint(this.current, metric.field) && !status?.busy && !status?.blocked;
   }
 

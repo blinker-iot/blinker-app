@@ -381,6 +381,45 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelector('.device-nearby')).toBeNull();
   });
 
+  it.each([false, true])('lets an invalidated grant override late radio and route evidence (linked=%s)', linked => {
+    const fresh = state.value;
+    if (linked) fixture.componentRef.setInput('linkedArtwork', { name: '旧卡', image: 'img/legacy-import/devices/1.png' });
+    fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);
+    const current = fixture.componentInstance.device;
+    connectivity.next({ ...connectivity.value, bleNearbyOnly: true });
+    for (const cloudReachable of [null, false]) {
+      current.data.cloudReachable = cloudReachable;
+      current.subject.next({ cloudReachable });
+      fixture.detectChanges();
+      expect(card().querySelector('.device-nearby')).not.toBeNull();
+      expect(card().querySelector('.device-metric strong')?.textContent).toBe('0');
+      expect(card().textContent).toContain('缓存');
+    }
+    const art = card().querySelector('img.device-art');
+    if (linked) expect(art).not.toBeNull();
+    // Even an invalidation carrying the preceding payload cannot expose its reading.
+    state.next({ ...fresh, accessInvalidated: true }); state.complete();
+    for (const activeTransport of ['cloud', 'ble', 'lan'] as const) {
+      connectivity.next({ ...connectivity.value, activeTransport, bleState: 'ready', bleNearby: true });
+      fixture.detectChanges();
+      expect(card().matches('.status-ready,.status-reachable,.status-offline')).toBe(false);
+      expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('暂时无法访问');
+      expect(card().querySelector('.device-status .fa-lock')).not.toBeNull();
+      expect(card().querySelector('.device-nearby,.device-metric,.device-extension')).toBeNull();
+      expect(card().textContent).not.toContain('缓存');
+      expect(card().textContent).toContain('客厅设备');
+      expect(card().textContent?.split('暂时无法访问')).toHaveLength(2);
+      if (linked) expect(card().querySelector('img.device-art')).toBe(art);
+    }
+    // Re-granting the same ID supplies a new row with its own subscriptions.
+    port.watchState.mockReturnValue(new BehaviorSubject({ ...fresh, endpoints: [{ ...fresh.endpoints[0], value: 23 }] }));
+    port.watchConnectivity.mockReturnValue(new BehaviorSubject({ ...connectivity.value, activeTransport: 'cloud' }));
+    fixture.componentRef.setInput('device', source()); fixture.detectChanges();
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('云端已同步');
+    expect(card().querySelector('.device-nearby')).not.toBeNull();
+    expect(card().querySelector('.device-metric strong')?.textContent).toBe('23');
+  });
+
   it('marks old readings as cached without removing their positions', () => {
     state.next({ ...state.value, stateFresh: false }); fixture.detectChanges();
     expect(card().querySelector('.device-data-hint')?.textContent).toBe('缓存');
@@ -533,6 +572,23 @@ describe('device card production template (state/connectivity/image doubles)', (
     element.value = String(value); element.dispatchEvent(new Event('input', { bubbles: true }));
     return element;
   }
+
+  it('cancels a gesture and rejects old controls before an invalidated card repaints', () => {
+    controlFixture();
+    const emitted = vi.fn(), interaction = vi.fn();
+    fixture.componentInstance.control.subscribe(emitted);
+    fixture.componentInstance.interactionChange.subscribe(interaction);
+    const slider = card().querySelector('input[type=range]') as HTMLInputElement;
+    const toggle = card().querySelector('button.device-control') as HTMLButtonElement;
+    pointer(slider, 'pointerdown'); input(35);
+    state.next({ ...state.value, accessInvalidated: true });
+    toggle.click(); pointer(slider, 'pointerup');
+    expect(emitted).not.toHaveBeenCalled();
+    expect(interaction.mock.calls).toEqual([[true], [false]]);
+    fixture.componentRef.setInput('editing', true); fixture.detectChanges();
+    expect(card().querySelector('.device-metric,input,button')).toBeNull();
+    expect(card().querySelector('.device-empty-status')?.textContent).toBe('暂时无法访问');
+  });
 
   it('keeps one reconnect hint beside a narrow More-only row and clears it on a local route', () => {
     controlFixture();

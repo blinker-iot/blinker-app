@@ -62,7 +62,13 @@
   </div>
   }
 
-  @if (!compact && readings.length) {
+  @if (accessInvalidated) {
+    @if (!linkedArtwork) {
+      <footer class="device-metrics">
+        <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
+      </footer>
+    }
+  } @else if (!compact && readings.length) {
     <aside class="device-extension" [class.stale]="stale"
       [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
       @if (!linkedArtwork) { <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span> }
