@@ -7,17 +7,35 @@ type StartupPort = Pick<AppUpdaterPort, 'current'> & {
 };
 
 export function renderedRoute(doc: Document): Element | undefined {
-  if (doc.visibilityState !== 'visible') return;
+  const view = doc.defaultView;
+  if (!view || doc.visibilityState !== 'visible') return;
   const pages = doc.querySelectorAll('ion-app > ion-router-outlet .ion-page');
+  let visible: Element | undefined;
   for (const page of Array.from(pages)) {
-    if (page.closest('.ion-page-hidden,.ion-page-invisible,[hidden],[inert],[aria-hidden="true"]')) continue;
-    const target = page.querySelector('ion-content,main,form');
-    if (!target || !target.childElementCount || !target.getClientRects().length) continue;
-    const rect = target.getBoundingClientRect();
-    const style = doc.defaultView?.getComputedStyle(target);
-    if (rect.width > 0 && rect.height > 0 && style?.visibility === 'visible' && Number(style.opacity) > 0) return page;
+    // The home tabs share a persistent outer page. Its first descendant can
+    // belong to an invisible or departing tab that still has layout boxes.
+    for (const target of Array.from(page.querySelectorAll('ion-content,main,form'))) {
+      if (target.closest('.ion-page') !== page || !target.childElementCount ||
+          target.closest('.ion-page-hidden,.ion-page-invisible,[hidden],[inert],[aria-hidden="true"]') ||
+          !target.getClientRects().length) continue;
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || rect.right <= 0 || rect.bottom <= 0 ||
+          rect.left >= view.innerWidth || rect.top >= view.innerHeight) continue;
+      // Opacity is not inherited. A fully transparent parent hides the
+      // content even when getComputedStyle(target).opacity is still "1".
+      let element: Element | null = target;
+      while (element) {
+        const style = view.getComputedStyle(element);
+        if (style.visibility !== 'visible' || Number(style.opacity) === 0 || style.display === 'none') break;
+        element = element.parentElement;
+      }
+      if (element) continue;
+      if (visible) return; // The two participants in a route transition are still on screen.
+      visible = page;
+      break;
+    }
   }
-  return;
+  return visible;
 }
 
 function paintedPage(): Promise<Element | undefined> {
@@ -76,13 +94,20 @@ export async function acknowledgeRenderedApp(native: StartupPort,
     if (retired || !same(start, start)) return false;
     // A background transition during the bridge read invalidates the paint,
     // not the bundle. Resample before sending the single ready acknowledgement.
+    let redirected = false;
     for (;;) {
       const page = await paint();
       if (!page || retired) return false;
       const paintedVisit = visit;
       if (!same(start, (await native.current()).bundle) || retired) return false;
       if (paintedVisit !== visit) continue;
-      if (page !== currentPage()) return false;
+      if (page !== currentPage()) {
+        // A startup redirect (e.g. to login) can finish during current().
+        // Allow one fresh two-frame sample, never a second native ACK.
+        if (redirected) return false;
+        redirected = true;
+        continue;
+      }
       break;
     }
     const receipt = await native.notifyAppReady();

@@ -24,5 +24,7 @@ export function appOtaProfile(env = {}) {
   if (key.asymmetricKeyType !== 'rsa' || key.asymmetricKeyDetails.modulusLength < 2048) {
     throw Error('OTA verification needs RSA-2048 or stronger');
   }
-  return { ...base, autoUpdate: 'atBackground', updateUrl: endpoint.href, publicKey: pem };
+  // Capgo checks the offered version against installed error bundles. Keep
+  // a failed launch on disk so rollback cannot immediately reinstall it.
+  return { ...base, autoUpdate: 'atBackground', autoDeleteFailed: false, updateUrl: endpoint.href, publicKey: pem };
 }

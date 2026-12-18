@@ -30,12 +30,24 @@ test('production and company beta both require the explicit OTA pair at native c
     const disabled = resolve(profile({}));
     assert.equal(disabled.appId, appId);
     assert.deepEqual(disabled.plugins.CapacitorUpdater, appOtaProfile({}));
+    assert.equal(disabled.plugins.CapacitorUpdater.autoUpdate, false);
+    assert.equal(Object.hasOwn(disabled.plugins.CapacitorUpdater, 'autoDeleteFailed'), false);
     assert.throws(() => resolve(profile({ BLINKER_OTA_UPDATE_URL: feed })));
     assert.throws(() => resolve(profile({ BLINKER_OTA_PUBLIC_KEY: publicKey })));
     const enabled = resolve(profile(pair));
     assert.equal(enabled.appId, appId);
     assert.deepEqual(enabled.plugins.CapacitorUpdater, appOtaProfile(pair));
+    assert.equal(enabled.plugins.CapacitorUpdater.autoDeleteFailed, false);
   }
+});
+
+test('the signed channel retains failed versions without disabling future background checks', () => {
+  const cfg = settings(feed, publicKey);
+  assert.deepEqual(cfg, {
+    ...appOtaProfile(), autoUpdate: 'atBackground', autoDeleteFailed: false,
+    updateUrl: feed, publicKey: publicKey.trim(),
+  });
+  assert.equal(Object.hasOwn(cfg, 'autoDeletePrevious'), false);
 });
 
 test('no default feed, background network, analytics or URL mutation', () => {

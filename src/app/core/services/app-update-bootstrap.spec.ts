@@ -10,6 +10,10 @@ describe('Native startup acknowledgement', () => {
       .mockResolvedValue({ bundle: confirmed }),
     notifyAppReady: vi.fn().mockResolvedValue({ bundle: confirmed }),
   });
+  function visibleBox(element: Element, left = 0) {
+    vi.spyOn(element, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
+    return vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(new DOMRect(left, 0, 320, 580));
+  }
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -26,8 +30,7 @@ describe('Native startup acknowledgement', () => {
     document.body.append(outlet);
     try {
       const main = outlet.querySelector('main')!;
-      vi.spyOn(main, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
-      vi.spyOn(main, 'getBoundingClientRect').mockReturnValue({ width: 320, height: 580 } as DOMRect);
+      visibleBox(main);
       const ready = acknowledgeRenderedApp(native);
       await vi.advanceTimersByTimeAsync(40000);
       expect(native.notifyAppReady).not.toHaveBeenCalled();
@@ -60,6 +63,44 @@ describe('Native startup acknowledgement', () => {
     document.dispatchEvent(new Event('visibilitychange'));
     expect(vi.getTimerCount()).toBe(0);
     expect(native.notifyAppReady).not.toHaveBeenCalled();
+  });
+
+  it('requires two frames of the same visible tab, not the enclosing home route', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    const outlet = document.createElement('ion-app');
+    outlet.innerHTML = `<ion-router-outlet><app-home class="ion-page"><ion-tabs><ion-router-outlet>
+      <app-device class="ion-page ion-page-invisible"><ion-content><div></div></ion-content></app-device>
+      <app-profile class="ion-page ion-page-hidden"><main><p></p></main></app-profile>
+      </ion-router-outlet></ion-tabs></app-home></ion-router-outlet>`;
+    document.body.append(outlet);
+    try {
+      const first = outlet.querySelector<HTMLElement>('app-device')!;
+      const second = outlet.querySelector<HTMLElement>('app-profile')!;
+      const box = visibleBox(first.querySelector('ion-content')!);
+      visibleBox(second.querySelector('main')!);
+      const ready = acknowledgeRenderedApp(native);
+      await vi.advanceTimersByTimeAsync(48);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      first.classList.remove('ion-page-invisible');
+      first.style.opacity = '0';
+      expect(renderedRoute(document)).toBeUndefined();
+      first.style.opacity = '1';
+      box.mockReturnValue(new DOMRect(window.innerWidth, 0, 320, 580));
+      expect(renderedRoute(document)).toBeUndefined();
+      box.mockReturnValue(new DOMRect(0, 0, 320, 580));
+      expect(renderedRoute(document)).toBe(first);
+      await vi.advanceTimersByTimeAsync(16);
+      second.classList.remove('ion-page-hidden');
+      expect(renderedRoute(document)).toBeUndefined();
+      first.classList.add('ion-page-hidden');
+      expect(renderedRoute(document)).toBe(second);
+      await vi.advanceTimersByTimeAsync(16);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(32);
+      expect(await ready).toBe(true);
+      expect(native.notifyAppReady).toHaveBeenCalledOnce();
+    } finally { outlet.remove(); }
   });
 
   it('retires a hidden page on navigation without acknowledging a later foreground document', async () => {
@@ -121,8 +162,7 @@ describe('Native startup acknowledgement', () => {
       expect(renderedRoute(document)).toBeUndefined();
       main.parentElement!.classList.remove('ion-page-hidden');
       expect(renderedRoute(document)).toBeUndefined();
-      vi.spyOn(main, 'getClientRects').mockReturnValue([{}] as unknown as DOMRectList);
-      vi.spyOn(main, 'getBoundingClientRect').mockReturnValue({ width: 320, height: 580 } as DOMRect);
+      visibleBox(main);
       expect(renderedRoute(document)).toBe(main.parentElement);
     } finally { outlet.remove(); }
   });
@@ -136,6 +176,21 @@ describe('Native startup acknowledgement', () => {
     const hidden = fixture();
     expect(await acknowledgeRenderedApp(hidden, page, () => undefined)).toBe(false);
     expect(hidden.notifyAppReady).not.toHaveBeenCalled();
+  });
+
+  it('resamples one completed startup redirect under the same bundle and refuses continued churn', async () => {
+    const login = document.createElement('app-login');
+    const native = fixture();
+    const paint = vi.fn(page).mockResolvedValueOnce(route).mockResolvedValueOnce(login);
+    expect(await acknowledgeRenderedApp(native, paint, () => login)).toBe(true);
+    expect(paint).toHaveBeenCalledTimes(2);
+    expect(native.current).toHaveBeenCalledTimes(4);
+    expect(native.notifyAppReady).toHaveBeenCalledOnce();
+
+    const unstable = fixture(), stale = vi.fn(page);
+    expect(await acknowledgeRenderedApp(unstable, stale, () => login)).toBe(false);
+    expect(stale).toHaveBeenCalledTimes(2);
+    expect(unstable.notifyAppReady).not.toHaveBeenCalled();
   });
 
   it('leaves rollback decisions to native on missing, failing or inconsistent receipts', async () => {
