@@ -143,6 +143,9 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 export class DeviceTaskClient {
   private readonly active = new Set<string>();
   private readonly storagePending = new Set<string>();
+  private readonly expiredReviews = new WeakMap<TaskPendingState, {
+    key: string; epoch: number; text: string; attemptId: string;
+  }>();
   // Only complete, authenticated capability targets live here. A cache hit
   // still requires fresh metadata; task tables, grants and receipts never do.
   private readonly catalogs = new Map<string, TaskCatalog>();
@@ -159,6 +162,64 @@ export class DeviceTaskClient {
   async inspect(id: string): Promise<TaskPendingState> {
     const account = this.capture(), key = this.key(account, id);
     const value = await this.load(key); this.assertAccount(account); return value;
+  }
+  // The prompt is tied to one inspected object and the exact persisted bytes.
+  // Even a positive first observation never changes the journal.
+  async checkExpiredAuthority(id: string, expected: TaskPendingState,
+    signal = new AbortController().signal, limitMonotonic?: number): Promise<boolean> {
+    this.expiredReviews.delete(expected);
+    if (!expected.carrierRecord || (expected.authority ?? expected.pending)?.operation !== 'initialize') return false;
+    try {
+      return !!await this.inspectExpiredAuthority(id, expected, signal, limitMonotonic, false);
+    } catch {
+      return false;
+    }
+  }
+
+  async releaseExpiredAuthority(id: string, expected: TaskPendingState, confirmed: true,
+    signal = new AbortController().signal, limitMonotonic?: number): Promise<TaskPendingState> {
+    if (confirmed !== true) throw Error('TASK_JOURNAL_CHANGED');
+    const remaining = await this.inspectExpiredAuthority(id, expected, signal, limitMonotonic, true);
+    if (!remaining) throw Error('TASK_JOURNAL_CHANGED');
+    return remaining;
+  }
+
+  private async inspectExpiredAuthority(id: string, expected: TaskPendingState, signal: AbortSignal,
+    limitMonotonic: number | undefined, release: boolean): Promise<TaskPendingState | null> {
+    const review = this.expiredReviews.get(expected);
+    this.expiredReviews.delete(expected);
+    const account = this.capture(), key = this.key(account, id), api = carrierApi(this.api);
+    if (!api?.expiredAuthorityAttempt || !this.storage.compareAndSet
+      || api.selectCarrier(id, account) !== 'ble-typed-v3'
+      || (release && (review?.key !== key || review.epoch !== account.sessionEpoch))) return null;
+    const deadline = taskOperationDeadline(limitMonotonic);
+    return this.exclusive(key, async () => {
+      const current = () => { this.assertAccount(account); assertTaskOperation(deadline, signal); };
+      const text = await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key));
+      current();
+      if (!text || (release && text !== review.text)) return null;
+      const state = this.parseJournal(text), record = state.carrierRecord;
+      if (!record || !same(state, expected)) return null;
+      const attemptId = await api.expiredAuthorityAttempt!(id, account, record, signal, deadline);
+      current();
+      if (!attemptId || !same(state, expected)) return null;
+      if (!release) {
+        this.expiredReviews.set(expected, { key, epoch: account.sessionEpoch, text, attemptId });
+        return state;
+      }
+      if (review.attemptId !== attemptId) return null;
+      // A secondary authorization never settles the original pending write.
+      const next = record.authority
+        ? JSON.stringify({ ...record, authority: null, checkpoints: { ...record.checkpoints, authority: null } })
+        : null;
+      const changed = await this.storageWithin(key, deadline, signal, () => {
+        current();
+        if (!same(state, expected)) throw Error('TASK_JOURNAL_CHANGED');
+        return this.storage.compareAndSet!(key, text, next);
+      });
+      current();
+      return changed ? this.parseJournal(next) : null;
+    });
   }
   // Only the explicit UI decision after a fresh table read calls this. It
   // releases the local intent, NOT the remote task/request or its execution.
@@ -195,7 +256,7 @@ export class DeviceTaskClient {
         const record=newTaskCarrierJournal(request);
         if(!await this.storageWithin(key,deadline,signal,()=>this.storage.compareAndSet!(key,null,JSON.stringify(record))))throw Error('TASK_PENDING_INTENT');
         this.assertAccount(account);assertTaskOperation(selected.deadline,signal);
-        return await this.sendBle(account,key,id,record,signal,'pending',selected,onDispatch,onTiming);
+        return await this.sendBle(account,key,id,record,signal,'pending',selected,onDispatch,onTiming,false,null);
         }finally{selected.nonceReservation?.release();}
       }
       // The storage port must resolve only after its durable commit, not a JS cache write.
@@ -247,13 +308,15 @@ export class DeviceTaskClient {
         assertTaskOperation(selected.deadline, signal);
         let record=state.carrierRecord;
         const recover=!!record.authority;
+        if (!recover && record.pending.operation==='initialize') throw Error('TASK_INTENT_HELD');
         if(!record.authority){const authority=taskRequest({contract:'device-tasks/1',operation:'initialize',requestId:base64UrlEncode(this.random())});
           if(authority.requestId===record.pending.requestId)throw Error('TASK_JOURNAL_CHANGED');record={...record,authority};
           if(!await this.storageWithin(key,selected.deadline,signal,()=>{
             this.assertAccount(account);selected.assertCurrent();
             return this.storage.compareAndSet!(key,raw,JSON.stringify(record));
           }))throw Error('TASK_JOURNAL_CHANGED');}
-        this.clearCatalogs();return this.sendBle(account,key,id,record,signal,'authority',selected,onDispatch,onTiming,recover);
+        this.clearCatalogs();return this.sendBle(account,key,id,record,signal,'authority',selected,onDispatch,onTiming,recover,
+          recover ? undefined : raw);
       }
       if (!state.authority) {
         const authority = taskRequest({ contract: 'device-tasks/1', operation: 'initialize', requestId: base64UrlEncode(this.random()) });
@@ -557,7 +620,7 @@ export class DeviceTaskClient {
   }
 
   private async sendBle(account:DeviceV2AccountContext,key:string,id:string,expected:TaskCarrierJournalRecord,signal:AbortSignal,lane:'pending'|'authority',selected:TaskCarrierChoice,
-    onDispatch?:()=>void,onTiming?:TaskTimingObserver,recovery=false):Promise<TaskResponse>{
+    onDispatch?:()=>void,onTiming?:TaskTimingObserver,recovery=false,beforeNewIntent?:string|null):Promise<TaskResponse>{
     const api=carrierApi(this.api);if(!api||selected.carrier!=='ble-typed-v3'||!this.storage.compareAndSet)throw Error('TASK_CARRIER_CHANGED');
     assertTaskOperation(selected.deadline, signal);
     // The page timeout alone cannot unblock a suspended IDB promise. Release
@@ -572,7 +635,9 @@ export class DeviceTaskClient {
       return this.storage.compareAndSet!(key,text,next);
     });
     const owner=this;
+    let checkpointStarted=false,dispatched=false;
     const checkpoint:TaskCarrierCheckpoint={get original(){return record;},async update(next){
+      checkpointStarted=true;
       owner.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
       const checked=parseTaskCarrierJournal(JSON.stringify(next));if(!same(checked.pending,record.pending)||!same(checked.authority,record.authority))throw Error('TASK_JOURNAL_CHANGED');
       const encoded=JSON.stringify(checked);if(!await persist(encoded))throw Error('TASK_JOURNAL_CHANGED');
@@ -580,8 +645,19 @@ export class DeviceTaskClient {
     }};
     if(request.operation==='initialize')this.clearCatalogs();
     assertTaskOperation(selected.deadline, signal);
-    const response=taskResponse(await (recovery?api.recoverCarrier(selected,record,signal,lane==='authority'):
-      api.executeCarrier(selected,request,signal,onDispatch?()=>notifyDispatch(onDispatch):undefined,onTiming,checkpoint,lane==='authority')),id,request);
+    let response:TaskResponse;
+    try {
+      response=taskResponse(await (recovery?api.recoverCarrier(selected,record,signal,lane==='authority'):
+        api.executeCarrier(selected,request,signal,()=>{dispatched=true;notifyDispatch(onDispatch);},onTiming,checkpoint,lane==='authority')),id,request);
+    } catch (error) {
+      // Only this call's brand-new authority intent can be rolled back when
+      // preflight failed before the first reservation or issuer dispatch.
+      if (!recovery && beforeNewIntent !== undefined && request.operation==='initialize'
+        && !checkpointStarted && !dispatched && record.checkpoints[lane]===null && text===JSON.stringify(expected)) {
+        if (!await persist(beforeNewIntent)) throw Error('TASK_JOURNAL_CHANGED');
+      }
+      throw error;
+    }
     this.assertAccount(account);selected.assertCurrent();assertTaskOperation(selected.deadline,signal);
     const next=lane==='authority'?JSON.stringify({...record,authority:null,checkpoints:{...record.checkpoints,authority:null}}):null;
     if(!await persist(next))throw Error('TASK_JOURNAL_CHANGED');

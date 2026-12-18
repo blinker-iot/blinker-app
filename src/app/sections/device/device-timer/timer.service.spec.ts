@@ -60,6 +60,39 @@ const definition = { schedule: { kind: 'countdown' as const, durationMillis: 300
   key: 'power', valueType: 'boolean' as const, value: false };
 
 describe('V2 task page lifecycle and original intent', () => {
+  it('gates expiry review on the original BLE initialization without a fresh table or a second submission', async () => {
+    const f = fixture(), page = f.page();
+    await page.open(id);
+    const pending = { operation: 'initialize', requestId: 'original' };
+    const journal = { held: true, pending, carrierRecord: {
+      checkpoints: { pending: { phase: 'prepared', operationClass: 1, resultDigest: null } }
+    } } as any;
+    (page as any).journal = journal;
+    (page as any).displayedCarrier.set('ble-typed-v3');
+    (page as any).lastCode = 'TASK_SCOPE_REQUIRED';
+    page.ready = false;
+    f.execute.mockClear();
+    const checked = vi.spyOn(f.client, 'checkExpiredAuthority').mockResolvedValue(true);
+    const released = vi.spyOn(f.client, 'releaseExpiredAuthority').mockResolvedValue({ held: false });
+    const refresh = vi.spyOn(page, 'refresh').mockResolvedValue(undefined);
+    expect(page.canInitialize).toBe(false);
+    expect(page.canReviewPending).toBe(false);
+    expect(page.canCheckAuthority).toBe(true);
+    expect(await page.checkAuthority(journal)).toBe(true);
+    expect(checked.mock.calls[0][1]).toBe(journal);
+    await expect(page.releaseAuthority({ ...journal }, true)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+    expect(released).not.toHaveBeenCalled();
+    journal.carrierRecord.checkpoints.pending.phase = 'issued';
+    expect(page.canCheckAuthority).toBe(false);
+    journal.carrierRecord.checkpoints.pending.phase = 'prepared';
+    await page.releaseAuthority(journal, true);
+    expect(released.mock.calls[0][1]).toBe(journal);
+    expect(page.pending).toBeUndefined();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(f.execute).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
   function populate(f: ReturnType<typeof fixture>, count: number) {
     f.setRevision(count + 3);
     for (let i = 0; i < count; i++) f.records.push({ taskId: i + 1, definitionRevision: 1,

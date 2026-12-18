@@ -54,6 +54,9 @@ import { taskOperationText } from './device-timer.models';
           @if (timer.journal.authority) { <p>授权同步请求号：<code>{{ timer.journal.authority.requestId }}</code></p> }
         </details>
         <div class="workflow-actions">
+        @if (timer.canCheckAuthority) {
+          <ion-button fill="outline" (click)="checkAuthority()">核对授权申请</ion-button>
+        }
         @if (!timer.journal.carrierRecord) {
           <ion-button fill="outline" [disabled]="!timer.canRetry" (click)="retry()">恢复原请求</ion-button>
         }
@@ -83,6 +86,27 @@ export class TaskStatusComponent {
     if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope
         || !timer.canInitialize || expected !== JSON.stringify(timer.journal)) return;
     await timer.write({ operation: 'initialize' });
+  }
+  async checkAuthority(): Promise<void> {
+    const timer = this.timer;
+    if (!timer.canCheckAuthority) return;
+    const { id, editScope, generation, journal } = timer;
+    const current = () => this.timer === timer && timer.id === id && timer.generation === generation
+      && timer.editScope === editScope && timer.journal === journal;
+    this.error = '';
+    try {
+      const expired = await timer.checkAuthority(journal);
+      if (!current()) return;
+      if (!expired) {
+        this.error = '暂时无法确认这次申请未签发，已保留原记录。请稍后再核对。';
+        return;
+      }
+      if (!timer.canCheckAuthority || !await this.confirm('结束这次授权申请？',
+        '服务端已确认申请过期且从未签发。只结束这次申请的追踪，其他任务和请求不变。需要时请重新确认授权。')) return;
+      if (current() && timer.canCheckAuthority) await timer.releaseAuthority(journal, true);
+    } catch {
+      if (current()) this.error = '未能核对授权记录，请刷新后再查看。';
+    }
   }
   async retry(): Promise<void> {
     if (!this.timer.canRetry) return;

@@ -109,7 +109,7 @@ describe('typed BLE challenge pacing', () => {
   });
 
   it.each([
-    [1, 'NEEDS_REBIND'], [2, 'ABSENT'], [2, 'ACTIVE'], [2, 'UNKNOWN'],
+    [1, 'NEEDS_REBIND'], [2, 'ABSENT'], [1, 'ACTIVE'], [2, 'ACTIVE'], [2, 'UNKNOWN'],
   ] as const)('does not issue class %i with status %s', async (tag, scopeStatus) => {
     const f = fixture(10, tag);
     f.mode.status = { scopeStatus, proofStatus: scopeStatus === 'UNKNOWN' ? 'UNKNOWN' : 'CURRENT_SESSION' };
@@ -145,7 +145,11 @@ describe('typed BLE challenge pacing', () => {
 
   it('never counts the earlier authority begin toward the cooldown', async () => {
     const f = fixture(300);
-    const done = f.run('initialize').then(() => f.run('read'));
+    f.mode.status = { scopeStatus: 'ABSENT', proofStatus: 'CURRENT_SESSION' };
+    const done = f.run('initialize').then(() => {
+      f.mode.status = { scopeStatus: 'ACTIVE', proofStatus: 'CURRENT_SESSION' };
+      return f.run('read');
+    });
     await vi.advanceTimersByTimeAsync(1500);
     await done;
     expect(f.prepares[0]).toBe(320);

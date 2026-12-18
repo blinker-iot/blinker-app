@@ -104,6 +104,8 @@ export interface TaskCarrierApi extends TaskApi {
     checkpoint?:TaskCarrierCheckpoint,authorityRecovery?:boolean):Promise<TaskResponse>;
   snapshotCarrier(choice:TaskCarrierChoice,signal:AbortSignal,onTiming?:TaskTimingObserver):Promise<{catalog:TaskCatalog;table:{revision:number;records:TaskRecord[]}}>;
   recoverCarrier(choice:TaskCarrierChoice,record:TaskCarrierJournalRecord,signal:AbortSignal,authorityRecovery?:boolean):Promise<TaskResponse>;
+  expiredAuthorityAttempt?(id:string,account:DeviceV2AccountContext,record:TaskCarrierJournalRecord,
+    signal:AbortSignal,deadline:TaskOperationDeadline):Promise<string|null>;
 }
 export function carrierApi(api:TaskApi):TaskCarrierApi|undefined {
   return typeof (api as TaskCarrierApi).captureCarrier==='function'?api as TaskCarrierApi:undefined;

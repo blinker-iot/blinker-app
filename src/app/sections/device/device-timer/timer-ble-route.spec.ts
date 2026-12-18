@@ -99,7 +99,7 @@ function deadlineRoute() {
   const release = vi.fn(), prepareTask = vi.fn(async () => { throw Error('unexpected Prepare'); });
   const issuer = vi.fn(async () => { throw Error('unexpected digest'); });
   const cloud = vi.fn(async () => { throw Error('unexpected Cloud'); });
-  const bootstrap = vi.fn(async () => ({ scopeStatus: 'ACTIVE', proofStatus: 'CURRENT_SESSION' } as const));
+  const bootstrap = vi.fn(async () => ({ scopeStatus: 'ACTIVE' as 'ACTIVE' | 'ABSENT', proofStatus: 'CURRENT_SESSION' } as const));
   const prepare = vi.fn(async (_id, _count, _deadline, _signal, renewable) => {
     await renewable();
     return { ...initial, reservation: { release } };
@@ -271,6 +271,8 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
     const f = deadlineRoute();
     try {
       const intent = stage === 'pace' ? f.intent : { operation: 'initialize' as const };
+      // A new Init reaches the dispatch boundary only on an uninitialized scope.
+      if (stage === 'dispatch') f.bootstrap.mockResolvedValueOnce({ scopeStatus: 'ABSENT', proofStatus: 'CURRENT_SESSION' });
       await expect(f.client.submit(id, intent, new AbortController().signal,
         () => { if (stage === 'dispatch') f.advance(3000); },
         timing => { if (stage === 'pace' && timing.phase === 'pace') f.advance(3000); }, f.now() + 3000))

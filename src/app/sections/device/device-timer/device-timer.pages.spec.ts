@@ -25,6 +25,28 @@ function setup(routeId = 'task-7') {
 }
 
 describe('V2 task pages', () => {
+  it.each(['unknown', 'cancel', 'replaced', 'account', 'confirmed'])(
+    'ends only the exact unissued authorization after explicit review: %s', async outcome => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const original = { pending: { operation: 'initialize', requestId: 'original' }, held: true };
+      const timer = Object.assign(f.timer, { journal: original, canCheckAuthority: true,
+        checkAuthority: vi.fn(async () => outcome !== 'unknown'), releaseAuthority: vi.fn(async () => undefined) });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (outcome === 'replaced') timer.journal = structuredClone(original);
+        if (outcome === 'account') timer.generation++;
+        return { role: outcome === 'cancel' ? 'cancel' : 'confirm' };
+      });
+      await status.checkAuthority();
+      expect(timer.checkAuthority).toHaveBeenCalledExactlyOnceWith(original);
+      expect(f.alerts.create).toHaveBeenCalledTimes(outcome === 'unknown' ? 0 : 1);
+      if (outcome === 'confirmed') expect(timer.releaseAuthority).toHaveBeenCalledExactlyOnceWith(original, true);
+      else expect(timer.releaseAuthority).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.forget).not.toHaveBeenCalled();
+    });
+
   it('keeps the exact confirmed feedback visible through editor navigation without waiting for list reads', async () => {
     for (const notice of ['设备已确认本次管理操作；不代表到期动作或物理输出已完成。', '原请求已有历史确认；仍需新鲜查询核对当前任务。']) {
       const f = setup('new'); await f.editor.ionViewWillEnter(); f.timer.notice = notice;

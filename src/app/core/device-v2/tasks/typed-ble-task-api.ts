@@ -86,7 +86,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  }
  private check(c:TaskCarrierChoice,signal:AbortSignal){c.assertCurrent();assertTaskOperation(c.deadline,signal);need(c.carrier==='ble-typed-v3','TASK_CARRIER_MISMATCH');
   need(this.profile.contract==='admin-ble-tasks/3'&&this.profile.sealed===true,'TASK_ISSUER_UNSEALED');}
- private key(c:TaskCarrierChoice,requestId=''){return JSON.stringify([c.account.authority,c.account.accountId,c.deviceId,requestId]);}
+ private key(c:Pick<TaskCarrierChoice,'account'|'deviceId'>,requestId=''){return JSON.stringify([c.account.authority,c.account.accountId,c.deviceId,requestId]);}
  private req(intent:TaskIntent,requestId=base64UrlEncode(this.random())){return taskRequest({...intent,contract:'device-tasks/1',requestId});}
  private peerContext(c:TaskCarrierChoice,signal:AbortSignal){this.check(c,signal);const context=this.ble.captureAdminTaskPrivateContext(c.deviceId);need(context&&c.peer,'TASK_BLE_CONNECTION_REQUIRED');context.assertCurrent();
   need(JSON.stringify(snapshotDigestPeer(context.peer))===JSON.stringify(c.peer),'TASK_CONNECTION_CHANGED');return context;}
@@ -127,7 +127,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     need(request.operation==='initialize',required===1?'TASK_SCOPE_REQUIRED':'TASK_AUTHORITY_REQUIRED');
    }else{
     need(status.scopeStatus==='ACTIVE','TASK_BOOTSTRAP_STATUS_INVALID');
-    need(request.operation!=='initialize'||c.authorityOperation===1,'TASK_BOOTSTRAP_PROFILE_MISMATCH');
+    need(request.operation!=='initialize','TASK_BOOTSTRAP_PROFILE_MISMATCH');
    }
    if(status.proofStatus==='MATCHED_ANCHOR'||status.proofStatus==='METADATA_REQUIRED')need(c.offlineAnchor==='warm','TASK_BOOTSTRAP_PROFILE_MISMATCH');
    if(status.proofStatus==='METADATA_REQUIRED'){
@@ -228,6 +228,37 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   try{const result=await this.run(c,taskRequest(request),signal,onDispatch,onTiming,checkpoint,undefined,undefined,authorityRecovery);this.check(c,signal);
    const out=localTaskResponse(result,c.deviceId,request);this.ram.get(this.key(c,request.requestId))?.lease.assertCurrent();this.erase(this.key(c,request.requestId));return out;
   }finally{this.active.delete(key);c.nonceReservation?.release();}
+ }
+ // Receipt queries always send the persisted peer, never the current radio session.
+ // They cannot acquire a lease, start an attempt, or use the phone clock as evidence.
+ async expiredAuthorityAttempt(id:string,account:DeviceV2AccountContext,record:TaskCarrierJournalRecord,
+  signal:AbortSignal,deadline:TaskOperationDeadline):Promise<string|null>{
+  const lane=record.authority?'authority':'pending',request=record[lane],saved=record.checkpoints[lane];
+  if(request?.operation!=='initialize'||!saved||(!record.authority&&record.checkpoints.authority)
+    ||(saved.operationClass!==1&&saved.operationClass!==2)||saved.resultDigest!==null||saved.operationDigest!==null
+    ||!(saved.phase==='reserved'&&saved.attemptId===null&&saved.expiresAt===null
+      ||saved.phase==='prepared'&&saved.attemptId!==null&&saved.expiresAt!==null))return null;
+  const check=()=>{
+   assertTaskOperation(deadline,signal);
+   const current=this.account();
+   need(current.authority===account.authority&&current.accountId===account.accountId
+     &&current.sessionEpoch===account.sessionEpoch,'TASK_ACCOUNT_CHANGED');
+   need(this.profile.sealed===true&&taskCarrierBinding(this.profile,account,id)?.authorityOperation===saved.operationClass,
+    'TASK_BOOTSTRAP_PROFILE_MISMATCH');
+   const scope={account,deviceId:id};
+   need(!this.active.has(this.key(scope))&&!this.ram.has(this.key(scope,request.requestId)),'TASK_BUSY');
+  };
+  check();
+  const input:DigestRequest={contract:ADMIN_TASK_DIGEST_CONTRACT,operationClass:saved.operationClass,
+   peer:snapshotDigestPeer(saved.peer),...(saved.attemptId?{action:'receipt',attemptId:saved.attemptId}
+    :{action:'lookup',requestId:request.requestId})};
+  const reply=await this.issuer.request(id,input,signal,deadline);
+  check();
+  if(reply.contract!==input.contract||reply.action!==input.action||reply.logicalDeviceId!==id
+    ||reply.operationClass!==saved.operationClass||reply.requestId!==request.requestId
+    ||(saved.attemptId&&reply.attemptId!==saved.attemptId)
+    ||reply.authorizationStatus!=='EXPIRED_UNISSUED'||reply.resultDigest!==null)return null;
+  return reply.attemptId;
  }
  async recoverCarrier(c:TaskCarrierChoice,record:TaskCarrierJournalRecord,signal:AbortSignal,authorityRecovery=false):Promise<TaskResponse>{
   this.check(c,signal);const saved=record.checkpoints[authorityRecovery?'authority':'pending'],request=authorityRecovery?record.authority:record.pending;

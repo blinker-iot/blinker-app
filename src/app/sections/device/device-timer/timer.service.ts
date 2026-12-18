@@ -269,6 +269,7 @@ export class TimerService implements OnDestroy {
   }
   get canInitialize(): boolean {
     return this.canAct && !this.recoveryUnsupported
+      && !(this.journal.carrierRecord && this.pending?.operation === 'initialize')
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
   get canRetry(): boolean { return this.canAct && !!this.pending && !this.journal.held && !this.canInitialize
@@ -557,6 +558,48 @@ export class TimerService implements OnDestroy {
       this.fail(new Error('TASK_JOURNAL_CHANGED')); return false;
     }
     return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline, expected), true, false, 'retry');
+  }
+  // Recovery only queries the original issuer. It never opens a BLE lease,
+  // sends an initialization request or infers expiry from the phone clock.
+  get canCheckAuthority(): boolean {
+    const { carrierRecord: record, authority, pending } = this.journal;
+    const checkpoint = record?.checkpoints?.[authority ? 'authority' : 'pending'];
+    return !!this.controller && this.canRefresh && this.sameAccount && this.entryAvailable
+      && (!this.direct || this.directAllowed()) && this.displayedCarrier() === 'ble-typed-v3'
+      && (authority ?? pending)?.operation === 'initialize' && !!checkpoint
+      && (checkpoint.operationClass === 1 || checkpoint.operationClass === 2)
+      && (checkpoint.phase === 'reserved' || checkpoint.phase === 'prepared') && checkpoint.resultDigest === null;
+  }
+  async checkAuthority(expected: TaskPendingState): Promise<boolean> {
+    if (!this.canCheckAuthority || expected !== this.journal) return false;
+    const controller = this.controller!;
+    const deadline = performance.now() + OPERATION_BUDGET_MS;
+    this.assertCurrent(controller);
+    this.busy = true;
+    try {
+      const expired = await this.checkJournal(() => this.bounded(controller,
+        signal => this.client.checkExpiredAuthority(this.id, expected, signal, deadline),
+        deadline, 'TASK_READBACK_TIMEOUT'));
+      this.assertCurrent(controller);
+      return expired && expected === this.journal;
+    } finally { if (this.controller === controller) this.busy = false; }
+  }
+  async releaseAuthority(expected: TaskPendingState, confirmed: true): Promise<void> {
+    if (confirmed !== true || !this.canCheckAuthority || expected !== this.journal) throw Error('TASK_JOURNAL_CHANGED');
+    const controller = this.controller!;
+    const deadline = performance.now() + OPERATION_BUDGET_MS;
+    this.assertCurrent(controller);
+    this.busy = true;
+    try {
+      const remaining = await this.checkJournal(() => this.bounded(controller,
+        signal => this.client.releaseExpiredAuthority(this.id, expected, true, signal, deadline),
+        deadline, 'TASK_READBACK_TIMEOUT'));
+      this.assertCurrent(controller);
+      if (expected !== this.journal) throw Error('TASK_JOURNAL_CHANGED');
+      this.journal = remaining;
+      this.notice = '已结束这次未签发的授权申请。没有重新下发任务。';
+    } finally { if (this.controller === controller) this.busy = false; }
+    await this.refresh();
   }
   // UI must first show the fresh table and explicitly explain that this is NOT
   // a device cancellation. Exact request comparison prevents clearing a new intent.

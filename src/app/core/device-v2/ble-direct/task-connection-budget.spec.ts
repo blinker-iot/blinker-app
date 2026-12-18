@@ -315,7 +315,7 @@ describe('recovery of pending BLE authority before a device operation', () => {
     }, { contract: 'admin-ble-tasks/3', sealed: true, bindings: [
       { authority: account.authority, accountId: account.accountId, deviceId: id, authorityOperation: 1 },
     ] }, () => account, () => bytes(16, 20), {
-      request: async () => ({ scopeStatus: 'ACTIVE' as const, proofStatus: 'CURRENT_SESSION' as const }),
+      request: async () => ({ scopeStatus: 'ABSENT' as const, proofStatus: 'CURRENT_SESSION' as const }),
     });
     const client = new DeviceTaskClient(api, storage, () => account, () => bytes(16, 21));
     try {

@@ -10,7 +10,7 @@ export interface DigestRequest {contract:typeof ADMIN_TASK_DIGEST_CONTRACT;actio
  requestId?:string;operationDigest?:string;attemptId?:string;exactChallenge?:string;deviceProof?:string;controlReceipt?:string;}
 export interface DigestResponse {contract:typeof ADMIN_TASK_DIGEST_CONTRACT;action:DigestAction;logicalDeviceId:string;attemptId:string;operationClass:number;requestId:string;
  expiresAt?:number;authority?:null|{taskScope:string;expectedRoot:string;replacementRoot:string};exactGrant?:string;
- authorizationStatus?:'PREPARED'|'ISSUED'|'UNKNOWN'|'DIGEST_VERIFIED'|'AUTHORITY_VERIFIED';resultDigest?:string|null;}
+ authorizationStatus?:'PREPARED'|'ISSUED'|'UNKNOWN'|'EXPIRED_UNISSUED'|'DIGEST_VERIFIED'|'AUTHORITY_VERIFIED';resultDigest?:string|null;}
 function need(v:unknown):asserts v {if(!v)throw Error('TASK_DIGEST_CONTRACT_INVALID');}
 function exact(value:any,keys:string[]):any {
  need(value&&[Object.prototype,null].includes(Object.getPrototypeOf(value)));const ds=Object.getOwnPropertyDescriptors(value);
@@ -66,7 +66,9 @@ export function parseDigestResponse(value:unknown,request:DigestRequest,id:strin
   const fields=[16,16,16,16,32].map(n=>{const x=r.readBytes(n);need(x.length===n);return x;});need(base64UrlEncode(fields[0])===request.peer.deviceInstanceId&&base64UrlEncode(fields[3])===v.requestId);
   need(r.readUnsigned(14)===tag);const floor=r.readUnsigned(0xffffffff);need(tag>=3&&tag<=7||floor===0);need(r.readUnsigned(0xffffffff)>0);need([1,2].includes(r.readUnsigned(2)));need(r.readBytes(64).length===64);r.finish();
   const c=decodeAdminTaskChallenge(digestBytes(request.exactChallenge,138));for(const [i,x] of [c.deviceInstanceId,c.taskScope,c.nonce,c.requestId,c.operationDigest].entries())need(constantTimeEqual(x,fields[i]));
- }else{const terminal=tag<=2?'AUTHORITY_VERIFIED':'DIGEST_VERIFIED';need(['PREPARED','ISSUED','UNKNOWN',terminal].includes(v.authorizationStatus));
+ }else{const terminal=tag<=2?'AUTHORITY_VERIFIED':'DIGEST_VERIFIED';
+  const expired=(tag===1||tag===2)&&(action==='receipt'||action==='lookup')&&v.authorizationStatus==='EXPIRED_UNISSUED';
+  need(expired||['PREPARED','ISSUED','UNKNOWN',terminal].includes(v.authorizationStatus));
   if(action==='complete')need(v.authorizationStatus===terminal);if(v.authorizationStatus===terminal)digestBytes(v.resultDigest,32,false);else need(v.resultDigest===null);}
  return Object.freeze(v) as Readonly<DigestResponse>;
 }
