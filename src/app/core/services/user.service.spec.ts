@@ -314,41 +314,14 @@ describe('UserService API contracts', () => {
     await expect(change).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
   });
 
-  it('requests an account-deletion code with an exact empty body', async () => {
-    const codeInfo = service.requestAccountDeletionCode();
-    const request = httpTesting.expectOne(API.ACCOUNT.DELETION_CODE);
-
-    expect(request.request.method).toBe('POST');
-    expect(request.request.body).toEqual({});
-    expect(Object.keys(request.request.body)).toEqual([]);
-    httpTesting.expectNone(API.AUTH.EMAIL_CODE);
-    httpTesting.expectNone(API.AUTH.EMAIL_LOGIN);
-    request.flush({
-      status: 200,
-      errorCode: null,
-      errorMessage: null,
-      data: {
-        purpose: 'account_deletion',
-        expiresIn: 125,
-        maskedEmail: 'p***@example.com',
-      },
-    });
-
-    await expect(codeInfo).resolves.toEqual({
-      purpose: 'account_deletion',
-      expiresIn: 125,
-      maskedEmail: 'p***@example.com',
-    });
-  });
-
-  it('sends the complete D-code and leaves local cleanup to logout after 200', async () => {
+  it('sends the exact confirmation and leaves local cleanup to logout after 200', async () => {
     const clearData = vi.spyOn(dataService, 'clearBlinkerData');
     const expireAuth = vi.spyOn(dataService.authDataExpire, 'next');
-    const cancellation = service.cancelBlinkerAccount('D-123456');
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
     const request = httpTesting.expectOne(API.ACCOUNT.ROOT);
 
     expect(request.request.method).toBe('DELETE');
-    expect(request.request.body).toEqual({ code: 'D-123456' });
+    expect(request.request.body).toEqual({ confirmation: '我确认要注销' });
     httpTesting.expectNone(API.AUTH.EMAIL_LOGIN);
     request.flush({
       account: {
@@ -372,15 +345,22 @@ describe('UserService API contracts', () => {
     expect(dataService.auth?.accessToken).toBe('access-token');
   });
 
-  it('rejects a login-style six-digit code without sending a DELETE', async () => {
-    await expect(service.cancelBlinkerAccount('123456')).rejects.toMatchObject({
-      code: 'ACCOUNT_DELETION_CODE_INVALID',
+  it('rejects an inexact confirmation without sending a DELETE', async () => {
+    await expect(service.cancelBlinkerAccount(' 我确认要注销')).rejects.toMatchObject({
+      code: 'ACCOUNT_DELETION_CONFIRMATION_INVALID',
     });
     httpTesting.expectNone(API.ACCOUNT.ROOT);
   });
 
+  it('rejects a successful DELETE from a previous session', async () => {
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
+    dataService.auth = { ...dataService.auth!, accessToken: 'other-account' };
+    httpTesting.expectOne(API.ACCOUNT.ROOT).flush({ account: { status: 'deleted' } });
+    await expect(cancellation).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+  });
+
   it('does not accept a deleted body from a non-200 DELETE response', async () => {
-    const cancellation = service.cancelBlinkerAccount('D-123456');
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
     httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
       {
         account: {
@@ -402,7 +382,7 @@ describe('UserService API contracts', () => {
   it('preserves the session and permits retrying the same DELETE after failure', async () => {
     const clearData = vi.spyOn(dataService, 'clearBlinkerData');
     const expireAuth = vi.spyOn(dataService.authDataExpire, 'next');
-    const firstAttempt = service.cancelBlinkerAccount('D-654321');
+    const firstAttempt = service.cancelBlinkerAccount('我确认要注销');
     httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
       {
         status: 409,
@@ -417,9 +397,9 @@ describe('UserService API contracts', () => {
     expect(expireAuth).not.toHaveBeenCalled();
     expect(dataService.auth?.accessToken).toBe('access-token');
 
-    const retry = service.cancelBlinkerAccount('D-654321');
+    const retry = service.cancelBlinkerAccount('我确认要注销');
     const retryRequest = httpTesting.expectOne(API.ACCOUNT.ROOT);
-    expect(retryRequest.request.body).toEqual({ code: 'D-654321' });
+    expect(retryRequest.request.body).toEqual({ confirmation: '我确认要注销' });
     retryRequest.flush({
       account: {
         accountId: 'user-1',

@@ -25,6 +25,7 @@ import {
 import { UserService } from 'src/app/core/services/user.service';
 import { AuthService } from 'src/app/core/services/auth.service';
 import { CONFIG } from 'src/app/configs/app.config';
+import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { FormsModule } from '@angular/forms';
@@ -34,8 +35,9 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
+type CodeMethod = 'phone' | 'email';
 type LoginRequest = {
-  provider: 'email' | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail';
+  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail';
   epoch: number;
 };
 
@@ -59,11 +61,21 @@ type LoginRequest = {
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
 
+  phoneAvailable = getServiceRegion() === 'China';
+  private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
+  get method(): CodeMethod { return this.choosingEmail ? 'email' : this.selectedMethod; }
+  private phoneNumber = '';
+  get phone(): string { return this.phoneNumber; }
+  set phone(value: string) {
+    this.phoneNumber = value;
+    this.syncCountdown();
+  }
   email: string = '';
   code: string = '';
   countdown: number = 0;
   private countdownTimer?: ReturnType<typeof setInterval>;
-  private countdownUntil = 0;
+  private readonly countdownUntil = new Map<string, number>();
+  private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
   private sendingCode = false;
@@ -73,8 +85,8 @@ export class LoginPage implements OnDestroy {
   private loadingRequest?: LoginRequest;
   choosingEmail = false;
   get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
-  // Keep email available during a native WeChat preflight, including a hung plugin.
-  get emailBusy(): boolean { return this.socialPending && this.loginRequest?.provider !== 'wechat'; }
+  // Keep code login available during a native WeChat preflight, including a hung plugin.
+  get codeBusy(): boolean { return this.socialPending && this.loginRequest?.provider !== 'wechat'; }
   get emailNeedsWechatBinding(): boolean { return this.authService.emailNeedsWechatBinding; }
   get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
   get title(): string {
@@ -103,6 +115,14 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillEnter(): void {
     if (this.destroyed) return;
+    const phoneAvailable = getServiceRegion() === 'China';
+    if (this.phoneAvailable !== phoneAvailable) {
+      this.phoneAvailable = phoneAvailable;
+      this.selectedMethod = phoneAvailable ? 'phone' : 'email';
+      this.phone = this.code = '';
+      this.choosingEmail = false;
+      this.countdownUntil.clear();
+    }
     this.pageVisible = true;
     this.syncCountdown();
   }
@@ -133,11 +153,19 @@ export class LoginPage implements OnDestroy {
   private returnAfterLogin(): void {
     void returnAfterLogin(this.navCtrl, this.route.snapshot.queryParamMap, this.shareInvitation.hasPending);
   }
-  // 验证邮箱格式
-  isValidEmail(email: string): boolean {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-    return emailRegex.test(email);
+  selectMethod(method: CodeMethod): void {
+    if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
+    this.selectedMethod = method;
+    this.code = '';
+    this.syncCountdown();
+  }
+
+  private validRecipient(): boolean {
+    const sms = this.method === 'phone';
+    if (sms ? /^1[3-9]\d{9}$/.test(this.phone) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) return true;
+    void this.noticeService.showToast(sms ? 'needValidPhone' : 'needValidEmail');
+    return false;
   }
 
   // 发送验证码
@@ -148,30 +176,32 @@ export class LoginPage implements OnDestroy {
     this.syncCountdown();
     if (this.countdown > 0) return;
 
-    if (!this.email || !this.isValidEmail(this.email)) {
-      this.noticeService.showToast('needValidEmail');
+    if (!this.validRecipient()) return;
 
-      return;
-    }
-
+    const method = this.method;
     this.sendingCode = true;
     try {
       await this.noticeService.showLoading('sendingCode');
-      if (!this.canPresent) {
+      if (!this.canPresent || this.method !== method) {
         await this.noticeService.hideLoading();
         return;
       }
 
-      const success = await this.authService.sendEmailCode(this.email);
-      // Accepted response starts the UI cooldown, not a delayed overlay close.
+      const key = this.countdownKey;
+      const result = method === 'phone' ? await this.authService.sendPhoneCode(this.phone)
+        : await this.authService.sendEmailCode(this.email);
+      // Count from the response, not a delayed overlay close.
       // A hidden page retains the deadline without owning a ticking resource.
-      if (success) this.startCountdown();
+      if (result !== false && this.countdownKey === key) {
+        if (result === true && method === 'phone') this.code = '';
+        this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
+      }
 
       await this.noticeService.hideLoading();
-      if (!this.canPresent) return;
+      if (!this.canPresent || this.countdownKey !== key) return;
 
-      if (success) {
-        this.noticeService.showToast('codeSent');
+      if (result === true) {
+        this.noticeService.showToast(method === 'phone' ? 'smsCodeSent' : 'codeSent');
       } else {
         this.noticeService.showToast('sendCodeFailed');
       }
@@ -186,9 +216,9 @@ export class LoginPage implements OnDestroy {
   }
 
   // UI only: authoritative send limits remain on the existing Auth service.
-  startCountdown() {
+  startCountdown(durationMs = CODE_COOLDOWN_MS) {
     if (this.destroyed) return;
-    this.countdownUntil = Date.now() + CODE_COOLDOWN_MS;
+    this.countdownUntil.set(this.countdownKey, Date.now() + durationMs);
     this.syncCountdown();
   }
 
@@ -197,10 +227,12 @@ export class LoginPage implements OnDestroy {
       this.stopCountdownTimer();
       return;
     }
-    this.countdown = Math.max(0, Math.ceil((this.countdownUntil - Date.now()) / 1000));
-    if (this.countdown === 0) this.countdownUntil = 0;
-    if (this.countdown === 0) this.stopCountdownTimer();
-    else if (this.countdownTimer === undefined) {
+    const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
+    this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    if (this.countdown === 0) {
+      this.countdownUntil.delete(this.countdownKey);
+      this.stopCountdownTimer();
+    } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
     }
     this.cd.markForCheck();
@@ -213,16 +245,13 @@ export class LoginPage implements OnDestroy {
   }
 
   async login() {
-    if (!this.canPresent || this.emailBusy || this.emailNeedsWechatBinding
+    if (!this.canPresent || this.codeBusy || this.emailNeedsWechatBinding
       || (this.wechatNeedsBinding && !this.choosingEmail)) return;
-    if (!this.email || !this.isValidEmail(this.email)) {
-      this.noticeService.showToast('needValidEmail');
+    if (!this.validRecipient()) return;
 
-      return;
-    }
-
-    if (!this.code || this.code.length < 4) {
-      this.noticeService.showToast('needVerifyCode');
+    const sms = this.method === 'phone';
+    if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
+      this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');
 
       return;
     }
@@ -231,8 +260,8 @@ export class LoginPage implements OnDestroy {
       await this.completeWechatLogin(false);
       return;
     }
-    // A deliberate email fallback supersedes a pending provider preflight.
-    await this.submitLogin('email');
+    // A deliberate code login supersedes a pending provider preflight.
+    await this.submitLogin(this.method);
   }
 
   onFocus() {
@@ -280,6 +309,7 @@ export class LoginPage implements OnDestroy {
     if (this.socialPending || !this.wechatNeedsBinding) return;
     this.choosingEmail = choosing;
     this.code = '';
+    this.syncCountdown();
   }
 
   cancelBinding(): void {
@@ -287,6 +317,7 @@ export class LoginPage implements OnDestroy {
     this.authService.cancelEmailWechatBinding();
     this.choosingEmail = false;
     this.code = '';
+    this.syncCountdown();
     this.socialMessage = '';
   }
 
@@ -352,6 +383,7 @@ export class LoginPage implements OnDestroy {
           if (result === 'expired') {
             this.choosingEmail = false;
             this.code = '';
+            this.syncCountdown();
           }
           await this.noticeService.showToast({
             expired: 'wechatAuthorizationExpired', conflict: 'emailBindingConflict',
@@ -360,17 +392,20 @@ export class LoginPage implements OnDestroy {
           return;
         }
       } else {
-        const success = provider === 'wechat' ? await this.authService.loginWithWechat()
+        const result = provider === 'wechat' ? await this.authService.loginWithWechat()
+          : provider === 'phone' ? await this.authService.loginWithPhoneCode(this.phone, this.code)
           : await this.authService.loginWithEmailCode(this.email.trim(), this.code.trim());
-        if (!success) {
+        if (result !== true) {
           if (!current()) return;
-          if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+          if (result === 'review_required') {
+            await this.noticeService.showToast('phoneAccountReviewRequired');
+          } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
             this.choosingEmail = false;
             this.code = '';
           } else if (provider === 'wechat') {
             this.socialMessage = '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
           } else {
-            await this.noticeService.showToast('emailLoginFailed');
+            await this.noticeService.showToast(provider === 'phone' ? 'phoneLoginFailed' : 'emailLoginFailed');
           }
           return;
         }
@@ -389,7 +424,7 @@ export class LoginPage implements OnDestroy {
           this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
         } else {
           await this.noticeService.showToast({
-            email: 'emailLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',
+            phone: 'phoneLoginFailed', email: 'emailLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',
             bindEmail: 'emailBindingFailed', skipEmail: 'wechatLoginFailed',
           }[provider]);
         }

@@ -19,39 +19,17 @@ import {
 import { AuthService } from 'src/app/core/services/auth.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
-import { UserService } from 'src/app/core/services/user.service';
-import {
-  AccountDeletionCodeData,
-  GatewayHttpError,
-} from 'src/app/core/model/response.model';
+import { ACCOUNT_DELETION_CONFIRMATION, UserService } from 'src/app/core/services/user.service';
+import { GatewayHttpError } from 'src/app/core/model/response.model';
 
-const ACCOUNT_DELETION_CODE_FORMAT_MESSAGE =
-  '请输入 D- 开头并带 6 位数字的完整注销验证码';
-const ACCOUNT_DELETION_SEND_FAILED_MESSAGE =
-  '注销验证码发送失败，请稍后重试';
-const ACCOUNT_DELETION_FAILED_MESSAGE =
-  '账号注销暂未完成，请保留当前验证码并稍后重试';
+const CONFIRMATION_MESSAGE = `请输入「${ACCOUNT_DELETION_CONFIRMATION}」`;
 const ACCOUNT_DELETION_ERROR_MESSAGES: Readonly<Record<string, string>> = {
   AUTH_TOKEN_MISSING: '当前登录状态无法验证，请重新登录后再试',
+  AUTH_TOKEN_EXPIRED: '登录已过期，请重新登录后再试',
   INVALID_REQUEST: '注销请求无法处理，请更新应用后重试',
   ACCOUNT_DELETION_DEVICES_BOUND: '账号中还有绑定设备，请先解绑全部设备。',
-  ACCOUNT_DELETION_CODE_REQUIRED: '请输入完整的注销验证码',
-  ACCOUNT_DELETION_CODE_INVALID: '注销验证码错误，请检查 D- 前缀和 6 位数字',
-  ACCOUNT_DELETION_CODE_PURPOSE_MISMATCH:
-    '该验证码不能用于账号注销，请手动重新发送注销验证码',
-  ACCOUNT_DELETION_CODE_ACCOUNT_MISMATCH:
-    '该验证码不属于当前账号，请手动重新发送注销验证码',
-  ACCOUNT_DELETION_CODE_EMAIL_MISMATCH:
-    '该验证码与当前账号邮箱不匹配，请手动重新发送注销验证码',
-  ACCOUNT_DELETION_CODE_EXPIRED: '注销验证码已过期，请手动重新发送',
-  ACCOUNT_DELETION_CODE_CONSUMED: '注销验证码已使用，请手动重新发送',
-  ACCOUNT_DELETION_IN_PROGRESS:
-    '账号正在注销中，请保留当前验证码并稍后再次确认',
-  ACCOUNT_DELETION_CODE_RATE_LIMITED:
-    '注销验证码请求过于频繁，请稍后重试',
-  ACCOUNT_DELETION_EMAIL_UNAVAILABLE: '当前账号邮箱无法用于注销验证',
-  ACCOUNT_DELETION_EMAIL_DELIVERY_UNAVAILABLE:
-    '邮件服务暂时不可用，请稍后重试',
+  ACCOUNT_DELETION_CONFIRMATION_INVALID: CONFIRMATION_MESSAGE,
+  ACCOUNT_DELETION_IN_PROGRESS: '账号正在注销中，请稍后重试。',
   BODY_TOO_LARGE: '注销请求无法处理，请更新应用后重试',
 };
 
@@ -75,13 +53,7 @@ const ACCOUNT_DELETION_ERROR_MESSAGES: Readonly<Record<string, string>> = {
 export class UserPage implements OnInit, OnDestroy {
   private subscription?: Subscription;
   private alert?: HTMLIonAlertElement;
-  private sendingCancelCode = false;
   private cancellingAccount = false;
-  private deletionCodeInfo?: AccountDeletionCodeData;
-  private deletionCodeExpiresAt = 0;
-  private deletionCodeTimer?: number;
-  private deletionCode = '';
-  private resendAvailableAt = 0;
 
   draftName = '';
   draftEmail = '';
@@ -137,7 +109,6 @@ export class UserPage implements OnInit, OnDestroy {
   ngOnDestroy() {
     this.subscription?.unsubscribe();
     this.closeEmailEditor();
-    this.clearDeletionTimer();
     void this.alert?.dismiss();
   }
 
@@ -156,7 +127,7 @@ export class UserPage implements OnInit, OnDestroy {
   }
 
   openEmailEditor(): void {
-    if (this.emailAction() || this.sendingCancelCode || this.cancellingAccount) return;
+    if (this.emailAction() || this.cancellingAccount) return;
     this.editorEpoch = this.dataService.sessionEpoch;
     this.editingEmail = true;
   }
@@ -257,9 +228,9 @@ export class UserPage implements OnInit, OnDestroy {
   }
 
   async showCancelAlert() {
-    if (this.emailAction()) return;
+    if (this.emailAction() || this.cancellingAccount) return;
     this.closeEmailEditor();
-    this.resetDeletionState();
+    const epoch = this.dataService.sessionEpoch;
     const deviceCount = this.dataService.device?.list?.length || 0;
     if (deviceCount > 0) {
       this.alert = await this.alertCtrl.create({
@@ -269,37 +240,29 @@ export class UserPage implements OnInit, OnDestroy {
       });
     } else {
       this.alert = await this.alertCtrl.create({
-        header: '注销账号',
-        message: this.deletionMessage(),
-        inputs: [
-          {
-            name: 'code',
-            placeholder: 'D-123456',
-            type: 'text',
-            attributes: {
-              autocomplete: 'one-time-code',
-              inputmode: 'text',
-              maxlength: 8,
+        header: '注销 Blinker 服务账号',
+        message: `注销后，Blinker 服务数据将永久删除，无法恢复。你的 Aily 账号会保留。${CONFIRMATION_MESSAGE}继续。`,
+        inputs: [{
+          name: 'confirmation',
+          placeholder: ACCOUNT_DELETION_CONFIRMATION,
+          type: 'text',
+          attributes: {
+            autocomplete: 'off',
+            onInput: (event: Event) => {
+              const input = event.target as HTMLInputElement;
+              const button = input.closest('ion-alert')?.querySelector<HTMLButtonElement>('#confirm-account-deletion');
+              if (button) button.disabled = input.value !== ACCOUNT_DELETION_CONFIRMATION;
             },
           },
-        ],
+        }],
         buttons: [
+          { text: '取消', role: 'cancel' },
           {
-            text: '取消',
-            role: 'cancel',
-            handler: () => this.resetDeletionState(),
-          },
-          {
-            text: '发送/重发验证码',
-            handler: async () => {
-              await this.sendCancelCode();
-              return false;
-            },
-          },
-          {
+            id: 'confirm-account-deletion',
             text: '确认注销',
             role: 'destructive',
-            handler: (data) => this.cancelWithEmailCode(data?.code),
+            htmlAttributes: { disabled: true },
+            handler: (data) => this.confirmDeletion(data?.confirmation, epoch),
           },
         ],
       });
@@ -307,51 +270,25 @@ export class UserPage implements OnInit, OnDestroy {
     await this.alert.present();
   }
 
-  private async sendCancelCode(): Promise<void> {
-    if (this.sendingCancelCode) return;
-    const retryAfter = this.remainingSeconds(this.resendAvailableAt);
-    if (retryAfter > 0) {
-      await this.noticeService.showToast(
-        `请求过于频繁，请在 ${retryAfter} 秒后重试`,
-      );
-      return;
-    }
-    this.sendingCancelCode = true;
-    await this.noticeService.showLoading('sendingCode');
-    try {
-      const info = await this.userService.requestAccountDeletionCode();
-      this.setDeletionCodeInfo(info);
-      await this.noticeService.showToast('codeSent');
-    } catch (error) {
-      await this.showDeletionError(error, 'send');
-    } finally {
-      await this.noticeService.hideLoading();
-      this.sendingCancelCode = false;
-    }
-  }
-
-  private async cancelWithEmailCode(
-    value: unknown,
-  ): Promise<boolean> {
-    const enteredCode = String(value ?? '').trim();
-    const code = enteredCode || this.deletionCode;
-    if (!/^D-\d{6}$/.test(code)) {
-      await this.noticeService.showToast(ACCOUNT_DELETION_CODE_FORMAT_MESSAGE);
+  private async confirmDeletion(confirmation: unknown, epoch: number): Promise<boolean> {
+    if (this.cancellingAccount || epoch !== this.dataService.sessionEpoch) return false;
+    if (confirmation !== ACCOUNT_DELETION_CONFIRMATION) {
+      await this.noticeService.showToast(CONFIRMATION_MESSAGE);
       return false;
     }
-    if (this.cancellingAccount) return false;
-
-    this.deletionCode = code;
     this.cancellingAccount = true;
-    await this.noticeService.showLoading('cancelAccount');
     try {
+      await this.noticeService.showLoading('cancelAccount');
+      if (epoch !== this.dataService.sessionEpoch) return false;
       try {
-        await this.userService.cancelBlinkerAccount(code);
+        await this.userService.cancelBlinkerAccount(confirmation);
       } catch (error) {
-        await this.showDeletionError(error, 'delete');
+        if (epoch !== this.dataService.sessionEpoch) return false;
+        const message = error instanceof GatewayHttpError ? ACCOUNT_DELETION_ERROR_MESSAGES[error.code] : undefined;
+        await this.noticeService.showToast(message ?? '账号注销暂未完成，请稍后重试。');
         return false;
       }
-      this.resetDeletionState();
+      if (epoch !== this.dataService.sessionEpoch) return false;
       await this.logout();
       return true;
     } finally {
@@ -364,122 +301,7 @@ export class UserPage implements OnInit, OnDestroy {
     await this.authService.logout();
   }
 
-  private setDeletionCodeInfo(info: AccountDeletionCodeData): void {
-    this.deletionCodeInfo = info;
-    this.deletionCode = '';
-    this.clearAlertCodeInput();
-    this.resendAvailableAt = 0;
-    this.deletionCodeExpiresAt = Date.now() + info.expiresIn * 1000;
-    this.updateDeletionMessage();
-    this.startDeletionTimer();
-  }
-
-  private deletionMessage(): string {
-    const warning = '注销后相关数据将被永久删除且无法恢复。';
-    const codeRemaining = this.remainingSeconds(this.deletionCodeExpiresAt);
-    const resendRemaining = this.remainingSeconds(this.resendAvailableAt);
-    let verification = '请先发送注销验证码，再输入完整的 D- 前缀和 6 位数字。';
-    if (this.deletionCodeInfo) {
-      verification = codeRemaining > 0
-        ? `验证码已发送至 ${this.deletionCodeInfo.maskedEmail}，`
-          + `有效期剩余 ${this.formatDuration(codeRemaining)}。`
-        : `发送至 ${this.deletionCodeInfo.maskedEmail} 的验证码已失效，`
-          + '请手动重新发送。';
-    }
-    const retry = resendRemaining > 0
-      ? ` 请在 ${this.formatDuration(resendRemaining)} 后重试发送。`
-      : '';
-    return warning + verification + retry;
-  }
-
-  private updateDeletionMessage(): void {
-    if (this.alert) this.alert.message = this.deletionMessage();
-  }
-
-  private startDeletionTimer(): void {
-    this.clearDeletionTimer();
-    if (
-      this.remainingSeconds(this.deletionCodeExpiresAt) === 0
-      && this.remainingSeconds(this.resendAvailableAt) === 0
-    ) {
-      return;
-    }
-    this.deletionCodeTimer = window.setInterval(() => {
-      this.updateDeletionMessage();
-      if (
-        this.remainingSeconds(this.deletionCodeExpiresAt) === 0
-        && this.remainingSeconds(this.resendAvailableAt) === 0
-      ) {
-        this.clearDeletionTimer();
-      }
-    }, 1000);
-  }
-
-  private clearDeletionTimer(): void {
-    window.clearInterval(this.deletionCodeTimer);
-    this.deletionCodeTimer = undefined;
-  }
-
-  private resetDeletionState(): void {
-    this.clearDeletionTimer();
-    this.deletionCodeInfo = undefined;
-    this.deletionCodeExpiresAt = 0;
-    this.deletionCode = '';
-    this.resendAvailableAt = 0;
-  }
-
-  private clearAlertCodeInput(): void {
-    if (!this.alert?.inputs?.length) return;
-    this.alert.inputs = this.alert.inputs.map((input, index) =>
-      index === 0 ? { ...input, value: '' } : input
-    );
-  }
-
   private remainingSeconds(expiresAt: number): number {
     return Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
-  }
-
-  private formatDuration(seconds: number): string {
-    const minutes = Math.floor(seconds / 60).toString().padStart(2, '0');
-    const remainder = (seconds % 60).toString().padStart(2, '0');
-    return `${minutes}:${remainder}`;
-  }
-
-  private async showDeletionError(
-    error: unknown,
-    action: 'send' | 'delete',
-  ): Promise<void> {
-    const gatewayError = error instanceof GatewayHttpError ? error : undefined;
-    const code = gatewayError?.code;
-    if (code === 'ACCOUNT_DELETION_CODE_RATE_LIMITED') {
-      const retryAfter = gatewayError?.retryAfterSeconds;
-      if (retryAfter !== undefined) {
-        this.resendAvailableAt = Date.now() + retryAfter * 1000;
-        this.updateDeletionMessage();
-        this.startDeletionTimer();
-        await this.noticeService.showToast(
-          `请求过于频繁，请在 ${retryAfter} 秒后重试`,
-        );
-        return;
-      }
-    }
-    if (
-      code === 'ACCOUNT_DELETION_CODE_EXPIRED'
-      || code === 'ACCOUNT_DELETION_CODE_CONSUMED'
-    ) {
-      this.deletionCodeExpiresAt = 0;
-      this.deletionCode = '';
-      this.updateDeletionMessage();
-    }
-    const message = code ? ACCOUNT_DELETION_ERROR_MESSAGES[code] : undefined;
-    if (message) {
-      await this.noticeService.showToast(message);
-      return;
-    }
-    await this.noticeService.showToast(
-      action === 'send'
-        ? ACCOUNT_DELETION_SEND_FAILED_MESSAGE
-        : ACCOUNT_DELETION_FAILED_MESSAGE,
-    );
   }
 }

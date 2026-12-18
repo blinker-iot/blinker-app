@@ -147,6 +147,26 @@ describe('AuthService Gateway authentication', () => {
   const loginResponse = (access = 'late-access') => ({ status: 200,
     data: { access_token: access, refresh_token: `${access}-refresh`, token_type: 'bearer' } });
 
+  it.each([
+    { ...loginResponse(), status: 401 },
+    { status: 200, data: { access_token: 'incomplete' } },
+  ])('does not commit a rejected or incomplete phone login', async response => {
+    const login = service.loginWithPhoneCode('13800000000', '012345');
+    httpTesting.expectOne(API.AUTH.PHONE_LOGIN).flush(response);
+    await expect(login).resolves.toBe(false);
+    expect(dataService.auth).toBeNull();
+  });
+
+  it('does not send a phone code to another region if the ALTCHA response arrives late', async () => {
+    const sent = service.sendPhoneCode('13800000000');
+    localStorage.setItem('service-region', 'Global');
+    httpTesting.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await expect(sent).resolves.toBe(false);
+    httpTesting.expectNone(API.AUTH.PHONE_CODE);
+  });
+
   it.each(['logout', 'clear', 'external-remove', 'region-switch'] as const)(
     'rejects an email response arriving after %s', async action => {
       const login = service.loginWithEmailCode('person@example.com', '654321');

@@ -8,7 +8,7 @@ import { firstValueFrom, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
-import { ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
+import { getServiceRegion, ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
 
 import {
   AilyResponse,
@@ -30,6 +30,8 @@ interface LoginAttempt {
   readonly epoch: number;
   readonly scope: AuthSessionScope;
 }
+
+type CodeSendResult = boolean | { retryAfterSeconds: number };
 
 export const GITHUB_CALLBACK_URL = 'tech.diandeng.iot://auth/github';
 const GITHUB_PENDING_KEY = 'github-login';
@@ -216,9 +218,34 @@ export class AuthService {
     }
   }
 
+  sendPhoneCode(phone: string): Promise<CodeSendResult> {
+    return this.sendCodeOnce({ phone });
+  }
+
+  async loginWithPhoneCode(phone: string, code: string): Promise<boolean | 'review_required'> {
+    if (getServiceRegion() !== 'China' || this.wechatBindingRunning
+      || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return false;
+    const attempt = this.beginLogin();
+    try {
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.PHONE_LOGIN, {
+          phone, code, device_id: this.dataService.getInstallationId(),
+        }),
+      );
+      const tokens = response?.status === 200 ? this.toTokenPair(response.data) : null;
+      return !!tokens && await this.storeLoginAuth(tokens, attempt);
+    } catch (error) {
+      if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError
+        && error.httpStatus === 409 && error.code === 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED') {
+        return 'review_required';
+      }
+      return false;
+    }
+  }
+
   sendEmailCode(email: string): Promise<boolean> {
     if (this.emailCodeRequest) return this.emailCodeRequest;
-    this.emailCodeRequest = this.sendEmailCodeOnce(email).finally(() => {
+    this.emailCodeRequest = this.sendCodeOnce({ email }).then(result => result === true).finally(() => {
       this.emailCodeRequest = null;
     });
     return this.emailCodeRequest;
@@ -625,7 +652,9 @@ export class AuthService {
     }
   }
 
-  private async sendEmailCodeOnce(email: string): Promise<boolean> {
+  private async sendCodeOnce(recipient: { email: string } | { phone: string }): Promise<CodeSendResult> {
+    const scope = captureAuthSessionScope();
+    if ('phone' in recipient && scope.region !== 'China') return false;
     try {
       const challenge = await firstValueFrom(
         this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE),
@@ -646,11 +675,19 @@ export class AuthService {
         salt: challenge.salt,
         signature: challenge.signature,
       });
-      const response = await firstValueFrom(
-        this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { email, altcha }),
-      );
+      if (!isAuthSessionScopeCurrent(scope)) return false;
+      const response = await firstValueFrom('phone' in recipient
+        ? this.http.post<AilyResponse<null>>(API.AUTH.PHONE_CODE, {
+          ...recipient, altcha, device_id: this.dataService.getInstallationId(),
+        })
+        : this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
       return response?.status === 200;
-    } catch {
+    } catch (error) {
+      if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
+        && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
+        && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        return { retryAfterSeconds: error.retryAfterSeconds };
+      }
       return false;
     }
   }

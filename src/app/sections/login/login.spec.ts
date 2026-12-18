@@ -1,4 +1,4 @@
-import { provideHttpClient } from '@angular/common/http';
+import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
@@ -7,6 +7,8 @@ import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { TipService } from '../../core/services/tip.service';
 import { BehaviorSubject } from 'rxjs';
 import { API } from '../../configs/api.config';
+import { ServiceRegion, setServiceRegion } from '../../configs/service-region.config';
+import { ServerInterceptor } from '../../core/injectable/server.interceptor';
 import { AppVisibilityService } from '../../core/services/app-visibility.service';
 import { AuthService } from '../../core/services/auth.service';
 import { DataService } from '../../core/services/data.service';
@@ -26,7 +28,8 @@ vi.mock('altcha-lib/v1', () => ({
 // Real LoginPage template and AuthService; every HTTP request stays in the
 // Angular testing backend. Manual detectChanges verifies the template contract,
 // not Android/NgZone/Ionic cached-route behavior or actual email delivery.
-async function render() {
+async function render(region: ServiceRegion = 'Global') {
+  setServiceRegion(region);
   const active = new BehaviorSubject(true);
   const notice = {
     showLoading: vi.fn().mockResolvedValue(undefined),
@@ -37,9 +40,9 @@ async function render() {
     imports: [LoginPage],
     providers: [
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
-      provideHttpClient(), provideHttpClientTesting(), AuthService,
+      provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(), AuthService,
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap({}) } } },
-      { provide: DataService, useValue: { auth: null } },
+      DataService,
       { provide: UserService, useValue: { getAllInfo: vi.fn() } },
       { provide: NoticeService, useValue: notice },
       { provide: NtfyService, useValue: { revoke: vi.fn() } },
@@ -52,8 +55,12 @@ async function render() {
   const fixture = TestBed.createComponent(LoginPage), page = fixture.componentInstance;
   fixture.detectChanges(); await fixture.whenStable();
   const element = fixture.nativeElement as HTMLElement;
-  const email = element.querySelector<HTMLInputElement>('input[name="email"]')!;
-  email.value = 'offline@example.invalid'; email.dispatchEvent(new Event('input', { bubbles: true }));
+  function enter(name: string, value: string) {
+    const input = element.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (region === 'Global') enter('email', 'offline@example.invalid');
   fixture.detectChanges(); await fixture.whenStable();
   const button = element.querySelector<HTMLButtonElement>('.send-code-btn')!;
   const http = TestBed.inject(HttpTestingController);
@@ -78,18 +85,159 @@ async function render() {
     expect(request.request.body.email).toBe('offline@example.invalid');
     return request;
   }
-  return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest };
+  return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest, enter };
 }
 
-describe('Login email-code production template and lifecycle', () => {
+describe('Login code production template and lifecycle', () => {
   afterEach(() => {
     try { TestBed.inject(HttpTestingController).verify(); }
     finally {
       TestBed.resetTestingModule();
+      localStorage.clear();
       // A failed lifecycle regression must not leak its fake interval to peers.
       if (vi.isFakeTimers()) vi.clearAllTimers();
       vi.useRealTimers(); vi.restoreAllMocks();
     }
+  });
+
+  it('defaults to SMS in China and signs in with the same installation used to request the code', async () => {
+    const f = await render('China');
+    expect(f.element.querySelector('input[name="phone"][type="tel"]')).toBeTruthy();
+    expect(f.element.textContent).not.toContain('+86');
+    f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    const sent = f.http.expectOne({ method: 'POST', url: API.BASE_URL + '/api/v1/auth/phone/code' });
+    expect(sent.request.body).toEqual({
+      phone: '13800000000', altcha: expect.any(String), device_id: expect.any(String),
+    });
+    sent.flush({ status: 200, data: null }); await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledWith('smsCodeSent');
+    expect(f.button.disabled).toBe(true);
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne({ method: 'POST', url: API.BASE_URL + '/api/v1/auth/phone/login' });
+    expect(request.request.body).toEqual({
+      phone: '13800000000', code: '012345', device_id: sent.request.body.device_id,
+    });
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: true } });
+    await login;
+    expect(TestBed.inject(AuthService).isLogin()).toBe(true);
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('switches to email from the Aily account hint without submitting the form', async () => {
+    const f = await render('China');
+    const tip = f.element.querySelector('.login-btn + .login-consent + .account-tip')!;
+    const methods = f.element.querySelector('.social-buttons')!;
+    expect(methods.children[0].matches('button[value="email"]')).toBe(true);
+    expect(methods.children[1].matches('.github-btn')).toBe(true);
+    expect(methods.children[2].matches('.wechat-btn')).toBe(true);
+    expect(f.element.querySelector('.social-login + .console-link-entry')).toBeTruthy();
+    expect(tip.textContent).not.toContain('ACCOUNT.PHONE_LOGIN_TIP');
+    expect(tip.textContent).toContain('ACCOUNT.HAVE_AILY_ACCOUNT');
+    const link = tip.querySelector<HTMLButtonElement>('button')!;
+    expect(link.textContent).toContain('ACCOUNT.USE_EMAIL_LOGIN');
+    expect(link.type).toBe('button');
+    link.click(); await f.settle();
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(methods.children[0].matches('button[value="phone"]')).toBe(true);
+    expect(f.element.querySelector('.login-tip')).toBeNull();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+  });
+
+  it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    async function send(phone: string) {
+      f.enter('phone', phone); await f.settle();
+      expect(f.button.disabled).toBe(false);
+      f.button.click(); await f.settle();
+      f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+        algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+      });
+      await f.settle();
+      return f.http.expectOne(API.AUTH.PHONE_CODE);
+    }
+    (await send('13800000000')).flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '3600' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    expect(f.button.textContent?.trim()).toBe('3600s');
+    (await send('13800000001')).flush({ status: 200 }); await f.settle();
+    expect(f.page.countdown).toBe(60);
+    f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    vi.setSystemTime(Date.now() + 61_000);
+    f.element.querySelector<HTMLButtonElement>('button[value="phone"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    f.enter('phone', '13800000000'); await f.settle();
+    expect(f.button.disabled).toBe(true);
+    expect(f.page.countdown).toBe(3539);
+  });
+
+  it('suggests the original sign-in method when phone ownership needs review', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_LOGIN).flush(
+      { errorCode: 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED', errorMessage: 'internal detail' },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await login;
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('phoneAccountReviewRequired');
+    expect(TestBed.inject(AuthService).isLogin()).toBe(false);
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('validates mainland numbers and six SMS digits, and keeps the email fallback independent', async () => {
+    const f = await render('China');
+    expect(f.element.querySelector('form button[value="email"]')).toBeNull();
+    expect(f.element.querySelector('.social-buttons button[value="phone"]')).toBeNull();
+    f.enter('phone', '12000000000');
+    f.button.click(); await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledWith('needValidPhone');
+    f.enter('phone', '13800000000');
+    f.enter('code', '01234a'); await f.page.login();
+    expect(f.notice.showToast).toHaveBeenCalledWith('needSmsCode');
+    f.page.startCountdown();
+    f.element.querySelector<HTMLButtonElement>('.social-buttons button[value="email"]')!.click(); await f.settle();
+    expect(f.element.querySelector('.social-buttons button[value="email"]')).toBeNull();
+    expect(f.page.code).toBe('');
+    expect(f.button.disabled).toBe(false);
+    f.enter('email', 'offline@example.invalid');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 429 }); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.social-buttons button[value="phone"]')!.click(); await f.settle();
+    expect(f.element.querySelector('input[name="phone"]')).toBeTruthy();
+    expect(f.button.disabled).toBe(true);
+  });
+
+  it('resets the cached sign-in form after changing service regions', async () => {
+    const f = await render('Development');
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('button[value="phone"]')).toBeNull();
+    f.page.ionViewWillLeave();
+    setServiceRegion('China');
+    f.page.ionViewWillEnter(); await f.settle();
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    f.page.ionViewWillLeave();
+    setServiceRegion('Global');
+    f.page.ionViewWillEnter(); await f.settle();
+    expect(f.element.querySelector('input[name="phone"]')).toBeNull();
+    expect(f.element.querySelectorAll('.social-buttons button')).toHaveLength(2);
+    expect(f.page.code).toBe('');
   });
 
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {
@@ -388,7 +536,7 @@ describe('social login page availability', () => {
     f.fixture.destroy(); f.http.verify();
   });
   it('shows the email choice only after authorization, and clears codes on back and cancel', async () => {
-    const f = await render();
+    const f = await render('China');
     const auth = TestBed.inject(AuthService);
     const binding = vi.spyOn(auth, 'wechatNeedsBinding', 'get').mockReturnValue(true);
     const cancel = vi.spyOn(auth, 'cancelEmailWechatBinding');
@@ -398,6 +546,7 @@ describe('social login page availability', () => {
     f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
     await f.settle();
     expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('.login-tip')?.textContent?.trim()).toBe('ACCOUNT.WECHAT_BIND_TIP');
     expect(f.element.querySelector('.social-buttons')).toBeNull();
     f.page.code = '123456';
     f.element.querySelector<HTMLButtonElement>('form .back-to-email-btn')!.click();

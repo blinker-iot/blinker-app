@@ -142,12 +142,16 @@ export class ServerInterceptor implements HttpInterceptor {
       catchError((error: unknown) => {
         authDiagnostics.record('request-error', error instanceof HttpErrorResponse ? error.status : 0);
         if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
+        if (error instanceof HttpErrorResponse && error.status === 401
+          && prepared.method === 'DELETE' && prepared.url === API.ACCOUNT.ROOT) {
+          authDiagnostics.record('session-retained', 401, 'AUTH_OPERATION_ONLY');
+          return throwError(() => this.normalizeError(error));
+        }
         if (
           error instanceof HttpErrorResponse &&
           error.status === 401 &&
           this.isProtected(prepared) &&
           !this.isConsoleViewUrl(prepared.url) &&
-          !this.isAccountDeletionTokenMissing(prepared.url, error) &&
           !prepared.context.get(REQUEST_RETRIED) &&
           !prepared.context.get(GATEWAY_NO_AUTH_REPLAY) &&
           !!this.dataService.auth?.refreshToken
@@ -162,10 +166,6 @@ export class ServerInterceptor implements HttpInterceptor {
             catchError((refreshError: unknown) => {
               if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
               const normalized = this.normalizeError(refreshError);
-              if (this.isAccountDeletionUrl(prepared.url)) {
-                authDiagnostics.record('session-retained', null, 'AUTH_OPERATION_ONLY');
-                return throwError(() => normalized);
-              }
               const matchesCurrent = this.requestMatchesCurrentSession(prepared);
               // A late GET can share the same refresh after its bearer rotates.
               // Only the original binding, epoch and region may see the failure.
@@ -209,10 +209,6 @@ export class ServerInterceptor implements HttpInterceptor {
                     replayError instanceof HttpErrorResponse &&
                     replayError.status === 401
                   ) {
-                    if (this.isAccountDeletionUrl(replay.url)) {
-                      authDiagnostics.record('session-retained', 401, 'AUTH_OPERATION_ONLY');
-                      return throwError(() => this.normalizeError(replayError));
-                    }
                     if (
                       !this.tokensMatchCurrentSession(tokens) ||
                       this.refreshInFlightFor(tokens)
@@ -621,6 +617,8 @@ export class ServerInterceptor implements HttpInterceptor {
     }
     return [
       API.AUTH.ALTCHA_CHALLENGE,
+      API.AUTH.PHONE_CODE,
+      API.AUTH.PHONE_LOGIN,
       API.AUTH.EMAIL_CODE,
       API.AUTH.EMAIL_LOGIN,
       API.AUTH.GITHUB_START,
@@ -676,20 +674,6 @@ export class ServerInterceptor implements HttpInterceptor {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
-  }
-
-  private isAccountDeletionTokenMissing(
-    url: string,
-    error: HttpErrorResponse,
-  ): boolean {
-    if (!this.isAccountDeletionUrl(url)) return false;
-    const body = this.isRecord(error.error) ? error.error : {};
-    return body['errorCode'] === 'AUTH_TOKEN_MISSING'
-      || body['code'] === 'AUTH_TOKEN_MISSING';
-  }
-
-  private isAccountDeletionUrl(url: string): boolean {
-    return url === API.ACCOUNT.ROOT || url === API.ACCOUNT.DELETION_CODE;
   }
 
   private parseRetryAfter(value: string | null | undefined): number | undefined {

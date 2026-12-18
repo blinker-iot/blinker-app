@@ -4,6 +4,7 @@ import { Wechat } from 'capacitor-wechat';
 import { BehaviorSubject } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LoginPage } from './login';
+import { setServiceRegion } from '../../configs/service-region.config';
 
 vi.mock('capacitor-wechat', () => ({ Wechat: { isInstalled: vi.fn() } }));
 
@@ -14,6 +15,7 @@ function deferred<T>() {
 }
 
 function setup() {
+  setServiceRegion('Global');
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);

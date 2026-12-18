@@ -67,8 +67,8 @@ describe('ServerInterceptor', () => {
     vi.restoreAllMocks();
   });
 
-  it.each([API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN, API.AUTH.WECHAT_MOBILE_COMPLETE,
-    API.AUTH.WECHAT_MOBILE_BIND])('keeps anonymous mobile auth isolated from an old session at %s', async url => {
+  it.each([API.AUTH.PHONE_CODE, API.AUTH.PHONE_LOGIN, API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN,
+    API.AUTH.WECHAT_MOBILE_COMPLETE, API.AUTH.WECHAT_MOBILE_BIND])('keeps anonymous mobile auth isolated from an old session at %s', async url => {
     const body = url === API.AUTH.WECHAT_MOBILE_BIND ? { pending_ticket: 'ticket' } : {};
     const operation = firstValueFrom(http.post(url, body, { headers: { Authorization: 'Bearer stale' } }));
     const request = httpTesting.expectOne(url);
@@ -456,25 +456,13 @@ describe('ServerInterceptor', () => {
     request.flush({ message: 1000, detail: { items: [] } });
   });
 
-  it('preserves exact account-deletion bodies with Bearer and JSON headers', () => {
-    http.post(API.ACCOUNT.DELETION_CODE, {}).subscribe();
-    const codeRequest = httpTesting.expectOne(API.ACCOUNT.DELETION_CODE);
-    expect(codeRequest.request.method).toBe('POST');
-    expect(codeRequest.request.body).toEqual({});
-    expect(codeRequest.request.headers.get('Authorization')).toBe(
-      'Bearer old-access',
-    );
-    expect(codeRequest.request.headers.get('Content-Type')).toBe(
-      'application/json',
-    );
-    codeRequest.flush({ status: 200, data: {} });
-
+  it('preserves the account deletion confirmation with Bearer and JSON headers', () => {
     http.delete(API.ACCOUNT.ROOT, {
-      body: { code: 'D-123456' },
+      body: { confirmation: '我确认要注销' },
     }).subscribe();
     const deleteRequest = httpTesting.expectOne(API.ACCOUNT.ROOT);
     expect(deleteRequest.request.method).toBe('DELETE');
-    expect(deleteRequest.request.body).toEqual({ code: 'D-123456' });
+    expect(deleteRequest.request.body).toEqual({ confirmation: '我确认要注销' });
     expect(deleteRequest.request.headers.get('Authorization')).toBe(
       'Bearer old-access',
     );
@@ -486,12 +474,12 @@ describe('ServerInterceptor', () => {
 
   it('normalizes Retry-After without exposing response headers wholesale', () => {
     let received: unknown;
-    http.post(API.ACCOUNT.DELETION_CODE, {}).subscribe({
+    http.post(API.AUTH.EMAIL_CODE, {}).subscribe({
       error: (error) => (received = error),
     });
-    httpTesting.expectOne(API.ACCOUNT.DELETION_CODE).flush(
+    httpTesting.expectOne(API.AUTH.EMAIL_CODE).flush(
       {
-        errorCode: 'ACCOUNT_DELETION_CODE_RATE_LIMITED',
+        errorCode: 'RATE_LIMITED',
         errorMessage: 'upstream internal diagnostic',
       },
       {
@@ -503,77 +491,21 @@ describe('ServerInterceptor', () => {
 
     expect(received).toBeInstanceOf(GatewayHttpError);
     expect(received).toMatchObject({
-      code: 'ACCOUNT_DELETION_CODE_RATE_LIMITED',
+      code: 'RATE_LIMITED',
       retryAfterSeconds: 37,
     });
   });
 
-  it('does not clear or refresh the session for deletion AUTH_TOKEN_MISSING', () => {
-    let received: unknown;
-    http.delete(API.ACCOUNT.ROOT, {
-      body: { code: 'D-123456' },
-    }).subscribe({ error: (error) => (received = error) });
-    httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
-      { errorCode: 'AUTH_TOKEN_MISSING' },
-      { status: 401, statusText: 'Unauthorized' },
-    );
-
+  it.each(['AUTH_TOKEN_MISSING', 'AUTH_TOKEN_EXPIRED'])('does not replay deletion on 401 %s', async code => {
+    const operation = firstValueFrom(http.delete(API.ACCOUNT.ROOT, {
+      body: { confirmation: '我确认要注销' },
+    }));
+    httpTesting.expectOne(API.ACCOUNT.ROOT).flush({ errorCode: code }, {
+      status: 401, statusText: 'Unauthorized',
+    });
     httpTesting.expectNone(API.AUTH.REFRESH);
-    expect(received).toMatchObject({ code: 'AUTH_TOKEN_MISSING' });
-    expect(dataService.auth?.accessToken).toBe('old-access');
-    expect(navigateRoot).not.toHaveBeenCalled();
-  });
-
-  it('preserves the refreshed session when deletion replay lacks a token', async () => {
-    let received: unknown;
-    http.delete(API.ACCOUNT.ROOT, {
-      body: { code: 'D-123456' },
-    }).subscribe({ error: (error) => (received = error) });
-    httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
-      { errorCode: 'AUTH_TOKEN_EXPIRED' },
-      { status: 401, statusText: 'Unauthorized' },
-    );
-    httpTesting.expectOne(API.AUTH.REFRESH).flush({
-      status: 200,
-      data: {
-        access_token: 'new-access',
-        refresh_token: 'new-refresh',
-        token_type: 'bearer',
-      },
-    });
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    const replay = httpTesting.expectOne(API.ACCOUNT.ROOT);
-    expect(replay.request.body).toEqual({ code: 'D-123456' });
-    expect(replay.request.headers.get('Authorization')).toBe(
-      'Bearer new-access',
-    );
-    replay.flush(
-      { errorCode: 'AUTH_TOKEN_MISSING' },
-      { status: 401, statusText: 'Unauthorized' },
-    );
-
-    expect(received).toMatchObject({ code: 'AUTH_TOKEN_MISSING' });
-    expect(dataService.auth?.accessToken).toBe('new-access');
-    expect(navigateRoot).not.toHaveBeenCalled();
-  });
-
-  it('does not clear the session when deletion token refresh fails', async () => {
-    let received: unknown;
-    http.post(API.ACCOUNT.DELETION_CODE, {}).subscribe({
-      error: (error) => (received = error),
-    });
-    httpTesting.expectOne(API.ACCOUNT.DELETION_CODE).flush(
-      { errorCode: 'AUTH_TOKEN_EXPIRED' },
-      { status: 401, statusText: 'Unauthorized' },
-    );
-    httpTesting.expectOne(API.AUTH.REFRESH).flush(
-      { errorCode: 'AUTH_REFRESH_TOKEN_EXPIRED' },
-      { status: 401, statusText: 'Unauthorized' },
-    );
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    expect(received).toMatchObject({ code: 'AUTH_REFRESH_TOKEN_EXPIRED' });
+    httpTesting.expectNone(API.ACCOUNT.ROOT);
+    await expect(operation).rejects.toMatchObject({ code });
     expect(dataService.auth?.accessToken).toBe('old-access');
     expect(navigateRoot).not.toHaveBeenCalled();
   });
@@ -1434,24 +1366,24 @@ describe('ServerInterceptor', () => {
 
   it('never replays an old-session write against a newly signed-in account', async () => {
     let received: unknown;
-    http.delete(API.ACCOUNT.ROOT).subscribe({
+    http.put(API.ACCOUNT.REGIONS, {}).subscribe({
       error: (error) => (received = error),
     });
-    const oldDelete = httpTesting.expectOne(API.ACCOUNT.ROOT);
+    const oldWrite = httpTesting.expectOne(API.ACCOUNT.REGIONS);
 
     await dataService.setAuthData({
       accessToken: 'other-account-access',
       refreshToken: 'other-account-refresh',
       tokenType: 'bearer',
     });
-    oldDelete.flush(
+    oldWrite.flush(
       { errorCode: 'AUTH_TOKEN_EXPIRED' },
       { status: 401, statusText: 'Unauthorized' },
     );
 
     expect(received).toBeInstanceOf(GatewayHttpError);
     httpTesting.expectNone(API.AUTH.REFRESH);
-    httpTesting.expectNone(API.ACCOUNT.ROOT);
+    httpTesting.expectNone(API.ACCOUNT.REGIONS);
     expect(dataService.auth?.accessToken).toBe('other-account-access');
     expect(navigateRoot).not.toHaveBeenCalled();
   });
