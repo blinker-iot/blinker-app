@@ -91,7 +91,7 @@ export class UpdateService implements OnDestroy {
           }
         }));
         const events = ['download', 'downloadComplete', 'downloadFailed', 'updateFailed'];
-        if (this.nativeAutomatic) events.push('updateCheckResult', 'updateAvailable');
+        if (this.nativeAutomatic) events.push('updateCheckResult', 'updateAvailable', 'setNext');
         for (const name of events) {
           if (this.destroyed) break;
           await add(this.native.addListener(name, event => { if (listening) this.nativeEvent(name, event); }));
@@ -340,7 +340,12 @@ export class UpdateService implements OnDestroy {
     if (next != null) {
       const pending = this.bundle(next);
       const matches = bundles.filter(bundle => bundle.id === pending.id);
-      if (!['pending', 'success'].includes(pending.status) || matches.length !== 1 || !this.sameCandidate(pending, matches[0]))
+      // Capgo's raw list contains downloaded IDs only. A scheduled return to
+      // the built-in package has no download entry and needs no JS mutation.
+      const builtinRecovery = auto.enabled && active.id !== 'builtin' && pending.id === 'builtin'
+        && pending.status === 'success' && !pending.checksum && matches.length === 0;
+      if (!builtinRecovery && (!['pending', 'success'].includes(pending.status)
+        || matches.length !== 1 || !this.sameCandidate(pending, matches[0])))
         throw new Error('NEXT_UNRESOLVED');
       this.selected = pending;
     } else if (this.selected && (auto.enabled || changed || !bundles.some(bundle => this.sameCandidate(this.selected, bundle)))) this.selected = undefined;
@@ -373,6 +378,12 @@ export class UpdateService implements OnDestroy {
   }
   private nativeEvent(name: string, event: any): void {
     if (this.destroyed || !this.state.supported) return;
+    if (name === 'setNext') {
+      // Native can commit next well after the download notifications. Trust
+      // only the fresh getNextBundle/list pair, never the event payload.
+      if (this.nativeAutomatic) this.requestNativeRefresh();
+      return;
+    }
     if (name === 'updateCheckResult') {
       if (!this.nativeAutomatic || !this.active || this.nativeWorking || this.selected
         || event?.bundle?.id !== this.currentId || event.bundle.version !== this.currentVersion) return;
@@ -404,6 +415,7 @@ export class UpdateService implements OnDestroy {
   }
   private bundle(value: any): AppBundle {
     if (!value || typeof value.id !== 'string' || !value.id.trim() || typeof value.version !== 'string'
+      || (value.checksum != null && typeof value.checksum !== 'string')
       || !value.version.trim() || !['pending', 'success', 'error', 'downloading', 'deleted', 'deleting'].includes(value.status)) throw new Error('INVALID_BUNDLE');
     return { id: value.id, version: value.version, status: value.status,
       ...(typeof value.checksum === 'string' ? { checksum: value.checksum } : {}) };

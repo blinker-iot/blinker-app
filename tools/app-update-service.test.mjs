@@ -153,6 +153,49 @@ register('native background activation reports the running version without claim
   assert.equal(h.service.state.currentVersion,'2.0');assert.notEqual(h.service.state.phase,'current');
   assert.equal(h.service.state.availableVersion,'');h.service.ngOnDestroy();
 });
+register('a scheduled native recovery to builtin is independent of the downloaded bundle cache',async()=>{
+  const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;
+  const installed={...h.candidate,status:'success',checksum:'1'.repeat(64)};
+  h.native.current=async()=>({bundle:installed});
+  // Capgo Android raw list includes only ten-character download IDs, never "builtin".
+  h.native.list=async()=>({bundles:[installed]});
+  h.native.getNextBundle=async()=>h.active;
+  await h.service.init();
+  assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'1.0');
+  assert.equal(h.service.state.cached,false);
+  await h.service.applyUpdate();await h.service.checkUpdate(true);
+  h.pause();h.native.current=async()=>({bundle:h.active});h.native.getNextBundle=async()=>null;
+  h.resume();await turn();
+  assert.equal(h.service.state.phase,'activated');assert.equal(h.service.state.currentVersion,'1.0');
+  assert.equal(h.service.state.availableVersion,'');assert.deepEqual(h.calls,[]);
+  h.service.ngOnDestroy();
+});
+register('only an explicit native builtin recovery may bypass a missing download cache entry',async()=>{
+  for(const [nativeAuto,change] of [[false,{}],[true,{status:'pending'}],[true,{status:'error'}],
+    [true,{checksum:'unexpected'}],[true,{checksum:1}],[true,{id:'missing-id'}]]){
+    const h=harness({nativeAuto});
+    h.native.current=async()=>({bundle:h.candidate});
+    h.native.list=async()=>({bundles:[h.candidate]});
+    h.native.getNextBundle=async()=>({...h.active,...change});
+    await h.service.init();
+    assert.equal(h.service.state.error,'read');assert.deepEqual(h.calls,[]);
+    h.service.ngOnDestroy();
+  }
+});
+register('a native setNext after the early download events triggers a fresh read, not a selection from the event',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness({nativeAuto:true});
+  await h.service.init();
+  h.native.list=async()=>({bundles:[h.candidate]});
+  h.events.get('downloadComplete')({bundle:h.candidate});await turn();
+  t.mock.timers.tick(1000);await turn();
+  h.events.get('setNext')?.({bundle:h.candidate});await turn();
+  assert.notEqual(h.service.state.phase,'ready');
+  h.native.getNextBundle=async()=>h.candidate;
+  h.events.get('setNext')?.({bundle:{...h.candidate,id:'stale-id',version:'999.0'}});await turn();
+  assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.availableVersion,'2.0');
+  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+});
 register('a reused bundle ID with different content cannot confirm native activation',async()=>{
   const h=harness({nativeAuto:true});
   h.native.list=async()=>({bundles:[h.active,h.candidate]});h.native.getNextBundle=async()=>h.candidate;
