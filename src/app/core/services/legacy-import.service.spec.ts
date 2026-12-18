@@ -57,7 +57,8 @@ describe('legacy source inventory', () => {
       config: { headerStyle: 'dark', background: { ...background, secret: 'private' }, token: 'private' },
       dashboard: [{ ...label, val: 'private', icon: '//private.invalid/icon.png' }],
     };
-    const record = { ...summary, snapshot: { ...summary.snapshot, layout: { format: 'layouter', data } } };
+    const record = { ...summary, snapshot: { ...summary.snapshot, mode: 'ble',
+      display: { image: 'plant2.png', url: 'https://private.invalid/never-copy' }, layout: { format: 'layouter', data } } };
     const online = harness(vi.fn().mockReturnValue(of({ status: 200, data: record })));
     await online.service.detail(source);
     const key = previewKey(online.data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
@@ -66,15 +67,21 @@ describe('legacy source inventory', () => {
     const cached = await cold.service.detail(source, true);
     const doc = readOriginalDocument(cached.snapshot.layout)!;
     expect(cached.previewOnly).toBe(true);
+    expect(cached.snapshot.display).toEqual({ image: 'plant2' });
+    expect(cached.snapshot.mode).toBe('ble');
     expect(doc.config).toEqual({ headerStyle: 'dark', headerColor: 'transparent', background });
     expect(doc.dashboard[0]).toMatchObject(label);
 
     // Reapply the display allowlist even when reading old or modified storage.
     const stored = JSON.parse(localStorage.getItem(key)!);
     stored[0].snapshot.layout.data.config.background.img = 'https://private.invalid/untrusted.jpg';
+    stored[0].snapshot.display.image = 'https://private.invalid/untrusted.png';
+    stored[0].snapshot.mode = 'not-a-mode';
     localStorage.setItem(key, JSON.stringify(stored));
     const checked = await cold.service.detail(source, true);
     expect(readOriginalDocument(checked.snapshot.layout)?.config).toEqual(originalSkin());
+    expect(checked.snapshot.display?.['image']).not.toContain('private');
+    expect(checked.snapshot.mode).toBeUndefined();
   });
 
   it('does not reuse a preview across a target change, account, server or access denial', async () => {

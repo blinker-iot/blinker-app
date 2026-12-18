@@ -3,7 +3,8 @@ import { ChangeDetectionStrategy, Component, computed, DestroyRef, OnInit, signa
 import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, RouterModule } from '@angular/router';
 import { combineLatest, filter, map, startWith } from 'rxjs';
-import { canUseLegacySource, legacyImportPath } from '../../../core/model/legacy-import.model';
+import { LegacyDeviceCard, LegacyDeviceGrid } from '../../../core/components/legacy-device-card/legacy-device-card.component';
+import { legacyImportPath } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 
@@ -11,7 +12,7 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
   selector: 'app-legacy-import-cards',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, RouterModule],
+  imports: [CommonModule, RouterModule, LegacyDeviceCard, LegacyDeviceGrid],
   template: `
     @if (state() === 'loading' && !cards().length) {
       <p class="import-notice" role="status">正在读取旧设备资料…</p>
@@ -22,28 +23,18 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
         <button type="button" (click)="refresh()">重试</button>
       </div>
     }
-    @for (record of cards(); track path(record)) {
-      <a class="source" [routerLink]="path(record)">
-        <strong>{{ record.snapshot.displayName || record.snapshot.deviceName || '旧设备' }}</strong>
-        @if (record.previewOnly) {
-          <span>上次保存在本机的资料</span>
-          <span class="open">打开本机预览</span>
-        } @else {
-          <span>已同步，待接入{{ record.snapshot.disabled ? ' · 已禁用' : '' }}</span>
-          @if (!record.snapshot.disabled && !canUse(record, 'key')) {
-            <span>接入前需核对设备信息</span>
-          }
-          <span class="open">{{ record.snapshot.issues?.length ? '打开设备资料和同步说明' : '打开设备资料' }}</span>
+    @if (cards().length) {
+      <app-legacy-device-grid>
+        @for (record of cards(); track path(record)) {
+          <a class="source" [legacyDeviceCard]="record" [routerLink]="path(record)"></a>
         }
-      </a>
+      </app-legacy-device-grid>
     }
   `,
   styles: [`
     :host { display: block; }
-    .source { display: block; margin-bottom: 12px; padding: 16px; overflow-wrap: anywhere; color: var(--blinker-text-primary);
-      border: 1px solid var(--blinker-border); border-radius: var(--blinker-radius-card); background: var(--blinker-surface); text-decoration: none; }
-    .source span { display: block; margin-top: 6px; color: var(--ion-color-medium); font-size: 13px; }
-    .source .open, .import-notice button { color: var(--ion-color-primary); }
+    app-legacy-device-grid { margin: 0 -7px 12px; }
+    .import-notice button { color: var(--ion-color-primary); }
     .import-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px;
       margin: 0 0 12px; min-height: 44px; color: var(--blinker-text-secondary); font-size: 14px; }
     .import-notice button { flex: none; min-width: 44px; min-height: 44px; background: transparent; }
@@ -60,7 +51,6 @@ export class LegacyImportCards implements OnInit {
   readonly empty = computed(() => this.state() === 'ready' && !this.cards().length);
   private loading?: { epoch: number; account?: string };
   readonly path = legacyImportPath;
-  readonly canUse = canUseLegacySource;
   constructor(
     readonly imports: LegacyImportService,
     private readonly data: DataService,

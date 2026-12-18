@@ -191,19 +191,23 @@
                   <i class="fa-light fa-xmark" aria-hidden="true"></i>
                 </button>
               </header>
-              @for (result of sync.results; track $index) {
-                @if (sheet === '保存失败') {
+              @if (sheet === '保存失败') {
+                @for (result of sync.results; track $index) {
                   @if (result.code) {
                     <p class="notice">{{ result.sourceId || '无法识别的设备' }} · {{ issueText({ code: result.code }) }}</p>
                   }
-                } @else if (result.record && (sheet === '选择设备接入' || result.incomplete)) {
-                  @let record = result.record;
-                  <a class="source" [routerLink]="path(record)" (click)="sheet = undefined">
-                    <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
-                    <span>{{ record.snapshot.deviceName || record.sourceId }} · {{ record.logicalDeviceId ? '已注册' : record.snapshot.disabled ? '已禁用' : '待接入' }}</span>
-                    @if (sheet === '待核对资料') { <span>{{ reviewText(record) }}</span> }
-                  </a>
                 }
+              } @else {
+                <app-legacy-device-grid>
+                  @for (result of sync.results; track $index) {
+                    @if (result.record && (sheet === '选择设备接入' || result.incomplete)) {
+                      @let record = result.record;
+                      <a class="source" [legacyDeviceCard]="record" [identifier]="record.snapshot.deviceName || record.sourceId"
+                        [note]="sheet === '待核对资料' ? reviewText(record) : undefined"
+                        [routerLink]="path(record)" (click)="sheet = undefined"></a>
+                    }
+                  }
+                </app-legacy-device-grid>
               }
             </div>
           </ng-template>

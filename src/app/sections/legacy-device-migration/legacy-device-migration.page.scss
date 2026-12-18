@@ -74,8 +74,6 @@ button { min-height: 44px; padding: 12px 16px; border-radius: 10px; color: var(-
 button:disabled { opacity: .5; }
 .notice { padding: 12px; background: var(--blinker-bg); border-radius: 10px; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; gap: 12px; }
-.source { display: block; padding: 14px 0; border-bottom: 1px solid var(--blinker-divider); color: var(--blinker-text-primary); text-decoration: none; }
-.source span { display: block; font-size: 13px; margin-top: 6px; color: var(--blinker-text-secondary); }
 dd { margin: 4px 0 14px; overflow-wrap: anywhere; } dt { color: var(--ion-color-medium); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow: auto; }
 details { margin: 4px 0; overflow-wrap: anywhere; }
@@ -208,7 +206,8 @@ ion-modal {
   overflow-y: auto;
   overflow-wrap: anywhere;
   max-height: 78vh;
-  header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
+  app-legacy-device-grid { margin: 6px -7px 12px; }
+  header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
   h2 { margin: 16px 0; }
 }
 @media (max-height: 740px) {

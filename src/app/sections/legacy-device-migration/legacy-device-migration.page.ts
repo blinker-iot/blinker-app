@@ -7,6 +7,7 @@ import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
+import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy-device-card/legacy-device-card.component';
 import {
   LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync,
   legacyImportPath, legacySource, canUseLegacySource,
@@ -45,7 +46,7 @@ const ISSUE_LABELS: Record<string, string> = {
   selector: 'app-legacy-device-migration',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, ImportedLayoutComponent],
+  imports: [CommonModule, FormsModule, RouterModule, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, ImportedLayoutComponent, LegacyDeviceCard, LegacyDeviceGrid],
   templateUrl: './legacy-device-migration.page.html',
   styleUrls: ['./legacy-device-migration.page.scss'],
 })

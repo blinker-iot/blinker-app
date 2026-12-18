@@ -1,0 +1,73 @@
+import { ChangeDetectionStrategy, Component, Input } from '@angular/core';
+import { canUseLegacySource, type LegacyImportRecord } from '../../model/legacy-import.model';
+import { legacyDeviceImage } from '../../model/legacy-device-image';
+
+@Component({
+  selector: 'app-legacy-device-grid',
+  standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: '<ng-content />',
+  styles: [`
+    :host { display: grid; gap: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    :host(:empty) { display: none; }
+    @media (min-width: 600px) {
+      :host { grid-template-columns: repeat(auto-fill, minmax(min(172px, 45%), 1fr)); }
+    }
+  `],
+})
+export class LegacyDeviceGrid {}
+
+// Keep navigation on the anchor. A legacy snapshot carries no live power or presence data.
+@Component({
+  selector: 'a[legacyDeviceCard]',
+  standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    <div class="card-face">
+      <div class="art-row">
+        <img class="device-art" [src]="image" alt="" loading="lazy" decoding="async" />
+        <span class="device-state" [class.registered]="status === '已注册'">
+          @if (status === '待接入') { <span class="sr-only">已同步，</span> }{{ status }}
+        </span>
+      </div>
+      <div class="name-row">
+        <strong class="device-name" [title]="name">{{ name }}</strong>
+        @if (bluetooth) {
+          <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>
+          <span class="sr-only">蓝牙设备</span>
+        }
+        @if (hasNote) {
+          <i class="fa-regular fa-circle-info" aria-hidden="true"></i>
+        }
+      </div>
+    </div>
+    @if (identifier) { <span class="device-id" [title]="identifier">{{ identifier }}</span> }
+    @if (note) { <span class="device-note">{{ note }}</span> }
+    <span class="sr-only">{{ action }}</span>
+  `,
+  styleUrl: './legacy-device-card.component.scss',
+})
+export class LegacyDeviceCard {
+  @Input() identifier?: string;
+  @Input() note?: string;
+  name = '';
+  image = '';
+  status = '';
+  action = '';
+  bluetooth = false;
+  hasNote = false;
+
+  @Input({ required: true }) set legacyDeviceCard(record: LegacyImportRecord) {
+    const s = record.snapshot;
+    this.name = s.displayName?.trim() || s.deviceName || '旧设备';
+    this.image = 'img/legacy-import/devices/' + legacyDeviceImage(s) + '.png';
+    this.bluetooth = s.mode === 'ble';
+    this.hasNote = !record.previewOnly && !!s.issues?.length;
+    this.status = record.previewOnly ? '本机预览'
+      : s.disabled ? '已禁用'
+      : record.logicalDeviceId ? '已注册'
+      : canUseLegacySource(record, 'key') ? '待接入' : '待核对';
+    this.action = record.previewOnly ? '打开本机预览'
+      : this.hasNote ? '打开设备资料和同步说明' : '打开设备资料';
+  }
+}

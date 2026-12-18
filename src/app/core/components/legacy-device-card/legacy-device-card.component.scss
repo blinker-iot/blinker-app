@@ -1,0 +1,59 @@
+// Blinker deviceblock uses a 29vw card, 8px corners and an upper-left 70px illustration.
+:host {
+  display: block;
+  box-sizing: border-box;
+  min-width: 0;
+  border-radius: 8px;
+  background: var(--blinker-surface, #fff);
+  color: var(--blinker-text-secondary, #666);
+  box-shadow: 0 0 10px rgba(0, 0, 0, .1);
+  text-decoration: none;
+  text-align: start;
+  font-size: 13px;
+  line-height: 1.3;
+  -webkit-tap-highlight-color: transparent;
+}
+:host(:focus-visible) { outline: 2px solid var(--ion-color-primary, #389bee); outline-offset: 2px; }
+:host(:active) { box-shadow: 0 0 0 2px var(--ion-color-primary, #389bee); }
+.card-face {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: clamp(96px, 29vw, 132px);
+  padding: clamp(7px, 2.1vw, 12px) 7% clamp(8px, 2.8vw, 14px);
+  gap: 3px;
+}
+.art-row, .name-row { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
+.art-row { align-items: flex-start; }
+.device-art {
+  width: clamp(54px, calc(29vw - 41px), 70px);
+  height: clamp(54px, calc(29vw - 41px), 70px);
+  object-fit: contain;
+  object-position: left top;
+  max-width: 54%;
+}
+.device-state { margin: 1px 1% 0 0; text-align: end; overflow-wrap: anywhere; }
+.registered { color: var(--ion-color-primary, #389bee); }
+.device-name {
+  font-weight: 400;
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.name-row i { color: var(--ion-color-medium, #999); font-size: 12px; }
+.device-id, .device-note { display: block; padding: 0 7% 9px; font-size: 12px; }
+.device-id { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.device-note { overflow-wrap: anywhere; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

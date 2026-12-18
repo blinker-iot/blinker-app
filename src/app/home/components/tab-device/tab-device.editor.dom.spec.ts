@@ -185,7 +185,7 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
 
   const migrated: LegacyImportRecord = {
     sourceCollection: 'devices', sourceId: '000000000000000000000001',
-    snapshot: { displayName: '台灯', layout: { format: 'layouter' }, issues: [] },
+    snapshot: { displayName: '台灯', display: { image: 'ownlight2.png' }, layout: { format: 'layouter' }, issues: [] },
   };
 
   function openImports(): HTMLElement {
@@ -221,6 +221,9 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     const cards = root.querySelectorAll('a.source');
     expect(cards).toHaveLength(2);
     expect(cards[0].getAttribute('href')).toContain('/legacy-device-migration/devices/' + migrated.sourceId);
+    expect(cards[0].querySelector('.device-art')?.getAttribute('src')).toBe('img/legacy-import/devices/ownlight2.png');
+    expect(cards[0].querySelector('.device-name')?.textContent).toBe('台灯');
+    expect(cards[0].querySelector('.switch, button')).toBeNull();
     expect(cards[0].textContent).toContain('已同步，待接入');
     expect(cards[0].textContent).toContain('打开设备资料');
     expect(cards[0].textContent).not.toMatch(/布局|损坏|预览/);

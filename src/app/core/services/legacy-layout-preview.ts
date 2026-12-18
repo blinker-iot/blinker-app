@@ -1,5 +1,6 @@
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
 import { legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { legacyDeviceImage } from '../model/legacy-device-image';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
 
 const MAX_LENGTH = 256 * 1024;
@@ -37,6 +38,8 @@ function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
   });
   return { ...legacySource(record), logicalDeviceId: id, previewOnly: true, snapshot: {
     displayName: snapshot.displayName.slice(0, 160), disabled: true,
+    display: { image: legacyDeviceImage(snapshot) },
+    ...(snapshot.mode === 'ble' ? { mode: 'ble' } : {}),
     layout: { format: 'dashboard', data: { config: originalSkin(doc), dashboard } },
   } };
 }
