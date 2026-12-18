@@ -327,6 +327,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       return '迁移授权已失效，已同步的资料会保留。请重新验证。';
     }
     if (error instanceof GatewayHttpError || error instanceof HttpErrorResponse) {
+      if (this.detail && status !== undefined && [0, 408, 502, 503, 504].includes(status)) {
+        return '暂时连不上服务，本机还没有可预览的设备界面。请在网络恢复后重新读取资料。';
+      }
       if (status === 0) return '网络请求失败，请重试';
       if (status === 400) return '请检查旧账号信息后重新验证';
       if (status === 403) return '当前账号无权迁入这些设备';

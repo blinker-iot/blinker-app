@@ -28,6 +28,22 @@ function harness() {
   return { page, imports, data, router, nav };
 }
 describe('legacy device automatic import', () => {
+  it('explains when only a card exists, then retries the detail without granting access from the card', async () => {
+    const { data, nav, router } = harness();
+    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status: 0 }))
+      .mockResolvedValueOnce(item);
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage({ detail } as any, data as any, route as any, nav as any, router as any);
+    await page.ionViewWillEnter();
+    expect(page.error).toContain('本机还没有可预览的设备界面');
+    expect(page.selected).toBeUndefined();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.refresh();
+    expect(page.error).toBe('');
+    expect(page.selected).toBe(item);
+    expect(detail).toHaveBeenCalledTimes(2);
+  });
+
   it('shows only progress between the account form and the result, including when all records need review', { timeout: 20000 }, async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     let finish!: (value: unknown) => void;

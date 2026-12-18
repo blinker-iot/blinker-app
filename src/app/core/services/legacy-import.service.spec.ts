@@ -26,6 +26,114 @@ describe('legacy source inventory', () => {
   const page = (items: any[]) => of({ status: 200, data: { items, nextCursor: null } });
   const offline = () => throwError(() => new GatewayHttpError({ httpStatus: 503, code: 'TEMP', message: 'test' }));
 
+  const coldCards = async () => {
+    const { service } = harness(vi.fn().mockImplementation(offline));
+    await expect(service.load()).rejects.toMatchObject({ httpStatus: 503 });
+    return service.records.value;
+  };
+
+  it('restores twelve unbound directory-only cards after a cold outage without inventing layouts or enrollment', async () => {
+    const rows = Array.from({ length: 13 }, (_, i) => ({
+      ...source, sourceId: i.toString(16).padStart(24, 'a'), snapshot: {
+        ...full.snapshot, displayName: '盆栽' + i, mode: 'ble', deviceMac: 'private-mac',
+        display: { image: 'plant2.png', password: 'private-key' },
+        layout: i === 0 ? undefined : i === 1 ? { format: 'none' } : full.snapshot.layout,
+      },
+    }));
+    const { service, get, data } = harness(vi.fn()
+      .mockReturnValueOnce(of({ status: 200, data: { items: rows.slice(0, 6), nextCursor: 'next' } }))
+      .mockReturnValueOnce(page(rows.slice(6))).mockImplementation(offline));
+    await service.load();
+    expect(get).toHaveBeenCalledTimes(2);
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key)).toBeNull();
+    const raw = localStorage.getItem(key + 'cards:1')!;
+    expect(raw.length).toBeLessThanOrEqual(16 * 1024);
+    expect(raw).not.toMatch(/old-id|private|secret|sensitive|dashboard|客厅/);
+    await expect(service.load()).rejects.toThrow();
+    expect(service.records.value).toEqual(rows); // The current session outranks summaries.
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toThrow();
+    expect(cold.service.records.value).toHaveLength(12);
+    for (const [i, card] of cold.service.records.value.entries()) {
+      expect(card).toEqual({ sourceCollection: 'devices', sourceId: rows[i].sourceId, logicalDeviceId: null, previewOnly: true,
+        snapshot: { displayName: '盆栽' + i, disabled: true, mode: 'ble', display: { image: 'plant2' }, layout: { format: 'none' } } });
+      expect(hasLegacyLayout(card)).toBe(false);
+      expect(canUseLegacySource(card, 'key')).toBe(false);
+      expect(canUseLegacySource(card, 'ble')).toBe(false);
+    }
+    await expect(cold.service.detail(rows[0], true)).rejects.toMatchObject({ httpStatus: 503 });
+    await expect(cold.service.enrollmentSource({ get: (key: keyof typeof source) => rows[0][key] } as any, 'key'))
+      .rejects.toMatchObject({ httpStatus: 503 });
+  });
+
+  it('fills only the missing card alongside eleven verified offline previews', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => ({ ...summary, sourceId: i.toString(16).padStart(24, 'b'), logicalDeviceId: null }));
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+    await service.load();
+    for (const row of rows.slice(1)) {
+      get.mockReturnValueOnce(of({ status: 200, data: { ...row, snapshot: full.snapshot } }));
+      await service.detail(row);
+    }
+    const restored = await coldCards();
+    expect(restored).toHaveLength(12);
+    expect(restored.map(row => row.sourceId)).toEqual(rows.map(row => row.sourceId));
+    expect(restored.filter(row => row.snapshot.layout?.format === 'dashboard')).toHaveLength(11);
+    expect(restored.filter(row => row.snapshot.layout?.format === 'none').map(row => row.sourceId)).toEqual([rows[0].sourceId]);
+  });
+
+  it('ignores an interrupted page and rebuilds the display allowlist on local reads', async () => {
+    const { service, get, data } = harness(vi.fn().mockReturnValueOnce(page([source])).mockImplementation(offline));
+    await service.load();
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1';
+    const mixed = { ...JSON.parse(localStorage.getItem(key)!)[0], parameters: { unsafe: true }, snapshot: {
+      ...full.snapshot, disabled: true, display: { image: 'https://private.invalid' },
+    } };
+    localStorage.setItem(key, JSON.stringify([mixed]));
+    get.mockReturnValueOnce(of({ status: 200, data: { items: [{ ...source, sourceId: 'b'.repeat(24) }], nextCursor: 'more' } }));
+    await expect(service.load()).rejects.toThrow();
+    const cold = await coldCards();
+    expect(cold).toEqual([{ sourceId: source.sourceId, sourceCollection: 'devices', logicalDeviceId: null, previewOnly: true,
+      snapshot: { displayName: 'Lamp', display: { image: 'ownlight' }, disabled: true, layout: { format: 'none' } } }]);
+    localStorage.setItem(key, JSON.stringify([{ ...mixed, logicalDeviceId: 'device_a' }]));
+    expect(await coldCards()).toEqual([]);
+    localStorage.setItem(key, JSON.stringify([mixed]) + ' '.repeat(16 * 1024));
+    expect(await coldCards()).toEqual([]);
+  });
+
+  it.each(['removed', 'disabled', 'linked', 'list denied', 'detail denied', 'detail disabled', 'detail linked', 'signout', 'account'])(
+    'retires an unbound summary on %s', async reason => {
+      const { service, get, data } = harness(vi.fn().mockReturnValueOnce(page([source])));
+      await service.load();
+      expect(await coldCards()).toHaveLength(1);
+      const disabled = { ...source, snapshot: { ...source.snapshot, disabled: true } };
+      const denied = throwError(() => new HttpErrorResponse({ status: 403 }));
+      if (reason === 'account' || reason === 'signout') {
+        data.auth = reason === 'account' ? { accessToken: 'other', uuid: 'other' } : null as any;
+        data.authDataChanged.next();
+      } else if (reason.startsWith('detail')) {
+        get.mockReturnValueOnce(reason === 'detail denied' ? denied : of({ status: 200,
+          data: reason === 'detail disabled' ? disabled : summary }));
+        await service.detail(source).catch(() => undefined);
+      } else {
+        get.mockReturnValueOnce(reason === 'list denied' ? denied : page(reason === 'removed' ? [] : [reason === 'disabled' ? disabled : summary]));
+        await service.load().catch(() => undefined);
+      }
+      expect(await coldCards()).toEqual([]);
+    });
+
+  it('does not resurrect a denied directory card through an older in-flight list', async () => {
+    const slow = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([source])).mockReturnValueOnce(slow)
+      .mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 }))));
+    await service.load();
+    const pending = service.load();
+    await expect(service.detail(source)).rejects.toMatchObject({ status: 403 });
+    slow.next({ status: 200, data: { items: [source], nextCursor: null } });
+    await pending;
+    expect(await coldCards()).toEqual([]);
+  });
+
   it('allows an offline display after restart, never an enrollment, and resumes normal detail reads', async () => {
     const cold = harness(vi.fn().mockReturnValue(of({ status: 200, data: full })));
     await cold.service.detail(source);

@@ -5,6 +5,8 @@ import { originalSkin, readOriginalDocument } from '../../device/imported-layout
 
 const MAX_LENGTH = 256 * 1024;
 const MAX_RECORDS = 12;
+const CARD_SUFFIX = 'cards:1';
+const MAX_CARD_LENGTH = 16 * 1024;
 const visual = ['type', 'key', 'x', 'y', 'cols', 'rows', 'layerIndex', 'lstyle', 't0', 't1', 't2', 't3', 't4',
   'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'bg', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
   'step', 'mode', 'inputMode', 'tex', 'tex1', 'text', 'icon', 'col', 'color', 'unit'] as const;
@@ -61,11 +63,11 @@ export function previews(key?: string): LegacyImportRecord[] {
   } catch { return []; }
 }
 
-function write(key: string, items: LegacyImportRecord[]): void {
+function write(key: string, items: LegacyImportRecord[], limit = MAX_LENGTH): void {
   try {
     while (items.length) {
       const raw = JSON.stringify(items);
-      if (raw.length <= MAX_LENGTH) { localStorage.setItem(key, raw); return; }
+      if (raw.length <= limit) { localStorage.setItem(key, raw); return; }
       items.pop();
     }
     localStorage.removeItem(key);
@@ -73,6 +75,46 @@ function write(key: string, items: LegacyImportRecord[]): void {
     // A failed replacement must not leave a previous binding as the fallback.
     try { localStorage.removeItem(key); } catch { /* Storage unavailable. */ }
   }
+}
+
+// Directory entries can supply a home tile, never a detail layout or a grant.
+// Project both server input and local storage through the same display allowlist.
+function homeCard(row: LegacyImportRecord): LegacyImportRecord {
+  const summary = cardSummary(row.snapshot);
+  if (!summary.displayName.trim() || /\/\/|(?:^|\s)(?:data|blob|file|javascript):/i.test(summary.displayName)) {
+    summary.displayName = '旧设备';
+  }
+  return { ...legacySource(row), logicalDeviceId: null, previewOnly: true,
+    snapshot: { ...summary, layout: { format: 'none' } } };
+}
+
+export function directoryCards(key?: string): LegacyImportRecord[] {
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(key + CARD_SUFFIX);
+    if (!raw || raw.length > MAX_CARD_LENGTH) return [];
+    const rows = JSON.parse(raw);
+    if (!Array.isArray(rows) || rows.length > MAX_RECORDS) return [];
+    return rows.filter(row => row?.previewOnly === true && row.logicalDeviceId === null
+      && row.snapshot?.disabled === true && typeof row.snapshot.displayName === 'string').map(homeCard);
+  } catch { return []; }
+}
+
+export function saveDirectoryCards(key: string | undefined, inventory: LegacyImportRecord[]): void {
+  if (!key) return;
+  const cards: LegacyImportRecord[] = [];
+  for (const row of inventory) {
+    if (row.logicalDeviceId != null || row.previewOnly || row.snapshot.disabled) continue;
+    cards.push(homeCard(row));
+    if (cards.length === MAX_RECORDS) break;
+  }
+  write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);
+}
+
+export function forgetDirectoryCards(key: string | undefined, sources?: LegacySource[]): void {
+  if (!key) return;
+  const kept = sources ? directoryCards(key).filter(row => !sources.some(source => sameSource(source, row))) : [];
+  write(key + CARD_SUFFIX, kept, MAX_CARD_LENGTH);
 }
 
 export function rememberPreview(key: string | undefined, source: LegacySource, detail?: LegacyImportRecord): void {

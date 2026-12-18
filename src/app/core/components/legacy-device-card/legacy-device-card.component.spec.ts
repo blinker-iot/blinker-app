@@ -56,10 +56,12 @@ describe('Original device cards', () => {
       [{ snapshot: { displayName: '旧台灯', disabled: true } }, '已禁用'],
       [{ snapshot: { displayName: '旧台灯', issues: [{ path: 'config', code: 'INVALID_STRUCTURE' }] } }, '待核对'],
       [{ previewOnly: true, snapshot: { displayName: '旧台灯', disabled: true } }, '本机预览'],
+      [{ previewOnly: true, snapshot: { displayName: '旧台灯', disabled: true, layout: { format: 'none' } } }, '仅有卡片'],
     ] as const) {
       page.record.set({ ...original, ...patch } as LegacyImportRecord);
       fixture.detectChanges();
       expect(text('.device-state')).toBe(expected);
+      if (expected === '仅有卡片') expect(text('.sr-only')).toBe('联网读取设备资料');
       expect(root.querySelector('button, .switch, [role="switch"]')).toBeNull();
       expect(root.textContent).not.toMatch(/在线|离线|可连接|INVALID_STRUCTURE/);
     }

@@ -89,11 +89,14 @@ export class LegacyDeviceCard {
     this.image = 'img/legacy-import/devices/' + legacyDeviceImage(s) + '.png';
     this.bluetooth = s.mode === 'ble';
     this.hasNote = !record.previewOnly && !!s.issues?.length;
-    this.status = record.previewOnly ? '本机预览'
+    const summaryOnly = record.previewOnly && s.layout?.format === 'none';
+    this.status = summaryOnly ? '仅有卡片'
+      : record.previewOnly ? '本机预览'
       : s.disabled ? '已禁用'
       : record.logicalDeviceId ? '已注册'
       : canUseLegacySource(record, 'key') ? '待接入' : '待核对';
-    this.action = record.previewOnly ? '打开本机预览'
+    this.action = summaryOnly ? '联网读取设备资料'
+      : record.previewOnly ? '打开本机预览'
       : this.hasNote ? '打开设备资料和同步说明' : '打开设备资料';
   }
 }
