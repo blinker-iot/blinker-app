@@ -2946,6 +2946,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             // clearState can broadcast the preceding session's disconnect.
             // A new permission request or scan has no connection to lose.
             if (event.state === 'disconnected' && (!this.selectedDevice || this.isScanning || this.phase === 'permissions')) return;
+            const selected = this.selectedDevice;
+            if (event.state === 'disconnected' && selected?.transport === 'ble' && selected.connected) {
+              if (event.device?.transport === 'softap' ||
+                  (selected.id && event.device?.id && selected.id !== event.device.id)) return;
+              // Retire in-flight GetInfo and scans before another transport can
+              // own the bridge. A disconnect after dispatch is normal on reboot:
+              // keep the original result handler and the rekey journal in charge.
+              if (this.completionAttempt || this.pendingWiFi || this.unknownWiFi) return;
+              if (!(this.isProvisioning && this.usesRekeyPilot) && this.phase !== 'success') {
+                this.suspendPage('蓝牙连接已断开，请核对原设备后手动重新开始。');
+                return;
+              }
+            }
             if (event.state === 'disconnected' && this.phase === 'ready' && this.softApCloudLease
                 && !this.isProvisioning && !this.pendingWiFi && !this.unknownWiFi) {
               this.suspendPage('与设备热点的连接已断开，请确认热点后手动重新开始。');
