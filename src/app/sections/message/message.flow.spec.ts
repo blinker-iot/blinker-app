@@ -54,7 +54,7 @@ function inbox() {
     },
   });
   const service = new MessageService(client, session as never, {active} as never,
-    { messageIds$, confirmationPending: () => false } as never);
+    { messageIds$, inboxRecovered$: new Subject<() => boolean>(), confirmationPending: () => false } as never);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
   const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };

@@ -4,7 +4,7 @@ import { KeychainAccess, SecureStorage } from '@aparajita/capacitor-secure-stora
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import CryptoJS from 'crypto-js';
-import { filter, firstValueFrom, from, skip, Subject, Subscription, timeout } from 'rxjs';
+import { EMPTY, filter, firstValueFrom, from, type Observable, skip, Subject, Subscription, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -79,6 +79,8 @@ export class NtfyService implements OnDestroy {
   private readonly incoming = new Subject<string>();
   private readonly actions = new Subject<string>();
   readonly messageIds$ = this.incoming.asObservable();
+  // APNs has no app-owned stream. Foreground and push events already refresh the inbox.
+  readonly inboxRecovered$: Observable<() => boolean> = EMPTY;
   readonly notificationActions$ = this.actions.asObservable();
 
   private readonly subscriptions = new Subscription();

@@ -24,6 +24,7 @@ import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
 import { AppVisibilityService } from './app-visibility.service';
+import { MessageService } from '../../sections/message/message.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import type { AuthData } from '../model/data.model';
 
@@ -246,6 +247,110 @@ describe('NtfyService backend installation', () => {
     expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
     assertUntouched();
   });
+
+  it('reconciles the real inbox once after an offline resume even if Android already advanced its cursor', async () => {
+    inherit();
+    const inbox = new MessageService(TestBed.inject(HttpClient),
+      Object.assign(dataService, { authDataExpire: new Subject<boolean>() }) as unknown as DataService,
+      { active } as AppVisibilityService, service);
+    const flush = (ids: string[]) => {
+      httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION && req.method === 'GET')
+        .flush({ data: { items: ids.map(id => ({ id, unread: true })), nextCursor: null } });
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush({ data: { total: ids.length, categories: {} } });
+    };
+    const initialized = inbox.init();
+    flush([]);
+    await initialized;
+    await service.init();
+    active.next(false);
+    const missed = message('cursor', { sequence_id: 'already-received' });
+    messageListener?.(missed);
+    await settle();
+    const offline: NtfyStatus = { ...disconnected, state: 'waitingForNetwork', lastMessageId: 'cursor' };
+    statusListener?.(offline);
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(offline);
+    active.next(true);
+    await settle();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION).error(new ProgressEvent('offline'));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).error(new ProgressEvent('offline'));
+    await settle();
+    expect(inbox.errorMessage).toContain('网络');
+    statusListener?.(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    flush(['already-received']);
+    await settle();
+    expect(inbox.items.map(item => item.id)).toEqual(['already-received']);
+    expect(inbox.unreadTotal).toBe(1);
+    expect(inbox.errorMessage).toBeNull();
+    statusListener?.({ ...running, streamEvent: 'keepalive' });
+    messageListener?.(missed);
+    await settle();
+    expect(Ntfy.getMessages).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it('requires an owned interruption and a fresh verified reply, never a foreground read or heartbeat alone', async () => {
+    inherit();
+    const recovered = vi.fn();
+    service.inboxRecovered$.subscribe(recovered);
+    await service.init();
+    active.next(false);
+    statusListener?.(disconnected);
+    active.next(true);
+    await settle();
+    statusListener?.({ ...running, streamEvent: 'keepalive' });
+    statusListener?.({ ...disconnected, topics: ['foreign'] });
+    statusListener?.(running);
+    await settle();
+    expect(recovered).not.toHaveBeenCalled();
+    statusListener?.(disconnected);
+    statusListener?.(disconnected);
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['foreign'] });
+    statusListener?.(running);
+    await settle();
+    expect(recovered).not.toHaveBeenCalled();
+    statusListener?.(running);
+    await settle();
+    expect(recovered).toHaveBeenCalledOnce();
+    const [current] = recovered.mock.calls[0];
+    expect(current()).toBe(true);
+    statusListener?.({ ...running, streamEvent: 'keepalive' });
+    dataService.authDataChanged.next();
+    await settle();
+    expect(recovered).toHaveBeenCalledOnce();
+    expect(current()).toBe(false);
+    assertUntouched();
+  });
+
+  it.each(['hide', 'switch', 'disconnect', 'logout'] as const)(
+    'retires a verified inbox recovery before the queued read on %s', async change => {
+      inherit();
+      let current!: () => boolean;
+      service.inboxRecovered$.subscribe(check => { current = check; });
+      await service.init();
+      statusListener?.({ ...disconnected, state: 'connecting' });
+      statusListener?.(running);
+      await settle();
+      expect(current()).toBe(true);
+      if (change === 'hide') active.next(false);
+      if (change === 'disconnect') statusListener?.(disconnected);
+      if (change === 'switch') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'other-token', uuid: 'account-b' };
+      }
+      if (change === 'logout') {
+        const stop = service.revokeForLogout();
+        expect(current()).toBe(false);
+        await settle();
+        httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'))
+          .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+        expect(await stop).toBe(true);
+      }
+      expect(current()).toBe(false);
+    },
+  );
 
   it.each(['open', 'message', 'tap'] as const)(
     'rechecks an overlapping %s when a foreground status read captured an earlier disconnect', async hint => {

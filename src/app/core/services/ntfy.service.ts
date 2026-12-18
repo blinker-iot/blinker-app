@@ -120,6 +120,7 @@ export class NtfyService {
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
+  private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean } | null = null;
   private readonly tapReads = new Set<{ revision: number }>();
   private storedInstallation: StoredInstallation | null = null;
@@ -141,9 +142,12 @@ export class NtfyService {
   private userDataResetEpoch: number | null;
   private readonly seenMessageIds = new Set<string>();
   private readonly messageIdSubject = new Subject<string>();
+  private readonly inboxRecoverySubject = new Subject<() => boolean>();
   private readonly notificationActionSubject = new Subject<string>();
 
   readonly messageIds$ = this.messageIdSubject.asObservable();
+  // A recovered stream may have no new IDs. Recheck ownership at the queued GET.
+  readonly inboxRecovered$ = this.inboxRecoverySubject.asObservable();
   readonly notificationActions$ = this.notificationActionSubject.asObservable();
 
   constructor(
@@ -199,6 +203,7 @@ export class NtfyService {
         this.visibility.active.pipe(skip(1)).subscribe(active => {
           this.statusRevision++;
           if (active) this.handleAuthStateChanged();
+          else this.interruptedStream = null; // Foreground already refreshes the inbox.
         }),
       );
       await this.resumeSubscription();
@@ -285,6 +290,17 @@ export class NtfyService {
     this.permissionRequired.set(false);
   }
 
+  private noteInterruption(status: NtfyStatus | null, credentials: NtfyCredentials, epoch: number): void {
+    if (!this.visibility.active.value || status?.running !== true || status.connected !== false
+      || !this.matchesDestination(status, credentials)) return;
+    // Android may go straight from connected to connecting on a network handoff.
+    const handoff = status.state === 'connecting' && this.verifiedStream?.epoch === epoch
+      && this.verifiedStream.credentials === credentials;
+    if (handoff || status.state === 'waitingForNetwork' || status.state === 'reconnecting') {
+      this.interruptedStream = { credentials, epoch };
+    }
+  }
+
   // An Android stream can reconnect without a new foreground or login event.
   // Never use an event as proof of ownership or as permission to provision.
   private nativeStateChanged(status: NtfyStatus | 'tap' | null, message?: NtfyMessage): void {
@@ -297,6 +313,7 @@ export class NtfyService {
     if (message) {
       if (!this.currentMessageId(message, { credentials, epoch })) return;
     } else if (status !== 'tap' && (!status || !this.connectedTo(status, credentials))) {
+      this.noteInterruption(status, credentials, epoch);
       this.statusRevision++;
       this.opening = null;
       this.clearVerifiedStream();
@@ -326,12 +343,20 @@ export class NtfyService {
       const read = () => firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
       let snapshot = await read();
       if (!current()) return;
+      this.noteInterruption(snapshot, credentials, epoch);
       if (opening.recheck && snapshot?.running === true && snapshot.connected === false
         && this.matchesDestination(snapshot, credentials)) {
         snapshot = await read();
+        if (!current()) return;
+        this.noteInterruption(snapshot, credentials, epoch);
       }
-      if (!current() || !this.connectedTo(snapshot, credentials)) return;
+      if (!this.connectedTo(snapshot, credentials)) return;
       this.confirmStream(credentials, epoch, snapshot);
+      const interrupted = this.interruptedStream;
+      this.interruptedStream = null;
+      if (interrupted?.epoch === epoch && interrupted.credentials === credentials) {
+        this.inboxRecoverySubject.next(current);
+      }
       // An open and its first message can arrive in the same native dispatch.
       for (const id of opening.ids) {
         if (!current()) return;
@@ -1110,6 +1135,7 @@ export class NtfyService {
       if (this.nativeStartInFlight) return false;
       const revision = ++this.statusRevision;
       this.clearVerifiedStream();
+      this.interruptedStream = null;
       this.opening = null;
       this.pending.set(true);
       let retired = false;
@@ -1195,6 +1221,7 @@ export class NtfyService {
 
   private async stopSubscription(clearMessages: boolean): Promise<void> {
     this.statusRevision++;
+    this.interruptedStream = null;
     this.opening = null;
     this.clearVerifiedStream();
     try {

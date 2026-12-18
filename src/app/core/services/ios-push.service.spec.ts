@@ -9,6 +9,7 @@ import { setServiceRegion } from '../../configs/service-region.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { NtfyService as IosPush } from './ios-push.service';
+import type { NtfyService as AndroidPush } from './ntfy.service';
 
 const originalDeployment = environment.deployment;
 const native = vi.hoisted(() => ({
@@ -105,6 +106,20 @@ describe('iOS-only message delivery', () => {
     await h.service.init();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(storage.get).not.toHaveBeenCalled();
+  });
+
+  it('satisfies the shared notification API without reporting an Android stream recovery on APNs', async () => {
+    const shared: Pick<AndroidPush, 'init' | 'revokeForLogout' | 'prepareNotificationRecovery'
+      | 'confirmationPending' | 'notificationPermissionRequired' | 'messageIds$'
+      | 'notificationActions$' | 'inboxRecovered$'> = h.service;
+    const recovered = vi.fn();
+    shared.inboxRecovered$.subscribe(recovered);
+    await shared.init();
+    await h.confirm();
+    await h.resume();
+    notify();
+    expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
+    expect(recovered).not.toHaveBeenCalled();
   });
 
   it.each(['web', 'android'])('does not invoke iOS push or touch storage on %s', async platform => {

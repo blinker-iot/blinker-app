@@ -52,7 +52,7 @@ export class MessageService {
   private readonly pendingDetails = new Set<{ id: string; readAt?: number | null }>();
   private initialized = false;
   private restoredEpoch?: number | null;
-  private lifecycleRefreshQueued = false;
+  private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean };
 
   constructor(
     private readonly http: HttpClient,
@@ -407,16 +407,25 @@ export class MessageService {
     this.ntfyService.messageIds$.subscribe(() => {
       if (subscriptionsReady) this.queueLifecycleRefresh();
     });
+    this.ntfyService.inboxRecovered$.subscribe(current => {
+      if (subscriptionsReady) this.queueLifecycleRefresh(current);
+    });
     subscriptionsReady = true;
   }
 
-  private queueLifecycleRefresh(): void {
-    if (!this.initialized || this.lifecycleRefreshQueued) return;
-    this.lifecycleRefreshQueued = true;
+  private queueLifecycleRefresh(current?: () => boolean): void {
+    if (!this.initialized) return;
+    this.syncSession();
+    const pending = this.lifecycleRefreshQueued;
+    // A buffered ID shares its recovery's GET and its ownership check. A new
+    // foreground or session can replace an obsolete request before dispatch.
+    if (pending && this.isCurrent(pending.context) && (!pending.current || pending.current())) return;
+    const queued = { context: this.requestContext(), current };
+    this.lifecycleRefreshQueued = queued;
     queueMicrotask(() => {
-      this.lifecycleRefreshQueued = false;
-      this.syncSession();
-      if (!this.canRefreshInBackground()) return;
+      if (this.lifecycleRefreshQueued !== queued) return;
+      this.lifecycleRefreshQueued = undefined;
+      if (!this.isCurrent(queued.context) || (queued.current && !queued.current()) || !this.canRefreshInBackground()) return;
       const refresh = this.refresh();
       void refresh.catch(() => undefined);
     });

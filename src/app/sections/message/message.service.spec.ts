@@ -38,6 +38,7 @@ describe('MessageService', () => {
   };
   let appVisibility: { active: BehaviorSubject<boolean> };
   let ntfyMessageIds: Subject<string>;
+  let inboxRecovered: Subject<() => boolean>;
 
   beforeEach(() => {
     dataService = {
@@ -53,6 +54,7 @@ describe('MessageService', () => {
     };
     appVisibility = { active: new BehaviorSubject(true) };
     ntfyMessageIds = new Subject<string>();
+    inboxRecovered = new Subject<() => boolean>();
 
     TestBed.configureTestingModule({
       providers: [
@@ -65,7 +67,7 @@ describe('MessageService', () => {
       TestBed.inject(HttpClient),
       dataService as unknown as DataService,
       appVisibility as unknown as AppVisibilityService,
-      { messageIds$: ntfyMessageIds } as unknown as NtfyService,
+      { messageIds$: ntfyMessageIds, inboxRecovered$: inboxRecovered } as unknown as NtfyService,
     );
     httpTesting = TestBed.inject(HttpTestingController);
   });
@@ -686,6 +688,36 @@ describe('MessageService', () => {
     await view.whenStable();
     expect(view.nativeElement.textContent).toBe('title-fresh|1');
   });
+
+  it('coalesces a verified recovery with a buffered push into one list and summary read', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await initialized;
+    inboxRecovered.next(() => true);
+    ntfyMessageIds.next('first-after-reconnect');
+    await settleAsync();
+    flushFirstPage([message('first-after-reconnect')], null,
+      { total: 1, categories: { device_sharing: 1 }, beforeCursor: null });
+    await settleAsync();
+    expect(service.unreadTotal).toBe(1);
+  });
+
+  it.each(['retired', 'with-id', 'hidden', 'switch', 'reset'] as const)(
+    'discards a queued recovery if its session or stream changed (%s)', async change => {
+      const initialized = service.init();
+      flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+      await initialized;
+      let valid = true;
+      inboxRecovered.next(() => valid);
+      if (change === 'with-id') ntfyMessageIds.next('buffered');
+      if (change === 'retired' || change === 'with-id') valid = false;
+      if (change === 'hidden') appVisibility.active.next(false);
+      if (change === 'switch') dataService.sessionEpoch++;
+      if (change === 'reset') dataService.authDataExpire.next(true);
+      await settleAsync();
+      httpTesting.expectNone(() => true);
+    },
+  );
 
   function flushFirstPage(
     items: MessageItem[],
