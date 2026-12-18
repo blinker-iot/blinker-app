@@ -951,24 +951,48 @@ export class DeviceUiPort {
     // Keep watching those rows until the view aborts, even after initial reads.
     const listeners = new Subscription();
     const pending = new Map<string, BlinkerDevice>();
-    const reading = new Set<string>();
-    signal.addEventListener('abort', () => { listeners.unsubscribe(); pending.clear(); }, { once: true });
+    const reading = new Map<string, { interrupted: boolean }>();
+    const recovery = new Map<string, BlinkerDevice>();
+    signal.addEventListener('abort', () => {
+      listeners.unsubscribe(); pending.clear(); recovery.clear();
+    }, { once: true });
 
     // Initial reads and genuine returns share four slots. Never open a direct
     // link or acquire StateInterest here. waitUntilReady owns in-flight recovery.
     const readNext = async (): Promise<void> => {
       // Each freed slot can start the next card without waiting for a slow peer.
-      while (current() && reading.size < 4 && pending.size) {
-        const [id, row] = pending.entries().next().value!;
-        pending.delete(id);
+      while (current() && reading.size < 4) {
+        const retry = !pending.size;
+        if (retry && (!recovery.size || this.deviceV2.state.value !== 'ready')) return;
+        const queue = retry ? recovery : pending;
+        const [id, row] = queue.entries().next().value!;
+        queue.delete(id);
         if (reading.has(id) || this.data.getDevice(id) !== row || !eligible(row)
           || row.data?.cloudReachable === false || this.inventoryCloudPause) continue;
-        reading.add(id);
+        if (retry && (row.data?.cloudReachable !== true || this.manifestCache?.canDisplay(id) === false
+          || isDeviceV2TargetReady(this.deviceV2.snapshot(id)))) continue;
+        const attempt = { interrupted: false };
+        reading.set(id, attempt);
         try { await this.deviceV2.waitUntilReady(id, signal); }
-        catch { /* A presence report alone cannot mark a card synchronized. */ }
+        catch {
+          // A failed first login can leave inventory Presence unchanged. Recover
+          // only interrupted reads, once, even if ready preceded this rejection.
+          if (!retry && attempt.interrupted && current() && this.data.getDevice(id) === row
+            && row.data?.cloudReachable === true) recovery.set(id, row);
+        }
         finally { reading.delete(id); }
       }
     };
+
+    listeners.add(this.deviceV2.state.subscribe(state => {
+      if (state === 'retrying' || state === 'stopped') {
+        if (state === 'stopped') recovery.clear();
+        for (const attempt of reading.values()) attempt.interrupted = state === 'retrying';
+      } else if (state === 'ready' && recovery.size) {
+        const slots = Math.min(4 - reading.size, recovery.size);
+        for (let i = 0; i < slots; i++) void readNext();
+      }
+    }));
 
     for (const id of new Set(logicalDeviceIds)) {
       const row = this.data.getDevice(id);
@@ -980,6 +1004,7 @@ export class DeviceUiPort {
         const before = reachable;
         reachable = row.data?.cloudReachable;
         if (before === reachable) return;
+        recovery.delete(id);
         if (reachable !== true) { pending.delete(id); return; }
         if (reading.has(id) || pending.has(id) || this.inventoryCloudPause) return;
         pending.set(id, row);
