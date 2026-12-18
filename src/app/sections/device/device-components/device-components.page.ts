@@ -1,7 +1,10 @@
 import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { NgTemplateOutlet } from '@angular/common';
+import { HttpErrorResponse } from '@angular/common/http';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
-import { CapabilityDisplayMetadata, DeviceDisplayMetadata, capabilityDisplayName, displayText } from '../../../core/device-v2/display-metadata';
+import { CapabilityDisplayMetadata, DeviceDisplayMetadata, capabilityDisplayName, mergeCapabilityNames } from '../../../core/device-v2/display-metadata';
 import { ActivatedRoute } from '@angular/router';
 import {
   IonBackButton,
@@ -47,6 +50,7 @@ interface AliasSession {
   standalone: true,
   imports: [
     FormsModule,
+    NgTemplateOutlet,
     IonBackButton,
     IonButton,
     IonButtons,
@@ -68,6 +72,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   aliasBusy = false;
   aliasError = '';
   aliasSaved = false;
+  aliasNeedsReload = false;
   private aliasGeneration = 0;
   private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
   private pageActive = true;
@@ -89,6 +94,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   private resetAliases(): void {
     ++this.aliasGeneration;
+    this.aliasNeedsReload = false;
     this.aliasBusy = false;
     this.aliasSaved = false;
     this.aliasError = '';
@@ -98,6 +104,24 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   cancelAliases(): void {
     if (!this.aliasBusy) this.resetAliases();
+  }
+
+  private aliasFailure(error: unknown, writing: boolean): void {
+    const status = error instanceof GatewayHttpError ? error.httpStatus
+      : error instanceof HttpErrorResponse ? error.status : undefined;
+    if (status && [401, 403, 404, 410].includes(status)) {
+      this.resetAliases();
+      this.aliasError = '暂时无法访问这台设备，请返回设备列表核对账号和权限。';
+      this.cd.markForCheck();
+      return;
+    }
+    // A missing receipt may mean the write succeeded. Keep the draft visible
+    // for comparison, but only a fresh metadata read can enable another PUT.
+    this.aliasNeedsReload = true;
+    this.aliasError = status === 409 || (error instanceof Error && error.message === 'stale-display-metadata')
+      ? '名称已更新，请重新读取后核对。'
+      : writing ? '保存结果尚未确认，请重新读取后核对。'
+        : '暂时无法获取功能名称，请检查网络后重新读取。';
   }
 
   // The stored list is sparse. An old field may reuse the same key as a new
@@ -118,6 +142,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     }
     draft.capabilities = [...rows.values()];
     this.aliasEditor = { session, original };
+    this.aliasNeedsReload = false;
     this.aliases = draft;
   }
 
@@ -135,15 +160,15 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       if (generation !== this.aliasGeneration) return;
       if (!this.aliasCurrent(session)) return this.resetAliases();
       this.installAliases(session, result);
-    } catch {
-      if (generation === this.aliasGeneration) this.aliasError = '功能名称读取失败或已更新，请重新读取。';
+    } catch (error) {
+      if (generation === this.aliasGeneration) this.aliasFailure(error, false);
     } finally {
       if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
     }
   }
 
   async saveAliases(): Promise<void> {
-    if (this.aliasBusy || this.aliasSaved || !this.aliases || !this.aliasEditor) return;
+    if (this.aliasBusy || this.aliasSaved || this.aliasNeedsReload || !this.aliases || !this.aliasEditor) return;
     const { session, original } = this.aliasEditor;
     if (!this.aliasCurrent(session)) return this.resetAliases();
     const generation = ++this.aliasGeneration;
@@ -151,28 +176,18 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.aliasError = '';
     try {
       if ((session.device.displayMetadata?.revision ?? -1) > original.revision) throw new Error('stale-display-metadata');
-      const rows = new Map(original.capabilities.map(row => [row.key, row]));
-      for (const { key, kind, type, displayName } of this.aliases.capabilities) {
-        const old = rows.get(key);
-        const compatible = old?.kind === kind && old.type === type;
-        if (displayName?.trim()) {
-          rows.set(key, { ...(compatible ? old : { key, kind, type }), displayName: displayText(displayName, true) });
-        } else if (compatible) {
-          const row = { ...old };
-          delete row.displayName;
-          if (row.trueLabel || row.falseLabel) rows.set(key, row);
-          else rows.delete(key);
-        }
-      }
-      const saved = await this.management.saveDisplayMetadataV2({ ...original, capabilities: [...rows.values()] });
+      let draft: DeviceDisplayMetadata;
+      try { draft = mergeCapabilityNames(original, this.aliases.capabilities); }
+      catch { this.aliasError = '请检查名称长度和特殊字符，然后再保存。'; return; }
+      const saved = await this.management.saveDisplayMetadataV2(draft);
       if (generation !== this.aliasGeneration) return;
       if (!this.aliasCurrent(session)) return this.resetAliases();
       this.installAliases(session, saved);
       this.aliasSaved = this.aliasEditor?.original === saved;
-    } catch {
+    } catch (error) {
       if (generation !== this.aliasGeneration) return;
       if (!this.aliasCurrent(session)) return this.resetAliases();
-      this.aliasError = '功能名称保存失败或版本已变化，请重新读取后核对。';
+      this.aliasFailure(error, true);
     } finally {
       if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
     }

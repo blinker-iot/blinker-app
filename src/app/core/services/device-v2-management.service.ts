@@ -69,7 +69,7 @@ export class DeviceV2ManagementService {
   async getDisplayMetadataV2(logicalDeviceId: string): Promise<DeviceDisplayMetadata> {
     const id = this.deviceId(logicalDeviceId);
     const response = await firstValueFrom(this.http.get<{ status: number; data: DeviceDisplayMetadata }>(
-      API.DEVICE_V2.DISPLAY_METADATA(id), { observe: 'response' }));
+      API.DEVICE_V2.DISPLAY_METADATA(id), { observe: 'response' }).pipe(timeout(15000)));
     if (response.status !== 200) throw Error('DEVICE_V2_DISPLAY_RESPONSE_INVALID');
     this.noStore(response.headers.get('Cache-Control'));
     return parseDeviceDisplayMetadata(this.body(response.body, response.status).data, id);
@@ -81,7 +81,7 @@ export class DeviceV2ManagementService {
     const response = await firstValueFrom(this.http.put<{ status: number; data: DeviceDisplayMetadata }>(
       API.DEVICE_V2.DISPLAY_METADATA(value.logicalDeviceId),
       { expectedRevision: value.revision, name: value.name, capabilities: value.capabilities },
-      { observe: 'response' }));
+      { observe: 'response' }).pipe(timeout(15000)));
     if (response.status !== 200) throw Error('DEVICE_V2_DISPLAY_RESPONSE_INVALID');
     this.noStore(response.headers.get('Cache-Control'));
     const result = parseDeviceDisplayMetadata(this.body(response.body, response.status).data, value.logicalDeviceId);

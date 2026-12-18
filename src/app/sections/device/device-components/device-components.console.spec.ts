@@ -6,6 +6,7 @@ import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceConsole } from '../../../core/services/device-console.service';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
 import { DeviceComponentsPage } from './device-components.page';
+import { GatewayHttpError } from '../../../core/model/response.model';
 
 // Production methods and real layout validation; network, account, radio and
 // persistence are local doubles. No account, device or saved layout is loaded.
@@ -76,10 +77,10 @@ describe('component settings Console/legacy routing', () => {
       source, replace, toggle, oldApisUnused };
   }
 
-  async function aliasSetup() {
+  async function aliasSetup(booleanVoltage = false) {
     const f = setup(), { page, device, state, data } = f;
     state.next({ ...state.value, endpoints: state.value.endpoints.map(field => ({
-      ...field, manifestKind: 0, manifestType: 2,
+      ...field, manifestKind: 0, manifestType: booleanVoltage && field.key === 'voltage' ? 0 : 2,
     })) });
     const metadata: DeviceDisplayMetadata = { logicalDeviceId: f.id, revision: 4, name: '测试设备',
       capabilities: [
@@ -104,6 +105,62 @@ describe('component settings Console/legacy routing', () => {
     const row = (key: string) => page.rows.find(item => item.key === key)!.alias!;
     return { ...f, metadata, read, save, publish, row, authChanged };
   }
+
+  it('saves the name and both boolean labels together, with independent clearing and no layout write', async () => {
+    const f = await aliasSetup(true);
+    Object.assign(f.row('voltage'), { displayName: ' 水泵 ', trueLabel: ' 浇水中 ', falseLabel: ' ' });
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledTimes(1);
+    expect(f.save.mock.calls[0][0]).toEqual({ ...f.metadata, capabilities: [
+      f.metadata.capabilities[0], { key: 'voltage', kind: 0, type: 0, displayName: '水泵', trueLabel: '浇水中' },
+      f.metadata.capabilities[2],
+    ] });
+    expect(f.row('voltage').falseLabel).toBeUndefined();
+    f.page.aliasSaved = false;
+    Object.assign(f.row('voltage'), { displayName: '', trueLabel: '', falseLabel: '待机' });
+    await f.page.saveAliases();
+    expect(f.row('voltage')).toEqual({ key: 'voltage', kind: 0, type: 0, falseLabel: '待机' });
+    expect(f.layouts.saveCandidate).not.toHaveBeenCalled();
+  });
+
+  it('allows correcting invalid text locally but blocks a malformed receipt after dispatch', async () => {
+    const f = await aliasSetup(true);
+    f.row('voltage').trueLabel = 'a'.repeat(81);
+    await f.page.saveAliases();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.page.aliasNeedsReload).toBe(false);
+    f.row('voltage').trueLabel = '运行';
+    f.save.mockRejectedValueOnce(Error('DEVICE_V2_DISPLAY_INVALID'));
+    await f.page.saveAliases();
+    expect(f.page.aliasNeedsReload).toBe(true);
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+  });
+
+  it.each([409, 503])('holds the draft after an unconfirmed or stale write (%i) until a fresh GET', async status => {
+    const f = await aliasSetup(true);
+    f.row('voltage').trueLabel = '运行';
+    f.save.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'FAILED', message: 'busy' }));
+    await f.page.saveAliases();
+    expect(f.page.aliasError).toContain('重新读取');
+    expect(f.row('voltage').trueLabel).toBe('运行');
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+    expect(f.publish).not.toHaveBeenCalled();
+    await f.page.loadAliases();
+    expect(f.row('voltage').trueLabel).toBe('通');
+  });
+
+  it.each(['read', 'write'])('retires the private alias form on a denied %s', async action => {
+    const f = await aliasSetup(true);
+    const denial = new GatewayHttpError({ httpStatus: 403, code: 'DENIED', message: 'private' });
+    if (action === 'read') { f.read.mockRejectedValueOnce(denial); await f.page.loadAliases(); }
+    else { f.save.mockRejectedValueOnce(denial); await f.page.saveAliases(); }
+    expect(f.page.aliases).toBeUndefined();
+    expect(f.page.aliasError).toContain('权限');
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledTimes(action === 'read' ? 0 : 1);
+  });
 
   it('edits the current field when a key changes type without borrowing or erasing the old labels', async () => {
     const f = await aliasSetup();

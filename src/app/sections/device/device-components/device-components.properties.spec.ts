@@ -88,7 +88,15 @@ describe('UI4 existing component settings persistence boundary', () => {
     expect(update).not.toHaveBeenCalled();
     expect(page.aliases?.revision).toBe(3);
     save.mockResolvedValue({ ...candidate, revision: 4 });
+    // A lost receipt must not turn the same draft into a second PUT.
     await page.saveAliases();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(page.aliasNeedsReload).toBe(true);
+    await page.loadAliases();
+    expect(page.aliasNeedsReload).toBe(false);
+    update.mockClear();
+    await page.saveAliases();
+    expect(save).toHaveBeenCalledTimes(2);
     expect(update).toHaveBeenCalledWith({ ...candidate, revision: 4 });
     expect(page.aliases?.revision).toBe(4);
   });

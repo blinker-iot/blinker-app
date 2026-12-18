@@ -90,7 +90,7 @@ try {
   await pageMain.locator('.edit-names').click();
   const alias = pageMain.locator('.component-item .alias input');
   await alias.first().waitFor();
-  assert.equal(await alias.count(), 3);
+  assert.equal(await alias.count(), 4);
   assert.equal(await alias.first().inputValue(), '卧室温度');
   await alias.first().fill('客厅温度');
   assert.equal((await name.textContent()).trim(), '卧室温度');
@@ -98,10 +98,39 @@ try {
   await resize(568,320,1.5);
   assert.equal(await alias.first().inputValue(), '客厅温度');
   await resize(320,568,1.5);
+  const labels = pageMain.locator('details.state-names');
+  assert.equal(await labels.count(), 1);
+  assert.equal(await labels.getAttribute('open'), null);
+  await alias.last().fill('水泵');
+  await labels.locator('summary').click();
+  const stateText = labels.locator('input');
+  await stateText.first().fill('浇水中');
+  await stateText.last().fill('待机');
+  assert.deepEqual(await labels.locator('.state-sample').allTextContents(), ['浇水中', '待机']);
+  for (const [width,height,scale] of [[320,685,1],[320,389,1.5],[320,568,2],[568,320,1.5]]) {
+    await resize(width,height,scale);
+    await labels.evaluate(e=>e.scrollIntoView({block:'center'}));
+    await page.waitForTimeout(140);
+    const boxes = await labels.evaluate(e=>[e.querySelector('summary'),...e.querySelectorAll('input')].map(control=>{
+      const box=control.getBoundingClientRect();
+      return [box.left, box.right, box.width, box.height];
+    }));
+    assert.ok(boxes.every(([left,right,w,h])=>left>=0 && right<=width+1 && w>=44 && h>=44),JSON.stringify(boxes));
+    if (scale === 1) await shot('state-names');
+  }
+  await resize(320,568,1.5);
   await pageMain.locator('.save-names').scrollIntoViewIfNeeded();
   await shot('names-bottom');
   await pageMain.locator('.save-names').click();
   await page.waitForFunction(() => document.querySelector('ion-toggle').textContent.trim() === '客厅温度');
+  const storedPump = await page.evaluate(() => window.componentPage.device.displayMetadata.capabilities.find(x=>x.key==='pump'));
+  assert.deepEqual(storedPump,{ key:'pump', kind:0, type:0, displayName:'水泵', trueLabel:'浇水中', falseLabel:'待机' });
+  await pageMain.locator('.cancel-names').click();
+  await pageMain.locator('.edit-names').click();
+  await labels.locator('summary').click();
+  assert.equal(await stateText.first().inputValue(),'浇水中');
+  assert.equal(await stateText.last().inputValue(),'待机');
+  await pageMain.locator('.cancel-names').click();
   await pageMain.locator('.style').first().click();
   const title = page.locator('app-widget-inspector input[data-title]');
   await title.waitFor();

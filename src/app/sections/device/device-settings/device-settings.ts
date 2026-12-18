@@ -48,7 +48,7 @@ import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service'
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { ProvisioningSwitch } from './provisioning-switch';
 import { DeviceV2ManifestCache } from 'src/app/core/services/device-v2-manifest-cache.service';
-import { CapabilityDisplayMetadata, DeviceDisplayMetadata, displayText } from 'src/app/core/device-v2/display-metadata';
+import { CapabilityDisplayMetadata, DeviceDisplayMetadata, displayText, mergeCapabilityNames } from 'src/app/core/device-v2/display-metadata';
 import { API } from 'src/app/configs/api.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from 'src/app/core/device-v2/account-scope';
 import { CapacitorWiFiProvAllocationStore } from 'src/app/core/device-v2/provisioning/wifiprov-allocation-store';
@@ -1149,19 +1149,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     const current = this.displayMetadata!;
     this.displayBusy = true; this.displayError = ''; this.cd.markForCheck();
     try {
-      // Preserve orphaned/incompatible aliases. Only visible compatible entries
-      // are removed by blank inputs, or explicitly replaced with a new alias.
-      const aliases = new Map(current.capabilities.map(item => [item.key, item]));
-      for (const row of this.displayRows) {
-        const alias: CapabilityDisplayMetadata = { key: row.key, kind: row.kind, type: row.type };
-        for (const key of ['displayName', 'trueLabel', 'falseLabel'] as const) {
-          if (row[key].trim()) alias[key] = displayText(row[key], true);
-        }
-        const old = aliases.get(row.key);
-        if (old?.kind === row.kind && old.type === row.type) aliases.delete(row.key);
-        if (alias.displayName || alias.trueLabel || alias.falseLabel) aliases.set(row.key, alias);
-      }
-      const saved = await this.management.saveDisplayMetadataV2({ ...current, capabilities: [...aliases.values()] });
+      const saved = await this.management.saveDisplayMetadataV2(mergeCapabilityNames(current, this.displayRows));
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved); this.displayMetadata = saved;
       await this.noticeService.showToast('功能名称已保存，控制、自动化和定时页面共用');

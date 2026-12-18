@@ -11,12 +11,12 @@
   <main>
     <section class="names" aria-label="共享功能名称">
       <div class="name-actions">
-        <p class="hint">仅切换显示</p>
+        <p class="hint">面板显示</p>
         <button type="button" class="edit-names" [disabled]="!canEditAliases || aliasBusy"
           (click)="loadAliases()">{{ aliasBusy ? '处理中…' : aliases ? '重新读取' : '编辑功能名称' }}</button>
       </div>
       @if (aliases) {
-        <p class="hint">控制、自动化和定时共用功能名称。面板标题可在「改样式」中单独设置。</p>
+        <p class="hint">控制、自动化和定时共用功能名称。留空恢复默认。面板标题可在「改样式」中单独设置。</p>
       }
       @if (aliasError && !aliases) { <p class="error" role="alert">{{ aliasError }}</p> }
     </section>
@@ -49,11 +49,7 @@
                 (click)="openStyle(row.key)">改样式</button>
             </div>
             @if (row.alias; as alias) {
-              <label class="alias">
-                <span>功能名称 · {{ alias.key }}</span>
-                <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName"
-                  (ngModelChange)="aliasSaved = false" placeholder="功能名称" />
-              </label>
+              <ng-container *ngTemplateOutlet="aliasFields; context: { $implicit: alias }" />
             }
           </div>
         } @empty {
@@ -62,24 +58,52 @@
       </section>
       @if (aliases) {
         @for (alias of otherAliases(componentRows); track alias.key) {
-          <label class="alias other-alias">
-            <span>功能名称 · {{ alias.key }}</span>
-            <input maxlength="80" [disabled]="!canEditAliases || aliasBusy" [(ngModel)]="alias.displayName"
-              (ngModelChange)="aliasSaved = false" placeholder="功能名称" />
-          </label>
+          <div class="other-alias">
+            <ng-container *ngTemplateOutlet="aliasFields; context: { $implicit: alias }" />
+          </div>
         }
         @if (aliasError) { <p class="error" role="alert">{{ aliasError }}</p> }
         @if (aliasSaved) { <p class="hint" role="status">功能名称已保存。</p> }
         <div class="name-actions">
           <button type="button" class="cancel-names" [disabled]="aliasBusy"
             (click)="cancelAliases()">{{ aliasSaved ? '完成' : '取消改名' }}</button>
-          <button type="button" class="save-names" [disabled]="!canEditAliases || aliasBusy || aliasSaved"
-            (click)="saveAliases()">保存功能名称</button>
+          @if (aliasNeedsReload) {
+            <button type="button" class="save-names" [disabled]="!canEditAliases || aliasBusy"
+              (click)="loadAliases()">重新读取</button>
+          } @else {
+            <button type="button" class="save-names" [disabled]="!canEditAliases || aliasBusy || aliasSaved"
+              (click)="saveAliases()">保存功能名称</button>
+          }
         </div>
       }
     }
   </main>
 </ion-content>
+
+<ng-template #aliasFields let-alias>
+  @let locked = !canEditAliases || aliasBusy || aliasNeedsReload;
+  <label class="alias">
+    <span>功能名称 · {{ alias.key }}</span>
+    <input maxlength="80" [disabled]="locked" [(ngModel)]="alias.displayName"
+      (ngModelChange)="aliasSaved = false" placeholder="功能名称" />
+  </label>
+  @if (alias.type === 0) {
+    <details class="state-names">
+      <summary>
+        <span>开关文字</span>
+        <span class="state-sample">{{ alias.trueLabel?.trim() || '开' }}</span>
+        <span aria-hidden="true">/</span>
+        <span class="state-sample">{{ alias.falseLabel?.trim() || '关' }}</span>
+      </summary>
+      <div class="state-inputs">
+        <label>开启时<input maxlength="80" placeholder="开" [disabled]="locked" [(ngModel)]="alias.trueLabel"
+          (ngModelChange)="aliasSaved = false" [attr.aria-label]="alias.key + ' 开启时'" /></label>
+        <label>关闭时<input maxlength="80" placeholder="关" [disabled]="locked" [(ngModel)]="alias.falseLabel"
+          (ngModelChange)="aliasSaved = false" [attr.aria-label]="alias.key + ' 关闭时'" /></label>
+      </div>
+    </details>
+  }
+</ng-template>
 
 <ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving"
   (didPresent)="watchEditorViewport($event)" (didDismiss)="dismissEditor()" aria-label="组件样式">

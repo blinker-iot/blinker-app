@@ -12,8 +12,12 @@ import { LegacyPanelSizingDirective } from '../src/app/core/directives/legacy-pa
 
 const id = 'fixture-device', fingerprint = 'ab'.repeat(32);
 const keys = ['temperature', 'voltage', 'temperature_abcdefghijklmnopqrstuvwxyz_01234567890123456789'];
-const endpoints = keys.map((key, i) => ({ id: i + 1, key, role: 'property', valueType: 'number',
-  manifestKind: 0, manifestType: 2, readable: true, writable: false, notifies: true, value: 21 + i }));
+const endpoints = [
+  ...keys.map((key, i) => ({ id: i + 1, key, role: 'property', valueType: 'number',
+    manifestKind: 0, manifestType: 2, readable: true, writable: false, notifies: true, value: 21 + i })),
+  { id: 4, key: 'pump', role: 'property', valueType: 'boolean',
+    manifestKind: 0, manifestType: 0, readable: true, writable: true, notifies: true, value: true },
+];
 const metadata = { logicalDeviceId: id, name: '测试设备', revision: 3,
   capabilities: keys.map((key, i) => ({ key, kind: 0, type: 2,
     displayName: ['卧室温度', '备用电压', '客厅传感器名称LongUnbrokenField012345678901234567890123456789'][i] })) };
@@ -24,7 +28,7 @@ const data = { auth: { uuid: 'fixture' }, sessionEpoch: 1, deviceDataLoader: new
   getDevice: () => device, updateDeviceV2DisplayMetadata: saved => device.displayMetadata = saved };
 const port = { watchState: () => new BehaviorSubject(snapshot), openConnection: () => ({ ready: Promise.resolve(), close() {} }) };
 const manager = { getDisplayMetadataV2: async () => structuredClone(device.displayMetadata),
-  saveDisplayMetadataV2: async candidate => structuredClone(candidate) };
+  saveDisplayMetadataV2: async candidate => structuredClone({ ...candidate, revision: candidate.revision + 1 }) };
 const layouts = { get: async () => null };
 const config = { loadDeviceConfig: async () => ({ hiddenEndpointKeys: [] }) };
 

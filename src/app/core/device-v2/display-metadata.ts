@@ -77,6 +77,29 @@ export function parseDeviceDisplayMetadata(value: unknown, expectedId?: string):
 export function deviceDisplayName(device: DeviceDisplaySource | undefined, fallback = '设备'): string {
   return device?.displayMetadata?.name?.trim() || device?.name?.trim() || device?.config?.customName?.trim() || fallback;
 }
+
+// Both naming forms write the complete metadata collection at one revision.
+// A blank entry only clears the same capability. A renamed replacement must
+// not inherit the previous kind's boolean labels, even under an identical key.
+export function mergeCapabilityNames(
+  original: DeviceDisplayMetadata, edits: readonly CapabilityDisplayMetadata[],
+): DeviceDisplayMetadata {
+  const aliases = new Map(original.capabilities.map(row => [row.key, row]));
+  for (const row of edits) {
+    const { key, kind, type } = row;
+    const next: CapabilityDisplayMetadata = { key, kind, type };
+    for (const name of ['displayName', 'trueLabel', 'falseLabel'] as const) {
+      const value = row[name];
+      if (!value?.trim()) continue;
+      if (name !== 'displayName' && type !== 0) throw Error('DEVICE_V2_DISPLAY_INVALID');
+      next[name] = displayText(value, true);
+    }
+    const prior = aliases.get(key);
+    if (next.displayName || next.trueLabel || next.falseLabel) aliases.set(key, next);
+    else if (prior?.kind === kind && prior.type === type) aliases.delete(key);
+  }
+  return { ...original, capabilities: [...aliases.values()] };
+}
 export function capabilityDisplayName(device: DeviceDisplaySource | undefined, endpoint: DisplayEndpoint, title?: string): string {
   if (title) return title;
   const alias = compatibleAlias(device, endpoint)?.displayName;

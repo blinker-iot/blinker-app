@@ -47,6 +47,20 @@ describe('Device V2 display metadata CAS', () => {
       expect(h.http.put).toHaveBeenCalledTimes(1);
     }
   });
+  it.each(['read', 'write'])('ends a stalled metadata %s and releases its HTTP subscription once', async operation => {
+    vi.useFakeTimers();
+    const stalled = new Subject<never>();
+    const request = vi.fn(() => stalled);
+    try {
+      const client = new DeviceV2ManagementService({ get: request, put: request } as any);
+      const pending = operation === 'read' ? client.getDisplayMetadataV2(value.logicalDeviceId) : client.saveDisplayMetadataV2(value);
+      const result = pending.catch(error => error.name);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(stalled.observed).toBe(false);
+      expect(await result).toBe('TimeoutError');
+      expect(request).toHaveBeenCalledOnce();
+    } finally { stalled.complete(); vi.useRealTimers(); }
+  });
 });
 
 describe('AR-4l identity prerequisite HTTP does not opt in to auth replay', () => {
