@@ -21,7 +21,7 @@ import { taskOperationText } from './device-timer.models';
       @if (timer.timingText) { <p class="client-timing">{{ timer.timingText }}</p> }
       @if (timer.timingText) {
       <details class="task-timing-details"><summary>客户端操作耗时</summary>
-        <p>提交准备包含本地请求记录和发送节拍；确认段包含响应校验和请求记录整理。HTTP开始不是设备收到指令的时刻，确认也不代表到期动作已执行。</p>
+        <p>提交准备包含本地请求记录和发送节拍；确认段包含响应校验和请求记录整理。{{ timer.dispatchLabel }}不是设备收到指令的时刻，确认也不代表到期动作已执行。</p>
       </details>
       }
       @if (timer.ready) {

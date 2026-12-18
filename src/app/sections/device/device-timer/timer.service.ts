@@ -63,6 +63,7 @@ const submissionHandoff = new WeakMap<DeviceTaskClient, {
 }>();
 type TaskView = 'table' | 'create';
 interface TaskTimings {
+  bleDispatch?: boolean;
   submissionMs: number | null; dispatchWaitMs: number | null; confirmationMs: number | null;
   refreshMs: number | null; evidence: 'fresh' | 'historical' | null;
 }
@@ -118,19 +119,23 @@ export class TimerService implements OnDestroy {
       default: return this.busy ? '正在更新本地请求记录…' : '';
     }
   }
+  get dispatchLabel(): string {
+    return (this.timings.bleDispatch ?? this.usesBle(false)) ? '蓝牙请求开始' : 'HTTP开始';
+  }
   get timingText(): string {
     const t = this.timings, parts: string[] = [];
     const connectionMs = this.connectionMs();
     if (connectionMs !== null) parts.push(`蓝牙连接准备 ${Math.round(connectionMs)} ms`);
     const confirmation = t.evidence === 'historical' ? '历史确认' : '设备确认';
     if (t.dispatchWaitMs !== null) parts.push(`提交准备 ${Math.round(t.dispatchWaitMs)} ms`);
-    if (t.confirmationMs !== null) parts.push(`HTTP开始至${confirmation} ${Math.round(t.confirmationMs)} ms`);
+    if (t.confirmationMs !== null) parts.push(`${this.dispatchLabel}至${confirmation} ${Math.round(t.confirmationMs)} ms`);
     else if (t.submissionMs !== null) parts.push(`提交至${t.evidence ? confirmation : '本次请求结束'} ${Math.round(t.submissionMs)} ms`);
     if (t.refreshMs !== null) parts.push(`列表读取 ${Math.round(t.refreshMs)} ms`);
     return parts.join('；');
   }
   private controller?: AbortController;
-  private direct?: { scope: object; card: 'ble' | 'diy'; link?: DeviceUiConnection; changes?: Subscription; checkingJournal?: boolean };
+  private direct?: { scope: object; card: 'ble' | 'diy'; link?: DeviceUiConnection; changes?: Subscription;
+    checkingJournal?: boolean; lostDuringRead?: boolean };
   private readonly interrupted = signal(false);
   get reconnectRequired(): boolean { return this.interrupted(); }
   // The editor compares this opaque identity only. A replacement grant may
@@ -337,7 +342,12 @@ export class TimerService implements OnDestroy {
     this.assertCurrent(controller);
     if (link.signal.aborted || !route.ready(id)) throw Error('TASK_BLE_CAPABILITY_REQUIRED');
     owner.changes = route.changes(id).subscribe(() => {
-      if (this.controller === controller && this.direct === owner) this.checkIdleConnection();
+      if (this.controller !== controller || this.direct !== owner) return;
+      // Ignore expected renewals on a successful read. A failed read must
+      // not reuse an owner that briefly lost its authenticated session.
+      if (!owner.checkingJournal && (this.phase === 'refreshing' || this.phase === 'readback')
+        && !this.directReady()) owner.lostDuringRead = true;
+      this.checkIdleConnection();
     });
     void link.closed.then(() => {
       if (this.controller === controller && this.direct?.link === link && this.foreground) {
@@ -458,27 +468,57 @@ export class TimerService implements OnDestroy {
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
   async refresh(): Promise<void> {
-    const deadline = performance.now() + OPERATION_BUDGET_MS;
+    const started = performance.now(), deadline = started + OPERATION_BUDGET_MS;
     // A rejected open may have a controller without a validated carrier. A
     // manual retry must go through bootstrap and admission again. A closed
     // route (including logout) cannot be revived by a late refresh click.
     if (!this.canRefresh) return;
     if (this.account && !this.sameAccount) { this.accountChanged(); return; }
     if (this.direct && !this.directAllowed()) { this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE'); return; }
-    if (!this.controller || !this.displayedCarrier() || (this.direct && (this.readFailed || !this.directReady()))) {
+    // A phone-side status outage alone doesn't require another BLE scan. Keep
+    // the same owner only for an explicit read, with fresh local admission
+    // below and the usual authoritative bootstrap inside the task client.
+    const recheck = !!this.direct && this.readFailed && this.lastCode === 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE'
+      && !this.reconnectRequired && !this.direct.lostDuringRead
+      && this.data.authRestoreCompleted?.value !== false && this.data.initCompleted?.value !== false;
+    if (!this.controller || !this.displayedCarrier() || (this.direct && ((this.readFailed && !recheck) || !this.directReady()))) {
       if (this.id) await this.open(this.id, this.view);
       return;
     }
-    await this.readTable(false, deadline);
+    if (recheck) {
+      const controller = this.controller;
+      this.busy = true; this.phase = 'refreshing';
+      try {
+        const route = this.bleRoute;
+        if (!route || this.client.carrierFor(this.id) !== 'ble-typed-v3') throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+        const journal = await this.checkJournal(() =>
+          this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_READBACK_TIMEOUT'));
+        this.assertCurrent(controller);
+        if (this.reconnectRequired) throw Error('TASK_BLE_CONNECTION_REQUIRED');
+        const valid = await this.checkJournal(() =>
+          this.bounded(controller, () => route.hasCredential(this.id), deadline, 'TASK_READBACK_TIMEOUT'));
+        this.assertCurrent(controller);
+        if (!valid) throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+        if (this.reconnectRequired || !this.directReady()) throw Error('TASK_BLE_CONNECTION_REQUIRED');
+        this.journal = journal;
+      } catch (error) {
+        if (this.controller === controller) this.retireDirect(taskErrorCode(error));
+        return;
+      } finally {
+        if (this.controller === controller) { this.busy = false; this.phase = 'idle'; }
+      }
+    }
+    await this.readTable(false, deadline, started);
   }
   private markReadbackFailure(error: unknown): void {
     this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
     this.error = `回读失败：${this.error}`; this.notice = '';
   }
-  private async readTable(readback: boolean, deadline: number): Promise<void> {
+  private async readTable(readback: boolean, deadline: number, started = performance.now()): Promise<void> {
     if (!this.canRefresh || !this.controller) return;
-    const controller = this.controller, started = performance.now(), operation = ++this.operation;
+    const controller = this.controller, operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
+    if (this.direct) this.direct.lostDuringRead = false;
     this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
     let read = false, fullTable = false;
     this.state.update(s => ({ ...s, readbackBusy: readback, readbackCode: '' }));
@@ -627,7 +667,8 @@ export class TimerService implements OnDestroy {
       dispatchWaitMs: dispatched === undefined ? null : dispatched - started,
       confirmationMs: null,
     }));
-    this.busy = true; this.phase = 'submitting'; this.timings = emptyTimings(); this.readFailed = false;
+    this.busy = true; this.phase = 'submitting'; this.readFailed = false;
+    this.timings = { ...emptyTimings(), bleDispatch: this.usesBle(operationKind === 'retry' || authorityRecovery) };
     this.state.update(s => ({ ...s, readbackBusy: false, readbackCode: '' }));
     this.clearTable(); this.error = ''; this.notice = '';
     try {
@@ -728,6 +769,10 @@ export class TimerService implements OnDestroy {
   private assertAccount(): void {
     if (!this.sameAccount) throw new Error('TASK_ACCOUNT_CHANGED');
   }
+  // An older cloud request may still be pending on today's BLE view.
+  private usesBle(recoveringPending: boolean): boolean {
+    return recoveringPending && this.pending ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+  }
   private fail(error: unknown, preserveObservation = false, recoveringPending = false): void {
     if (this.account && !this.sameAccount) { this.accountChanged(); return; }
     this.clearTable(preserveObservation);
@@ -740,8 +785,7 @@ export class TimerService implements OnDestroy {
     }
     // Only recovery follows the pending intent. A fresh read uses the current
     // link even if a previous cloud write is still waiting for confirmation.
-    const bleRequest = recoveringPending && this.pending
-      ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+    const bleRequest = this.usesBle(recoveringPending);
     if (bleRequest && this.lastCode === 'TASK_CONNECTION_CHANGED') {
       this.error = '蓝牙连接或授权状态已变化，请重新连接后手动查询。原未确认的请求仍保留。';
       return;

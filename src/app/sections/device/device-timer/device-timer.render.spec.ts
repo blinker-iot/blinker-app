@@ -15,7 +15,7 @@ function timerState() {
   return { ready: true, busy: false, capacity: 6 as number | null, revision: 2, generation: 1,
     records: structuredClone([record]), targets: [{ key: 'power', valueType: 'boolean' }],
     deviceName: '客厅灯', error: '', notice: '', statusText: '', timingText: '', pending: undefined as any, journal: { held: false } as any,
-    canInitialize: false, canRetry: false, canReviewPending: false,
+    canInitialize: false, canRetry: false, canReviewPending: false, dispatchLabel: 'HTTP开始',
     get canRefresh() { return !this.busy; },
     get canWrite() { return this.ready && !this.busy && !this.pending; },
     get canCreate() { return this.canWrite && this.capacity !== null && this.targets.length > 0 && this.records.length < this.capacity; },
@@ -45,6 +45,15 @@ async function render(kind: 'list' | 'edit', timer: TimerService | ReturnType<ty
 
 describe('task pages production template rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
+  it('explains the BLE dispatch milestone without describing a cloud transfer', async () => {
+    const timer = timerState();
+    timer.timingText = '蓝牙请求开始至设备确认 80 ms';
+    timer.dispatchLabel = '蓝牙请求开始';
+    const { element } = await render('list', timer);
+    const details = element.querySelector('.task-timing-details')!;
+    expect(details.textContent).toContain('蓝牙请求开始不是设备收到');
+    expect(details.textContent).not.toContain('HTTP');
+  });
 
   it.each(['list', 'edit'] as const)('offers a single manual BLE recovery action on a stale %s', async kind => {
     const timer = timerState();

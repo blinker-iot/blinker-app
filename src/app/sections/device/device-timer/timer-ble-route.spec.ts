@@ -148,11 +148,123 @@ function deadlineRoute() {
   };
   const lateRead = async () => { now += 3000; return stored; };
   return { timer, client, intent, prepare, release, prepareTask, bootstrap, issuer, cloud, storage, seed,
+    route: f.route, radio: f.radio, dropNative: f.dropNative, restoreNative: f.restoreNative,
     advance: (ms: number) => { now += ms; }, now: () => now, stored: () => stored,
     openForWrite, lateRead, close() { timer.ngOnDestroy(); f.timer.ngOnDestroy(); } };
 }
 
 describe('Timer route BLE deadline before delayed timer delivery', () => {
+  it.each(['table', 'create'] as const)('keeps a healthy BLE owner on manual %s retry after a phone network error', async view => {
+    const f = deadlineRoute();
+    try {
+      f.bootstrap.mockRejectedValue(Error('TASK_BOOTSTRAP_STATUS_UNAVAILABLE'));
+      await f.timer.open(id, view);
+      expect(f.timer.error).toContain('手机联网');
+      expect(f.bootstrap).toHaveBeenCalledOnce();
+      expect(f.timer.canWrite).toBe(false);
+      const owner = f.route.open.mock.results[0].value;
+      await f.timer.refresh();
+      expect(f.bootstrap).toHaveBeenCalledTimes(2);
+      expect(f.timer.ready).toBe(false);
+      expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.cloud).not.toHaveBeenCalled();
+      expect(f.stored()).toBeNull();
+      expect(f.route.hasCredential).toHaveBeenCalledTimes(2);
+      expect(f.radio.ensureReady).toHaveBeenCalledOnce();
+      expect(owner.signal.aborted).toBe(false);
+      expect(f.radio.releaseIdleOrdinary).not.toHaveBeenCalled();
+      f.dropNative();
+      f.restoreNative();
+      await f.timer.refresh();
+      expect(f.radio.ensureReady).toHaveBeenCalledTimes(2);
+      expect(owner.signal.aborted).toBe(true);
+      expect(f.bootstrap).toHaveBeenCalledTimes(3);
+    } finally { f.close(); }
+  });
+
+  it.each([500, 3000])('shares the original manual BLE read deadline with a %d ms local recheck', async elapsed => {
+    const f = deadlineRoute(), gate = deferred(), entered = deferred();
+    try {
+      f.bootstrap.mockRejectedValue(Error('TASK_BOOTSTRAP_STATUS_UNAVAILABLE'));
+      await f.timer.open(id);
+      f.route.hasCredential.mockImplementationOnce(async () => {
+        entered.resolve(); await gate.promise;
+        f.advance(elapsed);
+        return true;
+      });
+      const read = f.timer.refresh();
+      await entered.promise;
+      await f.timer.refresh();
+      expect(f.timer.canWrite).toBe(false);
+      gate.resolve();
+      await read;
+      expect(f.route.hasCredential).toHaveBeenCalledTimes(2);
+      expect(f.radio.ensureReady).toHaveBeenCalledOnce();
+      expect(f.bootstrap).toHaveBeenCalledTimes(elapsed === 3000 ? 1 : 2);
+      if (elapsed === 500) expect(f.timer.timings.refreshMs).toBe(500);
+      expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.stored()).toBeNull();
+    } finally { gate.resolve(); f.close(); }
+  });
+
+  it.each(['healthy', 'credential revoked', 'disconnect', 'busy disconnect', 'timeout'])(
+    'revalidates the user-initiated BLE read after a phone-only outage (%s)', async channel => {
+      const f = fixture('diy');
+      try {
+        f.client.snapshot.mockImplementationOnce(async () => {
+          if (channel === 'busy disconnect') { f.dropNative(); f.restoreNative(); }
+          throw Error(channel === 'timeout' ? 'TASK_READBACK_TIMEOUT' : 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE');
+        });
+        await f.timer.open(id);
+        expect(f.timer.ready).toBe(false);
+        if (channel === 'credential revoked') f.route.hasCredential.mockResolvedValue(false);
+        if (channel === 'disconnect') f.route.hasCredential.mockImplementationOnce(async () => {
+          f.dropNative(); f.restoreNative();
+          return true;
+        });
+        await f.timer.refresh();
+        const failed = channel === 'disconnect' || channel === 'credential revoked';
+        expect(f.route.hasCredential).toHaveBeenCalledTimes(2);
+        expect(f.radio.ensureReady).toHaveBeenCalledTimes(channel === 'busy disconnect' || channel === 'timeout' ? 2 : 1);
+        expect(f.client.snapshot).toHaveBeenCalledTimes(failed ? 1 : 2);
+        expect(f.timer.canWrite).toBe(!failed);
+        expect(f.client.submit).not.toHaveBeenCalled();
+        expect(f.client.retry).not.toHaveBeenCalled();
+      } finally { f.timer.ngOnDestroy(); }
+    });
+
+  it('reports HTTP for an older cloud submission even after its journal clears on a BLE view', async () => {
+    const f = fixture();
+    try {
+      const journal = { held: false, pending: { operation: 'create', requestId: 'cloud-original' } };
+      f.client.inspect.mockResolvedValue(journal);
+      await f.timer.open(id);
+      f.client.inspect.mockResolvedValue({ held: false });
+      f.client.retry.mockImplementationOnce(async (_id, _signal, dispatch) => {
+        dispatch();
+        return { evidence: 'historical' };
+      });
+      expect(await f.timer.retry()).toBe(true);
+      expect(f.timer.timingText).toContain('HTTP开始至历史确认');
+      expect(f.timer.timingText).not.toContain('蓝牙请求开始');
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('labels the private submission interval separately from an HTTP submission', async () => {
+    const f = fixture();
+    try {
+      await f.timer.open(id);
+      f.client.submit.mockImplementationOnce(async (_id, _intent, _signal, dispatch) => {
+        dispatch();
+        return { evidence: 'fresh' };
+      });
+      expect(await f.timer.write({ operation: 'start', expectedRevision: 3, taskId: 1 }, false)).toBe(true);
+      expect(f.timer.timingText).toContain('蓝牙请求开始至设备确认');
+      expect(f.timer.timingText).not.toContain('HTTP');
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it.each(['table', 'create'] as const)('keeps initial journal time in the original %s read budget', async view => {
     const f = deadlineRoute();
     try {
