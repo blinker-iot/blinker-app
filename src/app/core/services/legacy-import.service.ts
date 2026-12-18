@@ -7,6 +7,7 @@ import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource
 import { DataService } from './data.service';
 import { GatewayHttpError } from '../model/response.model';
 import { keepListedPreviews, previewKey, previews, rememberPreview, sameSource } from './legacy-layout-preview';
+import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
 function interrupted(error: unknown): boolean {
   const status = error instanceof HttpErrorResponse ? error.status
@@ -19,6 +20,9 @@ export class LegacyImportService {
   readonly records = new BehaviorSubject<LegacyImportRecord[]>([]);
   private loadedEpoch?: number;
   private inventoryRevision = 0;
+  private readonly enrollments = new WeakMap<LegacyImportRecord, {
+    source: LegacySource; epoch: number; cache?: string; method: 'key' | 'ble';
+  }>();
   private readonly reading = new Map<string, symbol>();
   private readonly displays = new Map<string, { inventory: LegacyImportRecord[]; task: Promise<LegacyImportRecord> }>();
   private get cacheKey() { return previewKey(this.data.auth, API.ACCOUNT.LEGACY_IMPORTS); }
@@ -84,8 +88,9 @@ export class LegacyImportService {
           const rows = previews(cache).map(row => ({ ...row, snapshot: { ...row.snapshot,
             layout: { format: 'dashboard' } } }));
           // A temporary list failure cannot invalidate an in-flight detail
-          // read. Also keep previously known unlinked names for manual retry.
-          const known = this.records.value.filter(row => !row.logicalDeviceId && !row.previewOnly
+          // read. A linked summary can also be the only route while the
+          // ordinary device directory is still loading. Detail always rechecks.
+          const known = this.records.value.filter(row => !row.previewOnly
             && !rows.some(cached => sameSource(row, cached)));
           this.records.next([...rows, ...known]);
         } else {
@@ -159,13 +164,49 @@ export class LegacyImportService {
   }
 
   async enrollmentSource(params: ParamMap, method: 'key' | 'ble'): Promise<LegacyImportRecord> {
+    const epoch = this.data.sessionEpoch, cache = this.cacheKey;
     const record = await this.detail(legacySource({
       sourceCollection: params.get('sourceCollection'), sourceId: params.get('sourceId'),
     }));
+    this.assertSession(epoch, cache);
     if (!canUseLegacySource(record, method)) throw new Error('旧设备不可用，请重新核对');
+    this.enrollments.set(record, { source: legacySource(record), epoch, cache, method });
     // Registration may change the source association before the panel opens.
     this.loadedEpoch = undefined;
     return record;
+  }
+
+  /** Only the exact detail read for this enrollment may reconcile a successful
+   * CREATE/commit. Do not promote its full layout or a cached preview to a grant. */
+  confirmEnrollment(record: LegacyImportRecord, logicalDeviceId: string): void {
+    const attempt = this.enrollments.get(record);
+    this.enrollments.delete(record);
+    if (!attempt || !this.data.auth?.accessToken || this.data.sessionEpoch !== attempt.epoch
+      || this.cacheKey !== attempt.cache || !sameSource(record, attempt.source)
+      || !isLogicalDeviceReferenceId(logicalDeviceId)
+      || !logicalDeviceId.startsWith(attempt.method === 'ble' ? 'ble_' : 'device_')
+      || (record.logicalDeviceId && record.logicalDeviceId !== logicalDeviceId)) return;
+    // A paginated read can be older than this receipt, even if it finishes
+    // later. Force the next read to observe the post-registration directory.
+    this.inventoryRevision++;
+    this.loadTask = undefined;
+    this.loadedEpoch = undefined;
+    const current = this.records.value;
+    const index = current.findIndex(row => sameSource(row, attempt.source));
+    if (index < 0) return; // never resurrect a removed or denied source
+    const row = current[index];
+    if (row.logicalDeviceId || current.some(other => other.logicalDeviceId === logicalDeviceId)) return;
+    if (row.previewOnly) {
+      // A failed list refresh may have replaced the summary while the server
+      // was committing. Only associate an existing, still unbound projection.
+      const cached = previews(attempt.cache).find(r => sameSource(r, row) && !r.logicalDeviceId);
+      if (!cached) return;
+    } else if (!canUseLegacySource(row, attempt.method)) return;
+    const linked = { ...row, logicalDeviceId };
+    // Replace only this source's unbound display cache with the sanitized
+    // projection of the authenticated detail. Never write raw enrollment data.
+    rememberPreview(attempt.cache, attempt.source, { ...record, logicalDeviceId });
+    this.records.next(current.map(item => item === row ? linked : item));
   }
 
   linkedTo(logicalDeviceId: string) {

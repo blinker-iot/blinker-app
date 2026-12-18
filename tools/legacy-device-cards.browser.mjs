@@ -33,10 +33,11 @@ const cards = [
 
 const fixture = `
 import '@angular/compiler';
+import { AsyncPipe } from '@angular/common';
 import { Component, DestroyRef, inject } from '@angular/core';
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Router, RouterModule, provideRouter } from '@angular/router';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, map, Subject } from 'rxjs';
 import { LegacyImportCards } from './src/app/home/components/tab-device/legacy-import-cards';
 import { LegacyDeviceCard, LegacyDeviceGrid } from './src/app/core/components/legacy-device-card/legacy-device-card.component';
 import { legacyImportPath } from './src/app/core/model/legacy-import.model';
@@ -45,6 +46,7 @@ const imports = { records: new BehaviorSubject(window.records), load: async () =
 window.replaceCards = rows => imports.records.next(rows);
 const data = { auth: {uuid: 'fixture', accessToken: 'fixture'}, sessionEpoch: 1,
   authDataChanged: new Subject(), deviceDataLoader: new Subject(), device: {list: []} };
+window.replaceDirectory = ids => { data.device.list = ids; data.deviceDataLoader.next(true); };
 Object.defineProperty(LegacyImportCards, 'ɵfac', {value: () =>
   new LegacyImportCards(imports, data, inject(Router), inject(DestroyRef))});
 @Component({
@@ -55,13 +57,14 @@ Object.defineProperty(LegacyImportCards, 'ɵfac', {value: () =>
 })
 class Home {}
 @Component({
-  standalone: true, selector: 'fixture-root', imports: [LegacyDeviceGrid, LegacyDeviceCard, RouterModule],
+  standalone: true, selector: 'fixture-root', imports: [AsyncPipe, LegacyDeviceGrid, LegacyDeviceCard, RouterModule],
   template: ${JSON.stringify(sheet)}, styles: [${JSON.stringify(css(page+'.scss'))}],
 })
 class Picker {
   path = legacyImportPath;
   sheet = '选择设备接入';
   sync = { results: window.records.map(record => ({record})) };
+  pickerCards = imports.records.pipe(map(all => ({ all, review: [] })));
   issueText() { return ''; }
   reviewText() { return ''; }
 }
@@ -113,7 +116,10 @@ try {
     await tab.setViewportSize({width:360,height:800});
     await tab.goto(origin);
     await tab.addStyleTag({content:styles});
-    await tab.evaluate(({records,picker}) => Object.assign(window,{records,picker}), {records:cards,picker:kind==='picker'});
+    await tab.evaluate(({records,picker}) => {
+      if (picker) for (const row of records) delete row.previewOnly;
+      Object.assign(window,{records,picker});
+    }, {records:cards,picker:kind==='picker'});
     await tab.addScriptTag({content:bundle.outputFiles[0].text});
     await tab.locator('a.source').first().waitFor().catch(err => {console.error(failures);throw err;});
     await tab.evaluate(async () => {
@@ -165,7 +171,15 @@ try {
       });
       await first.getByText('待核对', {exact:true}).waitFor();
       await first.locator('img').evaluate(img => img.decode());
+      const linked = tab.locator('a.source[href="/legacy-device-migration/devices/'+cards[1].sourceId+'"]');
+      await linked.getByText('已注册', {exact:true}).waitFor();
+      assert.equal(await tab.locator('a.source').count(),6);
+      await tab.evaluate(() => window.replaceDirectory(['already-registered']));
+      await linked.waitFor({state:'detached'});
       assert.equal(await tab.locator('a.source').count(),5);
+      await tab.evaluate(() => window.replaceDirectory([]));
+      await linked.getByText('已注册', {exact:true}).waitFor();
+      assert.equal(await tab.locator('a.source').count(),6);
       assert.equal(await first.locator('img').getAttribute('src'),directory+'unknown.png');
       assert.notEqual(await first.evaluate(el => getComputedStyle(el).backgroundColor),light);
       assert.equal(await first.evaluate(el => el.scrollWidth <= el.clientWidth),true);
@@ -175,7 +189,19 @@ try {
       await tab.evaluate(() => window.replaceCards([]));
       await first.waitFor({state:'detached'});
       assert.equal(await tab.locator('app-legacy-device-grid').count(),0);
-      console.log('PASS: dark theme, long name, untrusted artwork, keyboard focus, same-source update and removal');
+      console.log('PASS: dark theme, long name, untrusted artwork, keyboard focus, same-source update, delayed directory and removal');
+    } else {
+      const linked = tab.locator('a.source[href="/legacy-device-migration/devices/'+cards[1].sourceId+'"]');
+      await tab.evaluate(() => {
+        const rows = structuredClone(window.records);
+        rows[1].logicalDeviceId = 'already-registered';
+        window.replaceCards(rows);
+      });
+      await linked.getByText('已注册', {exact:true}).waitFor();
+      await tab.evaluate(() => window.replaceCards([]));
+      await linked.waitFor({state:'detached'});
+      await tab.getByRole('status').filter({hasText:'暂时无法核对这些设备'}).waitFor();
+      console.log('PASS: picker registration update and unavailable sources');
     }
     await tab.close();
   }

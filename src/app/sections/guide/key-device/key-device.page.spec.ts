@@ -16,7 +16,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
   }
 
   function createHarness(source?: { sourceCollection: string; sourceId: string }) {
-    const imports = { enrollmentSource: vi.fn() };
+    const imports = { enrollmentSource: vi.fn(), confirmEnrollment: vi.fn() };
     const router = { currentNavigation: vi.fn(), lastSuccessfulNavigation: vi.fn() };
     const queryParamMap = { get: (key: 'sourceId' | 'sourceCollection') => source?.[key] ?? null };
     const authDataChanged = new Subject<void>();
@@ -138,6 +138,8 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
     await page.createKeyDevice();
     expect(deviceService.createDeviceKeyV2).toHaveBeenCalledWith('Lamp', expect.any(String), 'diy', source);
+    expect(imports.confirmEnrollment).toHaveBeenCalledExactlyOnceWith(
+      { ...source, snapshot: { displayName: 'Lamp' } }, createResponse().data.device.logicalDeviceId);
     dataService.sessionEpoch++;
     authDataChanged.next();
     await page.createKeyDevice();
@@ -201,6 +203,20 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       expect(page.secretKey).toBe('');
     },
   );
+
+  it('publishes the association before revealing and never repeats it on a reveal retry', async () => {
+    const f = createHarness(pending);
+    f.imports.enrollmentSource.mockResolvedValue(pending);
+    await f.page.ionViewWillEnter();
+    f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    f.deviceService.revealDeviceKeyV2.mockRejectedValueOnce(Error('offline')).mockResolvedValue(revealResponse());
+    await f.page.createKeyDevice();
+    expect(f.imports.confirmEnrollment).toHaveBeenCalledBefore(f.deviceService.revealDeviceKeyV2);
+    expect(f.page.phase).toBe('reveal-failed');
+    await f.page.retryReveal();
+    expect(f.imports.confirmEnrollment).toHaveBeenCalledOnce();
+    expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+  });
 
   it('reuses the migration idempotency key on explicit retry and never repeats creation on reveal failure', async () => {
     const { page, imports, router, dataService, deviceService } = createHarness(pending);

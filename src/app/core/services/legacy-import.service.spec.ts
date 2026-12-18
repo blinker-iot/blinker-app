@@ -314,6 +314,84 @@ describe('legacy source inventory', () => {
     await expect(service.enrollmentSource(params, 'ble')).resolves.toEqual(record);
   });
 
+  const cloudId = 'device_11111111-1111-4111-8111-111111111111';
+  const bleId = 'ble_AQEBAQEBAQEBAQEBAQEBAQ';
+  const params = { get: (key: keyof typeof source) => source[key] } as any;
+
+  it.each(['key', 'ble'] as const)('keeps the confirmed %s source across a stale directory and temporary outage', async method => {
+    const id = method === 'key' ? cloudId : bleId;
+    const another = { ...source, sourceCollection: 'diy_devices' as const };
+    const old = new Subject<unknown>();
+    const detail = { ...full, logicalDeviceId: null };
+    const get = vi.fn().mockReturnValueOnce(page([source, another]))
+      .mockReturnValueOnce(old).mockReturnValueOnce(of({ status: 200, data: detail }))
+      .mockReturnValueOnce(offline());
+    const { service, data } = harness(get);
+    await service.load();
+    const pending = service.load();
+    const selected = await service.enrollmentSource(params, method);
+    service.confirmEnrollment(selected, id);
+    const linked = { ...source, logicalDeviceId: id };
+    expect(service.records.value).toEqual([linked, another]);
+    old.next({ status: 200, data: { items: [], nextCursor: null } });
+    expect(await pending).toEqual([linked, another]);
+    await expect(service.load()).rejects.toThrow();
+    expect(service.records.value).toEqual([expect.objectContaining({ sourceCollection: source.sourceCollection, sourceId: source.sourceId, logicalDeviceId: id, previewOnly: true }), another]);
+    expect(canUseLegacySource(service.records.value[0], method)).toBe(false);
+    const encoded = localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!);
+    expect(encoded).toContain(id);
+    expect(encoded).not.toMatch(/sensitive|private-|secret-value/);
+  });
+
+  it('updates the ID without promoting a preview when a list outage precedes the receipt', async () => {
+    const detail = { ...full, logicalDeviceId: null };
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([source]))
+      .mockReturnValueOnce(of({ status: 200, data: detail })).mockReturnValueOnce(offline())
+      .mockReturnValueOnce(offline()));
+    await service.load();
+    const selected = await service.enrollmentSource(params, 'key');
+    await expect(service.load()).rejects.toThrow();
+    expect(service.records.value[0].previewOnly).toBe(true);
+    service.confirmEnrollment(selected, cloudId);
+    expect(service.records.value[0]).toMatchObject({ previewOnly: true, logicalDeviceId: cloudId });
+    await expect(service.load()).rejects.toThrow();
+    expect(service.records.value[0]).toMatchObject({ previewOnly: true, logicalDeviceId: cloudId });
+    expect(canUseLegacySource(service.records.value[0], 'key')).toBe(false);
+  });
+
+  it('keeps a linked summary without a cached layout only until an authoritative list arrives', async () => {
+    const get = vi.fn().mockReturnValueOnce(page([source]))
+      .mockReturnValueOnce(of({ status: 200, data: source })).mockReturnValueOnce(offline())
+      .mockReturnValueOnce(page([]));
+    const { service } = harness(get);
+    await service.load();
+    const selected = await service.enrollmentSource(params, 'key');
+    service.confirmEnrollment(selected, cloudId);
+    await expect(service.load()).rejects.toThrow();
+    expect(service.records.value).toEqual([{ ...source, logicalDeviceId: cloudId }]);
+    await service.load();
+    service.confirmEnrollment(selected, cloudId);
+    expect(service.records.value).toEqual([]);
+  });
+
+  it.each(['account', 'session', 'retired', 'changed', 'disabled', 'wrong type', 'bad ID', 'copy', 'preview'])(
+    'never replaces a source using a stale or foreign receipt (%s)', async kind => {
+      const { data, service } = harness(vi.fn().mockReturnValueOnce(page([source]))
+        .mockReturnValueOnce(of({ status: 200, data: source })));
+      await service.load();
+      const selected = await service.enrollmentSource(params, 'key');
+      if (kind === 'account') data.auth.uuid = 'other';
+      if (kind === 'session') data.sessionEpoch++;
+      if (kind === 'retired') service.records.next([]);
+      if (kind === 'changed') service.records.next([summary]);
+      if (kind === 'disabled') service.records.next([{ ...source, snapshot: { ...source.snapshot, disabled: true } }]);
+      if (kind === 'preview') service.records.next([{ ...source, previewOnly: true }]);
+      const before = service.records.value;
+      service.confirmEnrollment(kind === 'copy' ? { ...selected } : selected,
+        kind === 'wrong type' ? bleId : kind === 'bad ID' ? 'device_/other' : cloudId);
+      expect(service.records.value).toBe(before);
+    });
+
   it('loads a new registration association after enrollment and clears it on sign out', async () => {
     const linked = { ...source, logicalDeviceId: 'device_a' };
     const get = vi.fn()

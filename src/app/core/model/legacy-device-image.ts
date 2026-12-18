@@ -8,6 +8,7 @@ const icons = new Set([
   'heater', 'hygrothermograph', 'airconditioner', 'warninglight', 'ownbulb', 'ownledstrip',
   'ownlight', 'ownlight2', 'ownlight3', 'ownlight4', 'cat', 'cathouse', 'catfood',
   'dog', 'doghouse', 'dogfood', 'fishtank', 'birdcage', 'station', 'openjumperfeeder',
+  'aligenie', 'baiduspeaker',
 ]);
 
 function bundled(value: unknown): string | undefined {

@@ -6,7 +6,8 @@ import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { HttpErrorResponse } from '@angular/common/http';
-import { Subject } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, Subject } from 'rxjs';
+import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { LegacyDeviceMigrationPage } from './legacy-device-migration.page';
 import { takeLegacyKeyRequest } from './legacy-key-request';
 
@@ -16,9 +17,9 @@ const previewPage = (nextPage: number | null) => ({
   previewComplete: nextPage === null, total: 1, expiresAt: Date.now() + 60000,
 });
 function harness() {
-  const imports = { preview: vi.fn(), sync: vi.fn() };
+  const imports = { preview: vi.fn(), sync: vi.fn(), records: new BehaviorSubject<LegacyImportRecord[]>([]) };
   const router = { lastSuccessfulNavigation: vi.fn() };
-  const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+  const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
   const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
   const page = new LegacyDeviceMigrationPage(imports as any, data as any,
     { snapshot: { paramMap: new Map() } } as any, nav as any, router as any);
@@ -214,6 +215,49 @@ describe('legacy device automatic import', () => {
     expect(page.syncResult?.results[0].record).toEqual(record);
     await page.ionViewWillEnter();
     expect(nav.navigateForward).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('reopens the picker using current same-source associations and retains the original sync receipt', async () => {
+    const { page, imports, data } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const };
+    const other = { ...saved, sourceCollection: 'diy_devices' as const };
+    const failed = { ...saved, sourceId: 'b'.repeat(24) };
+    const unrelated = { ...saved, sourceId: 'c'.repeat(24) };
+    const results = [{ record: saved, incomplete: true }, { record: other },
+      { record: failed, code: 'LEGACY_SAVE_UNAVAILABLE' }];
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 3 });
+    imports.sync.mockResolvedValue({ results, nextOffset: null,
+      summary: { total: 3, saved: 2, processed: 3, failed: 1, incomplete: 1, complete: false } });
+    imports.records.next([unrelated, other, failed, saved]);
+    await page.sync();
+    page.sheet = '选择设备接入';
+    expect((await firstValueFrom(page.pickerCards)).all).toEqual([saved, other]);
+
+    page.ionViewWillLeave();
+    const linked = { ...saved, logicalDeviceId: 'device-a' };
+    imports.records.next([other, failed, linked, unrelated]);
+    await page.ionViewWillEnter();
+    page.sheet = '待核对资料';
+    const updates = vi.fn();
+    const sub = page.pickerCards.subscribe(updates);
+    expect(updates).toHaveBeenLastCalledWith({ all: [linked, other], review: [linked] });
+    imports.records.next([{ ...linked, previewOnly: true }, other]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [other], review: [] });
+    imports.records.next([]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    expect(page.syncResult?.results).toEqual(results);
+    expect(page.syncResult?.results[0].record?.logicalDeviceId).toBeUndefined();
+    expect(page.syncResult?.summary.failed).toBe(1);
+
+    data.auth.uuid = 'other';
+    imports.records.next([linked]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    data.authDataChanged.next();
+    expect(page.sheet).toBeUndefined();
+    expect(page.syncResult).toBeUndefined();
+    expect(imports.sync).toHaveBeenCalledOnce();
+    sub.unsubscribe();
     page.ngOnDestroy();
   });
 

@@ -29,6 +29,11 @@ describe('Original device cards', () => {
     'ownlight.png?key=1', '__proto__', null, {}, ['fan']])('never fetches an unrecognized import %j', image => {
       expect(legacyDeviceImage({ displayName: '控制器', display: { image } })).toBe('unknown');
     });
+  it.each(['aligenie', 'baiduspeaker'])('keeps the original speaker artwork for %s', image => {
+    expect(legacyDeviceImage({ displayName: '控制器', display: { image: '/assets/img/devices/icon/' + image + '.png' } }))
+      .toBe(image);
+  });
+
   it('uses old device types or the name if the image was not migrated', () => {
     expect(legacyDeviceImage({ displayName: '原点灯', deviceType: 'DiyArduino' })).toBe('diyarduino');
     expect(legacyDeviceImage({ displayName: '储藏室', deviceType: 'esp32' })).toBe('esp32');

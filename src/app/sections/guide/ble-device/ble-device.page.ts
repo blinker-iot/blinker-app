@@ -1,5 +1,5 @@
 import { ActivatedRoute } from '@angular/router';
-import { LegacySource, legacySource } from '../../../core/model/legacy-import.model';
+import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
 import {
@@ -67,7 +67,7 @@ export class BleDeviceGuidePage implements OnDestroy {
   endpointCount = 0;
   candidates: BleDirectTarget[] = [];
   pendingEnrollments: string[] = [];
-  private source?: LegacySource;
+  private source?: LegacyImportRecord;
   replayOnlyId?: string;
   private replacingPendingId?: string;
   private sourceLoading = false;
@@ -186,7 +186,7 @@ export class BleDeviceGuidePage implements OnDestroy {
       // A linked BLE device can only replay its own confirmed commit, even if
       // a later sync blocked new enrollment. Never grant or replace it again.
       this.replayOnlyId = record.logicalDeviceId ?? undefined;
-      this.source = legacySource(record);
+      this.source = record;
       this.deviceName = record.snapshot.displayName;
       await this.loadPending(operation);
     } catch {
@@ -209,7 +209,7 @@ export class BleDeviceGuidePage implements OnDestroy {
 
   private async loadPending(operation: number): Promise<void> {
     try {
-      const pending = await this.ble.pendingEnrollmentLogicalDeviceIds(this.source);
+      const pending = await this.ble.pendingEnrollmentLogicalDeviceIds(this.source && legacySource(this.source));
       if (operation !== this.operation) return;
       this.pendingEnrollments = this.replayOnlyId ? pending.filter(id => id === this.replayOnlyId) : pending;
     } catch {
@@ -234,9 +234,10 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.changeDetector.markForCheck();
     try {
       if (this.source) {
-        const committed = await this.ble.replayPendingCommit(logicalDeviceId, this.source);
+        const committed = await this.ble.replayPendingCommit(logicalDeviceId, legacySource(this.source));
         if (operation !== this.operation || recovery.signal.aborted) return;
         if (committed) {
+          this.legacyImports.confirmEnrollment(this.source, logicalDeviceId);
           this.registrationReady = true;
           this.logicalDeviceId = logicalDeviceId;
           this.phase = 'ready';
@@ -321,7 +322,7 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.changeDetector.markForCheck();
 
     const result = await this.ble.enroll(target, {
-      ...(this.source ? { legacySource: this.source, replacePendingLogicalDeviceId: this.replacingPendingId } : {}),
+      ...(this.source ? { legacySource: legacySource(this.source), replacePendingLogicalDeviceId: this.replacingPendingId } : {}),
       displayName: this.deviceName.trim()
         || this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME'),
     }, {
@@ -339,6 +340,7 @@ export class BleDeviceGuidePage implements OnDestroy {
     }
 
     this.session = result.session;
+    if (this.source) this.legacyImports.confirmEnrollment(this.source, result.logicalDeviceId);
     this.logicalDeviceId = result.logicalDeviceId;
     this.endpointCount = result.session.store.snapshot(
       result.logicalDeviceId,

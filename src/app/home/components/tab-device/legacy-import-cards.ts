@@ -45,8 +45,17 @@ export class LegacyImportCards implements OnInit {
   readonly cards = toSignal(combineLatest([
     this.imports.records, this.data.deviceDataLoader.pipe(startWith(false)),
   ]).pipe(map(([records]) => {
-    const present = new Set(this.data.device?.list ?? []);
-    return records.filter(record => !record.logicalDeviceId || (record.previewOnly && !present.has(record.logicalDeviceId)));
+    // A successful registration can precede the ordinary directory by a
+    // refresh (or an offline interval). Keep the source route until its exact
+    // target is represented. Names, artwork and device types are not IDs.
+    const represented = new Set(this.data.device?.list ?? []);
+    return records.filter(record => {
+      const id = record.logicalDeviceId;
+      if (!id) return true;
+      if (represented.has(id)) return false;
+      represented.add(id);
+      return true;
+    });
   })), { requireSync: true });
   readonly empty = computed(() => this.state() === 'ready' && !this.cards().length);
   private loading?: { epoch: number; account?: string };

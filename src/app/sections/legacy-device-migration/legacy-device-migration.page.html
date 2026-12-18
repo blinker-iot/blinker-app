@@ -198,16 +198,18 @@
                   }
                 }
               } @else {
+                @let cards = pickerCards | async;
+                @let shown = sheet === '选择设备接入' ? cards?.all : cards?.review;
                 <app-legacy-device-grid>
-                  @for (result of sync.results; track $index) {
-                    @if (result.record && (sheet === '选择设备接入' || result.incomplete)) {
-                      @let record = result.record;
-                      <a class="source" [legacyDeviceCard]="record" [identifier]="record.snapshot.deviceName || record.sourceId"
-                        [note]="sheet === '待核对资料' ? reviewText(record) : undefined"
-                        [routerLink]="path(record)" (click)="sheet = undefined"></a>
-                    }
+                  @for (record of shown; track path(record)) {
+                    <a class="source" [legacyDeviceCard]="record" [identifier]="record.snapshot.deviceName || record.sourceId"
+                      [note]="sheet === '待核对资料' ? reviewText(record) : undefined"
+                      [routerLink]="path(record)" (click)="sheet = undefined"></a>
                   }
                 </app-legacy-device-grid>
+                @if (!shown?.length) {
+                  <p class="notice" role="status">暂时无法核对这些设备，请返回首页重新读取设备资料。</p>
+                }
               }
             </div>
           </ng-template>

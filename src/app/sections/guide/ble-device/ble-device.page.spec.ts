@@ -6,7 +6,7 @@ import { BleDeviceGuidePage } from './ble-device.page';
 describe('BleDeviceGuidePage', () => {
   function recoveryFixture(source?: { sourceCollection: string; sourceId: string }) {
     const queryParamMap = { get: (key: 'sourceId' | 'sourceCollection') => source?.[key] ?? null };
-    const imports = { enrollmentSource: vi.fn() };
+    const imports = { enrollmentSource: vi.fn(), confirmEnrollment: vi.fn() };
     const changes = new Subject<void>();
     const data = { auth: { accessToken: 'fixture' }, sessionEpoch: 1, authDataChanged: changes };
     const ble = { replayPendingCommit: vi.fn(), pendingEnrollmentLogicalDeviceIds: vi.fn().mockResolvedValue(['ble_pending']),
@@ -35,6 +35,8 @@ describe('BleDeviceGuidePage', () => {
     f.ble.replayPendingCommit.mockResolvedValue(true);
     await f.page.resumeEnrollment('ble_pending');
     expect(f.ble.replayPendingCommit).toHaveBeenCalledWith('ble_pending', source);
+    expect(f.imports.confirmEnrollment).toHaveBeenCalledExactlyOnceWith(
+      { ...source, snapshot: { displayName: 'Lamp' } }, 'ble_pending');
     expect(f.page.phase).toBe('ready');
     expect(f.ble.resume).not.toHaveBeenCalled();
   });

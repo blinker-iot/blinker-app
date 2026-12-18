@@ -240,6 +240,60 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     expect(root.querySelectorAll('.empty-devices')).toHaveLength(1);
   });
 
+  it('retains the registered source after a failed directory refresh until its exact device arrives', async () => {
+    const root = openImports();
+    oldDevices.records.next([migrated]);
+    await settled();
+    const link = root.querySelector('a.source')!;
+    const href = link.getAttribute('href');
+    expect(link.textContent).toContain('待接入');
+
+    data.deviceLoadError.next({ httpStatus: 503 });
+    const linked = { ...migrated, logicalDeviceId: 'device-a' };
+    oldDevices.records.next([linked]);
+    await settled();
+    expect(root.querySelector('a.source')).toBe(link);
+    expect(link.textContent).toContain('已注册');
+    expect(link.getAttribute('href')).toBe(href);
+    expect(root.querySelector('deviceblock-zone, .empty-devices, a.source button')).toBeNull();
+
+    data.deviceLoadError.next(null);
+    data.device.list = ['device-a'];
+    data.deviceDataLoader.next(true);
+    await settled();
+    expect(root.querySelector('deviceblock-zone')).toBeTruthy();
+    expect(root.querySelector('a.source')).toBeNull();
+
+    data.device.list = [];
+    data.deviceDataLoader.next(true);
+    await settled();
+    expect(root.querySelector('a.source')?.getAttribute('href')).toBe(href);
+    oldDevices.records.next([]);
+    await settled();
+    expect(root.querySelector('a.source')).toBeNull();
+    expect(root.querySelector('.empty-devices')).toBeTruthy();
+    expect(TestBed.inject(DeviceUiPort).sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('uses current directory IDs when imports arrive second and never merges names or collections', async () => {
+    const root = openImports();
+    data.device.list = ['device-a'];
+    data.deviceDataLoader.next(true);
+    const linked = { ...migrated, logicalDeviceId: 'device-a' };
+    const other = { ...migrated, sourceCollection: 'diy_devices' as const, logicalDeviceId: 'device-b' };
+    const sameTarget = { ...other, sourceId: '000000000000000000000002' };
+    oldDevices.records.next([linked, other, sameTarget]);
+    await settled();
+    const cards = root.querySelectorAll('a.source');
+    expect(cards).toHaveLength(1);
+    expect(cards[0].getAttribute('href')).toContain('/legacy-device-migration/diy_devices/' + migrated.sourceId);
+    oldDevices.records.next([linked, { ...other, logicalDeviceId: null }]);
+    await settled();
+    expect(root.querySelector('a.source')?.textContent).toContain('待接入');
+    expect(root.querySelector('a.source')?.textContent).not.toContain('已注册');
+    expect(TestBed.inject(DeviceUiPort).sendCommand).not.toHaveBeenCalled();
+  });
+
   it('keeps a local preview reachable on a cold offline start and removes it on a confirmed empty result', async () => {
     oldDevices.load.mockImplementationOnce(async () => {
       oldDevices.records.next([{ ...migrated, logicalDeviceId: 'device-a', previewOnly: true }]);

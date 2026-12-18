@@ -6,7 +6,7 @@ import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy } from
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
-import { Subscription } from 'rxjs';
+import { defer, map, Subscription } from 'rxjs';
 import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy-device-card/legacy-device-card.component';
 import {
   LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync,
@@ -65,6 +65,25 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   openingAuthorizationCode = false;
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
+  // The receipt determines membership and order, not current registration or
+  // access. Returning from a device can change its association in the directory.
+  readonly pickerCards = defer(() => this.imports.records.pipe(map(records => {
+    const live = new Map(records.filter(row => !row.previewOnly).map(row => [this.path(row), row]));
+    const all: LegacyImportRecord[] = [], review: LegacyImportRecord[] = [];
+    if (this.data.auth?.accessToken && this.observedAccount === this.data.auth.uuid
+      && this.observedEpoch === this.data.sessionEpoch) {
+      for (const result of this.syncResult?.results ?? []) {
+        if (result.code || !result.record) continue;
+        const path = this.path(result.record);
+        const record = live.get(path);
+        if (!record) continue;
+        live.delete(path);
+        all.push(record);
+        if (result.incomplete) review.push(record);
+      }
+    }
+    return { all, review };
+  })));
   private generation = 0;
   private observedEpoch: number;
   private observedAccount?: string;
