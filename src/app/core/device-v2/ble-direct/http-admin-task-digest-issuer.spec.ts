@@ -9,6 +9,7 @@ import { BleDirectCrypto } from './crypto';
 import { taskOperationDeadline } from '../tasks/task-carrier-context';
 import { ADMIN_TASK_DIGEST_CONTRACT, type DigestRequest } from './admin-task-digest-contract';
 import { HttpAdminTaskDigestIssuer } from './http-admin-task-digest-issuer';
+import { BOOTSTRAP_STATUS_CONTRACT, HttpAdminTaskBootstrapStatus } from './http-admin-task-bootstrap-status';
 
 const token = (byte: number) => base64UrlEncode(new Uint8Array(16).fill(byte));
 const request: DigestRequest = {
@@ -34,6 +35,33 @@ async function checkFailure(failure: unknown, expected = 'TASK_ISSUER_UNAVAILABL
 }
 
 describe('HTTP Admin BLE task digest conflicts', () => {
+  it.each([404, 405, 501])('does not offer to initialize when the authorization endpoint returns %i', async status => {
+    const code = 'ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED';
+    for (const failure of [gateway(code, status), raw(envelope(code), status)]) {
+      await checkFailure(failure, 'TASK_BLE_AUTH_SERVICE_UNAVAILABLE');
+      const post = vi.fn(() => throwError(() => failure));
+      const service = new HttpAdminTaskBootstrapStatus({ post } as unknown as HttpClient);
+      await expect(service.request('fixture_device', {
+        contract: BOOTSTRAP_STATUS_CONTRACT, peer: request.peer, requestId: token(6),
+      }, new AbortController().signal, taskOperationDeadline()))
+        .rejects.toMatchObject({ message: 'TASK_BLE_AUTH_SERVICE_UNAVAILABLE' });
+      expect(post).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('keeps network failures, unauthorized requests and status lookalikes distinct from an unsupported endpoint', async () => {
+    for (const failure of [raw({}, 0), gateway('FORBIDDEN', 403), { httpStatus: 404 }, raw({}, 500)]) {
+      await checkFailure(failure);
+      const post = vi.fn(() => throwError(() => failure));
+      const service = new HttpAdminTaskBootstrapStatus({ post } as unknown as HttpClient);
+      await expect(service.request('fixture_device', {
+        contract: BOOTSTRAP_STATUS_CONTRACT, peer: request.peer, requestId: token(6),
+      }, new AbortController().signal, taskOperationDeadline()))
+        .rejects.toMatchObject({ message: 'TASK_BOOTSTRAP_STATUS_UNAVAILABLE' });
+      expect(post).toHaveBeenCalledOnce();
+    }
+  });
+
   it('expires a pending control receipt verification without posting after the digest returns', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
     let release!: () => void;

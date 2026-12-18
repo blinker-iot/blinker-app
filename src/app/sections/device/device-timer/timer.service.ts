@@ -614,7 +614,7 @@ export class TimerService implements OnDestroy {
         // A late error cannot authorize inspection of a replacement account's
         // journal. The old intent remains owned by its original client scope.
         try { this.assertCurrent(controller); } catch (changed) { this.fail(changed); return false; }
-        this.fail(error);
+        this.fail(error, false, operationKind === 'retry' || authorityRecovery);
         if (['TASK_ATTEMPT_WRITE_BUDGET', 'TASK_ATTEMPT_START_COOLDOWN'].includes(taskErrorCode(error))) {
           this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
           this.error = `回读失败：${this.error}`;
@@ -683,7 +683,7 @@ export class TimerService implements OnDestroy {
   private assertAccount(): void {
     if (!this.sameAccount) throw new Error('TASK_ACCOUNT_CHANGED');
   }
-  private fail(error: unknown, preserveObservation = false): void {
+  private fail(error: unknown, preserveObservation = false, recoveringPending = false): void {
     if (this.account && !this.sameAccount) { this.accountChanged(); return; }
     this.clearTable(preserveObservation);
     this.lastCode = taskErrorCode(error);
@@ -693,8 +693,14 @@ export class TimerService implements OnDestroy {
       this.journal = { held: false };
       this.notice = '';
     }
-    // A legacy pending intent stays on Cloud even on a newly selected BLE route.
-    const bleRequest = this.pending ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+    // Only recovery follows the pending intent. A fresh read uses the current
+    // link even if a previous cloud write is still waiting for confirmation.
+    const bleRequest = recoveringPending && this.pending
+      ? !!this.journal.carrierRecord : this.displayedCarrier() === 'ble-typed-v3';
+    if (bleRequest && this.lastCode === 'TASK_CONNECTION_CHANGED') {
+      this.error = '蓝牙连接或授权状态已变化，请重新连接后手动查询。原未确认的请求仍保留。';
+      return;
+    }
     if (bleRequest && this.lastCode === 'TASK_OUTCOME_UNKNOWN') {
       this.error = '尚未确认蓝牙请求的结果，请查询当前任务。查询不会重新下发原请求。';
       return;

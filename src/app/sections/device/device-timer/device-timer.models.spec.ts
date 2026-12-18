@@ -6,6 +6,13 @@ describe('Bluetooth task authorization failures', () => {
     ['TASK_BLE_AUTHORITY_CHANGED', '先核对当前设备的绑定'],
     ['TASK_IN_FLIGHT', '仍在处理中'],
     ['TASK_ISSUER_UNAVAILABLE', '暂时无法确认蓝牙定时授权'],
+    ['TASK_BLE_AUTH_SERVICE_UNAVAILABLE', '无法访问此设备的蓝牙定时授权服务'],
+    ['TASK_BOOTSTRAP_STATUS_UNAVAILABLE', '手机联网'],
+    ['TASK_BOOTSTRAP_STATUS_INVALID', '未通过核对'],
+    ['TASK_BOOTSTRAP_STATUS_UNKNOWN', '授权状态尚未确认'],
+    ['TASK_BOOTSTRAP_STATUS_REQUIRED', '当前版本'],
+    ['TASK_BOOTSTRAP_PROFILE_MISMATCH', '授权配置'],
+    ['TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE', '本机没有原操作结果'],
   ])('explains %s without suggesting a fresh submission or revealing protocol details', (code, hint) => {
     const message = taskErrorText(new Error(code));
     expect(message).toContain(hint);

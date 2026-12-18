@@ -792,6 +792,26 @@ describe('Timer route BLE ownership', () => {
     } finally { f.timer.ngOnDestroy(); }
   });
 
+  it('uses the current BLE link for reads and the original cloud route for a pending retry', async () => {
+    const f = fixture();
+    try {
+      const journal = { held: false, pending: { operation: 'create', requestId: 'cloud-original' } };
+      f.client.inspect.mockResolvedValue(journal);
+      f.client.snapshot.mockRejectedValueOnce(Error('TASK_CONNECTION_CHANGED'));
+      await f.timer.open(id);
+      expect(f.timer.error).toContain('蓝牙连接');
+      expect(f.timer.error).not.toContain('云端连接');
+      expect(f.client.retry).not.toHaveBeenCalled();
+      await f.timer.refresh();
+      f.client.retry.mockRejectedValueOnce(Error('TASK_CONNECTION_CHANGED'));
+      expect(await f.timer.retry()).toBe(false);
+      expect(f.timer.error).toContain('云端连接');
+      expect(f.timer.journal).toEqual(journal);
+      expect(f.client.retry).toHaveBeenCalledOnce();
+      expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it('preserves the Cloud retry warning for a legacy journal on a newly selected BLE route', async () => {
     const f = fixture();
     try {

@@ -6,12 +6,14 @@ import {GatewayHttpError} from '../../model/response.model';
 import {DigestRequest,DigestResponse,snapshotDigestRequest,checkDigestRequestProof,parseDigestResponse} from './admin-task-digest-contract';
 import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-context';
 import {verifyBleTaskWithin} from './admin-task-verification';
+import {adminTaskEndpointUnavailable} from './admin-task-http-error';
 export interface DigestIssuer {request(id:string,input:DigestRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<DigestResponse>>;}
 function ownField(value: object, key: string): unknown {
   const field = Object.getOwnPropertyDescriptor(value, key);
   return field?.enumerable && Object.prototype.hasOwnProperty.call(field, 'value') ? field.value : undefined;
 }
 function digestErrorCode(error: unknown): string {
+  if (adminTaskEndpointUnavailable(error)) return 'TASK_BLE_AUTH_SERVICE_UNAVAILABLE';
   const unavailable = 'TASK_ISSUER_UNAVAILABLE';
   try {
     let code: unknown;
