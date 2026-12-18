@@ -441,9 +441,11 @@ export class GisPage implements OnDestroy {
           const location = await this.locations.read(id, signal);
           return { id, name, point: location.location, location };
         }
+        // Age the sample from request start, as in DeviceLocationWatch. A slow
+        // reply or another request in the batch cannot extend its lifetime.
+        const reportedAt = performance.now();
         const reported = await this.telemetry.read(id, signal);
-        return { id, name, point: reported.fresh ? locationTelemetryMapPoint(reported) : null,
-          reported, reportedAt: performance.now() };
+        return { id, name, point: locationTelemetryMapPoint(reported), reported, reportedAt };
       }));
       if (!this.isCurrent(request)) return missing;
       for (const [index, result] of results.entries()) {
@@ -456,6 +458,7 @@ export class GisPage implements OnDestroy {
           continue;
         }
         const candidate = result.value;
+        if (candidate.reported && !locationTelemetryFreshness(candidate.reported, performance.now() - candidate.reportedAt).fresh) continue;
         if (validMapPoint(candidate.point)) {
           this.positions.set(id, { ...candidate, point: candidate.point });
         }

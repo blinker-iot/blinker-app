@@ -7,7 +7,11 @@
     @if (mapState === 'loading') { <span class="loading-badge" role="status">正在加载地图…</span> }
   } @else if (previewingCoordinates) {
     <div class="coordinate-preview">
-      <strong>{{ installationPreview === 'saved' ? '已保存的坐标' : '坐标预览' }}</strong>
+      @if (reportedPreview) {
+        <strong>{{ reportedPreview === 'recent' ? '设备上报 · 最近位置' : '设备上报 · 上次位置' }}</strong>
+      } @else {
+        <strong>{{ installationPreview === 'saved' ? '已保存的坐标' : '坐标预览' }}</strong>
+      }
       <span>WGS84 经纬网 · 非地理底图</span>
       @if (previewPoint; as place) {
         <svg viewBox="-24 -24 408 228" aria-hidden="true" focusable="false">

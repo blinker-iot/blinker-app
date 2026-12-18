@@ -124,6 +124,18 @@ describe('LocationMapComponent managed map and controlled selection', () => {
     expect(content.textContent).toBe(f.component.name); expect(content.querySelector('img')).toBeNull();
   });
 
+  it('restores a drag past the WGS84 boundary and retains the viewport for a partial edit', async () => {
+    const f = fixture(); f.component.point = { longitude: 179, latitude: 30 }; f.component.editable = true;
+    await f.start();
+    f.marker()!.setLatLng([30, 181]).fire('dragend');
+    expect(f.changed).not.toHaveBeenCalled(); expect(f.marker()!.getLatLng()).toEqual(L.latLng(30, 179));
+    const zoom = f.map()!.getZoom(), center = f.map()!.getCenter();
+    const previous = f.component.point; f.component.point = null;
+    f.component.ngOnChanges({ point: new SimpleChange(previous, null, false) });
+    expect(f.marker()).toBeNull(); expect(f.map()!.getZoom()).toBe(zoom);
+    expect(f.map()!.getCenter()).toEqual(center);
+  });
+
   it('updates a reported marker without rebuilding or stealing the viewport', async () => {
     const f = fixture(); f.component.followPoint = false;
     f.component.point = { longitude: 120, latitude: 30 }; await f.start();

@@ -122,6 +122,36 @@ describe('location page retains the real map terminal state across foreground re
       expect(phoneLocation.current).not.toHaveBeenCalled();
       expect(sessions.every(session => vi.mocked(session.getTile).mock.calls.length === 0)).toBe(true);
 
+      page.selectSource('device'); await settle();
+      expect(preview()).toBeNull();
+      http.expectOne(API.DEVICE_V2.LOCATION_LATEST(id)).flush({ status: 200, data: {
+        logicalDeviceId: id, source: 'device-gnss', coordinateSystem: 'WGS84',
+        capability: { codec: 'device-gnss-v1', endpointId: 3, manifestFingerprint: 'a'.repeat(64) },
+        sample: { longitudeE7: -1205000000, latitudeE7: 0, horizontalAccuracyCm: null, capturedAtUtcMillis: null,
+          timeQuality: 0, ageMillisAtReceipt: 0, receivedAt: Date.now() }, ageMillis: 0, fresh: true,
+      } }, { headers: { 'Cache-Control': 'no-store' } });
+      await settle();
+      const open = http.expectOne(API.DEVICE_V2.LOCATION_LEASE(id));
+      expect(open.request.body.operation).toBe('open');
+      open.flush({ status: 200, data: { logicalDeviceId: id, leaseId: open.request.body.leaseId, phase: 'active',
+        intervalMs: 5000, expiresAt: Date.now() + 30000, leaseMs: 30000 } }, { headers: { 'Cache-Control': 'no-store' } });
+      await settle();
+      if (kind === 'auth' || kind === 'forbidden') expect(preview()).toBeNull();
+      else {
+        expect(preview()?.textContent).toContain('设备上报');
+        expect(preview()?.textContent).not.toContain('已保存');
+        expect(pin()?.getAttribute('cx')).toBe('59.5');
+        expect(pin()?.getAttribute('cy')).toBe('90');
+        expect(Array.from(preview()!.querySelectorAll('dd'), el => el.textContent)).toEqual(['-120.5°', '0°']);
+      }
+      expect(page.canMutate).toBe(false);
+      page.selectSource('installation'); await settle();
+      const close = http.expectOne(API.DEVICE_V2.LOCATION_LEASE(id));
+      expect(close.request.body.operation).toBe('close');
+      close.flush({ status: 200, data: { logicalDeviceId: id, leaseId: open.request.body.leaseId, phase: 'closed',
+        intervalMs: 5000, expiresAt: Date.now(), leaseMs: 0 } }, { headers: { 'Cache-Control': 'no-store' } });
+      await settle();
+      expect(page.point).toEqual(recorded.location); expect(loadConfig).toHaveBeenCalledOnce();
       if (kind === 'disabled') {
         const writes = vi.spyOn(Storage.prototype, 'setItem');
         page.startEditing(); await settle();

@@ -21,7 +21,7 @@
   </nav>
   }
   <div class="map-area" [hidden]="!mapVisible">
-    <app-location-map #locationMap [point]="point" [name]="deviceName" [installationPreview]="installationPreview"
+    <app-location-map #locationMap [point]="point" [name]="deviceName" [installationPreview]="installationPreview" [reportedPreview]="reportedPreview"
       [editable]="locationSource === 'installation' && editing && !busy && !viewingSaved"
       [followPoint]="locationSource === 'installation'" [active]="mapVisible" (pointChange)="selectPoint($event)" />
   </div>

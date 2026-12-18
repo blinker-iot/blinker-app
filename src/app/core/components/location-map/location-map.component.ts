@@ -25,6 +25,7 @@ type MapState = 'loading' | 'ready' | 'error' | 'inactive' | 'auth' | 'limit' | 
 export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy {
   @Input() point: Wgs84MapPoint | null = null;
   @Input() installationPreview: 'saved' | 'draft' | 'empty' | null = null;
+  @Input() reportedPreview: 'recent' | 'previous' | null = null;
   @Input() name = '';
   @Input() editable = false;
   @Input() active = true;
@@ -44,7 +45,7 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   heatmapFailed = false;
   get hasPoint(): boolean { return validMapPoint(this.point); }
   get previewingCoordinates(): boolean {
-    return this.available && !!this.installationPreview
+    return this.available && (!!this.installationPreview || (!!this.reportedPreview && !this.editable && this.hasPoint))
       && (this.mapState === 'unavailable' || this.mapState === 'error' || this.mapState === 'limit');
   }
   get previewPoint(): Wgs84MapPoint | null {
@@ -221,15 +222,16 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
     const candidate = { longitude: event.latlng.lng, latitude: event.latlng.lat };
     this.emitPoint(candidate);
   };
-  private emitPoint(candidate: Wgs84MapPoint): void {
-    if (!this.available || !this.session?.current() || !this.editable || !validMapPoint(candidate)) return;
+  private emitPoint(candidate: Wgs84MapPoint): boolean {
+    if (!this.available || !this.session?.current() || !this.editable || !validMapPoint(candidate)) return false;
     this.zone.run(() => this.pointChange.emit({ ...candidate }));
+    return true;
   }
   private updateMarker(recenter = false): void {
     if (!this.map || !this.available || !this.session?.current()) return;
     if (!this.hasPoint) {
       this.marker?.off().remove(); this.marker = null;
-      if (!this.hasPhonePoint && !this.markers.some(marker => validMapPoint(marker.point))) this.map.fitWorld({ animate: false });
+      if (!this.editable && !this.hasPhonePoint && !this.markers.some(marker => validMapPoint(marker.point))) this.map.fitWorld({ animate: false });
       return;
     }
     const latlng: L.LatLngTuple = [this.point!.latitude, this.point!.longitude];
@@ -240,7 +242,10 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
       marker.on('dragend', () => {
         if (this.marker !== marker) return;
         const point = marker.getLatLng();
-        this.emitPoint({ longitude: point.lng, latitude: point.lat });
+        // Leaflet already moved the marker before dragend, even outside WGS84.
+        if (!this.emitPoint({ longitude: point.lng, latitude: point.lat }) && validMapPoint(this.point)) {
+          marker.setLatLng([this.point.latitude, this.point.longitude]);
+        }
       });
       this.marker = marker.addTo(this.map);
     } else this.marker.setLatLng(latlng);

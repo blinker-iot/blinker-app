@@ -20,7 +20,7 @@ import { DeviceV2LocationService } from '../../../core/services/device-v2-locati
 import { DeviceV2LocationTelemetryService } from '../../../core/services/device-v2-location-telemetry.service';
 import { DeviceV2NetworkLocationService } from '../../../core/services/device-v2-network-location.service';
 import { PhoneLocationError, PhoneLocationService } from '../../../core/services/phone-location.service';
-import { HomeCardPreferencesStore } from '../../../home/device-card-preferences';
+import { type HomeCardBinding, HomeCardPreferencesStore } from '../../../home/device-card-preferences';
 import { deviceCardMetrics } from '../../../home/components/deviceblock/device-card-presentation';
 
 @Component({
@@ -118,10 +118,14 @@ export class DeviceLocationPage implements OnDestroy {
   get installationPreview(): 'saved' | 'draft' | 'empty' | null {
     // Only the current owner's successful location read can authorize a preview.
     if (this.locationSource !== 'installation' || !this.fresh || !this.record || this.busy || !this.canQuery) return null;
-    // Leaflet keeps the last valid marker while an input is incomplete. Never
-    // present it as the coordinates of the new draft.
-    if (this.editing && !this.viewingSaved) return manualLocationDraft(this.longitude, this.latitude) ? 'draft' : 'empty';
+    if (this.editing && !this.viewingSaved) return this.draftPoint ? 'draft' : 'empty';
     return this.record.location ? 'saved' : null;
+  }
+  get reportedPreview(): 'recent' | 'previous' | null {
+    if (this.locationSource !== 'device' || !this.canQuery) return null;
+    const report = this.reported;
+    if (report.phase !== 'watching' || !report.latest?.sample) return null;
+    return report.fresh ? 'recent' : 'previous';
   }
   get reportedTitle(): string {
     if (this.reported.phase === 'error') return '位置读取失败';
@@ -153,13 +157,13 @@ export class DeviceLocationPage implements OnDestroy {
   selectSource(source: 'installation' | 'device' | 'network'): void {
     if (!this.canQuery || this.editing || this.busy || source === this.locationSource) return;
     this.cancelPosition(); this.cancelNetwork(); this.locationSource = source;
+    if (source !== 'network') this.observeSummary();
     if (source === 'device') this.observeLocation();
     else {
       this.locationWatch.pause();
       if (source === 'network') this.stopSummary();
       else if (!this.fresh) void this.reload();
     }
-    if (source !== 'network') this.observeSummary();
     this.mark();
   }
   async queryNetwork(): Promise<void> {
@@ -198,7 +202,7 @@ export class DeviceLocationPage implements OnDestroy {
     this.locationWatch.start(id, () => {
       try {
         assertDeviceV2AccountContext(this.data, account);
-        return API.BASE_URL === account.authority && this.data.auth?.uuid === account.accountId
+        return this.account === account && API.BASE_URL === account.authority && this.data.auth?.uuid === account.accountId
           && this.id === id && this.ownerAvailable();
       } catch { return false; }
     });
@@ -221,8 +225,7 @@ export class DeviceLocationPage implements OnDestroy {
     if (!this.canQuery || this.busy || !this.editing) return;
     this.cancelPosition();
     this[field] = value; this.dirty = true; this.notice = ''; this.locationError = ''; this.viewingSaved = false;
-    const point = manualLocationDraft(this.longitude, this.latitude);
-    if (point) this.draftPoint = point;
+    this.draftPoint = manualLocationDraft(this.longitude, this.latitude);
     this.mark();
   }
 
@@ -368,16 +371,24 @@ export class DeviceLocationPage implements OnDestroy {
   private observeSummary(): void {
     this.stopSummary();
     if (!this.canQuery || !this.account) return;
+    // A missing or damaged display preference must not disable the access watch.
+    let bindings: readonly HomeCardBinding[] | undefined;
+    try { bindings = new HomeCardPreferencesStore(localStorage, this.account).load().value.slots[this.id]; }
+    catch { bindings = []; }
     try {
-      const bindings = new HomeCardPreferencesStore(localStorage, this.account).load().value.slots[this.id];
       // Observe accepted state only: no connect, query, lease or control demand.
-      this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
+      // A synchronous first emission can revoke access before subscribe returns.
+      const subscription = this.stateSubscription = new Subscription();
+      subscription.add(this.deviceUi.watchState(this.id).subscribe(snapshot => {
+        if (snapshot.accessInvalidated) {
+          this.invalidate('设备访问权限已变化，请从设备列表重新进入。'); return;
+        }
         if (!this.canQuery) return;
         this.summaryStale = !snapshot.stateFresh;
         this.summary = deviceCardMetrics(this.data.device.dict[this.id], snapshot, bindings)
           .filter(metric => metric.mode !== 'action').map(metric => ({ label: metric.label, value: `${metric.display}${metric.unit}` }));
         this.mark();
-      });
+      }));
     } catch { this.summary = []; }
   }
   private stopSummary(): void { this.stateSubscription?.unsubscribe(); this.stateSubscription = undefined; this.summary = []; }
@@ -401,6 +412,10 @@ export class DeviceLocationPage implements OnDestroy {
     this.reviewRequired = false; this.error = ''; this.notice = ''; this.state = 'unavailable'; this.mark();
     this.editing = false; this.locationError = ''; this.draftPoint = null; this.clearPrompt = false; this.viewingSaved = false;
   }
-  private invalidate(message: string): void { this.reset(); this.message = message; this.mark(); }
+  private invalidate(message: string): void {
+    // Retire the old watch scope before stop can submit a lease close under a revoked identity.
+    this.account = undefined;
+    this.reset(); this.message = message; this.mark();
+  }
   private mark(): void { if (!this.destroyed) this.cd.markForCheck(); }
 }
