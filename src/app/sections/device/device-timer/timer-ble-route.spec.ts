@@ -100,7 +100,9 @@ function deadlineRoute() {
   const peer = snapshotDigestPeer({ deviceInstanceId: token(1), controllerId: token(2), transportId: token(3), sessionId: token(4),
     domain: 2, accessEpoch: 1, credentialVersion: 1, permissions: 15, generation: 1 });
   const initial = { peer, assertCurrent: vi.fn() };
-  const release = vi.fn(), prepareTask = vi.fn(async () => { throw Error('unexpected Prepare'); });
+  const release = vi.fn(), prepareTask = vi.fn(async (): Promise<{
+    operationClass: number; operationDigest: string; challenge: Uint8Array;
+  }> => { throw Error('unexpected Prepare'); });
   const issuer = vi.fn(async () => { throw Error('unexpected digest'); });
   const cloud = vi.fn(async () => { throw Error('unexpected Cloud'); });
   const bootstrap = vi.fn(async () => ({ scopeStatus: 'ACTIVE' as 'ACTIVE' | 'ABSENT', proofStatus: 'CURRENT_SESSION' } as const));
@@ -246,21 +248,48 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       });
       expect(await f.timer.retry()).toBe(true);
       expect(f.timer.timingText).toContain('HTTP开始至历史确认');
-      expect(f.timer.timingText).not.toContain('蓝牙请求开始');
+      expect(f.timer.timingText).not.toContain('蓝牙授权请求开始');
       expect(f.client.submit).not.toHaveBeenCalled();
     } finally { f.timer.ngOnDestroy(); }
   });
 
-  it('labels the private submission interval separately from an HTTP submission', async () => {
+  it('times issuer begin after BLE Prepare and retains the original intent on issuer failure', async () => {
+    const f = deadlineRoute();
+    try {
+      await f.openForWrite();
+      f.prepareTask.mockImplementationOnce(async () => {
+        f.advance(125);
+        return { operationClass: 7, operationDigest: base64UrlEncode(new Uint8Array(32).fill(1)), challenge: new Uint8Array(32) };
+      });
+      f.issuer.mockImplementationOnce(async () => {
+        f.advance(45);
+        throw Error('TASK_OUTCOME_UNKNOWN');
+      });
+      expect(await f.timer.write(f.intent, false)).toBe(false);
+      expect(f.prepareTask).toHaveBeenCalledOnce();
+      expect(f.issuer).toHaveBeenCalledOnce();
+      expect(f.timer.timings.dispatchWaitMs).toBe(125);
+      expect(f.timer.timings.submissionMs).toBe(170);
+      expect(f.timer.timings.confirmationMs).toBeNull();
+      expect(f.timer.dispatchLabel).toBe('蓝牙授权请求开始');
+      expect(f.timer.canWrite).toBe(false);
+      expect(f.timer.canRetry).toBe(false);
+      expect(JSON.parse(f.stored()!).pending.operation).toBe('start');
+      expect(f.cloud).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  });
+
+  it.each(['fresh', 'historical'])('labels the BLE authorization interval for %s evidence', async evidence => {
     const f = fixture();
     try {
       await f.timer.open(id);
       f.client.submit.mockImplementationOnce(async (_id, _intent, _signal, dispatch) => {
         dispatch();
-        return { evidence: 'fresh' };
+        expect(f.timer.statusText).toContain('请求蓝牙操作授权');
+        return { evidence };
       });
       expect(await f.timer.write({ operation: 'start', expectedRevision: 3, taskId: 1 }, false)).toBe(true);
-      expect(f.timer.timingText).toContain('蓝牙请求开始至设备确认');
+      expect(f.timer.timingText).toContain(evidence === 'fresh' ? '蓝牙授权请求开始至设备确认' : '蓝牙授权请求开始至历史确认');
       expect(f.timer.timingText).not.toContain('HTTP');
     } finally { f.timer.ngOnDestroy(); }
   });

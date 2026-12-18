@@ -112,16 +112,17 @@ export class TimerService implements OnDestroy {
     switch (this.phase) {
       case 'connecting': return '正在建立设备的授权蓝牙连接…';
       case 'submitting': return '正在准备提交任务请求…';
-      case 'confirming': return '请求已提交，等待设备确认…';
+      case 'confirming': return this.bleDispatch ? '已开始请求蓝牙操作授权，正在等待确认…' : '请求已提交，等待设备确认…';
       case 'confirmed': return this.timings.evidence === 'historical' ? '已收到历史确认，正在整理请求记录…' : '设备已确认，正在整理请求记录…';
       case 'readback': return '正在回读任务列表…';
       case 'refreshing': return '正在更新任务目录与列表；不会重复下发已确认的操作…';
       default: return this.busy ? '正在更新本地请求记录…' : '';
     }
   }
-  get dispatchLabel(): string {
-    return (this.timings.bleDispatch ?? this.usesBle(false)) ? '蓝牙请求开始' : 'HTTP开始';
-  }
+  get bleDispatch(): boolean { return this.timings.bleDispatch ?? this.usesBle(false); }
+  // TypedBleTaskApi signals dispatch at issuer begin. Ordinary writes have
+  // already exchanged a BLE Prepare then, whereas initialization has not.
+  get dispatchLabel(): string { return this.bleDispatch ? '蓝牙授权请求开始' : 'HTTP开始'; }
   get timingText(): string {
     const t = this.timings, parts: string[] = [];
     const connectionMs = this.connectionMs();
