@@ -2,7 +2,7 @@ import { Inject } from '@angular/core';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
 import { formatValue, numericDraft } from './widgets/widget-kit';
-import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, canEditConsole } from '../../core/services/device-console.service';
+import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
@@ -742,9 +742,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         if (retired()) return;
 
-        this.consoleRevision = source.revision;
-
         installConsole(this.device, source);
+        this.consoleRevision = source.revision;
 
         record = consoleLayout(source)!;
       } else {
@@ -1069,14 +1068,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private olderConsole(revision: number): boolean {
-    if (this.consoleRevision !== undefined) return revision < this.consoleRevision;
+    const installed = installedConsoleRevision(this.device);
+    if (this.consoleRevision !== undefined) {
+      return revision < this.consoleRevision || (installed !== undefined && revision < installed);
+    }
     const preview = this.previews?.read(this.device, this.host, this.snapshot);
-    if (!preview || revision >= preview.revision) return false;
-    if (!this.snapshot.stateFresh) {
+    if (preview && revision < preview.revision && !this.snapshot.stateFresh) {
       this.layout = preview.layout;
       this.previewFallback = 'last';
     }
-    return true;
+    return (installed !== undefined && revision < installed) || (!!preview && revision < preview.revision);
   }
 
   private previewUnavailableConsole(error: unknown): void {

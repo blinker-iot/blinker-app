@@ -465,9 +465,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         if (source && !source.capabilities.canEditConsole) return this.invalidatePanel();
         if (source) {
           assertDeviceV2AccountContext(this.data, context!);
+          installConsole(device, source);
           this.editContext = context;
           this.consoleRevision = source.revision;
-          installConsole(device, source);
         }
         const record = source ? consoleLayout(source) : await Promise.race([this.layouts.get(device.deviceName), deadline]);
 
@@ -872,10 +872,10 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
           if (retired()) return false;
           if (epoch !== this.data.sessionEpoch) throw new Error('账号已切换');
           this.assertEditContext();
+          installConsole(this.device, source);
           this.record = consoleLayout(source);
           consoleRevision = source.revision;
           this.consoleRevision = source.revision;
-          installConsole(this.device, source);
         } else {
           const record = await this.layouts.saveCandidate(this.device.deviceName, candidate, this.snapshot!.endpoints, revision);
           if (retired()) return false;

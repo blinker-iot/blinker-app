@@ -594,10 +594,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
           if (epoch !== this.data.sessionEpoch || !current()) return;
 
+          installConsole(device, source);
           this.revision = source.layout?.revision || 0;
           this.consoleRevision = source.revision;
-
-          installConsole(device, source);
         } else {
           const record = await this.pageLayouts.saveCandidate(device.deviceName, candidate, this.snapshot!.endpoints, this.revision);
 

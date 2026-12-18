@@ -20,7 +20,7 @@ import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
 import { SessionLayoutPreviews } from './session-layout-previews';
-import { installConsole } from '../../core/services/device-console.service';
+import { installConsole, installedConsoleRevision } from '../../core/services/device-console.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
 import { DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 
@@ -1731,6 +1731,38 @@ describe('DeviceV2Page UI port lifecycle', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['page', 'renewed inventory'] as const)(
+    'keeps an editor save when an earlier poll arrives late on the %s', async wrapper => {
+      vi.useFakeTimers();
+      let finish!: (value: unknown) => void;
+      const normal = { logicalDeviceId, revision: 1, layout: null, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+      const latest = { ...normal, revision: 3, uiConfig: { panelMode: 'custom', hiddenEndpointKeys: ['power'] } };
+      const get = vi.fn().mockResolvedValueOnce(normal)
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(latest);
+      const { page, port } = harness(snapshot(), undefined, undefined, true, { get });
+      try {
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(2);
+        // Inventory refresh keeps the config object shared with the active panel.
+        const editor = wrapper === 'page' ? page.device : { ...page.device, data: { ...page.device.data } };
+        page.viewActive = false;
+        installConsole(editor, latest as never);
+        page.viewActive = true;
+        finish({ ...normal, revision: 2 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(page.customMode).toBe(true);
+        expect(page.device.config.hiddenEndpointKeys).toEqual(['power']);
+        expect(installedConsoleRevision(page.device)).toBe(3);
+        expect(page.error).toBe('');
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(3);
+        expect(page.customMode).toBe(true);
+        expect(port.sendCommand).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+    },
+  );
 
   it('owns console polling only while a cloud console is visible in the foreground', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
