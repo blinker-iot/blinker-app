@@ -63,6 +63,7 @@ export class DataService {
   auto: OrderData = this.emptyOrder();
   block: OrderData = this.emptyOrder();
   share: ShareDate = this.emptyShare();
+  private readonly leftShares = new Map<string, string>();
   brokers: OrderData = this.emptyOrder();
   tempImgFile: unknown;
 
@@ -410,6 +411,7 @@ export class DataService {
   }
 
   private resetBlinkerMemory(): void {
+    this.leftShares.clear();
     this.user = this.emptyUser();
     this.ownedDeviceCount = null;
     this.device = this.emptyOrder();
@@ -441,6 +443,36 @@ export class DataService {
     return generated;
   }
 
+  // Old inventory reads can settle after a successful leave. A new
+  // invitation for the same device has a different grant ID.
+  hasLeftShare(deviceId: string, shareId: string): boolean {
+    return !!shareId && this.leftShares.get(deviceId) === shareId;
+  }
+
+  forgetReceivedShare(deviceId: string, shareId: string): void {
+    if (!deviceId || !shareId) return;
+    this.leftShares.set(deviceId, shareId);
+    this.share = { ...this.share, received: this.share.received.filter(item =>
+      item.logicalDeviceId !== deviceId || item.share?.shareId !== shareId) };
+
+    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    if (scope) {
+      const saved = loadDeviceCatalog(scope);
+      if (saved) {
+        const kept = saved.filter(item => !item.shared || item.device.logicalDeviceId !== deviceId ||
+          item.access?.shareId !== shareId);
+        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept);
+      }
+    }
+
+    const card = this.device.dict[deviceId];
+    if (!card?.config?.isShared || card.data?.shareId !== shareId) return;
+    const dict = Object.assign(Object.create(null), this.device.dict);
+    delete dict[deviceId];
+    this.device = { dict, list: this.device.list.filter(id => id !== deviceId) };
+    this.deviceDataLoader.next(true);
+  }
+
   loadGatewayData(
     currentUser: CurrentUser,
     devices: DeviceKeyLogicalDevice[],
@@ -448,6 +480,7 @@ export class DataService {
     complete = true,
   ): void {
     this.loadGatewayUser(currentUser);
+    received = received.filter(item => !this.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
 
     this.ownedDeviceCount = new Set(devices
       .filter(device => device.state !== 'deleted')

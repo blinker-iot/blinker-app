@@ -1,28 +1,97 @@
 import { ShareManagerPage } from './share-manager.page';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { DataService } from '../../../core/services/data.service';
+import { API } from '../../../configs/api.config';
+import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
 
 describe('ShareManagerPage input and inventory', () => {
-  function fixture() {
+  function fixture(inventory?: DataService) {
     const sharing = { acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
       listPendingInvitations: vi.fn().mockResolvedValue({ items: [], nextCursor: null }) };
-    const data: any = { auth: { uuid: 'reader', accessToken: 'test-access' }, sessionEpoch: 1,
-      device: { list: [], dict: {} }, share: { byDevice: {}, received: [] },
-      authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(false) };
+    const data: any = inventory ?? Object.defineProperties(new DataService(), {
+      auth: { value: { uuid: 'reader', accessToken: 'test-access' }, writable: true },
+      sessionEpoch: { value: 1, writable: true },
+    });
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const notices = { showToast: vi.fn() };
-    const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {} }) };
+    const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
+      onDidDismiss: () => new Promise(() => {}) }) };
     const invitation = { stage: vi.fn().mockReturnValue(true), stageDirected: vi.fn().mockReturnValue(true), code: 'A'.repeat(43) };
     const nav = { navigateForward: vi.fn() };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
       invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any);
-    return { page, sharing, data, alerts, invitation, nav, notices };
+    return { page, sharing, data, alerts, invitation, nav, notices, users };
   }
   function deferred<T>() {
     let resolve!: (value: T) => void;
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  it.each(['left', 'regranted', 'owned', 'unconfirmed'])('updates the home and offline catalogs after leave (%s)', async mode => {
+    const state = new DataService();
+    const scope = { authority: API.BASE_URL, accountId: 'catalog-reader' };
+    const item = { logicalDeviceId: 'shared', name: 'Light', deviceType: 'diy', cloudEnabled: true, state: 'active' };
+    const grant = { shareId: 'prior', role: 'viewer', state: 'active' };
+    const other = { ...item, logicalDeviceId: 'other', share: { ...grant, shareId: 'keep' } };
+    const refresh = (shareId: string, owned = false) => state.loadGatewayData({ id: scope.accountId } as any,
+      owned ? [item as any] : [], (owned ? [other] : [{ ...item, share: { ...grant, shareId } }, other]) as any);
+    try {
+      state.auth = { uuid: scope.accountId, accessToken: 'test', refreshToken: 'refresh', tokenType: 'bearer' };
+      refresh('prior');
+      const f = fixture(state), pending = deferred<any>();
+      f.sharing.leaveShare.mockReturnValueOnce(pending.promise);
+      f.users.getAllInfo.mockRejectedValueOnce(Error('connection lost'));
+      const leave = f.page.leaveShare('shared');
+      if (mode === 'regranted') refresh('next');
+      if (mode === 'owned') refresh('', true);
+      pending.resolve({ share: { shareId: 'prior', state: mode === 'unconfirmed' ? 'active' : 'revoked' } });
+      await leave;
+      const ids = mode === 'left' ? ['other'] : ['shared', 'other'];
+      expect(state.device.list).toEqual(ids);
+      expect(Object.keys(state.device.dict)).toEqual(ids);
+      const persisted = loadDeviceCatalog(scope)!;
+      expect(persisted.map(row => row.device.logicalDeviceId)).toEqual(ids);
+      if (mode === 'left') {
+        refresh('prior');
+        expect(state.device.list).toEqual(['other']);
+        expect(loadDeviceCatalog(scope)?.map(row => row.device.logicalDeviceId)).toEqual(['other']);
+        refresh('fresh');
+        expect(state.device.dict['shared'].data.shareId).toBe('fresh');
+      }
+      if (mode === 'regranted') expect(persisted[0].access?.shareId).toBe('next');
+      if (mode === 'owned') expect(persisted[0].shared).toBe(false);
+      expect(f.sharing.leaveShare).toHaveBeenCalledTimes(1);
+    } finally {
+      removeDeviceCatalog(scope);
+      sessionStorage.clear();
+    }
+  });
+  it.each(['account', 'destroy'])('retires leave callbacks on %s before another account is refreshed', async change => {
+    const f = fixture(); f.page.ngOnInit();
+    f.sharing.leaveShare.mockResolvedValue({ share: { state: 'revoked', shareId: 'prior' }, realtimeRefreshPending: false });
+    const task = f.page.leaveShare('shared');
+    if (change === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    else f.page.ngOnDestroy();
+    await task;
+    expect(f.data.hasLeftShare('shared', 'prior')).toBe(change === 'destroy');
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    if (change === 'account') f.page.ngOnDestroy();
+  });
+  it('does not revive a left device from a prior list or request another leave on catalog refresh failure', async () => {
+    const f = fixture(), stale = deferred<any[]>();
+    const item = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 's' } };
+    f.data.share.received = [item, { logicalDeviceId: 'other' }];
+    f.sharing.listReceived.mockReturnValueOnce(stale.promise);
+    const loading = f.page.loadShares();
+    f.sharing.leaveShare.mockResolvedValue({ share: { state: 'revoked', shareId: 's' }, realtimeRefreshPending: false });
+    f.users.getAllInfo.mockRejectedValue(new Error('offline'));
+    await f.page.leaveShare('shared');
+    stale.resolve([item]); await loading;
+    expect(f.page.receivedDevices).toEqual([{ logicalDeviceId: 'other' }]);
+    expect(f.sharing.leaveShare).toHaveBeenCalledTimes(1);
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringMatching(/已退出分享.*刷新/));
+  });
   it('DS-5 warm entry reads received, each owner and inbox once rather than treating the initial snapshot as a new load', async () => {
     const f = fixture(), received = deferred<any[]>(), owner = deferred<any>(), inbox = deferred<any>();
     f.data.device = { list: ['owned'], dict: { owned: { config: { isShared: false } } } };
@@ -115,6 +184,29 @@ describe('ShareManagerPage input and inventory', () => {
     await f.page.loadShares();
     expect(f.page.receivedDevices).toEqual([{ logicalDeviceId: 'shared' }]);
     expect(f.page.loadError).toContain('部分'); expect(f.page.loaded).toBe(true);
+  });
+  it('dismisses an open paste dialog on account change and ignores its old callback', async () => {
+    const f = fixture(); f.page.ngOnInit();
+    const dismiss = vi.fn(async () => true);
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    await f.page.showAcceptInvitation();
+    const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
+    f.data.sessionEpoch++; f.data.authDataChanged.next();
+    confirm.handler({ code: 'A'.repeat(43) });
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(f.invitation.stage).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+  it('does not let an earlier manager read undo a concurrently confirmed owner grant change', async () => {
+    const f = fixture(), stale = deferred<any>();
+    f.data.device.list = ['owned']; f.sharing.listDevice.mockReturnValueOnce(stale.promise);
+    const loading = f.page.loadShares();
+    const changed = { logicalDeviceId: 'owned', shares: [{ shareId: 's', state: 'revoked' }] };
+    f.data.share.byDevice = { owned: changed };
+    stale.resolve({ logicalDeviceId: 'owned', shares: [{ shareId: 's', state: 'active' }] }); await loading;
+    expect(f.data.share.byDevice.owned).toBe(changed);
+    expect(f.page.activeShareCount('owned')).toBe(0);
   });
   it('keeps owned devices separate from received shares with the new category controls', () => {
     const f = fixture();

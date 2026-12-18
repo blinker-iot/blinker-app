@@ -31,6 +31,7 @@ const modalViews: { destroy(): void }[] = [];
 async function render(kind: 'manager' | 'device' | 'invitation', authenticated = true) {
   const device: any = { cloudEnabled: true, config: { mode: 'bbp2', customName: '客厅设备与长名称', isShared: false } };
   const data: any = { auth: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, sessionEpoch: 1,
+    hasLeftShare: () => false,
     authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
     device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
   const sharing = { listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
@@ -145,6 +146,16 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     const f = await render('device'); f.device.config.isShared = true; await update(f);
     expect(f.element.querySelector('.public-card')).toBeNull(); expect(f.element.querySelector('.invite-actions')).toBeNull();
     expect(f.element.querySelector('.sharing-heading h1')?.textContent).toBe(f.device.config.customName);
+  });
+  it('removes cached member names and grant controls when an owner device becomes shared', async () => {
+    const f = await render('device');
+    f.data.share.byDevice[ID] = { shares: [{ shareId: 's', memberRef: '旧成员', state: 'active', role: 'operator' }],
+      invitations: [{ invitationId: 'i', role: 'viewer', expiresAt: Date.now() + 1000 }] };
+    await update(f);
+    expect(f.element.querySelectorAll('.member-row')).toHaveLength(2);
+    f.device.config.isShared = true; f.data.deviceDataLoader.next(true); await update(f);
+    expect(f.element.querySelector('.member-row')).toBeNull();
+    expect(f.element.textContent).not.toContain('旧成员');
   });
 
   it('retains full public links and disables unavailable reads without hiding public-access risk', async () => {

@@ -31,14 +31,92 @@ describe('DeviceSharePage sharing contract', () => {
       getDevice: vi.fn(() => device) };
     const sharing = { createInvitation: vi.fn(), revokeInvitation: vi.fn(), updateShare: vi.fn(), revokeShare: vi.fn(),
       listDevice: vi.fn().mockResolvedValue({ logicalDeviceId: 'device-one', shares: [], invitations: [] }) };
-    const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {} }) };
+    const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
+      onDidDismiss: () => new Promise(() => {}) }) };
     const notices = { showToast: vi.fn() };
+    const ble = { canManagePresenceCredential: vi.fn(async () => false), syncPresenceCredential: vi.fn(async () => {}) };
+    const host = { get sessionVersion() { return data.sessionEpoch; }, sessionChanges: data.authDataChanged, copyText: vi.fn() };
+    const consoles = { getLink: vi.fn(), revokeLink: vi.fn() };
     const page = new DeviceSharePage({ snapshot: { params: { id: 'device-one' } } } as any, data as any, sharing as any,
-      { canManagePresenceCredential: async () => false } as any, alerts as any, notices as any,
-      {} as any, { sessionVersion: 1, sessionChanges: new Subject<void>() } as any, { markForCheck: vi.fn() } as any);
-    page.id = 'device-one';
-    return { page, sharing, alerts, notices, data };
+      ble as any, alerts as any, notices as any, consoles as any, host as any, { markForCheck: vi.fn() } as any);
+    page.id = 'device-one'; page.device = device;
+    return { page, sharing, alerts, notices, data, ble, host, consoles, device };
   }
+
+  const member = { shareId: 's', role: 'operator', commandEndpointKeys: null, state: 'active',
+    memberRef: 'reader', version: 1, createdAt: 1, updatedAt: 1, revokedAt: null } as const;
+
+  it.each(['remove', 'downgrade', 'cancel'])('drops a late %s after switching accounts before any follow-up', async action => {
+    const f = fixture(); f.page.ngOnInit();
+    f.ble.canManagePresenceCredential.mockResolvedValue(true);
+    f.sharing.revokeShare.mockResolvedValue({ share: { ...member, state: 'revoked' } });
+    f.sharing.updateShare.mockResolvedValue({ share: { ...member, role: 'viewer' } });
+    f.sharing.revokeInvitation.mockResolvedValue({ state: 'revoked' });
+    f.page.editPermissions(member);
+    f.page.permissionRole = 'viewer';
+    const task = action === 'remove' ? f.page.removeShare('s')
+      : action === 'downgrade' ? f.page.savePermissions() : f.page.cancelInvitation('invite');
+    f.data.sessionEpoch++; f.data.auth = { uuid: 'other' }; f.data.authDataChanged.next();
+    await task;
+    expect(f.ble.canManagePresenceCredential).not.toHaveBeenCalled();
+    expect(f.ble.syncPresenceCredential).not.toHaveBeenCalled();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    expect(f.page.device).toBeFalsy();
+    expect(f.page.busyId).toBe('');
+    f.page.ngOnDestroy();
+  });
+
+  it('does not sync an old BLE credential after another session arrives mid-probe', async () => {
+    const f = fixture();
+    f.sharing.revokeShare.mockResolvedValue({ share: { ...member, state: 'revoked' } });
+    f.ble.canManagePresenceCredential.mockImplementationOnce(async () => { f.data.sessionEpoch++; return true; });
+    await f.page.removeShare('s');
+    expect(f.ble.canManagePresenceCredential).toHaveBeenCalledWith('device-one');
+    expect(f.ble.syncPresenceCredential).not.toHaveBeenCalled();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+
+  it.each(['remove', 'downgrade'])('keeps a confirmed %s if the subsequent member refresh is offline', async action => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { logicalDeviceId: 'device-one', shares: [member], invitations: [] } };
+    f.sharing.listDevice.mockRejectedValue(new Error('offline'));
+    f.sharing.revokeShare.mockResolvedValue({ share: { ...member, state: 'revoked', version: 2 } });
+    f.sharing.updateShare.mockResolvedValue({ share: { ...member, role: 'viewer', version: 2 } });
+    if (action === 'remove') await f.page.removeShare('s');
+    else {
+      f.page.editPermissions(member); f.page.permissionRole = 'viewer';
+      await f.page.savePermissions();
+    }
+    expect(f.page.membersError).toContain('暂不可用');
+    expect(f.page.activeShares.map(x => x.role)).toEqual(action === 'remove' ? [] : ['viewer']);
+  });
+
+  it('keeps old permission sheets and console confirmations from executing in a new session', async () => {
+    const f = fixture(); f.device.cloudEnabled = true;
+    f.consoles.getLink.mockResolvedValue({ link: null, publicAccessEnabled: false });
+    f.page.ngOnInit(); f.page.editPermissions(member);
+    await f.page.revokeViewLink();
+    const confirm = f.alerts.create.mock.calls[0][0].buttons[1].handler;
+    f.data.sessionEpoch++; f.data.auth = { uuid: 'other' }; f.data.authDataChanged.next();
+    await f.page.savePermissions(); confirm();
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+    expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+    expect(f.consoles.revokeLink).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
+  it('never shows a prior owner invitation link after clipboard failure and account switch', async () => {
+    const f = fixture(); f.page.ngOnInit();
+    f.page.invitationDetails = { invitationCode: 'A'.repeat(43) } as any;
+    f.host.copyText.mockRejectedValue(new Error('clipboard'));
+    const task = f.page.copyInvitation();
+    f.data.sessionEpoch++; f.data.authDataChanged.next();
+    await task;
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
 
   it('does not read before cold auth/catalog restoration and reads once on view entry', async () => {
     const f = fixture(); f.data.auth = null;
@@ -107,6 +185,37 @@ describe('DeviceSharePage sharing contract', () => {
     expect(f.sharing.createInvitation.mock.calls[0][2]).toBe(f.sharing.createInvitation.mock.calls[1][2]);
   });
 
+  it('keeps the same invitation retry key on re-entry while fencing old completions', async () => {
+    const f = fixture(); f.page.ngOnInit();
+    let old!: (v: unknown) => void, latest!: (v: unknown) => void;
+    f.sharing.createInvitation.mockReturnValueOnce(new Promise(done => { old = done; }))
+      .mockReturnValueOnce(new Promise(done => { latest = done; }));
+    await f.page.addShare();
+    const first = f.page.savePermissions();
+    f.page.ionViewWillLeave(); await f.page.ionViewWillEnter();
+    await f.page.addShare();
+    const second = f.page.savePermissions();
+    expect(f.sharing.createInvitation).toHaveBeenCalledTimes(2);
+    expect(f.sharing.createInvitation.mock.calls[0][2]).toBe(f.sharing.createInvitation.mock.calls[1][2]);
+    old({ invitationCode: 'A'.repeat(43) }); await first;
+    expect(f.page.busyId).toBe('create-invitation');
+    expect(f.page.invitationDetails).toBeNull();
+    latest({ invitationCode: 'E'.repeat(43) }); await second;
+    expect(f.page.invitationLink).toContain('E'.repeat(43));
+    expect(f.page.busyId).toBe('');
+    f.page.ngOnDestroy();
+  });
+
+  it('does not treat an active or mismatched grant as a confirmed removal', async () => {
+    const f = fixture();
+    for (const share of [member, { ...member, shareId: 'other', state: 'revoked' }]) {
+      f.sharing.revokeShare.mockResolvedValueOnce({ share });
+      await f.page.removeShare('s');
+      expect(f.notices.showToast).toHaveBeenLastCalledWith(expect.stringContaining('失败'));
+    }
+    expect(f.ble.canManagePresenceCredential).not.toHaveBeenCalled();
+  });
+
   it('creates a directed invitation without a bearer link or a false notification success', async () => {
     const f = fixture(); f.sharing.createInvitation.mockResolvedValue({ targeted: true });
     await f.page.addShare('reader@example.com');
@@ -115,7 +224,8 @@ describe('DeviceSharePage sharing contract', () => {
     await (f.page as any).createInvitation('viewer', 'reader@example.com');
     expect(f.sharing.createInvitation).toHaveBeenCalledWith('device-one', 'viewer', expect.any(String), undefined, 'reader@example.com', false);
     expect(f.alerts.create).not.toHaveBeenCalled();
-    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('系统通知尚未接通'));
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('分享给我的'));
+    expect(f.notices.showToast).not.toHaveBeenCalledWith(expect.stringMatching(/通知已发送|通知尚未接通/));
   });
 
   it('keeps retry keys scoped to recipient, role, account session and device', async () => {
@@ -157,12 +267,14 @@ describe('DeviceSharePage sharing contract', () => {
   });
 
   it('does not report pending Broker delivery or offline local retirement as complete', async () => {
-    const f = fixture(); f.sharing.updateShare.mockResolvedValue({ realtimeRefreshPending: true });
+    const f = fixture(); f.sharing.updateShare.mockResolvedValue({ realtimeRefreshPending: true,
+      share: { ...member, shareId: 'share', role: 'viewer' } });
     f.page.editPermissions({ shareId: 'share', role: 'operator', commandEndpointKeys: null } as any);
     f.page.permissionRole = 'viewer';
     await f.page.savePermissions();
     expect(f.notices.showToast).toHaveBeenCalledWith('权限已保存，通信权限同步中');
-    f.sharing.revokeShare.mockResolvedValue({ realtimeRefreshPending: false });
+    f.sharing.revokeShare.mockResolvedValue({ realtimeRefreshPending: false,
+      share: { ...member, shareId: 'share', state: 'revoked' } });
     await f.page.removeShare('share');
     expect(f.notices.showToast).toHaveBeenLastCalledWith(expect.stringContaining('离线本地凭据'));
   });
