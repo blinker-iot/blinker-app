@@ -10,7 +10,7 @@ import {
   DeviceUiSnapshot,
 } from 'src/app/core/device-v2/device-ui.port';
 
-import { BlinkerDevice } from 'src/app/core/model/device.model';
+import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from 'src/app/core/model/device.model';
 import { deviceDisplayName } from 'src/app/core/device-v2/display-metadata';
 import {
   automaticDeviceCardMetrics, defaultDeviceCardLayout, DeviceCardMetric, deviceCardColumns, deviceCardMetrics,
@@ -202,6 +202,13 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get displayName(): string { return deviceDisplayName(this.current, this.linkedArtwork?.name); }
+
+  get linkedImageOverride(): string | undefined {
+    // Only the catalog side has a placeholder. The same PNG is a valid original illustration.
+    const image = this.current?.config.image;
+    const selected = typeof image === 'string' ? image.trim() : '';
+    return selected && selected !== DEFAULT_INVENTORY_IMAGE ? selected : undefined;
+  }
 
   get linkedReading() {
     if (!this.linkedArtwork || this.editing) return;

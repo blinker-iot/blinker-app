@@ -35,15 +35,22 @@ const illustration = 'img/legacy-import/devices/ownlight2.png';
 
 async function render() {
   const records = new BehaviorSubject<LegacyImportRecord[]>([]);
-  const device = (deviceName: string, name: string) => ({
-    deviceName, name, cloudEnabled: true, data: { cloudReachable: false }, subject: new Subject<{ key: string; value: unknown }>(),
-    config: { mode: 'bbp2', card: { layout: 'standard', metrics: [{ key: 'temperature' }] } },
-  });
-  const a = device('device-a', '已改名的灯'), b = device('device-b', '同名台灯');
+  // Exercise the same default image as first registration and catalog restoration.
+  const inventory = new DataService();
+  inventory.loadGatewayData({
+    id: 'owner', nickname: null, email: '', phone: null, avatar: null, subscription_plan: null,
+    permissions: [], rbac_permissions: [], entitlements: {},
+  }, ['device-a', 'device-b'].map((logicalDeviceId, i) => ({
+    logicalDeviceId, name: i ? '同名台灯' : '已改名的灯', tenantId: 'tenant', deviceType: 'diy',
+    cloudEnabled: true, cloudReachable: false, state: 'active', createdAt: 1, updatedAt: 2,
+    credentialVersion: null, locator: null,
+  })));
+  const a = inventory.device.dict['device-a'];
+  a.config.card = { layout: 'standard', metrics: [{ key: 'temperature' }] };
   const data = {
     auth: { uuid: 'owner', accessToken: 'fixture' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
     userDataLoader: new BehaviorSubject(true), deviceDataLoader: new BehaviorSubject(true),
-    device: { list: ['device-a', 'device-b'], dict: { 'device-a': a, 'device-b': b } },
+    device: inventory.device,
     room: { list: [], dict: {} },
   };
   const port = {
@@ -138,10 +145,23 @@ describe('registered imports in the home device list', () => {
 
   it('keeps a user-selected 3.0 image instead of overwriting it with imported artwork', async () => {
     const f = await render();
+    const placeholder = f.a.config.image;
     const chosen = 'devices/home-living/desk-lamp-light.webp';
     f.a.subject.next({ key: 'image', value: chosen });
     f.records.next([linked]); await f.settle();
     expect(f.card().querySelector('img')?.getAttribute('src')).toBe(chosen);
     expect(f.root.querySelector('a.source')).toBeNull();
+    f.a.subject.next({ key: 'image', value: placeholder }); await f.settle();
+    expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
+    expect(f.card().querySelector('b-device-img')).toBeNull();
+  });
+
+  it('keeps an explicitly imported Arduino illustration even when its basename matches the catalog default', async () => {
+    const f = await render();
+    f.records.next([{ ...linked, snapshot: { ...linked.snapshot, display: { image: 'diyarduino.png' } } }]);
+    await f.settle();
+    expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe('img/legacy-import/devices/diyarduino.png');
+    expect(f.card('device-b').querySelector('b-device-img')).not.toBeNull();
+    expect(f.control).not.toHaveBeenCalled();
   });
 });

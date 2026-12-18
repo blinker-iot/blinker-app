@@ -11,10 +11,11 @@
   [class.status-ready]="status === 'ready'"
 >
   @if (linkedArtwork; as art) {
-    <app-legacy-device-face [name]="displayName" [image]="device.config.image ? '' : art.image"
+    @let customImage = linkedImageOverride;
+    <app-legacy-device-face [name]="displayName" [image]="customImage ? '' : art.image"
       [status]="statusText" [active]="status === 'ready' || status === 'reachable'">
-      @if (device.config.image) {
-        <b-device-img customArt [filename]="device.config.image"></b-device-img>
+      @if (customImage) {
+        <b-device-img customArt [filename]="customImage"></b-device-img>
       }
       @if (compact) {
         <span cardReading class="device-metric linked-reading" [attr.title]="compact.description"

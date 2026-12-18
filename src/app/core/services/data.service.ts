@@ -10,7 +10,7 @@ import { DeviceDisplayMetadata, parseDeviceDisplayMetadata } from '../device-v2/
 import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
 import { createGuestDevicePreview } from '../data/guest-device-preview.data';
 import { AuthData, OrderData, ShareDate, UserData } from '../model/data.model';
-import { BlinkerDevice } from '../model/device.model';
+import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
 import {
@@ -588,7 +588,7 @@ export class DataService {
       // it during inventory refresh would fork the device's current panel mode.
       const config = Object.assign(previousConfig, {
         customName,
-        image: this.nonEmptyString(previousConfig['image']) || 'diyarduino.png',
+        image: this.nonEmptyString(previousConfig['image']) || DEFAULT_INVENTORY_IMAGE,
         broker: 'blinker',
         mode: 'bbp2',
         disabled: item.state !== 'active',

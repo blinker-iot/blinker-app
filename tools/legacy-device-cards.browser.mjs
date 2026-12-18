@@ -68,7 +68,7 @@ class Registered {
   rows = window.records.map(({snapshot:s}, i) => ({
     deviceName: 'fixture-' + i, name: s.displayName, cloudEnabled: true,
     data: { cloudReachable: false }, subject: new Subject(),
-    config: { mode: 'bbp2', card: { metrics: i === 1 ? [{key:'temperature'}] : [] } },
+    config: { mode: 'bbp2', image: 'diyarduino.png', card: { metrics: i === 1 ? [{key:'temperature'}] : [] } },
     art: { name: s.displayName, image: 'img/legacy-import/devices/' + s.display.image + '.png' },
   }));
 }
