@@ -1,4 +1,6 @@
 import 'zone.js';
+import { Capacitor } from '@capacitor/core';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -22,6 +24,11 @@ import { MessageService } from './message.service';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { TabProfileComponent } from '../../home/components/tab-profile/tab-profile';
+
+vi.mock('capacitor-native-settings', () => ({
+  AndroidSettings: { AppNotification: 'app_notification' },
+  NativeSettings: { openAndroid: vi.fn() },
+}));
 
 describe('MessagePage', () => {
   let fixture: ComponentFixture<MessagePage>;
@@ -84,6 +91,34 @@ describe('MessagePage', () => {
     service.notificationPermissionRequired = false;
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).not.toContain('系统设置');
+  });
+
+  it('only opens Android settings on request and keeps the inbox available if settings cannot open', async () => {
+    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const open = vi.mocked(NativeSettings.openAndroid).mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      service.notificationPermissionRequired = true;
+      service.items = [message()];
+      createFixture();
+      const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+      expect(banner.textContent).toContain('消息提醒（默认）');
+      expect(open).not.toHaveBeenCalled();
+      const button = banner.querySelector('button')!;
+      button.click(); button.click();
+      await vi.waitFor(() => expect(page.notificationSettingsFailed).toBe(true));
+      fixture.detectChanges();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledWith({ option: AndroidSettings.AppNotification });
+      expect(banner.textContent).toContain('应用管理');
+      expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
+      expect(prepareRecovery).not.toHaveBeenCalled();
+      service.notificationPermissionRequired = false;
+      await page.openNotificationSettings();
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      platform.mockRestore();
+      open.mockReset();
+    }
   });
 
   it('offers an account review before a single explicit notification request', async () => {

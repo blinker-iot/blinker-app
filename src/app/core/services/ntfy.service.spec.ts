@@ -23,6 +23,7 @@ import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { androidMessageAlerts } from './android-message-alerts';
 import { AppVisibilityService } from './app-visibility.service';
 import { MessageService } from '../../sections/message/message.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
@@ -201,6 +202,33 @@ describe('NtfyService backend installation', () => {
     expect(service.confirmationPending()).toBe(false);
     expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
     expect(Ntfy.getNotificationPermission).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it('keeps a verified inbox usable while the default alert channel is disabled, then rechecks on return', async () => {
+    inherit();
+    const alerts = vi.spyOn(androidMessageAlerts, 'blocked').mockResolvedValueOnce(true).mockResolvedValue(false);
+    const ids: string[] = [];
+    service.messageIds$.subscribe(id => ids.push(id));
+    await service.init(); await settle();
+    expect(service.confirmationPending()).toBe(false);
+    expect(service.notificationPermissionRequired()).toBe(true);
+    messageListener?.(message('a', { sequence_id: 'channel-off' }));
+    expect(ids).toEqual(['channel-off']);
+    active.next(false); active.next(true); await settle();
+    expect(alerts).toHaveBeenCalledTimes(2);
+    expect(service.notificationPermissionRequired()).toBe(false);
+    assertUntouched();
+  });
+
+  it('ignores a late disabled-channel report after a session switch', async () => {
+    inherit();
+    let done!: (blocked: boolean) => void;
+    vi.spyOn(androidMessageAlerts, 'blocked').mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+    await service.init(); await settle();
+    ++dataService.sessionEpoch;
+    done(true); await settle();
+    expect(service.notificationPermissionRequired()).toBe(false);
     assertUntouched();
   });
 

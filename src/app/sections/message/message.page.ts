@@ -19,6 +19,8 @@ import {
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
+import { Capacitor } from '@capacitor/core';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { NtfyService, type NotificationRecovery } from 'src/app/core/services/ntfy.service';
@@ -58,6 +60,24 @@ export class MessagePage implements OnInit, OnDestroy {
   private refreshOnEnter = false;
   private restoreFailed = false;
   openingInvitation = false;
+  readonly androidAlerts = Capacitor.getPlatform() === 'android';
+  openingSettings = false;
+  notificationSettingsFailed = false;
+
+  async openNotificationSettings(): Promise<void> {
+    if (!this.androidAlerts || this.openingSettings || !this.visible || this.destroyed
+        || this.detailItem || !this.messageService.notificationPermissionRequired) return;
+    this.openingSettings = true;
+    this.notificationSettingsFailed = false;
+    try {
+      const {status} = await NativeSettings.openAndroid({ option: AndroidSettings.AppNotification });
+      this.notificationSettingsFailed = !status;
+    } catch {
+      this.notificationSettingsFailed = true;
+    } finally {
+      this.openingSettings = false;
+    }
+  }
   get detailItem(): MessageItem | null {
     return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail : null;
   }
@@ -184,6 +204,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.notificationSettingsFailed = false;
     this.cancelNotificationReview();
     // Ionic may retain this component. A pending GET must never turn into an
     // automatic read receipt after its destination has been left.

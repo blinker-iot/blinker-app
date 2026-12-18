@@ -18,6 +18,7 @@ import { AppVisibilityService } from './app-visibility.service';
 import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
+import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
   | 'provisioning'
@@ -283,6 +284,17 @@ export class NtfyService {
     this.verifiedStream = { credentials, epoch };
     this.permissionRequired.set(status.notificationPermission === 'denied' || status.notificationPermission === 'prompt');
     this.pending.set(false);
+    if (status.notificationPermission === 'granted') {
+      const stream = this.verifiedStream;
+      const owner = this.currentAccountId();
+      const revision = this.statusRevision;
+      void androidMessageAlerts.blocked().then(blocked => {
+        if (blocked && owner && stream === this.verifiedStream && revision === this.statusRevision
+            && this.visibility.active.value && this.isCurrentSession(owner, epoch)) {
+          this.permissionRequired.set(true);
+        }
+      });
+    }
   }
 
   private clearVerifiedStream(): void {

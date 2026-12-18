@@ -57,7 +57,15 @@
     @if (!detailItem && messageService.notificationPermissionRequired) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-bell-slash" aria-hidden="true"></i>
-      <span>系统通知未开启，仍可查看站内消息。如需提醒，请在系统设置中允许点灯发送通知。</span>
+        @if (androidAlerts) {
+          <span>系统通知未开启，仍可查看站内消息。请在系统设置中开启点灯通知，并检查“blinker 消息提醒（默认）”。</span>
+          <button type="button" [disabled]="openingSettings" (click)="openNotificationSettings()">打开通知设置</button>
+          @if (notificationSettingsFailed) {
+            <span class="notification-hint">无法打开设置，请从手机的应用管理进入点灯通知设置。</span>
+          }
+        } @else {
+          <span>系统通知未开启，仍可查看站内消息。如需提醒，请在系统设置中允许点灯发送通知。</span>
+        }
     </div>
     } @else if (!detailItem && messageService.notificationPending) {
     <div class="status-banner" role="status">

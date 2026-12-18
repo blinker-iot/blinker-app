@@ -15,6 +15,7 @@ public class MainActivity extends BridgeActivity {
         WiFiProvPlugin.setBleDiscoveryFactory(WiFiProvDiscovery::new);
         registerPlugin(BlinkerBleScanPlugin.class);
         registerPlugin(BlinkerLocalWebSocketPlugin.class);
+        registerPlugin(BlinkerMessageAlerts.class);
         if (BlinkerBc5CheckpointPlugin.enabled(this)) registerPlugin(BlinkerBc5CheckpointPlugin.class);
         if (BlinkerWiFiProvAllocationPlugin.available(this)) registerPlugin(BlinkerWiFiProvAllocationPlugin.class);
         super.onCreate(savedInstanceState);
