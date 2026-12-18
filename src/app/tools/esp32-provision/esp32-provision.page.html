@@ -92,7 +92,8 @@
       </div>
     }
 
-    @if (!completion && !wifiReceiptUnknown && !sessionReady && phase !== 'success' && !isProvisioning && !acquisitionWaiting) {
+    @let originalAdminRestart = originalAdmin && phase === 'error' && !canOperate;
+    @if (!completion && !wifiReceiptUnknown && !sessionReady && phase !== 'success' && !isProvisioning && !acquisitionWaiting && !originalAdminRestart) {
       <section class="form-card">
         <div class="section-title">
           <div><span>步骤 1</span><h2>连接配网设备</h2></div>
@@ -475,6 +476,9 @@
           </span>
           <div>
             <strong>{{ statusMessage }}</strong>
+            @if (originalAdminRestart && !nativeRestartRequired) {
+              <span>“重新开始”会重新核对原设备，不会自动开通或发送 Wi-Fi 配置。确认可以继续后，请重新输入配网码并连接。</span>
+            }
             @if (result?.ipAddress) { <span>设备 IP：{{ result?.ipAddress }}</span> }
           </div>
         </div>

@@ -1268,7 +1268,24 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         } else {
           if (this.pendingWiFi === wifiAttempt) this.pendingWiFi = undefined;
           this.completionAttempt = undefined;
-          if (this.sealedInstallingGeneration === generation) {
+          if (this.originalAdmin) {
+            // The one-use PoP expires with this attempt. Retire the native session
+            // and its event listeners, leaving the enrollment journal untouched.
+            const notice = this.errorMessage(error, '蓝牙管理开通未完成，请核对原设备和账号。');
+            this.reconfigureReady = false;
+            this.selectedDevice = undefined;
+            this.devices = [];
+            this.networks = [];
+            this.clearProvisioningPoP();
+            this.setError(notice);
+            try { await this.releasePlugin(); }
+            catch {
+              if (this.current(generation)) {
+                this.closeFailed = true;
+                this.setError(notice + ' 蓝牙连接关闭尚未确认，请点“重新开始”重试关闭。');
+              }
+            }
+          } else if (this.sealedInstallingGeneration === generation) {
             this.setError('设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
             try { await this.releasePlugin(); if (this.current(generation)) this.selectedDevice = undefined; }
             catch { this.closeFailed = true; }

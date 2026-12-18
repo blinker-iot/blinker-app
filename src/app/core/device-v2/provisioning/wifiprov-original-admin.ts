@@ -107,10 +107,13 @@ export async function installOriginalAdmin(expected: DeviceKeyContext, observed:
       const pending = credential;
       const fingerprint = await crypto.adminFingerprint(pending.controllerId, pending.controllerSecret);
       try {
+        // A failed local route check cannot have registered anything. Run it
+        // before the durable intent, which must survive an unknown HTTP result.
+        await step(ports.network);
         await step(() => store.saveOriginalAdmin(pending, undefined));
         // Never issue a second registration after a lost HTTP response.
         try {
-          await cloud(() => service.originalAdminV2(context, instance.slice(), { controllerId: pending.controllerId, fingerprint }));
+          await step(() => service.originalAdminV2(context, instance.slice(), { controllerId: pending.controllerId, fingerprint }));
         } catch { throw Error('ORIGINAL_ADMIN_UNKNOWN'); }
       } finally { fingerprint.fill(0); }
     } else {

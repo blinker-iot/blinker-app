@@ -63,9 +63,16 @@ describe('first Admin on the original manual Wi-Fi card', () => {
     }) };
     const allocations = { load: vi.fn().mockResolvedValue(undefined) };
     const current = () => { if (!state.visible) throw Error('account changed'); };
+    const network = async () => {
+      current();
+      if (events.includes('info') && !events.includes('register')) {
+        if (state.lost === 'network-before-register') throw Error('network unavailable');
+        if (state.lost === 'account-before-register') state.visible = false;
+      }
+    };
     const install = (packet = info()) => installOriginalAdmin(context, decodeBlinkerConfigInfo(packet), {
       service: service as unknown as Parameters<typeof installOriginalAdmin>[2]['service'],
-      store, allocations, transport, current, network: async () => current(),
+      store, allocations, transport, current, network,
     }, crypto);
     return { state, events, service, sent, store, transport, allocations, install };
   }
@@ -114,6 +121,27 @@ describe('first Admin on the original manual Wi-Fi card', () => {
       expect(f.events).not.toContain('register');
       expect(f.sent).toHaveLength(0);
     });
+
+  it.each([
+    ['network-before-register', 'network unavailable'],
+    ['account-before-register', 'account changed'],
+  ])('leaves no registration intent when the last local gate fails: %s', async (failure, message) => {
+    const f = fixture();
+    f.state.lost = failure;
+    await expect(f.install()).rejects.toThrow(message);
+    expect(f.events).toEqual(['check', 'info']);
+    expect(f.store.saveOriginalAdmin).not.toHaveBeenCalled();
+    expect(f.state.credential).toBeUndefined();
+    expect(f.sent).toHaveLength(0);
+
+    // A new user action must repeat the checks and issue the first registration just once.
+    f.state.lost = '';
+    f.state.visible = true;
+    f.events.length = 0;
+    await f.install();
+    expect(f.events).toEqual(['check','info','prepared','register','registered','info','dispatched','write','active']);
+    expect(f.sent).toHaveLength(1);
+  });
 
   it.each(['after-register', 'save-registered', 'save-dispatched'])(
     'continues after %s only with the existing matching Admin and no repeat registration', async lost => {

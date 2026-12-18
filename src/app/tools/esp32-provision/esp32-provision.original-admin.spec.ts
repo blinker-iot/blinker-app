@@ -209,6 +209,81 @@ describe('existing-card Bluetooth administration through the provisioning page',
     f.noFallback();
   });
 
+  it.each(['denied', 'lost-ack'])('retires the spent PoP session after %s without replaying a request', async reason => {
+    const f = setup(); await f.ready();
+    if (reason === 'denied') f.management.originalAdminV2.mockRejectedValueOnce(Error('FIRST_ADMIN_FORBIDDEN'));
+    else f.radio.loseAck = true;
+    const lateError = vi.mocked(WiFiProv.addListener).mock.calls.find(call => String(call[0]) === 'error')![1];
+    await f.page.provision();
+    const notice = f.page.statusMessage, saved = [...records], reads = f.request.mock.calls.length;
+    const events = [...f.events], scans = vi.mocked(WiFiProv.scanWifiNetworks).mock.calls.length;
+    expect(notice).toContain(reason === 'denied' ? '试点' : '待核对');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(f.page.canProvision).toBe(false);
+    expect(f.page.sessionReady).toBe(false);
+    expect(f.page.canOperate).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    // The old controls and a queued native error cannot replace the original notice.
+    await f.page.provision();
+    await f.page.scanWifiNetworks();
+    await f.page.toggleBleScan();
+    lateError({ operation: 'sendData', message: 'late-error' } as never);
+    expect(f.page.statusMessage).toBe(notice);
+    expect(f.request).toHaveBeenCalledTimes(reads);
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledTimes(scans);
+
+    await f.page.startOver();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.canOperate).toBe(true);
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.startBleScan).not.toHaveBeenCalled();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    await f.page.selectBleDevice(peripheral);
+    expect(f.page.provisioningPoPError).not.toBe('');
+    expect(WiFiProv.selectDevice).toHaveBeenCalledOnce();
+    f.page.provisioningPoP = pop;
+    await f.page.selectBleDevice(peripheral);
+    expect(f.page.phase).toBe('ready');
+    expect(WiFiProv.connect).toHaveBeenCalledTimes(2);
+    expect(f.events).toEqual(events);
+    expect([...records]).toEqual(saved);
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    if (reason === 'lost-ack') {
+      // Even an explicit second tap on the new session cannot repeat an uncertain Bootstrap.
+      const adminCalls = f.management.originalAdminV2.mock.calls.length;
+      await f.page.provision();
+      expect(f.page.statusMessage).toContain('待核对');
+      expect(f.management.originalAdminV2).toHaveBeenCalledTimes(adminCalls);
+      expect(f.events).toEqual(events);
+      expect([...records]).toEqual(saved);
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+    }
+    f.noFallback();
+  });
+
+  it('preserves the uncertain result if native close fails and retries closure on explicit restart', async () => {
+    const f = setup(); await f.ready();
+    f.radio.loseAck = true;
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(Error('synthetic-close-failed'));
+    await f.page.provision();
+    expect(f.page.statusMessage).toContain('待核对');
+    expect(f.page.statusMessage).toContain('关闭尚未确认');
+    expect(f.page.statusMessage).not.toContain('synthetic');
+    expect(f.page.canOperate).toBe(false);
+    expect(f.page.canProvision).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(stored()).toMatchObject({ state: 'pending', originalAdmin: 'dispatched' });
+    const saved = [...records];
+    await f.page.startOver();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(2);
+    expect(f.page.canOperate).toBe(true);
+    expect(f.page.sessionReady).toBe(false);
+    expect([...records]).toEqual(saved);
+    expect(f.events).toEqual(['check', 'register', 'bootstrap-dispatched']);
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    f.noFallback();
+  });
+
   it.each(['existing-root', 'denied', 'lost-ack', 'owner-revoked'])('does not fall back after %s', async reason => {
     const f = setup(); await f.ready();
     if (reason === 'existing-root') f.radio.flags = 7;
