@@ -73,6 +73,35 @@ function inbox() {
 }
 
 describe('MessagePage with MessageService', () => {
+  it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
+    vi.useFakeTimers();
+    const f = inbox();
+    const watched = { ...item('first'), expiresAt: Date.now() + 5000, readAt: 2000, unread: false };
+    f.server.items = [watched, item('second')];
+    const page = f.enter();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await page.openMessage(page.messages[0]);
+      expect(page.detailItem?.id).toBe('first');
+      expect(page.unreadTotal).toBe(1);
+      f.calls.length = 0;
+      f.server.items.shift();
+      f.server.override = req => req.url === api.DETAIL('first') ? throwError(() =>
+        new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } })) : undefined;
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(page.detailItem).toBeNull();
+      expect(page.messages.map(m => m.id)).toEqual(['second']);
+      expect(page.unreadTotal).toBe(1);
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('first')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally {
+      page.ngOnDestroy();
+      f.service.reset();
+      vi.useRealTimers();
+    }
+  });
+
   it('receives new messages on foreground, opens the requested detail, reads once and reopens it', async () => {
     const f = inbox(), page = f.enter();
     await tick();

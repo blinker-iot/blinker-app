@@ -21,6 +21,7 @@ import { BehaviorSubject, EMPTY } from 'rxjs';
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
 import { MessageService } from './message.service';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { TabProfileComponent } from '../../home/components/tab-profile/tab-profile';
@@ -36,10 +37,12 @@ describe('MessagePage', () => {
   let service: ReturnType<typeof createMessageService>;
   let queryParamMap: BehaviorSubject<ParamMap>;
   let prepareRecovery: ReturnType<typeof vi.fn>;
+  let active: BehaviorSubject<boolean>;
 
   beforeEach(async () => {
     service = createMessageService();
     prepareRecovery = vi.fn();
+    active = new BehaviorSubject(true);
     queryParamMap = new BehaviorSubject(convertToParamMap({}));
 
     await TestBed.configureTestingModule({
@@ -53,6 +56,7 @@ describe('MessagePage', () => {
           useValue: { queryParamMap },
         },
         { provide: MessageService, useValue: service },
+        { provide: AppVisibilityService, useValue: { active } },
         { provide: NtfyService, useValue: { prepareNotificationRecovery: prepareRecovery } },
         { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
       ],
@@ -468,6 +472,122 @@ describe('MessagePage', () => {
     expect(page.detailItem).toBeNull(); expect(service.markRead).not.toHaveBeenCalled();
   });
 
+  describe('message expiry', () => {
+    beforeEach(async () => {
+      createFixture();
+      await fixture.whenStable();
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it('waits for the current detail GET, checks once without marking and keeps a server-visible item', async () => {
+      const item = message({ expiresAt: Date.now() + 100, unread: false });
+      service.items = [item];
+      let finish!: (value: MessageItem) => void;
+      service.getMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const detail = page.openMessage(item);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      finish(item);
+      await detail;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);
+      expect(page.detailItem).toBe(item);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('closes a server-confirmed missing detail outside the list only after the grace period', async () => {
+      const item = message({ expiresAt: Date.now() + 100 });
+      page.detailItem = item;
+      service.recheckExpiration.mockResolvedValue(true);
+      await vi.advanceTimersByTimeAsync(1099);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(page.detailItem).toBeNull();
+      expect(page.actionError).toContain('已不可用');
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not close a newer retained link when an old expiry check settles', async () => {
+      const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const next = message({ id: 'new-message', unread: false });
+      let finish!: (missing: boolean) => void;
+      service.recheckExpiration.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      page.detailItem = message({ expiresAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(1000);
+      page.ionViewWillLeave();
+      service.getMessage.mockResolvedValueOnce(next);
+      queryParamMap.next(convertToParamMap({ messageId: next.id }));
+      await vi.advanceTimersByTimeAsync(0);
+      page.ionViewWillEnter();
+      await vi.advanceTimersByTimeAsync(0);
+      finish(true);
+      await Promise.resolve();
+      expect(page.detailItem).toBe(next);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('suspends long deadlines in background and drops work after a session change or destruction', async () => {
+      const deadline = Date.now() + 0x80000000;
+      page.detailItem = message({ expiresAt: deadline });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      active.next(false);
+      vi.setSystemTime(deadline);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      active.next(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+      page.detailItem = message({ expiresAt: Date.now() });
+      service.sessionEpoch++;
+      fixture.detectChanges();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(page.detailItem).toBeNull();
+      page.detailItem = message({ expiresAt: Date.now() });
+      fixture.destroy();
+      active.next(false);
+      active.next(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+    });
+
+    it('requires another explicit confirmation when the invitation GET crosses its deadline', async () => {
+      const item = message({ expiresAt: Date.now() + 100, unread: false,
+        action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+      const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+      page.detailItem = item;
+      let finish!: (value: MessageItem) => void;
+      service.getMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const pending = page.openInvitation();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      finish(item);
+      await pending;
+      expect(page.detailError).toContain('重试');
+      expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);
+    });
+  });
+
+  it('fetches the next page without an Ionic event when all currently loaded rows expired', async () => {
+    createFixture();
+    service.hasMore = true;
+    service.loadMore.mockImplementationOnce(async () => {
+      service.items = [message({ id: 'earlier' })];
+      service.hasMore = false;
+    });
+    await page.loadMoreMessages();
+    expect(page.messages[0].id).toBe('earlier');
+    await page.loadMoreMessages();
+    expect(service.loadMore).toHaveBeenCalledOnce();
+  });
+
   it('completes refresh and disables infinite scroll at the final cursor', async () => {
     createFixture();
     const refreshTarget = {
@@ -603,6 +723,7 @@ function createMessageService() {
     loadMore: vi.fn().mockResolvedValue(undefined),
     refresh: vi.fn().mockResolvedValue(undefined),
     getMessage: vi.fn().mockResolvedValue(null),
+    recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
     markAllRead: vi.fn().mockResolvedValue(null),
     deleteMessage: vi.fn().mockResolvedValue(null),

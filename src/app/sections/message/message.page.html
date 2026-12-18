@@ -161,6 +161,12 @@
       <strong>{{ pageError }}</strong>
       <button type="button" (click)="loadFirst()">重试</button>
     </div>
+    } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {
+    <div class="message-state" role="status" data-testid="message-older">
+      <button type="button" (click)="loadMoreMessages()" [disabled]="messageService.loadingMore">
+        {{ messageService.loadingMore ? '正在加载…' : '查看更早的消息' }}
+      </button>
+    </div>
     } @else if (messageService.hasLoaded && messages.length === 0) {
     <div class="message-state" role="status" data-testid="message-empty">
       <i class="fa-light fa-inbox" aria-hidden="true"></i>

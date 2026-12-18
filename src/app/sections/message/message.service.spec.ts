@@ -700,6 +700,171 @@ describe('MessageService', () => {
     expect(service.unreadTotal).toBe(1);
   });
 
+  describe('expiration checks while the inbox is open', () => {
+    const survivor = message('keep');
+    const remaining: UnreadSummary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: survivor.id };
+    const original: UnreadSummary = { total: 2, categories: { device_sharing: 2 }, beforeCursor: 'expiring' };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(Date.UTC(2026, 11, 19, 8));
+    });
+
+    afterEach(() => {
+      try { service.reset(); } finally { vi.useRealTimers(); }
+    });
+
+    function expiring(): MessageItem {
+      return message('expiring', { createdAt: Date.now(), visibleAt: Date.now(), expiresAt: Date.now() + 5000 });
+    }
+
+    async function initialize(): Promise<MessageItem> {
+      const item = expiring();
+      const initialized = service.init();
+      flushFirstPage([item, survivor], 'page-2', original);
+      await initialized;
+      return item;
+    }
+
+    function detail() {
+      return httpTesting.expectOne({ method: 'GET', url: API.MESSAGE.DETAIL('expiring') });
+    }
+
+    function missing(request: ReturnType<typeof detail>): void {
+      request.flush({ status: 404, errorCode: 'MESSAGE_NOT_FOUND', data: null },
+        { status: 404, statusText: 'Not Found' });
+    }
+
+    async function flushRemainingSummary(): Promise<void> {
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectOne({ method: 'GET', url: API.MESSAGE.UNREAD_SUMMARY }).flush(envelope(remaining));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    it('shares the automatic GET with a detail check and only removes the confirmed missing row', async () => {
+      const item = await initialize();
+      await vi.advanceTimersByTimeAsync(5999);
+      httpTesting.expectNone(() => true);
+      await vi.advanceTimersByTimeAsync(1);
+      const automatic = detail();
+      expect(service.items).toEqual([item, survivor]);
+      const duplicate = service.recheckExpiration({ ...item });
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectNone(() => true);
+      missing(automatic);
+      await flushRemainingSummary();
+      expect(await duplicate).toBe(true);
+      expect(service.items).toEqual([survivor]);
+      expect(service.summary).toEqual(remaining);
+      expect(service.nextCursor).toBe('page-2');
+      expect(service.errorMessage).toBeNull();
+      httpTesting.expectNone(() => true);
+    });
+
+    it.each(['visible', 'unavailable', 'untyped-404', 'wrong-status'] as const)(
+      'retains the item without a tight retry loop when the server says %s', async outcome => {
+        const item = await initialize();
+        await vi.advanceTimersByTimeAsync(6000);
+        const request = detail();
+        const duplicate = service.recheckExpiration({ ...item });
+        if (outcome === 'visible') {
+          request.flush(envelope(item));
+        } else if (outcome === 'unavailable') {
+          request.flush({ errorCode: 'MESSAGE_UNAVAILABLE' }, { status: 503, statusText: 'Unavailable' });
+        } else if (outcome === 'wrong-status') {
+          request.flush({ errorCode: 'MESSAGE_NOT_FOUND' }, { status: 503, statusText: 'Unavailable' });
+        } else {
+          request.flush({}, { status: 404, statusText: 'Not Found' });
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        httpTesting.expectNone(() => true);
+        expect(await duplicate).toBe(false);
+        expect(service.items).toEqual([item, survivor]);
+        expect(service.summary).toEqual(original);
+        expect(service.nextCursor).toBe('page-2');
+      },
+    );
+
+    it('stays idle while hidden and schedules the fresh row returned on foreground recovery', async () => {
+      await initialize();
+      appVisibility.active.next(false);
+      await vi.advanceTimersByTimeAsync(6000);
+      httpTesting.expectNone(() => true);
+      appVisibility.active.next(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const fresh = expiring();
+      flushFirstPage([fresh, survivor], 'resumed', original);
+      await vi.advanceTimersByTimeAsync(4999);
+      httpTesting.expectNone(() => true);
+      await vi.advanceTimersByTimeAsync(1001);
+      missing(detail());
+      await flushRemainingSummary();
+      expect(service.items).toEqual([survivor]);
+      expect(service.nextCursor).toBe('resumed');
+      httpTesting.expectNone(() => true);
+    });
+
+    it.each(['account', 'expiry', 'hidden'] as const)(
+      'ignores a late absence for the same id after a change of %s', async change => {
+        const item = await initialize();
+        await vi.advanceTimersByTimeAsync(6000);
+        const previous = detail();
+        const previousResult = service.recheckExpiration(item);
+        if (change === 'account') {
+          dataService.sessionEpoch++;
+          dataService.authDataExpire.next(true);
+        }
+        // Keep the exact same ID and deadline across accounts to exercise the session guard.
+        const replacement = { ...item, title: 'current',
+          expiresAt: change === 'expiry' ? Date.now() + 60000 : item.expiresAt };
+        const refresh = service.refresh();
+        flushFirstPage([replacement, survivor], 'current', original);
+        await refresh;
+        if (change === 'hidden') appVisibility.active.next(false);
+        missing(previous);
+        await vi.advanceTimersByTimeAsync(0);
+        httpTesting.expectNone(() => true);
+        expect(await previousResult).toBe(false);
+        expect(service.items).toEqual([replacement, survivor]);
+        expect(service.summary).toEqual(original);
+        expect(service.nextCursor).toBe('current');
+      },
+    );
+
+    it('ignores a pre-background 404 received after a successful resume', async () => {
+      const item = await initialize();
+      await vi.advanceTimersByTimeAsync(6000);
+      const old = detail();
+      appVisibility.active.next(false);
+      appVisibility.active.next(true);
+      await vi.advanceTimersByTimeAsync(0);
+      flushFirstPage([{ ...item }, survivor], 'resumed', original);
+      await vi.advanceTimersByTimeAsync(0);
+      missing(old);
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectNone(() => true);
+      expect(service.items).toEqual([item, survivor]);
+      expect(service.nextCursor).toBe('resumed');
+    });
+
+    it('does not restore an expired message from a page already in flight', async () => {
+      const item = await initialize();
+      const more = service.loadMore();
+      const page = httpTesting.expectOne(req => req.method === 'GET' && req.url === API.MESSAGE.COLLECTION
+        && req.params.get('cursor') === 'page-2');
+      await vi.advanceTimersByTimeAsync(6000);
+      missing(detail());
+      await flushRemainingSummary();
+      const older = message('older', { unread: false, readAt: 2 });
+      page.flush(envelope<MessagePage>({ items: [item, older], nextCursor: 'page-3' }));
+      await more;
+      expect(service.items).toEqual([survivor, older]);
+      expect(service.summary).toEqual(remaining);
+      expect(service.nextCursor).toBe('page-3');
+      httpTesting.expectNone(() => true);
+    });
+  });
+
   it('refreshes loaded state on foreground recovery and ntfy message ids', async () => {
     const initialized = service.init();
     flushFirstPage(

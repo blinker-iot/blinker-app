@@ -1,5 +1,5 @@
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
-import { Injectable, signal } from '@angular/core';
+import { Injectable, NgZone, signal } from '@angular/core';
 import { filter, firstValueFrom, take, tap, timeout } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
@@ -51,6 +51,11 @@ export class MessageService {
   // A timestamp means read, null means removed, absence means unchanged.
   private readonly pageChanges = new Map<string, number | null>();
   private readonly pendingDetails = new Set<{ id: string; readAt?: number | null }>();
+  private expirationTimer?: ReturnType<typeof setTimeout>;
+  private expirationEpoch = 0;
+  private readonly expirationChecks = new Map<string, Promise<boolean>>();
+  private lastExpiration?: { key: string; at: number; missing: boolean };
+  private readonly expirationAttempts = new WeakSet<MessageItem>();
   private initialized = false;
   private restoredEpoch?: number | null;
   private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean };
@@ -60,6 +65,7 @@ export class MessageService {
     private readonly dataService: DataService,
     private readonly appVisibility: AppVisibilityService,
     private readonly ntfyService: NtfyService,
+    private readonly zone?: NgZone,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.observeLifecycle();
@@ -178,6 +184,7 @@ export class MessageService {
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
+      this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context)
         || listRequestId !== this.listRequestId
@@ -214,6 +221,7 @@ export class MessageService {
       const page = this.responseData(response);
       this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
       this.currentNextCursor = page.nextCursor;
+      this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
       if (this.errorCode(error) === 'MESSAGE_CURSOR_INVALID') {
@@ -379,6 +387,9 @@ export class MessageService {
 
   reset(): void {
     this.generation += 1;
+    this.stopExpiration();
+    this.expirationChecks.clear();
+    this.lastExpiration = undefined;
     this.pageChanges.clear();
     this.pendingDetails.clear();
     this.listRequestId += 1;
@@ -405,6 +416,12 @@ export class MessageService {
       if (loaded) this.queueLifecycleRefresh();
     });
     this.appVisibility.active.subscribe(active => {
+      if (!active) {
+        this.stopExpiration();
+        this.expirationEpoch++;
+        this.expirationChecks.clear();
+        this.lastExpiration = undefined;
+      }
       if (subscriptionsReady && active) this.queueLifecycleRefresh();
     });
     this.ntfyService.messageIds$.subscribe(() => {
@@ -414,6 +431,93 @@ export class MessageService {
       if (subscriptionsReady) this.queueLifecycleRefresh(current);
     });
     subscriptionsReady = true;
+  }
+
+  private stopExpiration(): void {
+    clearTimeout(this.expirationTimer);
+    this.expirationTimer = undefined;
+  }
+
+  // The phone clock only schedules a GET. It cannot decide that a message
+  // has expired. Probe one row at a time and never loop on a fast clock or
+  // failing connection. A new page from the server gets a fresh opportunity.
+  private scheduleExpiration(): void {
+    this.stopExpiration();
+    if (!this.canRefreshInBackground()) return;
+    let next: MessageItem | undefined;
+    for (const row of this.currentItems()) {
+      if (!row.expiresAt || !Number.isSafeInteger(row.expiresAt) || row.expiresAt < 0
+        || this.expirationAttempts.has(row)) continue;
+      if (!next || row.expiresAt < next.expiresAt!) next = row;
+    }
+    if (!next) return;
+    const item = next;
+    const context = this.requestContext();
+    const due = item.expiresAt! + 1000;
+    const delay = Math.min(0x7fffffff, Math.max(1000, due - Date.now()));
+    const probe = () => {
+      if (timer !== this.expirationTimer || !this.isCurrent(context)) return;
+      this.expirationTimer = undefined;
+      if (!this.canRefreshInBackground()) return;
+      if (Date.now() < due || !this.currentItems().includes(item) || this.expirationAttempts.has(item)) {
+        this.scheduleExpiration();
+        return;
+      }
+      void this.recheckExpiration(item).then(() => {
+        if (this.isCurrent(context) && this.expirationTimer === undefined) this.scheduleExpiration();
+      });
+    };
+    // Days-long deadlines must not block Angular's first stable render.
+    const arm = () => setTimeout(probe, delay);
+    const timer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+    this.expirationTimer = timer;
+  }
+
+  // A linked detail need not be on the loaded page. Share its in-flight
+  // availability check without opening the message or marking it read.
+  recheckExpiration(item: MessageItem): Promise<boolean> {
+    this.syncSession();
+    if (!this.canRefreshInBackground() || !item.expiresAt || !Number.isSafeInteger(item.expiresAt)
+      || item.expiresAt <= 0 || item.expiresAt > Date.now()) return Promise.resolve(false);
+    const key = JSON.stringify([item.id, item.expiresAt]);
+    const listed = this.currentItems().find(row => row.id === item.id);
+    if (listed && listed.expiresAt !== item.expiresAt) return Promise.resolve(false);
+    if (listed) this.expirationAttempts.add(listed);
+    const pending = this.expirationChecks.get(key);
+    if (pending) return pending;
+    // Two timers can run in separate tasks, with a fast GET fully settled
+    // between them. Never reuse a missing result over a newly listed row.
+    const last = this.lastExpiration;
+    if (last?.key === key && (!last.missing || !listed) && performance.now() - last.at < 1000) {
+      return Promise.resolve(last.missing);
+    }
+    const check = this.confirmExpiration(item, this.requestContext()).then(missing => {
+      if (this.expirationChecks.get(key) === check) {
+        this.expirationChecks.delete(key);
+        this.lastExpiration = { key, at: performance.now(), missing };
+      }
+      return missing;
+    });
+    this.expirationChecks.set(key, check);
+    return check;
+  }
+
+  private async confirmExpiration(item: MessageItem, context: RequestContext): Promise<boolean> {
+    const epoch = this.expirationEpoch;
+    try {
+      await firstValueFrom(this.http.get(API.MESSAGE.DETAIL(item.id)).pipe(timeout(15000)));
+      return false;
+    } catch (error) {
+      const status = error instanceof GatewayHttpError ? error.httpStatus
+        : error instanceof HttpErrorResponse ? error.status : 0;
+      if (status !== 404 || this.errorCode(error) !== 'MESSAGE_NOT_FOUND'
+        || epoch !== this.expirationEpoch || !this.isCurrent(context) || !this.canRefreshInBackground()) return false;
+      const listed = this.currentItems().find(row => row.id === item.id);
+      if (listed && listed.expiresAt !== item.expiresAt) return false;
+      this.removeLocalItem(item.id);
+      void this.refreshUnreadSummary(true).catch(() => undefined);
+      return true;
+    }
   }
 
   private queueLifecycleRefresh(current?: () => boolean): void {
@@ -434,12 +538,12 @@ export class MessageService {
     });
   }
 
-  private async refreshUnreadSummary(): Promise<UnreadSummary | null> {
+  private async refreshUnreadSummary(silent = false): Promise<UnreadSummary | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    this.currentErrorMessage = null;
+    if (!silent) this.currentErrorMessage = null;
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
         API.MESSAGE.UNREAD_SUMMARY,
@@ -452,7 +556,7 @@ export class MessageService {
       return summary;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (requestId === this.summaryRequestId) this.currentErrorMessage = this.errorMessageFor(error);
+      if (!silent && requestId === this.summaryRequestId) this.currentErrorMessage = this.errorMessageFor(error);
       throw error;
     }
   }

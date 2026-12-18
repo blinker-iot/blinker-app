@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, Injector, OnDestroy, OnInit, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, Injector, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -23,6 +23,7 @@ import { Capacitor } from '@capacitor/core';
 import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { NtfyService, type NotificationRecovery } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { MessageItem } from './message.model';
@@ -52,15 +53,21 @@ import { MessageService } from './message.service';
     RouterModule,
   ],
 })
-export class MessagePage implements OnInit, OnDestroy {
-  private currentDetail: MessageItem | null = null;
+export class MessagePage implements OnInit, DoCheck, OnDestroy {
+  private readonly currentDetail = signal<MessageItem | null>(null);
   private detailEpoch = -1;
+  private foreground = true;
+  private visibilitySubscription?: Subscription;
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private expiryChecked = false;
+  private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
   private visible = true;
   private refreshOnEnter = false;
   private restoreFailed = false;
   private readonly inviteRequest = signal<{ request: number; epoch: number } | null>(null);
   get openingInvitation(): boolean {
+    if (this.expiryCheck()?.item === this.detailItem) return true;
     const active = this.inviteRequest();
     return !!active && this.currentRequest(active.request, active.epoch);
   }
@@ -83,12 +90,15 @@ export class MessagePage implements OnInit, OnDestroy {
     }
   }
   get detailItem(): MessageItem | null {
-    return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail : null;
+    return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail() : null;
   }
   set detailItem(item: MessageItem | null) {
     if (item) this.cancelNotificationReview();
-    this.currentDetail = item;
+    this.cancelExpiry();
+    this.expiryChecked = false;
+    this.currentDetail.set(item);
     this.detailEpoch = this.messageService.sessionEpoch;
+    this.scheduleExpiry();
   }
   detailLoading = false;
   private readonly detailIssue = signal('');
@@ -173,13 +183,72 @@ export class MessagePage implements OnInit, OnDestroy {
     return !this.destroyed && this.visible && epoch === this.messageService.sessionEpoch ? this.routeMessageId : null;
   }
 
+  private cancelExpiry(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    this.expiryCheck.set(null);
+  }
+
+  private scheduleExpiry(): void {
+    const item = this.detailItem;
+    const expires = item?.expiresAt;
+    if (!item || typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= 0 ||
+        this.expiryChecked || this.expiryTimer !== undefined || this.expiryCheck() ||
+        this.destroyed || !this.foreground || !this.visible || this.detailLoading || this.openingInvitation ||
+        (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    const request = this.detailRequestId, epoch = this.detailEpoch;
+    const due = expires + 1000;
+    const schedule = () => {
+      this.expiryTimer = setTimeout(() => {
+        this.expiryTimer = undefined;
+        if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
+        // Re-arm after a long wait or a clock adjustment. An active user GET
+        // owns the detail until its finally block schedules the next check.
+        if (Date.now() < due) return this.scheduleExpiry();
+        if (!this.detailLoading && !this.openingInvitation) void this.checkExpiry(item, request, epoch);
+      }, Math.min(0x7fffffff, Math.max(0, due - Date.now())));
+    };
+    // A future message deadline must not hold Angular stability open.
+    const zone = this.injector?.get(NgZone);
+    if (zone) zone.runOutsideAngular(schedule);
+    else schedule();
+  }
+
+  private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
+    const check = { item };
+    this.expiryCheck.set(check);
+    // The phone clock is only a hint. Offline or still visible means keep the
+    // detail without polling or issuing another read receipt.
+    const missing = await this.messageService.recheckExpiration(item);
+    if (this.expiryCheck() !== check) return;
+    this.expiryCheck.set(null);
+    if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
+    this.expiryChecked = true;
+    if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    this.closeDetail();
+    this.actionError = '该消息已不可用，列表已更新';
+  }
+
+  ngDoCheck(): void {
+    if (this.currentDetail() && this.detailEpoch !== this.messageService.sessionEpoch) this.detailItem = null;
+  }
+
   ngOnInit(): void {
+    this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
+      this.foreground = active;
+      if (active) this.scheduleExpiry();
+      else {
+        this.cancelExpiry();
+        this.inviteRequest.set(null);
+      }
+    });
     this.refreshOnEnter = this.messageService.hasLoaded;
     const initialization = this.initialize();
     this.routeSubscription = this.route.queryParamMap.subscribe(params => {
       const messageId = normalizeMessageId(params.get('messageId'));
       if (messageId === this.routeMessageId) return;
 
+      this.cancelExpiry();
       const previousMessageId = this.routeMessageId;
       this.routeEpoch = this.messageService.restoringSession ? null : this.messageService.sessionEpoch;
       this.routeMessageId = messageId;
@@ -203,6 +272,7 @@ export class MessagePage implements OnInit, OnDestroy {
     const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
     this.linkOnEnter = undefined;
     if (link) void this.openMessageById(link);
+    else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
     // Push is optional. Reconcile an existing list on return, without
@@ -216,6 +286,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.cancelExpiry();
     this.notificationSettingsFailed = false;
     this.cancelNotificationReview();
     // Ionic may retain this component. A pending GET must never turn into an
@@ -230,6 +301,7 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.visibilitySubscription?.unsubscribe();
     this.cancelNotificationReview();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
@@ -288,22 +360,19 @@ export class MessagePage implements OnInit, OnDestroy {
     }
   }
 
-  async loadMoreMessages(event: InfiniteScrollCustomEvent): Promise<void> {
-    if (!this.messageService.hasMore || this.messageService.loadingMore) {
-      event.target.disabled = !this.messageService.hasMore;
-      await event.target.complete();
-      return;
-    }
-
+  async loadMoreMessages(event?: InfiniteScrollCustomEvent): Promise<void> {
     try {
+      if (!this.messageService.hasMore || this.messageService.loadingMore) return;
       await this.messageService.loadMore();
     } catch {
       if (!this.messageService.errorMessage) {
         this.actionError = '加载更多消息失败，请稍后重试';
       }
     } finally {
-      event.target.disabled = !this.messageService.hasMore;
-      await event.target.complete();
+      if (event) {
+        event.target.disabled = !this.messageService.hasMore;
+        await event.target.complete();
+      }
     }
   }
 
@@ -329,8 +398,8 @@ export class MessagePage implements OnInit, OnDestroy {
     if (this.destroyed || !this.visible) return;
     const epoch = this.messageService.sessionEpoch;
     const requestId = ++this.detailRequestId;
-    this.detailItem = initialItem;
     this.detailLoading = true;
+    this.detailItem = initialItem;
     this.detailError = '';
     this.actionError = '';
 
@@ -368,6 +437,7 @@ export class MessagePage implements OnInit, OnDestroy {
     } finally {
       if (this.currentRequest(requestId, epoch)) {
         this.detailLoading = false;
+        this.scheduleExpiry();
       }
     }
   }
@@ -378,15 +448,21 @@ export class MessagePage implements OnInit, OnDestroy {
 
   async openInvitation(): Promise<void> {
     const item = this.detailItem;
-    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || this.destroyed) return;
+    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || !this.foreground || this.destroyed) return;
     const request = this.detailRequestId, epoch = this.messageService.sessionEpoch;
     const active = { request, epoch };
+    const started = Date.now();
     this.inviteRequest.set(active);
     try {
       // Re-read authenticated detail: the invite may have been revoked since it
       // appeared. The shared confirmation flow performs its own preview next.
       const current = await this.messageService.getMessage(item.id);
-      if (!this.currentRequest(request, epoch)) return;
+      if (this.inviteRequest() !== active || !this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      const received = Date.now();
+      if ([item.expiresAt, current?.expiresAt].some(time => typeof time === 'number' && started < time && time <= received)) {
+        this.detailError = '核对期间已到邀请有效期，请重试以确认最新状态';
+        return;
+      }
       if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
           !this.invitationFlow.stageDirected(item.action.invitationId)) {
         this.detailError = '该邀请已不可操作，请到“分享给我的”查看当前状态';
@@ -397,9 +473,12 @@ export class MessagePage implements OnInit, OnDestroy {
         this.detailError = '未能打开设备分享邀请，请重试';
       }
     } catch {
-      if (this.currentRequest(request, epoch)) this.detailError = '邀请加载失败，请重试';
+      if (this.inviteRequest() === active && this.currentRequest(request, epoch)) this.detailError = '邀请加载失败，请重试';
     } finally {
-      if (this.inviteRequest() === active) this.inviteRequest.set(null);
+      if (this.inviteRequest() === active) {
+        this.inviteRequest.set(null);
+        this.scheduleExpiry();
+      }
     }
   }
 
