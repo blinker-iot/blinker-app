@@ -5,7 +5,7 @@
     <gridster-item [item]="drawing[$index]" [attr.data-key]="w.key"
       [class.spacer]="(!editing || !showKeys) && isSpacer(w)"
       [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
-      <app-original-tile [widget]="w" [value]="target?.readable ? target?.value : undefined"
+      <app-original-tile [widget]="w" [endpoint]="target" [value]="target?.readable ? target?.value : undefined"
         [interactive]="!editing && !!enabled && enabled(w, target)"
         (command)="!editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
       @if (editing) {

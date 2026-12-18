@@ -7,6 +7,10 @@ import { WidgetNumberComponent } from '../layouter2/widgets/widget-number/widget
 import { WidgetRangeComponent } from '../layouter2/widgets/widget-range/widget-range';
 import { WidgetTextComponent } from '../layouter2/widgets/widget-text/widget-text';
 import { originalSkin, type OriginalWidget } from './imported-document';
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { acceptsOriginalCommand } from './original-binding';
+import { adjacentValue, originalRange } from './original-range';
+import { defaultColor, numeric, rgb, seriesColors, textSize, widgetValue } from './original-widget-values';
 
 const SPECIAL = new Map([
   ['map', ['地图', 'fal fa-map']], ['vid', ['视频', 'fal fa-video']],
@@ -18,24 +22,9 @@ function text(value: unknown): string {
   return typeof value === 'string' ? value.slice(0, 160).trim() : '';
 }
 
-function numeric(value: unknown): number | undefined {
-  const n = typeof value === 'string' && value.length <= 40 && value.trim() ? Number(value) : value;
-  return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
-}
-
 function reading(value: unknown): string {
   if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return String(value);
   return text(value);
-}
-
-function rgb(value: unknown): string | undefined {
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= 0xffffff) {
-    return '#' + value.toString(16).padStart(6, '0');
-  }
-  const hex = text(value).replace(/^#/, '');
-  if (/^[a-f0-9]{6}$/i.test(hex)) return '#' + hex;
-  if (/^[a-f0-9]{3}$/i.test(hex)) return '#' + hex.replace(/./g, '$&$&');
-  return undefined;
 }
 
 function icon(value: unknown): string {
@@ -44,13 +33,6 @@ function icon(value: unknown): string {
   if (/^(?:iconfont|original-icons) icon-n[1-5]$/.test(name)) return 'original-icons ' + name.split(' ')[1];
   return /^(?:fa[slrbtd]?|fa-(?:light|regular|solid|brands|duotone|thin)) fa-[a-z0-9-]{1,48}(?: r(?:45|135|225))?$/.test(name)
     ? name : 'fal fa-circle';
-}
-
-function textSize(value: unknown): number {
-  // The ordinary 3.0 text widget has a narrower range. Keep the original
-  // editor value, including old exports with an explicit px suffix.
-  const size = numeric(typeof value === 'string' ? value.trim().replace(/px$/i, '') : value);
-  return Math.max(8, Math.min(72, size ?? 14));
 }
 
 function imageSource(w: OriginalWidget, value: unknown): string {
@@ -72,7 +54,6 @@ const gaugeArcs: Record<number, string> = {
 };
 
 function chartSeries(w: OriginalWidget) {
-  const colors = ['#389bee', '#ef984a', '#34b88d'];
   const sources: unknown[] = Array.isArray(w['series']) ? w['series'] : [];
   const result: { label: string; color: string }[] = [];
   // Match by original slot, not by the index after filtering out empty keys.
@@ -85,7 +66,7 @@ function chartSeries(w: OriginalWidget) {
     if (!key) continue;
     const label = (i < 3 ? w['t' + i] : undefined) ?? item?.['label'];
     const color = (i < 3 ? w['clr' + (i || '')] : undefined) ?? item?.['color'];
-    result.push({ label: typeof label === 'string' ? text(label) : key, color: rgb(color) ?? colors[i % 3] });
+    result.push({ label: typeof label === 'string' ? text(label) : reading(label) || key, color: rgb(color) ?? seriesColors[i % 3] });
   }
   return result;
 }
@@ -108,6 +89,7 @@ function chartSeries(w: OriginalWidget) {
 export class OriginalTileComponent implements DoCheck {
   @Input({ required: true }) widget!: OriginalWidget;
   @Input() value: unknown;
+  @Input() endpoint?: DeviceUiEndpoint;
   @Input() interactive = false;
   @Output() readonly command = new EventEmitter<unknown>();
 
@@ -143,6 +125,7 @@ export class OriginalTileComponent implements DoCheck {
   };
 
   private previous: unknown[] = [];
+  private readingValue: number | string = '—';
 
   ngDoCheck(): void {
     const w = this.widget;
@@ -156,6 +139,9 @@ export class OriginalTileComponent implements DoCheck {
       w?.['ico1'], w?.['ico2'], w?.['ico3'], w?.['ico4'], w?.['t2'], w?.['t3'], w?.['t4'],
       w?.['icon1'], w?.['icon2'], w?.['icon3'], w?.['icon4'], w?.['tex2'], w?.['tex3'], w?.['tex4'],
       w?.['brightness']];
+    const field = this.endpoint;
+    if (field) inputs.push(field.id, field.key, field.role, field.valueType, field.manifestKind, field.manifestType,
+      field.minimum, field.maximum, field.step, field.readable, field.writable);
     const image = w?.type === 'img' ? imageSource(w, this.value) : '';
     if (w?.type === 'img') inputs.push(image);
     if (w?.type === 'col' && Array.isArray(this.value)) inputs.push(...this.value.slice(0, 4));
@@ -166,22 +152,23 @@ export class OriginalTileComponent implements DoCheck {
     this.previous = inputs;
     this.type = text(w?.type);
     const key = text(w?.key);
-    const caption = w?.['t0'] ?? w?.['tex'] ?? w?.['text'];
-    this.label = caption === '' ? '' : text(caption) || key || '未命名组件';
+    const caption = widgetValue(w, 't0');
+    const glyph = widgetValue(w, 'ico');
+    this.label = caption === '' ? '' : reading(caption) || key || '未命名组件';
     [this.placeholder, this.placeholderIcon] = SPECIAL.get(this.type) || ['未知组件', 'fal fa-layer-group'];
     this.numericInput = this.type === 'inp' && w['inputMode'] === 'number';
     this.timerLabel = text(w?.['t0']) || '定时任务';
-    this.subtitle = text(w?.['t1'] ?? w?.['tex1']);
+    this.subtitle = reading(widgetValue(w, 't1'));
     this.image = image;
-    this.showTextIcon = !!text(w?.['ico'] ?? w?.['icon']);
-    this.textColor = rgb(w?.['clr'] ?? w?.['col'] ?? w?.['color']);
+    this.showTextIcon = !!text(glyph);
+    this.textColor = rgb(widgetValue(w, 'clr'));
     this.monitor = this.type === 'deb' ? reading(this.value ?? w['val'] ?? w['value']) : '';
     this.series = this.type === 'cha' ? chartSeries(w) : [];
     const mask = text(this.value ?? w?.['val']);
     this.tabs = this.type === 'tab' ? [0, 1, 2, 3, 4].flatMap(i => {
       const suffix = i || '';
-      const symbol = text(w['ico' + suffix] ?? w['icon' + suffix]);
-      const label = text(w['t' + i] ?? w['tex' + suffix]);
+      const symbol = text(widgetValue(w, 'ico' + suffix));
+      const label = reading(widgetValue(w, 't' + i));
       return symbol || label ? [{ icon: icon(symbol), label, selected: mask[i] === '1' }] : [];
     }) : [];
     const mode = numeric(w?.['mode']) ?? 0;
@@ -189,18 +176,17 @@ export class OriginalTileComponent implements DoCheck {
     const state = this.value ?? w?.['swi'] ?? w?.['switch'];
     this.on = state === true || state === 'on' || state === 1;
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
-    if (this.type === 'btn' && this.toggle && this.on) this.label = text(w?.['t1']) || this.label;
-    const min = numeric(w?.['min']) ?? 0, max = numeric(w?.['max']) ?? 100;
-    const step = numeric(w?.['step']) ?? 1;
-    const validRange = min < max && Number.isFinite(max - min) && step > 0;
-    this.min = validRange ? min : 0;
-    this.max = validRange ? max : 100;
-    this.step = validRange ? step : 1;
+    if (this.type === 'btn' && this.toggle && this.on) this.label = this.subtitle || this.label;
+    const numericControl = this.type === 'ran' || this.numericInput;
+    const range = originalRange(w, numericControl ? field : undefined);
+    this.min = range?.min ?? 0;
+    this.max = range?.max ?? 100;
+    this.step = range?.step ?? 1;
     this.enabled = this.interactive === true && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
-      (!(this.type === 'ran' || this.numericInput) || validRange) && (this.type !== 'btn' || mode === 0 || this.toggle);
+      (!numericControl || !!range) && (this.type !== 'btn' || mode === 0 || this.toggle);
     // A new target must never receive a late click or an old text draft.
-    this.binding = JSON.stringify([this.type, key, mode, min, max, step, this.enabled, this.numericInput]);
-    const clr = this.textColor ?? (this.type === 'btn' && !this.toggle ? '#959595' : '#389bee');
+    this.binding = JSON.stringify([this.type, key, field?.id, mode, this.min, this.max, this.step, this.enabled, this.numericInput]);
+    const clr = this.textColor ?? defaultColor(w);
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
     if (this.type === 'col') {
       const channels = Array.isArray(this.value) ? this.value : [];
@@ -217,13 +203,14 @@ export class OriginalTileComponent implements DoCheck {
       key: 'display',
       lstyle: Number.isInteger(style) && style >= 0 && style <= maxStyle ? style : 0,
       t0: this.type === 'tex' ? liveText || this.label : this.label,
-      ico: icon(w?.['ico'] ?? w?.['icon']), clr,
+      ico: icon(glyph), clr,
       align: text(w?.['align']), size: textSize(w?.['size']),
       val: this.type === 'ran' || this.numericInput
         ? Math.min(this.max, Math.max(this.min, v ?? (this.numericInput ? 0 : this.min))) : v ?? '—',
-      uni: text(w?.['uni'] ?? w?.['unit']), min: this.min, max: this.max,
+      uni: reading(widgetValue(w, 'uni')), min: this.min, max: this.max,
       swi: this.on ? 'on' : 'off', mode,
     };
+    this.readingValue = this.display.val;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
       this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
@@ -246,15 +233,21 @@ export class OriginalTileComponent implements DoCheck {
     if (this.enabled && this.type === 'btn') this.command.emit(this.toggle ? !this.on : null);
   }
 
-  changeRange(value: number, commit: boolean): void {
+  changeRange(value: number, commit: boolean, input?: HTMLInputElement): void {
+    // A local drag is a preview. A command is not a confirmed device reading.
+    if (commit && this.endpoint) {
+      this.display = { ...this.display, val: this.readingValue };
+      if (input) input.value = String(this.readingValue);
+    }
     if (!this.enabled || (this.type !== 'ran' && !this.numericInput) || !Number.isFinite(value) ||
         value < this.min || value > this.max) return;
-    this.display = { ...this.display, val: value };
+    if (commit && this.endpoint && !acceptsOriginalCommand(this.widget, this.endpoint, value)) return;
+    if (!commit || !this.endpoint) this.display = { ...this.display, val: value };
     if (commit) this.command.emit(value);
   }
 
-  adjust(direction: number): void {
-    const next = Number((Number(this.display.val) + direction * this.step).toPrecision(15));
+  adjust(direction: 1 | -1): void {
+    const next = adjacentValue(Number(this.display.val), this.min, this.step, direction);
     this.changeRange(next, true);
   }
 
@@ -263,7 +256,7 @@ export class OriginalTileComponent implements DoCheck {
       input.value = String(this.display.val);
       return;
     }
-    this.changeRange(input.valueAsNumber, true);
+    this.changeRange(input.valueAsNumber, true, input);
   }
 
   submit(event: Event, draft: string): void {

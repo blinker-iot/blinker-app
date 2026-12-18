@@ -13,6 +13,7 @@ import { editorFields, isChoice, type EditorField } from './original-editor-fiel
 import { originalIcons } from './original-editor-icons';
 import { originalStyles } from './original-editor-styles';
 import { OriginalTileComponent } from './original-tile';
+import { defaultColor, rgb, textSize, widgetValue } from './original-widget-values';
 
 @Component({
   selector: 'app-original-widget-editor',
@@ -143,16 +144,15 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   }
 
   fieldValue(field: EditorField): string | number | boolean {
-    const value = this.widget[field.key];
+    const value = widgetValue(this.widget, field.key);
+    // Normalize exported CSS sizes, but do not clamp a number mid-keystroke.
+    if (field.key === 'size' && (value === undefined || typeof value === 'string')) return textSize(value);
     if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return value;
     return field.fallback ?? '';
   }
 
   customColor(field: EditorField): string {
-    const color = String(this.fieldValue(field));
-    if (/^#[0-9a-f]{6}$/i.test(color)) return color;
-    if (/^#[0-9a-f]{3}$/i.test(color)) return color.replace(/[0-9a-f]/gi, c => c + c);
-    return '#389bee';
+    return rgb(this.fieldValue(field)) ?? defaultColor(this.widget, field.key);
   }
 
   // Only the component draft supplied by the parent changes here. No

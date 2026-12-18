@@ -43,7 +43,7 @@
           }
           <input #range type="range" [attr.aria-label]="label" [disabled]="!enabled"
             [min]="min" [max]="max" [step]="step" [value]="display.val"
-            (input)="changeRange(range.valueAsNumber, false)" (change)="changeRange(range.valueAsNumber, true)" />
+            (input)="changeRange(range.valueAsNumber, false)" (change)="changeRange(range.valueAsNumber, true, range)" />
           @if (display.lstyle === 2 || display.lstyle === 3) {
             <div class="adjust">
               <button type="button" aria-label="增大数值" [disabled]="!enabled" (click)="adjust(1)"></button>

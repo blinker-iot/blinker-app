@@ -23,7 +23,7 @@
               [style.transform]="'scale(' + scale + ')'"
               [class.translucent]="background(sample) === 1" [class.transparent]="background(sample) === 2"
               [class.round]="background(sample) === 3" [class.selected]="sample.lstyle === widget.lstyle">
-              <app-original-tile inert [widget]="sample" [value]="previewValue" [interactive]="false" />
+          <app-original-tile inert [widget]="sample" [endpoint]="bound" [value]="previewValue" [interactive]="false" />
             </div>
             <button class="choose-style" type="button" (click)="changeStyle(sample.lstyle)"
               [attr.aria-label]="'样式 ' + ($index + 1) + '，' + sample.cols + '列' + sample.rows + '行'"

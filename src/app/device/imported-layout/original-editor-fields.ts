@@ -63,7 +63,8 @@ export function editorFields(widget: OriginalWidget, bindings: boolean) {
     case 'cha':
       for (let i = 0; i < 3; i++) {
         const entry = Array.isArray(widget['series']) ? widget['series'][i] : undefined;
-        const fallback = (name: string) => typeof entry?.[name] === 'string' ? entry[name] : undefined;
+        const fallback = (name: string) => typeof entry?.[name] === 'string' ||
+          (name !== 'key' && Number.isFinite(entry?.[name])) ? entry[name] : undefined;
         fields.push({ ...text('key' + i, '存储键名' + i), fallback: fallback('key') },
           { ...text('t' + i, '显示文本' + i), fallback: fallback('label') },
           { ...color('数据颜色' + i, 'clr' + (i || '')), fallback: fallback('color') });
@@ -102,7 +103,7 @@ export function editorFields(widget: OriginalWidget, bindings: boolean) {
     fields.push(choice('bg', '背景设置', backgrounds, originalBackground(widget)));
   }
   for (const field of fields) {
-    if (field.kind === 'color') extra.push({ kind: 'custom', key: field.key, title: field.title });
+    if (field.kind === 'color') extra.push({ ...field, kind: 'custom' });
     if (field.kind === 'icon') extra.push(text(field.key, field.title, 80));
   }
   if (!fields.some(field => field.kind === 'color')) extra.push({ kind: 'custom', key: 'clr', title: '颜色' });

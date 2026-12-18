@@ -1,7 +1,8 @@
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
-import type { OriginalWidget } from './imported-document';
+import { readOriginalDocument, type OriginalWidget } from './imported-document';
+import { entriesOf, restoreOriginalDraft, storeOriginalDraft } from './original-draft';
 import { originalStyles } from './original-editor-styles';
 import { OriginalTileComponent } from './original-tile';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
@@ -33,7 +34,7 @@ describe('layouter2 component settings', () => {
     };
     const tiles = () => fixture.debugElement.queryAll(By.directive(OriginalTileComponent))
       .map(el => el.componentInstance as OriginalTileComponent);
-    return { page, root, widget, click, input, tiles };
+    return { page, root, widget, click, input, tiles, fixture };
   }
 
   it.each([
@@ -85,6 +86,84 @@ describe('layouter2 component settings', () => {
     expect(tiles()[6].widget).toMatchObject({ t0: '室内', clr: '#EA0909' });
     expect(root.querySelector('.sample:nth-child(7) .widgetitem')?.textContent).toContain('温度');
   });
+
+  it('reads old labels, pixel sizes and artwork without materializing edits, then reopens explicit overrides', async () => {
+    const doc = readOriginalDocument({ format: 'layouter', data: { dashboard: [{
+      type: 'tex', key: 'room', cols: 4, rows: 2, lstyle: 3, x: 0, y: 0,
+      tex: '室温', tex1: '环境数据', size: '22px', icon: 'fal fa-sun', color: '#EA0909', extra: 'preserved',
+    }] } })!;
+    const entries = entriesOf(doc);
+    const first = render('tex', { t0: undefined, ...entries[0].widget });
+    const values = async (view: typeof first) => {
+      await view.fixture.whenStable();
+      return ['[name=title]', '[name=t1]', '[name=size]', '[name=ico]', '[data-field=clr] input[type=color]']
+        .map(selector => view.root.querySelector<HTMLInputElement>(selector)!.value);
+    };
+    expect(await values(first)).toEqual(['室温', '环境数据', '22', 'fal fa-sun', '#ea0909']);
+    expect(first.tiles()[3].display).toMatchObject({ t0: '室温', size: 22, ico: 'fal fa-sun', clr: '#EA0909' });
+    expect(first.tiles()[3].subtitle).toBe('环境数据');
+    expect(first.widget).toEqual(doc.dashboard[0]);
+    first.input('[name=title]', '');
+    first.input('[name=t1]', '当前温度');
+    first.input('[name=ico]', '');
+    first.click('[aria-label="#00A90C"]');
+    entries[0].widget = first.widget;
+    const key = 'editor-alias-roundtrip';
+    try {
+      storeOriginalDraft(key, doc, entries);
+      const raw = localStorage.getItem(key)!;
+      expect(raw).not.toContain('preserved');
+      const restored = restoreOriginalDraft(raw, doc)![0].widget;
+      const next = render('tex', restored);
+      expect(await values(next)).toEqual(['', '当前温度', '22', '', '#00a90c']);
+      expect(next.tiles()[3].display).toMatchObject({ t0: '', ico: '', clr: '#00A90C' });
+      expect(next.tiles()[3].subtitle).toBe('当前温度');
+      expect(restored['extra']).toBe('preserved');
+      expect(doc.dashboard[0]['tex']).toBe('室温');
+      expect(doc.dashboard[0]['t0']).toBeUndefined();
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('uses the same button, tab and unit aliases as their previews and preserves explicit blanks', async () => {
+    const btn = render('btn', { t0: undefined, text: '水泵', tex1: '供水中', col: '#595959', mode: 1, switch: 'on' });
+    await btn.fixture.whenStable();
+    expect(btn.root.querySelector<HTMLInputElement>('[name=title]')!.value).toBe('水泵');
+    expect(btn.root.querySelector('[aria-label="#595959"]')!.getAttribute('aria-pressed')).toBe('true');
+    expect(btn.tiles()[1].display).toMatchObject({ t0: '供水中', swi: 'on', clr: '#595959' });
+    btn.input('[name=t1]', '');
+    expect(btn.tiles()[1].display.t0).toBe('水泵');
+    const tab = render('tab', { tex2: '补光', icon2: 'fal fa-sun', tex4: '备用', t4: '' });
+    await tab.fixture.whenStable();
+    expect(tab.root.querySelector<HTMLInputElement>('[name=t2]')!.value).toBe('补光');
+    expect(tab.root.querySelector<HTMLInputElement>('[name=ico2]')!.value).toBe('fal fa-sun');
+    expect(tab.root.querySelector<HTMLInputElement>('[name=t4]')!.value).toBe('');
+    const num = render('num', { unit: '°C', t0: 0 });
+    await num.fixture.whenStable();
+    expect(num.root.querySelector<HTMLInputElement>('[name=uni]')!.value).toBe('°C');
+    expect(num.tiles()[0].display).toMatchObject({ t0: '0', uni: '°C' });
+  });
+
+  it('keeps chart slots independent from generic aliases and shows their own imported palettes', async () => {
+    const chart = render('cha', { t0: undefined, tex: '不应覆盖', color: '#fff', clr2: '', series: [
+      { key: 'a', label: '压力', color: 0 }, { key: 'b', label: 0, color: 'abc' }, { key: 'c', color: '#123456' },
+    ] });
+    await chart.fixture.whenStable();
+    expect(chart.root.querySelector<HTMLInputElement>('[name=title]')!.value).toBe('压力');
+    expect(chart.root.querySelector<HTMLInputElement>('[name=t1]')!.value).toBe('0');
+    const colors = Array.from(chart.root.querySelectorAll<HTMLInputElement>('input[type=color]'), el => el.value);
+    expect(colors).toEqual(['#000000', '#aabbcc', '#34b88d']);
+    expect(chart.tiles()[0].series.map(item => item.color)).toEqual(colors);
+  });
+
+  it.each([[0, '#000000'], [0xff0000, '#ff0000'], ['ABC', '#aabbcc']] as const)(
+    'keeps slider color %s in sync with the custom palette', async (clr, hex) => {
+      const view = render('ran', { clr, color: '#ffffff' });
+      await view.fixture.whenStable();
+      expect(view.root.querySelector<HTMLInputElement>('[data-field=clr] input[type=color]')!.value).toBe(hex);
+      expect(view.tiles()[3].display.clr.toLowerCase()).toBe(hex);
+    });
 
   it('refreshes the allowed bindings as the button type changes and excludes ambiguous keys', () => {
     const lamp = { key: 'lamp', role: 'property', valueType: 'boolean', value: true, readable: true };
