@@ -11,23 +11,29 @@
 </header>
 <div class="setting-content" [hidden]="!!picking">
   <section class="setting-box0">
-    <div class="setting-title">样式设置<div class="h-line"></div></div>
+    <div class="setting-title">样式设置
+      @if (custom) { <small>当前 {{ custom.cols }} 列 × {{ custom.rows }} 行</small> }
+      <div class="h-line"></div>
+    </div>
     <div #strip class="scrollHeight" appHorizontalDragScroll>
       <div class="widgetitem-box">
         @for (sample of previews; track $index) {
           @let width = pitch * sample.cols - 5;
           @let height = pitch * sample.rows - 5;
-          <div class="sample" [style.width.px]="width * scale" [style.height.px]="height * scale"
+          @let zoom = sample === custom ? customScale : scale;
+          @let current = sample.lstyle === widget.lstyle && sample.cols === widget.cols && sample.rows === widget.rows;
+          <div class="sample" [style.width.px]="width * zoom" [style.height.px]="height * zoom"
             [style.margin-inline.px]="10 * scale">
             <div class="widgetitem" [style.width.px]="width" [style.height.px]="height"
-              [style.transform]="'scale(' + scale + ')'"
+              [style.transform]="'scale(' + zoom + ')'"
               [class.translucent]="background(sample) === 1" [class.transparent]="background(sample) === 2"
-              [class.round]="background(sample) === 3" [class.selected]="sample.lstyle === widget.lstyle">
-          <app-original-tile inert [widget]="sample" [endpoint]="bound" [value]="previewValue" [interactive]="false" />
+              [class.round]="background(sample) === 3" [class.selected]="current">
+              <app-original-tile inert [widget]="sample" [endpoint]="bound" [value]="previewValue" [interactive]="false" />
             </div>
-            <button class="choose-style" type="button" (click)="changeStyle(sample.lstyle)"
-              [attr.aria-label]="'样式 ' + ($index + 1) + '，' + sample.cols + '列' + sample.rows + '行'"
-              [attr.aria-pressed]="sample.lstyle === widget.lstyle"></button>
+            <button class="choose-style" type="button" [disabled]="sample === custom"
+              [class.tiny]="sample === custom && zoom < 0.25" (click)="changeStyle(sample.lstyle)"
+              [attr.aria-label]="(sample === custom ? '当前尺寸' : '样式 ' + (sample.lstyle + 1)) + '，' + sample.cols + '列' + sample.rows + '行'"
+              [attr.aria-pressed]="current"></button>
           </div>
         } @empty {
           <p>保留原有样式</p>

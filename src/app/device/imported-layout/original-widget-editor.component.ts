@@ -48,6 +48,8 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   picking = '';
   weight = 'fad';
   previews: OriginalWidget[] = [];
+  custom?: OriginalWidget;
+  private sampleHeight = 102;
   options: DeviceUiEndpoint[] = [];
   parameters: EditorField[] = [];
   extra: EditorField[] = [];
@@ -74,7 +76,7 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
     const strip = this.strip?.nativeElement;
     if (!strip?.clientWidth) return;
     this.revealCurrent = false;
-    const sample = strip.querySelectorAll<HTMLElement>('.sample')[this.widget.lstyle];
+    const sample = strip.querySelector<HTMLElement>('.sample .widgetitem.selected');
     if (!sample) return;
     const frame = strip.getBoundingClientRect();
     const item = sample.getBoundingClientRect();
@@ -105,15 +107,31 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
     this.pitch = (boardWidth + 5) / 8;
     const type = this.widget.type;
     const normal = type === 'tex' ? 1 : type === 'vid' ? .42 : type === 'img' || type === 'col' ? .355 : .7;
-    const rows = Math.max(1, ...this.previews.map(v => v.rows));
-    this.scale = Math.min(normal, Math.max(30, strip.clientHeight - 10) / (rows * this.pitch - 5));
+    // A tall custom widget must not shrink the whole preset strip.
+    const rows = Math.max(1, ...originalStyles(type).map(v => v.rows));
+    this.sampleHeight = Math.max(30, strip.clientHeight - 10);
+    this.scale = Math.min(normal, this.sampleHeight / (rows * this.pitch - 5));
     this.changes.markForCheck();
+  }
+
+  get customScale(): number {
+    return this.custom ? Math.min(this.scale, this.sampleHeight / (this.custom.rows * this.pitch - 5)) : this.scale;
   }
 
   private sync(): void {
     const w = this.widget;
     const variants = originalStyles(w.type);
     this.previews = variants.map(({ cols, rows }, lstyle) => ({ ...w, cols, rows, lstyle }));
+    // Keep the preset beside the actual size so the original dimensions can
+    // be restored explicitly. Empty or invalid intermediate inputs never render.
+    const preset = variants[w.lstyle];
+    this.custom = undefined;
+    if (preset && (preset.cols !== w.cols || preset.rows !== w.rows) &&
+        Number.isInteger(w.cols) && w.cols >= 1 && w.cols <= 8 &&
+        Number.isInteger(w.rows) && w.rows >= 1 && w.rows <= 200) {
+      this.custom = { ...w };
+      this.previews.splice(w.lstyle + 1, 0, this.custom);
+    }
     this.bound = originalField(w, this.endpoints);
     // Do not offer duplicate keys. Each preview must resolve back to exactly
     // the same endpoint as it would on the live panel.
@@ -159,6 +177,7 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   // LayouterService, native endpoint, URL loader or device command is used.
   update(key: string, value: string | number | boolean | null): void {
     this.widget[key] = value;
+    if (key === 'cols' || key === 'rows') this.revealCurrent = true;
     if (key === 'inputMode' && value === 'number') {
       this.widget['min'] ??= 0;
       this.widget['max'] ??= 100;

@@ -69,6 +69,7 @@ header {
 .setting-title {
   color: var(--blue);
   font-weight: 600;
+  small { margin-inline-start: 8px; font-weight: 400; }
   .h-line { margin: 10px 0; height: 2px; background: currentColor; }
 }
 .scrollHeight {
@@ -95,6 +96,9 @@ header {
   position: relative;
   flex: none;
   .choose-style { position: absolute; inset: 0; width: 100%; height: 100%; }
+  // Keep the highlight visible even when 200 rows fit into a small strip.
+  .choose-style:disabled { pointer-events: none; }
+  .choose-style.tiny { box-shadow: 0 0 4px 1px var(--blue); border-radius: 3px; }
 }
 .widgetitem {
   pointer-events: none;

@@ -16,7 +16,8 @@ describe('layouter2 component settings', () => {
   function render(type: string, fields = {}, endpoints: readonly DeviceUiEndpoint[] = []) {
     const fixture = TestBed.createComponent(OriginalWidgetEditorComponent);
     const page = fixture.componentInstance;
-    const widget: OriginalWidget = { type, key: 'lamp', t0: '灯', x: 0, y: 0, cols: 2, rows: 2, lstyle: 0, ...fields };
+    const widget: OriginalWidget = { type, key: 'lamp', t0: '灯', x: 0, y: 0, lstyle: 0,
+      ...originalStyles(type)[0], ...fields };
     fixture.componentRef.setInput('widget', widget);
     fixture.componentRef.setInput('editing', true);
     fixture.componentRef.setInput('endpoints', endpoints);
@@ -72,6 +73,61 @@ describe('layouter2 component settings', () => {
       }
     },
   );
+
+  it('previews typed dimensions, reopens them and restores the preset only on explicit selection', () => {
+    const doc = readOriginalDocument({ format: 'layouter', data: { dashboard: [{
+      type: 'tex', key: 'caption', t0: '土壤湿度', x: 0, y: 0, cols: 2, rows: 1, lstyle: 0,
+    }] } })!;
+    const first = render('tex', doc.dashboard[0]);
+    first.input('[name=cols]', '6');
+    first.input('[name=rows]', '2');
+    const checkCustom = (view: typeof first) => {
+      const selected = view.root.querySelectorAll<HTMLButtonElement>('.choose-style[aria-pressed=true]');
+      expect(selected).toHaveLength(1);
+      expect(selected[0].getAttribute('aria-label')).toBe('当前尺寸，6列2行');
+      const element = view.root.querySelector<HTMLElement>('.widgetitem.selected')!;
+      expect(parseFloat(element.style.width)).toBe(view.page.pitch * 6 - 5);
+      expect(parseFloat(element.style.height)).toBe(view.page.pitch * 2 - 5);
+      expect(view.tiles().find(tile => tile.widget === view.page.custom)?.widget)
+        .toMatchObject({ lstyle: 0, cols: 6, rows: 2, t0: '土壤湿度' });
+      view.click('.choose-style[aria-pressed=true]');
+      expect(view.widget).toMatchObject({ cols: 6, rows: 2 });
+    };
+    checkCustom(first);
+    const key = 'editor-custom-size-roundtrip';
+    try {
+      storeOriginalDraft(key, doc, [{ index: 0, widget: first.widget }]);
+      const next = render('tex', restoreOriginalDraft(localStorage.getItem(key)!, doc)![0].widget);
+      checkCustom(next);
+      next.click('[aria-label="样式 1，2列1行"]');
+      expect(next.widget).toMatchObject({ cols: 2, rows: 1, lstyle: 0 });
+      expect(next.tiles()).toHaveLength(7);
+      expect(next.root.querySelector('.choose-style[aria-pressed=true]')?.getAttribute('aria-label')).toBe('样式 1，2列1行');
+    } finally {
+      localStorage.removeItem(key);
+    }
+  });
+
+  it('fits an extra tall sample independently and never draws out-of-bounds sizes', () => {
+    const { page, root, fixture, input } = render('tex', { rows: 200 });
+    Object.defineProperty(root, 'clientWidth', { value: 320 });
+    Object.defineProperty(root.querySelector('.scrollHeight'), 'clientHeight', { value: 112 });
+    page.measure();
+    fixture.detectChanges();
+    expect(page.scale).toBe(1);
+    const height = () => parseFloat(root.querySelector<HTMLElement>('.widgetitem.selected')!.parentElement!.style.height);
+    expect(height()).toBeCloseTo(102);
+    for (const draft of ['', '0', '1.5', '201']) {
+      input('[name=rows]', draft);
+      expect(root.querySelector('.widgetitem.selected')).toBeNull();
+      expect(page.previews).toHaveLength(7);
+    }
+    input('[name=rows]', '2');
+    expect(height()).toBeCloseTo(page.pitch * 2 - 5);
+    input('[name=rows]', '1');
+    expect(page.previews).toHaveLength(7);
+    expect(height()).toBeCloseTo(page.pitch - 5);
+  });
 
   it('edits text, color and size in place and bounds the chosen style to the grid', () => {
     const { root, input, click, widget, tiles } = render('tex', { x: 6, y: 199, rows: 1 });
