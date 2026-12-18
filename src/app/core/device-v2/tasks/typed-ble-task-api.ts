@@ -6,6 +6,7 @@ import {TaskCarrierJournalRecord,TaskCarrierReceipt} from './task-carrier-journa
 import {DeviceV2AccountContext} from '../account-scope';
 import type {DeviceV2BleService} from '../../services/device-v2-ble.service';
 import {DigestIssuer} from '../ble-direct/http-admin-task-digest-issuer';
+import {verifyBleTaskWithin} from '../ble-direct/admin-task-verification';
 import {ADMIN_TASK_DIGEST_CONTRACT,DigestPeer,DigestRequest,DigestResponse,digestBytes,snapshotDigestPeer} from '../ble-direct/admin-task-digest-contract';
 import {AdminTaskPrivateLease} from '../ble-direct/admin-task-private-holder';
 import {localTaskPrepare,localListPrepare} from '../ble-direct/admin-task-local-intent';
@@ -248,7 +249,8 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    need(header.total+Math.max(1,header.count)+3+(this.budgets.get(c)?.metadata??0)<=32,'TASK_NONCE_BUDGET_EXCEEDED');
    const candidate=previous?.scope===scope?previous.catalog:undefined;
    const verified=candidate&&candidate.capacity===header.capacity&&candidate.targets.length===header.total
-    &&candidate.fingerprint===header.fingerprint?await verifyTaskCatalogCandidates([candidate.targets],header):undefined;
+    &&candidate.fingerprint===header.fingerprint?await verifyBleTaskWithin(c.deadline,signal,
+     ()=>verifyTaskCatalogCandidates([candidate.targets],header)):undefined;
    this.check(c,signal);connection.assertCurrent();
    const targets:Array<TaskCatalog['targets'][number]>=verified?[...verified]:[];
    for(let index=0;!verified&&index<header.total;index++){
@@ -273,8 +275,9 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    need(last?.kind==='catalog'&&last.tableRevision===revision&&last.count===count&&last.capacity===header.capacity&&last.total===header.total&&last.fingerprint===header.fingerprint,'TASK_CATALOG_CHANGED');
    this.check(c,signal);connection.assertCurrent();
    // Reuse the existing whole snapshot validator, never a reduced List-only DTO.
-   const out=await snapshotResponse({contract:snapshot.contract,logicalDeviceId:c.deviceId,requestId:snapshot.requestId,catalog:{receipt:catalog,targets},
-    table:{contract:'device-tasks/1',logicalDeviceId:c.deviceId,requestId:snapshot.listRequestId,state:'verified',evidence:'fresh',result:{kind:'list',tableRevision:revision,count,records}}},c.deviceId,snapshot);
+   const out=await verifyBleTaskWithin(c.deadline,signal,()=>snapshotResponse({
+    contract:snapshot.contract,logicalDeviceId:c.deviceId,requestId:snapshot.requestId,catalog:{receipt:catalog,targets},
+    table:{contract:'device-tasks/1',logicalDeviceId:c.deviceId,requestId:snapshot.listRequestId,state:'verified',evidence:'fresh',result:{kind:'list',tableRevision:revision,count,records}}},c.deviceId,snapshot));
    this.check(c,signal);connection.assertCurrent();
    if(c.nonceReservation)need(c.nonceReservation.used()===reads+(this.budgets.get(c)?.metadata??0),'TASK_NONCE_BUDGET_MISMATCH');
    this.directory=new WeakMap([[connection.peer,{scope,catalog:out.catalog}]]);

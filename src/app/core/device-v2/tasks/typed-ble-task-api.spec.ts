@@ -531,6 +531,47 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(hits).toBe(3);
   }finally{await f.close();}
  },15000);
+ it.each(['cancel warm lookup','expire final verification'])('releases the device while a directory digest is still pending: %s',async mode=>{
+  const f=await createNormalTimerBleFixture({count:0});
+  let resume!:()=>void;
+  const hold=new Promise<void>(resolve=>{resume=resolve;});
+  try{
+   const warm=mode==='cancel warm lookup',control=new AbortController(),capacity=vi.fn();
+   if(warm)await f.client.snapshot(f.deviceId);
+   const inputBytes=encodeTaskCatalogCandidate(4,[{key:'power',valueType:'boolean'}]);
+   const subtle=globalThis.crypto.subtle,digest=subtle.digest.bind(subtle);
+   const cancelled=Error('left the timer page');
+   let blocked=false;
+   vi.spyOn(subtle,'digest').mockImplementation(async(algorithm,input)=>{
+    if(!blocked&&input instanceof Uint8Array&&input.length===inputBytes.length&&input.every((v,i)=>v===inputBytes[i])){
+     blocked=true;
+     if(warm)queueMicrotask(()=>control.abort(cancelled));
+     await hold;
+    }
+    return digest(algorithm,input);
+   });
+   const start=f.trace.ble.length;
+   let failure:unknown;
+   const pending=f.client.snapshot(f.deviceId,control.signal,capacity,undefined,performance.now()+3000)
+    .catch(error=>{failure=error;});
+   await vi.waitFor(()=>expect(blocked).toBe(true),{timeout:3100});
+   await vi.waitFor(()=>expect(failure).toBeInstanceOf(Error),{timeout:warm?500:3200});
+   await pending;
+   if(warm)expect(failure).toBe(cancelled);
+   else expect(failure).toMatchObject({message:'TASK_DEADLINE_EXPIRED'});
+   const tags=(from:number)=>f.trace.ble.slice(from).filter(r=>r.op!==3).map(r=>r.tag);
+   expect(tags(start)).toEqual(warm?[10]:[10,11,12,8,10]);
+   const next=f.trace.ble.length;
+   const result=await f.client.snapshot(f.deviceId);
+   expect(result.catalog.targets).toEqual([{key:'power',valueType:'boolean'}]);
+   expect(tags(next)).toEqual([10,11,12,8,10]);
+   resume();
+   await new Promise(resolve=>setTimeout(resolve,0));
+   expect(capacity).not.toHaveBeenCalled();
+   expect(tags(next)).toEqual([10,11,12,8,10]);
+   expect(f.authCount).toBe(1);
+  }finally{resume();await f.close();}
+ },15000);
  it('Cloud selection and empty allowlist never capture a BLE context',async()=>{
   const f=await createNormalTimerBleFixture({selected:false});try{
    f.contextSpy.mockClear();expect(f.client.carrierFor(f.deviceId)).toBe('cloud-v1');

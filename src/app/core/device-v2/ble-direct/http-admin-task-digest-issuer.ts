@@ -5,6 +5,7 @@ import {GATEWAY_NO_AUTH_REPLAY,GATEWAY_PRESERVE_CONFLICT} from '../../injectable
 import {GatewayHttpError} from '../../model/response.model';
 import {DigestRequest,DigestResponse,snapshotDigestRequest,checkDigestRequestProof,parseDigestResponse} from './admin-task-digest-contract';
 import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-context';
+import {verifyBleTaskWithin} from './admin-task-verification';
 export interface DigestIssuer {request(id:string,input:DigestRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<DigestResponse>>;}
 function ownField(value: object, key: string): unknown {
   const field = Object.getOwnPropertyDescriptor(value, key);
@@ -38,7 +39,13 @@ export class HttpAdminTaskDigestIssuer implements DigestIssuer {
  constructor(private readonly http:HttpClient){}
  async request(id:string,input:DigestRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<DigestResponse>> {
   assertTaskOperation(deadline,signal);if(!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw Error('TASK_DIGEST_CONTRACT_INVALID');
-  const owned=snapshotDigestRequest(input);await checkDigestRequestProof(owned);assertTaskOperation(deadline,signal);
+  const owned=snapshotDigestRequest(input);
+  // Only authority completion hashes a control receipt. Keep the original
+  // dispatch turn for Begin, Issue, lookup and ordinary task receipts.
+  if(owned.action==='complete'&&owned.operationClass<=2){
+   await verifyBleTaskWithin(deadline,signal,()=>checkDigestRequestProof(owned));
+  }else await checkDigestRequestProof(owned);
+  assertTaskOperation(deadline,signal);
   try{
    const ms=Math.max(1,Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now()));
    const reply=await firstValueFrom(this.http.post<unknown>(API.BASE_URL+'/api/v2/devices/'+encodeURIComponent(id)+'/tasks:admin-ble-digest',owned,

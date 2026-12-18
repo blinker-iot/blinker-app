@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_PRESERVE_CONFLICT } from '../../injectable/server.interceptor';
 import { GatewayHttpError } from '../../model/response.model';
 import { base64UrlEncode } from '../base64url';
+import { encodeCanonicalArray as a, encodeCanonicalByteString as b, encodeCanonicalUnsigned as u } from '../../protocol/device-v2/codec';
+import { BleDirectCrypto } from './crypto';
 import { taskOperationDeadline } from '../tasks/task-carrier-context';
 import { ADMIN_TASK_DIGEST_CONTRACT, type DigestRequest } from './admin-task-digest-contract';
 import { HttpAdminTaskDigestIssuer } from './http-admin-task-digest-issuer';
@@ -32,6 +34,43 @@ async function checkFailure(failure: unknown, expected = 'TASK_ISSUER_UNAVAILABL
 }
 
 describe('HTTP Admin BLE task digest conflicts', () => {
+  it('expires a pending control receipt verification without posting after the digest returns', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance', 'Date'] });
+    let release!: () => void;
+    const hold = new Promise<void>(resolve => { release = resolve; });
+    const bytes = (n: number, value: number) => new Uint8Array(n).fill(value);
+    const digest = vi.spyOn(BleDirectCrypto.prototype, 'sha256').mockImplementation(async () => {
+      await hold;
+      return bytes(32, 7);
+    });
+    try {
+      const deviceProof = a([u(1), b(bytes(16, 5)), b(bytes(16, 6)), b(bytes(32, 7)), b(bytes(16, 8)),
+        b(bytes(16, 4)), b(bytes(32, 9))]);
+      const controlReceipt = a([u(1), u(2), u(0), b(bytes(16, 5)), u(0), u(0), Uint8Array.of(0xf6), b(bytes(32, 1))]);
+      const complete: DigestRequest = { contract: ADMIN_TASK_DIGEST_CONTRACT, action: 'complete', operationClass: 1,
+        attemptId: '11111111-1111-4111-8111-111111111111', peer: request.peer, deviceProof: base64UrlEncode(deviceProof),
+        controlReceipt: base64UrlEncode(controlReceipt) };
+      const post = vi.fn(), issuer = new HttpAdminTaskDigestIssuer({ post } as unknown as HttpClient);
+      const failed = vi.fn();
+      const task = issuer.request('fixture_device', complete, new AbortController().signal,
+        taskOperationDeadline(performance.now() + 90)).catch(failed);
+      await vi.advanceTimersByTimeAsync(89);
+      expect(digest).toHaveBeenCalledOnce();
+      expect(failed).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(failed).toHaveBeenCalledWith(expect.objectContaining({ message: 'TASK_DEADLINE_EXPIRED' }));
+      release();
+      await task;
+      await vi.advanceTimersByTimeAsync(50);
+      expect(post).not.toHaveBeenCalled();
+      expect(failed).toHaveBeenCalledOnce();
+    } finally {
+      release();
+      digest.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
   const codes = [
     ['ADMIN_BLE_DIGEST_ACTIVE_SCOPE_REQUIRED', 'TASK_SCOPE_REQUIRED'],
     ['ADMIN_BLE_DIGEST_REQUEST_CONFLICT', 'TASK_REQUEST_CONFLICT'],
