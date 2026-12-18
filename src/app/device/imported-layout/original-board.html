@@ -10,7 +10,9 @@
         (command)="!editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
       @if (editing) {
         <button type="button" class="original-handle" [attr.aria-label]="'编辑 ' + (w['t0'] || w.key || w.type)"
-          (pointerdown)="press.emit($event)" (click)="inspect.emit({item, event: $event})">
+          (pointerdown)="beginHandle(item, $event)" (pointermove)="moveHandle($event)"
+          (pointerup)="releaseHandle(item, $event)" (pointercancel)="cancelHandle()"
+          (click)="clickHandle(item, $event)">
           @if (showKeys && w.key) { <span class="key">{{ w.key }}</span> }
         </button>
       } @else if (pending.has(w.key) && target) {

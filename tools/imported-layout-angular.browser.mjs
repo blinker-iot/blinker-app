@@ -575,6 +575,79 @@ try {
   await cancelEditor();
   await compareBoard(greenhouseEdit, 'greenhouse view vs edit');
   await quiet();
+  // Gridster consumes touchstart/end on the handle. A mouse click or
+  // dispatchEvent('click') would miss the WebView path without a synthetic click.
+  const beforeTouch = { viewport: page.viewportSize(), storage: await snapshot() };
+  await page.setViewportSize({width:320, height:685});
+  await layout.locator('.more').click();
+  await openEditor();
+  await wholeBoard();
+  const touch = await context.newCDPSession(page);
+  try {
+    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 });
+    const point = async key => {
+      const handle = tile(key).locator('.original-handle');
+      await handle.waitFor();
+      return handle.evaluate(el => {
+        const b = el.getBoundingClientRect();
+        const x = Math.round(b.x + b.width / 2), y = Math.round(b.y + b.height / 2);
+        if (!el.contains(document.elementFromPoint(x, y))) throw Error('touch target obscured');
+        return { x, y };
+      });
+    };
+    const gesture = async (key, destination) => {
+      const from = await point(key);
+      const to = destination && await point(destination);
+      await page.evaluate(() => {
+        const events = [], controller = new AbortController();
+        for (const type of ['pointerdown', 'touchstart', 'pointerup', 'touchend', 'click']) {
+          document.addEventListener(type, event => events.push(event),
+            { capture: true, passive: true, signal: controller.signal });
+        }
+        window.finishGesture = () => {
+          controller.abort();
+          return events.map(e => [e.type, e.isTrusted, e.defaultPrevented, e.pointerType]);
+        };
+      });
+      const send = (type, coords) => touch.send('Input.dispatchTouchEvent', {
+        type, touchPoints: coords ? [{ ...coords, id: 1 }] : [],
+      });
+      await send('touchStart', from);
+      if (to) {
+        for (let i = 1; i <= 14; ++i) await send('touchMove', {
+          x: from.x + (to.x-from.x)*i/14, y: from.y + (to.y-from.y)*i/14,
+        });
+      }
+      await send('touchEnd');
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      const events = await page.evaluate(() => window.finishGesture());
+      console.log('touch', key, destination || 'tap', events);
+      assert.deepEqual(events.map(e => e[0]), ['pointerdown','touchstart','pointerup','touchend']);
+      assert.ok(events.every(e => e[1]), 'Chromium must produce trusted events');
+      assert.equal(events[0][3], 'touch');
+      assert.ok(events[1][2] || events[3][2], 'Gridster should consume the touch without a click');
+      return { from, to };
+    };
+    for (const [key, styles] of [['sw0', 5], ['fan1', 6]]) {
+      await gesture(key);
+      await properties.locator('.apply-widget').waitFor({ timeout: 2000 });
+      assert.equal(await properties.locator('.choose-style').count(), styles);
+      assert.equal(await properties.locator('input[name="key"]').inputValue(), key);
+      await closeProperties();
+    }
+    const { to } = await gesture('sw0', 'sw1');
+    await wholeBoard();
+    assert.ok(Math.abs((await point('sw0')).x - to.x) <= 2, 'touch drag should move the actual tile');
+    assert.equal(await properties.count(), 0, 'ending a touch drag must not open settings');
+  } finally {
+    await touch.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+    await touch.detach();
+  }
+  await cancelEditor();
+  await quiet();
+  assert.deepEqual(await snapshot(), beforeTouch.storage, 'cancelling a touch edit must not persist the draft');
+  await page.setViewportSize(beforeTouch.viewport);
+  console.log('PASS: trusted touch taps open switch and slider settings, drag only moves the tile');
   // An explicitly linked device with no imported layout may draft from its
   // visible manifest. The page must not pay for AI, command or persist on entry.
   await mount(true);
