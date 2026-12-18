@@ -1,0 +1,51 @@
+<section aria-label="旧版组件预览">
+  @if (entries.length) {
+    <div class="heading">
+      <strong>{{ generated ? 'AI 布局' : '基础布局' }} · {{ entries.length }} 个组件</strong>
+      @if (generated) {
+        <button type="button" [disabled]="busy" (click)="reset()">恢复基础布局</button>
+      }
+    </div>
+    <p>已按设备能力匹配旧版组件。预览只显示数据，操作不会发送到设备。</p>
+    <div class="canvas">
+      @for (entry of entries; track entry.widget.key) {
+        @let w = entry.widget;
+        <app-original-tile [widget]="w" [value]="values.get(w.key)" [interactive]="false"
+          [class.plain]="w.type === 'tex'"
+          [style.gridColumn]="(w.x + 1) + ' / span ' + w.cols"
+          [style.gridRow]="(w.y + 1) + ' / span ' + w.rows" />
+      }
+    </div>
+    @if (creditScope; as scope) {
+      <div class="prompt">
+        <label for="original-ai-prompt">想怎么排版？</label>
+        <textarea id="original-ai-prompt" rows="2" maxlength="1200" [(ngModel)]="prompt" [disabled]="busy"
+          placeholder="例如，把温度和湿度放在一起，开关放在最上面"></textarea>
+        <app-generation-credits [scope]="scope" />
+        @if (busy) {
+          <button type="button" class="ai" (click)="cancel()">正在生成，点击取消</button>
+        } @else {
+          <button type="button" class="ai" (click)="generate()">
+            <i class="fa-light fa-wand-magic-sparkles" aria-hidden="true"></i> AI 生成旧版布局
+          </button>
+        }
+        <p>基础布局免费。使用 AI 会消耗额度。</p>
+      </div>
+    }
+  } @else if (active && !message) {
+    <p>暂时没有可显示的设备能力。读取到开关、数值或文字后，这里会自动生成组件。</p>
+  }
+  @if (message) { <p class="notice" role="status">{{ message }}</p> }
+  <div class="actions">
+    @if (offerApply) {
+      <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
+    }
+    @if (entries.length) {
+      <button type="button" class="copy" [disabled]="busy" (click)="copy()">复制旧版配置</button>
+      @if (offerApply) {
+        <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
+      }
+    }
+  </div>
+  @if (offerApply && entries.length) { <p>采用后会替换编辑中的组件，点保存才会写入本机。</p> }
+</section>

@@ -2,6 +2,7 @@ import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, cons
 import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
+import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
@@ -58,6 +59,7 @@ const PREVIEW_HISTORY_LIMIT = 240;
                                                   CustomPanelEditorComponent,
                                                   GenerationDurationComponent,
     GenerationCreditsComponent,
+    OriginalAiStudioComponent,
                                                 ],
   templateUrl: './device-uic.page.html', styleUrls: ['./device-uic.page.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -101,6 +103,15 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   readonly suggestions = ['把常用开关放在最上面', '以监测数据为主，布局紧凑', '大按钮，方便家人使用'];
   device?: BlinkerDevice;
   selected: Method | null = null;
+  originalMode = false;
+  get showingOriginal(): boolean { return this.selected === 'ai' && this.isV2 && this.originalMode; }
+  get originalScope(): string { return this.generationOwner; }
+  get originalEndpoints(): readonly DeviceUiEndpoint[] {
+    const snapshot = this.snapshot;
+    if (!snapshot?.manifestAccepted || snapshot.accessInvalidated || !this.canEdit) return [];
+    const hidden = this.device?.config.hiddenEndpointKeys;
+    return snapshot.endpoints.filter(field => !hidden?.includes(field.key));
+  }
   sourceTiles: InterfaceTile[] = [];
   tiles: InterfaceTile[] = [];
   prompt = '';
@@ -148,6 +159,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   @ViewChild(CustomPanelEditorComponent) private customEditor?: CustomPanelEditorComponent;
   @ViewChild(GenerationCreditsComponent) private credits?: GenerationCreditsComponent;
+  @ViewChild(OriginalAiStudioComponent) originalStudio?: OriginalAiStudioComponent;
   get creditScope(): string | undefined {
     return this.generationActive && this.device && this.canEdit && !this.device.config.isPreview && !this.device.config.isShared
       ? generationCreditScope(this.data) : undefined;
@@ -206,7 +218,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   get canApply(): boolean {
-    return this.generationActive && !!this.selected && !!this.device && this.canEdit && !this.saving && !this.generating
+    return !this.showingOriginal && this.generationActive && !!this.selected && !!this.device && this.canEdit && !this.saving && !this.generating
       && (this.selected === 'classic' || (!!this.tiles.length && this.layoutReady
         && (!cloudConsole(this.device) || this.consoleRevision !== undefined && this.consoleSession === this.data.sessionEpoch)
         && ((this.selected === 'automatic' && this.isV2) || this.generated)));
@@ -409,6 +421,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   async generate(refining = false): Promise<void> {
+    if (this.showingOriginal) return;
     const prompt = refining ? this.adjustment.trim() : this.prompt.trim() || this.selectedStyle.prompt;
 
     if (refining && (!this.generated || !this.isV2 || !prompt)) return;
@@ -671,6 +684,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     this.device = device;
     if (!keepDraft) {
+      this.originalMode = false;
       this.prompt = '';
       this.adjustment = '';
       this.style = 'natural';

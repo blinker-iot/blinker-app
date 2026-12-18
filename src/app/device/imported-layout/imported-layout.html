@@ -40,7 +40,7 @@
       @if (editing) {
         <button class="cancel-layout" (click)="cancel()">取消</button>
         <strong>编辑旧界面</strong>
-        <button class="save-layout primary" [disabled]="!!form" (click)="save()">保存</button>
+        <button class="save-layout primary" [disabled]="!!form || !!studio" (click)="save()">保存</button>
       } @else {
         <strong>旧版界面</strong>
         @if (customized) { <span class="muted">本机布局</span> }
@@ -52,12 +52,21 @@
       }
     </div>
     }
-    @if (editing && !form) {
+    @if (!studio && (editing || !cells.length) && canGenerate) {
+      <button type="button" class="generate-layout" (click)="openStudio()">
+        <i class="fa-light fa-wand-magic-sparkles" aria-hidden="true"></i> 按设备能力生成
+      </button>
+    }
+    @if (editing && !form && !studio) {
       <p class="hint">拖动排列，轻点编辑。保存只影响本机，不会更改原设备。</p>
     }
     @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
 
-    @if (form; as w) {
+    @if (studio; as request) {
+      <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
+        [scopeKey]="request.scopeKey" [offerApply]="true"
+        (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
+    } @else if (form; as w) {
       <div class="properties">
         <div class="bar">
           <strong>{{ selected ? '编辑组件' : '添加组件' }}</strong>
@@ -158,7 +167,7 @@
             <button (click)="add(item.type)"><i [class]="item.icon" aria-hidden="true"></i>{{ item.name }}</button>
           }
         </nav>
-        <button class="restore" (click)="restore()">恢复导入时布局</button>
+        <button class="restore" (click)="restore()">{{ allowBlank ? '清空画布' : '恢复导入时布局' }}</button>
       } @else {
         @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
         @if (devicePage) {

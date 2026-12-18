@@ -223,10 +223,28 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   legacyRecord?: LegacyImportRecord;
   hasOriginal = false;
+  creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  private get mayEditLinkedDevice(): boolean {
+    const record = this.legacyRecord;
+    return this.host.authenticated && !!this.logicalDeviceId && !!record && record.logicalDeviceId === this.logicalDeviceId
+      && !record.previewOnly && !record.snapshot.disabled && !this.customMode && !this.device.config.isShared
+      && !this.device.config.disabled && !this.device.config.isPreview && !this.snapshot.accessInvalidated
+      && this.canEdit && this.device.config.canEditConsole !== false;
+  }
+  get originalGenerationScope(): string {
+    if (!this.mayEditLinkedDevice || !this.snapshot.manifestAccepted || !this.snapshot.manifestFingerprint) return '';
+    return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.snapshot.manifestFingerprint]);
+  }
+  get originalGenerationActive(): boolean { return this.pageVisible && this.appActive; }
+  get canOpenBlankOriginal(): boolean {
+    // A previously saved local board must remain reachable before the manifest arrives.
+    return this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord);
+  }
   get showOriginal(): boolean {
-    return this.hasOriginal && !this.useModern && !this.customMode && !this.device.config.isShared
+    return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
+      && !this.useModern && !this.customMode && !this.device.config.isShared
       && !this.snapshot.accessInvalidated && !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId;
   }
 
@@ -810,19 +828,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.cloudAccountReady = undefined;
 
     this.legacyRecord = undefined;
-    this.hasOriginal = this.useModern = this.editingOriginal = false;
+    this.hasOriginal = this.creatingOriginal = this.useModern = this.editingOriginal = false;
     if (!nextId) return;
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
         const next = session === this.host.sessionVersion ? record : undefined;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
-          && next.sourceId === this.legacyRecord.sourceId && this.hasOriginal
+          && next.sourceId === this.legacyRecord.sourceId && next.logicalDeviceId === this.legacyRecord.logicalDeviceId
+          && (this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
           && next.previewOnly === this.legacyRecord.previewOnly
           && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
           && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
         this.legacyRecord = next;
-        this.editingOriginal = false;
+        this.creatingOriginal = this.editingOriginal = false;
         this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
         this.requestRender();
       }));

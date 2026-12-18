@@ -29,6 +29,15 @@ button {
   border-radius: 12px;
 }
 button:disabled { opacity: .48; }
+button.generate-layout {
+  display: block;
+  width: 100%;
+  margin: 8px 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  font-weight: 600;
+  i { margin-inline-end: 4px; }
+}
 button.primary { color: var(--ion-color-primary-contrast, white); background: var(--accent); min-width: 72px; }
 button.delete { color: var(--ion-color-danger); }
 .hint, .muted { color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }

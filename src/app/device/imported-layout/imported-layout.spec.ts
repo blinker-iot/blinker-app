@@ -1,10 +1,17 @@
 import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DataService } from '../../core/services/data.service';
+import { NativeService } from '../../core/services/native.service';
+import { InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
+import { LayouterService } from '../layouter.service';
 import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
 import { originalDraftKey } from './original-draft';
+import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
+import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
 function fixture() {
   const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
@@ -35,6 +42,133 @@ const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueTy
 
 describe('original Blinker document editing and safe endpoint binding', () => {
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+
+  it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
+    const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
+    const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    const send = vi.fn(), generate = vi.fn();
+    await TestBed.configureTestingModule({
+      imports: [ImportedLayoutComponent],
+      providers: [
+        { provide: DataService, useValue: data },
+        { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: InterfaceGenerationService, useValue: { generate } },
+        { provide: LayouterService, useValue: { send } },
+        { provide: NativeService, useValue: { vibrate: vi.fn() } },
+      ],
+    }).compileComponents();
+    const view = TestBed.createComponent(ImportedLayoutComponent);
+    const page = view.componentInstance;
+    page.control.subscribe(send);
+    for (const [name, value] of Object.entries({
+      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true,
+      endpoints: [power, { ...power, id: 8, key: 'private' }], hiddenKeys: ['private'],
+    })) view.componentRef.setInput(name, value);
+    view.detectChanges();
+    view.nativeElement.querySelector('.generate-layout').click();
+    view.detectChanges();
+    const studio: OriginalAiStudioComponent = view.debugElement.query(By.directive(OriginalAiStudioComponent)).componentInstance;
+    expect(studio.endpoints).toEqual([power]);
+    expect(view.nativeElement.querySelector('.save-layout').disabled).toBe(true);
+    const before = studio.entries;
+    view.componentRef.setInput('endpoints', [{ ...power, value: true }, { ...power, id: 8, key: 'private' }]);
+    view.detectChanges();
+    expect(studio.entries).toBe(before);
+    expect(studio.values.get('power')).toBe(true);
+    expect(studio.values.has('private')).toBe(false);
+    studio.adopt();
+    expect(page.studio).toBeUndefined();
+    expect(page.editing).toBe(true);
+    expect(page.cells.map(c => c.widget.key)).toEqual(['power']);
+    const baseKey = originalDraftKey(record, data.auth)!;
+    expect(localStorage.getItem(baseKey + ':blank:lamp')).toBeNull();
+    expect(generate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    page.save();
+    expect(page.customized).toBe(true);
+    expect(localStorage.getItem(baseKey)).toBeNull();
+    expect(record.snapshot.layout).toEqual({ format: 'none' });
+    const reopened = TestBed.runInInjectionContext(() => new ImportedLayoutComponent());
+    Object.assign(reopened, { record, devicePage: true, allowBlank: true });
+    reopened.ngOnChanges({ record: {} as any });
+    expect(reopened.cells[0].widget).toMatchObject({ key: 'power', type: 'btn', mode: 1 });
+    expect(reopened.canGenerate).toBe(false);
+    reopened.record = { ...record, logicalDeviceId: 'replacement' };
+    reopened.ngOnChanges({ record: {} as any });
+    expect(reopened.cells).toEqual([]);
+    page.record = { ...record, snapshot: { displayName: 'broken', layout: { format: 'layouter', data: 'bad' } } };
+    page.ngOnChanges({ record: {} as any });
+    expect(page.original).toBeUndefined();
+    expect(page.canGenerate).toBe(false);
+  });
+
+  it('keeps manual edits on studio close, ignores late adoption and restores the saved layout on editor cancel', () => {
+    const { page, record, data, create } = fixture();
+    const raw = JSON.stringify(record);
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    page.cells[0].widget['t0'] = '手动修改';
+    page.openStudio();
+    const previous = page.studio!;
+    page.save();
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+    page.closeStudio(previous);
+    expect(page.cells[0].widget['t0']).toBe('手动修改');
+    page.openStudio();
+    page.applyGenerated(previous, entries);
+    expect(page.cells.length).toBe(3);
+    expect(page.studio).toBeDefined();
+    page.endpoints = [{ ...power, value: true }];
+    page.ngOnChanges({ endpoints: {} as any });
+    expect(page.studio?.endpoints[0].value).toBe(true);
+    page.applyGenerated(page.studio!, entries);
+    expect(page.cells.length).toBe(1);
+    page.cancel();
+    expect(page.cells.length).toBe(3);
+    expect(page.cells[0].widget['t0']).toBe('电源');
+    page.edit();
+    page.openStudio();
+    page.applyGenerated(page.studio!, entries);
+    page.save();
+    expect(create().cells.map(c => [c.index, c.widget.key])).toEqual([[-1, 'power']]);
+    expect(JSON.stringify(record)).toBe(raw);
+  });
+
+  it('retires requests on backgrounding, permission, account and device changes, including already adopted edits', () => {
+    const { page, data, record } = fixture();
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    for (const change of [{ generationActive: false }, { generationScope: 'lamp-v2' }, { hiddenKeys: ['power'] },
+      { endpoints: [{ ...power, writable: false }] }]) {
+      page.openStudio();
+      const request = page.studio!;
+      expect(request).toBeDefined();
+      Object.assign(page, change);
+      page.ngOnChanges({ [Object.keys(change)[0]]: {} as any });
+      expect(page.studio).toBeUndefined();
+      Object.assign(page, { generationActive: true, generationScope: 'lamp-v1', endpoints: [power], hiddenKeys: [] });
+      page.applyGenerated(request, entries);
+      expect(page.cells.length).toBe(3);
+    }
+    page.openStudio();
+    page.applyGenerated(page.studio!, entries);
+    page.editable = false;
+    page.ngOnChanges({ editable: {} as any });
+    expect(page.editing).toBe(false);
+    expect(page.cells.length).toBe(3);
+    page.editable = true;
+    page.edit();
+    page.openStudio();
+    const request = page.studio!;
+    data.sessionEpoch++;
+    page.applyGenerated(request, entries);
+    page.save();
+    expect(page.cells.length).toBe(3);
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+  });
 
   it('edits duplicate keys and missing fields without overwriting the source or retaining parameters', () => {
     const { page, record, create, data } = fixture();

@@ -205,6 +205,56 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
+    const context = previewContext();
+    const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    try {
+      page.legacyRecord = record;
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      page.creatingOriginal = true;
+      expect(page.showOriginal).toBe(true);
+      const scope = page.originalGenerationScope;
+      expect(scope).toContain(logicalDeviceId);
+      appActive.next(false);
+      expect(page.originalGenerationActive).toBe(false);
+      appActive.next(true);
+      page.legacyRecord = { ...record, logicalDeviceId: 'other' };
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+      page.legacyRecord = { ...record, previewOnly: true };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = { ...record, snapshot: { displayName: 'lamp', issues: [{ path: 'config.layout', code: 'bad' }] } };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = record;
+      page.device.config.isPreview = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isPreview = false;
+      page.device.config.disabled = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.disabled = false;
+      page.device.config.canEditConsole = false;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.canEditConsole = true;
+      page.device.config.isShared = true;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.isShared = false;
+      state.next({ ...snapshot(), manifestAccepted: false });
+      expect(page.originalGenerationScope).toBe('');
+      expect(page.canOpenBlankOriginal).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      state.next({ ...snapshot(), manifestFingerprint: 'ff'.repeat(32) });
+      expect(page.originalGenerationScope).not.toBe(scope);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      state.next({ ...snapshot(), accessInvalidated: true });
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('distinguishes a lost reply in diagnostics without exposing wire details on a control', async () => {
     const { page, port, state } = harness();
     await vi.waitFor(() => expect(page.canControl).toBe(true));

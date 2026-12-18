@@ -2,15 +2,17 @@ import { Component, EventEmitter, Input, OnChanges, Output, SimpleChanges, injec
 import { FormsModule } from '@angular/forms';
 import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
-import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
+import { hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { configList, styleList, widgetList } from '../layouter2/widgets/config';
 import { originalBackground, originalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import { entriesOf, originalDraftKey, restoreOriginalDraft, storeOriginalDraft, type DraftEntry } from './original-draft';
 import { OriginalTileComponent } from './original-tile';
+import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
 type Cell = DraftEntry & { grid: GridsterItemConfig };
+type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
 const positions = ({ x, y, cols, rows }: GridsterItemConfig) => ({ x, y, cols, rows });
 function cell(entry: DraftEntry): Cell {
   // Gridster options and callbacks must never come from imported data.
@@ -33,7 +35,7 @@ function options(edit: boolean): GridsterConfig {
 @Component({
   standalone: true,
   selector: 'app-imported-layout',
-  imports: [FormsModule, Gridster, GridsterItem, OriginalTileComponent],
+  imports: [FormsModule, Gridster, GridsterItem, OriginalTileComponent, OriginalAiStudioComponent],
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
@@ -47,6 +49,9 @@ export class ImportedLayoutComponent implements OnChanges {
   menuOpen = false;
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() generationScope = '';
+  @Input() generationActive = false;
+  @Input() allowBlank = false;
   @Input() controlScope = '';
   @Input() controlEnabled = false;
   @Input() editable = true;
@@ -81,19 +86,24 @@ export class ImportedLayoutComponent implements OnChanges {
   selected?: Cell;
   form?: OriginalWidget;
   status = '';
+  studio?: StudioSession;
+  private generatedScope?: string;
   private storageKey?: string;
   private epoch = -1;
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['record']) {
+    if (changes['record'] || changes['allowBlank']) {
       this.menuOpen = this.infoOpen = false;
       this.status = '';
       this.customized = false;
       this.epoch = this.data.sessionEpoch;
-      this.storageKey = originalDraftKey(this.record, this.data.auth);
+      this.storageKey = this.draftKey();
       this.original = readOriginalDocument(this.record.snapshot.layout);
+      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId && !hasLegacyLayout(this.record)) {
+        this.original = { dashboard: [], config: {} };
+      }
       this.skin = originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
@@ -108,10 +118,18 @@ export class ImportedLayoutComponent implements OnChanges {
       }
       this.resetBoard(false);
     }
-    if (this.editing && !this.editable) this.cancel();
+    if (this.editing && (!this.editable || this.record.previewOnly)) this.cancel();
+    if (this.generatedScope && this.generatedScope !== this.currentScope()) {
+      this.cancel();
+    } else if (this.studio && (!this.generationActive || this.studio.scopeKey !== this.currentScope())) {
+      this.studio = undefined;
+    } else if (this.studio && changes['endpoints']) {
+      this.studio.endpoints = this.visibleEndpoints();
+    }
   }
 
   private resetBoard(editing: boolean): void {
+    this.studio = this.generatedScope = undefined;
     this.selected = this.form = undefined;
     this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
     this.gridOptions = options(editing);
@@ -132,14 +150,73 @@ export class ImportedLayoutComponent implements OnChanges {
     this.editingChange.emit(false);
   }
 
+  private draftKey(): string | undefined {
+    const key = originalDraftKey(this.record, this.data.auth);
+    // A missing original has no dashboard identity. Keep this board separate
+    // from a previous import and from future associations of the source.
+    return key && this.allowBlank && this.record.logicalDeviceId
+      ? key + ':blank:' + this.record.logicalDeviceId : key;
+  }
+
   private sameOwner(): boolean {
     return this.epoch === this.data.sessionEpoch && !!this.data.auth?.accessToken &&
-      !!this.storageKey && this.storageKey === originalDraftKey(this.record, this.data.auth);
+      !!this.storageKey && this.storageKey === this.draftKey();
+  }
+
+  get canGenerate(): boolean {
+    return this.generationActive && this.hasGenerationAccess() && !this.form
+      && this.endpoints.some(field => !this.hiddenKeys.includes(field.key));
+  }
+
+  private hasGenerationAccess(): boolean {
+    return !!this.original && this.devicePage && !!this.generationScope && this.editable && this.sameOwner()
+      && !!this.record.logicalDeviceId && !this.record.previewOnly && !this.record.snapshot.disabled;
+  }
+
+  private currentScope(): string {
+    return this.hasGenerationAccess() ? JSON.stringify([this.record.logicalDeviceId, this.generationScope,
+      this.epoch, this.visibleEndpoints().map(e => [e.id, e.key, e.role, e.valueType, e.manifestKind, e.manifestType,
+        e.readable, e.writable, e.minimum, e.maximum, e.step, e.maxLength, e.unit, e.choices])]) : '';
+  }
+
+  private visibleEndpoints(): DeviceUiEndpoint[] {
+    return this.endpoints.filter(field => !this.hiddenKeys.includes(field.key));
+  }
+
+  openStudio(): void {
+    if (!this.canGenerate || this.studio) return;
+    if (!this.editing && !this.cells.length) this.edit();
+    if (!this.editing) return;
+    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints() };
+    this.status = '';
+  }
+
+  closeStudio(request: StudioSession): void {
+    if (this.studio === request) this.studio = undefined;
+  }
+
+  applyGenerated(request: StudioSession, entries: DraftEntry[]): void {
+    if (!request || this.studio !== request) return;
+    this.closeStudio(request);
+    if (!this.editing || !this.canGenerate || request.scopeKey !== this.currentScope()) return;
+    const keys = new Set<string>();
+    if (!entries.length || entries.some(({ index, widget }) => {
+      if (index !== -1 || keys.has(widget.key) || !this.field(widget)) return true;
+      keys.add(widget.key);
+      return false;
+    })) {
+      this.status = '生成的组件与当前设备不匹配，请重新生成。';
+      return;
+    }
+    this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
+    this.generatedScope = request.scopeKey;
+    this.status = '已应用到草稿，确认后请点保存。';
   }
 
   save(): void {
-    if (!this.original || !this.editable || !this.editing || this.form) return;
+    if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.record.previewOnly) return;
     if (!this.sameOwner()) { this.status = '账号尚未就绪，请重新打开旧界面。'; return; }
+    if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
       storeOriginalDraft(this.storageKey!, this.original, entries);
@@ -154,7 +231,8 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   restore(): void {
-    if (!this.editable || !this.editing || !this.original) return;
+    if (!this.editable || !this.editing || !this.original || this.studio) return;
+    this.generatedScope = undefined;
     this.cells = entriesOf(this.original).map(cell);
     this.form = this.selected = undefined;
     this.status = '已载入原布局，保存后生效。';

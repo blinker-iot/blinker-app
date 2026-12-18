@@ -63,6 +63,10 @@
           <ion-button size="small" fill="clear" [disabled]="editingOriginal" (click)="useModern = !useModern">
             {{ useModern ? '查看旧界面' : '切换新版界面' }}
           </ion-button>
+        } @else if (canOpenBlankOriginal) {
+          <ion-button size="small" fill="clear" (click)="creatingOriginal = true; useModern = false; editingOriginal = false">
+            打开旧界面编辑器
+          </ion-button>
         } @else {
           <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
         }
@@ -91,6 +95,7 @@
       </section>
     } @else if (showOriginal && legacyRecord) {
       <app-imported-layout [record]="legacyRecord" [devicePage]="true" [connected]="connectionReady && !legacyRecord.previewOnly"
+        [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [endpoints]="legacyRecord.previewOnly ? [] : snapshot.endpoints"
         [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
         [controlEnabled]="!legacyRecord.previewOnly && canControl"

@@ -95,11 +95,36 @@ describe('QA5 AI component generation original template ownership', () => {
     const complete = async (call: typeof calls[number], summary = 'good') => {
       call.resolve(result(summary)); await Promise.resolve(); await Promise.resolve(); fixture.detectChanges();
     };
-    return { fixture, page: fixture.componentInstance, data, appActive, calls, writes, generate, click, result, complete,
+    return { fixture, page: fixture.componentInstance, data, appActive, state, calls, writes, generate, click, result, complete,
       consoles, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
 
   const credits = API.BASE_URL + '/api/v1/credits/me';
+  it('builds the original preview from visible V2 capabilities without an old panel or a V2 apply path', async () => {
+    const t = await mount();
+    const dom = t.fixture.nativeElement as HTMLElement;
+    const toggle = dom.querySelectorAll<HTMLButtonElement>('.component-format button');
+    expect(toggle.length).toBe(2);
+    t.data.device.dict['device-a'].config.hiddenEndpointKeys = ['hidden'];
+    t.state.next({ ...snapshot, endpoints: [...snapshot.endpoints, { ...snapshot.endpoints[0], id: 2, key: 'hidden' }] });
+    toggle[1].click();
+    t.fixture.detectChanges();
+    expect(t.page.originalStudio?.entries.map(e => e.widget.key)).toEqual(['power']);
+    expect(dom.querySelector('.apply-bar')).toBeNull();
+    expect(dom.querySelector('app-original-tile')).toBeTruthy();
+    expect(t.page.canApply).toBe(false);
+    await t.page.generate();
+    await t.page.apply();
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+    t.state.next({ ...snapshot, accessInvalidated: true });
+    t.fixture.detectChanges();
+    expect(dom.querySelector('app-original-tile')).toBeNull();
+    toggle[0].click();
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.apply-bar')).toBeTruthy();
+  });
+
   const snapshotOf = (available: unknown) => ({ status: 200,
     data: { available_micros: available, balance_micros: 8_000_000, reserved_micros: 1_000_000 } });
 

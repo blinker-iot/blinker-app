@@ -1,0 +1,72 @@
+:host {
+  display: block;
+  color: var(--blinker-text-primary);
+  --studio-ink: var(--blinker-text-primary);
+  --studio-muted: var(--blinker-text-secondary);
+  --studio-accent: var(--ion-color-primary);
+  --edge: var(--blinker-border, #8883);
+}
+section { padding: 0 0 18px; }
+.heading, .actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.heading { min-height: 44px; }
+strong, label { font-size: 15px; font-weight: 600; }
+p { margin: 4px 0 10px; font-size: 13px; line-height: 1.55; color: var(--studio-muted); }
+.canvas {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  grid-auto-rows: 38px;
+  grid-auto-rows: clamp(32px, 10vw, 60px);
+  gap: 5px;
+  margin: 16px 0;
+}
+app-original-tile {
+  position: relative;
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--blinker-surface);
+  box-shadow: 0 2px 8px #0000000d;
+}
+app-original-tile.plain { background: transparent; box-shadow: none; }
+.prompt { padding: 14px; border: 1px solid var(--edge); border-radius: 16px; background: var(--blinker-surface); }
+textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 10px;
+  margin-top: 10px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--blinker-bg);
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+}
+button {
+  padding: 0 8px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 11px;
+  color: var(--studio-accent);
+  font: inherit;
+  font-size: 14px;
+  background: transparent;
+}
+button:disabled { opacity: .5; }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--studio-accent); }
+.ai, .primary { background: var(--studio-accent); color: var(--ion-color-primary-contrast); font-weight: 600; }
+.ai { width: 100%; margin: 4px 0; }
+.prompt p { margin-bottom: 0; font-size: 12px; text-align: center; }
+.actions { margin-top: 12px; }
+.actions button { flex: 1 1 auto; }
+.copy { border: 1px solid var(--edge); background: var(--blinker-surface); }
+.notice { margin-top: 10px; color: var(--studio-ink); }
