@@ -397,6 +397,56 @@ describe('MessagePage', () => {
     expect(page.detailError).toContain('已不可操作');
   });
 
+  it('keeps the invitation retryable when the router cancels without throwing', async () => {
+    const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) }, unread: false });
+    createFixture(() => { page.detailItem = item; });
+    service.getMessage.mockResolvedValue(item);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await page.openInvitation();
+    expect(page.detailError).toContain('未能打开');
+    expect(page.openingInvitation).toBe(false);
+    await page.openMessage(item);
+    await page.openInvitation();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    expect(TestBed.inject(DeviceV2ShareInvitationService).accept).not.toHaveBeenCalled();
+  });
+
+  it('does not substitute a different invitation when rechecking a message', async () => {
+    const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    createFixture(() => { page.detailItem = item; });
+    service.getMessage.mockResolvedValue(message({ ...item, action: {
+      type: 'share_invitation', invitationId: 'B'.repeat(22),
+    } }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    await page.openInvitation();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(page.detailError).toContain('已不可操作');
+  });
+
+  it('can check a second invite while the closed detail has an outstanding request', async () => {
+    const first = message({ id: 'old', action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    const second = message({ id: 'new', action: { type: 'share_invitation', invitationId: 'B'.repeat(22) } });
+    createFixture(() => { page.detailItem = first; });
+    let finishFirst!: (item: MessageItem) => void;
+    let finishSecond!: (item: MessageItem) => void;
+    service.getMessage.mockReturnValueOnce(new Promise(done => { finishFirst = done; }))
+      .mockReturnValueOnce(new Promise(done => { finishSecond = done; }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    const old = page.openInvitation();
+    page.closeDetail();
+    page.detailItem = second;
+    const current = page.openInvitation();
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    finishFirst(first);
+    await old;
+    expect(page.openingInvitation).toBe(true);
+    finishSecond(second);
+    await current;
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores duplicate clicks and a late action response after account change', async () => {
     const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
     createFixture(() => { page.detailItem = item; });

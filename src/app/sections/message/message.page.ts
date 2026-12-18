@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, Injector, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injector, OnDestroy, OnInit, signal } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -59,7 +59,11 @@ export class MessagePage implements OnInit, OnDestroy {
   private visible = true;
   private refreshOnEnter = false;
   private restoreFailed = false;
-  openingInvitation = false;
+  private readonly inviteRequest = signal<{ request: number; epoch: number } | null>(null);
+  get openingInvitation(): boolean {
+    const active = this.inviteRequest();
+    return !!active && this.currentRequest(active.request, active.epoch);
+  }
   readonly androidAlerts = Capacitor.getPlatform() === 'android';
   openingSettings = false;
   notificationSettingsFailed = false;
@@ -87,7 +91,9 @@ export class MessagePage implements OnInit, OnDestroy {
     this.detailEpoch = this.messageService.sessionEpoch;
   }
   detailLoading = false;
-  detailError = '';
+  private readonly detailIssue = signal('');
+  get detailError(): string { return this.detailIssue(); }
+  set detailError(value: string) { this.detailIssue.set(value); }
   actionError = '';
   markingAllRead = false;
   deletingMessageId: string | null = null;
@@ -366,22 +372,29 @@ export class MessagePage implements OnInit, OnDestroy {
 
   async openInvitation(): Promise<void> {
     const item = this.detailItem;
-    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || this.destroyed) return;
+    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || this.destroyed) return;
     const request = this.detailRequestId, epoch = this.messageService.sessionEpoch;
-    this.openingInvitation = true;
+    const active = { request, epoch };
+    this.inviteRequest.set(active);
     try {
       // Re-read authenticated detail: the invite may have been revoked since it
       // appeared. The shared confirmation flow performs its own preview next.
       const current = await this.messageService.getMessage(item.id);
       if (!this.currentRequest(request, epoch)) return;
-      if (!current?.action || !this.invitationFlow.stageDirected(current.action.invitationId)) {
+      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
+          !this.invitationFlow.stageDirected(item.action.invitationId)) {
         this.detailError = '该邀请已不可操作，请到“分享给我的”查看当前状态';
         return;
       }
-      await this.router.navigateByUrl('/share-invitation');
+      const opened = await this.router.navigateByUrl('/share-invitation');
+      if (!opened && this.currentRequest(request, epoch)) {
+        this.detailError = '未能打开设备分享邀请，请重试';
+      }
     } catch {
       if (this.currentRequest(request, epoch)) this.detailError = '邀请加载失败，请重试';
-    } finally { this.openingInvitation = false; }
+    } finally {
+      if (this.inviteRequest() === active) this.inviteRequest.set(null);
+    }
   }
 
   private currentRequest(request: number, epoch: number): boolean {

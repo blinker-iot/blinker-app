@@ -227,10 +227,16 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelectorAll('.invitation-actions ion-button')).toHaveLength(0);
   });
 
-  it('keeps accepted state and sync feedback when opening fails, retrying only the original directory-read path', async () => {
-    const f = await render('invitation'); f.users.getAllInfo.mockResolvedValue(false);
+  it('keeps accepted state and shows a retry without another tap after a delayed inventory failure', async () => {
+    const f = await render('invitation');
+    let finish!: (loaded: boolean) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
     f.invitation.state.set({ phase: 'accepted', result: { logicalDeviceId: ID, share: { state: 'active' }, realtimeRefreshPending: true } });
-    await f.page.openDevice(); await f.fixture.whenStable();
+    const opening = f.page.openDevice();
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('ion-button')?.textContent).toBe('正在进入…');
+    finish(false);
+    await opening; await f.fixture.whenStable();
     expect(f.element.querySelector('.status-panel h1')?.textContent).toBe('已接受分享');
     expect(f.element.querySelector('.sync-notice')?.textContent).toBe('设备权限同步中');
     expect(f.element.querySelector('.open-error')?.textContent).toContain('分享已领取');
