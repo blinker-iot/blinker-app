@@ -490,7 +490,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get canProvision(): boolean {
     return !this.verifySwitch && !this.unknownWiFi && !this.readOnlySoftAp && this.canOperate && this.sessionReady
       && !this.operationBusy && !this.isScanning
-      && !!this.ssid.trim()
+      && !!this.ssid && !this.targetSsidError && !this.targetPasswordError
       && (!this.usesRekeyPilot || (this.rekeyPilotReady && this.selectedDevice?.transport === 'ble'))
       && !!this.blinkerDeviceName.trim();
   }
@@ -991,16 +991,35 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       : '配网码须为 1～64 字节且不含空字符；未配置的设备可留空。'; }
   }
 
+  // Check the exact target pair before allocation or bootstrap. The native
+  // request is bounded in UTF-8 bytes and accepts significant edge spaces.
+  get targetSsidError(): string {
+    return this.ssid ? this.wifiNameError(this.ssid, 'Wi-Fi 名称') : '';
+  }
+
+  get targetPasswordError(): string {
+    return this.wifiPasswordError(this.password, 'Wi-Fi 密码');
+  }
+
+  private wifiNameError(name: string, label: string): string {
+    if (!name.trim() || !Array.from(name).some(c => c.charCodeAt(0) > 0x20)) return `请输入${label}。`;
+    if (name.includes('\0')) return `${label}含有无效字符，请重新输入。`;
+    return name.length > 32 || new TextEncoder().encode(name).length > 32
+      ? `${label}最多 32 字节，一个汉字通常占 3 字节。` : '';
+  }
+
+  private wifiPasswordError(password: string | undefined, label: string): string {
+    if (!password) return '';
+    if (password.includes('\0')) return `${label}含有无效字符，请重新输入。`;
+    return password.length > 64 || new TextEncoder().encode(password).length > 64
+      ? `${label}最多 64 字节，请核对密码。` : '';
+  }
+
   // Match the Android worker's createDevice arguments before asking for
   // permissions or suspending Cloud. A rejected create has no owner to retire.
   private validHotspotInputs(name: string, password?: string): boolean {
-    const encoder = new TextEncoder();
-    this.softApNameError = !name.trim() || !Array.from(name).some(c => c.charCodeAt(0) > 0x20)
-      ? '请输入 ESP32 临时热点名称。'
-      : name.includes('\0') ? '热点名称含有无效字符，请重新输入。'
-      : encoder.encode(name).length > 32 ? '热点名称最多 32 字节，一个汉字通常占 3 字节。' : '';
-    this.softApPasswordError = password?.includes('\0') ? '热点密码含有无效字符，请重新输入。'
-      : password && encoder.encode(password).length > 64 ? '热点密码最多 64 字节，请核对密码。' : '';
+    this.softApNameError = this.wifiNameError(name, 'ESP32 临时热点名称');
+    this.softApPasswordError = this.wifiPasswordError(password, '热点密码');
     if (!this.softApNameError && !this.softApPasswordError) return true;
     document.getElementById(this.softApNameError ? 'device-name' : 'softap-password')?.focus();
     return false;

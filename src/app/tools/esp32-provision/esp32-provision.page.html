@@ -330,23 +330,31 @@
         @if (readOnlySoftAp) {
           <p class="readonly-note" role="note">仅查看扫描结果；不选择网络、不发送配置。</p>
         } @else {
+        @let ssidError = targetSsidError;
+        @let passwordError = targetPasswordError;
         <div class="field-group">
           <label for="wifi-ssid">Wi-Fi 名称</label>
           <div class="input-shell">
             <i class="fa-light fa-signal-stream" aria-hidden="true"></i>
-            <input id="wifi-ssid" type="text" autocomplete="off" placeholder="选择网络或手动输入 SSID" [(ngModel)]="ssid" [disabled]="!canOperate || operationBusy" />
+            <input id="wifi-ssid" type="text" autocomplete="off" placeholder="选择网络或手动输入 SSID" [(ngModel)]="ssid"
+              [attr.aria-invalid]="ssidError ? 'true' : null" [attr.aria-describedby]="ssidError ? 'wifi-ssid-error' : null"
+              [disabled]="!canOperate || operationBusy" />
           </div>
+          @if (ssidError) { <p id="wifi-ssid-error" class="field-error" role="alert">{{ ssidError }}</p> }
         </div>
 
         <div class="field-group">
           <label for="wifi-password">Wi-Fi 密码</label>
           <div class="input-shell">
             <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
-            <input id="wifi-password" [type]="passwordVisible ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空" [(ngModel)]="password" [disabled]="!canOperate || operationBusy" />
+            <input id="wifi-password" [type]="passwordVisible ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空" [(ngModel)]="password"
+              [attr.aria-invalid]="passwordError ? 'true' : null" [attr.aria-describedby]="passwordError ? 'wifi-password-error' : null"
+              [disabled]="!canOperate || operationBusy" />
             <button type="button" class="inline-action" aria-label="显示或隐藏密码" [disabled]="!canOperate || operationBusy" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible">
               <i [class]="passwordVisible ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'" aria-hidden="true"></i>
             </button>
           </div>
+          @if (passwordError) { <p id="wifi-password-error" class="field-error" role="alert">{{ passwordError }}</p> }
         </div>
 
         <button type="button" class="remember-row" [disabled]="!canOperate || operationBusy" [class.selected]="rememberNetwork" [attr.aria-pressed]="rememberNetwork" (click)="toggleRemember()">

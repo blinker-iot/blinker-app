@@ -82,6 +82,26 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
+  it('keeps invalid SoftAP targets out of identity work, saved Wi-Fi and native dispatch', async () => {
+    const { page } = setup();
+    page.selectedDevice = { ...page.selectedDevice!, transport: 'softap' };
+    page.rememberNetwork = true;
+    const identity = vi.spyOn(page as any, 'installBlinkerIdentity');
+    for (const [ssid, password] of [
+      ['ssid\0', ''], ['\x01 ', ''], ['fixture', 'invalid\0'], ['名'.repeat(11), ''], ['fixture', '文'.repeat(22)],
+    ]) {
+      page.ssid = ssid; page.password = password;
+      expect(page.canProvision).toBe(false);
+      await page.provision();
+    }
+    expect(identity).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    expect(page.wifiReceiptUnknown).toBe(false);
+    page.ssid = 'open-network'; page.password = '';
+    expect(page.canProvision).toBe(true);
+  });
+
   it('passes a selected SSID with significant edge spaces and the exact password to the original native port', async () => {
     const { page, user } = setup();
     const ssid = '  fixture SSID  ', password = '  fixture password  ';

@@ -499,6 +499,34 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled(); noGenericWrites();
   });
 
+  it('rejects an oversized target SSID before creating a device identity and lets the user correct it in place', async () => {
+    const f = await setup(); await f.connect();
+    f.page.ssid = '路'.repeat(11);
+    const first = tracked(f.page.provision()); await turn();
+    // Follow the normal user prompts if an invalid submission leaked into a handoff.
+    if (f.state() === 'await-cloud') {
+      f.page.continueHandoff();
+      await vi.waitFor(() => expect(f.state()).toBe('await-local'));
+      f.page.continueHandoff();
+    }
+    await first;
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    expect(f.page.canProvision).toBe(false);
+    expect(f.page.phase).toBe('ready');
+    expect(f.page.sessionReady).toBe(true);
+
+    const ssid = ' ' + '路'.repeat(10) + ' ', password = '密'.repeat(21) + ' ';
+    f.page.ssid = ssid; f.page.password = password;
+    expect(f.page.canProvision).toBe(true);
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith({ ssid, password });
+  });
+
   it('waits for confirmed SoftAP close and WebView return before the first Cloud request', async () => {
     const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
     const f = await setup(); await f.connect();

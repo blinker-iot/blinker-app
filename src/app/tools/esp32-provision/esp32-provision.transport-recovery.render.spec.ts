@@ -134,6 +134,39 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
       }
     });
 
+  it.each([
+    ['wifi-ssid', '网'.repeat(11), '32'],
+    ['wifi-password', '密'.repeat(22), '64'],
+  ])('explains the target %s byte limit and enables submission only after correction', async (field, value, limit) => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, {
+      phase: 'ready', ssid: 'fixture-target', password: '',
+      selectedDevice: { name: 'fixture-device', security: 1, connected: true, transport: 'softap' },
+    });
+    await f.settle();
+    const input = f.element.querySelector<HTMLInputElement>('#' + field)!;
+    const send = f.element.querySelector<HTMLButtonElement>('.provision-button')!;
+    expect(send.disabled).toBe(false);
+    input.value = value;
+    input.dispatchEvent(new Event('input')); await f.settle();
+    expect(send.disabled).toBe(true);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    const describedBy = input.getAttribute('aria-describedby');
+    expect(describedBy).toBe(field + '-error');
+    const explanation = f.element.querySelector('#' + describedBy)!.textContent;
+    expect(explanation).toContain(limit + ' 字节');
+    expect(explanation).not.toContain(value);
+    input.value = 'fixture-corrected';
+    input.dispatchEvent(new Event('input')); await f.settle();
+    expect(input.getAttribute('aria-invalid')).toBeNull();
+    expect(f.element.querySelector('#' + describedBy)).toBeNull();
+    expect(send.disabled).toBe(false);
+    expect(bridge.provision).not.toHaveBeenCalled();
+    expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+  });
+
   it('keeps an explicit way back to BLE after switching to the local-only hotspot form on resume', async () => {
     const f = await render();
     (await f.read()).flush({ status: 200, data: context }, { headers });
