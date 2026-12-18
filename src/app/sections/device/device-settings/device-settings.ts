@@ -52,6 +52,7 @@ import { CapabilityDisplayMetadata, DeviceDisplayMetadata, displayText } from 's
 import { API } from 'src/app/configs/api.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext } from 'src/app/core/device-v2/account-scope';
 import { CapacitorWiFiProvAllocationStore } from 'src/app/core/device-v2/provisioning/wifiprov-allocation-store';
+import { canOfferOriginalAdmin } from 'src/app/core/device-v2/provisioning/wifiprov-original-admin';
 import { CapacitorBleControllerCredentialStore } from 'src/app/core/device-v2/ble-direct/credential-store';
 import { invalidateKnownCredentialRoot } from 'src/app/core/device-v2/ble-direct/credential-root-lifecycle';
 import { WiFiProvRetirement } from 'src/app/core/device-v2/provisioning/wifiprov-retirement';
@@ -139,6 +140,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   keyError = '';
   supportsWifiProvisioning = false;
   provisioningSwitch?: ProvisioningSwitch;
+  private openingOriginalAdmin = false;
   private settingsActive = true;
   private viewGeneration = 0;
   private unbinding = false;
@@ -187,7 +189,19 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
   }
 
   get keyBusy(): boolean {
-    return this.keyOperation !== '' || !!this.provisioningSwitch?.busy;
+    return this.openingOriginalAdmin || this.keyOperation !== '' || !!this.provisioningSwitch?.busy;
+  }
+
+  get offerOriginalAdmin(): boolean {
+    return this.settingsActive && this.visibility?.active.value === true && this.canEditDisplay
+      && this.supportsWifiProvisioning && this.hasDeviceKeyContext && this.device.state === 'active'
+      && this.device.cloudEnabled === true && this.provisioningSwitch?.current !== false
+      && canOfferOriginalAdmin(this.dataService, this.logicalDeviceId);
+  }
+
+  get originalAdminBlocked(): boolean {
+    const mode = this.provisioningSwitch;
+    return this.keyBusy || this.unbinding || !!this.confirmDialog || !!mode?.selection || !!mode?.pending || !!mode?.ready;
   }
 
   get hasDeviceKeyContext(): boolean {
@@ -645,7 +659,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     };
     if (current()) {
       this.provisioningSwitch = new ProvisioningSwitch(this.ble, context.logicalDeviceId, current,
-        () => this.keyOperation !== '' || !!this.confirmDialog, () => this.cd.markForCheck());
+        () => this.openingOriginalAdmin || this.keyOperation !== '' || !!this.confirmDialog, () => this.cd.markForCheck());
     }
   }
 
@@ -915,6 +929,19 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
           ...(preferredTransport ? { preferredTransport } : {}),
         },
       }));
+  }
+
+  async startOriginalAdmin(): Promise<void> {
+    if (!this.offerOriginalAdmin || this.originalAdminBlocked) return;
+    this.openingOriginalAdmin = true;
+    try {
+      await this.navCtrl.navigateForward('/tools/esp32-provision', {
+        queryParams: { mode: 'original-admin', logicalDeviceId: this.logicalDeviceId },
+      });
+    } finally {
+      this.openingOriginalAdmin = false;
+      if (!this.destroyed) this.cd.markForCheck();
+    }
   }
 
   async startReconfigure(): Promise<void> {

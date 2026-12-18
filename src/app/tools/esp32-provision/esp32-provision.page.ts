@@ -66,6 +66,7 @@ import { invalidateKnownCredentialRoot } from 'src/app/core/device-v2/ble-direct
 import { supportsFirstInstall, WiFiProvFirstInstallPort }
   from 'src/app/core/device-v2/provisioning/wifiprov-first-install';
 import { readWiFiProvPoP } from 'src/app/core/device-v2/provisioning/wifiprov-pop';
+import { canOfferOriginalAdmin, installOriginalAdmin } from 'src/app/core/device-v2/provisioning/wifiprov-original-admin';
 import { explicitWiFiRejectionReason, WiFiProvWiFiFailureReason }
   from 'src/app/core/device-v2/provisioning/wifiprov-wifi-failure';
 import { supportsWifiReconfigure, WiFiProvWifiReconfigurePort }
@@ -329,6 +330,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private accountContext?: ProvisionAccountContext;
   private reconfigureContext?: DeviceKeyContext;
   private readonly reconfigureTarget: string | null;
+  readonly originalAdmin: boolean;
   verifySwitch: boolean;
   private verifiedSwitchSession?: { selected: ProvisioningDevice; generation: number };
   switchCheckMessage = '';
@@ -417,9 +419,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     private alertController: AlertController,
     private visibility: AppVisibilityService,
   ) {
-    this.reconfigureTarget = this.route.snapshot.queryParamMap.get('mode') === 'reconfigure'
+    const mode = this.route.snapshot.queryParamMap.get('mode');
+    this.originalAdmin = mode === 'original-admin';
+    this.reconfigureTarget = this.originalAdmin || mode === 'reconfigure'
       ? this.route.snapshot.queryParamMap.get('logicalDeviceId') ?? '' : null;
-    this.verifySwitch = !!this.reconfigureTarget && this.route.snapshot.queryParamMap.get('verifySwitch') === '1';
+    this.verifySwitch = !this.originalAdmin && !!this.reconfigureTarget && this.route.snapshot.queryParamMap.get('verifySwitch') === '1';
     this.controllerCredentials = new CapacitorBleControllerCredentialStore(
       () => captureDeviceV2AccountContext(this.dataService, API.BASE_URL),
     );
@@ -459,6 +463,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       && this.current(this.generation) && !this.pluginRelease && !this.closeFailed
       && this.softApStages?.state !== 'failed' && this.softApStages?.state !== 'cancelled'
       && (!this.usesRekeyPilot || this.rekeyPilotReady)
+      && (!this.originalAdmin || this.transport === 'ble' && canOfferOriginalAdmin(this.dataService, this.reconfigureTarget!))
       && (this.reconfigureTarget === null || this.reconfigureReady);
   }
 
@@ -496,7 +501,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get usesRekeyPilot(): boolean {
-    return this.reconfigureTarget !== null && environment.wifiProvRekeyPilotOperation !== undefined;
+    return !this.originalAdmin && this.reconfigureTarget !== null && environment.wifiProvRekeyPilotOperation !== undefined;
   }
 
   get rekeyPilotReady(): boolean {
@@ -508,7 +513,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       && Capacitor.getPlatform() === 'android' && getServiceRegion() === 'Development';
   }
 
-  get requiresBlePoP(): boolean { return this.usesRekeyPilot || (this.sealedFirstInstallReady && this.transport === 'ble'); }
+  get requiresBlePoP(): boolean { return this.originalAdmin || this.usesRekeyPilot || (this.sealedFirstInstallReady && this.transport === 'ble'); }
 
   get firstInstallSoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && this.firstInstallRequested; }
   get wifiReconfigureSoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && this.wifiReconfigureRequested; }
@@ -561,7 +566,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get readOnlySoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && !this.manualWritableSoftAp; }
   get canUseFirstInstall(): boolean { return !this.reconfiguring && supportsFirstInstall(this.capabilities); }
   get canUseWifiReconfigure(): boolean {
-    return !this.verifySwitch && !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
+    return !this.originalAdmin && !this.verifySwitch && !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
   }
   get canBeginWifiReconfigure(): boolean {
     return !this.nativeRestartRequired && this.canUseWifiReconfigure && this.current(this.generation) && !this.completion && !this.unknownWiFi
@@ -720,7 +725,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   setTransport(transport: WiFiProvTransport): void {
-    if (this.usesRekeyPilot && transport !== 'ble') return;
+    if ((this.originalAdmin || this.usesRekeyPilot) && transport !== 'ble') return;
     const localOnly = !this.canOperate;
     if ((localOnly && !(transport === 'softap' && this.canBeginWifiReconfigure))
       || this.isScanning || this.operationBusy || this.sessionReady) return;
@@ -948,7 +953,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   async selectBleDevice(device: BleDevice): Promise<void> {
     if (!this.canOperate || this.operationBusy || this.sessionReady) return;
     if (this.usesRekeyPilot && !this.rekeyPilotReady) return;
-    this.validateProvisioningPoP(this.usesRekeyPilot);
+    this.validateProvisioningPoP(this.requiresBlePoP);
     if (this.provisioningPoPError) { document.getElementById('provisioning-pop')?.focus(); return; }
     const pop = readWiFiProvPoP(this.provisioningPoP, this.requiresBlePoP);
     this.provisioningPoPVisible = false;
@@ -960,7 +965,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (!await this.stopBleScan() || !this.current(generation) || this.phase !== 'selecting') return;
       this.selectionStarting = this.localDiagnosticStep('select', () => WiFiProv.selectDevice({
         id: device.id,
-        security: this.usesRekeyPilot ? 1 : this.security,
+        security: this.originalAdmin || this.usesRekeyPilot ? 1 : this.security,
         ...(pop === undefined ? {} : { pop }),
       }));
       const selected = await this.selectionStarting;
@@ -1027,7 +1032,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   async connectSoftAp(mode: SoftApConnectionMode = 'sdk-managed', purpose?: SoftApPurpose): Promise<void> {
     if (this.verifySwitch && (mode !== 'sdk-managed' || purpose)) return;
-    if (this.usesRekeyPilot) return;
+    if (this.originalAdmin || this.usesRekeyPilot) return;
     const wifiReconfigure = purpose === 'blinker-wifi-reconfigure';
     if ((!this.canOperate && !(wifiReconfigure && this.canBeginWifiReconfigure))
       || this.operationBusy || this.isScanning || this.sessionReady) return;
@@ -2109,6 +2114,27 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         throw Error('WIFIPROV_SEALED_INSTALLATION_PENDING');
       }
     }
+    if (this.originalAdmin) {
+      const selected = this.selectedDevice, account = this.currentAccount(), expected = this.reconfigureContext;
+      if (!expected) throw Error('ORIGINAL_ADMIN_MISMATCH');
+      const current = () => {
+        this.checkAccount(account);
+        if (this.reconfigureContext !== expected || this.reconfigureTarget !== expected.logicalDeviceId
+          || !this.canOperate || !selected?.connected || selected !== this.selectedDevice
+          || selected.transport !== 'ble' || selected.security !== 1 || this.softApNetworkUnconfirmed) {
+          throw Error('ORIGINAL_ADMIN_MISMATCH');
+        }
+      };
+      current();
+      readWiFiProvPoP(this.provisioningPoP, true);
+      this.statusMessage = '正在核对原设备和蓝牙管理权限…';
+      await installOriginalAdmin(expected, info, { service: this.deviceManagement, store: this.controllerCredentials,
+        allocations: this.allocationStore, transport: this.provisioningTransport, current,
+        network: () => this.assertProvisioningCloudNetwork() });
+      current();
+      this.rememberIdentity({ ...expected, accessEpoch: 1 }, info);
+      return;
+    }
     if (this.sealedFirstInstallReady && transport === 'ble' && !this.allocation) {
       await this.installSealedIdentity(info, management);
       return;
@@ -2767,6 +2793,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       const account = this.currentAccount();
       await this.assertProvisioningCloudNetwork(controller.signal);
       this.checkAccount(account);
+      if (this.originalAdmin && !canOfferOriginalAdmin(this.dataService, this.reconfigureTarget)) {
+        throw new ProvisioningNotice('请从当前账号已开通试点的原设备卡进入。');
+      }
       if (controller.signal.aborted) throw new ProvisioningNotice('配网读取已取消');
       const context = await this.deviceManagement.readDeviceContextV2(this.reconfigureTarget, controller.signal)
         .catch((error: unknown) => {
@@ -2785,7 +2814,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       }
       // A navigation hint can only preselect the initial tab after the original
       // device is verified. It never authorizes a connection, scan or write.
-      if (!this.reconfigureContext && !this.usesRekeyPilot && context.logicalDeviceId === this.reconfigureTarget) {
+      if (this.originalAdmin) {
+        if (context.logicalDeviceId !== this.reconfigureTarget || !canOfferOriginalAdmin(this.dataService, context.logicalDeviceId)) {
+          throw new ProvisioningNotice('原设备已变化，请返回设备设置核对。');
+        }
+        this.transport = 'ble';
+      } else if (!this.reconfigureContext && !this.usesRekeyPilot && context.logicalDeviceId === this.reconfigureTarget) {
         const hint = this.route.snapshot.queryParamMap.get('preferredTransport');
         if (hint === 'softap' || hint === 'ble') this.transport = hint;
       }
@@ -3221,6 +3255,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (error instanceof ProvisioningNotice) return error.message;
     const value = error as { code?: unknown; error?: { errorCode?: unknown }; message?: unknown } | null;
     const code = value?.code ?? value?.error?.errorCode ?? (typeof error === 'string' ? error : value?.message);
+    if (this.originalAdmin) {
+      if (code === 'ORIGINAL_ADMIN_UNKNOWN') return '蓝牙授权结果待核对。已保留原记录，请勿重复开通或清除设备。';
+      if (code === 'DEVICE_KEY_RECENT_AUTH_REQUIRED') return '请重新登录后从原设备卡进入，确认账号后再开通。';
+      if (code === 'WIFIPROV_CHECKPOINT_CONFLICT' || code === 'WIFIPROV_IDENTITY_UNCONFIRMED')
+        return '本机已有待核对的开通记录，请先核对原设备，不要重复开通。';
+      if (code === 'FIRST_ADMIN_FORBIDDEN') return '服务端尚未为这台设备开通蓝牙管理试点。请核对原设备和服务版本。';
+      if (code === 'ORIGINAL_ADMIN_MISMATCH' || code === 'FIRST_ADMIN_CONFLICT' || code === 'WIFIPROV_DEVICE_CONTEXT_CHANGED')
+        return '原设备、云端凭据或已有授权不一致。请返回原设备设置核对，不要重置设备。';
+    }
     if (code === 'PROVISIONING_RESULT_UNKNOWN') return '配网回执未知，请核对原设备，不会自动重发配置。';
     const systemMessage = this.readOnlySoftAp ? systemConnectedErrorMessage(error) : undefined;
     if (systemMessage) return systemMessage;

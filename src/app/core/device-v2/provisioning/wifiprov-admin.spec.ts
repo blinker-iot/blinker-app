@@ -66,6 +66,24 @@ describe('WiFiProv Admin durable first install', () => {
       stored: () => stored!, switchAccount: () => { active = false; }, setRadio: (value: BlinkerConfigInfo) => { radio = value; } };
   }
 
+  it.each(['prepared', 'registered', 'dispatched'] as const)('keeps %s original-card evidence out of ordinary recovery', async stage => {
+    const h = harness();
+    await h.store.save({ source: 'wifiprov', state: 'pending', originalAdmin: stage,
+      logicalDeviceId: context.logicalDeviceId, deviceInstanceId: info.deviceInstanceId, accessEpoch: 1,
+      controllerId: new Uint8Array(16).fill(8), controllerSecret: new Uint8Array(32).fill(9),
+      credentialVersion: 1, permissions: 15, cloudContext: { credentialVersion: context.credentialVersion, locator: context.locator },
+      intentId: new Uint8Array(), commitId: new Uint8Array(), receipt: new Uint8Array() });
+    h.store.save.mockClear();
+    await expect(h.client().resume(info)).rejects.toThrow('WIFIPROV_CHECKPOINT_CONFLICT');
+    await expect(h.client().resume(installed, context.logicalDeviceId)).rejects.toThrow('WIFIPROV_CHECKPOINT_CONFLICT');
+    await expect(h.client().install(context, info)).rejects.toThrow('WIFIPROV_CHECKPOINT_CONFLICT');
+    await expect(h.client().reconfigure(context, info)).rejects.toThrow();
+    expect(h.store.save).not.toHaveBeenCalled();
+    for (const operation of Object.values(h.management)) expect(operation).not.toHaveBeenCalled();
+    expect(h.transport.request).not.toHaveBeenCalled();
+    expect(h.stored().originalAdmin).toBe(stage);
+  });
+
   it('saves pending before external effects and becomes active only after exact Bootstrap ACK', async () => {
     const h = harness();
     await h.client().install(context, info);

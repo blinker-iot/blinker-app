@@ -88,6 +88,8 @@ export const API = {
     CONSOLE_LINK: (id: string) => deviceKeyV2Url(id) + "/console-link",
     DIRECT_ADMIN: (logicalDeviceId: string) =>
       deviceKeyV2Url(logicalDeviceId) + '/direct-access/admin',
+    ORIGINAL_ADMIN: (logicalDeviceId: string) =>
+      deviceKeyV2Url(logicalDeviceId) + '/direct-admin:bootstrap',
     LOCAL_ACCESS: (logicalDeviceId: string) =>
       deviceKeyV2Url(logicalDeviceId) + '/local-access',
     REVEAL: (logicalDeviceId: string) =>
@@ -278,6 +280,8 @@ function isDeviceKeyManagementUrl(url: string): boolean {
       return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && registrationDirectoryEnabled();
     }
     return parts[1] === 'manifest'
+      || (parts[1] === 'direct-admin:bootstrap' && originalUrl === url
+        && parts[0].startsWith('device_') && isLogicalDeviceReferenceId(parts[0]))
       || (parts[1] === 'state' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))
       || parts[1] === 'device-key:reveal'
       || parts[1] === 'tasks:execute'

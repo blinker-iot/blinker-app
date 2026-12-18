@@ -3,7 +3,7 @@
     <ion-buttons slot="start">
       <ion-back-button defaultHref="/home/tools" text=""></ion-back-button>
     </ion-buttons>
-    <ion-title>{{ verifySwitch ? '核对配网方式' : reconfiguring ? '设备重新配网' : 'ESP32 配网' }}</ion-title>
+    <ion-title>{{ originalAdmin ? '首次开通蓝牙管理' : verifySwitch ? '核对配网方式' : reconfiguring ? '设备重新配网' : 'ESP32 配网' }}</ion-title>
   </ion-toolbar>
 </ion-header>
 
@@ -70,8 +70,10 @@
       <div class="notice warning" role="note">
         <i class="fa-light fa-rotate" aria-hidden="true"></i>
         <div>
-          <strong>这是原设备重新配网</strong>
-          @if (usesRekeyPilot) {
+          <strong>{{ originalAdmin ? '保留原设备卡和授权码' : '这是原设备重新配网' }}</strong>
+          @if (originalAdmin) {
+            <span>仅适用于刚换上双路配网固件的原设备。请填写本板配网码，通过蓝牙连接，再选择 Wi-Fi。核对通过后会在本机保存管理权限。</span>
+          } @else if (usesRekeyPilot) {
             <span>{{ rekeyPilotReady ? '使用匹配固件和设备配网码，换网络并更新 Key。原设备卡及本地授权保留。' : '本次验证仅在 Android 的 Development 区域可用。' }}</span>
           } @else {
             <span>App 会核对设备实例与原设备记录，不创建第二个设备。若已清除接入信息，本次操作会刷新 Key，使旧云端凭据失效；原本地授权需重新获取。</span>
@@ -100,15 +102,16 @@
         @if (verifySwitch) {
           <p class="scan-timing" role="note">请选择设备切换后的连接方式。此页只核对原请求，不发送 Wi-Fi 配置。</p>
         }
-        <div class="transport-switch" role="group" aria-label="配网传输方式">
-          <button type="button" [class.active]="transport === 'ble'" [attr.aria-pressed]="transport === 'ble'" [disabled]="!canOperate || operationBusy || isScanning" (click)="setTransport('ble')">
-            <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>BLE
-          </button>
-          <button type="button" [class.active]="transport === 'softap'" [attr.aria-pressed]="transport === 'softap'" [disabled]="usesRekeyPilot || (!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning" (click)="setTransport('softap')">
-            <i class="fa-light fa-router" aria-hidden="true"></i>SoftAP
-          </button>
-        </div>
-
+        @if (!originalAdmin) {
+          <div class="transport-switch" role="group" aria-label="配网传输方式">
+            <button type="button" [class.active]="transport === 'ble'" [attr.aria-pressed]="transport === 'ble'" [disabled]="!canOperate || operationBusy || isScanning" (click)="setTransport('ble')">
+              <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>BLE
+            </button>
+            <button type="button" [class.active]="transport === 'softap'" [attr.aria-pressed]="transport === 'softap'" [disabled]="usesRekeyPilot || (!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning" (click)="setTransport('softap')">
+              <i class="fa-light fa-router" aria-hidden="true"></i>SoftAP
+            </button>
+          </div>
+        }
         @if (transport === 'softap' && !canOperate && canBeginWifiReconfigure) {
           <p class="scan-timing" role="note">已连接原设备热点时，可在下方选择“保留身份重新配网”。要改用 BLE，请先恢复网络，再点“重新开始”。</p>
         }
@@ -372,7 +375,7 @@
 
         <button type="button" class="primary-button provision-button" [disabled]="!canProvision" (click)="provision()">
           <i [class]="isProvisioning ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-paper-plane-top'" aria-hidden="true"></i>
-          {{ isProvisioning ? '正在配置网络…' : '发送 Wi-Fi 配置' }}
+          {{ isProvisioning ? '正在配置网络…' : originalAdmin ? '开通蓝牙管理并发送 Wi-Fi 配置' : '发送 Wi-Fi 配置' }}
         </button>
         }
       </section>
@@ -515,7 +518,7 @@
       <ol>
       <li>ESP32 固件需使用 Espressif network_provisioning 或 Arduino WiFiProv。</li>
       <li>SoftAP 手动首次接入需固件 PoP；其他方式沿用原配置。</li>
-      <li>{{ usesRekeyPilot ? '设备确认安装新 Key 后，才会下发 Wi-Fi；回执未知时不会自动重发。' : reconfiguring ? '请从原设备卡重新配网，使用支持换网及更新接入凭据的匹配固件。' : 'App 会先创建 DeviceKey 并完成 Blinker access bootstrap，再发送 Wi-Fi 凭据。' }}</li>
+      <li>{{ originalAdmin ? '仅在原设备确认已开通蓝牙管理后才会发送 Wi-Fi 配置。不会创建新卡或更换授权码。' : usesRekeyPilot ? '设备确认安装新 Key 后，才会下发 Wi-Fi；回执未知时不会自动重发。' : reconfiguring ? '请从原设备卡重新配网，使用支持换网及更新接入凭据的匹配固件。' : 'App 会先创建 DeviceKey 并完成 Blinker access bootstrap，再发送 Wi-Fi 凭据。' }}</li>
       <li>大多数 ESP32 仅支持连接 2.4 GHz Wi-Fi。</li>
       </ol>
     </details>

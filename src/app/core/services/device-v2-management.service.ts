@@ -102,6 +102,39 @@ export class DeviceV2ManagementService {
     return record;
   }
 
+  /** Guarded first registration for an existing cloud card. No generic PUT
+   * fallback and no auth-interceptor replay on the state-changing request. */
+  async originalAdminV2(expected: DeviceKeyContext, instance: Uint8Array,
+    registration?: { controllerId: Uint8Array; fingerprint: Uint8Array }): Promise<void> {
+    if (typeof expected?.logicalDeviceId !== 'string' || typeof expected.locator !== 'string') throw Error('DIRECT_ADMIN_INVALID');
+    const context = allocationContext(expected);
+    const id = this.deviceId(context.logicalDeviceId);
+    this.deviceInstanceId(instance);
+    if (!id.startsWith('device_')) throw Error('DIRECT_ADMIN_INVALID');
+    const match = { deviceInstanceId: base64UrlEncode(instance), cloudCredentialVersion: context.credentialVersion,
+      locator: context.locator };
+    if (registration !== undefined && (!registration || typeof registration !== 'object'
+      || !(registration.controllerId instanceof Uint8Array) || registration.controllerId.length !== 16
+      || !registration.controllerId.some(Boolean) || !(registration.fingerprint instanceof Uint8Array)
+      || registration.fingerprint.length !== 32 || !registration.fingerprint.some(Boolean))) throw Error('DIRECT_ADMIN_INVALID');
+    const input = registration
+      ? { ...match, action: 'register', controllerId: base64UrlEncode(registration.controllerId),
+        credentialVersion: 1, fingerprint: base64UrlEncode(registration.fingerprint) }
+      : { ...match, action: 'check' };
+    const response = await firstValueFrom(this.http.post<{status: number; data: Record<string, unknown>}>(
+      API.DEVICE_V2.ORIGINAL_ADMIN(id), input, { observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
+    ).pipe(timeout(15000)));
+    this.noStore(response.headers.get('Cache-Control'));
+    const data = this.body(response.body, response.status).data;
+    if (data['logicalDeviceId'] !== id || ('controllerId' in input
+      ? response.status !== 201 || data['replayed'] !== false || data['controllerId'] !== input.controllerId
+        || data['accessEpoch'] !== 1 || data['credentialVersion'] !== 1
+      : response.status !== 200 || data['eligible'] !== true || data['deviceInstanceId'] !== match.deviceInstanceId
+        || data['cloudCredentialVersion'] !== match.cloudCredentialVersion || data['locator'] !== match.locator)) {
+      throw Error('DIRECT_ADMIN_RESPONSE_INVALID');
+    }
+  }
+
   async registerDirectAdminV2(
     logicalDeviceId: string, controllerId: Uint8Array, fingerprint: Uint8Array,
   ): Promise<DirectAdminRecord> {
