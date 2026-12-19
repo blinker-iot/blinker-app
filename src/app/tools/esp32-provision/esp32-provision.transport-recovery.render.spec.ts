@@ -31,10 +31,10 @@ const id = 'device_11111111-1111-4111-8111-111111111111';
 const context = { logicalDeviceId: id, credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ', state: 'active', cloudEnabled: true };
 const headers = { 'Cache-Control': 'private, no-store' };
 
-async function render(preferredTransport?: string, verify = false, platform: 'android' | 'ios' = 'android') {
+async function render(preferredTransport?: string, verify = false, platform: 'android' | 'ios' = 'android', reconfigure = true) {
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
   const active = new BehaviorSubject(true);
-  const query = new Map([['mode', 'reconfigure'], ['logicalDeviceId', id]]);
+  const query = new Map<string, string>(reconfigure ? [['mode', 'reconfigure'], ['logicalDeviceId', id]] : []);
   if (preferredTransport) query.set('preferredTransport', preferredTransport);
   if (verify) query.set('verifySwitch','1');
   await TestBed.configureTestingModule({ imports: [Esp32ProvisionPage], providers: [
@@ -586,6 +586,52 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     f.http.expectNone(() => true);
   });
 
+  it.each(['automatic', 'manual', 'discovery', 'inconsistent'])('keeps the available hotspot path without suggesting unsupported steps (%s)', async mode => {
+    const automatic = mode === 'automatic' || mode === 'manual';
+    const caps = {
+      platform: 'android', bleProvisioning: true, softApProvisioning: automatic,
+      softApSystemConnectedReadOnly: mode === 'manual' || mode === 'inconsistent', softApSystemConnectedConfigInfoRead: false,
+      softApSystemConnectedWifiReconfigure: false, softApNearbyDiscovery: mode === 'discovery',
+    };
+    bridge.getCapabilities.mockResolvedValueOnce(caps);
+    const f = await render(undefined, false, 'android', false);
+    await f.settle();
+    f.buttons()[1].click(); await f.settle();
+    expect(!!f.element.querySelector('#discover-softap')).toBe(mode === 'discovery');
+    expect(!!f.element.querySelector('#system-connected-help')).toBe(mode === 'manual');
+    expect(f.element.textContent?.includes('系统 WLAN')).toBe(mode === 'manual');
+    expect(!!f.element.querySelector('#device-name')).toBe(automatic);
+    expect(f.automatic()?.disabled === false).toBe(automatic);
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
+  it.each([true, false])('does not ask for credentials or send a phone without hotspot support to WLAN (BLE %s)', async ble => {
+    bridge.getCapabilities.mockResolvedValueOnce({
+      platform: 'android', bleProvisioning: ble, softApProvisioning: false, softApSystemConnectedReadOnly: false,
+      softApSystemConnectedConfigInfoRead: false, softApSystemConnectedWifiReconfigure: false,
+    });
+    const f = await render(undefined, false, 'android', false);
+    await f.settle();
+    f.buttons()[1].click(); await f.settle();
+    expect(f.page.transport).toBe('softap');
+    expect(f.element.textContent).not.toContain('系统 WLAN');
+    expect(f.element.querySelector('#provisioning-pop, #device-name, #softap-password, #system-connected-help')).toBeNull();
+    expect(f.automatic()).toBeUndefined();
+    expect(f.element.querySelector('#hotspot-unavailable')?.textContent).toContain('不支持通过设备热点配网');
+    const fallback = f.element.querySelector<HTMLButtonElement>('#use-ble-instead');
+    expect(!!fallback).toBe(ble);
+    if (ble) {
+      fallback!.click(); await f.settle();
+      expect(f.page.transport).toBe('ble');
+      expect(f.element.querySelector('#provisioning-pop')).not.toBeNull();
+    }
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.startBleScan).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
   it.each([false, true])('keeps the automatic hotspot capability independent of missing manual support (%s)', async supported => {
     bridge.getCapabilities.mockResolvedValueOnce({
       platform: 'android', bleProvisioning: true, softApProvisioning: supported, softApSystemConnectedReadOnly: false,
@@ -595,11 +641,13 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     (await f.read()).flush({ status: 200, data: context }, { headers });
     await f.settle();
     const button = f.automatic();
-    expect(button.disabled).toBe(!supported);
-    if (!supported) {
-      expect(f.element.textContent).toContain('不支持自动连接热点');
+    if (supported) {
+      expect(button.disabled).toBe(false);
+    } else {
+      expect(button).toBeUndefined();
+      expect(f.element.textContent).toContain('不支持通过设备热点配网');
       const enter = vi.spyOn(wiFiProvCloudBoundary, 'enter');
-      button.click(); await f.page.connectSoftAp();
+      await f.page.connectSoftAp();
       expect(enter).not.toHaveBeenCalled();
       expect(bridge.requestPermissions).not.toHaveBeenCalled();
       expect(bridge.createDevice).not.toHaveBeenCalled();

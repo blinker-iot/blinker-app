@@ -117,25 +117,38 @@
           <p class="scan-timing" role="note">已连接原设备热点时，可在下方选择“保留身份重新配网”。要改用 BLE，请先恢复网络，再点“重新开始”。</p>
         }
 
-        <div class="field-group">
-          <label for="provisioning-pop">设备配网码（PoP）<span>{{ requiresBlePoP ? '必填' : transport === 'ble' ? '按固件配置填写' : '自动选填 · 手动必填' }}</span></label>
-          <div class="input-shell">
-            <i class="fa-light fa-key" aria-hidden="true"></i>
-            <input id="provisioning-pop" [type]="provisioningPoPVisible && !operationBusy && !isScanning ? 'text' : 'password'" autocomplete="off"
-              autocapitalize="none" spellcheck="false" [(ngModel)]="provisioningPoP"
-              (ngModelChange)="provisioningPoPError = ''" (blur)="validateProvisioningPoP(requiresBlePoP)"
-              [attr.aria-invalid]="provisioningPoPError ? 'true' : null"
-              [attr.aria-describedby]="provisioningPoPError ? 'provisioning-pop-help provisioning-pop-error' : 'provisioning-pop-help'"
-              [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning" />
-            <button type="button" class="inline-action pop-visibility" aria-label="显示或隐藏配网码"
-              [attr.aria-pressed]="provisioningPoPVisible && !operationBusy && !isScanning" [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning"
-              (click)="provisioningPoPVisible = !provisioningPoPVisible">
-              <i [class]="provisioningPoPVisible && !operationBusy && !isScanning ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'" aria-hidden="true"></i>
+        @if (noHotspotConnection) {
+          <p class="scan-timing" role="status" id="hotspot-unavailable">
+            这台手机不支持通过设备热点配网。{{ capabilities?.bleProvisioning ? '如果设备支持蓝牙，请切换到蓝牙配网。' : '请换用支持热点配网的手机。' }}
+          </p>
+          @if (capabilities?.bleProvisioning) {
+            <button id="use-ble-instead" type="button" class="primary-button" aria-describedby="hotspot-unavailable"
+              [disabled]="!canOperate || operationBusy || isScanning" (click)="setTransport('ble')">
+              <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i>改用蓝牙配网
             </button>
+          }
+        } @else {
+          <div class="field-group">
+            @let manualPoP = transport === 'softap' && (!capabilities || canUseFirstInstall || canUseWifiReconfigure);
+            <label for="provisioning-pop">设备配网码（PoP）<span>{{ requiresBlePoP ? '必填' : manualPoP ? '自动选填 · 手动必填' : '按固件配置填写' }}</span></label>
+            <div class="input-shell">
+              <i class="fa-light fa-key" aria-hidden="true"></i>
+              <input id="provisioning-pop" [type]="provisioningPoPVisible && !operationBusy && !isScanning ? 'text' : 'password'" autocomplete="off"
+                autocapitalize="none" spellcheck="false" [(ngModel)]="provisioningPoP"
+                (ngModelChange)="provisioningPoPError = ''" (blur)="validateProvisioningPoP(requiresBlePoP)"
+                [attr.aria-invalid]="provisioningPoPError ? 'true' : null"
+                [attr.aria-describedby]="provisioningPoPError ? 'provisioning-pop-help provisioning-pop-error' : 'provisioning-pop-help'"
+                [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning" />
+              <button type="button" class="inline-action pop-visibility" aria-label="显示或隐藏配网码"
+                [attr.aria-pressed]="provisioningPoPVisible && !operationBusy && !isScanning" [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy || isScanning"
+                (click)="provisioningPoPVisible = !provisioningPoPVisible">
+                <i [class]="provisioningPoPVisible && !operationBusy && !isScanning ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'" aria-hidden="true"></i>
+              </button>
+            </div>
+            <p id="provisioning-pop-help">{{ requiresBlePoP ? '填写匹配固件提供的配网码，仅本次使用。' : manualPoP ? '自动连接按设备要求填写；手动首次接入或重新配网必填。不是热点密码，仅本次使用。' : '填写固件提供的配网码，未配置可留空；仅本次使用。' }}</p>
+            @if (provisioningPoPError) { <p id="provisioning-pop-error" class="field-error" role="alert">{{ provisioningPoPError }}</p> }
           </div>
-          <p id="provisioning-pop-help">{{ requiresBlePoP ? '填写匹配固件提供的配网码，仅本次使用。' : transport === 'ble' ? '填写固件提供的配网码，未配置可留空；仅本次使用。' : '自动连接按设备要求填写；手动首次接入或重新配网必填。不是热点密码，仅本次使用。' }}</p>
-          @if (provisioningPoPError) { <p id="provisioning-pop-error" class="field-error" role="alert">{{ provisioningPoPError }}</p> }
-        </div>
+        }
 
         @if (transport === 'ble') {
           <div class="scan-options">
@@ -193,7 +206,7 @@
                   @if (phase === 'error' && !nativeRestartRequired && !handoffWaiting) {
                     请先点页面下方的“重新开始”，再手动扫描热点。
                   } @else {
-                    使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。也可以直接填写热点名。
+                    使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。@if (!noHotspotConnection) {也可以直接填写热点名。}
                   }
                 </p>
                 <p id="nearby-softap-status" role="status">{{ nearbySoftApMessage }}</p>
@@ -218,63 +231,63 @@
               }
             </div>
           }
-          <div class="field-group">
-            <label for="device-name">ESP32 临时热点名称</label>
-            <div class="input-shell">
-              <i class="fa-light fa-router" aria-hidden="true"></i>
-              <input id="device-name" type="text" placeholder="例如 BLINKER_123456789ABC" [ngModel]="deviceName"
-                (focus)="beginSoftApNameEdit()" (ngModelChange)="editSoftApName($event)"
-                [attr.aria-invalid]="softApNameError ? 'true' : null"
-                [attr.aria-describedby]="softApNameError ? 'device-name-error' : null"
-                [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy" />
+          @if (!noHotspotConnection) {
+            <div class="field-group">
+              <label for="device-name">ESP32 临时热点名称</label>
+              <div class="input-shell">
+                <i class="fa-light fa-router" aria-hidden="true"></i>
+                <input id="device-name" type="text" placeholder="例如 BLINKER_123456789ABC" [ngModel]="deviceName"
+                  (focus)="beginSoftApNameEdit()" (ngModelChange)="editSoftApName($event)"
+                  [attr.aria-invalid]="softApNameError ? 'true' : null"
+                  [attr.aria-describedby]="softApNameError ? 'device-name-error' : null"
+                  [disabled]="(!canOperate && !canBeginWifiReconfigure) || operationBusy" />
+              </div>
+              @if (softApNameError) { <p id="device-name-error" class="field-error" role="alert">{{ softApNameError }}</p> }
+              @if (!offersNearbySoftAp && nearbySoftApMessage) {
+                <p role="status">{{ nearbySoftApMessage }}</p>
+              }
             </div>
-            @if (softApNameError) { <p id="device-name-error" class="field-error" role="alert">{{ softApNameError }}</p> }
-            @if (!offersNearbySoftAp && nearbySoftApMessage) {
-              <p role="status">{{ nearbySoftApMessage }}</p>
+            <div class="field-group">
+              <label for="softap-password">热点密码 <span>无密码可留空</span></label>
+              <div class="input-shell">
+                <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
+                <input id="softap-password" type="password" placeholder="ESP32 SoftAP 密码" [(ngModel)]="softApPassword"
+                  (ngModelChange)="softApPasswordError = ''" [attr.aria-invalid]="softApPasswordError ? 'true' : null"
+                  [attr.aria-describedby]="softApPasswordError ? 'softap-password-error' : null"
+                  [disabled]="!canOperate || operationBusy" />
+              </div>
+              @if (softApPasswordError) { <p id="softap-password-error" class="field-error" role="alert">{{ softApPasswordError }}</p> }
+            </div>
+            <button type="button" class="primary-button" [disabled]="!canOperate || operationBusy || !nativeSupported || automaticSoftApUnavailable" (click)="connectSoftAp()">
+              <i [class]="isConnecting ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-link'" aria-hidden="true"></i>
+              {{ isConnecting ? '正在连接…' : '连接 ESP32 热点' }}
+            </button>
+            @if (automaticSoftApUnavailable) { <p role="status">{{ automaticSoftApNotice }}</p> }
+            @if (offersManualSoftAp) {
+              <div class="manual-connection">
+                @if (canUseSystemConnectedReadOnly) {
+                <p id="system-connected-help">自动连接不可用时，可先在系统 WLAN 连接上面的热点，返回后只读查看。不会写入身份或 Wi-Fi 配置。</p>
+                <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
+                  [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
+                  (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
+                @if (phase === 'error') {
+                  <span>请先点击“重新开始”关闭原会话。</span>
+                }
+                }
+                @if (canUseFirstInstall || canUseWifiReconfigure) {
+                  <details class="first-install-options">
+                    <summary>{{ reconfiguring ? '保留身份重新配网' : '新设备首次接入' }}</summary>
+                    @if (reconfiguring) {
+                      <p id="wifi-reconfigure-help">让原设备进入配网模式，在系统 WLAN 连接其热点后继续。保留原设备卡和授权，不清除身份。</p>
+                    }
+                    <button type="button" class="system-connected-button" [id]="reconfiguring ? 'wifi-reconfigure-connect' : 'first-install-connect'"
+                      [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : null"
+                      [disabled]="reconfiguring ? !canBeginWifiReconfigure : !canOperate || operationBusy || isScanning || phase !== 'idle'"
+                      (click)="reconfiguring ? connectWifiReconfigureSoftAp() : connectFirstInstallSoftAp()">{{ reconfiguring ? '已连接原设备热点，重新配网' : '已连接热点，首次接入' }}</button>
+                  </details>
+                }
+              </div>
             }
-          </div>
-          <div class="field-group">
-            <label for="softap-password">热点密码 <span>无密码可留空</span></label>
-            <div class="input-shell">
-              <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
-              <input id="softap-password" type="password" placeholder="ESP32 SoftAP 密码" [(ngModel)]="softApPassword"
-                (ngModelChange)="softApPasswordError = ''" [attr.aria-invalid]="softApPasswordError ? 'true' : null"
-                [attr.aria-describedby]="softApPasswordError ? 'softap-password-error' : null"
-                [disabled]="!canOperate || operationBusy" />
-            </div>
-            @if (softApPasswordError) { <p id="softap-password-error" class="field-error" role="alert">{{ softApPasswordError }}</p> }
-          </div>
-          <button type="button" class="primary-button" [disabled]="!canOperate || operationBusy || !nativeSupported || automaticSoftApUnavailable" (click)="connectSoftAp()">
-            <i [class]="isConnecting ? 'fa-light fa-spinner-third fa-spin' : 'fa-light fa-link'" aria-hidden="true"></i>
-            {{ isConnecting ? '正在连接…' : '连接 ESP32 热点' }}
-          </button>
-          @if (automaticSoftApUnavailable) { <p role="status">{{ automaticSoftApNotice }}</p> }
-          @if (!reconfiguring || canUseWifiReconfigure) {
-            <div class="manual-connection">
-              @if (!reconfiguring) {
-              <p id="system-connected-help">自动连接不可用时，可先在系统 WLAN 连接上面的热点，返回后只读查看。不会写入身份或 Wi-Fi 配置。</p>
-              <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
-                [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
-                (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
-              @if (!canUseSystemConnectedReadOnly) {
-                <span>需要支持手动只读连接的新版 Android 插件。</span>
-              } @else if (phase === 'error') {
-                <span>请先点击“重新开始”关闭原会话。</span>
-              }
-              }
-              @if (canUseFirstInstall || canUseWifiReconfigure) {
-                <details class="first-install-options">
-                  <summary>{{ reconfiguring ? '保留身份重新配网' : '新设备首次接入' }}</summary>
-                  @if (reconfiguring) {
-                    <p id="wifi-reconfigure-help">让原设备进入配网模式，在系统 WLAN 连接其热点后继续。保留原设备卡和授权，不清除身份。</p>
-                  }
-                  <button type="button" class="system-connected-button" [id]="reconfiguring ? 'wifi-reconfigure-connect' : 'first-install-connect'"
-                    [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : null"
-                    [disabled]="reconfiguring ? !canBeginWifiReconfigure : !canOperate || operationBusy || isScanning || phase !== 'idle'"
-                    (click)="reconfiguring ? connectWifiReconfigureSoftAp() : connectFirstInstallSoftAp()">{{ reconfiguring ? '已连接原设备热点，重新配网' : '已连接热点，首次接入' }}</button>
-                </details>
-              }
-            </div>
           }
         }
       </section>

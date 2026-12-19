@@ -491,6 +491,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || (this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false);
   }
 
+  get offersManualSoftAp(): boolean {
+    return this.canUseSystemConnectedReadOnly || this.canUseFirstInstall || this.canUseWifiReconfigure;
+  }
+
+  // A missing or late capability reply must keep the recovery path available.
+  // Discovery alone can list SSIDs but cannot use a password or a PoP.
+  get noHotspotConnection(): boolean {
+    return this.transport === 'softap' && this.nativeSupported && this.capabilityRead === undefined
+      && this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false
+      && !this.offersManualSoftAp;
+  }
+
   get automaticSoftApNotice(): string {
     if (this.capabilityRead === 'pending') return '正在检查热点连接能力，请稍候。';
     if (this.capabilityRead === 'failed') return '无法确认热点连接能力，请重新开始或改用蓝牙配网。';
