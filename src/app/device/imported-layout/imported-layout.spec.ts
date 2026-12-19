@@ -44,6 +44,32 @@ const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueTy
 describe('original Blinker document editing and safe endpoint binding', () => {
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
 
+  it.each([{ min: null, max: null }, { min: undefined, max: null }, { min: null, max: undefined }])(
+    'saves the previewed read-only gauge scale when clearing inherited bounds %o', bounds => {
+      const { page, create } = fixture();
+      page.endpoints = [{ ...power, key: 'temperature', valueType: 'number', writable: false,
+        manifestType: DeviceV2ValueType.Float64, minimum: -50, maximum: -10, value: -20 }];
+      page.edit();
+      page.add('num');
+      Object.assign(page.form!, { key: 'temperature', lstyle: 4, ...bounds });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: -50, max: -10 });
+      page.save();
+      expect(create().cells.at(-1)!.widget).toMatchObject({ min: -50, max: -10 });
+    });
+
+  it('keeps a backwards dial scale in the editor instead of applying a fabricated default', () => {
+    const { page } = fixture();
+    page.edit();
+    page.add('num');
+    const before = page.cells;
+    Object.assign(page.form!, { lstyle: 2, min: 20, max: 0 });
+    page.apply();
+    expect(page.cells).toBe(before);
+    expect(page.form).toMatchObject({ min: 20, max: 0 });
+    expect(page.status).toContain('表盘最大值应大于最小值');
+  });
+
   for (const type of ['ran', 'inp']) {
     const endpoint: DeviceUiEndpoint = { ...power, key: 'offset', valueType: 'number',
       manifestType: DeviceV2ValueType.Float64, minimum: -50, maximum: 50, step: 0.25, value: -15 };
@@ -87,6 +113,42 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       expect(page.cells.at(-1)!.widget).toMatchObject({ min: 0, max: 100, step: 1 });
     });
   }
+
+  it('offers a free slot for an enlarged button without moving neighbours or silently saving', () => {
+    const { page, create } = fixture();
+    page.edit();
+    const neighbours = page.cells.slice(1).map(item => ({ ...item.grid }));
+    page.select(page.cells[0]);
+    page.setStyle(page.form!, 2);
+    page.apply();
+    expect(page.form).toBeDefined();
+    expect(page.relocationFor).toBe(page.form);
+    expect(page.cells[0].grid).toMatchObject({ x: 0, y: 0, cols: 2, rows: 2 });
+    page.apply(true);
+    expect(page.form).toBeUndefined();
+    expect(page.cells[0].grid).toMatchObject({ x: 4, y: 1, cols: 4, rows: 4 });
+    expect(page.cells.slice(1).map(item => item.grid)).toEqual(neighbours);
+    expect(create().customized).toBe(false);
+    page.save();
+    expect(create().cells[0].grid).toMatchObject({ x: 4, y: 1, cols: 4, rows: 4 });
+  });
+
+  it('rechecks the current dimensions before moving and refuses to overwrite a full layer', () => {
+    const { page } = fixture();
+    page.edit();
+    page.select(page.cells[0]);
+    Object.assign(page.form!, { cols: 8, rows: 2 });
+    page.apply();
+    expect(page.relocationFor).toBe(page.form);
+    page.form!.rows = 200;
+    page.apply(true);
+    expect(page.status).toContain('没有足够的空位');
+    expect(page.form!.rows).toBe(200);
+    expect(page.cells[0].widget).toMatchObject({ cols: 2, rows: 2 });
+    page.form!['layerIndex'] = 2;
+    page.apply();
+    expect(page.cells[0].grid).toMatchObject({ layerIndex: 2, cols: 8, rows: 200 });
+  });
 
   it('retains explicit defaults, background and layer after reopening an edited document', () => {
     const { page, create } = fixture();

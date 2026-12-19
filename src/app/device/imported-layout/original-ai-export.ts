@@ -1,6 +1,10 @@
 import type { DraftEntry } from './original-draft';
 import { checkedOriginalSkin, type OriginalSkin } from './imported-document';
 
+// The stand-alone Blinker app's layouter2 grid is shorter than the
+// imported layout editor in this app. This limit applies only to copies.
+export const ORIGINAL_COPY_MAX_ROWS = 20;
+
 const bytes = new TextEncoder();
 const digits = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz';
 type LayoutData = string | number | boolean | LayoutData[] | { [name: string]: LayoutData };
@@ -59,7 +63,7 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
   if (!config) invalid();
   const dashboard: LayoutData[] = [];
   const used = new Set<string>();
-  const occupied = new Uint8Array(20);
+  const occupied = new Uint8Array(ORIGINAL_COPY_MAX_ROWS);
   for (const entry of entries) {
     if (own(entry, 'index') !== -1) invalid();
     const widget = own(entry, 'widget');
@@ -78,7 +82,7 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
       if (typeof value !== 'number' || !Number.isInteger(value)) invalid('GRID');
       return value;
     });
-    if (x < 0 || y < 0 || cols < 1 || rows < 1 || rows > 8 || x + cols > 8 || y + rows > 20) invalid('GRID');
+    if (x < 0 || y < 0 || cols < 1 || rows < 1 || rows > 8 || x + cols > 8 || y + rows > occupied.length) invalid('GRID');
     const mask = ((1 << cols) - 1) << x;
     for (let row = y; row < y + rows; row++) {
       if (occupied[row] & mask) invalid('GRID');

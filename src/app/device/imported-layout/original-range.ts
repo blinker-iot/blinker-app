@@ -1,7 +1,7 @@
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { deviceUiRange } from '../../core/device-v2/endpoint-control';
 import type { OriginalWidget } from './imported-document';
-import { numeric } from './original-widget-values';
+import { numeric, readingScale } from './original-widget-values';
 
 // Decimal steps such as 0.1 can put an exact tick just above or below an integer.
 function ticks(distance: number, step: number): number {
@@ -21,10 +21,14 @@ export function hasNumericInput(w: OriginalWidget): boolean {
 
 /** The editor, preview and applied draft must agree about empty numeric fields. */
 export function originalRangeSettings(w: OriginalWidget, endpoint?: DeviceUiEndpoint) {
-  const live = endpoint && deviceUiRange(endpoint);
-  const min = numeric(w?.['min']) ?? live?.minimum ?? 0;
-  const max = numeric(w?.['max']) ?? live?.maximum ?? 100;
-  const step = numeric(w?.['step']) ?? live?.step ?? 1;
+  // A readout has no control ticks. Master layouts commonly define only
+  // max, meaning 0..max, even if a sensor now advertises a different scale.
+  const gauge = w.type === 'num';
+  const scale = gauge && w['min'] == null && w['max'] == null ? readingScale(endpoint) : undefined;
+  const live = !gauge && endpoint ? deviceUiRange(endpoint) : undefined;
+  const min = numeric(w?.['min']) ?? scale?.min ?? live?.minimum ?? 0;
+  const max = numeric(w?.['max']) ?? scale?.max ?? live?.maximum ?? 100;
+  const step = gauge ? 1 : numeric(w?.['step']) ?? live?.step ?? 1;
   return { min, max, step, live };
 }
 

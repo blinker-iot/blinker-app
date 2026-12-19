@@ -7,7 +7,7 @@ import { GenerationCreditsComponent, generationCreditScope } from '../../section
 import type { InterfaceTile } from '../../sections/device/device-uic/interface-draft';
 import { interfaceGenerationErrorMessage } from '../../sections/device/device-uic/interface-generation-error';
 import { componentRequest, InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
-import { originalAiExport } from './original-ai-export';
+import { originalAiExport, ORIGINAL_COPY_MAX_ROWS } from './original-ai-export';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import type { DraftEntry } from './original-draft';
 import { OriginalBoardComponent, cell, type Cell } from './original-board';
@@ -47,11 +47,14 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   private source: InterfaceTile[] = [];
   private basic: DraftEntry[] = [];
   cells: Cell[] = [];
+  readonly copyMaxRows = ORIGINAL_COPY_MAX_ROWS;
+  layoutRows = 0;
   private arrangement: DraftEntry[] = [];
   get entries(): DraftEntry[] { return this.arrangement; }
   set entries(next: DraftEntry[]) {
     this.arrangement = next;
     this.cells = next.map(cell);
+    this.layoutRows = next.reduce((height, { widget }) => Math.max(height, widget.y + widget.rows), 0);
   }
   values = new Map<string, unknown>();
   prompt = '';
@@ -147,14 +150,14 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   }
 
   async copy(): Promise<void> {
-    if (this.busy || !this.entries.length || this.owner !== this.identity()) return;
+    if (this.busy || !this.entries.length || this.layoutRows > this.copyMaxRows || this.owner !== this.identity()) return;
     const entries = this.entries;
     let layout: string;
     try {
       layout = originalAiExport(entries, this.skin);
     } catch (error) {
       this.message = error instanceof Error && error.message === 'ORIGINAL_AI_EXPORT_GRID'
-        ? '原版编辑器最多支持 20 行，请减少组件后再复制。'
+        ? '部分组件超出原版画布或互相重叠，未复制。'
         : '部分组件无法完整导入原版编辑器，未复制。';
       return;
     }

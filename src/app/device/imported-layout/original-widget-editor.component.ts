@@ -14,7 +14,7 @@ import { originalIcons } from './original-editor-icons';
 import { originalStyles } from './original-editor-styles';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalTileComponent } from './original-tile';
-import { defaultColor, rgb, textSize, widgetValue } from './original-widget-values';
+import { defaultColor, readingScale, rgb, textSize, widgetValue } from './original-widget-values';
 
 @Component({
   selector: 'app-original-widget-editor',
@@ -30,6 +30,8 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   @Input() value?: unknown;
   @Input() editing = false;
   @Input() error = '';
+  @Input() canRelocate = false;
+  @Output() readonly relocated = new EventEmitter<void>();
   @Output() readonly confirmed = new EventEmitter<void>();
   @Output() readonly cancelled = new EventEmitter<void>();
   @Output() readonly removed = new EventEmitter<void>();
@@ -58,10 +60,10 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   pitch = 41;
   bound?: DeviceUiEndpoint;
 
-  private readonly rangeEdits = new Set<string>();
+  private readonly manualEdits = new Set<string>();
 
   ngOnChanges(changes: SimpleChanges): void {
-    if (changes['widget']) this.rangeEdits.clear();
+    if (changes['widget']) this.manualEdits.clear();
     this.sync();
   }
 
@@ -132,11 +134,13 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
     // be restored explicitly. Empty or invalid intermediate inputs never render.
     const preset = variants[w.lstyle];
     this.custom = undefined;
-    if (preset && (preset.cols !== w.cols || preset.rows !== w.rows) &&
+    if (variants.length && (preset?.cols !== w.cols || preset?.rows !== w.rows) &&
         Number.isInteger(w.cols) && w.cols >= 1 && w.cols <= 8 &&
         Number.isInteger(w.rows) && w.rows >= 1 && w.rows <= 200) {
       this.custom = { ...w };
-      this.previews.splice(w.lstyle + 1, 0, this.custom);
+      // An import can use a style from a different release. Give its current
+      // appearance a selected preview without coercing the stored style id.
+      this.previews.splice(preset ? w.lstyle + 1 : 0, 0, this.custom);
     }
     this.bound = originalField(w, this.endpoints);
     // Do not offer duplicate keys. Each preview must resolve back to exactly
@@ -169,10 +173,21 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
 
   fieldValue(field: EditorField): string | number | boolean {
     const value = widgetValue(this.widget, field.key);
+    if (this.widget.type === 'num' && value == null) {
+      if (field.key === 'uni' && this.bound?.readable) return this.bound.unit ?? '';
+      if ((field.key === 'min' || field.key === 'max') && value === undefined) {
+        return originalRangeSettings(this.widget, this.bound)[field.key];
+      }
+    }
     // Normalize exported CSS sizes, but do not clamp a number mid-keystroke.
     if (field.key === 'size' && (value === undefined || typeof value === 'string')) return textSize(value);
     if (typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') return value;
     return field.fallback ?? '';
+  }
+
+  limitHint(key: string): number | null {
+    if (this.widget[key] != null || (key !== 'min' && key !== 'max' && key !== 'step')) return null;
+    return originalRangeSettings(this.widget, this.bound)[key];
   }
 
   customColor(field: EditorField): string {
@@ -182,9 +197,18 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   // Only the component draft supplied by the parent changes here. No
   // LayouterService, native endpoint, URL loader or device command is used.
   update(key: string, value: string | number | boolean | null): void {
+    // A newly edited max of -20 must not turn the displayed -50..-10
+    // into the (invalid) legacy max-only shorthand 0..-20.
+    if (this.widget.type === 'num' && (key === 'min' || key === 'max') && value != null &&
+        this.widget['min'] == null && this.widget['max'] == null) {
+      const scale = readingScale(this.bound);
+      const other = key === 'min' ? 'max' : 'min';
+      if (scale) this.widget[other] = scale[other];
+    }
     this.widget[key] = value;
+    if (key === 'key') this.syncNewGauge();
     if (key === 'cols' || key === 'rows') this.revealCurrent = true;
-    if (key === 'min' || key === 'max' || key === 'step') this.rangeEdits.add(key);
+    if (key === 'min' || key === 'max' || key === 'step' || key === 'uni') this.manualEdits.add(key);
     if (key === 'inputMode' && value === 'number') {
       const { min, max, step } = originalRangeSettings(this.widget, originalField(this.widget, this.endpoints));
       this.widget['min'] ??= min;
@@ -194,11 +218,24 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
     this.sync();
   }
 
+  private syncNewGauge(): void {
+    if (this.widget.type !== 'num' || this.editing) return;
+    // Both the original key input and the V2 picker can select a sensor.
+    // Replace only the new widget's untouched placeholders. Never carry
+    // another sensor's scale or unit across a partial or ambiguous key.
+    const target = originalField(this.widget, this.endpoints);
+    const scale = readingScale(target);
+    if (!this.manualEdits.has('uni')) this.widget['uni'] = target?.readable ? target.unit ?? '' : '';
+    if (!this.manualEdits.has('min')) this.widget['min'] = scale?.min ?? 0;
+    if (!this.manualEdits.has('max')) this.widget['max'] = scale?.max ?? 100;
+  }
+
   bind(key: string): void {
     if (key === this.widget.key) return;
     this.widget.key = key;
-    // Adopt limits only on an explicit choice, never while typing a key or
-    // receiving a measurement. Existing compatible custom ticks take priority.
+    this.syncNewGauge();
+    // Adopt writable limits only on an explicit choice, never while typing
+    // a key or receiving a measurement. Keep compatible custom ticks.
     if (hasNumericInput(this.widget)) {
       const target = originalField(this.widget, this.endpoints);
       const { live } = originalRangeSettings(this.widget, target);
@@ -206,7 +243,7 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
         const candidate = { ...this.widget };
         if (!this.editing) {
           for (const prop of ['min', 'max', 'step']) {
-            if (!this.rangeEdits.has(prop)) delete candidate[prop];
+            if (!this.manualEdits.has(prop)) delete candidate[prop];
           }
         }
         Object.assign(this.widget, originalRange(candidate, target)

@@ -191,6 +191,70 @@ fieldset:focus-within {
   font-size: 1.5rem;
   font-variant-numeric: tabular-nums;
 }
+// A 64-bit counter can occupy 20 digits. Keep the icon and name together,
+// giving the reading its own row instead of clipping its least significant digits.
+.long-reading {
+  container-type: inline-size;
+  .gauge-value, ::ng-deep widget-number .gauge-box span.value {
+    left: 15%;
+    width: 70%;
+    font-size: 10px;
+    font-size: clamp(10px, 107cqw / var(--reading-length), 16px);
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    text-wrap: balance;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+    .unit { font-size: 10px; }
+  }
+}
+:host fieldset.long-reading ::ng-deep widget-number {
+  // Keep the two rows of digits clear of the ends of the semicircle.
+  .numbox10, .numbox11 {
+    .gauge-box span.value {
+      inset-inline: 0;
+      width: 12ch;
+      max-width: 56%;
+      margin-inline: auto;
+      font-size: 10px;
+      font-size: clamp(10px, 7cqw, 15px);
+      .unit { font-size: .9em; }
+    }
+  }
+  .numbox10 .gauge-box span.value { bottom: 22% !important; }
+  .numbox11 .gauge-box span.value { top: 22% !important; }
+  .numbox, .numbox1 {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-content: center;
+    gap: 3px;
+    padding: 3px;
+    .right-box { display: contents; }
+    .left-box { width: auto; }
+    > i, .left-box i { font-size: 14px; }
+    .content { position: static; width: 100%; grid-area: 1 / 2; font-size: 11px; }
+    .valuebox {
+      transform: none !important;
+      grid-area: 2 / 1 / 3 / 3;
+      flex-direction: column;
+      align-items: flex-start;
+      margin: 0;
+      white-space: normal;
+      color: #3c3c3c;
+      .value {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        word-break: break-all;
+        text-wrap: balance;
+        font-size: 10px;
+        font-size: clamp(10px, (100cqw - 6px) * 1.55 / var(--reading-length), 18px);
+        line-height: 1.1;
+      }
+      .unit { font-size: 10px; margin: 0; line-height: 1.1; }
+    }
+  }
+}
 .textbox {
   box-sizing: border-box;
   display: flex;

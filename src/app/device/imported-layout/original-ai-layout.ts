@@ -5,9 +5,10 @@ import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../c
 import type { InterfaceTile } from '../../sections/device/device-uic/interface-draft';
 import type { DraftEntry } from './original-draft';
 import type { OriginalWidget } from './imported-document';
+import { originalRange } from './original-range';
 
 type KindOfTile = 'button' | 'switch' | 'slider' | 'value' | 'input';
-type Candidate = { endpoint: DeviceUiEndpoint; tile: InterfaceTile };
+type Candidate = { endpoint: DeviceUiEndpoint; tile: InterfaceTile; slider?: OriginalWidget };
 
 const encoder = new TextEncoder();
 const names = new Map([
@@ -15,7 +16,16 @@ const names = new Map([
   ['speed', '速度'], ['fan', '风扇'], ['mode', '模式'], ['light', '灯光'],
 ]);
 
-function supported(field: DeviceUiEndpoint): KindOfTile | undefined {
+// Match the same ticks that the original control can actually reach. A
+// positive Manifest step alone does not guarantee even two usable positions.
+function sliderFor(field: DeviceUiEndpoint): OriginalWidget | undefined {
+  if ((field.valueType !== 'integer' && field.valueType !== 'number') || !deviceUiRange(field)) return;
+  const slider = { type: 'ran', key: field.key, x: 0, y: 0, cols: 8, rows: 2, lstyle: 0 };
+  const range = originalRange(slider, field);
+  return range && { ...slider, ...range };
+}
+
+function supported(field: DeviceUiEndpoint, slider?: OriginalWidget): KindOfTile | undefined {
   const write = field.writable === true;
   if (field.role === 'action') {
     return write && field.valueType === 'null' && field.manifestKind === Kind.Action && field.manifestType === Type.Null
@@ -30,7 +40,7 @@ function supported(field: DeviceUiEndpoint): KindOfTile | undefined {
     case 'integer':
     case 'number':
       // An unbounded number can still be shown. Never invent a slider range.
-      return deviceUiRange(field) ? 'slider' : display;
+      return slider ? 'slider' : display;
     case 'text':
       // The original input widget only shows a placeholder. Prefer the actual
       // reading on devices that expose their current text as well.
@@ -55,12 +65,13 @@ function candidates(endpoints: readonly DeviceUiEndpoint[]): Candidate[] {
     if (!field || typeof field.key !== 'string' || !field.key.trim() || encoder.encode(field.key).length > 64
       || /[\u0000-\u001f\u007f-\u009f]/u.test(field.key) || !Number.isInteger(field.id) || field.id < 1 || field.id > 65535
       || endpoints.some((other, i) => i !== position && (other?.key === field.key || other?.id === field.id))) continue;
-    const type = supported(field);
+    const slider = sliderFor(field);
+    const type = supported(field, slider);
     if (!type) continue;
     if (result.length >= 64) throw Error('ORIGINAL_AI_TOO_MANY_ENDPOINTS');
     const ordinal = result.length + 1;
     const id = 'original-' + ordinal;
-    result.push({ endpoint: field, tile: {
+    result.push({ endpoint: field, slider, tile: {
       id, key: id, type, title: label(field, type, ordinal), value: '', unit: '',
       width: type === 'slider' || type === 'input' ? 8 : 4, emphasized: false,
     } });
@@ -73,7 +84,7 @@ export function originalAiTiles(endpoints: readonly DeviceUiEndpoint[]): Interfa
   return candidates(endpoints).map(item => item.tile);
 }
 
-function makeWidget({ endpoint: field, tile }: Candidate, proposal: InterfaceTile): OriginalWidget {
+function makeWidget({ endpoint: field, tile, slider }: Candidate, proposal: InterfaceTile): OriginalWidget {
   const title = proposal.title.trim();
   const widget: OriginalWidget = {
     type: 'tex', key: field.key, t0: title, x: 0, y: 0, cols: 4, rows: 2, lstyle: 0,
@@ -83,10 +94,7 @@ function makeWidget({ endpoint: field, tile }: Candidate, proposal: InterfaceTil
     case 'switch': return { ...widget, type: 'btn', cols: 2, mode: 1, lstyle: 1 };
     case 'button': return { ...widget, type: 'btn', cols: 2, mode: 0, ico: 'fal fa-bolt' };
     case 'input': return { ...widget, type: 'inp', cols: 8, inputMode: 'text' };
-    case 'slider': {
-      const range = deviceUiRange(field)!;
-      return { ...widget, type: 'ran', cols: 8, min: range.minimum, max: range.maximum, step: range.step };
-    }
+    case 'slider': return { ...widget, ...slider };
     default:
       if (field.valueType === 'number' || field.valueType === 'integer') {
         return { ...widget, type: 'num', lstyle: 1, ico: 'fal fa-chart-line', uni: field.unit ?? '' };

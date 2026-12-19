@@ -41,7 +41,13 @@
       </div>
     </div>
   </section>
-  @if (error) { <p role="alert">{{ error }}</p> }
+  @if (error) {
+    <div role="alert">{{ error }}
+      @if (canRelocate) {
+        <button type="button" class="relocate" (click)="relocated.emit()">移到空位并应用</button>
+      }
+    </div>
+  }
   <section class="setting-box">
     <div class="setting-title">参数设置<div class="h-line"></div></div>
     @for (field of parameters; track field.key) {
@@ -74,7 +80,8 @@
       }
       @case ('number') {
         <input [attr.name]="field.key" [attr.aria-label]="field.title" type="number"
-          [attr.min]="field.min" [attr.max]="field.max" [attr.step]="field.key === 'step' ? 'any' : null"
+          [attr.min]="field.min" [attr.max]="field.max" [attr.placeholder]="limitHint(field.key)"
+          [attr.step]="field.key === 'min' || field.key === 'max' || field.key === 'step' ? 'any' : null"
           [ngModel]="fieldValue(field)" (ngModelChange)="update(field.key, $event)" />
       }
       @case ('choice') {

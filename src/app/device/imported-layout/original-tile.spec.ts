@@ -325,6 +325,54 @@ describe('imported original Blinker tiles', () => {
     expect(t.host.querySelector('.numbox1 .original-icons.icon-n4')).not.toBeNull();
   });
 
+  it('shows an empty bound reading once without duplicating its title or hiding genuine old text', () => {
+    const t = render('tex', { lstyle: 6, t0: '状态', t1: '状态' });
+    const title = () => t.host.querySelector('widget-text .title')?.textContent;
+    expect(title()).toBe('状态');
+    t.set('endpoint', { id: 1, role: 'property', key: 'lamp', valueType: 'boolean', readable: true });
+    expect(title()).toBe('—');
+    expect(t.host.querySelector('.subtitle')?.textContent).toBe('状态');
+    t.set('value', false);
+    expect(title()).toBe('false');
+    t.set('value', undefined);
+    t.set('widget', { ...t.widget, t0: '缺水', t1: '状态' });
+    expect(title()).toBe('缺水');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it('uses exact digits for 64-bit counts in both data and text widgets', () => {
+    const count = BigInt('18446744073709551615');
+    const t = render('num', { lstyle: 4, uni: '次' }, count);
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('18446744073709551615');
+    expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('100 100');
+    t.set('value', BigInt('-9223372036854775808'));
+    expect(t.host.querySelector('.gauge-value')?.textContent).toBe('-9223372036854775808');
+    expect(t.host.querySelector('.gauge .amount')?.getAttribute('stroke-dasharray')).toBe('0 100');
+    t.set('widget', { ...t.widget, type: 'tex', lstyle: 6, cols: 8 });
+    expect(t.host.querySelector('.title')?.textContent).toBe('-9223372036854775808');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each([2, 3, 4, 5])('inherits a sensor scale and unit only when omitted in dial %i', lstyle => {
+    const t = render('num', { lstyle, step: 0 }, -20);
+    const field = { id: 1, key: 'lamp', role: 'property', valueType: 'number', readable: true,
+      writable: false, minimum: -50, maximum: -10, unit: '°C' };
+    const gauge = () => t.host.querySelector('.gauge .amount')!.getAttribute('stroke-dasharray');
+    t.set('endpoint', field);
+    expect(gauge()).toBe('75 100');
+    expect(t.host.textContent).toContain('°C');
+    t.set('endpoint', { ...field, unit: '℃' });
+    expect(t.host.textContent).toContain('℃');
+    t.set('widget', { ...t.widget, uni: '', min: -60, max: 20 });
+    expect(gauge()).toBe('50 100');
+    expect(t.host.textContent).not.toContain('℃');
+    t.set('widget', { ...t.widget, unit: '度', max: 40 });
+    t.set('value', 10);
+    expect(gauge()).toBe('25 100');
+    expect(t.host.textContent).toContain('度');
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it.each([2, 3, 4, 5])('shows a bounded original number dial in style %i without creating any test reading', lstyle => {
     const t = render('num', { lstyle, min: -10, max: 30, uni: '°C', clr: '#0a88f0' });
     const gauge = () => t.host.querySelector('.gauge .amount')!;

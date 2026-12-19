@@ -130,6 +130,21 @@ describe('layouter2 component settings', () => {
     expect(height()).toBeCloseTo(page.pitch - 5);
   });
 
+  it('previews the actual imported size even when its style is missing from the presets', () => {
+    const view = render('num', { lstyle: 17, cols: 3, rows: 2, uni: 'V', val: 12 });
+    const selected = () => view.root.querySelectorAll<HTMLButtonElement>('.choose-style[aria-pressed=true]');
+    expect(selected()).toHaveLength(1);
+    expect(selected()[0].getAttribute('aria-label')).toBe('当前尺寸，3列2行');
+    expect(view.tiles().find(t => t.widget === view.page.custom)?.display).toMatchObject({ val: 12, uni: 'V' });
+    view.input('[name=uni]', 'mV');
+    expect(view.widget).toMatchObject({ lstyle: 17, cols: 3, rows: 2 });
+    expect(view.tiles().find(t => t.widget === view.page.custom)?.display.uni).toBe('mV');
+    view.click('[aria-label="样式 6，4列4行"]');
+    expect(selected()).toHaveLength(1);
+    expect(view.page.custom).toBeUndefined();
+    expect(view.widget).toMatchObject({ lstyle: 5, cols: 4, rows: 4 });
+  });
+
   it('edits text, color and size in place and bounds the chosen style to the grid', () => {
     const { root, input, click, widget, tiles } = render('tex', { x: 6, y: 199, rows: 1 });
     input('[name=title]', '室内');
@@ -236,6 +251,117 @@ describe('layouter2 component settings', () => {
     await view.fixture.whenStable();
     view.fixture.detectChanges();
   }
+
+  const temperature: DeviceUiEndpoint = { ...offset, writable: false, unit: '°C', step: undefined };
+
+  it('shows implicit sensor bounds and units without persisting an edit, including during decimal input', async () => {
+    const view = render('num', { key: temperature.key }, [temperature]);
+    const input = (name: string) => view.root.querySelector<HTMLInputElement>('[name=' + name + ']')!;
+    await view.fixture.whenStable();
+    expect([input('min').value, input('max').value, input('uni').value]).toEqual(['-50', '50', '°C']);
+    expect(view.widget['min']).toBeUndefined();
+    expect(view.widget['max']).toBeUndefined();
+    expect(view.widget['uni']).toBeUndefined();
+    expect(view.tiles()[3].display).toMatchObject({ min: -50, max: 50, uni: '°C' });
+    view.input('[name=max]', '0.25');
+    expect(input('max').validity.stepMismatch).toBe(false);
+    expect(view.tiles()[3].display).toMatchObject({ min: -50, max: 0.25 });
+    view.input('[name=min]', '');
+    view.input('[name=max]', '');
+    await view.fixture.whenStable();
+    expect(input('max').placeholder).toBe('50');
+    expect(view.tiles()[3].gaugePercent).toBe(35);
+    view.input('[name=uni]', '');
+    expect(view.tiles()[3].display.uni).toBe('');
+  });
+
+  it('keeps the other displayed bound while editing a negative scale but honours a legacy max-only dial', async () => {
+    const cold = { ...temperature, maximum: -10, value: -25 };
+    const view = render('num', { key: cold.key }, [cold]);
+    const legacy = render('num', { key: cold.key, max: 80 }, [cold]);
+    await Promise.all([view.fixture.whenStable(), legacy.fixture.whenStable()]);
+    expect(legacy.root.querySelector<HTMLInputElement>('[name=min]')!.value).toBe('0');
+    expect(legacy.tiles()[2].display).toMatchObject({ min: 0, max: 80 });
+    expect(legacy.widget['min']).toBeUndefined();
+    view.input('[name=max]', '-20');
+    expect(view.widget).toMatchObject({ min: -50, max: -20 });
+    expect(view.tiles()[2].gaugePercent).toBeCloseTo(100 * 25 / 30);
+    view.input('[name=min]', '');
+    view.input('[name=max]', '');
+    expect(view.tiles()[2].display).toMatchObject({ min: -50, max: -10 });
+    view.input('[name=min]', '-60');
+    expect(view.widget).toMatchObject({ min: -60, max: -10 });
+  });
+
+  it('uses the selected sensor unit and signed scale in every data preview, then saves that appearance', async () => {
+    const view = render('num', { min: 0, max: 100, uni: '单位' }, [temperature, rpm]);
+    view.fixture.componentRef.setInput('editing', false);
+    view.fixture.detectChanges();
+    await bind(view, temperature.key);
+    expect(view.widget).toMatchObject({ key: 'offset', min: -50, max: 50, uni: '°C' });
+    expect(view.root.querySelector<HTMLInputElement>('[name=min]')!.value).toBe('-50');
+    for (const tile of view.tiles()) {
+      expect(tile.display).toMatchObject({ min: -50, max: 50, val: -15, uni: '°C' });
+      expect(tile.gaugePercent).toBe(35);
+      expect(tile.enabled).toBe(false);
+    }
+    view.click('[aria-label="样式 6，4列4行"]');
+    const doc = { dashboard: [], config: {} };
+    const key = 'editor-temperature-dial';
+    try {
+      storeOriginalDraft(key, doc, [{ index: -1, widget: view.widget }]);
+      const saved = restoreOriginalDraft(localStorage.getItem(key)!, doc)![0].widget;
+      const reopened = render('num', saved, [temperature]);
+      expect(reopened.tiles()[5].gaugePercent).toBe(35);
+      expect(reopened.root.querySelector('.widgetitem.selected')?.textContent).toContain('°C');
+    } finally {
+      localStorage.removeItem(key);
+    }
+    await bind(view, rpm.key);
+    expect(view.widget).toMatchObject({ min: 200, max: 500, uni: '' });
+    expect(view.tiles()[5].gaugePercent).toBe(45);
+  });
+
+  it('retains deliberate unit and scale edits and never modifies an imported gauge on a value update', async () => {
+    const view = render('num', { min: 0, max: 100, uni: '单位' }, [temperature]);
+    view.fixture.componentRef.setInput('editing', false);
+    view.fixture.detectChanges();
+    await view.fixture.whenStable();
+    view.input('[name=uni]', '');
+    view.input('[name=min]', '-20');
+    await bind(view, temperature.key);
+    expect(view.widget).toMatchObject({ min: -20, max: 50, uni: '' });
+    const existing = render('num', { min: -80, max: 120, unit: '摄氏度' }, [temperature]);
+    await bind(existing, temperature.key);
+    existing.fixture.componentRef.setInput('endpoints', [{ ...temperature, minimum: -10, maximum: 0, value: -5 }]);
+    existing.fixture.detectChanges();
+    expect(existing.widget).toMatchObject({ min: -80, max: 120, unit: '摄氏度' });
+    expect(existing.widget['uni']).toBeUndefined();
+    expect(existing.tiles()[3].display).toMatchObject({ min: -80, max: 120, uni: '摄氏度', val: -5 });
+  });
+
+  it('does not carry a previous device scale across to an unbounded sensor', async () => {
+    const next = { ...rpm, minimum: undefined, maximum: undefined, step: undefined, unit: 'r/min' };
+    const view = render('num', { min: 0, max: 100, uni: '单位' }, [temperature, next]);
+    view.fixture.componentRef.setInput('editing', false);
+    view.fixture.detectChanges();
+    await bind(view, temperature.key);
+    await bind(view, next.key);
+    expect(view.widget).toMatchObject({ min: 0, max: 100, uni: 'r/min' });
+  });
+
+  it('matches typed gauge keys exactly without leaking readings between choices', async () => {
+    const view = render('num', { min: 0, max: 100, uni: '单位' }, [temperature, rpm, { ...rpm, id: 3 }]);
+    view.fixture.componentRef.setInput('editing', false);
+    view.fixture.detectChanges();
+    await view.fixture.whenStable();
+    view.input('[name=key]', temperature.key);
+    expect(view.tiles()[4].display).toMatchObject({ min: -50, max: 50, uni: '°C', val: -15 });
+    for (const key of ['offse', rpm.key]) {
+      view.input('[name=key]', key);
+      expect(view.tiles()[4].display).toMatchObject({ min: 0, max: 100, uni: '', val: '—' });
+    }
+  });
 
   for (const type of ['ran', 'inp']) {
     it(type + ' fills a fresh editor from the chosen capability and updates every style preview', async () => {

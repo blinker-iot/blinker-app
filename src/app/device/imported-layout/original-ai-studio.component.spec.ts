@@ -9,6 +9,7 @@ import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../c
 import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
 import { DataService } from '../../core/services/data.service';
 import { readOriginalDocument } from './imported-document';
+import type { DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
 const sw: DeviceUiEndpoint = { id: 4, key: 'private-relay', role: 'property', valueType: 'boolean',
@@ -88,6 +89,102 @@ describe('original layout generation from visible capabilities', () => {
     expect(t.adopt).toHaveBeenCalledWith(t.page.entries);
     t.page.reset();
     expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+  });
+
+  it('keeps one caption for missing read-only text and boolean samples until readings arrive', async () => {
+    const t = await mount(false);
+    const status = { ...txt, key: 'statusText', writable: false, value: undefined };
+    const flag = { ...sw, key: 'power', writable: false, value: undefined };
+    t.set('endpoints', [status, flag]);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    const lines = () => Array.from(dom.querySelectorAll('.textbox'), box =>
+      ['.title', '.subtitle'].map(selector => box.querySelector(selector)?.textContent?.trim()));
+    expect(lines()).toEqual([['—', '状态文本'], ['—', '电源开关']]);
+    const entries = t.page.entries;
+    t.set('endpoints', [{ ...status, value: '手动' }, { ...flag, value: false }]);
+    expect(t.page.entries).toBe(entries);
+    expect(lines()).toEqual([['手动', '状态文本'], ['false', '电源开关']]);
+    t.set('endpoints', [status, flag]);
+    expect(lines()).toEqual([['—', '状态文本'], ['—', '电源开关']]);
+    t.http.expectNone(() => true);
+  });
+
+  it('previews, adopts and copies only reachable slider ticks and shows single-tick fields as readings', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    const slider = { ...num, writable: true, minimum: -5, maximum: 6, step: 2.5, value: 2.5 };
+    const fixed = { ...slider, id: 12, key: 'fixed', minimum: 17, maximum: 18, step: 2, value: 17 };
+    t.set('endpoints', [slider, fixed]);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(request.request.body.widgets).toEqual([
+      { id: 'original-1', type: 'slider', title: '温度' },
+      { id: 'original-2', type: 'value', title: '读数 2' },
+    ]);
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets: [
+      { id: 'original-1', title: '调温', width: 8, emphasized: true },
+      { id: 'original-2', title: '固定值', width: 4, emphasized: false },
+    ] } }));
+    await pending;
+    t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelectorAll('input[type="range"]')).toHaveLength(1);
+    const control = dom.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect([control.min, control.max, control.step]).toEqual(['-5', '5', '2.5']);
+    expect(dom.querySelector('widget-number')?.textContent).toContain('17');
+    t.page.adopt();
+    await t.page.copy();
+    const adopted = t.adopt.mock.calls[0][0].map(({ widget }: DraftEntry) => widget);
+    const copied = readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })!.dashboard;
+    for (const widgets of [adopted, copied]) {
+      expect(widgets).toMatchObject([
+        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5 },
+        { key: fixed.key, type: 'num', t0: '固定值', uni: '°C' },
+      ]);
+    }
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('renders a 64-bit device counter exactly without storing its current value in the layout', async () => {
+    const t = await mount(false);
+    const counter: DeviceUiEndpoint = { ...num, key: 'count', manifestType: Type.UnsignedInteger,
+      valueType: 'integer', value: 18446744073709551615n, unit: '次' };
+    t.set('endpoints', [counter]);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelector('widget-number')?.textContent).toContain('18446744073709551615');
+    await t.page.copy();
+    expect(t.copyText.mock.calls[0][0]).not.toContain('18446744073709551615');
+    t.set('endpoints', [{ ...counter, value: 0 }]);
+    expect(dom.querySelector('widget-number .value')?.textContent).toContain('0');
+    t.http.expectNone(() => true);
+  });
+
+  it('warns before copying over 20 rows but keeps every widget available for the in-app draft', async () => {
+    const t = await mount(false);
+    const fields = Array.from({ length: 11 }, (_, i) => ({ ...txt, key: 'sensor' + i, id: i + 1 }));
+    t.set('endpoints', fields);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    const copy = dom.querySelector<HTMLButtonElement>('button.copy')!;
+    const notice = () => dom.querySelector('.copy-warning')?.textContent;
+    expect(notice()).toContain('22 行');
+    expect(notice()).toContain('原版点灯 App');
+    expect(notice()).toContain('20 行');
+    expect(notice()).not.toContain('采用');
+    expect(copy.disabled).toBe(true);
+    copy.click();
+    expect(t.copyText).not.toHaveBeenCalled();
+    t.set('offerApply', true);
+    expect(notice()).toContain('200 行');
+    dom.querySelector<HTMLButtonElement>('button.primary')!.click();
+    expect(t.adopt).toHaveBeenCalledWith(t.page.entries);
+    expect(t.page.entries).toHaveLength(11);
+    t.set('endpoints', fields.slice(0, 10));
+    expect(notice()).toBeUndefined();
+    expect(copy.disabled).toBe(false);
+    copy.click();
+    expect(readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })?.dashboard).toHaveLength(10);
+    t.http.expectNone(() => true);
   });
 
   it.each(['account', 'scopeKey', 'active', 'endpoints', 'cancel', 'destroy'])('retires outstanding generation on %s', async reason => {

@@ -173,6 +173,16 @@ input, select, .icon-box button {
   color: #ac2416;
   margin: 0 15px 10px;
   font-size: 14px;
+  .relocate {
+    display: block;
+    width: 100%;
+    margin-top: 6px;
+    min-height: 40px;
+    border: 1px solid #1674b4;
+    border-radius: 5px;
+    color: #146aa6;
+    background: white;
+  }
 }
 .retained { font-size: 13px; color: #666; }
 summary { padding: 10px 0; cursor: pointer; font-size: 14px; color: var(--blue); }

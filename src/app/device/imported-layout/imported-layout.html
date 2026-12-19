@@ -132,6 +132,7 @@
       @let endpoint = field(w);
       <app-original-widget-editor [boardBox]="boardBox" [widget]="w" [endpoints]="editorEndpoints" [editing]="!!selected"
         [value]="endpoint?.readable ? endpoint?.value : undefined" [error]="status"
+        [canRelocate]="relocationFor === w" (relocated)="apply(true)"
         (confirmed)="apply()" (cancelled)="closeForm()" (removed)="remove()" />
     </div>
   }

@@ -36,12 +36,18 @@
     <p>暂时没有可显示的设备能力。读取到开关、数值或文字后，这里会自动生成组件。</p>
   }
   @if (message) { <p class="notice" role="status">{{ message }}</p> }
+  @if (layoutRows > copyMaxRows) {
+    <p class="notice copy-warning" role="status">
+      当前布局占 {{ layoutRows }} 行，原版点灯 App 最多支持 {{ copyMaxRows }} 行，请减少组件后再复制。
+      @if (offerApply) { 新版 App 的旧版界面支持 200 行，仍可采用当前布局。 }
+    </p>
+  }
   <div class="actions">
     @if (offerApply) {
       <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
     }
     @if (entries.length) {
-      <button type="button" class="copy" [disabled]="busy" (click)="copy()">复制旧版配置</button>
+      <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">复制旧版配置</button>
       @if (offerApply) {
         <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
       }

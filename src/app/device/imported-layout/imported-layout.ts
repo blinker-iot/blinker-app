@@ -78,6 +78,7 @@ export class ImportedLayoutComponent implements OnChanges {
   customized = false;
   selected?: Cell;
   form?: OriginalWidget;
+  relocationFor?: OriginalWidget;
   status = '';
   studio?: StudioSession;
   private generatedScope?: string;
@@ -127,6 +128,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   private resetBoard(editing: boolean): void {
+    this.relocationFor = undefined;
     this.studio = this.generatedScope = undefined;
     this.selected = this.form = undefined;
     this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
@@ -306,19 +308,18 @@ export class ImportedLayoutComponent implements OnChanges {
     }
     const form = { ...defaults, ...(type === 'tex' ? { t0: '文本1', t1: '文本2', size: 14, ico: 'fal fa-font' } : {}),
       bg: 0, cols, rows, lstyle: 0, x: 0, y: 0, key: reserved[type] ?? type + '-' + id };
-    for (let y = 0; y + rows <= 200; y++) {
-      for (let x = 0; x + cols <= 8; x++) {
-        if (!this.free({ ...form, x, y })) continue;
-        this.selected = undefined;
-        this.form = { ...form, x, y };
-        this.status = '';
-        return;
-      }
+    const slot = this.emptySlot(form);
+    if (slot) {
+      this.selected = undefined;
+      this.form = { ...form, ...slot };
+      this.status = '';
+      return;
     }
     this.status = '可用空间不足，请先移除一些组件。';
   }
 
   closeForm(): void {
+    this.relocationFor = undefined;
     this.form = this.selected = undefined;
     this.status = '';
   }
@@ -331,19 +332,48 @@ export class ImportedLayoutComponent implements OnChanges {
     });
   }
 
-  apply(): void {
+  private emptySlot(widget: OriginalWidget, skip?: Cell): { x: number; y: number } | undefined {
+    const candidate = { ...widget };
+    for (let y = 0; y + widget.rows <= 200; y++) {
+      for (let x = 0; x + widget.cols <= 8; x++) {
+        candidate.x = x;
+        candidate.y = y;
+        if (this.free(candidate, skip)) return { x, y };
+      }
+    }
+    return undefined;
+  }
+
+  apply(relocate = false): void {
     if (!this.form || !this.editing) return;
     const w = this.form;
+    const moveRequested = relocate && this.relocationFor === w;
+    this.relocationFor = undefined;
     if (![w.x, w.y, w.cols, w.rows].every(Number.isInteger)
         || w.x < 0 || w.y < 0 || w.cols < 1 || w.rows < 1 || w.x + w.cols > 8 || w.y + w.rows > 200) {
       this.status = '请将组件放在 8 列、200 行的画布内。'; return;
     }
     const old = this.selected?.grid;
+    let destination: { x: number; y: number } | undefined;
     if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows || old.layerIndex !== (w['layerIndex'] ?? 1))
-        && !this.free(w, this.selected)) { this.status = '这里已有组件，请调整位置或大小。'; return; }
+        && !this.free(w, this.selected)) {
+      // Recheck the slot on confirmation in case size or layer changed.
+      // Never move another widget or alter an unchanged legacy overlap.
+      destination = this.emptySlot(w, this.selected);
+      if (!destination) { this.status = '本层没有足够的空位，请缩小组件或更换图层。'; return; }
+      if (!moveRequested) {
+        this.relocationFor = w;
+        this.status = '这里已有组件，可调整位置或移到空位。';
+        return;
+      }
+    }
     const numeric = hasNumericInput(w);
-    const field = numeric ? this.field(w) : undefined;
+    const field = numeric || w.type === 'num' ? this.field(w) : undefined;
     const { min, max, step } = originalRangeSettings(w, field);
+    if (w.type === 'num' && w.lstyle >= 2 && w.lstyle <= 5 && (!(min < max) || !Number.isFinite(max - min))) {
+      this.status = '表盘最大值应大于最小值。';
+      return;
+    }
     if (numeric && !originalRange(w, field)) {
       this.status = min < max && step > 0 && Number.isFinite(max - min)
         ? '组件范围与设备量程不匹配，请调整最小值和最大值，至少保留两个可用刻度。'
@@ -352,10 +382,13 @@ export class ImportedLayoutComponent implements OnChanges {
     }
     // Angular emits null when a numeric field is cleared. Persist the value
     // actually previewed, but do not overwrite a rejected draft or absent field.
+    // Do not turn an inherited pair into a legacy max-only (0..max) scale.
+    if (w.type === 'num' && w['min'] == null && w['max'] == null &&
+        (w['min'] === null || w['max'] === null)) Object.assign(w, { min, max });
     for (const [key, fallback] of Object.entries({ size: 14, min, max, step })) {
       if (w[key] === null) w[key] = fallback;
     }
-    const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w } });
+    const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w, ...destination } });
     this.cells = this.selected
       ? this.cells.map(entry => entry === this.selected ? replacement : entry)
       : [...this.cells, replacement];

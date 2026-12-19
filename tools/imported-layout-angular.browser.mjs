@@ -767,6 +767,113 @@ try {
   assert.equal(stored.length, 1);
   assert.deepEqual(JSON.parse(stored[0][1]).items.map(i => [i.props.x, i.props.y, i.props.layerIndex]), [[1,1,undefined],[1,1,undefined]]);
   await quiet();
+  // A read-only sensor advertises a negative range without a writable tick.
+  // Keep the original layout, its settings and the saved draft on that scale.
+  await page.evaluate(() => {
+    const m = window.layoutFixture;
+    const sensor = { role: 'property', readable: true, writable: false, notifies: true, manifestKind: 0 };
+    m.endpoints.set([
+      { ...sensor, id: 1, key: 'cold', valueType: 'number', manifestType: 3, minimum: -50, maximum: -10, value: -20, unit: '°C' },
+      { ...sensor, id: 2, key: 'total', valueType: 'integer', manifestType: 2, value: BigInt('18446744073709551615'), unit: '次' },
+      { ...sensor, id: 3, key: 'state', valueType: 'text', manifestType: 5 },
+    ]);
+    m.record.set({ ...window.initialRecord, logicalDeviceId: 'freezer', sourceId: '0123456789abcdef01234570',
+      snapshot: { displayName: '冷库监控', layout: { format: 'layouter', data: { config: {}, dashboard: [
+        { type: 'num', key: 'cold', t0: '库温', lstyle: 4, x: 0, y: 0, cols: 4, rows: 4, clr: '#389bee' },
+        { type: 'num', key: 'total', t0: '运行计数', lstyle: 1, x: 4, y: 0, cols: 4, rows: 2, ico: 'fal fa-chart-line' },
+        { type: 'tex', key: 'state', t0: '运行状态', t1: '运行状态', lstyle: 6, x: 0, y: 4, cols: 8, rows: 2 },
+      ] } } } });
+  });
+  await tile('cold').waitFor();
+  const dial = '.gauge .amount';
+  const total = tile('total').locator('.valuebox .value');
+  for (const width of [320, 360, 412]) {
+    await page.setViewportSize({ width, height: 700 });
+    await page.waitForFunction(width => {
+      const r = document.querySelector('gridster-item[data-key="state"]')?.getBoundingClientRect();
+      return r && Math.abs(r.width - (width <= 340 ? width * .9 : width - 36)) <= 1;
+    }, width);
+    await wholeBoard();
+    await capture('dials-' + width);
+    assert.equal(await tile('cold').locator(dial).getAttribute('stroke-dasharray'), '75 100');
+    assert.match(await tile('cold').innerText(), /°C/);
+    assert.equal(await tile('state').locator('.title').textContent(), '—');
+    assert.equal(await total.textContent(), '18446744073709551615');
+    const clipped = await total.evaluate(el => {
+      const tile = el.closest('gridster-item').getBoundingClientRect();
+      const digits = document.createRange();
+      digits.selectNodeContents(el);
+      const rect = digits.getBoundingClientRect();
+      return Math.max(0, rect.right - tile.right, rect.bottom - tile.bottom, tile.left - rect.left);
+    });
+    assert.ok(clipped <= 1, 'counter clipped by ' + clipped + 'px at ' + width);
+  }
+  const initialDials = await wholeBoard();
+  await layout.locator('.more').click();
+  await openEditor();
+  await compareBoard(initialDials, 'sensor readings vs editing');
+  await tile('cold').locator('.original-handle').click();
+  await properties.locator('.apply-widget').waitFor();
+  const preview = properties.locator('.sample .widgetitem.selected');
+  assert.equal(await preview.locator(dial).getAttribute('stroke-dasharray'), '75 100');
+  assert.match(await preview.innerText(), /°C/);
+  await capture('dial-settings');
+  await properties.locator('.apply-widget').click();
+  await properties.waitFor({ state: 'detached' });
+  await compareBoard(initialDials, 'sensor readings vs applied settings');
+  await layout.locator('.save-layout').click();
+  await layout.getByText('已保存到本机', {exact:true}).waitFor();
+  await compareBoard(initialDials, 'sensor readings vs saved layout');
+  // Compare all original number presets on a compact screen. Check the actual
+  // text fragments since a scaled element box alone can hide lost digits.
+  await page.setViewportSize({width:320, height:720});
+  await page.evaluate(() => {
+    const m = window.layoutFixture;
+    const dashboard = [[0,0,2,2],[2,0,4,2],[0,2,4,2],[4,2,4,2],[0,4,4,4],[4,4,4,4]]
+      .map(([x,y,cols,rows], lstyle) => ({ type: 'num', key: 'total', t0: '运行计数',
+        ico: 'fal fa-chart-line', x,y,cols,rows,lstyle,clr: '#389bee' }));
+    m.record.set({ ...window.initialRecord, logicalDeviceId: 'total', sourceId: '0123456789abcdef01234571',
+      snapshot: { displayName: '累计读数', layout: { format: 'layouter', data: { config: {}, dashboard } } } });
+  });
+  await tile('total').nth(5).waitFor();
+  await wholeBoard();
+  await capture('long-readings');
+  const counts = await tile('total').evaluateAll(items => items.map(item => {
+    const slot = item.getBoundingClientRect();
+    const value = item.querySelector('.value, .gauge-value');
+    const digits = document.createRange();
+    digits.selectNodeContents(value.firstChild);
+    const arc = item.querySelector('.gauge .dial');
+    const matrix = arc?.getScreenCTM();
+    const points = arc ? Array.from({ length: 201 }, (_, i) =>
+      arc.getPointAtLength(i * arc.getTotalLength() / 200).matrixTransform(matrix)) : [];
+    const radius = arc ? parseFloat(getComputedStyle(arc).strokeWidth) * matrix.a / 2 : 0;
+    const fragments = [...digits.getClientRects()];
+    const fits = fragments.length > 0 && fragments.every(r =>
+      r.x >= slot.x - 1 && r.right <= slot.right + 1 && r.y >= slot.y - 1 && r.bottom <= slot.bottom + 1 &&
+      points.every(p => Math.hypot(Math.max(r.x - p.x, 0, p.x - r.right),
+        Math.max(r.y - p.y, 0, p.y - r.bottom)) >= radius));
+    if (!fits) return { style: value.parentElement.className, radius, slot: [slot.width, slot.height],
+      lines: fragments.map(r => [r.x - slot.x, r.y - slot.y, r.width, r.height]) };
+    return { text: value.firstChild.textContent.trim(), fits };
+  }));
+  assert.deepEqual(counts, Array(6).fill({ text: '18446744073709551615', fits: true }));
+  const compactReadings = await wholeBoard();
+  await layout.locator('.more').click();
+  await openEditor();
+  await tile('total').first().locator('.original-handle').click();
+  await properties.locator('.choose-style').nth(2).click();
+  await properties.locator('.apply-widget').click();
+  await properties.locator('button.relocate').waitFor();
+  await capture('place-widget');
+  await properties.getByRole('button', {name:'移到空位并应用'}).click();
+  await properties.waitFor({state:'detached'});
+  const movedReadings = await wholeBoard();
+  assert.deepEqual(movedReadings.cells.slice(1), compactReadings.cells.slice(1));
+  assert.ok(movedReadings.cells[0][2] > movedReadings.cells[5][2]);
+  await cancelEditor();
+  await compareBoard(compactReadings, 'cancel enlarged widget relocation');
+  await quiet();
   console.log('PASS: imported layout, pointer drag, local editing, account isolation, safe bindings and capability preview');
 } finally {
   await browser.close();

@@ -1,3 +1,4 @@
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import type { OriginalWidget } from './imported-document';
 
 // Read old exports in place. A blank override, false or zero is an edit,
@@ -22,6 +23,17 @@ export function widgetValue(w: OriginalWidget, key: string): unknown {
 export function numeric(value: unknown): number | undefined {
   const n = typeof value === 'string' && value.length <= 40 && value.trim() ? Number(value) : value;
   return typeof n === 'number' && Number.isFinite(n) ? n : undefined;
+}
+
+// A gauge can display a read-only sensor without a writable step. Keep this
+// separate from deviceUiRange, which validates interactive slider controls.
+export function readingScale(field?: DeviceUiEndpoint): { min: number; max: number } | undefined {
+  if (!field?.readable || field.role !== 'property' ||
+      (field.valueType !== 'number' && field.valueType !== 'integer')) return;
+  const min = field.minimum, max = field.maximum;
+  if (typeof min !== 'number' || typeof max !== 'number' || !(min < max) || !Number.isFinite(max - min)) return;
+  if (field.valueType === 'integer' && (!Number.isSafeInteger(min) || !Number.isSafeInteger(max))) return;
+  return { min, max };
 }
 
 export function textSize(value: unknown): number {

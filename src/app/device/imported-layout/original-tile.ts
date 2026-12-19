@@ -23,7 +23,8 @@ function text(value: unknown): string {
 }
 
 function reading(value: unknown): string {
-  if (typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return String(value);
+  if (typeof value === 'boolean' || typeof value === 'bigint' ||
+      (typeof value === 'number' && Number.isFinite(value))) return String(value);
   return text(value);
 }
 
@@ -108,6 +109,7 @@ export class OriginalTileComponent implements DoCheck {
   image = '';
   brightness = 0;
   gaugeArc = '';
+  readingLength = 0;
   monitor = '';
   series: { label: string; color: string }[] = [];
   tabs: { label: string; icon: string; selected: boolean }[] = [];
@@ -141,7 +143,7 @@ export class OriginalTileComponent implements DoCheck {
       w?.['brightness']];
     const field = this.endpoint;
     if (field) inputs.push(field.id, field.key, field.role, field.valueType, field.manifestKind, field.manifestType,
-      field.minimum, field.maximum, field.step, field.readable, field.writable);
+      field.minimum, field.maximum, field.step, field.unit, field.readable, field.writable);
     const image = w?.type === 'img' ? imageSource(w, this.value) : '';
     if (w?.type === 'img') inputs.push(image);
     if (w?.type === 'col' && Array.isArray(this.value)) inputs.push(...this.value.slice(0, 4));
@@ -178,7 +180,7 @@ export class OriginalTileComponent implements DoCheck {
     if (this.type === 'tim' && typeof state === 'string' && /^[01]{3}$/.test(state)) this.on = state !== '000';
     if (this.type === 'btn' && this.toggle && this.on) this.label = this.subtitle || this.label;
     const numericControl = this.type === 'ran' || this.numericInput;
-    const range = originalRange(w, numericControl ? field : undefined);
+    const range = originalRange(w, numericControl || this.type === 'num' ? field : undefined);
     this.min = range?.min ?? 0;
     this.max = range?.max ?? 100;
     this.step = range?.step ?? 1;
@@ -196,9 +198,14 @@ export class OriginalTileComponent implements DoCheck {
       this.brightness = Math.min(255, Math.max(0, numeric(channels[3] ?? w['brightness']) ?? 0));
     }
     const v = numeric(this.value ?? w?.['val'] ?? w?.['value']);
+    // The codec returns 64-bit counters outside the safe JS integer range
+    // as bigint. Keep their exact digits in readouts, never in controls.
+    const readout = this.type === 'num' && typeof this.value === 'bigint' ? String(this.value) : v;
     const style = numeric(w?.lstyle) ?? 0;
     const maxStyle = this.type === 'tex' ? 6 : this.type === 'btn' ? 4 : 5;
-    const liveText = reading(this.value);
+    const missingReading = this.type === 'tex' && style === 6 && field?.readable &&
+      this.subtitle && this.subtitle === this.label;
+    const liveText = reading(this.value) || (missingReading ? '—' : '');
     this.display = {
       key: 'display',
       lstyle: Number.isInteger(style) && style >= 0 && style <= maxStyle ? style : 0,
@@ -206,11 +213,13 @@ export class OriginalTileComponent implements DoCheck {
       ico: icon(glyph), clr,
       align: text(w?.['align']), size: textSize(w?.['size']),
       val: this.type === 'ran' || this.numericInput
-        ? Math.min(this.max, Math.max(this.min, v ?? (this.numericInput ? 0 : this.min))) : v ?? '—',
-      uni: reading(widgetValue(w, 'uni')), min: this.min, max: this.max,
+        ? Math.min(this.max, Math.max(this.min, v ?? (this.numericInput ? 0 : this.min))) : readout ?? '—',
+      uni: reading(widgetValue(w, 'uni') ?? (this.type === 'num' && field?.readable ? field.unit : undefined)),
+      min: this.min, max: this.max,
       swi: this.on ? 'on' : 'off', mode,
     };
     this.readingValue = this.display.val;
+    this.readingLength = this.type === 'num' ? String(this.readingValue).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
       this.captionCols = Math.min(8, Math.max(1, numeric(w.cols) ?? 1));
@@ -226,7 +235,8 @@ export class OriginalTileComponent implements DoCheck {
   }
 
   get gaugePercent(): number {
-    return typeof this.display.val === 'number' ? Math.min(100, Math.max(0, this.rangePercent)) : 0;
+    // The SVG is a bounded visual fraction. Its label retains the exact digits.
+    return this.display.val === '—' ? 0 : Math.min(100, Math.max(0, this.rangePercent));
   }
 
   press(): void {

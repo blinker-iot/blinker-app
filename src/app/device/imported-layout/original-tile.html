@@ -1,5 +1,6 @@
 @for (target of [binding]; track target) {
-  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key">
+  <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key"
+    [class.long-reading]="type === 'num' && readingLength > 9" [style.--reading-length]="readingLength">
     @switch (type) {
       @case ('tex') {
         <div class="textbox" [attr.data-style]="display.lstyle" [style.color]="textColor"
