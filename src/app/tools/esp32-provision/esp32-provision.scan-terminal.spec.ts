@@ -93,17 +93,21 @@ describe('normal provisioning scan terminal boundaries', () => {
     },
   );
 
-  it.each(['WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'WIFIPROV_SCOPE_QUARANTINED'])(
+  it.each(['WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'WIFIPROV_SCOPE_QUARANTINED', 'PROVISIONING_RESULT_UNKNOWN'])(
     'requires an app restart after Android quarantines the first Wi-Fi scan over BLE (%s)', async code => {
       vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
       const f = setup();
       f.page.provisioningPoP = 'fixture-only';
+      f.page.networks = [network];
       vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('lost scan'), { code }));
       await f.page.selectBleDevice(device);
       expect(WiFiProv.connect).toHaveBeenCalledOnce();
       expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
       expect(f.page.nativeRestartRequired).toBe(true);
       expect(f.page.sessionReady).toBe(false);
+      expect(f.page.selectedDevice).toBeUndefined();
+      expect(f.page.networks).toEqual([]);
+      expect(f.page.provisioningPoP).toBe('');
       expect(f.page.statusMessage).toContain('重新打开 App');
       await f.page.startOver();
       await f.page.selectBleDevice(device);
@@ -115,13 +119,76 @@ describe('normal provisioning scan terminal boundaries', () => {
     },
   );
 
+  it.each([
+    ['android', 'WIFIPROV_CONNECT_TIMEOUT', true],
+    ['ios', 'WIFIPROV_CONNECT_TIMEOUT', false],
+    ['android', 'WIFIPROV_PERMISSION_REQUIRED', false],
+    ['android', 'WIFIPROV_SERVICE_REQUIRED', false],
+  ] as const)('checks native recovery after %s BLE connect rejects with %s', async (platform, code, quarantined) => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
+    const f = setup(); await (f.page as any).bindPluginEvents();
+    f.page.provisioningPoP = 'fixture-only';
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce(Object.assign(Error('connect failed'), { code }));
+    await f.page.selectBleDevice(device);
+    // The Android bridge can follow the rejection with a generic status event.
+    f.callbacks.get('connectionState')!({ state: 'failed' });
+    expect(f.page.nativeRestartRequired).toBe(quarantined);
+    expect(f.page.canOperate).toBe(!quarantined);
+    if (quarantined) {
+      expect(f.page.statusMessage).toContain('重新打开 App');
+      expect(f.page.selectedDevice).toBeUndefined();
+      expect(f.page.provisioningPoP).toBe('');
+      await f.page.startOver(); await f.page.selectBleDevice(device);
+    }
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it('does not infer an Android process quarantine for an uncertain iOS BLE scan', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('ios');
+    const f = setup(); connected(f.page);
+    vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('lost scan'), { code: 'PROVISIONING_RESULT_UNKNOWN' }));
+    await f.page.scanWifiNetworks();
+    expect(f.page.canOperate).toBe(false);
+    expect(f.page.nativeRestartRequired).toBe(false);
+    expect(f.page.statusMessage).toContain('手动重新开始');
+  });
+
   it('retains manual SSID fallback for the explicit settled native scan failure', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     const f = setup(); connected(f.page);
     vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('Synthetic settled failure'), { code: 'WIFIPROV_SCAN_FAILED' }));
     await f.page.scanWifiNetworks();
     expect(f.page.canOperate).toBe(true); expect(f.page.canProvision).toBe(true);
     expect(f.page.statusMessage).toContain('手动输入 SSID');
     expect(f.identity).not.toHaveBeenCalled();
+  });
+
+  it.each(['resolved', 'rejected'] as const)('keeps native-stop open until the Android stop promise is %s', async outcome => {
+    const f = setup(), stop = deferred<void>();
+    await (f.page as any).bindPluginEvents();
+    await f.page.startBleScan();
+    vi.mocked(WiFiProv.stopBleScan).mockImplementationOnce(() => {
+      // WiFiProvDiscovery maps an expected cancellation to scanCompleted.
+      // The bridge emits stopped before resolving its own stop acknowledgement.
+      f.callbacks.get('bleScanState')!({ state: 'completed' });
+      if (outcome === 'resolved') f.callbacks.get('bleScanState')!({ state: 'stopped' });
+      return stop.promise;
+    });
+    const work = f.page.stopBleScan(); await turn();
+    const pending = f.page.scanFeedback.events.at(-1);
+    await vi.advanceTimersByTimeAsync(40);
+    if (outcome === 'resolved') stop.resolve();
+    else stop.reject(Error('BLE_SCAN_CLOSE_FAILED'));
+    expect(await work).toBe(outcome === 'resolved');
+    expect(pending).toMatchObject({ phase: 'native-stop', outcome: 'enter' });
+    expect(f.page.scanFeedback.events.at(-1)).toMatchObject({
+      phase: 'native-stop', elapsedMs: 40,
+      ...(outcome === 'resolved' ? { outcome: 'stopped' } : { outcome: 'failure', code: 'BLE_SCAN_CLOSE_FAILED' }),
+    });
+    expect(f.page.canOperate).toBe(outcome === 'resolved');
+    expect(WiFiProv.stopBleScan).toHaveBeenCalledOnce();
   });
 
   it('selects after normal discovery completion without cancelling selection or the following WiFi scan', async () => {

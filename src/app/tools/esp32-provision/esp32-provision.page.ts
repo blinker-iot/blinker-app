@@ -919,32 +919,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         || this.discoveryStopping || this.phase !== 'scanning') return;
       this.scanFeedback.advance('discovery');
       this.clearScanTimer();
-      this.scanTimer = setTimeout(() => void this.stopBleScan(), 12000);
+      this.scanTimer = setTimeout(() => void this.stopBleScan('未发现设备，请确认 ESP32 已进入配网模式'), 12000);
     } catch (error) {
       if (!this.current(generation)) return;
       // The bridge may report one cancellation through both its event and
       // rejected start. Selection still owns the separate stop confirmation.
       if (nativeStart && bleScanFailureCode(error) === 'BLE_SCAN_CANCELLED') {
-        this.finishDiscovery('stopped', '扫描已停止');
+        if (!this.discoveryStopping) this.finishDiscovery('stopped', '扫描已停止');
       } else this.scanFailed(error, 'BLE 扫描启动失败');
     } finally {
       this.scanRequestPending = false;
     }
   }
 
-  stopBleScan(): Promise<boolean> {
+  stopBleScan(emptyMessage = '扫描已停止'): Promise<boolean> {
     this.clearScanTimer();
     if (!this.nativeSupported) return Promise.resolve(true);
     if (this.discoveryStopping) return this.discoveryStopping;
     const generation = this.generation;
-    const stopping = this.stopDiscovery(this.discoveryStarting, generation).finally(() => {
+    const stopping = this.stopDiscovery(this.discoveryStarting, generation, emptyMessage).finally(() => {
       if (this.discoveryStopping === stopping) this.discoveryStopping = undefined;
     });
     this.discoveryStopping = stopping;
     return stopping;
   }
 
-  private async stopDiscovery(starting: Promise<void> | undefined, generation: number): Promise<boolean> {
+  private async stopDiscovery(starting: Promise<void> | undefined, generation: number, emptyMessage: string): Promise<boolean> {
     this.scanFeedback.advance('native-stop');
     try {
       // An observed device can arrive before the start bridge promise. Drain
@@ -966,7 +966,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       return false;
     }
     if (!this.current(generation)) return false;
-    if (this.isScanning) this.finishDiscovery('stopped', '未发现设备，请确认 ESP32 已进入配网模式');
+    if (this.isScanning) this.finishDiscovery('stopped', emptyMessage);
     else this.scanFeedback.end('stopped'); // Selection keeps its own phase and message.
     return true;
   }
@@ -1005,8 +1005,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.connectSession(undefined, pop);
     } catch (error) {
       if (this.current(generation)) {
-        if ((error as { code?: unknown } | null)?.code === 'WIFIPROV_SCOPE_QUARANTINED') {
-          this.nativeSessionQuarantined = true;
+        const code = (error as { code?: unknown } | null)?.code;
+        // Android's BLE connection deadline always calls failConnect(..., true).
+        // Permission and service failures before SDK dispatch can be retried.
+        if (code === 'WIFIPROV_SCOPE_QUARANTINED' || (code === 'WIFIPROV_CONNECT_TIMEOUT'
+          && this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android')) {
+          this.quarantineBleSession();
         }
         this.setError(this.errorMessage(error, '选择配网设备失败'));
       }
@@ -1163,6 +1167,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
+  private quarantineBleSession(): void {
+    this.nativeSessionQuarantined = true;
+    this.selectedDevice = undefined;
+    this.networks = [];
+    this.clearProvisioningPoP();
+  }
+
   async scanWifiNetworks(): Promise<void> {
     if (this.verifySwitch) return;
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
@@ -1193,12 +1204,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.closeFailed = true;
         // Android failRpc(uncertain) quarantines the BLE process and clears
         // connected. A page restart cannot recover it. Isolated AP owners differ.
-        if (this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android'
-          && code !== 'PROVISIONING_RESULT_UNKNOWN') {
-          this.nativeSessionQuarantined = true;
-          this.selectedDevice = undefined;
-          this.networks = [];
-          this.clearProvisioningPoP();
+        // A malformed read result also enters failUnknown in completeRpc.
+        if (this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android') {
+          this.quarantineBleSession();
         }
         this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
         return;
@@ -3040,6 +3048,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
                 this.scanFailed(event.message, 'BLE 扫描失败');
                 return;
               }
+              // Android can emit completed and stopped before the explicit
+              // stop settles. Only its promise can confirm this handoff.
+              if (this.discoveryStopping) return;
               this.finishDiscovery(cancelled || event.state === 'stopped' ? 'stopped' : 'completed',
                 cancelled ? '扫描已停止' : '扫描已结束，未发现设备');
             }
