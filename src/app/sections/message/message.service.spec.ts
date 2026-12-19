@@ -145,6 +145,81 @@ describe('MessageService', () => {
     await rejection;
   });
 
+  it.each(['network', 'unavailable', 'invalid'] as const)(
+    'keeps the new list and its cursor if only the unread count fails (%s)', async kind => {
+      const first = service.loadFirst();
+      const old = { total: 8, categories: { device_sharing: 8 }, beforeCursor: 'old' };
+      flushFirstPage([message('old')], null, old);
+      await first;
+      const next = service.refresh();
+      const badge = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      if (kind === 'invalid') badge.flush(envelope({ ...old, categories: null }));
+      else if (kind === 'network') badge.error(new ProgressEvent('error'));
+      else badge.flush(null, { status: 503, statusText: 'Unavailable' });
+      await settleAsync();
+      httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+        .flush(envelope({ items: [message('new')], nextCursor: 'more' }));
+      await expect(next).resolves.toBeUndefined();
+      expect(service.items.map(row => row.id)).toEqual(['new']);
+      expect(service.nextCursor).toBe('more');
+      expect(service.errorMessage).toBeNull();
+      expect(service.unreadUnavailable).toBe(true);
+      const recovery = service.refresh();
+      flushFirstPage([message('new')], 'more', { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'new' });
+      await recovery;
+      expect(service.unreadUnavailable).toBe(false);
+      expect(service.unreadTotal).toBe(1);
+    });
+
+  it('does not apply a partial response on access denial or across accounts', async () => {
+    const cold = service.loadFirst();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('denied')], nextCursor: null }));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(null, { status: 403, statusText: 'Forbidden' });
+    await expect(cold).rejects.toMatchObject({ status: 403 });
+    expect(service.hasLoaded).toBe(false);
+    const denied = service.loadFirst();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('secret')], nextCursor: null }));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush({ status: 401, data: null });
+    await expect(denied).rejects.toMatchObject({ httpStatus: 401 });
+    expect(service.items).toEqual([]);
+    const old = service.loadFirst();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(null, { status: 503, statusText: 'Unavailable' });
+    ++dataService.sessionEpoch;
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('other-account')], nextCursor: null }));
+    await old;
+    expect(service.items).toEqual([]);
+    expect(service.unreadUnavailable).toBe(false);
+  });
+
+  it('bounds a hung unread counter and does not reuse an earlier bulk cursor', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = service.loadFirst();
+      httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+        .flush(envelope({ items: [message('live')], nextCursor: null }));
+      const badge = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(badge.cancelled).toBe(true);
+      await pending;
+      expect(service.items[0]?.id).toBe('live');
+      expect(service.loading).toBe(false);
+      expect(service.unreadUnavailable).toBe(true);
+      const fresh = service.refresh();
+      flushFirstPage([message('live')], null, { total: 1, categories: { system: 1 }, beforeCursor: 'old' });
+      await fresh;
+      const bulk = service.markAllRead();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 1, categories: {}, beforeCursor: 5 }));
+      await expect(bulk).rejects.toBeTruthy();
+      expect(service.unreadUnavailable).toBe(true);
+      httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('loads the first page and summary with the V2 filter contract', async () => {
     const pending = service.loadFirst({
       category: 'device_sharing',

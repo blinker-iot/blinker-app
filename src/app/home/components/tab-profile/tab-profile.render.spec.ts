@@ -1,3 +1,4 @@
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
@@ -30,14 +31,19 @@ describe('profile entitlement production template', () => {
     const navigation = { navigateForward: vi.fn() };
     const auth = { logout: vi.fn() };
     const update = { currentVersion, hasNewVersion: false };
-    await TestBed.configureTestingModule({ imports: [TabProfileComponent], providers: [
+  const inbox = signal({ unreadTotal: 0, unreadUnavailable: false });
+  await TestBed.configureTestingModule({ imports: [TabProfileComponent], providers: [
       provideIonicAngular({ animated: false }), provideTranslateService(), provideRouter([]),
       { provide: DataService, useValue: data },
       { provide: UpdateService, useValue: update },
       { provide: AuthService, useValue: auth },
       { provide: DeviceV2SharingService, useValue: { getOwnedSharedDeviceCount: () => of(0) } },
       { provide: UserService, useValue: users },
-      { provide: MessageService, useValue: { unreadTotal: 0, init: vi.fn(async () => undefined) } },
+    { provide: MessageService, useValue: {
+      get unreadTotal() { return inbox().unreadTotal; },
+      get unreadUnavailable() { return inbox().unreadUnavailable; },
+      init: vi.fn(async () => undefined),
+    } },
       { provide: NavController, useValue: navigation },
     ] }).compileComponents();
     const translate = TestBed.inject(TranslateService);
@@ -52,7 +58,7 @@ describe('profile entitlement production template', () => {
     translate.use('zh-profile-test');
     const fixture = TestBed.createComponent(TabProfileComponent);
     fixture.autoDetectChanges(); await fixture.whenStable();
-    return { fixture, data, users, navigation, auth, update, element: fixture.nativeElement as HTMLElement };
+  return { fixture, data, users, navigation, auth, update, inbox, element: fixture.nativeElement as HTMLElement };
   }
 
   it.each([['Free', 7], ['Pro', 1]] as const)('renders %s and its returned quota without a hard-coded plan allowance', async (name, limit) => {
@@ -70,6 +76,17 @@ describe('profile entitlement production template', () => {
     const h = await render(name, limit, used);
     expect(h.element.querySelector('.plan-badge')?.textContent?.trim()).toBe(badge);
     expect(h.element.querySelector('.device-quota')?.textContent?.trim()).toBe(quota);
+  });
+
+  it('hides an out-of-date inbox badge until a fresh unread summary arrives', async () => {
+    const h = await render('Pro', 3, 2);
+    h.inbox.set({ unreadUnavailable: true, unreadTotal: 8 });
+    h.fixture.detectChanges();
+    expect(h.element.querySelector('.notice-badge')).toBeNull();
+    expect(h.fixture.componentInstance.messageButtonLabel).toContain('未读数暂不可用');
+    h.inbox.set({ unreadUnavailable: false, unreadTotal: 2 });
+    h.fixture.detectChanges();
+    expect(h.element.querySelector('.notice-badge')?.textContent?.trim()).toBe('2');
   });
 
   it('keeps a failed explicit refresh read-only and displays the last account data with a recovery hint', async () => {

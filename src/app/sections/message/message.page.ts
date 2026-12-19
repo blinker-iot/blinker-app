@@ -508,7 +508,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.destroyed || !this.visible || this.markingAllRead || this.unreadTotal === 0) return;
+    if (this.destroyed || !this.visible || this.markingAllRead || this.messageService.unreadUnavailable || this.unreadTotal === 0) return;
 
     const epoch = this.messageService.sessionEpoch;
     this.markingAllRead = true;

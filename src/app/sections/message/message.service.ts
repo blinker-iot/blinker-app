@@ -1,6 +1,6 @@
 import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
 import { Injectable, NgZone, signal } from '@angular/core';
-import { filter, firstValueFrom, take, tap, timeout } from 'rxjs';
+import { filter, firstValueFrom, take, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
   AilyResponse,
@@ -26,6 +26,8 @@ interface RequestContext {
   generation: number;
 }
 
+class InvalidUnreadSummary extends Error {}
+
 @Injectable({ providedIn: 'root' })
 export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
@@ -35,6 +37,7 @@ export class MessageService {
   // independently, including when the screen is idle and no tap follows.
   private readonly currentItems = signal<MessageItem[]>([]);
   private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
+  private readonly summaryUnavailable = signal(false);
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
@@ -122,6 +125,11 @@ export class MessageService {
     return this.summary.total;
   }
 
+  get unreadUnavailable(): boolean {
+    this.syncSession();
+    return this.summaryUnavailable();
+  }
+
   get hasMore(): boolean {
     return this.nextCursor !== null;
   }
@@ -162,15 +170,15 @@ export class MessageService {
     this.currentErrorMessage = null;
 
     try {
-      const [pageResponse, summaryResponse] = await Promise.all([
+      const [pageResponse, summary] = await Promise.all([
         firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
           API.MESSAGE.COLLECTION,
           { params: this.listParams(normalizedFilters) },
         )),
-        firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
-          API.MESSAGE.UNREAD_SUMMARY,
-        )).catch(error => {
-          if (summaryRequestId !== this.summaryRequestId) return null;
+        this.fetchSummary().catch(error => {
+          // A failed counter must not discard a successful inbox page.
+          // Access denial still fails the whole request.
+          if (summaryRequestId !== this.summaryRequestId || this.counterUnavailable(error)) return null;
           throw error;
         }),
       ]);
@@ -179,16 +187,15 @@ export class MessageService {
       const page = this.responseData(pageResponse);
       this.currentItems.set(this.dedupe([], page.items, normalizedFilters));
       this.currentNextCursor = page.nextCursor;
-      if (summaryResponse && summaryRequestId === this.summaryRequestId) {
-        this.currentSummary.set(this.responseData(summaryResponse));
+      if (summaryRequestId === this.summaryRequestId) {
+        this.summaryUnavailable.set(!summary);
+        if (summary) this.currentSummary.set(summary);
       }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
       this.scheduleExpiration();
     } catch (error) {
-      if (!this.isCurrent(context)
-        || listRequestId !== this.listRequestId
-        || summaryRequestId !== this.summaryRequestId) return;
+      if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
       this.currentErrorMessage = this.errorMessageFor(error);
       throw error;
     } finally {
@@ -397,6 +404,7 @@ export class MessageService {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.currentItems.set([]);
     this.currentSummary.set(this.emptySummary());
+    this.summaryUnavailable.set(false);
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
     this.loaded = false;
@@ -538,6 +546,30 @@ export class MessageService {
     });
   }
 
+  private counterUnavailable(error: unknown): boolean {
+    if (error instanceof TimeoutError || error instanceof InvalidUnreadSummary) return true;
+    const status = error instanceof GatewayHttpError ? error.httpStatus
+      : error instanceof HttpErrorResponse ? error.status : undefined;
+    return status !== undefined && (status === 0 || status === 408 || status === 429 || status >= 500);
+  }
+
+  private async fetchSummary(): Promise<UnreadSummary> {
+    const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
+      API.MESSAGE.UNREAD_SUMMARY,
+    ).pipe(timeout(15000)));
+    const value = response?.data;
+    if (response?.status === 401 || response?.status === 403) {
+      throw new GatewayHttpError({ httpStatus: response.status, code: 'MESSAGE_ACCESS_DENIED', message: '消息访问受限' });
+    }
+    if (response?.status !== 200 || !value || !Number.isSafeInteger(value.total) || value.total < 0
+      || !value.categories || typeof value.categories !== 'object' || Array.isArray(value.categories)
+      || Object.values(value.categories).some(count => !Number.isSafeInteger(count) || count < 0)
+      || (value.beforeCursor !== null && (typeof value.beforeCursor !== 'string' || !value.beforeCursor.trim()))) {
+      throw new InvalidUnreadSummary();
+    }
+    return value;
+  }
+
   private async refreshUnreadSummary(silent = false): Promise<UnreadSummary | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
@@ -545,18 +577,21 @@ export class MessageService {
     const requestId = ++this.summaryRequestId;
     if (!silent) this.currentErrorMessage = null;
     try {
-      const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
-        API.MESSAGE.UNREAD_SUMMARY,
-      ));
+      const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
-      const summary = this.responseData(response);
       // A push can replace the badge, but the user's mark-all action still
       // needs exactly its own beforeCursor, never the newer push snapshot.
-      if (requestId === this.summaryRequestId) this.currentSummary.set(summary);
+      if (requestId === this.summaryRequestId) {
+        this.currentSummary.set(summary);
+        this.summaryUnavailable.set(false);
+      }
       return summary;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (!silent && requestId === this.summaryRequestId) this.currentErrorMessage = this.errorMessageFor(error);
+      if (requestId === this.summaryRequestId) {
+        if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
+        if (!silent) this.currentErrorMessage = this.errorMessageFor(error);
+      }
       throw error;
     }
   }

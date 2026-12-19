@@ -85,7 +85,7 @@ function message(overrides: Partial<MessageItem> = {}): MessageItem {
 function messageService() {
   return { sessionEpoch: 1, items: [] as MessageItem[],
     summary: { total: 0, categories: {} as Record<string, number>, beforeCursor: null },
-    unreadTotal: 0, hasMore: false, hasLoaded: true, loading: false, loadingMore: false,
+    unreadTotal: 0, unreadUnavailable: false, hasMore: false, hasLoaded: true, loading: false, loadingMore: false,
     errorMessage: null as string | null,
     init: vi.fn(async () => undefined), loadFirst: vi.fn(async () => undefined),
     refresh: vi.fn(async () => undefined), loadMore: vi.fn(async () => undefined),
@@ -250,6 +250,24 @@ describe('UI36 feedback production template preserves local draft and submission
 });
 
 describe('UI36 message production template preserves list, detail and session boundaries', () => {
+  it('keeps messages available without claiming a stale unread count or offering a bulk action', async () => {
+    const f = await renderMessages(service => {
+      service.items = [message()];
+      service.unreadUnavailable = true;
+      service.unreadTotal = 8;
+      service.summary.categories = { device_sharing: 8 };
+    });
+    expect(f.element.querySelector('.message-open')).toBeTruthy();
+    expect(f.element.textContent).toContain('未读数暂不可用');
+    expect(f.element.textContent).not.toContain('8 条未读');
+    expect(f.element.textContent).not.toContain('分享 8');
+    expect((f.element.querySelector('.header-action') as any).disabled).toBe(true);
+    await f.page.markAllRead();
+    expect(f.service.markAllRead).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.status-banner button')!.click();
+    expect(f.service.loadFirst).toHaveBeenCalledTimes(1);
+  });
+
   afterEach(() => TestBed.resetTestingModule());
 
   it('shows the existing loading state without exposing an empty state or making write calls', async () => {

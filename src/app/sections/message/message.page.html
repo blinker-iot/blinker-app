@@ -16,9 +16,9 @@
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
-
-        [attr.aria-label]="unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
-        [disabled]="markingAllRead || unreadTotal === 0"
+        [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
+          unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
+        [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
       >
         @if (markingAllRead) {
@@ -174,23 +174,24 @@
       <span>新消息将显示在这里</span>
     </div>
     } @else if (messages.length > 0) {
-      @if (messageService.errorMessage) {
+      @if (messageService.errorMessage || messageService.unreadUnavailable) {
       <div class="status-banner status-banner--error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
-        <span>{{ messageService.errorMessage }}</span>
+        <span>{{ messageService.errorMessage || '未读数暂不可用' }}</span>
         <button type="button" (click)="loadFirst()">重试</button>
       </div>
       }
 
     <div class="message-summary" aria-live="polite">
       <span>按服务端时间排序</span>
-      <span class="message-summary-counts">
-        @if (sharingUnreadCount > 0) {
-        <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
-        }
-
-        <strong>{{ unreadTotal }} 条未读</strong>
-      </span>
+      @if (!messageService.unreadUnavailable) {
+        <span class="message-summary-counts">
+          @if (sharingUnreadCount > 0) {
+            <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
+          }
+          <strong>{{ unreadTotal }} 条未读</strong>
+        </span>
+      }
     </div>
     <section class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
