@@ -54,15 +54,91 @@ describe('Native startup acknowledgement', () => {
     } finally { outlet.remove(); }
   });
 
+  it('accepts a slow first route after ten seconds only once two visible frames agree', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    const outlet = document.createElement('ion-app');
+    const ready = acknowledgeRenderedApp(native);
+    try {
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      outlet.innerHTML = '<ion-router-outlet><section class="ion-page"><main><p></p></main></section></ion-router-outlet>';
+      document.body.append(outlet);
+      visibleBox(outlet.querySelector('main')!);
+      await vi.advanceTimersByTimeAsync(16);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(48);
+      expect(await ready).toBe(true);
+      expect(native.notifyAppReady).toHaveBeenCalledOnce();
+    } finally { outlet.remove(); }
+  });
+
   it('abandons an unpainted foreground document and ignores later visibility changes', async () => {
     vi.useFakeTimers();
     const native = fixture();
     const ready = acknowledgeRenderedApp(native);
-    await vi.advanceTimersByTimeAsync(9001);
+    await vi.advanceTimersByTimeAsync(25001);
     expect(await ready).toBe(false);
     document.dispatchEvent(new Event('visibilitychange'));
     expect(vi.getTimerCount()).toBe(0);
     expect(native.notifyAppReady).not.toHaveBeenCalled();
+  });
+
+  it('does not grant a startup redirect a new window after a slow bridge read', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    const login = document.createElement('app-login');
+    native.current.mockReset().mockResolvedValueOnce({ bundle: active }).mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 24000));
+      return { bundle: active };
+    }).mockResolvedValue({ bundle: confirmed });
+    const paint = vi.fn(page).mockResolvedValueOnce(route).mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1500));
+      return login;
+    });
+    const ready = acknowledgeRenderedApp(native, paint, () => login);
+    await vi.advanceTimersByTimeAsync(26000);
+    expect(await ready).toBe(false);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset['otaVersion']).toBeUndefined();
+  });
+
+  it('ignores a late native identity read after the foreground deadline', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    native.current.mockReset().mockResolvedValueOnce({ bundle: active }).mockImplementationOnce(async () => {
+      await new Promise(resolve => setTimeout(resolve, 26000));
+      return { bundle: active };
+    }).mockResolvedValue({ bundle: confirmed });
+    const ready = acknowledgeRenderedApp(native, page, () => route);
+    await vi.advanceTimersByTimeAsync(20000);
+    // A repeated visible event invalidates a paint but gives no extra time.
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(5001);
+    expect(await ready).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(native.current).toHaveBeenCalledTimes(2);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retires a stalled acknowledgement without a second call or a late success marker', async () => {
+    vi.useFakeTimers();
+    const native = fixture();
+    let confirm!: () => void;
+    native.notifyAppReady.mockImplementationOnce(() => new Promise(resolve => {
+      confirm = () => resolve({ bundle: confirmed });
+    }));
+    const ready = acknowledgeRenderedApp(native, page, () => route);
+    await vi.advanceTimersByTimeAsync(25001);
+    expect(await ready).toBe(false);
+    confirm();
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(native.notifyAppReady).toHaveBeenCalledOnce();
+    expect(native.current).toHaveBeenCalledTimes(2);
+    expect(document.documentElement.dataset['otaStatus']).toBeUndefined();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('requires two frames of the same visible tab, not the enclosing home route', async () => {

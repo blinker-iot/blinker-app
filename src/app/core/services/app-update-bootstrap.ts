@@ -38,20 +38,22 @@ export function renderedRoute(doc: Document): Element | undefined {
   return visible;
 }
 
-function paintedPage(): Promise<Element | undefined> {
+// Our native profiles allow 30 s from launch/reload or return to foreground.
+// JS starts later. Keep a margin for startup and the native ready round trip.
+const FOREGROUND_READY_MS = 25_000;
+
+function paintedPage(signal: AbortSignal): Promise<Element | undefined> {
   return new Promise(resolve => {
     let previous: Element | undefined;
     let frame = 0;
-    let timeout: ReturnType<typeof setTimeout> | undefined;
     const stop = () => {
-      clearTimeout(timeout);
       cancelAnimationFrame(frame);
       previous = undefined;
     };
     const finish = (page?: Element) => {
       stop();
       document.removeEventListener('visibilitychange', watch);
-      window.removeEventListener('pagehide', abandon);
+      signal.removeEventListener('abort', abandon);
       resolve(page);
     };
     const abandon = () => finish();
@@ -66,11 +68,11 @@ function paintedPage(): Promise<Element | undefined> {
     const watch = () => {
       stop();
       if (document.visibilityState !== 'visible') return;
-      timeout = setTimeout(abandon, 9000);
       frame = requestAnimationFrame(sample);
     };
+    if (signal.aborted) return abandon();
     document.addEventListener('visibilitychange', watch);
-    window.addEventListener('pagehide', abandon);
+    signal.addEventListener('abort', abandon);
     watch();
   });
 }
@@ -84,22 +86,39 @@ function same(a: AppBundle, b?: AppBundle): boolean {
 export async function acknowledgeRenderedApp(native: StartupPort,
   paint = paintedPage, currentPage = () => renderedRoute(document)): Promise<boolean> {
   let visit = 0;
-  let retired = false;
-  const changed = () => { visit++; };
-  const retire = () => { retired = true; };
+  const lifetime = new AbortController();
+  const retire = () => lifetime.abort();
+  const retired = new Promise<undefined>(resolve => {
+    lifetime.signal.addEventListener('abort', () => resolve(undefined), { once: true });
+  });
+  // Bridge calls cannot be cancelled. Stop observing them at retirement, and
+  // check the clock as well in case a busy WebView delayed the timeout task.
+  const observe = <T>(request: Promise<T>) => Promise.race([request, retired]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let deadline: number | undefined;
+  const expired = () => lifetime.signal.aborted || (deadline !== undefined && performance.now() >= deadline);
+  const changed = () => {
+    visit++;
+    const visible = document.visibilityState === 'visible';
+    if (visible === (deadline !== undefined)) return;
+    clearTimeout(timer);
+    deadline = visible ? performance.now() + FOREGROUND_READY_MS : undefined;
+    if (visible) timer = setTimeout(retire, FOREGROUND_READY_MS);
+  };
   document.addEventListener('visibilitychange', changed);
   window.addEventListener('pagehide', retire);
   try {
-    const start = (await native.current()).bundle;
-    if (retired || !same(start, start)) return false;
+    changed();
+    const start = (await observe(native.current()))?.bundle;
+    if (!start || expired() || !same(start, start)) return false;
     // A background transition during the bridge read invalidates the paint,
     // not the bundle. Resample before sending the single ready acknowledgement.
     let redirected = false;
     for (;;) {
-      const page = await paint();
-      if (!page || retired) return false;
+      const page = await observe(paint(lifetime.signal));
+      if (!page || expired()) return false;
       const paintedVisit = visit;
-      if (!same(start, (await native.current()).bundle) || retired) return false;
+      if (!same(start, (await observe(native.current()))?.bundle) || expired()) return false;
       if (paintedVisit !== visit) continue;
       if (page !== currentPage()) {
         // A startup redirect (e.g. to login) can finish during current().
@@ -110,9 +129,11 @@ export async function acknowledgeRenderedApp(native: StartupPort,
       }
       break;
     }
-    const receipt = await native.notifyAppReady();
-    const active = (await native.current()).bundle;
-    if (retired || !same(start, receipt?.bundle) || !same(start, active) || active.status !== 'success') return false;
+    if (expired() || document.visibilityState !== 'visible') return false;
+    const receipt = await observe(native.notifyAppReady());
+    if (!same(start, receipt?.bundle) || expired()) return false;
+    const active = (await observe(native.current()))?.bundle;
+    if (!active || expired() || !same(start, active) || active.status !== 'success') return false;
     const marker = document.documentElement.dataset;
     marker['otaVersion'] = active.version;
     marker['otaStatus'] = active.status;
@@ -122,8 +143,10 @@ export async function acknowledgeRenderedApp(native: StartupPort,
     // download, reload or acknowledge a second bundle here.
     return false;
   } finally {
+    clearTimeout(timer);
     document.removeEventListener('visibilitychange', changed);
     window.removeEventListener('pagehide', retire);
+    retire();
   }
 }
 

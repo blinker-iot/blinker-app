@@ -64,8 +64,18 @@ export class UpdateService implements OnDestroy {
   }
   private async initialize(): Promise<void> {
     if (!this.host.available()) { this.patch({ phase: 'unsupported' }); this.initialized = true; return; }
-    await this.snapshot();
-    if (!this.state.supported) { this.initialized = true; return; }
+    const mode = await this.observe(this.native.isAutoUpdateEnabled(), STATE_WAIT_MS);
+    if (typeof mode?.enabled !== 'boolean') throw new Error('INVALID_UPDATE_STATE');
+    if (this.destroyed) return;
+    this.nativeAutomatic = mode.enabled;
+    if (mode.enabled) {
+      // Native notifications are not retained. Subscribe before reading the
+      // running bundle, raw list and next, including on a cold foreground visit.
+      this.patch({ supported: true, nativeAutomatic: true });
+    } else {
+      await this.snapshot(mode);
+      if (!this.state.supported || this.destroyed) { this.initialized = true; return; }
+    }
     // JS cannot switch native autoUpdate. Never race its pre-JS updater.
     const preference = this.nativeAutomatic ? null : this.host.readPreference();
     this.patch({ preference, automatic: this.nativeAutomatic ? null : (preference ?? false) });
@@ -101,7 +111,11 @@ export class UpdateService implements OnDestroy {
         else this.listeners.push(...added);
       } catch (error) { listening = false; this.removeListeners(added); throw error; }
     }
+    if (this.destroyed) return;
+    // A setNext arriving mid-read queues one refresh behind init(), even
+    // when list and next disagree because the selection just changed.
     this.initialized = true;
+    if (mode.enabled) await this.snapshot(mode);
   }
   setAutomatic(value: boolean): Promise<boolean> {
     if (this.preferenceOperation) return Promise.resolve(false);
@@ -329,15 +343,18 @@ export class UpdateService implements OnDestroy {
     return this.pendingNative === 'check' && this.nativeAutomatic
       && ['current', 'activated', 'downloading', 'error'].includes(phase);
   }
-  private sameCandidate(expected: AppBundle, actual: AppBundle): boolean {
+  private sameIdentity(expected: AppBundle, actual: AppBundle): boolean {
     return actual.id === expected.id && actual.version === expected.version
-      && (actual.checksum ?? '') === (expected.checksum ?? '') && ['pending', 'success'].includes(actual.status);
+      && (actual.checksum ?? '') === (expected.checksum ?? '');
   }
-  private async snapshot(): Promise<AppBundle[]> {
+  private sameCandidate(expected: AppBundle, actual: AppBundle): boolean {
+    return this.sameIdentity(expected, actual) && ['pending', 'success'].includes(actual.status);
+  }
+  private async snapshot(mode?: { enabled: boolean }): Promise<AppBundle[]> {
     const receipt = this.lateDownload;
     const downloadRevision = this.downloadRevision;
     const [current, auto] = await this.observe(Promise.all([
-      this.native.current(), this.native.isAutoUpdateEnabled(),
+      this.native.current(), mode ?? this.native.isAutoUpdateEnabled(),
     ]), STATE_WAIT_MS);
     const active = this.bundle(current?.bundle);
     if (typeof auto?.enabled !== 'boolean') throw new Error('INVALID_UPDATE_STATE');
@@ -364,6 +381,7 @@ export class UpdateService implements OnDestroy {
     const nativeActivated = auto.enabled && this.selected && this.sameCandidate(this.selected, active);
     const changed = !!this.currentId && (this.currentId !== active.id || this.state.currentVersion !== active.version);
     const offeredNowActive = this.latest?.version === active.version;
+    let failedSelection = false;
     if (next != null) {
       const pending = this.bundle(next);
       const matches = bundles.filter(bundle => bundle.id === pending.id);
@@ -371,10 +389,15 @@ export class UpdateService implements OnDestroy {
       // the built-in package has no download entry and needs no JS mutation.
       const builtinRecovery = auto.enabled && active.id !== 'builtin' && pending.id === 'builtin'
         && pending.status === 'success' && !pending.checksum && matches.length === 0;
-      if (!builtinRecovery && (!['pending', 'success'].includes(pending.status)
+      // A failed native set() can leave the exact failed ID scheduled.
+      // Allow a fresh native check, never a JS retry, reset or installation.
+      failedSelection = auto.enabled && pending.id !== 'builtin' && pending.id !== active.id
+        && ['error', 'deleted'].includes(pending.status) && matches.length === 1
+        && matches[0].status === pending.status && this.sameIdentity(pending, matches[0]);
+      if (!builtinRecovery && !failedSelection && (!['pending', 'success'].includes(pending.status)
         || matches.length !== 1 || !this.sameCandidate(pending, matches[0])))
         throw new Error('NEXT_UNRESOLVED');
-      this.selected = pending;
+      this.selected = failedSelection ? undefined : pending;
     } else if (this.selected && (auto.enabled || changed || !bundles.some(bundle => this.sameCandidate(this.selected, bundle)))) this.selected = undefined;
     this.currentId = active.id;
     if (changed) { this.latest = undefined; this.queryComplete = false; }
@@ -389,8 +412,12 @@ export class UpdateService implements OnDestroy {
     }
     if (changed || auto.enabled) this.lateDownload = undefined;
     if (this.selected?.id === active.id) this.selected = undefined;
-    const observed = bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
+    // A confirmed native selection is visible even if raw history still
+    // contains an unrelated worker. Keep the worker guard for all actions.
+    const observed = auto.enabled && this.selected ? 'ready'
+      : bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
       : this.nativeWorking ? 'downloading' : this.selected ? 'ready'
+      : failedSelection ? 'error'
       : nativeActivated ? 'activated'
       : !auto.enabled && (previousSelectedId === active.id || (changed && offeredNowActive)) ? 'current'
       : changed ? 'idle'
@@ -399,9 +426,9 @@ export class UpdateService implements OnDestroy {
     const phase = this.pendingNative && !this.hasQueueResult(observed) ? 'waiting' : observed;
     this.patch({ supported: true, currentVersion: active.version, phase, nativeWorking: this.nativeWorking || !!this.pendingNative,
       nativeAutomatic: auto.enabled, automatic: auto.enabled ? null : (this.state.preference ?? false),
-      ...(phase !== 'error' ? { error: null } : {}),
+      ...(phase !== 'error' ? { error: null } : failedSelection ? { error: 'apply' as const } : {}),
       ...(this.selected ? { availableVersion: this.selected.version }
-        : previousSelectedId || changed ? { availableVersion: '', cached: false, progress: null } : {}) });
+        : previousSelectedId || changed || failedSelection ? { availableVersion: '', cached: false, progress: null } : {}) });
     return bundles;
   }
   private nativeEvent(name: string, event: any): void {
