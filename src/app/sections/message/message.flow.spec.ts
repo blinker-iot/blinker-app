@@ -432,6 +432,33 @@ describe('MessagePage with MessageService', () => {
     expect(page.detailItem).toMatchObject({ id: 'new', unread: false });
   });
 
+  it.each(['read-ack', 'read-error', 'counter-error'] as const)('keeps the current retry through an older %s', async outcome => {
+    const f = inbox(), old = new Subject<HttpEvent<unknown>>();
+    const page = f.enter();
+    await tick();
+    const read = { ...item('first'), unread: false, readAt: 123 };
+    const endpoint = outcome === 'counter-error' ? api.UNREAD_SUMMARY : api.READ('first');
+    if (outcome === 'counter-error') f.server.items = [read];
+    f.server.override = req => req.url === endpoint ? old : undefined;
+    f.routeTo('first');
+    await tick();
+    expect(f.calls.at(-1)?.url).toBe(endpoint);
+    f.server.online = false;
+    f.routeTo('new');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    f.server.online = true;
+    if (outcome === 'read-ack') {
+      f.server.items = [read];
+      old.next(response({ id: 'first', readAt: 123 }));
+    } else old.error(new HttpErrorResponse({ status: 503 }));
+    await tick();
+    expect(page.messages[0].unread).toBe(outcome === 'read-error');
+    expect(page.pageError).toContain('网络');
+    expect(f.service.retryTarget).toEqual({ detailId: 'new' });
+    expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(outcome === 'counter-error' ? 0 : 1);
+  });
+
   it.each(['', '  ', 'repeat'])('stops on an unusable next cursor without losing valid rows (%j)', async cursor => {
     const f = inbox();
     f.server.override = req => {

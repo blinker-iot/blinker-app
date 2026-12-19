@@ -57,6 +57,8 @@ export class MessageService {
   private readonly pageChanges = new Map<string, number | null>();
   // Only the currently opened detail may reconcile the inbox or own a retry.
   private pendingDetail?: { id: string; readAt?: number | null };
+  // Read receipts and counter requests may outlive the detail GET.
+  private detailRevision = 0;
   private expirationTimer?: ReturnType<typeof setTimeout>;
   private expirationEpoch = 0;
   private readonly expirationChecks = new Map<string, Promise<boolean>>();
@@ -264,6 +266,7 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const pending: { id: string; readAt?: number | null } = { id: messageId };
+    this.detailRevision++;
     this.pendingDetail = pending;
     this.currentError = null;
 
@@ -311,6 +314,7 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
+    const owner = this.detailRevision;
     this.currentError = null;
 
     try {
@@ -320,17 +324,19 @@ export class MessageService {
       ));
       if (!this.isCurrent(context)) return null;
       const result = this.responseData(response);
+      // A confirmed read still belongs to its row, but an older detail must
+      // not clear or replace the current notification's retry.
       this.applyRead(messageId, result.readAt);
-      await this.bestEffortUnreadSummary();
+      await this.bestEffortUnreadSummary(owner);
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
       if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
         this.removeLocalItem(messageId);
-        await this.bestEffortUnreadSummary();
+        await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      this.currentError = { message: this.errorMessageFor(error) };
+      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -578,12 +584,12 @@ export class MessageService {
     return value;
   }
 
-  private async refreshUnreadSummary(silent = false): Promise<UnreadSummary | null> {
+  private async refreshUnreadSummary(silent = false, owner = this.detailRevision): Promise<UnreadSummary | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    if (!silent) this.currentError = null;
+    if (!silent && owner === this.detailRevision) this.currentError = null;
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
@@ -598,15 +604,15 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       if (requestId === this.summaryRequestId) {
         if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
-        if (!silent) this.currentError = { message: this.errorMessageFor(error) };
+        if (!silent && owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
       }
       throw error;
     }
   }
 
-  private async bestEffortUnreadSummary(): Promise<void> {
+  private async bestEffortUnreadSummary(owner = this.detailRevision): Promise<void> {
     try {
-      await this.refreshUnreadSummary();
+      await this.refreshUnreadSummary(false, owner);
     } catch {
       // The mutation already succeeded; errorMessage exposes the refresh failure.
     }
