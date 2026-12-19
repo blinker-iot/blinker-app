@@ -12,9 +12,11 @@ import { NavController } from '@ionic/angular';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService } from '@ngx-translate/core';
 import { DataService } from 'src/app/core/services/data.service';
+import { GatewayHttpError } from 'src/app/core/model/response.model';
 import { FeedbackPage } from './feedback.component';
 import {
   FeedbackDiagnostics,
+  FeedbackOutcomeUnknown,
   FeedbackService,
   FeedbackSubmitResult,
 } from './feedback.service';
@@ -265,6 +267,75 @@ describe('FeedbackPage', () => {
     expect(page.errorMessage).toContain('网络连接异常');
     expect(page.isSubmitting).toBe(false);
     expect(page.submissionRecorded).toBe(false);
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps an uncertain submission locked with the exact preview through navigation and reload', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    const first = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValueOnce(first.promise);
+    const pending = page.submit();
+    reopen();
+    expect(page.isSubmitting).toBe(true);
+    expect(page.errorMessage).toBe('');
+    first.reject(new FeedbackOutcomeUnknown());
+    await pending;
+    expect(page.submissionRecorded).toBe(false);
+    expect(page.errorMessage).toContain('提交结果尚未确认');
+    reopen();
+    await fixture.whenStable(); // NgModel applies disabled to native controls asynchronously.
+    fixture.detectChanges();
+    for (const control of fixture.nativeElement.querySelectorAll('input,textarea,.type-option,.diagnostics-controls button,button[type=submit]')) {
+      expect(control.disabled, control.name || control.className).toBe(true);
+    }
+    await page.submit();
+    await page.refreshDiagnostics();
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(diagnosticsMock.collect).toHaveBeenCalledTimes(1);
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    expect(page.errorMessage).not.toContain('反馈已保存');
+    const resume = fixture.nativeElement.querySelector('.feedback-resume');
+    expect(resume).not.toBeNull();
+    resume.click();
+    fixture.detectChanges();
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(false);
+    expect(page.errorMessage).toBe('');
+    expect(page.diagnosticsPreview).toBe(preview);
+    reopen();
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(false);
+  });
+
+  it('marks a draft before dispatch and recovers it conservatively if the webview disappears', async () => {
+    const pending = deferred<FeedbackSubmitResult>();
+    feedbackService.newFeedback.mockReturnValue(pending.promise);
+    const first = page.submit();
+    const key = 'blinker_feedback_draft';
+    const interrupted = localStorage.getItem(key)!;
+    expect(JSON.parse(interrupted).submissionUnknown).toBe(true);
+    pending.resolve({status:'complete',feedbackId:3,diagnosticsStatus:'NOT_INCLUDED'});
+    await first;
+    expect(localStorage.getItem(key)).toBeNull();
+    localStorage.setItem(key, interrupted);
+    reopen();
+    expect(page.errorMessage).toContain('提交结果尚未确认');
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the editable draft after an explicit rejection and clears the in-flight marker', async () => {
+    feedbackService.newFeedback.mockRejectedValueOnce(new GatewayHttpError({
+      httpStatus:400, code:'INVALID_REQUEST', message:'PRIVATE_FEEDBACK',
+    }));
+    await page.submit();
+    expect(page.errorMessage).toContain('校验');
+    expect(page.errorMessage).not.toContain('PRIVATE_FEEDBACK');
+    expect(page.errorMessage).not.toContain('诊断日志');
+    reopen();
+    expect(page.content).toBe('设备控制后一直没有任何响应');
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(false);
     expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
   });
 

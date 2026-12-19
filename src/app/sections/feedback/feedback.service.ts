@@ -61,6 +61,17 @@ export interface FeedbackSubmitOptions {
 }
 export type FeedbackDiagnosticsStatus = 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
 
+/** A POST may already have been saved even though its receipt never arrived. */
+export class FeedbackOutcomeUnknown extends Error {
+  constructor() { super('FEEDBACK_OUTCOME_UNKNOWN'); }
+}
+
+export function feedbackHttpStatus(error: unknown): number | undefined {
+  if (error instanceof GatewayHttpError) return error.httpStatus;
+  if (error instanceof HttpErrorResponse) return error.status;
+  return undefined;
+}
+
 export interface FeedbackSubmitResult {
   diagnosticsStatus?: FeedbackDiagnosticsStatus;
   status: 'complete' | 'partial';
@@ -106,8 +117,9 @@ export class FeedbackService {
         && data['diagnosticsEvents'] === expected.events ? 'CONFIRMED' : 'UNCONFIRMED';
     };
     if (options?.isCurrent && !options.isCurrent()) throw new Error('FEEDBACK_SESSION_CHANGED');
+    let response: FeedbackSubmitResponse;
     try {
-      const response = await firstValueFrom(
+      response = await firstValueFrom(
         this.http.post<FeedbackSubmitResponse>(API.FEEDBACK.SUBMIT, {
           title,
           content,
@@ -117,21 +129,21 @@ export class FeedbackService {
           email: 'email' in feedback ? feedback.email : undefined,
         })
       );
-
-      if (response.status !== 201) {
-        throw new Error(
-          'Unexpected feedback response status: ' + response.status
-        );
-      }
-
-      return { ...this.toResult('complete', response.data), diagnosticsStatus: diagnosticStatus(response.data) };
     } catch (error) {
       const data = this.readErrorData(error);
       if (this.hasFeedbackId(data?.feedbackId)) {
         return { ...this.toResult('partial', data), diagnosticsStatus: diagnosticStatus(data) };
       }
-      throw error;
+      const status = feedbackHttpStatus(error);
+      if (status !== undefined && status >= 400 && status < 500 && status !== 408) throw error;
+      throw new FeedbackOutcomeUnknown();
     }
+    if (!this.hasFeedbackId(response?.data?.feedbackId)) throw new FeedbackOutcomeUnknown();
+    // A usable receipt with a failed or unfinished issue still proves storage.
+    const complete = response.status === 201 && response.data.issueStatus !== 'failed'
+      && response.data.issueStatus !== 'pending';
+    return { ...this.toResult(complete ? 'complete' : 'partial', response.data),
+      diagnosticsStatus: diagnosticStatus(response.data) };
   }
 
   async uploadImage(file: Blob, filename = 'feedback-image'): Promise<string> {
@@ -166,8 +178,11 @@ export class FeedbackService {
   }
 
   private hasFeedbackId(value: unknown): value is string | number {
-    return (typeof value === 'string' && value.trim().length > 0)
-      || (typeof value === 'number' && Number.isFinite(value));
+    if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0;
+    // Some older deployments return opaque identifiers such as feedback-1.
+    if (typeof value !== 'string' || !value || /\s/.test(value)) return false;
+    if (/^[1-9]\d*$/.test(value)) return true;
+    return Number.isNaN(Number(value)) && !/^(?:null|undefined|nan|true|false)$/i.test(value);
   }
 
   private toResult(

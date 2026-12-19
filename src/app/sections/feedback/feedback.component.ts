@@ -20,7 +20,13 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { TranslatePipe } from '@ngx-translate/core';
-import { FeedbackDiagnostics, FeedbackService, FeedbackSubmitResult } from './feedback.service';
+import {
+  FeedbackDiagnostics,
+  FeedbackOutcomeUnknown,
+  FeedbackService,
+  FeedbackSubmitResult,
+  feedbackHttpStatus,
+} from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { DataService } from 'src/app/core/services/data.service';
@@ -43,6 +49,7 @@ interface FeedbackDraft {
   includeDiagnostics?: boolean;
   diagnosticsSnapshot?: FeedbackDiagnosticSnapshot | null;
   submissionRecorded?: boolean;
+  submissionUnknown?: boolean;
   submissionStatus?: 'complete' | 'partial';
   diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
 }
@@ -125,6 +132,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   diagnosticsNotice = '';
   submittedDiagnosticsPreview = '';
   submissionRecorded = false;
+  submissionUnknown = false;
   submissionStatus?: 'complete' | 'partial';
   diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
   private diagnosticsCollection?: Promise<void>;
@@ -133,6 +141,10 @@ export class FeedbackPage implements OnInit, OnDestroy {
   isSubmitting = false;
   isDone = false;
   errorMessage = '';
+
+  get formLocked(): boolean {
+    return this.isSubmitting || this.submissionRecorded || this.submissionUnknown;
+  }
 
   get selectedTypeLabel(): string {
     return (
@@ -169,7 +181,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.submittedDiagnosticsPreview = this.diagnosticsPreview;
       return;
     }
-    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.submissionRecorded) void this.refreshDiagnostics();
+    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.formLocked) void this.refreshDiagnostics();
   }
 
   ngOnDestroy(): void {
@@ -180,19 +192,20 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   selectType(type: FeedbackTypeId): void {
-    if (this.isSubmitting) return;
+    if (this.formLocked) return;
     this.feedbackType = type;
     this.errorMessage = '';
     this.saveDraft();
   }
 
   onFormChange(): void {
+    if (this.formLocked) return;
     this.errorMessage = '';
     this.saveDraft();
   }
 
   async submit(): Promise<void> {
-    if (this.destroyed || !this.isCurrentSession() || this.isSubmitting || this.submissionRecorded) return;
+    if (this.destroyed || !this.isCurrentSession() || this.formLocked) return;
     // Never queue a form/keyboard submission for a snapshot the user has
     // not seen yet. Opting out still permits immediate text-only feedback.
     if (this.includeDiagnostics && this.diagnosticsLoading) return;
@@ -230,7 +243,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
         (type) => type.value === this.feedbackType
       );
       const snapshot = this.includeDiagnostics ? this.diagnosticsSnapshot : null;
-      const draft = this.serializeDraft();
+      // A full WebView restart loses the in-memory request. In that case the
+      // saved draft must remain unavailable for submission until reviewed.
+      const draft = this.serializeDraft(true);
       this.writeDraft(draft);
       pending = { sender: this, draft, pages: new Set([this]) };
       pendingSubmissions.set(this.dataService, pending);
@@ -246,16 +261,19 @@ export class FeedbackPage implements OnInit, OnDestroy {
 
       if (!this.isCurrentSession()) return;
       if (!result) {
-        for (const page of pending.pages) page.errorMessage = '提交失败，请稍后重试';
+        for (const page of pending.pages) page.showFailure('提交失败，请稍后重试');
         return;
       }
 
       this.recordAction(result.status === 'partial' ? 'FEEDBACK_SUBMIT_PARTIAL' : 'FEEDBACK_SUBMIT_COMPLETE');
       for (const page of pending.pages) page.applyReceipt(result, !!snapshot);
-    } catch {
+    } catch (error) {
       if (!this.isCurrentSession()) return;
       this.recordAction('FEEDBACK_SUBMIT_FAILED');
-      for (const page of pending?.pages ?? [this]) page.errorMessage = '网络连接异常，请稍后重试';
+      for (const page of pending?.pages ?? [this]) {
+        if (error instanceof FeedbackOutcomeUnknown) page.showUncertainSubmission();
+        else page.showFailure(page.failureMessage(feedbackHttpStatus(error)));
+      }
     } finally {
       if (pending && pendingSubmissions.get(this.dataService) === pending) pendingSubmissions.delete(this.dataService);
       for (const page of pending?.pages ?? [this]) {
@@ -263,6 +281,38 @@ export class FeedbackPage implements OnInit, OnDestroy {
         if (!page.destroyed) page.changes.markForCheck();
       }
     }
+  }
+
+  private failureMessage(status?: number): string {
+    if (status === 401 || status === 403) return '无法提交反馈，请检查登录状态和账号权限。';
+    if (status === 429) return '反馈提交过于频繁，请稍后再试。';
+    if (status === 400 || status === 413 || status === 422) {
+      return this.includeDiagnostics && this.diagnosticsSnapshot
+        ? '反馈未通过校验，请检查填写内容，或取消附带诊断日志后再提交。'
+        : '反馈未通过校验，请检查填写内容后再提交。';
+    }
+    if (status !== undefined && status >= 400 && status < 500) return '服务器拒绝了本次反馈，请检查后再提交。';
+    return '网络连接异常，请稍后重试';
+  }
+
+  private showFailure(message: string): void {
+    this.errorMessage = message;
+    this.saveDraft();
+  }
+
+  private showUncertainSubmission(): void {
+    this.submissionUnknown = true;
+    this.errorMessage = '提交结果尚未确认，反馈可能已送达。请先核对收件情况，避免重复提交。';
+    this.diagnosticsNotice = this.diagnosticsSnapshot ? '上次提交的诊断预览已保留，接收情况未知。' : '';
+  }
+
+  resumeDraft(): void {
+    if (!this.submissionUnknown || this.isSubmitting || this.destroyed || !this.isCurrentSession()) return;
+    this.submissionUnknown = false;
+    this.errorMessage = '';
+    this.diagnosticsNotice = this.diagnosticsSnapshot ? '已保留上次的诊断日志，可刷新后再提交。'
+      : this.includeDiagnostics ? '未附带日志，可刷新后再提交。' : '';
+    this.saveDraft();
   }
 
   private applyReceipt(result: FeedbackSubmitResult, sentSnapshot: boolean): void {
@@ -280,7 +330,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   onDiagnosticsChange(): void {
-    if (this.isSubmitting || this.submissionRecorded) return;
+    if (this.formLocked) return;
     if (!this.includeDiagnostics) {
       ++this.captureGeneration;
       this.diagnosticsCollection = undefined;
@@ -294,7 +344,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   refreshDiagnostics(): Promise<void> {
-    if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.isSubmitting || this.submissionRecorded || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
+    if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
@@ -357,10 +407,11 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   writeNewFeedback(): void {
-    if (this.isSubmitting || !this.submissionRecorded) return;
+    if (this.isSubmitting || (!this.submissionRecorded && !this.submissionUnknown) || !this.isCurrentSession() || this.destroyed) return;
     this.clearDraft();
     this.title = ''; this.content = ''; this.email = ''; this.feedbackType = 'device';
     this.submissionRecorded = false; this.submissionStatus = undefined; this.diagnosticsReceipt = undefined;
+    this.submissionUnknown = false;
     this.errorMessage = ''; this.isDone = false; this.includeDiagnostics = true;
     this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.submittedDiagnosticsPreview = ''; this.diagnosticsNotice = '';
     this.saveDraft();
@@ -383,7 +434,8 @@ export class FeedbackPage implements OnInit, OnDestroy {
       if (!pending) return;
     }
     try {
-      const savedDraft = pending && pending.sender.storedDraft === this.storedDraft ? pending.draft : this.storedDraft;
+      const attached = pending && pending.sender.storedDraft === this.storedDraft;
+      const savedDraft = attached ? pending.draft : this.storedDraft;
       if (!savedDraft) return;
 
       this.unrecognizedDraft = true;
@@ -416,12 +468,13 @@ export class FeedbackPage implements OnInit, OnDestroy {
         } catch { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; }
       }
       if (this.submissionRecorded) this.describeReceipt();
+      else if (!attached && draft.submissionUnknown === true) this.showUncertainSubmission();
     } catch {
       console.warn('加载反馈草稿失败');
     }
   }
 
-  private serializeDraft(): string {
+  private serializeDraft(submissionUnknown = this.submissionUnknown): string {
     const draft: FeedbackDraft = {
       ownerId: this.ownerId,
       feedbackType: this.feedbackType,
@@ -431,6 +484,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
       includeDiagnostics: this.includeDiagnostics,
       diagnosticsSnapshot: this.includeDiagnostics ? this.diagnosticsSnapshot : null,
       submissionRecorded: this.submissionRecorded,
+      submissionUnknown: submissionUnknown || undefined,
       submissionStatus: this.submissionStatus,
       diagnosticsReceipt: this.diagnosticsReceipt,
     };

@@ -142,6 +142,46 @@ describe('FeedbackService', () => {
     await expect(pending).rejects.toBeInstanceOf(HttpErrorResponse);
   });
 
+  for (const feedbackId of [undefined, null, 0, -1, 3.5, '', '  ', false, '0', '-1', 'NaN', 'Infinity', 'null']) {
+    it('does not discard an unverified 201 receipt with ID ' + JSON.stringify(feedbackId), async () => {
+      const pending = service.newFeedback({ title: 'T', content: 'body' }, { diagnosticsSnapshot: null });
+      httpTesting.expectOne(API.FEEDBACK.SUBMIT).flush({ status: 201, data: { feedbackId } });
+      await expect(pending).rejects.toThrow('FEEDBACK_OUTCOME_UNKNOWN');
+      httpTesting.expectNone(API.FEEDBACK.SUBMIT);
+    });
+  }
+
+  for (const status of [0, 408, 503]) for (const data of [undefined, { feedbackId: -1 }]) {
+    it('reports an ambiguous submission on HTTP ' + status + ' with data ' + JSON.stringify(data), async () => {
+      const http = { post: vi.fn(() => throwError(() => new GatewayHttpError({
+        httpStatus: status, code: 'FEEDBACK_UNAVAILABLE', message: 'PRIVATE',
+        data,
+      }))) };
+      const sender = new FeedbackService(http as any, mocks);
+      await expect(sender.newFeedback({ title: 'T', content: 'body' }, { diagnosticsSnapshot: null }))
+        .rejects.toThrow('FEEDBACK_OUTCOME_UNKNOWN');
+      expect(http.post).toHaveBeenCalledOnce();
+    });
+  }
+
+  it('classifies a raw network disconnect after dispatch as uncertain without retrying', async () => {
+    const pending = service.newFeedback({ title: 'T', content: 'body' }, { diagnosticsSnapshot: null });
+    httpTesting.expectOne(API.FEEDBACK.SUBMIT).error(new ProgressEvent('error'));
+    await expect(pending).rejects.toThrow('FEEDBACK_OUTCOME_UNKNOWN');
+    httpTesting.expectNone(API.FEEDBACK.SUBMIT);
+  });
+
+  it('treats a post-commit 503 with pending issue and positive feedback ID as saved', async () => {
+    const pending = service.newFeedback({ title: 'T', content: 'body' }, { diagnosticsSnapshot: null });
+    httpTesting.expectOne(API.FEEDBACK.SUBMIT).flush(
+      { code: 'FEEDBACK_UNAVAILABLE', data: { feedbackId: 21, issueStatus: 'pending' } },
+      { status: 503, statusText: 'Service Unavailable' });
+    await expect(pending).resolves.toMatchObject({
+      status: 'partial', feedbackId: 21, issueStatus: 'pending', diagnosticsStatus: 'NOT_INCLUDED',
+    });
+    httpTesting.expectNone(API.FEEDBACK.SUBMIT);
+  });
+
   it('recognizes normalized Gateway partial-success errors', async () => {
     const http = {
       post: () => throwError(() => new GatewayHttpError({
