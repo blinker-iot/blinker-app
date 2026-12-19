@@ -335,18 +335,25 @@ export class TimerService implements OnDestroy {
     this.readFailed = true;
     this.fail(new Error(code));
   }
-  private async acquireDirect(controller: AbortController, route: TimerBleRoute): Promise<void> {
+  private async acquireDirect(controller: AbortController, route: TimerBleRoute, readDeadline: number): Promise<number> {
     const id = this.id;
     const owner = this.direct;
     if (!owner) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
     const deadline = performance.now() + CONNECTION_BUDGET_MS;
     this.assertCurrent(controller);
-    if (!await this.bounded(controller, () => route.hasCredential(id), deadline, 'TASK_BLE_CONNECTION_REQUIRED')) {
+    if (!await this.bounded(controller, () => route.hasCredential(id), readDeadline, 'TASK_BLE_CREDENTIAL_TIMEOUT')) {
       throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
     }
     this.assertCurrent(controller);
+    // Only cold native acquisition has a separate budget. With an existing
+    // link (e.g. a retained panel), owner synchronization is part of the read.
+    const connected = route.connected(id);
+    const started = performance.now();
+    if (started >= readDeadline) throw Error('TASK_READBACK_TIMEOUT');
     const link = owner.link = route.open(id, controller.signal);
-    await this.bounded(controller, () => link.ready, deadline, 'TASK_BLE_CONNECTION_REQUIRED');
+    await this.bounded(controller, () => link.ready, connected ? readDeadline : deadline,
+      connected ? 'TASK_READBACK_TIMEOUT' : 'TASK_BLE_CONNECTION_REQUIRED');
+    const coldWaitMs = connected ? 0 : performance.now() - started;
     this.assertCurrent(controller);
     if (link.signal.aborted || !route.ready(id)) throw Error('TASK_BLE_CAPABILITY_REQUIRED');
     owner.changes = route.changes(id).subscribe(() => {
@@ -362,6 +369,7 @@ export class TimerService implements OnDestroy {
         this.retireDirect('TASK_BLE_CONNECTION_REQUIRED');
       }
     });
+    return coldWaitMs;
   }
   async open(id: string, view: TaskView = 'table'): Promise<void> {
     this.close(); this.id = id; this.view = view; this.notice = '';
@@ -418,14 +426,10 @@ export class TimerService implements OnDestroy {
         const connecting = performance.now();
         this.phase = 'connecting';
         try {
-          await this.acquireDirect(controller, this.bleRoute);
+          deadline += await this.acquireDirect(controller, this.bleRoute, deadline);
           this.assertCurrent(controller);
         } finally {
-          // Only connection preparation is outside the existing three-second
-          // read budget. Bootstrap and journal time remain charged to it.
-          const elapsed = performance.now() - connecting;
-          deadline += elapsed;
-          if (this.controller === controller) this.connectionMs.set(elapsed);
+          if (this.controller === controller) this.connectionMs.set(performance.now() - connecting);
         }
       }
       this.busy = false;

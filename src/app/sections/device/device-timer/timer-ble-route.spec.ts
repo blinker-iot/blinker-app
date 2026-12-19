@@ -50,6 +50,7 @@ function fixture(kind: 'ble' | 'diy' = 'ble', targetId = id) {
     undefined, undefined, lan as any);
   const route = {
     allowed: vi.fn(() => true), hasCredential: vi.fn(async () => true),
+    connected: vi.fn(() => connected),
     open: vi.fn((target: string, signal: AbortSignal) => ui.openTaskDirectConnection(target, signal)),
     ready: vi.fn(() => connected),
     changes: vi.fn(() => changes.asObservable()),
@@ -740,6 +741,7 @@ describe('Timer route BLE ownership', () => {
       { provide: DeviceUiPort, useValue: f.ui },
       { provide: DeviceV2BleService, useValue: {
         hasActiveCredential: async (target: string) => target === original,
+        connectionSnapshot: (target: string) => f.connected() && target === original ? 'ready' : 'idle',
         captureAdminTaskPrivateContext: (target: string) => f.connected() && target === original ? {} : undefined,
         watchConnection: () => f.changes, watchCredentialChanges: () => new Subject<void>(),
       } },
@@ -848,20 +850,65 @@ describe('Timer route BLE ownership', () => {
     f.timer.ngOnDestroy();
   });
 
-  it('expires a hung credential read without letting the late result start a scan', async () => {
+  it.each(['ble', 'diy'] as const)('charges the local %s credential check to the original read deadline before scanning', async kind => {
     vi.useFakeTimers();
-    const f = fixture(), started = deferred(), finish = deferred();
+    const f = fixture(kind), started = deferred(), finish = deferred();
     f.route.hasCredential.mockImplementationOnce(async () => { started.resolve(); await finish.promise; return true; });
     const work = f.timer.open(id);
-    await started.promise;
-    await vi.advanceTimersByTimeAsync(30_000);
-    await work;
-    finish.resolve();
-    await Promise.resolve();
-    expect(f.route.open).not.toHaveBeenCalled();
-    expect(f.client.snapshot).not.toHaveBeenCalled();
-    expect(f.timer.canRefresh).toBe(true);
-    f.timer.ngOnDestroy();
+    try {
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(f.timer.busy).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.timer.canRefresh).toBe(true);
+      expect(f.timer.error).toContain('3 秒'); expect(f.timer.error).toContain('蓝牙授权');
+      await work; finish.resolve(); await vi.advanceTimersByTimeAsync(1);
+      expect(f.route.open).not.toHaveBeenCalled();
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+    } finally { finish.resolve(); f.timer.ngOnDestroy(); await work; }
+  });
+
+  it.each(['ble', 'diy'] as const)('shares three seconds across admission, an existing %s session and the table', async kind => {
+    vi.useFakeTimers();
+    const f = fixture(kind), credentials = deferred(), ready = deferred();
+    f.restoreNative();
+    f.route.hasCredential.mockImplementationOnce(async () => { await credentials.promise; return true; });
+    f.radio.ensureReady.mockImplementationOnce(() => ready.promise);
+    f.client.snapshot.mockImplementationOnce(() => new Promise(() => {}));
+    const work = f.timer.open(id);
+    try {
+      await vi.advanceTimersByTimeAsync(450);
+      expect(f.route.open).not.toHaveBeenCalled();
+      credentials.resolve(); await vi.advanceTimersByTimeAsync(750);
+      expect(f.radio.ensureReady).toHaveBeenCalledOnce();
+      ready.resolve(); await vi.advanceTimersByTimeAsync(1799);
+      expect(f.client.snapshot).toHaveBeenCalledOnce(); expect(f.timer.busy).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.timer.busy).toBe(false); expect(f.timer.error).toContain('3 秒');
+      expect(f.timer.timings.openingReadMs).toBe(3000); expect(f.timer.timings.refreshMs).toBe(1800);
+      expect(f.timer.canWrite).toBe(false); expect(f.timer.canRefresh).toBe(true);
+      expect(f.cloud.acquireStateInterest).not.toHaveBeenCalled(); expect(f.lan.available).not.toHaveBeenCalled();
+      expect(f.client.retry).not.toHaveBeenCalled(); expect(f.client.submit).not.toHaveBeenCalled();
+    } finally { credentials.resolve(); ready.resolve(); f.timer.ngOnDestroy(); await work; }
+  });
+
+  it('prevents an overdue existing-session handoff from starting even the first editor query', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), ready = deferred();
+    f.restoreNative();
+    f.radio.ensureReady.mockImplementationOnce(() => ready.promise);
+    const work = f.timer.open(id, 'create');
+    try {
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(f.timer.busy).toBe(false); expect(f.timer.canRefresh).toBe(true);
+      expect(f.timer.timings.openingReadMs).toBe(3000);
+      ready.resolve(); await vi.advanceTimersByTimeAsync(1);
+      expect(f.client.creationSnapshot).not.toHaveBeenCalled();
+      expect(f.client.snapshot).not.toHaveBeenCalled();
+      expect(f.client.submit).not.toHaveBeenCalled(); expect(f.client.retry).not.toHaveBeenCalled();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true); expect(f.client.creationSnapshot).toHaveBeenCalledOnce();
+    } finally { ready.resolve(); f.timer.ngOnDestroy(); await work; }
   });
 
   it.each(['not-bound', 'shared', 'disabled', 'cloud-enabled', 'no-credential'])(
@@ -1149,6 +1196,36 @@ describe('Timer route BLE ownership', () => {
       expect(f.timer.timingText).toBe('列表读取 580 ms');
       expect(f.route.open).toHaveBeenCalledOnce();
     } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('excludes only the native acquisition on a cold open, not the preceding local credential check', async () => {
+    const f = fixture('diy');
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      f.route.hasCredential.mockImplementationOnce(async () => { now += 700; return true; });
+      const ready = f.radio.ensureReady.getMockImplementation()!;
+      f.radio.ensureReady.mockImplementationOnce(async () => { now += 4100; await ready(); });
+      const read = f.client.snapshot.getMockImplementation()!;
+      f.client.snapshot.mockImplementationOnce(async () => { now += 2301; return read(); });
+      await f.timer.open(id);
+      expect(f.timer.ready).toBe(false); expect(f.timer.timings.openingReadMs).toBe(7101);
+      expect(f.timer.error).toContain('3 秒');
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('never treats a ready connection held by another view as private task authority', async () => {
+    const f = fixture('diy');
+    const retained = f.ui.openTaskDirectConnection(id, new AbortController().signal);
+    try {
+      await retained.ready;
+      f.route.ready.mockReturnValueOnce(false);
+      await f.timer.open(id);
+      expect(f.route.connected).toHaveLastReturnedWith(true);
+      expect(f.route.hasCredential).toHaveBeenCalledOnce();
+      expect(f.timer.error).toContain('定时任务权限'); expect(f.timer.canWrite).toBe(false);
+      expect(f.client.snapshot).not.toHaveBeenCalled(); expect(retained.signal.aborted).toBe(false);
+    } finally { f.timer.ngOnDestroy(); retained.close(); await retained.closed; }
   });
 
   it('times the native acquisition separately and preserves the three-second task read limit', async () => {

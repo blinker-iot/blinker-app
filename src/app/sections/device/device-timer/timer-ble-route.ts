@@ -11,6 +11,8 @@ import { ADMITTED_ADMIN_BLE_TYPED_TASKS, DeviceV2BleService } from '../../../cor
 export interface TimerBleRoute {
   allowed(id: string, account: DeviceV2AccountContext): boolean;
   hasCredential(id: string): Promise<boolean>;
+  // Timing hint only. Never substitutes for the owner or private Admin checks.
+  connected(id: string): boolean;
   open(id: string, signal: AbortSignal): DeviceUiConnection;
   ready(id: string): boolean;
   changes(id: string): Observable<unknown>;
@@ -31,6 +33,7 @@ export const timerBleRouteProvider = {
         && environment.deployment.directAccess && Capacitor.isNativePlatform()
         && route.snapshot.paramMap.get('id') === id && !!taskCarrierBinding(profile, account, id),
       hasCredential: id => injector.get(DeviceV2BleService).hasActiveCredential(id),
+      connected: id => injector.get(DeviceV2BleService).connectionSnapshot(id) === 'ready',
       open: (id, signal) => injector.get(DeviceUiPort).openTaskDirectConnection(id, signal),
       ready: id => !!injector.get(DeviceV2BleService).captureAdminTaskPrivateContext(id),
       changes: id => {

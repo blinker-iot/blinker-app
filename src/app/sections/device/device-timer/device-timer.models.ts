@@ -126,6 +126,7 @@ export function taskErrorText(error: unknown): string {
     TASK_CONNECTION_NOT_READY: '设备云端连接尚未就绪，请稍后手动查询。这不是设备任务额度或冷却限制。',
     TASK_CONNECTION_AMBIGUOUS: '设备存在多个云端连接，暂不能确定任务通道，请稍后手动查询。不会自动选择连接或重发操作。',
     TASK_BLE_ACCESS_UNAVAILABLE: '当前账号或设备未获得本机蓝牙定时授权，请确认后重新进入。',
+    TASK_BLE_CREDENTIAL_TIMEOUT: '3 秒内未能核对这台手机的蓝牙授权，请重新查询。',
     TASK_BLE_CONNECTION_REQUIRED: '未能连接设备，请确认手机蓝牙已开启、设备在附近，再手动查询。',
     TASK_BLE_CAPABILITY_REQUIRED: '当前蓝牙连接未获得定时任务权限，请核对本机授权和设备固件。',
     BLE_DIRECT_CREDENTIAL_NOT_FOUND: '这台手机没有该设备的有效蓝牙授权，请先确认设备授权。',
