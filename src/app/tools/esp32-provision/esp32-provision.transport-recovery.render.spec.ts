@@ -253,6 +253,50 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
   });
 
+  it.each(['softap', 'ble'] as const)('does not reuse a remembered password when changing the %s Wi-Fi target', async transport => {
+    const key = 'wifiProvNetwork', previous = localStorage.getItem(key);
+    const saved = JSON.stringify({ remember: true, ssid: 'fixture-router', password: 'private-password' });
+    localStorage.setItem(key, saved);
+    try {
+      const f = await render(transport);
+      (await f.read()).flush({ status: 200, data: context }, { headers });
+      await f.settle();
+      Object.assign(f.page, { phase: 'ready', passwordVisible: true,
+        selectedDevice: { name: 'fixture-device', security: 1, connected: true, transport } });
+      const same = { ssid: 'fixture-router', security: 1, rssi: -40 };
+      bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [same, { ssid: 'open', security: 0, rssi: -50 }] });
+      await f.page.scanWifiNetworks(); await f.settle();
+      const rows = f.element.querySelectorAll<HTMLButtonElement>('.wifi-card .network-row');
+      const ssid = f.element.querySelector<HTMLInputElement>('#wifi-ssid')!;
+      const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+      const remember = f.element.querySelector<HTMLButtonElement>('.remember-row')!;
+      rows[0].click(); await f.settle();
+      expect(password.value).toBe('private-password');
+      expect(remember.getAttribute('aria-pressed')).toBe('true');
+      if (transport === 'softap') rows[1].click();
+      else {
+        ssid.value = same.ssid + ' '; // Trailing spaces are significant in a target SSID.
+        ssid.dispatchEvent(new Event('input'));
+      }
+      await f.settle();
+      expect(ssid.value).toBe(transport === 'softap' ? 'open' : same.ssid + ' ');
+      expect(password.value).toBe('');
+      expect(password.type).toBe('password');
+      expect(remember.getAttribute('aria-pressed')).toBe('false');
+      expect(f.element.textContent).toContain('未带入');
+      expect(f.element.textContent).not.toContain('private-password');
+      expect(localStorage.getItem(key)).toBe(saved);
+      expect(bridge.provision).not.toHaveBeenCalled();
+      expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+      f.element.querySelector<HTMLButtonElement>('.wifi-card .retry-button')!.click(); await f.settle();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(f.element.textContent).not.toContain('未带入');
+    } finally {
+      if (previous === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, previous);
+    }
+  });
+
   it.each(['softap', 'ble'] as const)('retires stale %s scan results while preserving the target draft and manual entry', async transport => {
     const f = await render(transport);
     (await f.read()).flush({ status: 200, data: context }, { headers });

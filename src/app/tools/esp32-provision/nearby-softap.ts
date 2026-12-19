@@ -60,6 +60,8 @@ export function nearbySoftApFailureText(error: unknown): string {
       return '扫描需要精确位置权限。请在应用设置的「权限」中选择「位置信息」，允许使用精确位置。也可直接手动填写热点名。';
     case 'SOFTAP_DISCOVERY_LOCATION_DISABLED':
       return '系统定位未开启。可在定位设置中开启后再扫描，或手动填写热点名。';
+    case 'SOFTAP_DISCOVERY_BUSY':
+      return '手机还在处理上一次扫描或配网。请稍后再试，若仍提示占用，请退出配网页面后重新进入。';
     case 'SOFTAP_DISCOVERY_NOT_STARTED':
       return '手机没有启动扫描。请稍后再试，或手动填写热点名。';
     case 'SOFTAP_DISCOVERY_TIMEOUT':

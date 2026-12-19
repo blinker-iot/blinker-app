@@ -230,6 +230,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   password = '';
   passwordVisible = false;
   rememberNetwork = false;
+  private rememberedTarget?: string;
   networkStorageNotice = '';
   networkClearPending = false;
   scanningNetworks = false;
@@ -1235,8 +1236,23 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   selectNetwork(network: WifiNetwork): void {
+    this.editTargetSsid(network.ssid);
+  }
+
+  editTargetSsid(ssid: string): void {
     if (this.readOnlySoftAp || !this.canOperate || this.operationBusy) return;
-    this.ssid = network.ssid;
+    this.ssid = ssid;
+    // A saved password belongs to one exact SSID, including spaces. A
+    // never-saved draft remains editable before the first network choice.
+    if (this.rememberedTarget === undefined || this.rememberedTarget === ssid) return;
+    this.rememberedTarget = undefined;
+    this.password = '';
+    this.passwordVisible = false;
+    if (this.rememberNetwork) {
+      this.rememberNetwork = false;
+      this.networkClearPending = true;
+      this.networkStorageNotice = '已更换 Wi-Fi，未带入原密码。手机仍保存原记录，勾选“记住此 Wi-Fi”可替换。';
+    }
   }
 
   async provision(): Promise<void> {
@@ -3253,7 +3269,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (save) {
         const data: SavedNetwork = { ssid: this.ssid, password: this.password, remember: true };
         localStorage.setItem('wifiProvNetwork', JSON.stringify(data));
+        this.rememberedTarget = this.ssid;
       } else {
+        // Forgetting the record keeps the current form filled. Its password
+        // still belongs to that network until the user changes the SSID.
         localStorage.removeItem('wifiProvNetwork');
       }
       this.networkClearPending = false;
@@ -3279,6 +3298,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         return;
       }
       this.ssid = data.ssid;
+      this.rememberedTarget = data.ssid;
       this.password = data.password;
       this.rememberNetwork = true;
     } catch {

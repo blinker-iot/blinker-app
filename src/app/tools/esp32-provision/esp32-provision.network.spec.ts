@@ -70,6 +70,54 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
+  it.each(['saved', 'restored', 'forgotten', 'failed-opt-out'])(
+    'never sends the %s network password to a different target or replaces stored Wi-Fi', async source => {
+      const { page } = setup();
+      if (source === 'saved') page.toggleRemember();
+      else {
+        vi.spyOn(localStorage, 'getItem').mockReturnValue(JSON.stringify({
+          remember: true, ssid: 'previous-network', password: 'previous-password',
+        }));
+        (page as any).restoreNetwork();
+      }
+      if (source === 'failed-opt-out') removeItemSpy.mockImplementationOnce(() => { throw Error('private detail'); });
+      if (source === 'forgotten' || source === 'failed-opt-out') page.toggleRemember();
+      setItemSpy.mockClear(); removeItemSpy.mockClear();
+      page.selectNetwork({ ...network, security: 0 });
+      expect(page.rememberNetwork).toBe(false);
+      expect(page.networkClearPending).toBe(source !== 'forgotten');
+      if (source === 'failed-opt-out') expect(page.networkStorageNotice).toContain('未能清除');
+      vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+        (page as any).confirmedIdentityContext = {
+          logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111', credentialVersion: 1,
+          locator: 'AgICAgICAgICAgICAgICAg',
+        };
+        (page as any).allocation = { deviceInstanceId: new Uint8Array(16).fill(1) };
+      });
+      await page.provision();
+      expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({ ssid: network.ssid, password: undefined });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(removeItemSpy).not.toHaveBeenCalled();
+    });
+
+  it('requires an explicit choice to replace an existing Wi-Fi record with the new pair', () => {
+    const { page } = setup();
+    page.toggleRemember();
+    setItemSpy.mockClear();
+    page.selectNetwork(network);
+    page.password = 'new-password';
+    page.selectNetwork(network);
+    expect(page.password).toBe('new-password');
+    expect(setItemSpy).not.toHaveBeenCalled();
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(true);
+    expect(page.networkClearPending).toBe(false);
+    expect(page.networkStorageNotice).toBe('');
+    expect(setItemSpy).toHaveBeenCalledExactlyOnceWith('wifiProvNetwork', JSON.stringify({
+      ssid: network.ssid, password: 'new-password', remember: true,
+    }));
+  });
+
   it('blocks empty or whitespace-only SSID before identity work or native sending', async () => {
     const { page } = setup();
     const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);

@@ -189,7 +189,13 @@
                 {{ nearbySoftApScanning ? '正在扫描…' : '扫描附近的 ESP32 热点' }}
               </button>
               <div class="field-group">
-                <p id="nearby-softap-help">使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。也可以直接填写热点名。</p>
+                <p id="nearby-softap-help">
+                  @if (phase === 'error' && !nativeRestartRequired && !handoffWaiting) {
+                    请先点页面下方的“重新开始”，再手动扫描热点。
+                  } @else {
+                    使用手机扫描设备的临时热点，不会连接或更改 Wi-Fi。也可以直接填写热点名。
+                  }
+                </p>
                 <p id="nearby-softap-status" role="status">{{ nearbySoftApMessage }}</p>
               </div>
               @if (nearbySettings) {
@@ -343,7 +349,8 @@
           <label for="wifi-ssid">Wi-Fi 名称</label>
           <div class="input-shell">
             <i class="fa-light fa-signal-stream" aria-hidden="true"></i>
-            <input id="wifi-ssid" type="text" autocomplete="off" placeholder="选择网络或手动输入 SSID" [(ngModel)]="ssid"
+            <input id="wifi-ssid" type="text" autocomplete="off" placeholder="选择网络或手动输入 SSID"
+              [ngModel]="ssid" (ngModelChange)="editTargetSsid($event)"
               [attr.aria-invalid]="ssidError ? 'true' : null" [attr.aria-describedby]="ssidError ? 'wifi-ssid-error' : null"
               [disabled]="!canOperate || operationBusy" />
           </div>

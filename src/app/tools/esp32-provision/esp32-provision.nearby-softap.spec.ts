@@ -30,8 +30,9 @@ const capabilities = {
   customEndpoints: true, qrPayloadImport: true, nativeQrScanner: false, notes: [],
 };
 
-async function render(discovery = true) {
-  vi.spyOn(Esp32ProvisionPage.prototype, 'ngOnInit').mockResolvedValue(undefined);
+async function render(discovery = true, active?: BehaviorSubject<boolean>) {
+  if (active) vi.spyOn(Esp32ProvisionPage.prototype as any, 'preparePage').mockResolvedValue(undefined);
+  else vi.spyOn(Esp32ProvisionPage.prototype, 'ngOnInit').mockResolvedValue(undefined);
   await TestBed.configureTestingModule({ imports: [Esp32ProvisionPage], providers: [
     provideRouter([]), provideIonicAngular({ animated: false }),
     { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: { get: () => null } } } },
@@ -39,7 +40,7 @@ async function render(discovery = true) {
     { provide: DeviceV2ManagementService, useValue: {} }, { provide: UserService, useValue: {} },
     { provide: DeviceUiPort, useValue: {} }, { provide: NavController, useValue: {} },
     { provide: ToastController, useValue: {} }, { provide: AlertController, useValue: {} },
-    { provide: AppVisibilityService, useValue: { active: new BehaviorSubject(true) } },
+    { provide: AppVisibilityService, useValue: { active: active ?? new BehaviorSubject(true) } },
   ] }).compileComponents();
   const fixture = TestBed.createComponent(Esp32ProvisionPage), page = fixture.componentInstance;
   Object.defineProperty(page, 'nativeSupported', { value: true });
@@ -98,6 +99,7 @@ describe('nearby SoftAP discovery on the production provisioning template', () =
   it.each([
     ['SOFTAP_DISCOVERY_PERMISSION_REQUIRED', '精确位置权限'],
     ['SOFTAP_DISCOVERY_TIMEOUT', '未收到新的扫描结果'],
+    ['SOFTAP_DISCOVERY_BUSY', '上一次扫描或配网'],
     [undefined, '未发现支持的 ESP32 热点'],
   ] as const)('leaves an editable manual fallback for %s', async (code, expected) => {
     if (code) bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code });
@@ -133,6 +135,31 @@ describe('nearby SoftAP discovery on the production provisioning template', () =
     await page.openNearbySettings();
     expect(page.nearbySettings).toBeUndefined();
     expect(openAndroid).toHaveBeenCalledOnce();
+  });
+
+  it('shows the way back to scanning after Android settings pause and requires a manual restart', async () => {
+    const active = new BehaviorSubject(true);
+    const { page, fixture, element } = await render(true, active);
+    bridge.discoverNearbySoftAp.mockRejectedValueOnce({ code: 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED' });
+    await page.discoverNearbySoftAp();
+    let resolve!: (value: {status: boolean}) => void;
+    openAndroid.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    element.querySelector<HTMLButtonElement>('#nearby-softap-settings')!.click();
+    expect(openAndroid).toHaveBeenCalledOnce();
+    active.next(false);
+    resolve({ status: true });
+    await vi.waitFor(() => expect(bridge.clearState).toHaveBeenCalledOnce());
+    active.next(true);
+    await fixture.whenStable();
+    const scan = element.querySelector<HTMLButtonElement>('#discover-softap')!;
+    expect(scan.disabled).toBe(true);
+    expect(element.querySelector('#nearby-softap-help')?.textContent).toContain('重新开始');
+    expect(element.querySelector('#nearby-softap-settings')).toBeNull();
+    element.querySelector<HTMLButtonElement>('.status-card .retry-button')!.click();
+    await vi.waitFor(() => expect(scan.disabled).toBe(false));
+    expect(element.querySelector('#nearby-softap-help')?.textContent).not.toContain('重新开始');
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    expect(bridge.connect).not.toHaveBeenCalled();
   });
 
   it('keeps manual entry on settings failure, retires stale shortcuts and ignores late native replies', async () => {
