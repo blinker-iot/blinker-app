@@ -11,7 +11,8 @@ type ConfirmedArtwork = LinkedArtwork & { source: string };
 // source cards; do not start a detail request or transfer a route, state or permission.
 @Injectable()
 export class LegacyCardIndex {
-  readonly artwork = toSignal(inject(LegacyImportService).records.pipe(scan((previous, records) => {
+  private readonly imports = inject(LegacyImportService);
+  readonly artwork = toSignal(this.imports.records.pipe(scan((previous, records) => {
     const index = new Map<string, ConfirmedArtwork | undefined>();
     for (const record of records) {
       const id = record.logicalDeviceId;
@@ -22,11 +23,14 @@ export class LegacyCardIndex {
       }
       const source = record.sourceCollection + '/' + record.sourceId;
       if (record.previewOnly) {
-        // A temporary directory error can replace a confirmed row with a layout
-        // preview. Keep only the exact prior cover, never content from storage.
-        // Sign-out, session changes and removals emit a new list without it.
+        // During first registration a temporary outage may precede the
+        // receipt. Use only its authenticated illustration or the exact
+        // prior confirmed cover, never content from storage.
+        const receipt = this.imports.enrollmentCover(record);
         const prior = previous.get(id);
-        index.set(id, prior?.source === source ? prior : undefined);
+        index.set(id, receipt ? {
+          source, name: receipt.name, image: 'img/legacy-import/devices/' + receipt.icon + '.png',
+        } : prior?.source === source ? prior : undefined);
         continue;
       }
       const s = record.snapshot;

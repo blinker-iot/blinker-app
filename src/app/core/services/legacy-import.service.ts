@@ -3,6 +3,7 @@ import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
 import { BehaviorSubject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
+import { legacyDeviceImage } from '../model/legacy-device-image';
 import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource, legacySource, canUseLegacySource } from '../model/legacy-import.model';
 import { DataService } from './data.service';
 import { GatewayHttpError } from '../model/response.model';
@@ -11,6 +12,8 @@ import {
   rememberPreview, sameSource, saveDirectoryCards,
 } from './legacy-layout-preview';
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
+
+type EnrollmentCover = Readonly<{ name: string; icon: string }>;
 
 function interrupted(error: unknown): boolean {
   const status = error instanceof HttpErrorResponse ? error.status
@@ -25,7 +28,9 @@ export class LegacyImportService {
   private inventoryRevision = 0;
   private readonly enrollments = new WeakMap<LegacyImportRecord, {
     source: LegacySource; epoch: number; cache?: string; method: 'key' | 'ble';
+    cover?: EnrollmentCover;
   }>();
+  private readonly receiptCovers = new Map<string, { source: LegacySource; cover: EnrollmentCover }>();
   private readonly reading = new Map<string, symbol>();
   private readonly displays = new Map<string, { inventory: LegacyImportRecord[]; task: Promise<LegacyImportRecord> }>();
   private get cacheKey() { return previewKey(this.data.auth, API.ACCOUNT.LEGACY_IMPORTS); }
@@ -34,6 +39,16 @@ export class LegacyImportService {
   constructor(private readonly http: HttpClient, private readonly data: DataService) {
     let epoch = data.sessionEpoch;
     let cache = this.cacheKey;
+    // The tab may be absent when a registration finishes. Keep only the
+    // illustration for an uninterrupted, unique preview of the same binding.
+    // A real list, logout, removal or conflict retires this in-memory hint.
+    this.records.subscribe(rows => {
+      for (const [id, { source }] of this.receiptCovers) {
+        const matches = rows.filter(row => row.logicalDeviceId === id || sameSource(row, source));
+        if (matches.length !== 1 || !matches[0].previewOnly || matches[0].logicalDeviceId !== id
+          || !sameSource(matches[0], source)) this.receiptCovers.delete(id);
+      }
+    });
     data.authDataChanged.subscribe(() => {
       if (!data.auth || data.sessionEpoch !== epoch || cache !== this.cacheKey) {
         if (!data.auth || cache !== this.cacheKey) {
@@ -201,7 +216,13 @@ export class LegacyImportService {
     }));
     this.assertSession(epoch, cache);
     if (!canUseLegacySource(record, method)) throw new Error('旧设备不可用，请重新核对');
-    this.enrollments.set(record, { source: legacySource(record), epoch, cache, method });
+    // Capture display fields at the fresh authenticated GET, before the
+    // caller or a storage fallback can replace the displayed summary.
+    const cover = record.logicalDeviceId == null ? {
+      name: record.snapshot.displayName.trim().slice(0, 160) || '旧设备',
+      icon: legacyDeviceImage(record.snapshot),
+    } : undefined;
+    this.enrollments.set(record, { source: legacySource(record), epoch, cache, method, cover });
     // Registration may change the source association before the panel opens.
     this.loadedEpoch = undefined;
     return record;
@@ -224,9 +245,9 @@ export class LegacyImportService {
     this.loadedEpoch = undefined;
     forgetDirectoryCards(attempt.cache, [attempt.source]);
     const current = this.records.value;
-    const index = current.findIndex(row => sameSource(row, attempt.source));
-    if (index < 0) return; // never resurrect a removed or denied source
-    const row = current[index];
+    const matches = current.filter(row => sameSource(row, attempt.source));
+    if (matches.length !== 1) return; // never guess or resurrect a removed source
+    const [row] = matches;
     if (row.logicalDeviceId || current.some(other => other.logicalDeviceId === logicalDeviceId)) return;
     if (row.previewOnly) {
       // A failed list refresh may have replaced the summary while the server
@@ -238,7 +259,17 @@ export class LegacyImportService {
     // Replace only this source's unbound display cache with the sanitized
     // projection of the authenticated detail. Never write raw enrollment data.
     rememberPreview(attempt.cache, attempt.source, { ...record, logicalDeviceId });
+    if (row.previewOnly && attempt.cover) {
+      this.receiptCovers.set(logicalDeviceId, { source: attempt.source, cover: attempt.cover });
+    }
     this.records.next(current.map(item => item === row ? linked : item));
+  }
+
+  /** Display only. No enrollment evidence is serialized onto the layout preview. */
+  enrollmentCover(record: LegacyImportRecord): EnrollmentCover | undefined {
+    if (!record.previewOnly || !record.logicalDeviceId) return;
+    const receipt = this.receiptCovers.get(record.logicalDeviceId);
+    return receipt && sameSource(record, receipt.source) ? receipt.cover : undefined;
   }
 
   linkedTo(logicalDeviceId: string) {
