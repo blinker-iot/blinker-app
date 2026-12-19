@@ -52,7 +52,12 @@ Object.defineProperty(LegacyImportCards, 'ɵfac', {value: () =>
   new LegacyImportCards(imports, data, inject(Router), inject(DestroyRef))});
 const port = {
   watchConnectivity: () => of({ activeTransport: 'cloud', cloudSessionState: 'ready', bleState: 'idle' }),
-  watchState: () => of({ manifestAccepted: true, manifestRevision: 1, manifestFingerprint: 'fixture',
+  watchState: id => id.startsWith('power-') ? of({
+    manifestAccepted: true, manifestRevision: 1, manifestFingerprint: 'fixture', stateRevision: 2,
+    stateFresh: id !== 'power-2', fromCache: id === 'power-2',
+    endpoints: [{ id: 1, key: 'power', role: 'property', valueType: 'boolean',
+      manifestKind: 0, manifestType: 0, readable: true, writable: true, value: id !== 'power-1' }],
+  }) : of({ manifestAccepted: true, manifestRevision: 1, manifestFingerprint: 'fixture',
     stateFresh: false, fromCache: true,
     endpoints: [{ id: 1, key: 'temperature', role: 'property', valueType: 'number',
       manifestKind: 0, manifestType: 3, readable: true, writable: false, value: 23 }] }),
@@ -61,11 +66,23 @@ Object.defineProperty(Deviceblock, 'ɵfac', {value: () =>
   new Deviceblock(port, inject(ChangeDetectorRef), inject(DestroyRef))});
 @Component({
   standalone: true, selector: 'fixture-root', imports: [Deviceblock],
-  template: '<div class="device-list">@for (row of rows; track row.deviceName) {<deviceblock [device]="row" [wide]="false" [linkedArtwork]="row.art" />}</div>',
+  template: '<div class="device-list">@for (row of rows; track row.deviceName) {<deviceblock [device]="row" [wide]="false" [linkedArtwork]="row.art" [bindings]="row.bindings" [controlsEnabled]="true" [controlStates]="row.states" />}</div>',
   styles: [${JSON.stringify(css(app+'home/components/deviceblock-list/deviceblock-list.scss'))}],
 })
 class Registered {
+  constructor() {
+    const cd = inject(ChangeDetectorRef);
+    window.enablePower = () => {
+      this.rows = this.rows.slice(0,4).map((row,i) => ({
+        ...row, deviceName: 'power-' + i, data: {cloudReachable: i !== 2},
+        bindings: [{key:'power', kind:0, type:0, mode:'toggle'}],
+        states: i === 3 ? {power:{busy:true,phase:'pending',message:'等待设备'}} : {},
+      }));
+      cd.detectChanges();
+    };
+  }
   rows = window.records.map(({snapshot:s}, i) => ({
+    states: {},
     deviceName: 'fixture-' + i, name: s.displayName, cloudEnabled: true,
     data: { cloudReachable: false }, subject: new Subject(),
     config: { mode: 'bbp2', image: 'diyarduino.png', card: { metrics: i === 1 ? [{key:'temperature'}] : [] } },
@@ -195,6 +212,38 @@ try {
       const cached = await tab.locator('article').nth(1).innerText();
       assert.ok(cached.includes('23') && cached.includes('缓存'), cached);
       console.log('PASS: registered cards with live offline status and cached values');
+      await tab.evaluate(() => window.enablePower());
+      await tab.locator('article.power-on').first().waitFor();
+      await tab.evaluate(async () => {
+        await Promise.all([...document.querySelectorAll('img')].map(img => img.decode()));
+        await document.fonts.ready;
+      });
+      assert.equal(await tab.locator('article.power-on').count(),2);
+      assert.equal(await tab.locator('article .fa-power-off').count(),3);
+      assert.equal(await tab.locator('article button[role="switch"]').count(),3);
+      assert.match(await tab.locator('article').nth(2).innerText(),/缓存.*开/);
+      assert.equal(await tab.getByText('待确认', {exact:true}).count(),1);
+      for (const width of [320,360,390,768]) {
+        await tab.setViewportSize({width,height:800});
+        const checks = await tab.locator('article.legacy-power').evaluateAll(list => list.map(el => {
+          const rect = s => el.querySelector(s).getBoundingClientRect();
+          const card = el.getBoundingClientRect(), tap = rect('button'), circle = rect('.device-control-body');
+          const name = rect('.device-name'), state = rect('.device-state'), icon = rect('.device-art');
+          const content = el.querySelector('.device-control-body > *');
+          return {
+            clean: tap.width >= 44 && tap.height >= 44 && card.bottom >= tap.bottom && card.right >= tap.right
+              && tap.left >= Math.max(name.right,icon.right) && tap.top >= state.bottom
+              && content.scrollWidth <= content.clientWidth && el.scrollWidth <= el.clientWidth,
+            round: !el.querySelector('.fa-power-off') || circle.width === circle.height,
+            blue: getComputedStyle(el).backgroundImage.includes('linear-gradient'),
+          };
+        }));
+        assert.deepEqual(checks,[true,false,false,true].map(blue => ({clean:true,round:true,blue})));
+        if (width===360 && process.env.WIDGET_BROWSER_EVIDENCE) {
+          await tab.locator('.device-list').screenshot({path:resolve(process.env.WIDGET_BROWSER_EVIDENCE,'legacy-cards-power.png')});
+        }
+      }
+      console.log('PASS: linked power on, off, cached and pending at four widths');
     } else if (kind === 'home') {
       await tab.setViewportSize({width:320,height:620});
       const first = tab.locator('a.source').first();

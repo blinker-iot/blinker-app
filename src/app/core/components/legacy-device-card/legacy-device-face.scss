@@ -19,6 +19,12 @@
 }
 .device-state { min-width: 0; margin: 1px 1% 0 0; text-align: end; overflow-wrap: anywhere; }
 .registered { color: var(--ion-color-primary, #389bee); }
+:host(.with-power) {
+  .device-state { margin-bottom: 28px; }
+  .name-row { padding-right: 44px; flex-wrap: wrap; justify-content: flex-start; }
+  .device-name { flex-basis: min(52px, 100%); }
+}
+:host(.power-on), :host(.power-on) .registered { color: #fff; }
 .device-name {
   font-weight: 400;
   min-width: 0;

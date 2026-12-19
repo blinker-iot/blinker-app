@@ -562,6 +562,69 @@ describe('device card production template (state/connectivity/image doubles)', (
     fixture.componentRef.setInput('controlsEnabled', enabled);
     fixture.detectChanges();
   }
+  it.each(['power', 'switch'])('restores the original power face for an explicitly bound %s without guessing its state', key => {
+    controlFixture();
+    const binding = { ...controls[0], key };
+    fixture.componentRef.setInput('bindings', [binding]);
+    fixture.componentRef.setInput('linkedArtwork', { name: '旧灯', image: 'img/legacy-import/devices/ownlight.png' });
+    const emit = vi.fn();
+    fixture.componentInstance.control.subscribe(emit);
+    const update = (value: boolean, extra: Partial<DeviceUiSnapshot> = {}) => {
+      state.next({ ...state.value, endpoints: [{ ...state.value.endpoints[0], key, value }], ...extra });
+      fixture.detectChanges();
+    };
+    const power = () => card().querySelector<HTMLButtonElement>('.device-control')!;
+    update(false);
+    expect(card().classList.contains('legacy-power')).toBe(true);
+    expect(power().querySelector('.fa-power-off')).not.toBeNull();
+    expect(power().getAttribute('aria-checked')).toBe('false');
+    const navigate = vi.fn();
+    card().addEventListener('click', navigate);
+    power().click();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(emit).toHaveBeenCalledExactlyOnceWith({ binding, manifestFingerprint: 'ab', stateRevision: 1, stateFresh: true });
+    expect(card().classList.contains('power-on')).toBe(false);
+    fixture.componentRef.setInput('controlStates', { [key]: { phase: 'pending', message: '等待设备', busy: true, blocked: false } });
+    fixture.detectChanges();
+    expect(power().disabled).toBe(true);
+    expect(power().textContent).toContain('待确认');
+    expect(card().classList.contains('power-on')).toBe(false);
+    fixture.componentRef.setInput('controlStates', {});
+    update(true, { stateRevision: 2 });
+    expect(power().getAttribute('aria-checked')).toBe('true');
+    expect(card().classList.contains('power-on')).toBe(true);
+    update(true, { fromCache: true });
+    expect(card().classList.contains('power-on')).toBe(false);
+    expect(card().textContent).toContain('缓存');
+    expect(power().hasAttribute('aria-checked')).toBe(false);
+    power().click();
+    expect(emit.mock.calls.at(-1)![0].stateFresh).toBe(false);
+    update(true, { accessInvalidated: true });
+    expect(card().querySelector('button')).toBeNull();
+    expect(card().classList.contains('legacy-power')).toBe(false);
+  });
+
+  it('keeps unrelated toggles, multiple controls, ordinary cards and the editor in the standard control layout', () => {
+    controlFixture();
+    fixture.componentRef.setInput('bindings', controls.slice(0, 1));
+    const regular = () => {
+      fixture.detectChanges();
+      expect(card().classList.contains('legacy-power')).toBe(false);
+      expect(card().querySelector('.device-switch-track')).not.toBeNull();
+    };
+    regular();
+    fixture.componentRef.setInput('linkedArtwork', { name: '旧卡', image: 'img/legacy-import/devices/plant1.png' });
+    fixture.componentRef.setInput('bindings', controls);
+    regular();
+    fixture.componentRef.setInput('bindings', controls.slice(0, 1));
+    fixture.componentRef.setInput('editing', true);
+    regular();
+    fixture.componentRef.setInput('editing', false);
+    fixture.componentRef.setInput('bindings', [{ ...controls[0], key: 'alarm' }]);
+    state.next({ ...state.value, endpoints: [{ ...state.value.endpoints[0], key: 'alarm', value: true }] });
+    regular();
+  });
+
   function pointer(element: HTMLElement, type: string): void {
     const event = new Event(type, { bubbles: true, cancelable: true });
     Object.defineProperties(event, { pointerId: { value: 1 }, isPrimary: { value: true }, button: { value: 0 } });

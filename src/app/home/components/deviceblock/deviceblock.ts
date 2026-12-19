@@ -219,6 +219,17 @@ export class Deviceblock implements AfterViewInit {
     if (!hasMore && visible.length === 1 && field.mode === 'read' && !field.unavailable) return field;
   }
 
+  // A legacy image or a boolean in the manifest is never permission to add a switch.
+  // Only restyle the single power control the owner already bound on this card.
+  get linkedPower(): DeviceCardMetric | undefined {
+    if (!this.linkedArtwork || this.editing || this.bindings?.length !== 1) return;
+    const binding = this.bindings[0];
+    if (binding?.mode !== 'toggle' || !['switch', 'power'].includes(binding.key)) return;
+    const { visible, hasMore } = this.row;
+    const metric = visible[0];
+    return !hasMore && metric?.field && !metric.unavailable ? metric : undefined;
+  }
+
   // Access ends the current State subscription. Its independent connectivity
   // stream can still announce a nearby radio or a connected route.
   get accessInvalidated(): boolean { return this.snapshot?.accessInvalidated === true; }

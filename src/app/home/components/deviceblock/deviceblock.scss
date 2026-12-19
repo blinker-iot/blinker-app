@@ -210,7 +210,7 @@
 }
 
 // The same face as the source card. Only the live directory owns readings,
-// editing and controls, which keep the measured 3.0 footer below the face.
+// editing and controls. A single linked power toggle reuses that footer in the corner.
 .device-card.legacy-linked {
   --device-card-radius: 8px;
   height: auto;
@@ -233,6 +233,48 @@
     small { font-size: 10px; }
   }
   b-device-img[customArt] { display: block; width: 100%; height: 100%; }
+}
+
+.device-card.legacy-power {
+  .last-power { display: block; font-size: 11px; line-height: 1.4; }
+  .device-metrics {
+    position: absolute;
+    right: 3%;
+    bottom: 2px;
+    margin: 0;
+    width: 44px;
+    height: 44px;
+    display: block;
+  }
+  .device-control {
+    width: 44px;
+    min-width: 44px;
+    align-items: center;
+    color: #1976c4;
+    .device-control-body {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: clamp(30px, 9vw, 40px);
+      height: clamp(30px, 9vw, 40px);
+      border-radius: 50%;
+      background: #f4f4f4;
+      font-size: 16px;
+    }
+    .device-control-body.show-feedback { width: 44px; background: transparent; }
+    &:disabled { opacity: 1; color: #576579; }
+    .device-control-feedback {
+      padding: 3px;
+      border-radius: 7px;
+      background: #f4f4f4;
+      font-size: 11px;
+    }
+  }
+  &.power-on {
+    background: linear-gradient(312deg, #3776f6 0%, #58a0fa 100%);
+    .device-status, .device-nearby, .shared-device-badge { color: #fff; }
+    .device-control-body { background: #fff; }
+  }
 }
 
 .device-data-hint {
