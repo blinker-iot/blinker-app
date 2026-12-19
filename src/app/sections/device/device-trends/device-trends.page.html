@@ -89,7 +89,7 @@
     @if (!state().rows.length) { <p class="surface-card empty-state" role="status">该范围暂无归档样本。未启用、离线或采样间断时不会补点。</p> }
     @for (curve of curves; track curve.key + ':' + curve.type) {
       <section class="surface-card chart-card" aria-label="有界接收时间曲线">
-        <h2>{{ fieldLabel(curve) }}</h2><small>{{ curve.min }} ～ {{ curve.max }} · 已读取 {{ curve.dots.length }} 个点</small>
+        <h2>{{ fieldLabel(curve) }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>
         <svg viewBox="0 0 300 100" role="img" [attr.aria-label]="fieldLabel(curve) + '服务器接收时间趋势'">
           @for (path of curve.paths; track $index) { <path [attr.d]="path" /> }
           @for (dot of curve.dots; track $index) { <circle [attr.cx]="dot.x" [attr.cy]="dot.y" r="1.8" /> }
@@ -101,7 +101,7 @@
       <p class="section-label">已读取 {{ state().rows.length }} 条（最多 {{ viewLimit }} 条），最新记录在前；精确大整数仅显示数值，不绘制近似曲线。</p>
       <section class="surface-card history-list" aria-label="真实归档样本">
         @for (row of state().rows; track row.id) {
-          <article class="history-row"><div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ row.state.value }}</span></div>
+          <article class="history-row"><div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ reading(row.type, row.state.value) }}</span></div>
             <time [attr.datetime]="utcDate(row.receivedAt)">{{ localText(row.receivedAt) }}</time>
             <small>服务器接收时间 · 来源：云端实时采样</small>
           </article>

@@ -47,6 +47,20 @@ async function editRecordingDraft(f: Awaited<ReturnType<typeof render>>): Promis
 }
 describe('Online trends production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it('uses the recorded float32 precision in the range and table, leaving samples untouched', async () => {
+    const f = await render();
+    const value = Math.fround(22.7);
+    const original = f.page.state().rows[0];
+    // The current catalog declares type 2. Only the recorded type governs the reading.
+    const sample = { ...original, type: 3, state: { type: 3, cbor: '-kG1mZo', value } };
+    f.page.state.update(s => ({ ...s, rows: [sample] }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.history-main span')!.textContent).toBe('22.7');
+    expect(f.element.textContent).toContain('22.7 ～ 22.7');
+    expect(f.element.textContent).not.toContain(String(value));
+    expect(f.page.state().rows[0].state.value).toBe(value);
+    expect(f.page.curves[0].max).toBe(value);
+  });
   it.each(['history', 'policy', 'save'] as const)('removes the selected field and local window after %s access loss', async source => {
     const f = await render();
     f.page.changeRange(3600000); await f.fixture.whenStable();

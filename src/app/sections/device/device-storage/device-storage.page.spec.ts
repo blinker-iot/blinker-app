@@ -72,6 +72,9 @@ describe('State history page existing account/read lifecycle', () => {
     const original = f.page.state().rows[0];
     const oldInteger = { ...original, type: 2, state: { type: 2, cbor: 'G___________', value: '18446744073709551615', encoding: 'uint64' as const } };
     expect(f.page.fieldLabel(oldInteger)).toBe('功率'); expect(f.page.valueLabel(oldInteger)).toBe('18446744073709551615');
+    const value = Math.fround(22.7);
+    expect(f.page.valueLabel({ ...original, type: 3, state: { type: 3, cbor: '-kG1mZo', value } })).toBe('22.7');
+    expect(f.page.valueLabel({ ...original, type: 4, state: { type: 4, cbor: '-0A2szNAAAAA', value } })).toBe(String(value));
     f.device.displayMetadata.capabilities[0].displayName = '新电源名称';
     expect(f.page.fieldLabel(original)).toBe('新电源名称');
     expect(f.page.fieldLabel({ ...original, kind: 1 as any })).toBe('电源开关');
@@ -189,13 +192,55 @@ describe('State history page existing account/read lifecycle', () => {
     await f.page.loadMore(); expect(f.page.state().rows).toEqual([]); expect(f.page.state().ready).toBe(false);
     expect(f.page.state().error).toContain('权限'); expect(f.history.read).toHaveBeenCalledTimes(3);
     expect(f.page.state().key).toBe('');
+    f.manifests.load.mockClear();
+    expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+    f.page.changeKey('power');
+    expect(f.manifests.load).not.toHaveBeenCalled(); expect(f.history.read).toHaveBeenCalledTimes(3);
     await f.page.refresh(); expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toHaveLength(1);
     expect(f.history.read.mock.calls[3][1].key).toBeUndefined();
+    expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
     f.page.ngOnDestroy();
+  });
+  it('does not restore a denied manifest after token renewal, background or an incomplete retry', async () => {
+    const f = setup();
+    try {
+      f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: 'denied' }));
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.data.auth = { uuid: 'owner' }; f.data.authDataChanged.next();
+      f.visibility.active.next(false); f.visibility.active.next(true);
+      expect(f.history.read).toHaveBeenCalledTimes(1);
+      f.history.read.mockRejectedValueOnce(Error('offline')); await f.page.refresh();
+      expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+      const pending = deferred<ReturnType<typeof result>>();
+      f.history.read.mockReturnValueOnce(pending.promise);
+      const retry = f.page.refresh();
+      expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+      pending.resolve(result(f.history.read.mock.calls[2][1], [])); await retry;
+      expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
+    } finally { f.page.ngOnDestroy(); }
+  });
+  it('ignores a late denial from superseded pagination after changing the filter during token renewal', async () => {
+    const f = setup(), delayed = deferred<void>();
+    try {
+      f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.history.read.mockReturnValueOnce(delayed.promise.then(() => {
+        throw new GatewayHttpError({ httpStatus: 404, code: 'DENIED', message: 'denied' });
+      }));
+      const more = f.page.loadMore();
+      f.data.auth = { uuid: 'owner' }; f.data.authDataChanged.next();
+      expect(f.history.read.mock.calls[1][2].aborted).toBe(false);
+      f.page.changeKey(' power '); await settled(f.page);
+      expect(f.history.read.mock.calls[1][2].aborted).toBe(true);
+      delayed.resolve(); await more;
+      expect(f.page.state()).toMatchObject({ ready: true, error: '', key: ' power ', rows: [{ key: ' power ' }] });
+      expect(f.page.deviceName).toBe('客厅灯'); expect(f.history.read).toHaveBeenCalledTimes(3);
+    } finally { delayed.resolve(); f.page.ngOnDestroy(); }
   });
   it('distinguishes unknown/error from a genuine empty server result and allows pure BLE history reads without inventing samples', async () => {
     const f = setup(); f.device.cloudEnabled = false; f.history.read.mockRejectedValueOnce(Error('network'));
     f.page.ionViewWillEnter(); await settled(f.page); expect(f.page.state().ready).toBe(false); expect(f.page.state().error).toBeTruthy();
+    expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
     f.history.read.mockImplementationOnce(async (_id, query) => result(query, []));
     await f.page.refresh(); expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toEqual([]);
     expect(f.page.state().error).toBe(''); expect(f.history.read).toHaveBeenCalledTimes(2); f.page.ngOnDestroy();
