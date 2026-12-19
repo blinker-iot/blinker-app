@@ -135,6 +135,9 @@ export interface TaskPendingState {
   carrierRecord?:TaskCarrierJournalRecord;
 }
 type TaskTable = { revision: number; records: TaskRecord[] };
+// The BLE read may renew its session before obtaining the signed table.
+// Carry only the final session check through the UI's local journal wait.
+type SnapshotObserver = (capacity: number, assertSession?: () => void) => void;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
 // One unresolved management intent plus at most one explicit authority recovery
 // per account/device, atomically stored in the same record. This is not a retry
@@ -339,7 +342,7 @@ export class DeviceTaskClient {
   }
   // Catalog/Target already authenticate the current table header. Keep that
   // header local to this read, never in the capability cache or mutation path.
-  async snapshot(id: string, signal = new AbortController().signal, onCapacity?: (capacity: number) => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<{ catalog: TaskCatalog; table: TaskTable }> {
+  async snapshot(id: string, signal = new AbortController().signal, onCapacity?: SnapshotObserver, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<{ catalog: TaskCatalog; table: TaskTable }> {
     signal.throwIfAborted();
     const selectedAccount = this.capture(), selectedKey = this.key(selectedAccount, id);
     const routed=carrierApi(this.api),deadline=taskOperationDeadline(limitMonotonic),ble=routed?.selectCarrier(id,selectedAccount)==='ble-typed-v3';
@@ -354,8 +357,10 @@ export class DeviceTaskClient {
         assertTaskOperation(deadline, signal);
         const result = await routed!.snapshotCarrier(selected, signal, onTiming);
         this.assertAccount(selectedAccount); assertTaskOperation(deadline, signal);
-        onCapacity?.(result.catalog.capacity);
+        selected.assertCurrent();
+        onCapacity?.(result.catalog.capacity, () => selected.assertCurrent());
         this.assertAccount(selectedAccount); assertTaskOperation(deadline, signal);
+        selected.assertCurrent();
         return result;
       } finally { selected.nonceReservation?.release(); }
     });
@@ -413,12 +418,17 @@ export class DeviceTaskClient {
   }
   // The create form does not display existing definitions. Read them only
   // when the durable journal needs a complete table for manual reconciliation.
-  async creationSnapshot(id: string, signal: AbortSignal, onCapacity?: (capacity: number) => void, limitMonotonic?: number):
+  async creationSnapshot(id: string, signal: AbortSignal, onCapacity?: SnapshotObserver, limitMonotonic?: number):
     Promise<{ catalog: TaskCatalog; revision: number; count: number; records?: TaskRecord[]; journal: TaskPendingState }> {
     if(this.carrierFor(id)==='ble-typed-v3'){
       const account=this.capture();
-      const {catalog,table}=await this.snapshot(id,signal,onCapacity,undefined,limitMonotonic);this.assertAccount(account);
+      let assertSession: (() => void) | undefined;
+      const {catalog,table}=await this.snapshot(id,signal,(capacity, check) => {
+        assertSession = check;
+        onCapacity?.(capacity, check);
+      },undefined,limitMonotonic);this.assertAccount(account);
       const journal=await this.inspect(id);signal.throwIfAborted();this.assertAccount(account);
+      assertSession?.();
       return {catalog,revision:table.revision,count:table.records.length,records:journal.pending?table.records:undefined,journal};
     }
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity, limitMonotonic);

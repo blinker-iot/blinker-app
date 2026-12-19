@@ -64,6 +64,7 @@ const submissionHandoff = new WeakMap<DeviceTaskClient, {
 type TaskView = 'table' | 'create';
 interface TaskTimings {
   bleDispatch?: boolean;
+  openingReadMs?: number;
   submissionMs: number | null; dispatchWaitMs: number | null; confirmationMs: number | null;
   refreshMs: number | null; evidence: 'fresh' | 'historical' | null;
 }
@@ -126,10 +127,16 @@ export class TimerService implements OnDestroy {
   get timingText(): string {
     const t = this.timings, parts: string[] = [];
     const connectionMs = this.connectionMs();
-    if (connectionMs !== null) parts.push(`蓝牙连接准备 ${Math.round(connectionMs)} ms`);
+    if (t.openingReadMs !== undefined) {
+      parts.push(`打开至读取结束共 ${Math.round(t.openingReadMs)} ms`);
+      if (connectionMs !== null) parts.push(`蓝牙连接准备 ${Math.round(connectionMs)} ms`);
+    }
     const confirmation = t.evidence === 'historical' ? '历史确认' : '设备确认';
     if (t.dispatchWaitMs !== null) parts.push(`提交准备 ${Math.round(t.dispatchWaitMs)} ms`);
-    if (t.confirmationMs !== null) parts.push(`${this.dispatchLabel}至${confirmation} ${Math.round(t.confirmationMs)} ms`);
+    if (t.confirmationMs !== null) {
+      if (t.submissionMs !== null && this.bleDispatch) parts.push(`提交至${confirmation}共 ${Math.round(t.submissionMs)} ms`);
+      parts.push(`${this.dispatchLabel}至${confirmation} ${Math.round(t.confirmationMs)} ms`);
+    }
     else if (t.submissionMs !== null) parts.push(`提交至${t.evidence ? confirmation : '本次请求结束'} ${Math.round(t.submissionMs)} ms`);
     if (t.refreshMs !== null) parts.push(`列表读取 ${Math.round(t.refreshMs)} ms`);
     return parts.join('；');
@@ -425,11 +432,12 @@ export class TimerService implements OnDestroy {
       // open measures preparation only; the existing refresh owns list I/O.
       timing.finish('success', preparation()); this.activeTimings.delete(timing);
       if (inherited && handoff) this.notice = handoff.notice;
-      await this.readTable(inherited, deadline);
+      await this.readTable(inherited, deadline, performance.now(), this.direct ? started : undefined);
     } catch (error) {
       timing.finish(generation === this.viewGeneration ? 'failure' : 'cancelled', preparation());
       if (generation === this.viewGeneration) {
         if (this.direct || taskErrorCode(error) === 'TASK_BLE_ACCESS_UNAVAILABLE') {
+          this.timings = { ...this.timings, openingReadMs: Math.max(0, performance.now() - started) };
           this.stopView(); this.readFailed = true; this.fail(error);
           if (inherited && this.sameAccount && this.entryAvailable && taskErrorCode(error) !== 'TASK_BLE_ACCESS_UNAVAILABLE')
             this.markReadbackFailure(error);
@@ -515,7 +523,7 @@ export class TimerService implements OnDestroy {
     this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
     this.error = `回读失败：${this.error}`; this.notice = '';
   }
-  private async readTable(readback: boolean, deadline: number, started = performance.now()): Promise<void> {
+  private async readTable(readback: boolean, deadline: number, started = performance.now(), openingStarted?: number): Promise<void> {
     if (!this.canRefresh || !this.controller) return;
     const controller = this.controller, operation = ++this.operation;
     const timing = clientTimings.begin('timer', 'refresh');
@@ -524,12 +532,22 @@ export class TimerService implements OnDestroy {
     let read = false, fullTable = false;
     this.state.update(s => ({ ...s, readbackBusy: readback, readbackCode: '' }));
     this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
-    this.timings = { ...this.timings, refreshMs: null };
+    this.timings = { ...this.timings, refreshMs: null, openingReadMs: undefined };
     try {
       this.assertCurrent(controller);
-      const observeCapacity = (capacity: number) => {
+      let assertSession: (() => void) | undefined;
+      const observeCapacity = (capacity: number, check?: () => void) => {
         this.assertOperation(controller, operation);
+        assertSession = check;
         this.state.update(s => ({ ...s, observedCapacity: capacity }));
+      };
+      const assertPublication = () => {
+        this.assertOperation(controller, operation);
+        // A fast reconnect may already be ready again before the native
+        // connection event reaches this view. Require the session that read
+        // this snapshot, not merely a healthy link with the same device ID.
+        assertSession?.();
+        if (performance.now() >= deadline) throw Error('TASK_READBACK_TIMEOUT');
       };
       if (this.view === 'create') {
         const { catalog, revision, count, records, journal } =
@@ -538,8 +556,10 @@ export class TimerService implements OnDestroy {
         if (this.direct && !this.directReady()) throw Error('TASK_BLE_CONNECTION_REQUIRED');
         if (count > catalog.capacity || records && records.length !== count) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = records !== undefined;
+        const targets = taskTargets(catalog, this.manifests.load(this.id));
+        assertPublication();
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision, records: records ?? [],
-          creationCount: fullTable ? null : count, targets: taskTargets(catalog, this.manifests.load(this.id)), journal, ready: true }));
+          creationCount: fullTable ? null : count, targets, journal, ready: true }));
       } else {
         const { catalog, table } = await this.bounded(controller, signal => this.client.snapshot(this.id, signal, observeCapacity, undefined, deadline), deadline, 'TASK_READBACK_TIMEOUT');
         this.assertOperation(controller, operation);
@@ -549,14 +569,17 @@ export class TimerService implements OnDestroy {
         if (this.direct && (this.reconnectRequired || !this.directReady())) throw Error('TASK_BLE_CONNECTION_REQUIRED');
         if (table.records.length > catalog.capacity) throw new Error('TASK_CONTRACT_INVALID');
         fullTable = true;
+        const targets = taskTargets(catalog, this.manifests.load(this.id));
+        assertPublication();
         this.state.update(s => ({ ...s, capacity: catalog.capacity, revision: table.revision, records: table.records,
-          creationCount: null, targets: taskTargets(catalog, this.manifests.load(this.id)), journal, ready: true }));
+          creationCount: null, targets, journal, ready: true }));
       }
       read = true;
     } catch (error) {
       if (this.controller === controller && this.operation === operation) {
         this.readFailed = true;
         try { this.assertCurrent(controller); } catch (changed) { error = changed; }
+        if (error instanceof Error && error.message === 'TASK_DEADLINE_EXPIRED') error = new Error('TASK_READBACK_TIMEOUT');
         // Only a transient connection loss can keep the current read's narrow
         // hint. Auth/contract/UNKNOWN failures cannot reuse it as permission.
         const preserve = ['TASK_DEVICE_OFFLINE', 'TASK_CONNECTION_NOT_READY', 'TASK_CONNECTION_CHANGED',
@@ -569,7 +592,9 @@ export class TimerService implements OnDestroy {
     }
     finally {
       if (this.controller === controller && this.operation === operation) {
-        this.timings = { ...this.timings, refreshMs: Math.max(0, performance.now() - started) };
+        const ended = performance.now();
+        this.timings = { ...this.timings, refreshMs: Math.max(0, ended - started),
+          openingReadMs: openingStarted === undefined ? undefined : Math.max(0, ended - openingStarted) };
         timing.finish(read ? 'success' : 'failure', { refreshMs: this.timings.refreshMs },
           read ? fullTable ? 'list-read' : 'fresh' : 'none');
         this.busy = false; this.phase = 'idle';

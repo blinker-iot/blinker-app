@@ -369,6 +369,31 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
 
 afterEach(()=>vi.restoreAllMocks());
 describe('normal Timer typed BLE stage2 actual composed source',()=>{
+ it.each(['table','create'] as const)('rejects a %s read when the authenticated BLE session changes during final journal inspection',async view=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:247,count:1});
+  try{
+   const inspect=f.client.inspect.bind(f.client);
+   const journal=vi.spyOn(f.client,'inspect').mockImplementationOnce(inspect).mockImplementationOnce(async id=>{
+    expect(f.listPages).toBe(1);
+    await f.reconnect();
+    return inspect(id);
+   });
+   await f.timer.open(f.deviceId,view);
+   expect(journal).toHaveBeenCalledTimes(2);
+   expect(f.authCount).toBe(2);
+   expect(f.timer.ready).toBe(false);
+   expect(f.timer.error).toContain('蓝牙连接或授权状态已变化');
+   expect(f.timer.canCreate).toBe(false);
+   expect(f.timer.records).toHaveLength(0);
+   expect(f.listPages).toBe(1);
+   expect(f.physical.writes).toBe(0);
+   await f.timer.refresh();
+   expect(f.timer.ready).toBe(true);
+   expect(f.timer.canCreate).toBe(true);
+   expect(f.listPages).toBe(2);
+   expect(f.physical.writes).toBe(0);
+  }finally{await f.close();}
+ },20000);
  it('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline',async()=>{
   const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,att20Pacing:'esp32-nimble-ack'});
   try{

@@ -290,6 +290,7 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       });
       expect(await f.timer.write({ operation: 'start', expectedRevision: 3, taskId: 1 }, false)).toBe(true);
       expect(f.timer.timingText).toContain(evidence === 'fresh' ? '蓝牙授权请求开始至设备确认' : '蓝牙授权请求开始至历史确认');
+      expect(f.timer.timingText).toContain(evidence === 'fresh' ? '提交至设备确认共' : '提交至历史确认共');
       expect(f.timer.timingText).not.toContain('HTTP');
     } finally { f.timer.ngOnDestroy(); }
   });
@@ -1109,6 +1110,47 @@ describe('Timer route BLE ownership', () => {
     } finally { f.timer.ngOnDestroy(); }
   });
 
+  it.each(['table', 'create'] as const)('does not publish a %s projection that overran its original read deadline', async view => {
+    const f = fixture();
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      vi.spyOn(f.manifests, 'load').mockImplementationOnce(() => { now += 3001; return undefined; });
+      await f.timer.open(id, view);
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.error).toContain('3 秒内未收到完整任务列表');
+      expect(f.timer.timings.openingReadMs).toBe(3001);
+      expect(f.client.submit).not.toHaveBeenCalled();
+      expect(f.client.retry).not.toHaveBeenCalled();
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.error).toBe('');
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it('shows first-read preparation as part of the total only for the opening read', async () => {
+    const f = fixture();
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      const inspect = f.client.inspect.getMockImplementation()!;
+      f.client.inspect.mockImplementation(async () => { now += 60; return inspect(); });
+      const ready = f.radio.ensureReady.getMockImplementation()!;
+      f.radio.ensureReady.mockImplementationOnce(async () => { now += 2400; await ready(); });
+      const read = f.client.snapshot.getMockImplementation()!;
+      f.client.snapshot.mockImplementation(async () => { now += 520; return read(); });
+      await f.timer.open(id);
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.timingText).toContain('打开至读取结束共 3040 ms');
+      expect(f.timer.timingText).toContain('蓝牙连接准备 2400 ms');
+      expect(f.timer.timingText).toContain('列表读取 580 ms');
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.timingText).toBe('列表读取 580 ms');
+      expect(f.route.open).toHaveBeenCalledOnce();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
   it('times the native acquisition separately and preserves the three-second task read limit', async () => {
     vi.useFakeTimers();
     const f = fixture(), started = deferred(), native = deferred();
@@ -1127,6 +1169,7 @@ describe('Timer route BLE ownership', () => {
     await work;
     expect(f.timer.ready).toBe(false);
     expect(f.timer.timingText).toContain('蓝牙连接准备 4100 ms');
+    expect(f.timer.timingText).toContain('打开至读取结束共 7100 ms');
     expect(f.timer.timings.refreshMs).toBe(3000);
     f.timer.ngOnDestroy();
   });
