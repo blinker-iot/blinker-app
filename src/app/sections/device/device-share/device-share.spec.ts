@@ -46,6 +46,11 @@ describe('DeviceSharePage sharing contract', () => {
   const member = { shareId: 's', role: 'operator', commandEndpointKeys: null, state: 'active',
     memberRef: 'reader', version: 1, createdAt: 1, updatedAt: 1, revokedAt: null } as const;
 
+  const pending = { invitationId: 'a'.repeat(22), state: 'pending', role: 'viewer', canEditConsole: false,
+    commandEndpointKeys: null, targeted: false, expiresAt: Date.now() + 86_400_000 } as const;
+  const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
+  const open = { ...pending, invitationCode: 'A'.repeat(43) };
+
   it.each(['remove', 'downgrade', 'cancel'])('drops a late %s after switching accounts before any follow-up', async action => {
     const f = fixture(); f.page.ngOnInit();
     f.ble.canManagePresenceCredential.mockResolvedValue(true);
@@ -178,11 +183,79 @@ describe('DeviceSharePage sharing contract', () => {
 
   it('reuses the invitation operation key after a lost response', async () => {
     const f = fixture();
+    f.sharing.listDevice.mockResolvedValue(ownerList(pending));
     f.sharing.createInvitation.mockRejectedValueOnce(new Error('timeout'))
-      .mockResolvedValueOnce({ invitationCode: 'A'.repeat(43) });
+      .mockResolvedValueOnce({ ...open, replayed: true });
     await (f.page as any).createInvitation('viewer');
     await (f.page as any).createInvitation('viewer');
     expect(f.sharing.createInvitation.mock.calls[0][2]).toBe(f.sharing.createInvitation.mock.calls[1][2]);
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+  });
+
+  it.each(['revoked', 'expired', 'accepted', 'declined'])('does not offer a replayed %s invitation as new', async state => {
+    const f = fixture();
+    const directed = state === 'declined';
+    const create = () => (f.page as any).createInvitation('viewer', directed ? 'reader@example.com' : undefined);
+    f.sharing.createInvitation.mockRejectedValueOnce(Error('timeout'))
+      .mockResolvedValueOnce({ ...(directed ? pending : open), state, targeted: directed, replayed: true });
+    await create(); await create();
+    await f.page.copyInvitation();
+    expect(f.page.invitationDetails).toBeNull();
+    expect(f.host.copyText).not.toHaveBeenCalled();
+    expect(f.notices.showToast).toHaveBeenLastCalledWith(expect.stringContaining(
+      state === 'accepted' ? '领取' : state === 'declined' ? '拒绝' : '失效'));
+    expect(f.sharing.createInvitation).toHaveBeenCalledTimes(2);
+    f.sharing.createInvitation.mockRejectedValueOnce(Error('timeout'));
+    await create();
+    const keys = f.sharing.createInvitation.mock.calls.map(call => call[2]);
+    expect(keys[0]).toBe(keys[1]); expect(keys[2]).not.toBe(keys[0]);
+  });
+
+  it.each(['missing', 'permission', 'edit', 'target'])('does not expose a stale pending link after changes to the list (%s)', async change => {
+    const f = fixture();
+    f.sharing.createInvitation.mockResolvedValue({ ...open, replayed: true });
+    const record = change === 'missing' ? { ...pending, invitationId: 'b'.repeat(22) }
+      : change === 'edit' ? { ...pending, canEditConsole: true }
+      : change === 'target' ? { ...pending, targeted: true } : { ...pending, role: 'operator' };
+    f.sharing.listDevice.mockResolvedValue(ownerList(record));
+    await f.page.addShare(); await f.page.savePermissions();
+    expect(f.page.invitationLink).toBe('');
+    expect(f.page.pendingShares).toEqual([record]);
+    expect(f.sharing.createInvitation).toHaveBeenCalledTimes(1);
+    expect(f.sharing.listDevice).toHaveBeenCalledTimes(1);
+  });
+
+  it('honors a newly issued operator link even when the subsequent member read fails', async () => {
+    const f = fixture();
+    f.sharing.createInvitation.mockResolvedValue({ ...open, role: 'operator', canEditConsole: true, replayed: false });
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+    await f.page.addShare(); f.page.permissionRole = 'operator'; f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+    expect(f.page.membersError).not.toBe('');
+    expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+  });
+
+  it('never reports a directed invitation as delivered when the pending directory omits it', async () => {
+    const f = fixture();
+    f.sharing.createInvitation.mockResolvedValue({ ...pending, targeted: true, replayed: true });
+    await f.page.addShare('reader@example.com'); await f.page.savePermissions();
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('核对共享成员'));
+    expect(f.notices.showToast).not.toHaveBeenCalledWith(expect.stringContaining('邀请已创建'));
+    expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+  });
+
+  it('never falls back to a cached list on replay and retains the operation key for an explicit recheck', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.sharing.createInvitation.mockResolvedValue({ ...open, replayed: true });
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline')).mockResolvedValueOnce(ownerList(pending));
+    await f.page.addShare(); await f.page.savePermissions();
+    expect(f.page.invitationLink).toBe('');
+    expect(f.sharing.createInvitation).toHaveBeenCalledTimes(1);
+    await f.page.addShare(); await f.page.savePermissions();
+    expect(f.sharing.createInvitation.mock.calls[0][2]).toBe(f.sharing.createInvitation.mock.calls[1][2]);
+    expect(f.page.invitationLink).toContain(open.invitationCode);
   });
 
   it('keeps the same invitation retry key on re-entry while fencing old completions', async () => {
@@ -197,10 +270,11 @@ describe('DeviceSharePage sharing contract', () => {
     const second = f.page.savePermissions();
     expect(f.sharing.createInvitation).toHaveBeenCalledTimes(2);
     expect(f.sharing.createInvitation.mock.calls[0][2]).toBe(f.sharing.createInvitation.mock.calls[1][2]);
-    old({ invitationCode: 'A'.repeat(43) }); await first;
+    f.sharing.listDevice.mockResolvedValueOnce(ownerList(pending));
+    old(open); await first;
     expect(f.page.busyId).toBe('create-invitation');
     expect(f.page.invitationDetails).toBeNull();
-    latest({ invitationCode: 'E'.repeat(43) }); await second;
+    latest({ ...pending, invitationCode: 'E'.repeat(43) }); await second;
     expect(f.page.invitationLink).toContain('E'.repeat(43));
     expect(f.page.busyId).toBe('');
     f.page.ngOnDestroy();
@@ -217,7 +291,8 @@ describe('DeviceSharePage sharing contract', () => {
   });
 
   it('creates a directed invitation without a bearer link or a false notification success', async () => {
-    const f = fixture(); f.sharing.createInvitation.mockResolvedValue({ targeted: true });
+    const f = fixture(); f.sharing.createInvitation.mockResolvedValue({ ...pending, targeted: true });
+    f.sharing.listDevice.mockResolvedValue(ownerList({ ...pending, targeted: true }));
     await f.page.addShare('reader@example.com');
     expect(f.page.permissionRole).toBe('viewer');
     expect(f.page.permissionEdit).toBe(false);
@@ -281,7 +356,9 @@ describe('DeviceSharePage sharing contract', () => {
 
   it('keeps console editing independent of control for directed and open invitations', async () => {
     const f = fixture();
-    f.sharing.createInvitation.mockResolvedValue({ targeted: true });
+    const directed = { ...pending, targeted: true, canEditConsole: true };
+    f.sharing.createInvitation.mockResolvedValue(directed);
+    f.sharing.listDevice.mockResolvedValueOnce(ownerList(directed));
     await f.page.addShare('reader@example.com');
     f.page.permissionEdit = true;
     await f.page.savePermissions();
@@ -289,7 +366,8 @@ describe('DeviceSharePage sharing contract', () => {
       'device-one', 'viewer', expect.any(String), undefined, 'reader@example.com', true);
     expect(f.page.invitationDetails).toBeNull();
 
-    f.sharing.createInvitation.mockResolvedValue({ invitationCode: 'A'.repeat(43) });
+    f.sharing.createInvitation.mockResolvedValue(open);
+    f.sharing.listDevice.mockResolvedValueOnce(ownerList(pending));
     await f.page.addShare();
     expect(f.page.permissionEdit).toBe(false);
     await f.page.savePermissions();

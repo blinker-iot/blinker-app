@@ -513,11 +513,36 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
       if (!this.current(epoch, deviceId, pageEpoch)) return;
 
-      this.pendingInvitation = undefined;
-
-      await this.refresh();
+      this.invitationDetails = null;
+      const directory = await this.refresh();
 
       if (!this.current(epoch, deviceId, pageEpoch)) return;
+
+      // A replay returns the original row even if it has since been consumed
+      // or cancelled. Only the fresh owner list filters out expired pending rows.
+      if (invitation.state === 'pending' && !directory && invitation.replayed !== false) {
+        // Keep the original operation key for the next explicit attempt.
+        await this.notices.showToast('暂时无法确认邀请是否有效，请联网后重试');
+        return;
+      }
+      this.pendingInvitation = undefined;
+      if (invitation.state !== 'pending') {
+        await this.notices.showToast(invitation.state === 'accepted' ? '邀请已被领取，请查看共享成员'
+          : invitation.state === 'declined' ? '对方已拒绝邀请' : '原邀请已失效，请重新邀请');
+        return;
+      }
+      const latest = directory
+        ? directory.invitations.find(item => item.invitationId === invitation.invitationId)
+        : invitation;
+      if (!latest || latest.state !== 'pending') {
+        await this.notices.showToast('该邀请已不在待接受列表，请核对共享成员');
+        return;
+      }
+      if ([invitation, latest].some(item => item.role !== role || (item.canEditConsole ?? false) !== canEditConsole
+        || !!item.targeted !== !!recipientAccount || item.commandEndpointKeys !== null)) {
+        await this.notices.showToast('邀请权限已变更，请重新查看待接受的邀请');
+        return;
+      }
 
       if (recipientAccount) {
         await this.notices.showToast('邀请已创建，对方可在“分享给我的”查看。');
@@ -640,7 +665,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       previous.shareId === id && previous.version <= grant.version ? { ...previous, ...grant } : previous) });
   }
 
-  private async refresh(): Promise<void> {
+  private async refresh(): Promise<DeviceV2OwnerShares | undefined> {
     if (!this.ownerView) return;
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
@@ -654,6 +679,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       if (!this.current(epoch, deviceId, pageEpoch) || generation !== this.readGeneration) return;
 
       this.storeAccess(access);
+      return access;
     } catch {
       if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
         this.membersError = '共享成员暂不可用，请重新进入共享管理。';
