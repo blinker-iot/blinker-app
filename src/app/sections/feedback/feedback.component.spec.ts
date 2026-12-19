@@ -270,6 +270,100 @@ describe('FeedbackPage', () => {
     expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
   });
 
+  for (const reason of ['blocked', 'quota', 'silent', 'readback'] as const) {
+    it('does not dispatch until the local marker is readable: ' + reason, async () => {
+      const key = 'blinker_feedback_draft';
+      page.onFormChange();
+      const originalGet = localStorage.getItem.bind(localStorage);
+      const originalSet = localStorage.setItem.bind(localStorage);
+      let wrote = false;
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+        if (name === key) {
+          if (reason === 'quota') throw new DOMException('PRIVATE_DETAIL', 'QuotaExceededError');
+          if (reason === 'silent') return;
+          wrote = true;
+        }
+        originalSet(name, value);
+      });
+      const read = vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+        if (name === key && (reason === 'blocked' || (reason === 'readback' && wrote))) {
+          throw new DOMException('PRIVATE_DETAIL', 'SecurityError');
+        }
+        return originalGet(name);
+      });
+      try {
+        await page.submit();
+      } finally {
+        read.mockRestore();
+        write.mockRestore();
+      }
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+      expect(page.isSubmitting).toBe(false);
+      expect(page.errorMessage).toContain('未发送');
+      expect(page.errorMessage).toContain('复制');
+      expect(page.errorMessage).toContain('存储');
+      expect(page.errorMessage).not.toContain('PRIVATE_DETAIL');
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const content = fixture.nativeElement.querySelector('#feedback-content') as HTMLTextAreaElement;
+      expect(content.disabled).toBe(false);
+      expect(content.value).toBe('设备控制后一直没有任何响应');
+      feedbackService.newFeedback.mockResolvedValueOnce({status:'complete',feedbackId:5});
+      await page.submit();
+      expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
+      expect(page.isDone).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+    });
+  }
+
+  for (const race of ['before', 'same-marker', 'readback'] as const) {
+    it('leaves a competing draft intact and never sends: ' + race, async () => {
+      const key = 'blinker_feedback_draft';
+      page.onFormChange();
+      const newer = race === 'same-marker'
+        ? JSON.stringify({ ...JSON.parse(localStorage.getItem(key)!), submissionUnknown: true })
+        : JSON.stringify({ title: 'PRIVATE_NEWER', content: '另一个窗口的草稿' });
+      if (race !== 'readback') localStorage.setItem(key, newer);
+      const originalSet = localStorage.setItem.bind(localStorage);
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+        originalSet(name, value);
+        if (name === key && race === 'readback') originalSet(name, newer);
+      });
+      try {
+        await page.submit();
+      } finally { write.mockRestore(); }
+      expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+      expect(page.errorMessage).toContain('重新打开');
+      expect(page.errorMessage).toContain('复制');
+      expect(page.errorMessage).not.toContain('PRIVATE_NEWER');
+      expect(page.formLocked).toBe(false);
+      expect(page.content).toBe('设备控制后一直没有任何响应');
+      fixture.destroy();
+      expect(localStorage.getItem(key)).toBe(newer);
+    });
+  }
+
+  it('rechecks the saved marker after computing the preview digest and before HTTP dispatch', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    const post = vi.fn();
+    const real = new FeedbackService({ post } as any, TestBed.inject(FeedbackDiagnostics));
+    feedbackService.newFeedback.mockImplementation(real.newFeedback.bind(real));
+    const newer = JSON.stringify({title:'PRIVATE_NEWER',content:'另一条反馈内容'});
+    vi.stubGlobal('crypto', { subtle: { digest: () => Promise.resolve(new ArrayBuffer(32)) } });
+    try {
+      const result = page.submit();
+      localStorage.setItem('blinker_feedback_draft', newer);
+      await result;
+    } finally { vi.unstubAllGlobals(); }
+    expect(post).not.toHaveBeenCalled();
+    expect(page.errorMessage).toContain('重新打开');
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(page.formLocked).toBe(false);
+    expect(localStorage.getItem('blinker_feedback_draft')).toBe(newer);
+  });
+
   it('keeps an uncertain submission locked with the exact preview through navigation and reload', async () => {
     page.includeDiagnostics = true;
     await page.refreshDiagnostics();

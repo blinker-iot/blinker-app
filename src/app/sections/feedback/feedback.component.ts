@@ -62,6 +62,8 @@ interface FeedbackSubmission {
   pages: Set<FeedbackPage>;
 }
 const pendingSubmissions = new WeakMap<DataService, FeedbackSubmission>();
+const DRAFT_CHANGED = '反馈未发送，本机已有更新的草稿。请先复制当前文字，再重新打开反馈页核对。';
+const DRAFT_UNAVAILABLE = '反馈未发送，无法确认草稿已保存。请先复制当前文字，检查本机存储权限或释放空间后重试。';
 
 @Component({
   selector: 'app-feedback',
@@ -238,6 +240,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.errorMessage = '';
 
     let pending: FeedbackSubmission | undefined;
+    let draftError: string | undefined;
     try {
       const selectedType = this.feedbackTypes.find(
         (type) => type.value === this.feedbackType
@@ -246,7 +249,11 @@ export class FeedbackPage implements OnInit, OnDestroy {
       // A full WebView restart loses the in-memory request. In that case the
       // saved draft must remain unavailable for submission until reviewed.
       const draft = this.serializeDraft(true);
-      this.writeDraft(draft);
+      draftError = this.writeDraft(draft, true);
+      if (draftError) {
+        this.errorMessage = draftError;
+        return;
+      }
       pending = { sender: this, draft, pages: new Set([this]) };
       pendingSubmissions.set(this.dataService, pending);
       this.submittedDiagnosticsPreview = snapshot ? this.diagnosticsPreview : '';
@@ -256,8 +263,15 @@ export class FeedbackPage implements OnInit, OnDestroy {
         content,
         label: selectedType?.gatewayLabel ?? 'other',
         email: email || undefined,
-      }, snapshot ? { diagnosticsSnapshot: snapshot, isCurrent: () => this.isCurrentSession() }
-        : { diagnosticsSnapshot: null });
+      }, snapshot ? {
+        diagnosticsSnapshot: snapshot,
+        // The service checks this after the asynchronous digest, just before POST.
+        isCurrent: () => {
+          if (!this.isCurrentSession()) return false;
+          draftError = this.checkDraftMarker(draft);
+          return !draftError;
+        },
+      } : { diagnosticsSnapshot: null });
 
       if (!this.isCurrentSession()) return;
       if (!result) {
@@ -271,7 +285,8 @@ export class FeedbackPage implements OnInit, OnDestroy {
       if (!this.isCurrentSession()) return;
       this.recordAction('FEEDBACK_SUBMIT_FAILED');
       for (const page of pending?.pages ?? [this]) {
-        if (error instanceof FeedbackOutcomeUnknown) page.showUncertainSubmission();
+        if (draftError) page.errorMessage = draftError;
+        else if (error instanceof FeedbackOutcomeUnknown) page.showUncertainSubmission();
         else page.showFailure(page.failureMessage(feedbackHttpStatus(error)));
       }
     } finally {
@@ -499,21 +514,41 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.writeDraft(null);
   }
 
-  private writeDraft(next: string | null): void {
-    if (!this.isCurrentSession()) return;
+  private checkDraftMarker(marker: string, previous?: string | null): string | undefined {
+    try {
+      const saved = localStorage.getItem(this.draftStorageKey);
+      if (saved === marker) return;
+      if (saved === previous) {
+        // Some WebViews silently ignore writes. Retain the previous version for retry.
+        this.storedDraft = previous;
+        return DRAFT_UNAVAILABLE;
+      }
+      return DRAFT_CHANGED;
+    } catch {
+      return DRAFT_UNAVAILABLE;
+    }
+  }
+
+  private writeDraft(next: string | null, submitting = false): string | undefined {
+    if (!this.isCurrentSession()) return DRAFT_CHANGED;
     // Merely opening, refreshing diagnostics or closing must not erase an
     // unscoped pre-upgrade draft or a different account's remaining draft.
-    if (this.unrecognizedDraft && !this.title.trim() && !this.content.trim() && !this.email.trim()) return;
+    if (this.unrecognizedDraft && (submitting || (!this.title.trim() && !this.content.trim() && !this.email.trim()))) {
+      return DRAFT_CHANGED;
+    }
     try {
       // Do not let a delayed acknowledgment or destroy overwrite a newer draft.
+      // Even a matching submission marker may belong to a different open page.
       const current = localStorage.getItem(this.draftStorageKey);
-      if (current !== this.storedDraft && current !== next) return;
+      if (current !== this.storedDraft && (submitting || current !== next)) return DRAFT_CHANGED;
       if (next === null) localStorage.removeItem(this.draftStorageKey);
       else localStorage.setItem(this.draftStorageKey, next);
       this.storedDraft = next;
       this.unrecognizedDraft = false;
+      if (submitting && next !== null) return this.checkDraftMarker(next, current);
     } catch {
       console.warn('更新反馈草稿失败');
+      return DRAFT_UNAVAILABLE;
     }
   }
 }
