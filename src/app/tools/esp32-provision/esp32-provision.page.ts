@@ -393,6 +393,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private discoveryLease?: Promise<() => void>;
   private discoveryStarting?: Promise<void>;
   private scanRequestPending = false;
+  private interruptedBleConnect = false;
   private discoveryStopping?: Promise<boolean>;
   private readonly rawProvisioningTransport = new CapacitorEsp32ProvisioningTransport();
   private readonly provisioningTransport: Esp32ProvisioningTransport = {
@@ -1745,6 +1746,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.manualWritableSoftAp && !owner) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
     this.phase = 'connecting';
     this.statusMessage = '正在建立安全配网会话…';
+    this.interruptedBleConnect = false;
     const expected = owner ? account ?? this.currentAccount() : undefined;
     const connect = (operationId?: string) => this.localDiagnosticStep('connect', () => WiFiProv.connect({
       ...(operationId ? { operationId } : {}),
@@ -1757,6 +1759,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const connected = owner ? await this.acquireSoftApConnection(owner, expected!, connect)
       : transport === 'ble' && this.oppoBle ? await this.oppoBle.observe(connect) : await connect();
     if (!this.current(generation)) return;
+    if (transport === 'ble' && this.interruptedBleConnect) {
+      this.suspendPage('蓝牙连接已中断，请核对原设备后手动重新开始。');
+      return;
+    }
     if (owner) {
       if (isolatedWiFiProvOwner(connected).session !== owner.session) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
       this.checkAccount(expected!);
@@ -3086,13 +3092,23 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             // An isolated hotspot reports a bare disconnect. Only discard
             // events explicitly attributed to a different transport.
             if (this.softApCloudLease && event.device?.transport === 'ble') return;
+            // A retry can still hold the previous, unconnected selection. No
+            // connection event belongs to the new device until select resolves.
+            if (this.phase === 'selecting' && this.transport === 'ble') return;
             // clearState can broadcast the preceding session's disconnect.
             // A new permission request or scan has no connection to lose.
             if (event.state === 'disconnected' && (!this.selectedDevice || this.isScanning || this.phase === 'permissions')) return;
             const selected = this.selectedDevice;
+            if (selected?.transport === 'ble' && (event.device?.transport === 'softap' ||
+                (selected.id && event.device?.id && selected.id !== event.device.id))) return;
+            if (this.phase === 'connecting' && selected?.transport === 'ble') {
+              // Keep the attempt exclusive until connect settles. Its rejection
+              // carries Android quarantine details, but a late success cannot
+              // reopen a link already reported lost by the selected device.
+              if (event.state === 'disconnected' || event.state === 'failed') this.interruptedBleConnect = true;
+              return;
+            }
             if (event.state === 'disconnected' && selected?.transport === 'ble' && selected.connected) {
-              if (event.device?.transport === 'softap' ||
-                  (selected.id && event.device?.id && selected.id !== event.device.id)) return;
               // Retire in-flight GetInfo and scans before another transport can
               // own the bridge. A disconnect after dispatch is normal on reboot:
               // keep the original result handler and the rekey journal in charge.
@@ -3166,9 +3182,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             });
             return;
           }
-          update(() =>
-            this.setError(this.errorMessage(event, '配网操作未完成，请核对设备连接状态。'))
-          );
+          update(() => {
+            // A generic error can precede the exact select/connect rejection.
+            if ((this.phase === 'selecting' && this.transport === 'ble') ||
+                (this.phase === 'connecting' && this.selectedDevice?.transport === 'ble')) return;
+            this.setError(this.errorMessage(event, '配网操作未完成，请核对设备连接状态。'));
+          });
         })
       );
     } catch (error) {

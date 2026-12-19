@@ -7,7 +7,7 @@ import { bleScanner } from '../../core/bluetooth/scan';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
-  requestPermissions: vi.fn(), addListener: vi.fn(), startBleScan: vi.fn(),
+  requestPermissions: vi.fn(), getCapabilities: vi.fn(), addListener: vi.fn(), startBleScan: vi.fn(),
   stopBleScan: vi.fn(), clearState: vi.fn(), selectDevice: vi.fn(),
   createDevice: vi.fn(), connect: vi.fn(), scanWifiNetworks: vi.fn(), provision: vi.fn(),
 } }));
@@ -142,6 +142,84 @@ describe('normal provisioning scan terminal boundaries', () => {
     }
     expect(WiFiProv.connect).toHaveBeenCalledOnce();
     expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['disconnected', 'failed'] as const)('keeps a pending BLE connect exclusive after %s and retires its late success', async state => {
+    const f = setup(), link = deferred<typeof device>();
+    await f.page['bindPluginEvents']();
+    vi.mocked(WiFiProv.connect).mockReturnValueOnce(link.promise);
+    const pending = f.page.selectBleDevice(device); await turn();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    f.callbacks.get('connectionState')!({ state, device: { ...device, connected: false } });
+    f.page.setTransport('softap');
+    expect(f.page.phase).toBe('connecting');
+    expect(f.page.transport).toBe('ble');
+    link.resolve({ ...device }); await pending; await turn();
+    expect(f.page.sessionReady).toBe(false);
+    expect(f.page.statusMessage).toContain('重新开始');
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValueOnce({ platform: 'android', softApProvisioning: true } as any);
+    await f.page.startOver();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    f.page.setTransport('softap');
+    expect(f.page.transport).toBe('softap');
+  });
+
+  it('preserves the Android connect timeout quarantine when a bare disconnect arrives first', async () => {
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const f = setup(), link = deferred<typeof device>();
+    await f.page['bindPluginEvents']();
+    vi.mocked(WiFiProv.connect).mockReturnValueOnce(link.promise);
+    const pending = f.page.selectBleDevice(device); await turn();
+    f.callbacks.get('connectionState')!({ state: 'disconnected' });
+    f.callbacks.get('error')!({ operation: 'connect', code: 'WIFIPROV_CONNECT_TIMEOUT' });
+    expect(f.page.operationBusy).toBe(true);
+    link.reject({ code: 'WIFIPROV_CONNECT_TIMEOUT' }); await pending;
+    expect(f.page.nativeRestartRequired).toBe(true);
+    expect(f.page.statusMessage).toContain('重新打开 App');
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+  });
+
+  it('ignores a previous device or transport disconnect while establishing the selected BLE session', async () => {
+    const f = setup(), link = deferred<typeof device>();
+    await f.page['bindPluginEvents']();
+    vi.mocked(WiFiProv.connect).mockReturnValueOnce(link.promise);
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({ networks: [network] });
+    const pending = f.page.selectBleDevice(device); await turn();
+    const event = f.callbacks.get('connectionState')!;
+    event({ state: 'disconnected', device: { transport: 'ble', id: 'previous' } });
+    event({ state: 'disconnected', device: { transport: 'softap' } });
+    expect(f.page.phase).toBe('connecting');
+    link.resolve({ ...device }); await pending;
+    expect(f.page.sessionReady).toBe(true);
+    expect(f.page.networks).toEqual([network]);
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
+    expect(WiFiProv.clearState).not.toHaveBeenCalled();
+  });
+
+  it('holds a manual BLE retry through late events from a failed selection', async () => {
+    const f = setup(), second = { ...device, id: 'second', connected: false };
+    const selection = deferred<typeof second>();
+    await f.page['bindPluginEvents']();
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SERVICE_REQUIRED' });
+    await f.page.selectBleDevice(device);
+    expect(f.page.canOperate).toBe(true);
+    vi.mocked(WiFiProv.selectDevice).mockReturnValueOnce(selection.promise);
+    vi.mocked(WiFiProv.connect).mockResolvedValueOnce({ ...second, connected: true });
+    vi.mocked(WiFiProv.scanWifiNetworks).mockResolvedValueOnce({ networks: [] });
+    const pending = f.page.selectBleDevice(second); await turn();
+    f.callbacks.get('connectionState')!({ state: 'disconnected', device: { ...device, connected: false } });
+    f.callbacks.get('error')!({ operation: 'connect', code: 'WIFIPROV_SERVICE_REQUIRED' });
+    f.page.setTransport('softap');
+    expect(f.page.phase).toBe('selecting');
+    expect(f.page.transport).toBe('ble');
+    selection.resolve(second); await pending;
+    expect(f.page.selectedDevice?.id).toBe(second.id);
+    expect(f.page.sessionReady).toBe(true);
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
