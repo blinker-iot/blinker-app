@@ -42,6 +42,34 @@ describe('WiFiProv first allocation journal', () => {
     expect(SecureStorage.setItem).not.toHaveBeenCalled();
   });
 
+  it('persists the same immutable instance for fresh creation, binding and strict BLE conflict checks', async () => {
+    const h = harness(), source = instance.slice();
+    const creating = h.client().createNew(source, 'Fresh', 'instance-v1');
+    source.fill(7);
+    await expect(creating).resolves.toEqual({ ...context, deviceKey });
+    const record = await h.store().load(instance);
+    expect(record).toMatchObject({ wifiProvCreate: 'instance-v1', name: 'Fresh', context });
+    expect(h.management.createDeviceKeyV2).toHaveBeenCalledExactlyOnceWith(
+      'Fresh', record!.requestId, 'diy', undefined, instance);
+    await expect(h.store().conflictsWithBleEnrollment(instance, false)).resolves.toBe(true);
+    await expect(h.store().load(source)).resolves.toBeUndefined();
+    await expect(h.client().createNew(instance, 'Another')).rejects.toThrow('WIFIPROV_IDENTITY_UNCONFIRMED');
+    expect(h.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+  });
+
+  it('does not downgrade a damaged request mode or replace its journal', async () => {
+    const h = harness();
+    await h.store().prepare(instance, 'Lamp', 'instance-v1');
+    const [key, initial] = [...storage.values.entries()][0];
+    const value = JSON.parse(initial);
+    value.record.wifiProvCreate = 'unexpected';
+    storage.values.set(key, JSON.stringify(value));
+    await expect(h.client().create(instance, 'Another')).rejects.toThrow('WIFIPROV_ALLOCATION_CORRUPT');
+    expect(h.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(storage.values.get(key)).toBe(JSON.stringify(value));
+    expect(SecureStorage.setItem).toHaveBeenCalledOnce();
+  });
+
   it('fresh-only allocation persists a new request and refuses to reuse it after response loss', async () => {
     const h = harness(); h.management.createDeviceKeyV2.mockRejectedValueOnce(Error('CREATE unknown'));
     await expect(h.client().createNew(instance, 'Fresh')).rejects.toThrow('CREATE unknown');

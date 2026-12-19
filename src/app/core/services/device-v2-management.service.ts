@@ -195,16 +195,25 @@ export class DeviceV2ManagementService {
     idempotencyKey: string,
     deviceType = 'diy',
     source?: LegacySource,
+    wifiProvInstance?: Uint8Array,
   ): Promise<DeviceKeyCreateResponse> {
     const normalizedName = name.trim();
     const normalizedType = deviceType.trim();
     const normalizedKey = this.idempotencyKey(idempotencyKey);
     if (!normalizedName || !normalizedType) throw new Error('设备名称和类型不能为空');
+    if (wifiProvInstance !== undefined) {
+      this.deviceInstanceId(wifiProvInstance);
+      if (normalizedType !== 'diy' || source !== undefined || !/^wifiprov-[a-f0-9]{32}$/.test(normalizedKey)) {
+        throw Error('WIFIPROV_ALLOCATION_REQUEST_INVALID');
+      }
+    }
 
     const response = await firstValueFrom(this.http.post<DeviceKeyCreateResponse>(
       API.DEVICE_V2.CREATE,
-      { name: normalizedName, deviceType: normalizedType, ...(source ? { legacySource: legacySource(source) } : {}) },
-      { headers: { 'Idempotency-Key': normalizedKey }, observe: 'response' },
+      { name: normalizedName, deviceType: normalizedType, ...(source ? { legacySource: legacySource(source) } : {}),
+        ...(wifiProvInstance ? { deviceInstanceId: base64UrlEncode(wifiProvInstance) } : {}) },
+      { headers: { 'Idempotency-Key': normalizedKey }, observe: 'response',
+        ...(wifiProvInstance ? { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) } : {}) },
     ));
     return this.body(response.body, response.status);
   }

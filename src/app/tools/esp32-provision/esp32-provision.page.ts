@@ -98,7 +98,8 @@ import { DeviceV2ManagementService } from 'src/app/core/services/device-v2-manag
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 import { AppVisibilityService, AppVisibilityTransition } from 'src/app/core/services/app-visibility.service';
-import { DeviceKeyContext, GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceKeyContext, GatewayHttpError, type WiFiProvCreateMode } from 'src/app/core/model/response.model';
+import { wiFiProvAllocationConflict, wiFiProvPendingMessage } from 'src/app/core/device-v2/provisioning/wifiprov-allocation-conflict';
 import {
   BleDevice,
   ConnectOptions,
@@ -1370,11 +1371,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               }
             }
           } else if (this.sealedInstallingGeneration === generation) {
-            this.setError('设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
+            this.setError(wiFiProvAllocationConflict(error) ?? '设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
             try { await this.releasePlugin(); if (this.current(generation)) this.selectedDevice = undefined; }
             catch { this.closeFailed = true; }
             if (this.current(generation)) await this.loadSealedRecoveries();
-          } else this.setError(this.errorMessage(error, 'Wi-Fi 配置未完成'));
+          } else this.setError(wiFiProvAllocationConflict(error) ?? this.errorMessage(error, 'Wi-Fi 配置未完成'));
           if (this.softApStages?.state === 'failed' && this.softApCloudLease) {
             this.retireFailedSoftAp();
           } else if (this.manualWritableSoftAp) {
@@ -2394,10 +2395,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           ? '设备身份状态与重新配网上下文不一致，请返回设备页面重试'
           : '设备已有身份，请从原设备页面发起重新配网');
       } else {
+        let createMode: WiFiProvCreateMode | undefined;
         if (!this.reconfigureContext) {
-          const resolved = (await this.accountStep(() => management.resolveDeviceInstanceV2(
+          const cloud = await this.accountStep(() => management.resolveDeviceInstanceV2(
             info.deviceInstanceId, 'cloud',
-          ))).data.device;
+          ));
+          const resolved = cloud.data.device;
+          if (cloud.status === 200 && resolved === null && cloud.data.wifiProvCreate === 'instance-v1') {
+            createMode = 'instance-v1';
+            // Avoid recording a new attempt on a second phone. The original
+            // phone can still reconcile its exact, persisted CREATE request.
+            const warning = wiFiProvPendingMessage(cloud.data.wifiProvPending);
+            if (warning && !await this.accountStep(() => this.allocationStore.load(info.deviceInstanceId))) {
+              throw new ProvisioningNotice(warning);
+            }
+          }
           if (!resolved && (await this.accountStep(() => management.resolveDeviceInstanceV2(
             info.deviceInstanceId, 'ble_direct',
           ))).data.device) throw this.cloudRegistrationCapabilityRequired();
@@ -2425,7 +2437,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.reconfigureContext!,
               this.rotationRequestId(),
             ))).data
-          : await this.createDeviceIdentity(info.deviceInstanceId, management, isolatedAccess);
+          : await this.createDeviceIdentity(info.deviceInstanceId, management, isolatedAccess, createMode);
         this.confirmedIdentityContext = { logicalDeviceId: identity.logicalDeviceId,
           credentialVersion: identity.credentialVersion, locator: identity.locator };
         if (this.reconfigureContext) {
@@ -2493,7 +2505,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     assertCurrent();
     if (await this.allocationStore.load(info.deviceInstanceId)) throw new ProvisioningNotice('存在旧配网记录，请先核对原设备。');
     assertCurrent();
-    const cloud = (await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud')).data.device;
+    const resolution = await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud');
+    const cloud = resolution.data.device;
+    if (resolution.status === 200 && cloud === null && resolution.data.wifiProvCreate === 'instance-v1') {
+      const warning = wiFiProvPendingMessage(resolution.data.wifiProvPending);
+      if (warning) throw new ProvisioningNotice(warning);
+    }
     if (cloud || (await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'ble_direct')).data.device) {
       throw new ProvisioningNotice('设备已有接入记录，请从原设备页面继续。');
     }
@@ -2575,10 +2592,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       { code: 'ACCESS_REGISTRATION_CAPABILITY_REQUIRED' });
   }
 
-  private async createDeviceIdentity(instance: Uint8Array, management: WiFiProvManagement, freshOnly = false): Promise<DeviceKeyContext & { deviceKey: string }> {
+  private async createDeviceIdentity(instance: Uint8Array, management: WiFiProvManagement,
+    freshOnly = false, mode?: WiFiProvCreateMode): Promise<DeviceKeyContext & { deviceKey: string }> {
     const expected = this.currentAccount();
     const allocation = new WiFiProvAllocation(this.allocationStore, management, () => this.checkAccount(expected));
-    return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName) : allocation.create(instance, this.blinkerDeviceName);
+    return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName, mode) : allocation.create(instance, this.blinkerDeviceName, mode);
   }
 
   private rotationRequestId(): string {

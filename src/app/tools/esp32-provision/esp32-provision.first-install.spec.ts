@@ -7,6 +7,7 @@ import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-
 import type { WiFiProvAllocationRecord } from '../../core/device-v2/provisioning/wifiprov-allocation';
 import { WIFI_PROV_COMPLETION_WINDOW_MS } from '../../core/device-v2/provisioning/wifiprov-completion';
 import { createWiFiProvUnknownCheckpoint } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -152,7 +153,7 @@ afterEach(async () => {
 });
 
 describe('sealed ordinary BLE first-install page boundary', () => {
-  async function sealed(loseCreate = false) {
+  async function sealed(loseCreate: boolean | Error = false) {
     vi.stubGlobal('localStorage', { getItem: (key: string) => key === 'service-region' ? 'Development' : null });
     const f = await setup(), trace: string[] = [];
     const page = f.page as any;
@@ -175,6 +176,7 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     const create = vi.fn(async (_name, _request, _instance, beforeDispatch) => {
       await beforeDispatch(base64UrlEncode(new Uint8Array(32).fill(2)));
       trace.push('http-create');
+      if (loseCreate instanceof Error) throw loseCreate;
       if (loseCreate) throw Error('lost response');
       return { ...context, deviceKey };
     });
@@ -201,6 +203,32 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     expect(f.internal.allocation.deviceKey).toBe('');
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('leaves no sealed request behind on the second phone after a pending warning', async () => {
+    const f = await sealed();
+    f.management.resolveDeviceInstanceV2.mockResolvedValue({ status: 200,
+      data: { device: null, wifiProvCreate: 'instance-v1', wifiProvPending: 'wifi' } } as any);
+    await expect(f.internal.installBlinkerIdentity()).rejects.toThrow('原手机');
+    expect(f.trace).toEqual([]);
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.checkpoint()).toBeUndefined();
+  });
+
+  it('preserves a dispatched sealed request when the server reports a pending BLE enrollment', async () => {
+    const f = await sealed(new GatewayHttpError({ httpStatus: 409, code: 'WIFIPROV_BLE_PENDING', message: 'private details' }));
+    f.page.ssid = 'fixture-target'; f.page.password = 'fixture-target-password';
+    expect(f.page.canProvision).toBe(true);
+    await f.page.provision();
+    expect(f.page.statusMessage).toContain('原手机');
+    expect(f.page.statusMessage).toContain('蓝牙添加尚未完成');
+    expect(f.page.statusMessage).not.toContain('private details');
+    expect(f.checkpoint().phase).toBe('create-dispatched');
+    expect(f.create).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.trace).not.toContain('bootstrap');
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
   it('fences a lost response even after the pilot switch is off and manually reads only its original record', async () => {

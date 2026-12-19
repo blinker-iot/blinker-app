@@ -160,9 +160,11 @@ export interface AccountConnectionResponse {
   shard: { shard_id: number; route_version: number };
 }
 
+export type WiFiProvCreateMode = 'instance-v1';
+
 export interface DeviceInstanceResolveResponse {
   status: number;
-  data: { device: DeviceKeyLogicalDevice | null };
+  data: { device: DeviceKeyLogicalDevice | null; wifiProvCreate?: WiFiProvCreateMode; wifiProvPending?: 'wifi' | 'ble' };
 }
 
 /** Separate from a provisioning RPC result; an observation never confirms a WiFi write. */

@@ -146,6 +146,23 @@ describe('BleDeviceGuidePage', () => {
     expect(f.nav.navigateRoot).not.toHaveBeenCalled();
   });
 
+  it('directs an existing Wi-Fi allocation back to the original phone without offering a reset', async () => {
+    const f = recoveryFixture();
+    f.ble.enroll.mockRejectedValue(new GatewayHttpError({
+      httpStatus: 409, code: 'WIFIPROV_EXISTING_ALLOCATION', message: 'private details',
+    }));
+    f.page.phase = 'selecting';
+    await f.page.selectCandidate({} as any);
+    expect(f.page.phase).toBe('failed');
+    expect(f.page.error).toContain('原手机');
+    expect(f.page.error).toContain('Wi-Fi 配网记录');
+    expect(f.page.error).not.toMatch(/重置|private details|WIFIPROV_/);
+    expect(f.page.cloudIdentityConflict).toBe(false);
+    expect(f.ble.enroll).toHaveBeenCalledOnce();
+    expect(f.ble.resume).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
   it('account replacement during finish cannot navigate to the previous account device', async () => {
     const f = recoveryFixture(); f.page.logicalDeviceId = 'ble_previous';
     f.users.getAllInfo.mockImplementation(async () => { f.data.sessionEpoch++; f.changes.next(); return true; });

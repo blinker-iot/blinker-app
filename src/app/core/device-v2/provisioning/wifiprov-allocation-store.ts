@@ -1,6 +1,6 @@
 import { Capacitor } from '@capacitor/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
-import type { DeviceKeyContext } from '../../model/response.model';
+import type { DeviceKeyContext, WiFiProvCreateMode } from '../../model/response.model';
 import { deviceV2AccountStoragePrefix, DeviceV2AccountScope, DeviceV2AccountScopeProvider, validateDeviceV2AccountScope } from '../account-scope';
 import { base64UrlDecode, base64UrlEncode } from '../ble-direct/wire';
 import { logicalDevicePeerId } from '../../protocol/device-v2';
@@ -168,23 +168,24 @@ export class CapacitorWiFiProvAllocationStore implements WiFiProvAllocationStore
     });
   }
 
-  async prepare(instance: Uint8Array, name: string): Promise<WiFiProvAllocationRecord> {
-    return this.prepareRecord(instance, name, false);
+  async prepare(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<WiFiProvAllocationRecord> {
+    return this.prepareRecord(instance, name, false, mode);
   }
 
-  async prepareNew(instance: Uint8Array, name: string): Promise<WiFiProvAllocationRecord> {
-    return this.prepareRecord(instance, name, true);
+  async prepareNew(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<WiFiProvAllocationRecord> {
+    return this.prepareRecord(instance, name, true, mode);
   }
 
-  private async prepareRecord(instance: Uint8Array, name: string, requireNew: boolean): Promise<WiFiProvAllocationRecord> {
+  private async prepareRecord(instance: Uint8Array, name: string, requireNew: boolean, mode?: WiFiProvCreateMode): Promise<WiFiProvAllocationRecord> {
     return this.update(instance, async (record, save) => {
       if (record && requireNew) throw Object.assign(Error('WIFIPROV_IDENTITY_UNCONFIRMED'), { code: 'WIFIPROV_IDENTITY_UNCONFIRMED' });
       if (record) return record; // Freeze the original request body across re-entry.
       const value = { requestId: `wifiprov-${Array.from(crypto.getRandomValues(new Uint8Array(16)),
         byte => byte.toString(16).padStart(2, '0')).join('')}`, name: name.trim() };
-      validate(value);
-      await save(value);
-      return value;
+      const prepared = mode === undefined ? value : { ...value, wifiProvCreate: mode };
+      validate(prepared);
+      await save(prepared);
+      return prepared;
     });
   }
 
@@ -268,6 +269,7 @@ export class CapacitorWiFiProvAllocationStore implements WiFiProvAllocationStore
 
 function validate(record: WiFiProvAllocationRecord): void {
   if (!record || !/^wifiprov-[a-f0-9]{32}$/.test(record.requestId) || typeof record.name !== 'string'
+    || (record.wifiProvCreate !== undefined && record.wifiProvCreate !== 'instance-v1')
     || !record.name || record.name !== record.name.trim() || record.name.length > 128
     || new TextEncoder().encode(record.name).length > 256 || record.name.includes('\0')) {
     throw Error('WIFIPROV_ALLOCATION_CORRUPT');
@@ -283,7 +285,7 @@ function knownKeys(value: unknown, required: string[], optional: string[]): bool
 }
 
 function validateUnknownRecord(record: WiFiProvAllocationRecord): void {
-  if (!knownKeys(record, ['requestId', 'name'], ['context', 'wifiUnknown'])
+  if (!knownKeys(record, ['requestId', 'name'], ['context', 'wifiUnknown', 'wifiProvCreate'])
     || (record.context !== undefined && !knownKeys(record.context, ['logicalDeviceId', 'credentialVersion', 'locator'], []))) {
     throw Error('WIFIPROV_ALLOCATION_CORRUPT');
   }

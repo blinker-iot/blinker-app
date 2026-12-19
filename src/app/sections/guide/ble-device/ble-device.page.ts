@@ -27,6 +27,7 @@ import {
 } from '../../../core/device-v2/ble-direct';
 import { DataService } from '../../../core/services/data.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
+import { wiFiProvAllocationConflict } from '../../../core/device-v2/provisioning/wifiprov-allocation-conflict';
 import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { UserService } from '../../../core/services/user.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -418,6 +419,8 @@ export class BleDeviceGuidePage implements OnDestroy {
   }
 
   private messageOf(error: unknown): string {
+    const conflict = wiFiProvAllocationConflict(error);
+    if (conflict) return conflict;
     if (this.isCloudIdentityConflict(error)) {
       return this.translate.instant('DEVICE_GUIDE.BLE_CLOUD_IDENTITY_CONFLICT');
     }
