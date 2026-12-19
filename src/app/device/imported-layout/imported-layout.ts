@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, OnChanges, Output, SimpleChanges, inject } from '@angular/core';
+import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
@@ -31,7 +31,7 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: 'хо
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
-export class ImportedLayoutComponent implements OnChanges {
+export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly data = inject(DataService);
   @Input({ required: true }) record!: LegacyImportRecord;
   @Input() devicePage = false;
@@ -86,6 +86,27 @@ export class ImportedLayoutComponent implements OnChanges {
   private epoch = -1;
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
+  private top?: HTMLElement;
+  private topObserver?: IntersectionObserver;
+
+  // Keep the original photograph under the toolbar at the top. Once it
+  // scrolls away, give the pinned buttons a solid, readable background.
+  @ViewChild('editStart')
+  set watchTop(ref: ElementRef<HTMLElement> | undefined) {
+    this.topObserver?.disconnect();
+    const marker = this.top = ref?.nativeElement;
+    if (!marker) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      marker.classList.add('scrolled');
+      return;
+    }
+    this.topObserver = new IntersectionObserver(([entry]) => {
+      marker.classList.toggle('scrolled', !entry.isIntersecting);
+    });
+    this.topObserver.observe(marker);
+  }
+
+  ngOnDestroy(): void { this.topObserver?.disconnect(); }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {
@@ -147,6 +168,7 @@ export class ImportedLayoutComponent implements OnChanges {
   }
 
   cancel(): void {
+    if (this.top?.getBoundingClientRect().top < 0) this.top.scrollIntoView?.({ block: 'start' });
     this.resetBoard(false);
     this.status = '';
     this.editingChange.emit(false);
@@ -389,6 +411,22 @@ export class ImportedLayoutComponent implements OnChanges {
       if (w[key] === null) w[key] = fallback;
     }
     const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w, ...destination } });
+    if (this.devicePage && (destination || !this.selected)) {
+      // Gridster resolves overlaps into separate drawing layers. Use the
+      // mounted element for this exact cell, never a possibly repeated key.
+      replacement.grid.initCallback = (_, item) => {
+        delete replacement.grid.initCallback;
+        requestAnimationFrame(() => {
+          if (!this.editing || this.form || this.studio || !this.cells.includes(replacement) ||
+              !item.el.isConnected || !item.el.clientHeight) return;
+          const box = item.el.getBoundingClientRect();
+          const page = item.el.closest('.device-page');
+          const header = page?.querySelector('.edit-header')?.getBoundingClientRect().bottom ?? 0;
+          const palette = page?.querySelector('nav')?.getBoundingClientRect().top ?? innerHeight;
+          if (box.top < header || box.bottom > palette) item.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+        });
+      };
+    }
     this.cells = this.selected
       ? this.cells.map(entry => entry === this.selected ? replacement : entry)
       : [...this.cells, replacement];

@@ -579,6 +579,33 @@ try {
   // dispatchEvent('click') would miss the WebView path without a synthetic click.
   const beforeTouch = { viewport: page.viewportSize(), storage: await snapshot() };
   await page.setViewportSize({width:320, height:685});
+  // The first free 4x4 slot in the greenhouse is below a compact phone's fold.
+  // Check where the app puts it before Playwright has any chance to scroll.
+  await layout.locator('.more').click();
+  await openEditor();
+  await wholeBoard();
+  await tile('sw0').locator('.original-handle').click();
+  await properties.locator('.choose-style').nth(2).click();
+  await properties.locator('.apply-widget').click();
+  await properties.locator('.relocate').click();
+  await properties.waitFor({state:'detached'});
+  await page.waitForFunction(() => {
+    const item = document.querySelector('gridster-item[data-key="sw0"]');
+    return item?.clientHeight > 100 && !item.getAnimations().length;
+  });
+  const revealed = await tile('sw0').evaluate(el => {
+    const r = el.getBoundingClientRect();
+    const top = document.querySelector('.original-header').getBoundingClientRect();
+    const bottom = document.querySelector('nav[aria-label="添加旧版组件"]').getBoundingClientRect();
+    return { start: Math.round(r.top), end: Math.round(r.bottom), header: top.bottom, toolbar: bottom.top,
+      cancel: document.querySelector('button.cancel-layout').getBoundingClientRect().top };
+  });
+  console.log('relocated greenhouse control', revealed);
+  assert.ok(revealed.cancel >= 0 && revealed.start >= revealed.header && revealed.end <= revealed.toolbar);
+  await capture('revealed');
+  await cancelEditor();
+  await page.waitForFunction(() => document.querySelector('gridster-item[data-key="sw0"]').getBoundingClientRect().top > 0);
+  assert.deepEqual(await snapshot(), beforeTouch.storage);
   await layout.locator('.more').click();
   await openEditor();
   await wholeBoard();
