@@ -37,6 +37,32 @@ public class SignedOtaReleaseTest {
             + "e63476fd39ac");
     private static final String MAC = "02ffeeddccba";
 
+    @Test public void pickerBindsIndependentTrustAndDeviceBeforeSending() throws Exception {
+        StringBuilder fingerprint = new StringBuilder();
+        for (byte b : MessageDigest.getInstance("SHA-256").digest(KEY))
+            fingerprint.append(String.format("%02x", b & 255));
+        String pin = fingerprint.toString();
+        byte[] app = app32(9, true, "S3DT4P01", -2, KEY);
+        byte[] held;
+        try (SignedOtaPackage files = new SignedOtaPackage("192.168.1.30", MAC, pin)) {
+            for (byte[] input : new byte[][] {app, S3, KEY}) files.add(new java.io.ByteArrayInputStream(input));
+            files.verify();
+            assertEquals(MAC, files.release.mac);
+            assertArrayEquals(app, held = files.image);
+        }
+        assertArrayEquals(new byte[app.length], held);
+        try (SignedOtaPackage wrong = new SignedOtaPackage("10.0.0.11", "02ffeeddccbb", pin)) {
+            for (byte[] input : new byte[][] {KEY, S3, app}) wrong.add(new java.io.ByteArrayInputStream(input));
+            assertEquals("WRONG_DEVICE", assertThrows(IllegalArgumentException.class, wrong::verify).getMessage());
+        }
+        try (SignedOtaPackage wrong = new SignedOtaPackage("10.0.0.11", MAC, pin.replace('a', 'b').replace('c', 'd'))) {
+            wrong.add(new java.io.ByteArrayInputStream(KEY));
+            assertThrows(IllegalArgumentException.class, () -> wrong.add(new java.io.ByteArrayInputStream(S3)));
+        }
+        for (String bad : new String[]{"169.254.1.1", "example.org", "192.168.1.03", "8.8.8.8"})
+            assertThrows(IllegalArgumentException.class, () -> new SignedOtaPackage(bad, MAC, pin));
+    }
+
     @Test public void deviceLibrarySignedVectorsPreserveUnsignedSequencesAndExactImageBytes() throws Exception {
         check(S3, app32(9, true, "S3DT4P01", -2, KEY), "esp32s3", "S3DT4P01", 4294967294L,
                 "0cf46b321e0ab7dd7a0635efbd12ef865cf1106cf4a2f86652de77541a66c465");

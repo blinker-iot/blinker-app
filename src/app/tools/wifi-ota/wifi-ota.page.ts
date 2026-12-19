@@ -31,6 +31,7 @@ import {
   type MdnsWatchEvent,
 } from 'capacitor-mdns';
 import { formatBytes } from '../ota/ota-protocol';
+import { SignedOta } from './signed-ota';
 
 type WifiOtaState =
   | 'idle'
@@ -104,6 +105,8 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   readonly isNative = Capacitor.isNativePlatform();
   readonly formatBytes = formatBytes;
+  readonly signed = new SignedOta();
+  signedMode = false;
 
   private scanTimer?: ReturnType<typeof setTimeout>;
   private watchStarted = false;
@@ -121,15 +124,30 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     this.restoreTarget();
+    if (this.signed.android && this.signed.supported) {
+      this.signedMode = !this.host;
+      void this.signed.refresh().then(() => {
+        if (this.destroyed) return;
+        if (this.signed.receipt || !this.signed.checked) this.signedMode = true;
+        this.cdr.markForCheck();
+      });
+    }
+  }
+
+  selectMode(signed: boolean): void {
+    if (this.isBusy || this.isScanning || signed === this.signedMode) return;
+    this.signedMode = signed;
+    if (signed) void this.signed.refresh();
   }
 
   get isBusy(): boolean {
-    return ['preparing', 'uploading', 'verifying'].includes(this.state);
+    return this.signed.busy || ['preparing', 'uploading', 'verifying'].includes(this.state);
   }
 
   get canUpload(): boolean {
     return (
       !!this.firmwareFile &&
+      !this.signedMode &&
       !!this.host.trim() &&
       this.validPort &&
       !this.isBusy
@@ -191,7 +209,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   async startDiscovery(): Promise<void> {
-    if (this.isBusy) return;
+    if (this.isBusy || this.signedMode) return;
     if (!this.isNative) {
       this.state = 'error';
       this.statusMessage = '自动发现不可用';
