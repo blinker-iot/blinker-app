@@ -1560,7 +1560,8 @@ describe('ServerInterceptor', () => {
   });
 
   it.each([
-    [502, 'AILY_INVALID_REFRESH_RESPONSE'], [502, 'AILY_UNAVAILABLE'], [504, 'AILY_TIMEOUT'],
+    [502, 'AILY_INVALID_REFRESH_RESPONSE'], [502, 'AILY_INVALID_RESPONSE'],
+    [502, 'AILY_UNAVAILABLE'], [504, 'AILY_TIMEOUT'],
   ] as const)('keeps the rotated login after a later subscription encounters Rust %i %s', async (status, code) => {
     const profile = http.get(API.AUTH.ME);
     const unauthorized = { status: 401, statusText: 'Unauthorized' };

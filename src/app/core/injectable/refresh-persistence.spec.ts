@@ -251,6 +251,147 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
     expect(restored.isAuthCommitted).toBe(true);
   });
 
+  it.each([1, 2])('reconciles a committed rotation when native write %i loses its acknowledgement', async attempt => {
+    vi.useFakeTimers();
+    if (attempt === 2) write.mockRejectedValueOnce(Error('temporarily unavailable'));
+    write.mockImplementation(async (_key, value) => {
+      stored = structuredClone(value as any);
+      throw Error('lost acknowledgement');
+    });
+    const renewed = vi.fn();
+    data.authTokensRenewed.subscribe(renewed);
+    const request = read();
+    refresh().flush(rotated);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(write).toHaveBeenCalledTimes(attempt);
+    expect(data.auth).toMatchObject({ ...pair, uuid: old.uuid });
+    expect(data.isAuthCommitted).toBe(true);
+    expect(renewed).toHaveBeenCalledTimes(1);
+    const replay = backend.expectOne(API.AUTH.ME);
+    expect(replay.request.headers.get('Authorization')).toBe('Bearer access-b');
+    replay.flush({ ok: true });
+    expect(await request).toEqual({ ok: true });
+    backend.expectNone(API.AUTH.REFRESH);
+    const restarted = new DataService();
+    await restarted.init();
+    expect(restarted.auth).toMatchObject({ ...pair, uuid: old.uuid });
+    expect(navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['logout', 'replacement'])('repairs a stale rotation that committed but reported failure after %s', async change => {
+    let settle!: () => void;
+    write.mockImplementationOnce((_key, value) => new Promise<void>((_, reject) => {
+      settle = () => { stored = structuredClone(value as any); reject(Error('late acknowledgement failure')); };
+    }));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.waitFor(() => expect(settle).toBeTypeOf('function'));
+    const replacement = { ...old, uuid: 'other', accessToken: 'access-c', refreshToken: 'refresh-c' };
+    if (change === 'logout') await data.removeAuthData();
+    else await data.setAuthData(replacement);
+    settle();
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    expect(stored?.['accessToken']).toBe(change === 'logout' ? undefined : replacement.accessToken);
+    const restarted = new DataService();
+    await restarted.init();
+    if (change === 'logout') expect(restarted.auth).toBeNull();
+    else expect(restarted.auth).toMatchObject(replacement);
+    backend.expectNone(API.AUTH.ME);
+    backend.expectNone(API.AUTH.REFRESH);
+  });
+
+  it.each(['rejected', 'confirmed'])('waits for a pending replacement login to be %s before repairing storage', async outcome => {
+    vi.useFakeTimers();
+    let settleOld!: () => void, settleLogin!: () => void;
+    write.mockImplementationOnce((_key, value) => new Promise<void>((_, reject) => {
+      settleOld = () => { stored = structuredClone(value as any); reject(Error('stale write')); };
+    }));
+    write.mockImplementationOnce((_key, value) => new Promise<void>((resolve, reject) => {
+      if (outcome === 'confirmed') stored = structuredClone(value as any);
+      settleLogin = () => outcome === 'confirmed' ? resolve() : reject(Error('login storage unavailable'));
+    }));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.advanceTimersByTimeAsync(0);
+    const login = data.setAuthData({ ...old, uuid: 'other', accessToken: 'new', refreshToken: 'new-r' })
+      .catch(() => false);
+    await vi.advanceTimersByTimeAsync(0);
+    settleOld();
+    await vi.advanceTimersByTimeAsync(0);
+    const writesBeforeConfirmation = write.mock.calls.length;
+    settleLogin();
+    expect(await login).toBe(outcome === 'confirmed');
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    const restarted = new DataService();
+    await restarted.init();
+    expect(restarted.auth?.uuid).toBe(outcome === 'confirmed' ? 'other' : undefined);
+    expect(writesBeforeConfirmation).toBe(2);
+    backend.expectNone(API.AUTH.ME);
+    backend.expectNone(API.AUTH.REFRESH);
+  });
+
+  it.each(['uuid', 'region', 'authority', 'accessToken', 'refreshToken', 'tokenType', 'token', 'invalidated'])(
+    'does not confirm an ambiguous rotation on mismatching %s', async field => {
+      vi.useFakeTimers();
+      write.mockRejectedValue(Error('uncertain local write'));
+      vi.mocked(SecureStorage.get).mockImplementation(async () => ({
+        ...pair, uuid: old.uuid, token: pair.accessToken, region: 'China', authority: API.BASE_URL,
+        [field]: 'mismatch',
+      }));
+      const request = read();
+      refresh().flush(rotated);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(await request).toMatchObject({ httpStatus: 0 });
+      expect(write).toHaveBeenCalledTimes(2);
+      expect(data.auth).toMatchObject(old);
+      backend.expectNone(API.AUTH.ME);
+      backend.expectNone(API.AUTH.REFRESH);
+    },
+  );
+
+  it.each(['rejection', 'timeout'])('bounds an unconfirmed rotation on read-back %s', async failure => {
+    vi.useFakeTimers();
+    write.mockRejectedValue(Error('unknown storage outcome'));
+    const get = vi.mocked(SecureStorage.get).mockClear();
+    if (failure === 'timeout') get.mockImplementation(() => new Promise<never>(() => {}));
+    else get.mockRejectedValue(Error('unavailable'));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(await request).toMatchObject({ httpStatus: 0 });
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(data.auth).toMatchObject(old);
+    expect(navigateRoot).not.toHaveBeenCalled();
+    backend.expectNone(API.AUTH.ME);
+    backend.expectNone(API.AUTH.REFRESH);
+  });
+
+  it.each(['logout', 'replacement'])('ignores an exact read-back if %s happened during confirmation', async change => {
+    let confirm!: () => void;
+    write.mockImplementationOnce(async (_key, value) => {
+      stored = structuredClone(value as any);
+      throw Error('lost acknowledgement');
+    });
+    vi.mocked(SecureStorage.get).mockImplementationOnce(() => new Promise(resolve => {
+      const snapshot = stored;
+      confirm = () => resolve(snapshot as any);
+    }));
+    const request = read();
+    refresh().flush(rotated);
+    await vi.waitFor(() => expect(confirm).toBeTypeOf('function'));
+    if (change === 'logout') await data.removeAuthData();
+    else await data.setAuthData({ ...pair, uuid: 'other' });
+    confirm();
+    expect(await request).toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+    const restored = new DataService();
+    await restored.init();
+    if (change === 'logout') expect(restored.auth).toBeNull();
+    else expect(restored.auth?.uuid).toBe('other');
+    backend.expectNone(API.AUTH.ME);
+    backend.expectNone(API.AUTH.REFRESH);
+  });
+
   it('stops after the second local failure without replaying the operation or signing out', async () => {
     const renewals = vi.fn();
     data.authTokensRenewed.subscribe(renewals);

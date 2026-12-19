@@ -652,7 +652,10 @@ describe('DataService', () => {
     expect(service.auth).toBeNull();
   });
 
-  it.each(['write', 'remove'] as const)('reconciles a native repair %s that finishes after a newer login', async repair => {
+  it.each([
+    ['write', 'confirmed'], ['remove', 'confirmed'],
+    ['write', 'rejected'], ['remove', 'rejected'],
+  ] as const)('reconciles a late native repair %s after a newer login (ack %s)', async (repair, ack) => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     let saved: any = null;
     let releaseOld!: () => void;
@@ -664,10 +667,12 @@ describe('DataService', () => {
         await new Promise<void>(resolve => { releaseRepair = resolve; });
       }
       saved = value;
+      if (value.accessToken === 'middle' && middleWrites === 2 && ack === 'rejected') throw Error('late write');
     });
     vi.mocked(SecureStorage.remove).mockImplementation(async () => {
       if (++removals === 2) await new Promise<void>(resolve => { releaseRepair = resolve; });
       saved = null;
+      if (removals === 2 && ack === 'rejected') throw Error('late remove');
       return true;
     });
     vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
