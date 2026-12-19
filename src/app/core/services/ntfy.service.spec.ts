@@ -283,8 +283,11 @@ describe('NtfyService backend installation', () => {
       { active } as AppVisibilityService, service);
     const flush = (ids: string[]) => {
       httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION && req.method === 'GET')
-        .flush({ data: { items: ids.map(id => ({ id, unread: true })), nextCursor: null } });
-      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush({ data: { total: ids.length, categories: {} } });
+        .flush({ status: 200, data: { items: ids.map(id => ({ id, category: 'device_sharing', unread: true })), nextCursor: null } });
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush({
+        status: 200,
+        data: { total: ids.length, categories: ids.length ? { device_sharing: ids.length } : {}, beforeCursor: ids[0] ?? null },
+      });
     };
     const initialized = inbox.init();
     flush([]);
@@ -311,6 +314,7 @@ describe('NtfyService backend installation', () => {
     await settle();
     expect(inbox.items.map(item => item.id)).toEqual(['already-received']);
     expect(inbox.unreadTotal).toBe(1);
+    expect(inbox.unreadUnavailable).toBe(false);
     expect(inbox.errorMessage).toBeNull();
     statusListener?.({ ...running, streamEvent: 'keepalive' });
     messageListener?.(missed);
