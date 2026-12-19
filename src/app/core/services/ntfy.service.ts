@@ -341,10 +341,12 @@ export class NtfyService {
       opening.recheck = true;
       return;
     }
-    void this.verifyNativeStream(record, credentials, epoch);
+    void this.verifyNativeStream(record, credentials, epoch, !!message || status === 'tap');
   }
 
-  private async verifyNativeStream(record: StoredInstallation, credentials: NtfyCredentials, epoch: number): Promise<void> {
+  private async verifyNativeStream(
+    record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false,
+  ): Promise<void> {
     const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false };
     this.opening = opening;
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
@@ -355,15 +357,23 @@ export class NtfyService {
       // An open, message or tap can arrive before the bridge rejects a read.
       // Keep that hint for one fresh check. A timeout still ends this opening
       // because the original native read may not have completed.
-      const read = () => firstValueFrom(from(Ntfy.getStatus().catch(() => null))
-        .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
-      let snapshot = await read();
+      const read = () => firstValueFrom(from(Ntfy.getStatus().then(
+        status => ({ status, rejected: false }),
+        () => ({ status: null, rejected: true }),
+      )).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      const first = await read();
+      let snapshot = first.status;
       if (!current()) return;
       this.noteInterruption(snapshot, credentials, epoch);
       const wasOffline = snapshot?.running === true && snapshot.connected === false
         && this.matchesDestination(snapshot, credentials);
-      if (opening.recheck && (snapshot === null || wasOffline)) {
-        snapshot = await read();
+      // A scoped message or tap signal may be the only hint after a reconnect.
+      // Only a rejected read gets this allowance. A lone open or an actual
+      // offline snapshot still requires another hint, and no tap is consumed
+      // until the native destination has been verified.
+      const recheck = first.rejected ? deliveryHint || opening.recheck : wasOffline && opening.recheck;
+      if (recheck) {
+        snapshot = (await read()).status;
         if (!current()) return;
         this.noteInterruption(snapshot, credentials, epoch);
       }

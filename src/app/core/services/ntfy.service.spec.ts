@@ -412,6 +412,67 @@ describe('NtfyService backend installation', () => {
     },
   );
 
+  it.each(['message', 'tap'] as const)(
+    'recovers a lone %s without an open event when its own Android status read rejects', async hint => {
+      inherit();
+      vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      const recovered = vi.fn(), ids = vi.fn(), taps = vi.fn();
+      service.inboxRecovered$.subscribe(recovered);
+      service.messageIds$.subscribe(ids);
+      service.notificationActions$.subscribe(taps);
+      await service.init();
+      const first = message('only', { sequence_id: 'first-id' });
+      vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'));
+      if (hint === 'message') messageListener?.(first);
+      else {
+        vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: first });
+        actionListener?.();
+      }
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+      expect(recovered).toHaveBeenCalledOnce();
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
+      if (hint === 'message') messageListener?.(first);
+      expect(ids.mock.calls).toEqual(hint === 'message' ? [['first-id']] : []);
+      expect(taps.mock.calls).toEqual(hint === 'tap' ? [['first-id']] : []);
+      assertUntouched();
+    },
+  );
+
+  it.each(['reject', 'timeout', 'foreign-stream', 'foreign-tap', 'switch', 'offline', 'malformed'] as const)(
+    'keeps one lone tap scoped and bounded after %s', async change => {
+      vi.useFakeTimers();
+      inherit();
+      vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      const taps = vi.fn();
+      service.notificationActions$.subscribe(taps);
+      await service.init();
+      if (change === 'timeout') vi.mocked(Ntfy.getStatus).mockImplementationOnce(() => new Promise(() => {}));
+      else if (change === 'offline') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      else if (change === 'malformed') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(null as unknown as NtfyStatus);
+      else vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'));
+      if (change === 'reject') vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('still busy'));
+      if (change === 'foreign-stream') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+      const first = message('only', { sequence_id: 'first-id' });
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: change === 'foreign-tap' ? { ...first, topic: 'other' } : first,
+      });
+      actionListener?.();
+      if (change === 'switch') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'other-token', uuid: 'account-b' };
+      }
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(['switch', 'timeout', 'offline', 'malformed'].includes(change) ? 2 : 3);
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(change === 'foreign-tap' ? 1 : 0);
+      expect(taps).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      assertUntouched();
+    },
+  );
+
   it.each(['open', 'message', 'tap'] as const)(
     'rechecks one overlapping %s if Android rejects the original reconnect read', async hint => {
       inherit();
