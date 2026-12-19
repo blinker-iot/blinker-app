@@ -403,14 +403,19 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
-  it('feedback: a device rejection never displays submission success and preserves its exact intent', async () => {
+  it('feedback: a rejected submission neither runs nor reports a readback, and keeps the exact intent', async () => {
     const f = fixture(), page = f.page(); await page.open(id);
     try {
+      f.execute.mockClear();
       f.execute.mockImplementationOnce(async (_, request) => ({ contract: 'device-tasks/1', logicalDeviceId: id,
         requestId: request.requestId, state: 'rejected', evidence: 'fresh', result: {
           kind: 'rejection', tableRevision: 0, count: 0, reason: 'write-budget' } }) as unknown as TaskResponse);
       expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
-      expect(page.notice).toBe(''); expect(page.error).toContain('回读失败'); expect(page.pending?.operation).toBe('create');
+      expect(page.notice).toBe(''); expect(page.error).not.toMatch(/回读|TASK_|下发成功/);
+      expect(page.error).toContain('本次提交被拒'); expect(page.error).toContain('写入额度不足');
+      expect(page.readbackCode).toBe(''); expect(page.readbackBusy).toBe(false);
+      expect(f.execute).toHaveBeenCalledTimes(1); expect(page.pending).toEqual(f.execute.mock.calls[0][1]);
+      expect(page.canWrite).toBe(false); expect(page.canRefresh).toBe(true);
     } finally { page.ngOnDestroy(); }
   });
   it('feedback: an editor hands accepted feedback to the same list scope and its readback failure', async () => {
@@ -966,21 +971,33 @@ describe('V2 task page lifecycle and original intent', () => {
     }
     page.ngOnDestroy();
   });
-  it('shows a verified attempt restriction without clearing intent, reporting success or retrying', async () => {
+  it('distinguishes a rejected manual retry from the earlier unknown outcome and only queries on refresh', async () => {
     for (const reason of ['write-budget', 'start-cooldown']) {
       const f = fixture(), page = f.page(); await page.open(id);
       await page.write({ operation: 'create', expectedRevision: 0, definition });
       await vi.waitFor(() => expect(page.ready).toBe(true)); f.execute.mockClear();
+      f.execute.mockRejectedValueOnce(new Error('TASK_OUTCOME_UNKNOWN'));
+      expect(await page.write({ operation: 'start', expectedRevision: 1, taskId: 7 })).toBe(false);
+      expect(page.error).not.toMatch(/被拒|回读|TASK_/); expect(page.error).toContain('查询当前任务');
+      expect(page.canRetry).toBe(true); expect(f.execute).toHaveBeenCalledTimes(1);
+      const original = page.journal, stored = [...f.storage];
       f.execute.mockImplementationOnce(async (_, request) => ({ contract: 'device-tasks/1', logicalDeviceId: id,
         requestId: request.requestId, state: 'rejected', evidence: 'fresh', result: {
           kind: 'rejection', tableRevision: 1, count: 1, reason } }) as unknown as TaskResponse);
-      expect(await page.write({ operation: 'start', expectedRevision: 1, taskId: 7 })).toBe(false);
+      expect(await page.retry(original)).toBe(false);
       expect(page.error).toContain(reason === 'write-budget' ? '写入额度不足' : '冷却期');
-      expect(page.error).toContain('此前是否执行仍需核对'); expect(page.notice).toBe('');
-      expect(page.pending?.operation).toBe('start'); expect(page.canWrite).toBe(false);
-      expect(f.execute).toHaveBeenCalledTimes(1);
-      const pending = page.pending; await page.refresh(); expect(page.pending).toEqual(pending);
-      expect(page.canWrite).toBe(false); page.ngOnDestroy();
+      expect(page.error).toContain('本次提交被拒'); expect(page.error).toContain('原请求已保留');
+      expect(page.error).toContain('不会自动重发'); expect(page.error).toContain('查询当前任务');
+      expect(page.error).toContain('之前是否生效'); expect(page.error).not.toMatch(/回读|TASK_/);
+      expect(page.notice).toBe(''); expect(page.readbackCode).toBe(''); expect(page.readbackBusy).toBe(false);
+      expect(page.journal).toEqual(original); expect(page.canWrite).toBe(false);
+      expect(f.execute).toHaveBeenCalledTimes(2); expect(f.execute.mock.calls[1][1]).toEqual(original.pending);
+      expect(page.canRefresh).toBe(true); expect(page.canReviewPending).toBe(false);
+      await page.refresh();
+      expect(page.canReviewPending).toBe(true); expect(page.canRetry).toBe(true);
+      expect(page.canWrite).toBe(false); expect(page.journal).toEqual(original); expect([...f.storage]).toEqual(stored);
+      expect(f.execute.mock.calls.slice(2).every(([, r]) => ['catalog', 'read'].includes(r.operation))).toBe(true);
+      page.ngOnDestroy();
     }
   });
   it('renders async state in parent and unchanged-reference child without manual change detection', async () => {

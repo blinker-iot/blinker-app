@@ -727,11 +727,8 @@ export class TimerService implements OnDestroy {
         // journal. The old intent remains owned by its original client scope.
         try { this.assertCurrent(controller); } catch (changed) { this.fail(changed); return false; }
         this.fail(error, false, operationKind === 'retry' || authorityRecovery);
-        if (['TASK_ATTEMPT_WRITE_BUDGET', 'TASK_ATTEMPT_START_COOLDOWN'].includes(taskErrorCode(error))) {
-          this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
-          this.error = `回读失败：${this.error}`;
-        }
-        // A timeout/abort is not evidence that the management operation did not run.
+        // A rejection covers only this submission. Inspect the local journal
+        // for any earlier unresolved attempt without starting a device readback.
         try {
           const journal = await this.bounded(controller, () => this.client.inspect(this.id), deadline, 'TASK_SUBMISSION_TIMEOUT');
           this.assertOperation(controller, operation); this.journal = journal;

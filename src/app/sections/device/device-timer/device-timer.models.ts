@@ -77,6 +77,7 @@ export function taskErrorText(error: unknown): string {
   if (taskErrorCode(error) === 'TASK_SUBMISSION_TIMEOUT') return '3 秒内未完成下发确认；请手动查询结果，勿重复下发。';
   if (taskErrorCode(error) === 'TASK_READBACK_TIMEOUT') return '3 秒内未收到完整任务列表，请手动查询。';
   const code = taskErrorCode(error);
+  const rejected = '本次提交被拒。原请求已保留，不会自动重发。请点“查询当前任务”核对之前是否生效。';
   const messages: Record<string, string> = {
     TASK_JOURNAL_CHANGED: '请求记录已变化，请重新查询并核对当前任务。',
     TASK_SNAPSHOT_DISABLED: '当前设备的合并查询权限已变化，请重新进入定时页。',
@@ -132,8 +133,8 @@ export function taskErrorText(error: unknown): string {
     BLE_DIRECT_SCAN_TIMEOUT: '未在附近找到已授权的设备，请靠近设备后重新查询。',
     TASK_CONNECTION_CHANGED: '设备云端连接或协商状态已变化，请稍后手动查询；原未确认请求仍保留。',
     TASK_OUTCOME_UNKNOWN: '尚未取得可验证的操作结果，请先查询当前任务。恢复原请求可能在限制解除后执行，不是只读查询。',
-    TASK_ATTEMPT_WRITE_BUDGET: '设备已确认本次尝试因写入额度不足被拒绝；原请求此前是否执行仍需核对。记录已保留，不会自动重发。',
-    TASK_ATTEMPT_START_COOLDOWN: '设备已确认本次尝试仍在开始冷却期，未重新开始；原请求此前是否执行仍需核对。记录已保留，不会自动重发。',
+    TASK_ATTEMPT_WRITE_BUDGET: '设备写入额度不足，' + rejected,
+    TASK_ATTEMPT_START_COOLDOWN: '任务仍在启动冷却期，' + rejected,
     TASK_RETRY_LIMIT: '原请求重试次数已用完，请先刷新核对任务。',
     TASK_CONTRACT_INVALID: '参数或响应不符合任务合同，请核对数值和时间。',
     TASK_ACCOUNT_CHANGED: '账号会话已变化，请重新进入任务页面。',
