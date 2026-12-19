@@ -588,6 +588,22 @@ describe('MessagePage', () => {
     expect(service.loadMore).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('disables the inbox retry while the next page is loading (empty=%s)', empty => {
+    service.items = empty ? [] : [message()];
+    service.hasMore = true;
+    service.loadingMore = true;
+    if (empty) service.errorMessage = '网络连接失败';
+    else Object.assign(service, { unreadUnavailable: true });
+    createFixture();
+    const button: HTMLButtonElement = fixture.nativeElement.querySelector('[role="alert"] button');
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(service.loadFirst).not.toHaveBeenCalled();
+    service.loadingMore = false;
+    fixture.detectChanges();
+    expect(button.disabled).toBe(false);
+  });
+
   it('completes refresh and disables infinite scroll at the final cursor', async () => {
     createFixture();
     const refreshTarget = {

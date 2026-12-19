@@ -369,6 +369,89 @@ describe('MessagePage with MessageService', () => {
     expect(f.service.hasMore).toBe(false);
   });
 
+  it.each([false, true])('ignores repeat retries while paging with a failed count, but allows pull refresh (%s)', async pull => {
+    const f = inbox(), third = new Subject<HttpEvent<unknown>>();
+    const cursors: Array<string | null> = [];
+    let failed = false;
+    f.server.override = req => {
+      if (req.url === api.UNREAD_SUMMARY) return throwError(() => new HttpErrorResponse({ status: 503 }));
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (!cursor) return of(response({ items: [item(failed ? 'fresh' : 'first')], nextCursor: 'p2' }));
+      if (cursor === 'p2') return of(response({ items: [item('second')], nextCursor: 'p3' }));
+      if (failed) return third;
+      failed = true;
+      return throwError(() => new HttpErrorResponse({ status: 0 }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    await page.loadMoreMessages();
+    expect(f.service.unreadUnavailable).toBe(true);
+    expect(page.pageError).toContain('网络');
+    const retry = page.loadFirst();
+    expect(f.service.loadingMore).toBe(true);
+    await page.loadFirst();
+    expect(cursors).toEqual([null, 'p2', 'p3', 'p3']);
+    if (pull) {
+      const complete = vi.fn();
+      await page.refreshMessages({ target: { complete } } as never);
+      expect(complete).toHaveBeenCalledOnce();
+      expect(cursors).toEqual([null, 'p2', 'p3', 'p3', null]);
+    }
+    third.next(response({ items: [item('third')], nextCursor: null }));
+    await retry;
+    expect(page.messages.map(row => row.id)).toEqual(pull ? ['fresh'] : ['first', 'second', 'third']);
+    expect(f.service.nextCursor).toBe(pull ? 'p2' : null);
+  });
+
+  it.each(['network', 'missing', 'read'] as const)('keeps the latest failed link retry when an earlier detail settles late (%s)', async outcome => {
+    const f = inbox(), old = new Subject<HttpEvent<unknown>>();
+    const page = f.enter();
+    await tick();
+    f.server.override = req => req.url === api.DETAIL('old') ? old : undefined;
+    f.routeTo('old');
+    await tick();
+    f.server.online = false;
+    f.routeTo('new');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    f.server.online = true;
+    if (outcome === 'read') old.next(response({ ...item('old'), unread: false, readAt: 123 }));
+    else old.error(outcome === 'missing'
+      ? new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } })
+      : new HttpErrorResponse({ status: 503 }));
+    await tick();
+    expect(page.pageError).toContain('网络');
+    expect(f.service.retryTarget).toEqual({ detailId: 'new' });
+    f.server.items.push(item('new'));
+    const before = f.calls.length;
+    await page.loadFirst();
+    expect(f.calls.slice(before).map(call => call.url)).toEqual([api.DETAIL('new'), api.READ('new'), api.UNREAD_SUMMARY]);
+    expect(page.detailItem).toMatchObject({ id: 'new', unread: false });
+  });
+
+  it.each(['', '  ', 'repeat'])('stops on an unusable next cursor without losing valid rows (%j)', async cursor => {
+    const f = inbox();
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      const second = req.params.has('cursor');
+      return of(response({ items: [item(second ? 'second' : 'first')], nextCursor: cursor }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    await page.loadMoreMessages();
+    expect(f.service.hasMore).toBe(false);
+    expect(page.pageError).toContain('刷新');
+    expect(page.messages.map(row => row.id)).toEqual(cursor === 'repeat' ? ['first', 'second'] : ['first']);
+    expect(f.calls.filter(call => call.url === api.COLLECTION)).toHaveLength(cursor === 'repeat' ? 2 : 1);
+    f.server.override = () => undefined;
+    await page.loadFirst();
+    expect(page.pageError).toBe('');
+  });
+
   it.each(['refresh', 'switch'] as const)('retires old pagination and link retries after a %s', async reason => {
     const f = inbox();
     const cursors: Array<string | null> = [];

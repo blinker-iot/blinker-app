@@ -178,6 +178,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     return this.messageService.errorMessage || this.actionError;
   }
 
+  get retryBusy(): boolean {
+    return this.messageService.loading || this.messageService.loadingMore
+      || (this.detailLoading && this.detailEpoch === this.messageService.sessionEpoch);
+  }
+
   private get currentLink(): string | null {
     const epoch = this.routeEpoch ?? this.messageService.restoredSessionEpoch;
     return !this.destroyed && this.visible && epoch === this.messageService.sessionEpoch ? this.routeMessageId : null;
@@ -321,6 +326,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   async loadFirst(): Promise<void> {
+    // A failed unread counter can keep the Retry button visible while a
+    // page or linked detail is already retrying. Pull-to-refresh is separate.
+    if (this.retryBusy) return;
     this.actionError = '';
     try {
       if (this.restoreFailed) {

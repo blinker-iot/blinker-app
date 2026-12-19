@@ -159,7 +159,7 @@
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
       <strong>{{ pageError }}</strong>
-      <button type="button" (click)="loadFirst()">重试</button>
+      <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
     </div>
     } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {
     <div class="message-state" role="status" data-testid="message-older">
@@ -178,7 +178,7 @@
       <div class="status-banner status-banner--error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
         <span>{{ messageService.errorMessage || '未读数暂不可用' }}</span>
-        <button type="button" (click)="loadFirst()">重试</button>
+        <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
       </div>
       }
 
@@ -249,7 +249,7 @@
       @if (messageService.loadingMore) {
       <ion-spinner name="dots" aria-hidden="true"></ion-spinner>
       <strong>正在加载更多消息</strong>
-      } @else if (!messageService.hasMore) {
+      } @else if (!messageService.hasMore && !messageService.errorMessage) {
       <strong>以上是全部消息</strong>
       }
 

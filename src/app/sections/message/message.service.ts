@@ -55,7 +55,8 @@ export class MessageService {
   // Overlay only changes acknowledged while a snapshot is in flight.
   // A timestamp means read, null means removed, absence means unchanged.
   private readonly pageChanges = new Map<string, number | null>();
-  private readonly pendingDetails = new Set<{ id: string; readAt?: number | null }>();
+  // Only the currently opened detail may reconcile the inbox or own a retry.
+  private pendingDetail?: { id: string; readAt?: number | null };
   private expirationTimer?: ReturnType<typeof setTimeout>;
   private expirationEpoch = 0;
   private readonly expirationChecks = new Map<string, Promise<boolean>>();
@@ -193,7 +194,7 @@ export class MessageService {
 
       const page = this.responseData(pageResponse);
       this.currentItems.set(this.dedupe([], page.items, normalizedFilters));
-      this.currentNextCursor = page.nextCursor;
+      this.acceptNextCursor(page.nextCursor);
       if (summaryRequestId === this.summaryRequestId) {
         this.summaryUnavailable.set(!summary);
         if (summary) this.currentSummary.set(summary);
@@ -234,7 +235,7 @@ export class MessageService {
 
       const page = this.responseData(response);
       this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
-      this.currentNextCursor = page.nextCursor;
+      this.acceptNextCursor(page.nextCursor, cursor);
       this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
@@ -263,14 +264,14 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const pending: { id: string; readAt?: number | null } = { id: messageId };
-    this.pendingDetails.add(pending);
+    this.pendingDetail = pending;
     this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
         API.MESSAGE.DETAIL(messageId),
       ));
-      if (!this.isCurrent(context) || pending.readAt === null) return null;
+      if (!this.isCurrent(context) || this.pendingDetail !== pending || pending.readAt === null) return null;
       const value = this.responseData(response);
       if (value.id !== messageId) throw new Error('Message identity mismatch');
       const item = { ...value, action: value.type === 'share.invitation' && value.category === 'device_sharing'
@@ -293,7 +294,7 @@ export class MessageService {
       }
       return item;
     } catch (error) {
-      if (!this.isCurrent(context) || pending.readAt === null) return null;
+      if (!this.isCurrent(context) || this.pendingDetail !== pending || pending.readAt === null) return null;
       if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
         this.removeLocalItem(messageId);
         await this.bestEffortUnreadSummary();
@@ -302,7 +303,7 @@ export class MessageService {
       this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
       throw error;
     } finally {
-      this.pendingDetails.delete(pending);
+      if (this.pendingDetail === pending) this.pendingDetail = undefined;
     }
   }
 
@@ -405,7 +406,7 @@ export class MessageService {
     this.expirationChecks.clear();
     this.lastExpiration = undefined;
     this.pageChanges.clear();
-    this.pendingDetails.clear();
+    this.pendingDetail = undefined;
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -656,6 +657,18 @@ export class MessageService {
     };
   }
 
+  private acceptNextCursor(value: unknown, consumed?: string): void {
+    // Keep valid rows, but do not let infinite scroll spin on a broken cursor.
+    // Valid cursors are opaque and must be passed back unchanged.
+    this.currentNextCursor = null;
+    if (value === null) return;
+    if (typeof value !== 'string' || !value.trim() || value === consumed) {
+      this.currentError ??= { message: '暂时无法加载更早的消息，请刷新重试。' };
+      return;
+    }
+    this.currentNextCursor = value;
+  }
+
   private listParams(filters: MessageListFilters, cursor?: string): HttpParams {
     let params = new HttpParams().set('limit', String(filters.limit ?? 15));
     if (filters.category !== undefined) params = params.set('category', filters.category);
@@ -674,9 +687,8 @@ export class MessageService {
     if ((this.firstPageLoading || this.nextPageLoading) && this.pageChanges.get(id) !== null) {
       this.pageChanges.set(id, readAt);
     }
-    for (const detail of this.pendingDetails) {
-      if (detail.id === id && detail.readAt !== null) detail.readAt = readAt;
-    }
+    const detail = this.pendingDetail;
+    if (detail?.id === id && detail.readAt !== null) detail.readAt = readAt;
   }
 
   private dedupe(existing: readonly MessageItem[], incoming: readonly MessageItem[], filters: MessageListFilters): MessageItem[] {
