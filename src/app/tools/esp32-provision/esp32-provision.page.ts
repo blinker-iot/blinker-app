@@ -460,9 +460,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get nativeRestartRequired(): boolean {
-    // Without an owner, even a successful clear cannot prove this lease retired.
-    // Repeating the same close from this page can never supply the missing owner.
-    return this.nativeSessionQuarantined || (this.closeFailed && !!this.softApCloudLease && !this.softApIsolatedOwner);
+    // Retrying worker close cannot supply a missing owner or clear an older
+    // main-process network binding. A failed marker read alone remains retryable.
+    return this.nativeSessionQuarantined || (this.closeFailed && !!this.softApCloudLease
+      && (!this.softApIsolatedOwner || this.softApNetworkUnconfirmed));
   }
 
   get canOperate(): boolean {
@@ -1208,6 +1209,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         return;
       }
       if (this.softApStages?.state === 'failed' || this.softApStages?.state === 'cancelled') {
+        this.retireFailedSoftAp();
         this.setError(this.errorMessage(error, '配网会话无法确认，请手动重新开始；不会自动重试。'));
         return;
       }
@@ -1345,7 +1347,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             catch { this.closeFailed = true; }
             if (this.current(generation)) await this.loadSealedRecoveries();
           } else this.setError(this.errorMessage(error, 'Wi-Fi 配置未完成'));
-          if (this.manualWritableSoftAp) {
+          if (this.softApStages?.state === 'failed' && this.softApCloudLease) {
+            this.retireFailedSoftAp();
+          } else if (this.manualWritableSoftAp) {
             this.manualWritePort?.retire(); this.clearProvisioningPoP();
             void this.releasePlugin().catch(() => { this.closeFailed = true; });
           }
@@ -1582,7 +1586,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (officialReceipt === 'rejected') {
         // Preserve a precise device rejection even if local cleanup is uncertain.
         this.completion = wiFiProvCompletionResult(officialReceipt, 'unconfirmed');
-        void this.releasePlugin().catch(() => { this.closeFailed = true; });
+        void this.releasePlugin().catch(() => {
+          this.closeFailed = true;
+          if (this.current(generation)) this.cdr.detectChanges();
+        });
       } else {
         const result = await confirmWiFiProvCompletion(officialReceipt, {
           signal: controller.signal, assertCurrent: check,
@@ -1945,6 +1952,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private localStep<T>(work: () => Promise<T>, write = false): Promise<T> {
     if (write) assertProvisioningWritable(this.readOnlySoftAp);
     return this.softApStages ? this.softApStages.local(work, write) : work();
+  }
+
+  // An unusable local stage must not hold the phone on the device hotspot
+  // until the page is dismissed. Only the shared close can release Cloud.
+  private retireFailedSoftAp(): void {
+    if (this.softApStages?.state !== 'failed' || !this.softApCloudLease) return;
+    const generation = this.generation;
+    this.manualWritePort?.retire();
+    this.clearProvisioningPoP();
+    this.selectedDevice = undefined;
+    this.networks = [];
+    void this.releasePlugin().catch(() => {
+      this.closeFailed = true;
+      if (this.current(generation)) this.setError('热点连接关闭尚未确认，请点“重新开始”重试关闭。');
+    });
   }
 
   private closeStage(): Promise<void> {

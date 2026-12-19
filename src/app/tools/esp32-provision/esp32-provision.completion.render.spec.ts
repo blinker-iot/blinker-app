@@ -203,6 +203,19 @@ describe('onboarding completion real production template', () => {
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
   });
 
+  it.each(['confirmed', 'rejected'] as const)('keeps the %s receipt and suggests restarting the app for a persistent process binding', async receipt => {
+    const f = await render(receipt, receipt === 'confirmed' ? 'blocked' : 'unconfirmed');
+    Object.assign(f.page, { closeFailed: true, softApCloudLease: {}, softApIsolatedOwner: {},
+      softApNetworkUnconfirmed: true, nativeWiFiFailureReason: 'AUTH_FAILED' });
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.card.textContent).toContain('重新打开 App');
+    expect(f.card.textContent).toContain(receipt === 'confirmed' ? '设备已确认连接' : '密码或认证失败');
+    expect(f.card.textContent).not.toContain('再次检查状态');
+    expect(f.card.querySelector('[data-action="check-close"]')).toBeNull();
+    expect(f.card.querySelector<HTMLButtonElement>('[data-action="return-to-devices"]')?.disabled).toBe(false);
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
+  });
+
   it('gives an explicit device rejection a visible return path without a Cloud or write action', async () => {
     const f = await render('rejected', 'unconfirmed');
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备未能连接 Wi-Fi');
