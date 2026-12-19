@@ -34,6 +34,7 @@ export class UpdateService implements OnDestroy {
   private foregroundVisit = 0;
   private destroyed = false;
   private nativeWorking = false;
+  private downloadRevision = 0;
   private pendingNative?: NativeOperation;
   private refreshQueued = false;
   private nativeAutomatic = true;
@@ -273,6 +274,12 @@ export class UpdateService implements OnDestroy {
           const settled = () => {
             this.pendingNative = undefined;
             if (this.destroyed) return;
+            if (kind === 'check' && this.nativeAutomatic) {
+              // A bridge acknowledgement may arrive after setNext or a real
+              // check result. Reconcile the native state without resubmitting.
+              this.requestNativeRefresh();
+              return;
+            }
             this.patch({ phase: this.nativeWorking ? 'waiting' : 'idle', nativeWorking: this.nativeWorking,
               progress: null, availableVersion: '', error: null });
             if (kind !== 'check') this.requestNativeRefresh();
@@ -296,7 +303,8 @@ export class UpdateService implements OnDestroy {
       this.patch({ busy: true });
       try { await work(); }
       catch {
-        if (this.pendingNative) this.patch({ phase: 'waiting', error: null, nativeWorking: true, progress: null });
+        if (this.hasQueueResult(this.state.phase)) this.patch({ nativeWorking: true });
+        else if (this.pendingNative) this.patch({ phase: 'waiting', error: null, nativeWorking: true, progress: null });
         else this.patch({ phase: 'error', error });
       }
       finally {
@@ -306,12 +314,19 @@ export class UpdateService implements OnDestroy {
     })().finally(() => { if (this.operation === operation) { this.operation = undefined; this.operationKind = undefined; } });
     this.operation = operation; this.operationKind = error; return operation;
   }
+  // Queue acceptance and the actual worker result use separate bridge
+  // messages. The worker may finish while the queue reply is outstanding.
+  private hasQueueResult(phase: AppUpdatePhase): boolean {
+    return this.pendingNative === 'check' && this.nativeAutomatic
+      && ['current', 'activated', 'downloading', 'error'].includes(phase);
+  }
   private sameCandidate(expected: AppBundle, actual: AppBundle): boolean {
     return actual.id === expected.id && actual.version === expected.version
       && (actual.checksum ?? '') === (expected.checksum ?? '') && ['pending', 'success'].includes(actual.status);
   }
   private async snapshot(): Promise<AppBundle[]> {
     const receipt = this.lateDownload;
+    const downloadRevision = this.downloadRevision;
     const [current, auto] = await this.observe(Promise.all([
       this.native.current(), this.native.isAutoUpdateEnabled(),
     ]), STATE_WAIT_MS);
@@ -333,6 +348,9 @@ export class UpdateService implements OnDestroy {
     ]), STATE_WAIT_MS);
     if (!Array.isArray(list?.bundles)) throw new Error('INVALID_UPDATE_STATE');
     const bundles = list.bundles.map(value => this.bundle(value));
+    // The native worker can start during the read. An older list cannot
+    // release its reservation or erase a newer progress event.
+    if (auto.enabled && downloadRevision !== this.downloadRevision) return bundles;
     const previousSelectedId = this.selected?.id;
     const nativeActivated = auto.enabled && this.selected && this.sameCandidate(this.selected, active);
     const changed = !!this.currentId && (this.currentId !== active.id || this.state.currentVersion !== active.version);
@@ -362,13 +380,14 @@ export class UpdateService implements OnDestroy {
     }
     if (changed || auto.enabled) this.lateDownload = undefined;
     if (this.selected?.id === active.id) this.selected = undefined;
-    const phase = this.pendingNative || bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
+    const observed = bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
       : this.nativeWorking ? 'downloading' : this.selected ? 'ready'
       : nativeActivated ? 'activated'
       : !auto.enabled && (previousSelectedId === active.id || (changed && offeredNowActive)) ? 'current'
       : changed ? 'idle'
       : this.state.error === 'read' || ['waiting', 'downloading', 'ready', 'applying'].includes(this.state.phase) ? 'idle' : this.state.phase;
     this.nativeAutomatic = auto.enabled;
+    const phase = this.pendingNative && !this.hasQueueResult(observed) ? 'waiting' : observed;
     this.patch({ supported: true, currentVersion: active.version, phase, nativeWorking: this.nativeWorking || !!this.pendingNative,
       nativeAutomatic: auto.enabled, automatic: auto.enabled ? null : (this.state.preference ?? false),
       ...(phase !== 'error' ? { error: null } : {}),
@@ -392,6 +411,7 @@ export class UpdateService implements OnDestroy {
       return;
     }
     if (name === 'download') {
+      this.downloadRevision++;
       this.nativeWorking = true;
       this.patch({ nativeWorking: true, ...(this.nativeAutomatic ? { phase: 'downloading', error: null } as const : {}) });
       if (typeof event?.percent === 'number' && Number.isFinite(event.percent)) this.patch({ progress: Math.max(0, Math.min(100, event.percent)) });
