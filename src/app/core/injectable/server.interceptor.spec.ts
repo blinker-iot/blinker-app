@@ -41,6 +41,13 @@ describe('ServerInterceptor', () => {
   let dataService: DataService;
   let navigateRoot: ReturnType<typeof vi.fn>;
   let diagnosticStart: number;
+  const buildProduction = environment.production;
+  // Production intentionally has no diagnostic buffer. Only tests of the
+  // development console itself should opt into that sink.
+  function enableTestConsole() {
+    environment.production = false;
+    diagnosticStart = authDiagnostics.read().records.at(-1)?.id || 0;
+  }
   const diagnostics = () => authDiagnostics.read().records.filter(row => row.id > diagnosticStart);
 
   beforeEach(() => {
@@ -76,8 +83,12 @@ describe('ServerInterceptor', () => {
   });
 
   afterEach(() => {
-    httpTesting.verify();
-    vi.restoreAllMocks();
+    try {
+      httpTesting.verify();
+    } finally {
+      environment.production = buildProduction;
+      vi.restoreAllMocks();
+    }
   });
 
   it.each([API.AUTH.PHONE_CODE, API.AUTH.PHONE_LOGIN, API.AUTH.GITHUB_START, API.AUTH.GITHUB_LOGIN,
@@ -158,13 +169,16 @@ describe('ServerInterceptor', () => {
   });
 
   it('records a single final event for an authorized request recovered through token rotation', async () => {
+    const record = vi.spyOn(authDiagnostics, 'record');
     const before = (await collectFeedbackDiagnosticSnapshot()).events.at(-1)?.sequence ?? 0;
     http.get(API.AUTH.ME).subscribe();
     httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
     httpTesting.expectOne(API.AUTH.REFRESH).flush({
       data: { access_token: 'PRIVATE_ACCESS', refresh_token: 'PRIVATE_REFRESH' },
     });
-    await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+    await vi.waitFor(() => expect(record).toHaveBeenCalledWith('refresh-success', null, 'NONE'));
+    if (environment.production) expect(diagnostics()).toEqual([]);
+    else expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true);
     httpTesting.expectOne(API.AUTH.ME).flush({ account: 'PRIVATE_ACCOUNT' });
     const snapshot = await collectFeedbackDiagnosticSnapshot();
     const observed = snapshot.events.filter(row => row.sequence > before && row.kind === 'http');
@@ -269,7 +283,8 @@ describe('ServerInterceptor', () => {
       expect(replace).not.toHaveBeenCalled(); expect(dataService.auth).toBe(original);
       expect(remove).not.toHaveBeenCalled(); expect(expire).not.toHaveBeenCalled();
       expect(navigateRoot).not.toHaveBeenCalled(); httpTesting.expectNone(() => true);
-      expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({ httpStatus: null, code: 'AUTH_SESSION_CHANGED' });
+      if (environment.production) expect(diagnostics()).toEqual([]);
+      else expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({ httpStatus: null, code: 'AUTH_SESSION_CHANGED' });
     });
 
     it('rechecks scope at deferred request dispatch', () => {
@@ -284,6 +299,7 @@ describe('ServerInterceptor', () => {
     });
 
     it('rechecks scope immediately before the fresh refresh dispatch', () => {
+      enableTestConsole();
       vi.spyOn(console, 'info').mockImplementation(line => {
         if (String(line).includes('"event":"refresh-start"')) drift('region');
       });
@@ -314,12 +330,15 @@ describe('ServerInterceptor', () => {
     });
 
     it('does not expire the session when an inflight replay 401 arrives after a region flip', async () => {
+      const record = vi.spyOn(authDiagnostics, 'record');
       const remove = vi.spyOn(dataService, 'removeAuthData');
       let received: unknown;
       http.get(API.AUTH.ME).subscribe({ error: error => received = error });
       httpTesting.expectOne(API.AUTH.ME).flush({}, { status: 401, statusText: 'Unauthorized' });
       httpTesting.expectOne(API.AUTH.REFRESH).flush({ data: { access_token: 'rotated', refresh_token: 'rotated-r' } });
-      await vi.waitFor(() => expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true));
+      await vi.waitFor(() => expect(record).toHaveBeenCalledWith('refresh-success', null, 'NONE'));
+      if (environment.production) expect(diagnostics()).toEqual([]);
+      else expect(diagnostics().some(row => row.event === 'refresh-success')).toBe(true);
       const replay = httpTesting.expectOne(API.AUTH.ME);
       drift('region');
       replay.flush({}, { status: 401, statusText: 'Unauthorized' });
@@ -422,6 +441,7 @@ describe('ServerInterceptor', () => {
   });
 
   it.each([401, 403, 503])('diagnoses refresh HTTP %s and the actual logout decision without payloads', async status => {
+    enableTestConsole();
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     const expire = vi.spyOn(dataService.authDataExpire, 'next');
     let received: unknown;
@@ -450,6 +470,7 @@ describe('ServerInterceptor', () => {
   });
 
   it.each([403, 503])('records original HTTP %s without refreshing or logging out', status => {
+    enableTestConsole();
     http.get(API.AUTH.ME).subscribe({ error: () => undefined });
     httpTesting.expectOne(API.AUTH.ME).flush({}, { status, statusText: 'Rejected' });
     expect(diagnostics().map(row => row.event)).toEqual(['request-error', 'session-retained']);
@@ -459,6 +480,7 @@ describe('ServerInterceptor', () => {
   });
 
   it('records one coalesced refresh success and still fails closed on a replay 401', async () => {
+    enableTestConsole();
     let firstError: unknown;
     http.get(API.AUTH.ME).subscribe({ error: error => firstError = error });
     http.get(API.AUTH.ME).subscribe();
@@ -496,6 +518,7 @@ describe('ServerInterceptor', () => {
   });
 
   it('replaces arbitrary refresh error codes with OTHER without changing the caller error', async () => {
+    enableTestConsole();
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
     let received: unknown;
     http.get(API.AUTH.ME).subscribe({ error: error => received = error });
@@ -511,6 +534,7 @@ describe('ServerInterceptor', () => {
   });
 
   it('does not let a throwing diagnostic console sink affect refresh and replay', async () => {
+    enableTestConsole();
     vi.spyOn(console, 'info').mockImplementation(() => { throw Error('diagnostic sink failed'); });
     let received: unknown;
     http.get(API.AUTH.ME).subscribe(value => received = value);
@@ -1653,7 +1677,8 @@ describe('ServerInterceptor', () => {
 
     expect(oldError).toBeInstanceOf(GatewayHttpError);
     expect(newError).toBeUndefined();
-    expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({
+    if (environment.production) expect(diagnostics()).toEqual([]);
+    else expect(diagnostics().find(row => row.event === 'refresh-rejected')).toMatchObject({
       httpStatus: null, code: 'AUTH_SESSION_CHANGED', logoutTriggered: false,
     });
     expect(diagnostics().some(row => row.logoutTriggered)).toBe(false);
@@ -1703,7 +1728,8 @@ describe('ServerInterceptor', () => {
     httpTesting.expectOne(API.AUTH.REFRESH).flush({ status: 200, data: { access_token: 'incomplete-access' } });
     await vi.waitFor(() => expect(received).toBeInstanceOf(GatewayHttpError));
     expect(received).toMatchObject({ httpStatus: 401, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' });
-    expect(diagnostics().filter(row => row.event === 'refresh-rejected' || row.event === 'logout-triggered'))
+    if (environment.production) expect(diagnostics()).toEqual([]);
+    else expect(diagnostics().filter(row => row.event === 'refresh-rejected' || row.event === 'logout-triggered'))
       .toEqual([
         expect.objectContaining({ event: 'refresh-rejected', httpStatus: null, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' }),
         expect.objectContaining({ event: 'logout-triggered', httpStatus: null, code: 'AUTH_TOKEN_PAIR_INCOMPLETE' }),
