@@ -157,6 +157,25 @@ describe('typed BLE challenge pacing', () => {
     expect(f.pace).toEqual([0, 250]);
   });
 
+  it('retires expired challenge entries after reconnect without removing active cooldowns', async () => {
+    const f = fixture(15);
+    const one = f.peer.sessionId;
+    const work = f.run('remove').then(() => {
+      f.peer.sessionId = encoded(16, 7);
+      return f.run('read');
+    });
+    await vi.advanceTimersByTimeAsync(1000);
+    await work;
+    expect(f.api['nextChallenge'].has(one)).toBe(true);
+    expect(f.api['nextChallenge'].size).toBe(2);
+    f.peer.sessionId = encoded(16, 8);
+    const read = f.run('read');
+    await vi.advanceTimersByTimeAsync(1000);
+    await read;
+    expect([...f.api['nextChallenge'].keys()]).toEqual([f.peer.sessionId]);
+    expect(f.pace).toEqual([0, 0, 0]);
+  });
+
   it('does not borrow another session’s wait', async () => {
     const f = fixture(15);
     const done = f.run('remove').then(() => {

@@ -4,7 +4,7 @@ import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { directTaskCard } from '../../../core/device-v2/device-routing';
-import { DeviceTaskClient, HttpTaskApi, TaskPendingState } from '../../../core/device-v2/tasks/client';
+import { DeviceTaskClient, hasLocalAuthorityDraft, HttpTaskApi, TaskPendingState } from '../../../core/device-v2/tasks/client';
 import { cloudSnapshotSelector } from '../../../core/device-v2/tasks/cloud-snapshot-profile';
 import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
@@ -284,6 +284,7 @@ export class TimerService implements OnDestroy {
   }
   get canInitialize(): boolean {
     return this.canAct && !this.recoveryUnsupported
+      && !hasLocalAuthorityDraft(this.journal)
       && !(this.journal.carrierRecord && this.pending?.operation === 'initialize')
       && (!!this.journal.authority || ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode));
   }
@@ -631,6 +632,34 @@ export class TimerService implements OnDestroy {
     }
     return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline, expected), true, false, 'retry');
   }
+  get canDiscardAuthorityDraft(): boolean {
+    return this.canAct && this.readFailed && !this.ready && this.displayedCarrier() === 'ble-typed-v3'
+      && this.directReady() && ['TASK_SCOPE_REQUIRED', 'TASK_AUTHORITY_REQUIRED'].includes(this.lastCode)
+      && hasLocalAuthorityDraft(this.journal);
+  }
+
+  async discardAuthorityDraft(expected: TaskPendingState, confirmed: true): Promise<void> {
+    this.checkIdleConnection();
+    if (confirmed !== true || !this.canDiscardAuthorityDraft || expected !== this.journal) throw Error('TASK_JOURNAL_CHANGED');
+    const controller = this.controller!, deadline = performance.now() + OPERATION_BUDGET_MS;
+    const check = () => {
+      this.assertCurrent(controller);
+      if (this.journal !== expected || this.reconnectRequired || !this.directReady()) throw Error('TASK_JOURNAL_CHANGED');
+    };
+    check();
+    this.busy = true;
+    try {
+      const remaining = await this.checkJournal(() => this.bounded(controller,
+        signal => this.client.discardAuthorityDraft(this.id, expected, true, signal, deadline, check),
+        deadline, 'TASK_READBACK_TIMEOUT'));
+      check();
+      this.journal = remaining;
+      this.notice = remaining.pending
+        ? '已清除本机授权草稿。原任务请求仍保留，请重新确认授权。'
+        : '已清除本机授权草稿。需要时请重新确认授权。';
+    } finally { if (this.controller === controller) this.busy = false; }
+  }
+
   // Recovery only queries the original issuer. It never opens a BLE lease,
   // sends an initialization request or infers expiry from the phone clock.
   get canCheckAuthority(): boolean {

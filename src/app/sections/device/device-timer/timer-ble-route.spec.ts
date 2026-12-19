@@ -17,6 +17,7 @@ import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-ap
 import { TASK_BLE_CARRIER_PROFILE, readTaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 import { ADMITTED_ADMIN_BLE_TYPED_TASKS, admittedTypedBleTasksFactory, DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { TimerService } from './timer.service';
+import { TaskStatusComponent } from './task-status.component';
 import { TIMER_BLE_ROUTE, timerBleRouteProvider } from './timer-ble-route';
 import { DeviceTimerPage } from './device-timer.page';
 import { TimingEditPage } from './timing-edit/timing-edit';
@@ -151,10 +152,20 @@ function deadlineRoute() {
     prepare.mockClear(); release.mockClear();
   };
   const lateRead = async () => { now += 3000; return stored; };
+  const reopenMissingAuthority = async () => {
+    // Fresh client and page, same persistent journal. This connection still
+    // has enough nonces and does not request renewal during a snapshot.
+    const next = new DeviceTaskClient(api, storage, account, () => new Uint8Array(16).fill(++nonce));
+    const page = new TimerService(next, f.data as any, f.manifests as any, f.visibility as any, f.route);
+    prepare.mockImplementationOnce(async () => ({ ...initial, reservation: { release } }));
+    bootstrap.mockResolvedValueOnce({ scopeStatus: 'ABSENT', proofStatus: 'CURRENT_SESSION' });
+    await page.open(id);
+    return page;
+  };
   return { timer, client, intent, prepare, release, prepareTask, bootstrap, issuer, cloud, storage, seed,
     route: f.route, radio: f.radio, dropNative: f.dropNative, restoreNative: f.restoreNative,
     advance: (ms: number) => { now += ms; }, now: () => now, stored: () => stored,
-    openForWrite, lateRead, close() { timer.ngOnDestroy(); f.timer.ngOnDestroy(); } };
+    openForWrite, lateRead, reopenMissingAuthority, close() { timer.ngOnDestroy(); f.timer.ngOnDestroy(); } };
 }
 
 describe('Timer route BLE deadline before delayed timer delivery', () => {
@@ -394,6 +405,92 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
         expect(f.prepareTask).not.toHaveBeenCalled();
         expect(f.cloud).not.toHaveBeenCalled();
       } finally { f.close(); }
+    });
+
+  it.each(['initial', 'secondary'])('can explicitly clear only a pre-reservation %s authority draft after a restart', async lane => {
+    const f = deadlineRoute();
+    let page: TimerService | undefined;
+    try {
+      const original = lane === 'secondary' ? f.seed(false) : null;
+      const initialization = { operation: 'initialize' } as const;
+      const expected = await f.client.inspect(id);
+      f.storage.getItem.mockResolvedValueOnce(original);
+      if (lane === 'initial') f.storage.getItem.mockResolvedValueOnce(null);
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      const deadline = f.now() + 3000;
+      await expect(lane === 'initial'
+        ? f.client.submit(id, initialization, undefined, undefined, undefined, deadline)
+        : f.client.synchronizeAuthority(id, expected, undefined, undefined, undefined, deadline))
+        .rejects.toThrow('TASK_DEADLINE_EXPIRED');
+      const draft = f.stored()!;
+      expect(JSON.parse(draft).checkpoints[lane === 'initial' ? 'pending' : 'authority']).toBeNull();
+      page = await f.reopenMissingAuthority();
+      expect(page.ready).toBe(false);
+      expect(page.canReviewPending).toBe(false);
+      expect(page.canCheckAuthority).toBe(false);
+      expect(page.canRetry).toBe(false);
+      expect(page.canDiscardAuthorityDraft).toBe(true);
+      expect(page.canInitialize).toBe(false);
+      const component = new TaskStatusComponent({} as any);
+      component.timer = page;
+      vi.spyOn(component as any, 'confirm').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      await component.discardAuthorityDraft();
+      expect(f.stored()).toBe(draft);
+      await component.discardAuthorityDraft();
+      expect(component.error).toBe('');
+      expect(f.stored()).toBe(original);
+      expect(page.journal).toEqual(expected);
+      expect(page.canInitialize).toBe(true);
+      expect(page.canDiscardAuthorityDraft).toBe(false);
+      expect(f.bootstrap).toHaveBeenCalledOnce();
+      expect(f.prepareTask).not.toHaveBeenCalled();
+      expect(f.issuer).not.toHaveBeenCalled();
+      expect(f.cloud).not.toHaveBeenCalled();
+    } finally { page?.ngOnDestroy(); f.close(); }
+  });
+
+  it.each(['reserved', 'replacement', 'grant', 'noncanonical', 'confirmation', 'disconnect', 'timeout'])(
+    'preserves the original or newer journal when authority draft cleanup cannot be proven (%s)', async cause => {
+      const f = deadlineRoute();
+      let page: TimerService | undefined;
+      try {
+        const stored = f.seed(true);
+        const draft = JSON.parse(stored);
+        if (cause !== 'reserved') draft.checkpoints.authority = null;
+        const raw = (cause === 'noncanonical' ? ' ' : '') + JSON.stringify(draft);
+        expect(await f.storage.compareAndSet('fixture', stored, raw)).toBe(true);
+        f.storage.compareAndSet.mockClear();
+        page = await f.reopenMissingAuthority();
+        const reviewed = page.journal;
+        expect(page.canDiscardAuthorityDraft).toBe(cause !== 'reserved');
+        let keep = raw;
+        if (cause === 'reserved') {
+          expect(page.canCheckAuthority).toBe(true);
+          await expect(page.discardAuthorityDraft(reviewed, true)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+        } else if (cause === 'confirmation') {
+          const component = new TaskStatusComponent({} as any);
+          component.timer = page;
+          vi.spyOn(component as any, 'confirm').mockImplementationOnce(async () => {
+            Object.assign(reviewed, { held: false });
+            return true;
+          });
+          await component.discardAuthorityDraft();
+        } else {
+          f.storage.getItem.mockImplementationOnce(async () => {
+            if (cause === 'grant') f.route.allowed.mockReturnValue(false);
+            if (cause === 'disconnect') f.dropNative();
+            if (cause === 'timeout') f.advance(3000);
+            if (cause === 'replacement') keep = f.seed(true);
+            return keep;
+          });
+          await expect(page.discardAuthorityDraft(reviewed, true)).rejects.toThrow();
+        }
+        expect(f.stored()).toBe(keep);
+        expect(f.storage.compareAndSet).not.toHaveBeenCalled();
+        expect(f.issuer).not.toHaveBeenCalled();
+        expect(f.prepareTask).not.toHaveBeenCalled();
+        expect(f.cloud).not.toHaveBeenCalled();
+      } finally { page?.ngOnDestroy(); f.close(); }
     });
 
   it('does not start a local stop-tracking write if the read resumes at the deadline', async () => {

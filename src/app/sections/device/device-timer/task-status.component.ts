@@ -41,20 +41,29 @@ import { taskOperationText } from './device-timer.models';
     @if (timer.pending) {
       <section class="task-pending surface-card" aria-label="未确认请求">
         <strong>尚未确认：{{ operationText(timer.pending.operation) }}</strong>
-        <p>断线后设备可能已经执行操作。请查询当前任务核对，应用不会自动重发。</p>
+        @if (!timer.canDiscardAuthorityDraft || timer.journal.authority) {
+          <p>断线后设备可能已经执行操作。请查询当前任务核对，应用不会自动重发。</p>
+        }
         @if (timer.journal.carrierRecord) {
           <p>查询当前任务只读取设备上的任务列表，不会重新下发原蓝牙请求。停止本地追踪不会取消设备任务。</p>
         } @else {
           @if (timer.journal.held) { <p>原操作已暂停重提。同步授权无法确认原操作是否已执行。请先查询核对，再决定是否停止本地追踪。</p> }
           <p>查询只读取当前任务。恢复原请求可能执行原操作。停止本地追踪不会取消设备任务。</p>
         }
-        @if (timer.journal.authority) { <p>任务授权同步尚未确认。恢复同步只使用原请求，不重提原操作。</p> }
+        @if (timer.canDiscardAuthorityDraft) {
+          <p>上次授权在提交前中断。清除本机草稿后，可以重新确认授权。</p>
+        } @else if (timer.journal.authority) {
+          <p>任务授权同步尚未确认。恢复同步只使用原请求，不重提原操作。</p>
+        }
         <details class="task-request-details"><summary>技术详情</summary>
           <p>原操作请求号：<code>{{ timer.pending.requestId }}</code></p>
           @if (timer.journal.authority) { <p>授权同步请求号：<code>{{ timer.journal.authority.requestId }}</code></p> }
         </details>
         <div class="workflow-actions">
-        @if (timer.canCheckAuthority) {
+          @if (timer.canDiscardAuthorityDraft) {
+            <ion-button fill="outline" (click)="discardAuthorityDraft()">清除本机授权草稿</ion-button>
+          }
+          @if (timer.canCheckAuthority) {
           <ion-button fill="outline" (click)="checkAuthority()">核对授权申请</ion-button>
         }
         @if (!timer.journal.carrierRecord) {
@@ -88,6 +97,24 @@ export class TaskStatusComponent {
         || !timer.canInitialize || expected !== JSON.stringify(timer.journal)) return;
     await timer.write({ operation: 'initialize' });
   }
+  async discardAuthorityDraft(): Promise<void> {
+    const timer = this.timer;
+    if (!timer.canDiscardAuthorityDraft) return;
+    const { id, editScope, generation, journal } = timer;
+    const reviewed = JSON.stringify(journal);
+    const current = () => this.timer === timer && timer.id === id && timer.generation === generation
+      && timer.editScope === editScope && timer.journal === journal && JSON.stringify(journal) === reviewed;
+    try {
+      const message = journal.authority
+        ? '只清除这次授权草稿，保留原任务请求。不会取消或重新发送任务。'
+        : '只清除这次授权草稿。不会修改设备上的任务，也不会自动重新申请授权。';
+      if (!await this.confirm('清除本机授权草稿？', message) || !current() || !timer.canDiscardAuthorityDraft) return;
+      await timer.discardAuthorityDraft(journal, true);
+    } catch {
+      if (current()) this.feedback = { current, text: '暂时无法确认草稿状态，请重新查询后再试。' };
+    }
+  }
+
   async checkAuthority(): Promise<void> {
     const timer = this.timer;
     if (!timer.canCheckAuthority) return;

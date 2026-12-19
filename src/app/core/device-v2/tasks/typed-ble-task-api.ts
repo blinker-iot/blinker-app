@@ -190,7 +190,13 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    }
    // Publish only after the existing checkpoints. Authority begins before its
    // own challenge, so keep its original timestamp here.
-   this.nextChallenge.set(peer.sessionId,(taskChallengeAt??performance.now())+250);
+    // Session IDs rotate on reconnect. Keep only cooldowns still in force.
+    const now = performance.now();
+    for (const [session, until] of this.nextChallenge) {
+      if (until <= now) this.nextChallenge.delete(session);
+    }
+    const until = (taskChallengeAt ?? now) + 250;
+    if (until > now) this.nextChallenge.set(peer.sessionId, until);
    assertBeginWindow(begin.expiresAt!);const wall=Math.min(publicationDeadline.wall,begin.expiresAt!);
    lease.restrictDeadline?.({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});check();
    const issued=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'issue',operationClass:tag,peer,attemptId:begin.attemptId,exactChallenge:base64UrlEncode(challenge)});

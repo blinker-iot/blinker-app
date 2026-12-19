@@ -139,6 +139,17 @@ type TaskTable = { revision: number; records: TaskRecord[] };
 // Carry only the final session check through the UI's local journal wait.
 type SnapshotObserver = (capacity: number, assertSession?: () => void) => void;
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+// An issuer request is only allowed after the reserved checkpoint commits.
+// Preserve any other pending command, including its full recovery evidence.
+export function hasLocalAuthorityDraft(state: TaskPendingState): boolean {
+  const record = state.carrierRecord;
+  if (!state.held || record?.carrier !== 'ble-typed-v3' || record.format !== 'task-carrier/3'
+      || !same(record.pending, state.pending) || !same(record.authority ?? undefined, state.authority)
+      || record.checkpoints.authority !== null) return false;
+  if (record.authority) return record.authority.operation === 'initialize' && record.pending.operation !== 'initialize';
+  return record.pending.operation === 'initialize' && record.checkpoints.pending === null;
+}
 // One unresolved management intent plus at most one explicit authority recovery
 // per account/device, atomically stored in the same record. This is not a retry
 // queue: no background work, auto-Start, revision refresh or transport fallback.
@@ -224,6 +235,39 @@ export class DeviceTaskClient {
       return changed ? this.parseJournal(next) : null;
     });
   }
+  // Local pre-reservation cleanup only. A reserved request always needs the
+  // existing issuer review or a new task table, even if the phone timed out.
+  async discardAuthorityDraft(id: string, expected: TaskPendingState, confirmed: true,
+    signal: AbortSignal, limitMonotonic: number, assertView: () => void): Promise<TaskPendingState> {
+    const account = this.capture(), key = this.key(account, id);
+    const deadline = taskOperationDeadline(limitMonotonic);
+    const reviewed = JSON.stringify(expected);
+    const check = () => {
+      this.assertAccount(account);
+      assertView();
+      if (confirmed !== true || !hasLocalAuthorityDraft(expected) || JSON.stringify(expected) !== reviewed
+          || carrierApi(this.api)?.selectCarrier(id, account) !== 'ble-typed-v3') throw Error('TASK_JOURNAL_CHANGED');
+      assertTaskOperation(deadline, signal);
+    };
+    return this.exclusive(key, async () => {
+      check();
+      if (!this.storage.compareAndSet) throw Error('TASK_JOURNAL_UNAVAILABLE');
+      const raw = await this.readWithin(key, deadline, signal);
+      check();
+      const state = this.parseJournal(raw), record = state.carrierRecord;
+      if (!record || !hasLocalAuthorityDraft(state) || !same(state, expected)
+          || raw !== JSON.stringify(record)) throw Error('TASK_JOURNAL_CHANGED');
+      const next = record.authority ? JSON.stringify({ ...record, authority: null }) : null;
+      const changed = await this.storageWithin(key, deadline, signal, () => {
+        check();
+        return this.storage.compareAndSet!(key, raw, next);
+      });
+      check();
+      if (!changed) throw Error('TASK_JOURNAL_CHANGED');
+      return this.parseJournal(next);
+    });
+  }
+
   // Only the explicit UI decision after a fresh table read calls this. It
   // releases the local intent, NOT the remote task/request or its execution.
   async forgetPending(id: string, expected: TaskPendingState, signal = new AbortController().signal,
