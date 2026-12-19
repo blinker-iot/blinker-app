@@ -24,10 +24,11 @@ class RoomListStub {
   @Output() roomidChange = new EventEmitter<number>();
 }
 
-@Component({ selector: 'deviceblock-zone', template: '' })
+@Component({ selector: 'deviceblock-zone', template: '<ng-content />' })
 class DeviceZoneStub {
   @Input() roomid = -1;
   @Input() editing = false;
+  @Input() hasDirectory = true;
   @Output() roomidChange = new EventEmitter<number>();
 }
 
@@ -255,7 +256,8 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     expect(root.querySelector('a.source')).toBe(link);
     expect(link.textContent).toContain('已注册');
     expect(link.getAttribute('href')).toBe(href);
-    expect(root.querySelector('deviceblock-zone, .empty-devices, a.source button')).toBeNull();
+    expect(link.closest('deviceblock-zone')).toBeTruthy();
+    expect(root.querySelector('deviceblock-list, .empty-devices, a.source button')).toBeNull();
 
     data.deviceLoadError.next(null);
     data.device.list = ['device-a'];

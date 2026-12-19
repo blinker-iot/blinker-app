@@ -14,6 +14,7 @@ const harness = () => {
     scrollElement: { scrollTop: 0 }, refreshZone: { nativeElement: {} },
     deviceZone: { nativeElement: { querySelector: vi.fn() } },
     dataService: { auth: {}, room: { list: ['客厅', '卧室'] } },
+    imports: vi.fn(() => ({ refresh: vi.fn(async () => undefined) })),
     userService: { getAllInfo: vi.fn(async () => undefined) },
   });
   return zone;
@@ -68,6 +69,22 @@ describe('device card editor room gesture boundary', () => {
     expect(zone.userService.getAllInfo).not.toHaveBeenCalled();
     zone.editing = false; await zone.refresh();
     expect(zone.userService.getAllInfo).toHaveBeenCalledOnce();
+  });
+
+  it('refreshes the import source only on All, respecting the same editor and provisioning guards', async () => {
+    const zone = harness();
+    const refresh = vi.fn(() => new Promise<void>(() => {}));
+    Object.assign(zone, { imports: () => ({ refresh }) });
+    await zone.refresh();
+    expect(refresh).not.toHaveBeenCalled();
+    zone._roomid = -1;
+    zone.editing = true; await zone.refresh();
+    zone.editing = false;
+    const lease = wiFiProvCloudBoundary.enter();
+    try { await zone.refresh(); } finally { await lease.retire(async () => undefined); }
+    expect(refresh).not.toHaveBeenCalled();
+    await zone.refresh();
+    expect(refresh).toHaveBeenCalledOnce();
   });
 
   it('returns a promise to the pull gesture and releases it even on a rejected refresh', async () => {

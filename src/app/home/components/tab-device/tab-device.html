@@ -67,22 +67,24 @@
     </div>
     }
     @let emptyInventory = !deviceNum && !inventoryNotice;
-    @if (showImports) {
-      <app-legacy-import-cards #imports></app-legacy-import-cards>
-      @if (emptyInventory && imports.empty()) {
-        <ng-container [ngTemplateOutlet]="emptyDevices" />
-      }
-    } @else if (emptyInventory) {
-      <ng-container [ngTemplateOutlet]="emptyDevices" />
-    }
-    @if (deviceNum > 0) {
+    @if (deviceNum || includeImports) {
     <div class="device-zone">
       <deviceblock-zone
         [roomid]="roomid"
         (roomidChange)="onRoomidChange($event)"
         [editing]="cardEditor.editing() && cardEditor.active()"
-      ></deviceblock-zone>
+        [hasDirectory]="deviceNum > 0"
+      >
+        @if (includeImports) {
+          <app-legacy-import-cards #imports></app-legacy-import-cards>
+          @if (emptyInventory && imports.empty()) {
+            <ng-container [ngTemplateOutlet]="emptyDevices" />
+          }
+        }
+      </deviceblock-zone>
     </div>
+    } @else if (emptyInventory) {
+      <ng-container [ngTemplateOutlet]="emptyDevices" />
     }
     <ng-template #emptyDevices>
     <div class="empty-devices">

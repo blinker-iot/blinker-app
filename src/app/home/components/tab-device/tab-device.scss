@@ -220,6 +220,10 @@ ion-popover.device-add-popover {
   deviceblock-zone {
     flex: 1;
   }
+
+  app-legacy-import-cards {
+    padding-inline: 7px;
+  }
 }
 
 .empty-devices {

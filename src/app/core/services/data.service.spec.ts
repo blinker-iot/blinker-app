@@ -412,7 +412,7 @@ describe('DataService', () => {
     expect(localStorage.getItem('auth')).toBeNull();
   });
 
-  it('persists and restores a development Web session in the current tab', async () => {
+  it('persists and restores only the configured Web session in the current tab', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
 
     await expect(service.setAuthData({
@@ -422,12 +422,17 @@ describe('DataService', () => {
       uuid: 'web-user',
     })).resolves.toBe(true);
 
-    expect(JSON.parse(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY) ?? '')).toEqual({
+    const saved = {
       accessToken: 'web-access',
       refreshToken: 'web-refresh',
       tokenType: 'bearer',
       uuid: 'web-user',
-    });
+    };
+    const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+    expect(JSON.parse(sessionStorage.getItem(key) ?? '')).toEqual(environment.production
+      ? { version: 1, authority: API.BASE_URL, region: 'China', auth: saved } : saved);
+    expect(sessionStorage.getItem(environment.production ? DEV_WEB_AUTH_STORAGE_KEY : WEB_AUTH_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
 
     const restarted = new DataService();

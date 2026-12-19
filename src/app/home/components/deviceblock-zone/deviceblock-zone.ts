@@ -1,5 +1,6 @@
 import {
   Component,
+  contentChild,
   Input,
   Output,
   EventEmitter,
@@ -19,6 +20,7 @@ import { UserService } from 'src/app/core/services/user.service';
 import { DataService } from 'src/app/core/services/data.service';
 import PullToRefresh from 'pulltorefreshjs';
 import { DeviceblockListComponent } from '../deviceblock-list/deviceblock-list';
+import { LegacyImportCards } from '../tab-device/legacy-import-cards';
 
 interface RoomSlide {
   roomId: number;
@@ -35,6 +37,8 @@ interface RoomSlide {
   imports: [DeviceblockListComponent],
 })
 export class DeviceblockZone implements AfterViewInit, OnDestroy {
+  @Input() hasDirectory = true;
+  readonly imports = contentChild(LegacyImportCards);
   refresherEnabled = true;
   swipeEnabled = true;
   slides: RoomSlide[] = [this.createCurrentSlide(-1)];
@@ -165,7 +169,7 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
     const blocksRefresh =
       event.pointerType !== 'mouse' &&
       event.target instanceof Element &&
-      !!event.target.closest('.deviceblock');
+      !!event.target.closest('.deviceblock, app-legacy-import-cards a.source');
 
     this.pointerStart = {
       id: event.pointerId,
@@ -508,6 +512,9 @@ export class DeviceblockZone implements AfterViewInit, OnDestroy {
     if (wiFiProvCloudBoundary.blocked || this.destroyed || this.editing || !this.dataService.auth) return;
     // The pull-to-refresh plugin resets on fulfillment. The inventory service
     // publishes individual read errors to the tab, including timeouts.
+    // Legacy pagination owns its own loading/retry notice. Do not leave the
+    // gesture waiting for an optional source after the bounded directory read.
+    if (this.roomid === -1) void this.imports()?.refresh();
     try { await this.userService.getAllInfo(); } catch { /* Always release the gesture. */ }
   }
 

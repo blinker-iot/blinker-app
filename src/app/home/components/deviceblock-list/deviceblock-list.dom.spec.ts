@@ -59,6 +59,7 @@ describe('device list edit interactions (production list template and editor; So
     const device = (id: string) => ({ deviceName: id, config: { card: { layout: 'standard' } } });
     data = { auth: { uuid: 'owner' }, sessionEpoch: 1, device: { list: ['a', 'b'], dict: { a: device('a'), b: device('b') } },
       room: { list: [], dict: {} }, authDataChanged: new Subject<void>(), userDataLoader: new BehaviorSubject(true),
+      authTokensRenewed: new Subject<void>(), deviceLoadError: new BehaviorSubject(null),
       deviceDataLoader: new BehaviorSubject(true) };
     active = new BehaviorSubject(true); events = new Subject(); navigate = vi.fn(async () => true); online = new Set();
     send = vi.fn(async () => undefined);

@@ -85,8 +85,10 @@ export class TabDeviceComponent implements OnInit {
 
   @Output() roomidChange = new EventEmitter<number>();
 
-  get showImports(): boolean {
-    return !!this.dataService.auth?.accessToken && this.roomid === -1 && !this.cardEditor.editing();
+  get includeImports(): boolean {
+    // Keep one account-bound source while the room slides change. Only the
+    // All slide projects it, including on a cancelled swipe back from a room.
+    return !!this.dataService.auth?.accessToken && !this.cardEditor.editing();
   }
 
   get deviceNum() {
