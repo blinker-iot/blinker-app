@@ -108,6 +108,84 @@ describe('iOS-only message delivery', () => {
     expect(storage.get).not.toHaveBeenCalled();
   });
 
+  it('removes a handle returned after destruction and stops before installing further listeners', async () => {
+    const remove = vi.fn(async () => {});
+    let finish!: () => void;
+    native.addListener.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ remove });
+    }));
+    const opening = h.service.init();
+    h.service.ngOnDestroy();
+    finish();
+    await opening;
+    await h.service.init();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(native.addListener).toHaveBeenCalledOnce();
+    expect(storage.setKeyPrefix).not.toHaveBeenCalled();
+    expect(h.data.authDataChanged.observed).toBe(false);
+  });
+
+  it('drops queued and late taps from a timed-out listener even after a successful retry', async () => {
+    vi.useFakeTimers();
+    const remove = vi.fn(async () => {});
+    let finish!: () => void;
+    let oldTap!: () => void;
+    native.addListener.mockImplementationOnce((_name, callback) => new Promise(resolve => {
+      oldTap = () => callback({ actionId: 'tap', notification: { data: payload } });
+      finish = () => resolve({ remove });
+    }));
+    const completed = vi.fn();
+    const opening = h.service.init().then(completed);
+    oldTap();
+    await vi.advanceTimersByTimeAsync(10_001);
+    expect(completed).toHaveBeenCalledOnce();
+    await opening;
+    expect(storage.get).not.toHaveBeenCalled();
+
+    storage.get.mockResolvedValue({ ...saved });
+    await h.service.init();
+    oldTap();
+    finish();
+    await Promise.resolve();
+    expect(remove).toHaveBeenCalledOnce();
+    expect(h.actions).not.toHaveBeenCalled();
+    tap();
+    expect(h.actions).toHaveBeenCalledExactlyOnceWith(message);
+    expect(h.post).toHaveBeenCalledOnce();
+  });
+
+  it('unwinds partial subscriptions on failure and isolates a retry from stale registration callbacks', async () => {
+    vi.spyOn(h.data.authTokensRenewed, 'subscribe').mockImplementationOnce(() => { throw Error('subscription failed'); });
+    await h.service.init();
+    const oldRegistration = native.addListener.mock.calls[3][1];
+    expect(h.data.authDataChanged.observed).toBe(false);
+    expect(Object.keys(callbacks)).toHaveLength(0);
+    await h.service.init();
+    await h.confirm();
+    oldRegistration({ value: second });
+    await h.service['tail'];
+    expect(h.post).toHaveBeenCalledOnce();
+    expect(h.data.authDataChanged.observers).toHaveLength(1);
+    h.service.ngOnDestroy();
+    expect(h.data.authDataChanged.observed).toBe(false);
+  });
+
+  it('shares setup across concurrent init and confirmation without reading storage before the prefix is ready', async () => {
+    let finish!: () => void;
+    storage.setKeyPrefix.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const firstInit = h.service.init(), secondInit = h.service.init();
+    const review = h.review();
+    await vi.waitFor(() => expect(storage.setKeyPrefix).toHaveBeenCalledOnce());
+    expect(storage.get).not.toHaveBeenCalled();
+    finish();
+    await Promise.all([firstInit, secondInit, review]);
+    await h.service.init();
+    expect(native.addListener).toHaveBeenCalledTimes(4);
+    expect(storage.get).toHaveBeenCalledOnce();
+    expect(native.requestPermissions).not.toHaveBeenCalled();
+    expect(native.register).not.toHaveBeenCalled();
+  });
+
   it('satisfies the shared notification API without reporting an Android stream recovery on APNs', async () => {
     const shared: Pick<AndroidPush, 'init' | 'revokeForLogout' | 'prepareNotificationRecovery'
       | 'confirmationPending' | 'notificationPermissionRequired' | 'messageIds$'

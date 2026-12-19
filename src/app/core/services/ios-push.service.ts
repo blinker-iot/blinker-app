@@ -83,11 +83,10 @@ export class NtfyService implements OnDestroy {
   readonly inboxRecovered$: Observable<() => boolean> = EMPTY;
   readonly notificationActions$ = this.actions.asObservable();
 
-  private readonly subscriptions = new Subscription();
-  private readonly listeners: PluginListenerHandle[] = [];
+  private subscriptions?: Subscription;
+  private ready = Promise.resolve();
   private readonly seen = new Set<string>();
   private hints: Hint[] = [];
-  private started = false;
   private destroyed = false;
   private logoutEpoch?: number;
   private session?: Session;
@@ -109,42 +108,64 @@ export class NtfyService implements OnDestroy {
   ) {}
 
   async init(): Promise<void> {
-    if (this.started || this.destroyed || Capacitor.getPlatform() !== 'ios'
+    if (this.subscriptions) return this.ready;
+    if (this.destroyed || Capacitor.getPlatform() !== 'ios'
       || !('iosPushQA' in environment && environment.iosPushQA)
       || !environment.deployment.messages || !environment.deployment.notifications) return;
-    this.started = true;
+    const scope = this.subscriptions = new Subscription();
     this.pending.set(true);
+    this.ready = this.setup(scope);
+    return this.ready;
+  }
+
+  private async setup(scope: Subscription): Promise<void> {
+    // Attach cleanup before applying the timeout. RxJS runs newly added
+    // teardowns immediately if this attempt has already been closed.
+    const listen = (pending: Promise<PluginListenerHandle>) => bounded(pending.then(handle => {
+      scope.add(async () => {
+        try { await handle.remove(); } catch { /* Closed callbacks stay inert even if the bridge fails. */ }
+      });
+    }));
     try {
-      this.listeners.push(await PushNotifications.addListener('pushNotificationActionPerformed', event => {
-        if (event.actionId === 'tap') this.receive(event.notification?.data, true);
+      await listen(PushNotifications.addListener('pushNotificationActionPerformed', event => {
+        if (!scope.closed && event.actionId === 'tap') this.receive(event.notification?.data, true);
       }));
-      this.listeners.push(await PushNotifications.addListener('pushNotificationReceived', event => this.receive(event.data, false)));
-      this.listeners.push(await PushNotifications.addListener('registrationError', () => this.waiting?.()));
-      this.listeners.push(await PushNotifications.addListener('registration', event => this.registered(event.value)));
+      if (scope.closed) return;
+      await listen(PushNotifications.addListener('pushNotificationReceived', event => {
+        if (!scope.closed) this.receive(event.data, false);
+      }));
+      if (scope.closed) return;
+      await listen(PushNotifications.addListener('registrationError', () => {
+        if (!scope.closed) this.waiting?.();
+      }));
+      if (scope.closed) return;
+      await listen(PushNotifications.addListener('registration', event => {
+        if (!scope.closed) this.registered(event.value);
+      }));
+      if (scope.closed) return;
       await bounded(SecureStorage.setKeyPrefix('blinker_'));
-      this.subscriptions.add(this.data.authDataChanged.subscribe(() => this.sessionChanged()));
-      this.subscriptions.add(this.data.authTokensRenewed.subscribe(() => this.sessionChanged()));
-      this.subscriptions.add(this.data.authRestoreCompleted.pipe(skip(1)).subscribe(() => this.sessionChanged()));
-      this.subscriptions.add(this.data.userDataLoader.pipe(skip(1)).subscribe(() => this.sessionChanged()));
-      this.subscriptions.add(this.visibility.active.pipe(skip(1)).subscribe(active => {
+      if (scope.closed) return;
+      scope.add(this.data.authDataChanged.subscribe(() => this.sessionChanged()));
+      scope.add(this.data.authTokensRenewed.subscribe(() => this.sessionChanged()));
+      scope.add(this.data.authRestoreCompleted.pipe(skip(1)).subscribe(() => this.sessionChanged()));
+      scope.add(this.data.userDataLoader.pipe(skip(1)).subscribe(() => this.sessionChanged()));
+      scope.add(this.visibility.active.pipe(skip(1)).subscribe(active => {
         if (active) this.sessionChanged(true);
       }));
       await this.reconcile(false);
     } catch {
-      this.clearListeners();
-      this.started = false;
+      if (scope.closed) return;
+      scope.unsubscribe();
+      this.subscriptions = undefined;
+      this.forget();
       this.lastHint = RETRY;
     }
   }
 
-  private clearListeners(): void {
-    for (const listener of this.listeners.splice(0)) void listener.remove().catch(() => undefined);
-  }
-
   ngOnDestroy(): void {
     this.destroyed = true;
-    this.subscriptions.unsubscribe();
-    this.clearListeners();
+    this.subscriptions?.unsubscribe();
+    this.subscriptions = undefined;
     this.forget();
   }
 
@@ -186,7 +207,7 @@ export class NtfyService implements OnDestroy {
   }
 
   private sessionChanged(resume = false): void {
-    if (!this.started || this.destroyed) return;
+    if (!this.subscriptions || this.destroyed) return;
     const active = this.session;
     if (active && (active.epoch !== this.data.sessionEpoch || this.data.isAuthCommitted && !this.current(active))) {
       const owned = this.installation;
@@ -247,8 +268,8 @@ export class NtfyService implements OnDestroy {
   }
 
   async prepareNotificationRecovery(): Promise<NotificationRecovery | string> {
-    if (!this.started) await this.init();
-    if (!this.started) return RETRY;
+    await this.init();
+    if (!this.subscriptions) return RETRY;
     // A failed storage read must never authorize replacing an existing row.
     await this.tail;
     if (!this.storageLoaded) {
@@ -436,7 +457,7 @@ export class NtfyService implements OnDestroy {
   }
 
   private receive(data: unknown, tap: boolean): void {
-    if (!this.started || this.destroyed || this.logoutEpoch === this.data.sessionEpoch || this.installation?.tokenInUse
+    if (!this.subscriptions || this.destroyed || this.logoutEpoch === this.data.sessionEpoch || this.installation?.tokenInUse
       || !data || typeof data !== 'object') return;
     const { installation_id: installation, sequence_id: message } = data as Record<string, unknown>;
     if (!uuid(installation) || !uuid(message)) return;
@@ -479,7 +500,7 @@ export class NtfyService implements OnDestroy {
 
   async revokeForLogout(): Promise<boolean> {
     const session = this.identity();
-    if (!this.started || !session) return true;
+    if (!this.subscriptions || !session) return true;
     let record = this.installation;
     this.logoutEpoch = session.epoch;
     this.forget();
