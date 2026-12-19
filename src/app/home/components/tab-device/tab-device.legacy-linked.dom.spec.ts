@@ -5,6 +5,7 @@ import { provideRouter, Router } from '@angular/router';
 import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
+import { DeviceblockListComponent } from '../deviceblock-list/deviceblock-list';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
@@ -41,7 +42,7 @@ const linked: LegacyImportRecord = {
 };
 const illustration = 'img/legacy-import/devices/ownlight2.png';
 
-async function render(deviceCount = 2) {
+async function render(deviceCount = 2, grouped = false) {
   const records = new BehaviorSubject<LegacyImportRecord[]>([]);
   // Exercise the same default image as first registration and catalog restoration.
   const inventory = new DataService();
@@ -51,7 +52,7 @@ async function render(deviceCount = 2) {
   }, Array.from({ length: deviceCount }, (_, i) => ({
     logicalDeviceId: 'device-' + String.fromCharCode(97 + i),
     name: i ? '同名台灯' : '已改名的灯', tenantId: 'tenant', deviceType: 'diy',
-    cloudEnabled: true, cloudReachable: false, state: 'active', createdAt: 1, updatedAt: 2,
+    cloudEnabled: !grouped || i !== 1, cloudReachable: false, state: 'active', createdAt: 1, updatedAt: 2,
     credentialVersion: null, locator: null,
   })));
   const a = inventory.device.dict['device-a'];
@@ -82,19 +83,31 @@ async function render(deviceCount = 2) {
   });
   await TestBed.configureTestingModule({ imports: [CardLists], providers: [
     provideRouter([]), DeviceCardEditor, LegacyCardIndex,
-    { provide: LegacyImportService, useValue: { records, load } },
+    { provide: LegacyImportService, useValue: { records, load, enrollmentCover: () => undefined } },
     { provide: UserService, useValue: { getAllInfo: reload } },
     { provide: DataService, useValue: data }, { provide: DeviceUiPort, useValue: port },
     { provide: DeviceCardControl, useValue: { states: () => ({}), control } },
     { provide: ImageService, useValue: images },
   ] }).compileComponents();
   const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+  if (grouped) vi.spyOn(TestBed.inject(Router), 'url', 'get').mockReturnValue('/home/device');
   const fixture = TestBed.createComponent(CardLists);
   const root: HTMLElement = fixture.nativeElement;
   const card = (id = 'device-a') => root.querySelector<HTMLElement>(`[data-id="${id}"] article.device-card`)!;
   const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); };
   await settle();
   const zone: DeviceblockZone = fixture.debugElement.query(By.directive(DeviceblockZone)).componentInstance;
+  if (grouped) {
+    // Supply an already verified projection on the All list. The test build
+    // deliberately does not start the company's registration directory.
+    const list = fixture.debugElement.query(By.directive(DeviceblockListComponent)).componentInstance;
+    const alternate = { cloud: 'device-a', ble: 'device-b', tenantId: 'tenant' };
+    Object.defineProperty(list, 'directory', { value: {
+      project: (ids: string[]) => ids.includes(alternate.cloud) ? ids.filter(id => id !== alternate.ble) : ids,
+      alternate: (id: string) => id === alternate.cloud ? alternate : undefined,
+      refresh: vi.fn(), clear: vi.fn(), reconcileVisible: vi.fn(),
+    } });
+  }
   const count = () => root.querySelector('.room-slide-current .device-count')?.textContent?.trim();
   const swipe = async (target: HTMLElement, from: number, to: number) => {
     for (const type of ['pointerdown', 'pointermove', 'pointerup']) {
@@ -115,6 +128,33 @@ async function render(deviceCount = 2) {
 
 describe('registered imports in the home device list', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+
+  it('uses only the visible grouped BLE cover and keeps both ordinary routes', async () => {
+    const f = await render(2, true);
+    const ble = { ...linked, logicalDeviceId: 'device-b' };
+    f.records.next([ble]); await f.settle();
+    const cover = () => f.card().querySelector('img.device-art')?.getAttribute('src');
+    expect(f.count()).toBe('共 1 个设备');
+    expect(f.root.querySelector('a.source')).toBeNull();
+    expect(cover()).toBe(illustration);
+    expect(f.card().textContent).toContain(f.a.name);
+    f.card().click();
+    const bleButton = f.root.querySelector<HTMLButtonElement>('button.registered-ble')!;
+    expect(bleButton.disabled).toBe(false);
+    bleButton.click();
+    expect(f.navigate.mock.calls.map(([path]) => path)).toEqual([['/device', 'device-a'], ['/device', 'device-b']]);
+    expect(f.control).not.toHaveBeenCalled();
+    const cloud = { ...linked, sourceId: '2'.repeat(24), snapshot: { ...linked.snapshot, display: { image: 'diyarduino.png' } } };
+    f.records.next([ble, cloud]); await f.settle();
+    expect(cover()).toBe('img/legacy-import/devices/diyarduino.png');
+    f.records.next([ble, cloud, { ...cloud, sourceId: '3'.repeat(24) }]); await f.settle();
+    expect(cover()).toBeUndefined();
+    f.records.next([ble]); await f.settle();
+    expect(cover()).toBe(illustration);
+    await f.swipe(f.card(), 240, 80);
+    expect(cover()).toBeUndefined();
+    expect(f.root.querySelector('button.registered-ble')).toBeNull();
+  });
 
   it('counts the 12 imports and 7 directory cards on All, sliding from a source image without opening it', async () => {
     const f = await render(7);

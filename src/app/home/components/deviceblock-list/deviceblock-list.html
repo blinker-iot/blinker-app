@@ -3,7 +3,12 @@
   #sortbox
 >
   @for (deviceId of deviceDataList; track deviceId) {
-  @let artwork = legacyCards?.artwork()?.get(deviceId);
+  @let alternate = registeredBle(deviceId);
+  @let covers = legacyCards?.artwork();
+  @let bleCover = alternate && !covers?.has(deviceId) ? covers?.get(alternate.ble) : undefined;
+  <!-- Only borrow the image of a confirmed, folded BLE card in this room.
+       An ambiguous direct link stays unresolved. Names and controls remain local. -->
+  @let artwork = bleCover ? { name: '', image: bleCover.image } : covers?.get(deviceId);
   <div
     class="deviceblock device-card-item"
     [class.legacy-item]="!!artwork"
@@ -36,7 +41,7 @@
       (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
       (capacityChange)="cardEditor.setCapacity(deviceId, card.wide ? 'wide' : 'standard', $event)"
       (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, card.wide ? 'wide' : 'standard', $event)"></deviceblock>
-    @if (registeredBle(deviceId); as alternate) {
+    @if (alternate) {
       <button type="button" class="registered-ble" [disabled]="!controlsEnabled"
         (click)="openRegisteredBle(alternate, $event)">蓝牙接入</button>
     }
