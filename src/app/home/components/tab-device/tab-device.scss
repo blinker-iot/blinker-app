@@ -214,7 +214,9 @@ ion-popover.device-add-popover {
 .device-zone {
   min-height: 0;
   flex: 1;
-  margin: 0 -7px;
+  // Clip swiping rooms at the page edge, outside the original card shadows.
+  --room-slide-inset: 11px;
+  margin: 0 calc(-7px - var(--room-slide-inset));
   display: flex;
 
   deviceblock-zone {

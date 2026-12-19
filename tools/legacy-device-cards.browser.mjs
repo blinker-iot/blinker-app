@@ -89,9 +89,16 @@ class Registered {
     art: { name: s.displayName, image: 'img/legacy-import/devices/' + s.display.image + '.png' },
   }));
 }
+// Exercise the production clipping ancestors as well as the projected cards.
 @Component({
-  standalone: true, selector: 'fixture-root', imports: [LegacyImportCards],
-  template: '<main class="device-page"><app-legacy-import-cards /></main>',
+  standalone: true, selector: 'deviceblock-zone',
+  template: '<div class="device-list-container"><div class="room-slide room-slide-current"><ng-content /></div></div>',
+  styles: [${JSON.stringify(css(app+'home/components/deviceblock-zone/deviceblock-zone.scss'))}],
+})
+class GalleryZone {}
+@Component({
+  standalone: true, selector: 'fixture-root', imports: [LegacyImportCards, GalleryZone],
+  template: '<main class="device-page"><div class="device-zone"><deviceblock-zone><app-legacy-import-cards /></deviceblock-zone></div></main>',
   styles: [${JSON.stringify(css(app+'home/components/tab-device/tab-device.scss'))},
     ':host { display:block; } .device-page { padding-block: 12px; min-height: auto; }'],
 })
@@ -188,6 +195,23 @@ try {
             && a.scrollWidth <= a.clientWidth && box.left>=0 && box.right<=innerWidth};
       }));
       assert.equal(info.length,cards.length);
+      if (kind === 'home') {
+        const edge = await tab.locator('.device-list-container').evaluate(el => {
+          const clip = el.getBoundingClientRect();
+          const cards = [...el.querySelectorAll('a.source')].map(a => a.getBoundingClientRect());
+          return {
+            left: Math.min(...cards.map(c => c.left)) - clip.left,
+            right: clip.right - Math.max(...cards.map(c => c.right)),
+            above: cards[0].top - clip.top,
+            pageWidth: document.documentElement.scrollWidth,
+            swipeClipped: ['hidden','clip'].includes(getComputedStyle(el).overflowX),
+          };
+        });
+        assert.ok(edge.left >= 10 && edge.right >= 10 && edge.above >= 10, JSON.stringify(edge));
+        assert.ok(edge.swipeClipped && edge.pageWidth === width, JSON.stringify(edge));
+        assert.equal(info[0].x, 11);
+        if (width < 600) assert.equal(info[1].x + info[1].width, width - 11);
+      }
       info.forEach((item,i) => {
         if (kind!=='registered') assert.equal(item.href, '/legacy-device-migration/devices/'+cards[i].sourceId);
         assert.equal(item.image, directory+cards[i].snapshot.display.image+'.png');

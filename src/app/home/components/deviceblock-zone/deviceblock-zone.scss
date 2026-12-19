@@ -13,6 +13,8 @@
 }
 
 .room-slide {
+  box-sizing: border-box;
+  padding-inline: var(--room-slide-inset, 0px);
   display: flex;
   flex-direction: column;
   width: 100%;
