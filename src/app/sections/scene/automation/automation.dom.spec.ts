@@ -379,6 +379,52 @@ describe('automation rendered form management flow (local API/cache/storage doub
       expect(api.write).toHaveBeenCalledTimes(3);
     });
 
+  it('explains float32 boundaries in the editor, list and detail while submitting unmodified decimals', async () => {
+    await click('新建自动化'); await input('ion-input', '名称', '低温关闭');
+    await input('ion-select', '源属性', 'source:2'); await input('ion-select', '目标属性', 'target:1');
+    await input('ion-input', '触发阈值', '24'); await input('ion-input', '恢复幅度（回差）', '0.3');
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 23.7');
+    await input('ion-select', '触发条件', 'below'); await input('ion-input', '触发阈值', '22.7');
+    await input('ion-select', '目标值', false); await click('保存自动化');
+    expect(api.write.mock.calls[0][0]).toMatchObject({ body: { condition: { direction: 'below', threshold: 22.7, hysteresis: 0.3 } } });
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 22.7');
+    await click('返回');
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 22.7');
+  });
+  it('blocks unreachable trigger and reset values when creating or editing, without changing the opposite boundary', async () => {
+    await click('新建自动化'); await input('ion-input', '名称', '档位联动');
+    await input('ion-select', '源属性', 'source:3'); await input('ion-select', '目标属性', 'target:1');
+    await input('ion-input', '触发阈值', '0'); await input('ion-input', '恢复幅度（回差）', '1');
+    expect(button('保存自动化').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await input('ion-input', '触发阈值', '11');
+    expect(button('保存自动化').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法达到触发阈值');
+    expect(api.write).not.toHaveBeenCalled();
+    await input('ion-input', '触发阈值', '10'); await click('保存自动化'); await click('编辑');
+    await input('ion-select', '触发条件', 'below');
+    expect(button('保存修改').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await input('ion-input', '触发阈值', '0'); await click('保存修改');
+    expect(api.write).toHaveBeenCalledTimes(2);
+    expect(api.write.mock.calls[1][0]).toMatchObject({ body: { expectedRevision: 1, condition: { direction: 'below', threshold: 0, hysteresis: 1 } } });
+  });
+  it('still lets the owner stop and retire a previously enabled, unreachable rule', async () => {
+    const ruleId = 'existing';
+    replies.set(ruleId, automationDetail({ rule: { ruleId, definitionRevision: 1, enabled: true, name: '旧档位',
+      source: { deviceId: 'source', key: 'level', valueType: 'uint32', fingerprint: manifest.fingerprint },
+      target: { deviceId: 'target', key: 'power', valueType: 'boolean', fingerprint: manifest.fingerprint, value: true },
+      condition: { kind: 'numeric-threshold', direction: 'above', threshold: 0, hysteresis: 1 }, policyVersion: 2,
+      status: 'waiting-baseline', targetOutcomeUnknown: false, retiredAtMs: null, updatedAtMs: 100 }, recentExecutions: [] }, ruleId));
+    await service.refresh(); await settled();
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await click('详情与结果'); await click('停用');
+    expect(button('启用').disabled).toBe(true);
+    await click('删除');
+    expect(api.write).toHaveBeenCalledTimes(2);
+    expect(api.write.mock.calls[0][0]).toMatchObject({ ruleId, body: { enabled: false, expectedRevision: 1 } });
+    expect(api.write.mock.calls[1][0]).toMatchObject({ ruleId, operation: 'retire', body: { expectedRevision: 2 } });
+  });
   it('DOM numeric clearing and source reselection cannot save invalid or stale conditions', async () => {
     await click('新建自动化'); await input('ion-input', '名称', '阈值联动');
     await input('ion-select', '源属性', 'source:2');

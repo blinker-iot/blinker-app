@@ -43,15 +43,17 @@
     @if (automation.state().ready) {
       <section class="rule-list workflow-stack"><h2>{{ automation.state().retired ? '已删除记录' : '我的自动化' }}</h2>
         @for (rule of automation.state().rules; track rule.ruleId) {
+          @let rangeIssue = ruleRangeError(rule);
           <article class="surface-card rule-card">
             <header class="rule-heading"><h3>{{ ruleTitle(rule) }}</h3><p class="workflow-status rule-status">{{ ruleStatus(rule) }}</p></header>
             <dl class="rule-summary"><div><dt>当</dt><dd>{{ automation.endpointLabel(rule.source) }}{{ triggerText(rule.condition, rule.source) }}</dd></div>
               <div><dt>执行</dt><dd>{{ actionText(rule) }}</dd></div></dl>
             @if (rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">请先核对上次执行结果，不能重复创建来绕过。</p> }
+            @if (rangeIssue) { <p class="workflow-feedback warning" role="status">{{ rangeIssue }}</p> }
             <div class="workflow-actions">
             <ion-button size="small" fill="clear" [disabled]="automation.state().busy" (click)="inspect(rule)">详情与结果</ion-button>
             @if (rule.retiredAtMs === null) {
-              <ion-button size="small" fill="outline" [disabled]="automation.state().busy || hasPending(rule.ruleId)" (click)="automation.toggle(rule)">{{ rule.enabled ? '停用' : '启用' }}</ion-button>
+              <ion-button size="small" fill="outline" [disabled]="automation.state().busy || hasPending(rule.ruleId) || (!rule.enabled && !!rangeIssue)" (click)="automation.toggle(rule)">{{ rule.enabled ? '停用' : '启用' }}</ion-button>
               <ion-button size="small" fill="clear" [disabled]="automation.state().busy || hasPending(rule.ruleId)" (click)="startEdit(rule)">编辑</ion-button>
             }
             </div>
@@ -95,7 +97,9 @@
         <ion-input label="触发阈值" labelPlacement="stacked" type="number" inputmode="decimal" [(ngModel)]="threshold" [disabled]="automation.state().busy" />
         <ion-input label="恢复幅度（回差）" labelPlacement="stacked" type="number" inputmode="decimal" [(ngModel)]="hysteresis" [disabled]="automation.state().busy" />
         <details class="workflow-details"><summary>为什么需要回差？</summary><p>避免数值在阈值附近波动时反复触发。回到回差边界后才可再次触发；请按该属性的实际单位填写，不会自动猜测。</p></details>
-        @if (conditionValue; as selected) { <p class="hint">{{ conditionText(selected) }}</p> }
+        @let selected = conditionValue;
+        @if (rangeError; as message) { <p class="workflow-feedback warning" role="status">{{ message }}</p> }
+        @else if (selected) { <p class="hint">{{ conditionText(selected) }}</p> }
         @else { <p class="hint">请填写有效阈值和正回差，两个边界须能区分。</p> }
       }
       </section>
@@ -142,14 +146,16 @@
   }
   @if (view === 'detail') {
     @if (automation.state().detail; as detail) {
+      @let rangeIssue = ruleRangeError(detail.rule);
       <section class="surface-card rule-detail"><header class="rule-heading"><h2>{{ ruleTitle(detail.rule) }}</h2><p class="workflow-status rule-status">{{ ruleStatus(detail.rule) }}</p></header>
         <dl class="rule-summary"><div><dt>当</dt><dd>{{ automation.endpointLabel(detail.rule.source) }}{{ triggerText(detail.rule.condition, detail.rule.source) }}</dd></div>
           <div><dt>执行</dt><dd>{{ actionText(detail.rule) }}</dd></div></dl>
-        <p class="hint">{{ conditionText(detail.rule.condition, detail.rule.source) }}。每次动作间隔至少 30 秒。</p>
+        @if (rangeIssue) { <p class="workflow-feedback warning" role="status">{{ rangeIssue }}</p> }
+        @else { <p class="hint">{{ conditionText(detail.rule.condition, detail.rule.source) }}。每次动作间隔至少 30 秒。</p> }
         @if (detail.rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">上次执行结果待确认，不会自动重发；删除规则也不会撤回已发出的动作。</p> }
         <div class="workflow-actions">
         @if (detail.rule.retiredAtMs === null) {
-          <ion-button [disabled]="!automation.state().ready || automation.state().busy || hasPending(detail.rule.ruleId)" (click)="automation.toggle(detail.rule)">{{ detail.rule.enabled ? '停用' : '启用' }}</ion-button>
+          <ion-button [disabled]="!automation.state().ready || automation.state().busy || hasPending(detail.rule.ruleId) || (!detail.rule.enabled && !!rangeIssue)" (click)="automation.toggle(detail.rule)">{{ detail.rule.enabled ? '停用' : '启用' }}</ion-button>
           <ion-button fill="outline" [disabled]="!automation.state().ready || automation.state().busy || hasPending(detail.rule.ruleId)" (click)="startEdit(detail.rule)">编辑</ion-button>
           <ion-button color="danger" fill="clear" [disabled]="!automation.state().ready || automation.state().busy || hasPending(detail.rule.ruleId)" (click)="retire(detail.rule)">删除</ion-button>
         }

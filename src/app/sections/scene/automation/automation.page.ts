@@ -7,7 +7,8 @@ import { IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonInput, 
   IonSelect, IonSelectOption, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { AutomationCondition, AutomationIntent, AutomationRule, automationCondition, automationName } from '../../../core/device-v2/automation/contract';
 import { AutomationService } from './automation.service';
-import { automationChoiceValue, automationConditionText, automationExecutionText, automationRuleStatus, automationStatusText, automationTriggerText } from './automation.models';
+import { automationChoiceValue, automationConditionText, automationExecutionText, automationRangeError, automationRuleStatus,
+  automationStatusText, automationTriggerText } from './automation.models';
 
 @Component({ selector: 'app-automation', templateUrl: './automation.page.html', styleUrls: ['./automation.page.scss'],
   imports: [IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonInput, IonProgressBar,
@@ -24,11 +25,20 @@ export class AutomationPage {
   readonly statusText = automationStatusText; readonly executionText = automationExecutionText;
   conditionText(condition: AutomationRule['condition'] | AutomationCondition, endpoint?: AutomationRule['source']): string {
     const source = endpoint ?? this.selectedSource;
-    return automationConditionText(condition, { on: this.automation.booleanLabel(source, true), off: this.automation.booleanLabel(source, false) });
+    return automationConditionText(condition, { on: this.automation.booleanLabel(source, true),
+      off: this.automation.booleanLabel(source, false) }, source?.valueType);
   }
   triggerText(condition: AutomationRule['condition'] | AutomationCondition, endpoint?: AutomationRule['source']): string {
-    return automationTriggerText(condition, { on: this.automation.booleanLabel(endpoint ?? this.selectedSource, true),
-      off: this.automation.booleanLabel(endpoint ?? this.selectedSource, false) });
+    const source = endpoint ?? this.selectedSource;
+    return automationTriggerText(condition, { on: this.automation.booleanLabel(source, true),
+      off: this.automation.booleanLabel(source, false) }, source?.valueType);
+  }
+  get rangeError(): string {
+    const source = this.selectedSource, condition = this.conditionValue;
+    return source && condition ? automationRangeError(source, condition, this.sources) : '';
+  }
+  ruleRangeError(rule: AutomationRule): string {
+    return rule.retiredAtMs === null ? automationRangeError(rule.source, rule.condition, this.sources) : '';
   }
   private get selectedSource() { return this.editing?.source ?? this.sources.find(c => c.id === this.source)?.endpoint; }
   get selectedTarget() { return this.editing?.target ?? this.targets.find(c => c.id === this.target)?.endpoint; }
@@ -99,13 +109,13 @@ export class AutomationPage {
   }
   get canCreate(): boolean {
     return this.canStartCreate && !!this.validName && this.sources.some(c => c.id === this.source)
-      && this.targets.some(c => c.id === this.target) && !!this.conditionValue && this.targetValue !== undefined;
+      && this.targets.some(c => c.id === this.target) && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined;
   }
   get canSave(): boolean {
     if (!this.editing) return this.canCreate;
     const s = this.automation.state();
     return s.ready && !s.busy && this.editing.retiredAtMs === null && !this.hasPending(this.editing.ruleId)
-      && !!this.validName && !!this.conditionValue && this.targetValue !== undefined;
+      && !!this.validName && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined;
   }
   hasPending(ruleId: string): boolean { return this.automation.state().pending.some(p => p.ruleId === ruleId); }
   ruleTitle(rule: AutomationRule): string {
