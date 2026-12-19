@@ -360,6 +360,20 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
     this.sending = true;
     const generation = this.generation;
     const packetSize = this.packetSize;
+    const checkFragment = () => {
+      this.admission?.signal.throwIfAborted();
+      this.admission?.assertActive();
+      assertAdminTaskCurrent?.();
+      if (generation !== this.generation || !this.connected || this.disconnected)
+        throw new Error('BLE_DIRECT_NOT_CONNECTED');
+    };
+    // BleClient 8.3 copies options *inside* its shared queue, immediately
+    // before the native write. Read the timeout lazily there so a task that
+    // expired in the queue cannot send even its first fragment. Keep the
+    // real queue contract covered by transport-queue.spec.ts on upgrades.
+    const options = assertAdminTaskCurrent
+      ? { get timeout() { checkFragment(); return writeTimeoutMs; } }
+      : writeTimeoutMs === undefined ? undefined : { timeout: writeTimeoutMs };
     // The ESP typed task peer acknowledges a fragment only after enqueue.
     // Esp32NimBleLink rejects a full queue. Keep one write in flight, cap
     // starts within a record to two per 10 ms (half the default four-packet
@@ -373,11 +387,7 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
       this.frameId = this.frameId === 0xff ? 1 : this.frameId + 1;
       const fragments = fragmentBleRecord(record, packetSize, this.frameId);
       for (let index = 0; index < fragments.length; index += 1) {
-        this.admission?.signal.throwIfAborted();
-        this.admission?.assertActive();
-        assertAdminTaskCurrent?.();
-        if (generation !== this.generation || !this.connected || this.disconnected)
-          throw new Error('BLE_DIRECT_NOT_CONNECTED');
+        checkFragment();
         const fragment = fragments[index]!;
         const write = this.writeWithoutResponse
           ? BleClient.writeWithoutResponse.bind(BleClient)
@@ -389,9 +399,10 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
             BLINKER_BLE_SERVICE_UUID,
             BLINKER_BLE_RECEIVE_UUID,
             new DataView(fragment.buffer),
-            writeTimeoutMs === undefined ? undefined : { timeout: writeTimeoutMs },
+            options,
           );
         } catch (error) {
+          if (generation !== this.generation) throw error;
           if (packetSize > GATT_PACKET_SIZE) rememberBaselinePacket(this.target.device.deviceId);
           // Delivery may have occurred. Never resend a business record at a new
           // size; retire the link and let a new authenticated session use ATT20.
