@@ -11,6 +11,7 @@ import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { base64UrlEncode } from '../../../core/device-v2/base64url';
 import { snapshotDigestPeer } from '../../../core/device-v2/ble-direct/admin-task-digest-contract';
 import { DeviceTaskClient } from '../../../core/device-v2/tasks/client';
+import { IndexedDbIntentStorage } from '../../../core/device-v2/intent-storage';
 import { newTaskCarrierJournal } from '../../../core/device-v2/tasks/task-carrier-journal';
 import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
 import { TASK_BLE_CARRIER_PROFILE, readTaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
@@ -360,6 +361,40 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       expect(f.cloud).not.toHaveBeenCalled();
     } finally { held.resolve(); f.close(); }
   });
+
+  it.each(['first read', 'pending read', 'cancelled read', 'mutation'])(
+    'settles a late IndexedDB failure without losing the journal or unlocking an uncertain write (%s)', async stage => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      const f = deadlineRoute(), abort = new AbortController();
+      try {
+        // Run the real storage watchdog. Simulate an open request that never completes.
+        const open = vi.fn(() => ({}));
+        const stalled = new IndexedDbIntentStorage('timer-stalled', 'IDB_UNAVAILABLE',
+          () => ({ open }) as unknown as IDBFactory);
+        if (stage === 'mutation') {
+          f.storage.compareAndSet.mockImplementationOnce(stalled.compareAndSet.bind(stalled));
+        } else {
+          if (stage === 'pending read') f.storage.getItem.mockResolvedValueOnce(null).mockResolvedValueOnce(null);
+          f.storage.getItem.mockImplementationOnce(() => stalled.getItem('readonly'));
+        }
+        const work = f.client.submit(id, f.intent, abort.signal, undefined, undefined, f.now() + 3000)
+          .then(() => 'unexpected success', error => error.message);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(open).toHaveBeenCalledOnce();
+        if (stage === 'cancelled read') abort.abort();
+        f.advance(3000); await vi.advanceTimersByTimeAsync(3000);
+        expect(await work).toBe(stage === 'cancelled read' ? 'TASK_CANCELLED' : 'TASK_DEADLINE_EXPIRED');
+        await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_BUSY');
+        const original = f.stored() ?? f.seed(false);
+        f.advance(2000); await vi.advanceTimersByTimeAsync(2000);
+        await expect(f.client.submit(id, f.intent)).rejects.toThrow(
+          stage === 'mutation' ? 'TASK_BUSY' : 'TASK_PENDING_INTENT');
+        expect(f.stored()).toBe(original);
+        expect(f.issuer).not.toHaveBeenCalled();
+        expect(f.prepareTask).not.toHaveBeenCalled();
+        expect(f.cloud).not.toHaveBeenCalled();
+      } finally { f.close(); }
+    });
 
   it('does not start a local stop-tracking write if the read resumes at the deadline', async () => {
     const f = deadlineRoute();

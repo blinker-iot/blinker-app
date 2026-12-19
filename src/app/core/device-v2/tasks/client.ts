@@ -198,7 +198,7 @@ export class DeviceTaskClient {
     const deadline = taskOperationDeadline(limitMonotonic);
     return this.exclusive(key, async () => {
       const current = () => { this.assertAccount(account); assertTaskOperation(deadline, signal); };
-      const text = await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key));
+      const text = await this.readWithin(key, deadline, signal);
       current();
       if (!text || (release && text !== review.text)) return null;
       const state = this.parseJournal(text), record = state.carrierRecord;
@@ -241,7 +241,7 @@ export class DeviceTaskClient {
       current();
       // A late observation alone cannot change the journal. A dispatched
       // deletion still owns the storage fence after the page stops waiting.
-      const raw = await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key), 'read-only');
+      const raw = await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key), 'detached-read');
       current();
       if (raw === null || !same(this.parseJournal(raw), expected)) throw Error('TASK_JOURNAL_CHANGED');
       const removed = await this.storageWithin(key, deadline, signal, async () => {
@@ -271,13 +271,13 @@ export class DeviceTaskClient {
     const initial=ble?routed!.captureCarrier(id,account,deadline):undefined;initial?.assertCurrent();
     const request = taskRequest({ ...intent, contract: 'device-tasks/1', requestId: base64UrlEncode(this.random()) });
     return this.exclusive(key, async () => {
-      if ((await (ble?this.storageWithin(key,deadline,signal,()=>this.load(key)):this.load(key))).pending) throw new Error('TASK_PENDING_INTENT');
+      if ((await (ble ? this.loadWithin(key, deadline, signal) : this.load(key))).pending) throw new Error('TASK_PENDING_INTENT');
       signal.throwIfAborted(); this.assertAccount(account);
       if(ble){
         initial!.assertCurrent();
         assertTaskOperation(deadline,signal);
         const selected=await routed!.prepareCarrier(id,account,deadline,'single',signal,async()=>{
-          const state=await this.storageWithin(key,deadline,signal,()=>this.load(key));this.assertAccount(account);assertTaskOperation(deadline,signal);
+          const state=await this.loadWithin(key,deadline,signal);this.assertAccount(account);assertTaskOperation(deadline,signal);
           if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
         },initial);
         try{
@@ -300,7 +300,7 @@ export class DeviceTaskClient {
     const deadline = taskOperationDeadline(limitMonotonic);
     return this.exclusive(key, async () => {
       const state = this.carrierFor(id) === 'ble-typed-v3'
-        ? await this.storageWithin(key, deadline, signal, () => this.load(key))
+        ? await this.loadWithin(key, deadline, signal)
         : await this.load(key);
       // Another retained view may have replaced the journal during the
       // confirmation dialog. Only the reviewed request is authorized.
@@ -325,7 +325,7 @@ export class DeviceTaskClient {
       // Compare and reserve against the same journal the user reviewed. A
       // second unguarded read could silently adopt another recovery attempt.
       const raw = expected.carrierRecord
-        ? await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key))
+        ? await this.readWithin(key, deadline, signal)
         : await this.storage.getItem(key);
       this.assertAccount(account);
       const state = this.parseJournal(raw);
@@ -376,7 +376,7 @@ export class DeviceTaskClient {
     if(ble)return this.exclusive(selectedKey,async()=>{
       assertTaskOperation(deadline,signal);
       const selected=await routed!.prepareCarrier(id,selectedAccount,deadline,'snapshot',signal,async()=>{
-        const state=await this.storageWithin(selectedKey,deadline,signal,()=>this.load(selectedKey));this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);
+        const state=await this.loadWithin(selectedKey,deadline,signal);this.assertAccount(selectedAccount);assertTaskOperation(deadline,signal);
         if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
       },initial);
       try {
@@ -538,7 +538,7 @@ export class DeviceTaskClient {
     if(ble)return this.exclusive(key,async()=>{
       assertTaskOperation(deadline,signal);
       const selected=await routed!.prepareCarrier(id,account,deadline,'single',signal,async()=>{
-        const state=await this.storageWithin(key,deadline,signal,()=>this.load(key));this.assertAccount(account);assertTaskOperation(deadline,signal);
+        const state=await this.loadWithin(key,deadline,signal);this.assertAccount(account);assertTaskOperation(deadline,signal);
         if(state.pending||state.authority||state.held)throw Error('TASK_RENEWAL_BLOCKED');
       },initial);
       try{const response=taskResponse(await routed!.executeCarrier(selected,request,signal,undefined,onTiming),id,request);
@@ -630,14 +630,22 @@ export class DeviceTaskClient {
 
   carrierFor(id:string):'cloud-v1'|'ble-typed-v3'{return carrierApi(this.api)?.selectCarrier(id,this.capture())??'cloud-v1';}
 
+  private readWithin(key: string, deadline: TaskOperationDeadline, signal: AbortSignal) {
+    return this.storageWithin(key, deadline, signal, () => this.storage.getItem(key), 'ordered-read');
+  }
+
+  private async loadWithin(key: string, deadline: TaskOperationDeadline, signal: AbortSignal) {
+    return this.parseJournal(await this.readWithin(key, deadline, signal));
+  }
+
   private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>T|Promise<T>,
-    mode: 'fenced' | 'read-only' = 'fenced'):Promise<T>{
+    mode: 'write' | 'ordered-read' | 'detached-read' = 'write'):Promise<T>{
     assertTaskOperation(deadline,signal);
     if(this.storagePending.has(key))throw Error('TASK_JOURNAL_SETTLEMENT_UNKNOWN');
-    const fenced = mode === 'fenced';
+    const fenced = mode !== 'detached-read';
     if(fenced)this.storagePending.add(key);
     // Timeout is caller publication only, never cancellation of an IDB commit.
-    // Keep the key fenced until its real storage promise settles successfully.
+    // A late read error ends the read. A late write error may hide a commit.
     return new Promise<T>((resolve,reject)=>{
       let done=false,timer:ReturnType<typeof setTimeout>|undefined;
       const clean=()=>{clearTimeout(timer);signal.removeEventListener('abort',stop);};
@@ -659,8 +667,9 @@ export class DeviceTaskClient {
         if(done)return;
         try{assertTaskOperation(deadline,signal);done=true;clean();resolve(value);}catch{stop();}
       },error=>{
-        if(done)return; // late rejection has unknown durable outcome, retain fence
+        if(done && mode === 'write')return;
         if(fenced)this.storagePending.delete(key);
+        if(done)return;
         done=true;clean();reject(error);
       });
     });
@@ -672,7 +681,7 @@ export class DeviceTaskClient {
     assertTaskOperation(selected.deadline, signal);
     // The page timeout alone cannot unblock a suspended IDB promise. Release
     // the BLE reservation on time, but fence the key until real settlement.
-    let text=await this.storageWithin(key,selected.deadline,signal,()=>this.storage.getItem(key));
+    let text=await this.readWithin(key,selected.deadline,signal);
     this.assertAccount(account);if(text===null)throw Error('TASK_JOURNAL_CHANGED');
     let record=parseTaskCarrierJournal(text);
     const request=expected[lane];
