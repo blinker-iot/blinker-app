@@ -1,8 +1,10 @@
-import { registerPlugin } from '@capacitor/core';
 import { base64UrlDecode, base64UrlEncode } from '../base64url';
 import type { Bc5AcceptanceAdmission } from './bc5-acceptance-client';
+import { bc5CheckpointNative, type Bc5CheckpointPort, type CheckpointKey } from './bc5-checkpoint-native';
 import { snapshotIssuedCloudRegistration, type IssuedCloudRegistration } from './cloud-registration-wire';
 import { BleDirectCrypto } from './crypto';
+
+export { bc5CheckpointNative, type Bc5CheckpointPort };
 
 const maxLength = 4096;
 const corrupt = () => Error('BC5_CHECKPOINT_CORRUPT');
@@ -15,20 +17,6 @@ export interface Bc5InstallCheckpoint {
   // proves dispatch or grants permission to a recovered caller.
   armedAt?: number;
 }
-
-interface CheckpointKey { scope: string; intentId: string }
-
-/** compareAndSet must return applied only after the exact value is durable.
- * Android SecureStorage's async apply() cannot supply this contract. */
-export interface Bc5CheckpointPort {
-  read(key: CheckpointKey): Promise<{ encoded: string | null }>;
-  compareAndSet(input: CheckpointKey & { expected: string | null; encoded: string }): Promise<{ applied: boolean }>;
-}
-
-export const bc5CheckpointNative = registerPlugin<Bc5CheckpointPort & {
-  getAdmission(): Promise<unknown>;
-  getRecoveryAdmission(): Promise<unknown>;
-}>('BlinkerBc5Checkpoint');
 
 /** Independent of v1 and the request journal. No Key, token, receipt,
  * session binding or radio credentials are persisted. */

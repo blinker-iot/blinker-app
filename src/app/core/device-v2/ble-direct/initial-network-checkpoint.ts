@@ -1,10 +1,11 @@
-import { registerPlugin } from '@capacitor/core';
 import { isServiceRegion, type ServiceRegion } from '../../../configs/service-region.config';
 import { isLogicalDeviceReferenceId } from '../../protocol/device-v2/logical-device-reference';
 import { base64UrlEncode } from '../base64url';
-import type { Bc5CheckpointPort } from './bc5-install-checkpoint';
+import { initialNetworkCheckpointNative, type Bc5CheckpointPort } from './bc5-checkpoint-native';
 import { BleDirectCrypto } from './crypto';
 import { snapshotInstalledKeyInitialNetwork, type InstalledKeyInitialNetworkOperation } from './initial-cloud-network-wire';
+
+export { initialNetworkCheckpointNative };
 
 export const INITIAL_NETWORK_CHECKPOINT_NAMESPACE = 'blinker.initial-network-checkpoint.v1';
 export const INITIAL_NETWORK_CHECKPOINT_PURPOSE = 'installed-key-initial-network';
@@ -36,10 +37,6 @@ export interface InitialNetworkCheckpoint {
   cloudStateUpdatedAt?: number;
   cloudObservedAt?: number;
 }
-
-export const initialNetworkCheckpointNative = registerPlugin<Bc5CheckpointPort & {
-  getInitialNetworkAdmission(): Promise<unknown>;
-}>('BlinkerBc5Checkpoint');
 
 const invalid = () => Error('INITIAL_NETWORK_CHECKPOINT_INVALID');
 const recovery = () => Error('INITIAL_NETWORK_CHECKPOINT_RECOVERY_REQUIRED');

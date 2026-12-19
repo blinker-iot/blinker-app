@@ -1,11 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { bc5CheckpointNative } from './bc5-install-checkpoint';
 import { parseBc5LaunchProfile, readBc5LaunchProfile, readBc5RecoveryProfile } from './bc5-launch-profile';
+import { initialNetworkCheckpointNative } from './initial-network-checkpoint';
+import { readInitialNetworkLaunchProfile } from './initial-network-launch-profile';
 
 const bridge = vi.hoisted(() => ({ getPlatform: vi.fn(), isPluginAvailable: vi.fn(), getAdmission: vi.fn(),
-  getRecoveryAdmission: vi.fn() }));
+  getRecoveryAdmission: vi.fn(), getInitialNetworkAdmission: vi.fn(), registrations: [] as string[] }));
 vi.mock('@capacitor/core', () => ({
   Capacitor: { getPlatform: bridge.getPlatform, isPluginAvailable: bridge.isPluginAvailable },
-  registerPlugin: () => ({ getAdmission: bridge.getAdmission, getRecoveryAdmission: bridge.getRecoveryAdmission }),
+  registerPlugin: (name: string) => {
+    bridge.registrations.push(name);
+    return { getAdmission: bridge.getAdmission, getRecoveryAdmission: bridge.getRecoveryAdmission,
+      getInitialNetworkAdmission: bridge.getInitialNetworkAdmission };
+  },
 }));
 
 function fixture() {
@@ -20,6 +27,16 @@ beforeEach(() => {
 });
 
 describe('BC5 explicit native launch profile', () => {
+  it('registers once across both checkpoint modules and never substitutes an install profile for initial networking', async () => {
+    expect(bridge.registrations.filter(name => name === 'BlinkerBc5Checkpoint')).toHaveLength(1);
+    expect(initialNetworkCheckpointNative).toBe(bc5CheckpointNative);
+    bridge.getInitialNetworkAdmission.mockRejectedValueOnce(Error('network profile missing'));
+    await expect(readInitialNetworkLaunchProfile()).rejects.toThrow(/^INITIAL_NETWORK_LAUNCH_PROFILE_UNAVAILABLE$/);
+    expect(bridge.getInitialNetworkAdmission).toHaveBeenCalledExactlyOnceWith();
+    expect(bridge.getAdmission).not.toHaveBeenCalled();
+    expect(bridge.getRecoveryAdmission).not.toHaveBeenCalled();
+  });
+
   it('reads the one Android candidate bridge and detaches an exact admission', async () => {
     const source = fixture(); bridge.getAdmission.mockResolvedValue(source);
     const admission = await readBc5LaunchProfile();
