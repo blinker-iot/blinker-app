@@ -2,10 +2,11 @@ import { Component, inject } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { provideRouter, Router } from '@angular/router';
-import { BehaviorSubject, of, Subject } from 'rxjs';
+import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import type { LegacyImportRecord } from '../../../core/model/legacy-import.model';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
 import { ImageService } from '../../../core/services/image.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
@@ -73,7 +74,12 @@ async function render(deviceCount = 2) {
   const load = vi.fn(async () => records.value);
   const reload = vi.fn(async () => true);
   const images = { loader: of(true), resolveDeviceImage: (name?: string) => ({ light: name || 'default.webp' }) };
-  vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+  const storage = new Map<string, string>();
+  vi.stubGlobal('localStorage', {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => { storage.set(key, value); },
+    removeItem: (key: string) => { storage.delete(key); },
+  });
   await TestBed.configureTestingModule({ imports: [CardLists], providers: [
     provideRouter([]), DeviceCardEditor, LegacyCardIndex,
     { provide: LegacyImportService, useValue: { records, load } },
@@ -202,6 +208,56 @@ describe('registered imports in the home device list', () => {
     f.card().querySelector<HTMLImageElement>('img.device-art')!.click();
     expect(f.navigate).toHaveBeenCalledExactlyOnceWith(['/device', 'device-a']);
     expect(f.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps the confirmed cover when a temporary list failure switches an open device to local preview', async () => {
+    const f = await render();
+    const summary = { ...linked, snapshot: { ...linked.snapshot, layout: { format: 'layouter' } } };
+    const detail = { ...linked, snapshot: { displayName: '本机预览', display: { image: 'plant1' },
+      layout: { format: 'layouter', data: { dashboard: [{ type: 'btn', key: 'lamp', cols: 2, rows: 2 }] } } } };
+    const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: { items: [summary], nextCursor: null } }))
+      .mockReturnValueOnce(of({ status: 200, data: detail }))
+      .mockImplementation(() => throwError(() => new GatewayHttpError({ httpStatus: 503, code: 'TEMP', message: 'test' })));
+    const imports = new LegacyImportService({ get } as any, f.data as any);
+    const subscription = imports.records.subscribe(rows => f.records.next(rows));
+    const image = () => f.card().querySelector('img.device-art')?.getAttribute('src');
+    try {
+      await imports.load(); await f.settle();
+      expect(image()).toBe(illustration);
+      await imports.detail(linked);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(imports.load()).rejects.toMatchObject({ httpStatus: 503 });
+        await f.settle();
+        expect(f.records.value[0]).toMatchObject({ previewOnly: true, snapshot: { disabled: true } });
+        expect(image()).toBe(illustration);
+        expect(f.card().textContent).toContain('离线');
+        expect(f.count()).toBe('共 2 个设备');
+      }
+      expect(get).toHaveBeenCalledTimes(4);
+      expect(f.control).not.toHaveBeenCalled();
+      expect(f.navigate).not.toHaveBeenCalled();
+      ++f.data.sessionEpoch;
+      f.data.authDataChanged.next(); await f.settle();
+      expect(image()).toBeUndefined();
+    } finally {
+      subscription.unsubscribe();
+    }
+  });
+
+  it('forgets a confirmed illustration if the preview changes its source or target or becomes ambiguous', async () => {
+    const f = await render();
+    const preview = { ...linked, previewOnly: true as const };
+    for (const replacement of [
+      [{ ...preview, sourceId: '2'.repeat(24) }], [{ ...preview, sourceCollection: 'diy_devices' as const }],
+      [{ ...preview, logicalDeviceId: 'device-b' }], [preview, { ...preview, sourceId: '2'.repeat(24) }],
+      [preview, { ...linked, sourceId: '2'.repeat(24) }], [],
+    ]) {
+      f.records.next([linked]); await f.settle();
+      f.records.next(replacement); await f.settle();
+      expect(f.root.querySelector('article.device-card.legacy-linked')).toBeNull();
+      f.records.next([preview]); await f.settle();
+      expect(f.root.querySelector('article.device-card.legacy-linked')).toBeNull();
+    }
   });
 
   it('does not infer a link from names, previews or multiple sources, and retires the illustration across accounts', async () => {
