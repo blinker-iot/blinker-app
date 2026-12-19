@@ -69,11 +69,22 @@ export class LoginPage implements OnDestroy {
   private phoneNumber = '';
   get phone(): string { return this.phoneNumber; }
   set phone(value: string) {
-    if (value !== this.phoneNumber) this.cancelCodePreparation();
+    if (value !== this.phoneNumber) this.resetRecipientCode();
     this.phoneNumber = value;
     this.syncCountdown();
   }
   email: string = '';
+  changeEmail(value: string): void {
+    if (value !== this.email) this.resetRecipientCode();
+    this.email = value;
+  }
+
+  private resetRecipientCode(): void {
+    this.cancelCodePreparation();
+    this.code = '';
+    if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
+  }
+
   code: string = '';
   countdown: number = 0;
   private countdownTimer?: ReturnType<typeof setInterval>;
@@ -231,7 +242,7 @@ export class LoginPage implements OnDestroy {
       // A hidden page retains the deadline for an accepted POST, without a timer.
       if (!current()) return;
       if (result !== false) {
-        if (result === true && method === 'phone') this.code = '';
+        if (result === true) this.resetRecipientCode();
         this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
       }
       if (this.canPresent && !this.loginRequest) {

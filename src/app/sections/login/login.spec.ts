@@ -337,6 +337,41 @@ describe('Login code production template and lifecycle', () => {
     expect(f.page.code).toBe('');
   });
 
+  it('does not carry a verification code or rejection over to a different mailbox', async () => {
+    const f = await render();
+    f.enter('code', '123456');
+    const rejected = f.page.login();
+    await f.settle();
+    f.http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await rejected;
+    await f.settle();
+    expect(f.page.loginStatus).toBe('ACCOUNT.EMAIL_LOGIN_FAILED');
+    f.enter('email', 'another@example.invalid');
+    await f.settle(); await f.settle();
+    expect(f.element.querySelector<HTMLInputElement>('input[name="code"]')!.value).toBe('');
+    expect(f.page.loginStatus).toBe('');
+    await f.page.login();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    expect(f.notice.showToast).toHaveBeenCalledWith('needVerifyCode');
+  });
+
+  it('retires a previous email code only on successful resend and keeps the original cooldown', async () => {
+    const f = await render();
+    f.enter('code', '123456');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 503 }, { status: 503, statusText: 'Unavailable' });
+    await f.settle();
+    expect(f.page.code).toBe('123456');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: null });
+    await f.settle();
+    expect(f.page.code).toBe('');
+    f.enter('email', 'another@example.invalid');
+    await f.settle();
+    expect(f.page.countdown).toBe(60);
+    expect(f.button.disabled).toBe(true);
+  });
+
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {
     const f = await render();
     const interval = vi.spyOn(globalThis, 'setInterval');

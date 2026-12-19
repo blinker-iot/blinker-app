@@ -77,7 +77,7 @@
           type="tel"
           name="phone"
           [ngModel]="phone"
-          (ngModelChange)="phone = $event; code = ''"
+          (ngModelChange)="phone = $event"
           inputmode="numeric"
           autocomplete="tel-national"
           maxlength="11"
@@ -93,8 +93,8 @@
         </div>
         <input
           type="email"
-          [(ngModel)]="email"
-          (ngModelChange)="cancelCodePreparation()"
+          [ngModel]="email"
+          (ngModelChange)="changeEmail($event)"
           name="email"
           autocomplete="email"
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
