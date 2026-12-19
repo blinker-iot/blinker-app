@@ -400,6 +400,58 @@ describe('BLE Direct transport', () => {
     ]);
   });
 
+  it.each(['changed', 'unchanged', 'no match', 'no matcher', 'already direct'] as const)(
+    'requires the enrollment matcher to follow an address change into Direct v3 (%s)', async scenario => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      const link = new CapacitorBleDirectRecordLink();
+      try {
+        const previous = scenario === 'already direct' ? target.profile
+          : { ...target.profile, mode: BleApplicationMode.Provisioning, wireVersion: 1, capabilities: 7 };
+        await link.connect({ device: { deviceId: 'old' }, profile: previous });
+        await link.disconnect();
+        const nextId = scenario === 'unchanged' ? 'old' : 'new';
+        const matcher = vi.fn(async (candidate: typeof target) => candidate.profile.modeLocator[0] === 9);
+        bleClient.requestLEScan.mockImplementationOnce(async (_options, emit) => {
+          const advertise = (deviceId: string, locator: number) => emit({ device: { deviceId },
+            serviceData: { '5f6d0001-3f5b-4e4f-9f4d-626c696e6b32': new DataView(Uint8Array.of(
+              1, BleApplicationMode.Direct, 3, 0x51, 0, locator, 2, 3, 4, 5, 6, 7, 8).buffer) } });
+          if (scenario !== 'no matcher') advertise('old', 1);
+          advertise('other', 2);
+          emit({ device: { deviceId: 'legacy' },
+            serviceData: { '5f6d0001-3f5b-4e4f-9f4d-626c696e6b32': new DataView(Uint8Array.of(
+              1, BleApplicationMode.Direct, 2, 0x11, 0, 0, 0, 0, 0, 0, 0, 0, 0).buffer) } });
+          if (scenario !== 'no match') advertise(nextId, 9);
+        });
+        const answer = link.waitForMode(BleApplicationMode.Direct, 250,
+          scenario === 'no matcher' ? undefined : matcher);
+        const expected = scenario === 'changed' || scenario === 'unchanged'
+          ? expect(answer).resolves.toMatchObject({ device: { deviceId: nextId } })
+          : expect(answer).rejects.toThrow('BLE_DIRECT_SCAN_TIMEOUT');
+        await Promise.all([expected, vi.advanceTimersByTimeAsync(250)]);
+        for (const [candidate] of matcher.mock.calls) expect(candidate.profile.wireVersion).toBe(3);
+        expect(bleClient.connect).toHaveBeenCalledOnce();
+        expect(bleClient.stopLEScan).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    });
+
+  it('cancels the provisioning handoff when its owner leaves during a locator check', async () => {
+    const abort = new AbortController();
+    const link = new CapacitorBleDirectRecordLink({ signal: abort.signal, assertAcquire() {}, assertActive() {} });
+    await link.connect({ device: { deviceId: 'old' },
+      profile: { ...target.profile, mode: BleApplicationMode.Provisioning, wireVersion: 1, capabilities: 7 } });
+    await link.disconnect();
+    bleClient.requestLEScan.mockImplementationOnce(async (_options, emit) => {
+      emit({ device: { deviceId: 'new' },
+        serviceData: { '5f6d0001-3f5b-4e4f-9f4d-626c696e6b32': new DataView(Uint8Array.of(
+          1, BleApplicationMode.Direct, 3, 0x51, 0, 9, 2, 3, 4, 5, 6, 7, 8).buffer) } });
+    });
+    const matcher = vi.fn(async () => { abort.abort(); return true; });
+    await expect(link.waitForMode(BleApplicationMode.Direct, 500, matcher)).rejects.toThrow('BLE_DIRECT_SCAN_CANCELLED');
+    expect(matcher).toHaveBeenCalledOnce();
+    expect(bleClient.connect).toHaveBeenCalledOnce();
+    expect(bleClient.stopLEScan).toHaveBeenCalledOnce();
+  });
+
   it('filters Direct advertisements before opening a GATT connection', async () => {
     const profile = (locator: number) => new DataView(Uint8Array.of(
       1, BleApplicationMode.Direct, 3, 0x51, 0,

@@ -76,6 +76,7 @@ export class BleDeviceGuidePage implements OnDestroy {
   registrationReady = false;
 
   private operation = 0;
+  private finishingOperation?: number;
   private recovery?: AbortController;
   private session?: BleDirectSession;
   private observedSessionEpoch: number;
@@ -164,6 +165,7 @@ export class BleDeviceGuidePage implements OnDestroy {
   }
 
   get registrationBlocked(): boolean { return this.busy || this.phase === 'selecting'; }
+  get finishing(): boolean { return this.finishingOperation === this.operation; }
 
   ionViewWillEnter(): void {
     this.viewActive = true;
@@ -366,20 +368,45 @@ export class BleDeviceGuidePage implements OnDestroy {
   async finish(): Promise<void> {
     const operation = this.operation;
     const logicalDeviceId = this.logicalDeviceId;
-    try { if (logicalDeviceId) await this.users.getAllInfo(); }
-    catch {
-      if (operation === this.operation) {
+    const epoch = this.data.sessionEpoch;
+    const current = () => this.viewActive && this.foreground && this.phase === 'ready'
+      && this.operation === operation && this.logicalDeviceId === logicalDeviceId
+      && this.data.sessionEpoch === epoch && !!this.data.auth?.accessToken;
+    if (!logicalDeviceId || !current() || this.finishing) return;
+
+    this.finishingOperation = operation;
+    this.error = '';
+    this.changeDetector.markForCheck();
+    const previous = this.data.device;
+    try {
+      // A successful account read can still leave the previous catalog in place.
+      // Only the new, unprojected BLE card may receive this handoff.
+      const loaded = await this.users.getAllInfo().catch(() => false);
+      if (!current()) return;
+      if (!loaded || this.data.device === previous || !this.hasEnrolledCard(logicalDeviceId)) {
         this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
-        this.changeDetector.markForCheck();
+        return;
       }
-      return;
+      await this.closeSession();
+      if (!current()) return;
+      if (!this.hasEnrolledCard(logicalDeviceId)) {
+        this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+        return;
+      }
+      await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
+    } finally {
+      if (this.finishingOperation === operation) {
+        this.finishingOperation = undefined;
+        if (current()) this.changeDetector.markForCheck();
+      }
     }
-    if (operation !== this.operation) return;
-    await this.closeSession();
-    if (operation !== this.operation) return;
-    await this.navController.navigateRoot(
-      logicalDeviceId ? `/device/${encodeURIComponent(logicalDeviceId)}` : '/home/device',
-    );
+  }
+
+  private hasEnrolledCard(id: string): boolean {
+    const card = this.data.getDevice(id);
+    return this.data.deviceLoadError.value === null && this.data.device.list.includes(id)
+      && card?.id === id && card.cloudEnabled === false && card.config?.mode === 'bbp2'
+      && card.config.isShared === false && !card.config.disabled && !card.config.isPreview;
   }
 
   ionViewWillLeave(): void {

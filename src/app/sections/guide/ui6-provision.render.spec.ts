@@ -171,24 +171,34 @@ describe('UI6 production provisioning templates and retained gates', () => {
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
   });
 
-  it('AR-4g exposes only negotiated explicit manual read-only entry and keeps old plugins disabled', async () => {
+  it('AR-4g hides unsupported manual read-only entry and requires the complete Android capability', async () => {
     const f = await render(Esp32ProvisionPage); f.page.transport = 'softap';
+    Object.defineProperty(f.page, 'nativeSupported', { value: true });
     f.page.capabilities = { platform: 'android', softApProvisioning: true } as any;
     const connect = vi.spyOn(f.page, 'connectSoftAp').mockResolvedValue(undefined);
     f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.system-connected-button')).toBeNull();
+    expect(f.element.querySelector('#system-connected-help')).toBeNull();
+    f.page.capabilities = { platform: 'android', softApProvisioning: false, softApSystemConnectedReadOnly: true } as any;
+    f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.system-connected-button')).toBeNull();
+    expect(connect).not.toHaveBeenCalled();
+    f.page.capabilities = { ...f.page.capabilities, softApProvisioning: true } as any;
+    f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
     const manual = f.element.querySelector<HTMLButtonElement>('.system-connected-button')!;
-    expect(manual.disabled).toBe(true); expect(manual.textContent).toContain('只读');
+    expect(manual.textContent).toContain('只读');
     expect(manual.getAttribute('aria-describedby')).toBe('system-connected-help');
-    manual.click(); expect(connect).not.toHaveBeenCalled();
-    f.page.capabilities = { ...f.page.capabilities, softApSystemConnectedReadOnly: true } as any;
-    f.fixture.detectChanges(); await f.fixture.whenStable();
     expect(manual.disabled).toBe(false); manual.click();
     expect(connect).toHaveBeenCalledExactlyOnceWith('system-connected');
-    f.page.phase = 'connecting'; f.fixture.detectChanges(); await f.fixture.whenStable();
+    f.page.phase = 'connecting'; f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
     expect(manual.disabled).toBe(true);
-    f.page.phase = 'error'; f.fixture.detectChanges(); await f.fixture.whenStable();
+    manual.click(); expect(connect).toHaveBeenCalledOnce();
+    f.page.phase = 'error'; f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
     expect(manual.disabled).toBe(true);
     expect(f.element.querySelector('.manual-connection')?.textContent).toContain('重新开始');
+    f.page.capabilities = { ...f.page.capabilities, softApSystemConnectedReadOnly: false } as any;
+    f.fixture.changeDetectorRef.markForCheck(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.system-connected-button')).toBeNull();
   });
 
   it('AR-4g manual results are non-selectable and hide identity, password and send controls', async () => {

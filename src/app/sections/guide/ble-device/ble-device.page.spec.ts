@@ -1,5 +1,8 @@
 import { GatewayHttpError } from '../../../core/model/response.model';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
+import { API } from '../../../configs/api.config';
+import { DataService } from '../../../core/services/data.service';
+import { UserService } from '../../../core/services/user.service';
 
 import { BleDeviceGuidePage } from './ble-device.page';
 
@@ -164,10 +167,30 @@ describe('BleDeviceGuidePage', () => {
   });
 
   it('account replacement during finish cannot navigate to the previous account device', async () => {
-    const f = recoveryFixture(); f.page.logicalDeviceId = 'ble_previous';
+    const f = recoveryFixture();
+    f.page.ionViewWillEnter(); f.page.phase = 'ready'; f.page.logicalDeviceId = 'ble_previous';
     f.users.getAllInfo.mockImplementation(async () => { f.data.sessionEpoch++; f.changes.next(); return true; });
     await f.page.finish();
     expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
+  });
+  it('ignores the previous page’s refresh even when another confirmed card is already refreshing', async () => {
+    const f = recoveryFixture();
+    let old!: (ok: boolean) => void, next!: (ok: boolean) => void;
+    f.users.getAllInfo.mockImplementationOnce(() => new Promise<boolean>(resolve => { old = resolve; }))
+      .mockImplementationOnce(() => new Promise<boolean>(resolve => { next = resolve; }));
+    f.page.ionViewWillEnter(); f.page.phase = 'ready'; f.page.logicalDeviceId = 'ble_old';
+    const first = f.page.finish();
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter(); f.page.phase = 'ready'; f.page.logicalDeviceId = 'ble_new';
+    const second = f.page.finish();
+    old(false); await first;
+    expect(f.page.finishing).toBe(true);
+    expect(f.page.error).toBe('');
+    expect(f.page.logicalDeviceId).toBe('ble_new');
+    next(false); await second;
+    expect(f.page.finishing).toBe(false);
+    expect(f.page.error).toBe('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
   });
   it.each([
     [410, 'DEVICE_V2_BLE_ENROLLMENT_DEVICE_RETIRED', 'BLE_DEVICE_RETIRED'],
@@ -194,33 +217,83 @@ describe('BleDeviceGuidePage', () => {
     expect(nav.navigateRoot).not.toHaveBeenCalled();
     expect(ble.enroll).toHaveBeenCalledOnce();
   });
-  it('refreshes inventory and enters the enrolled device instead of dropping the session on home', async () => {
-    const logicalDeviceId = 'ble_0123456789abcdefghijkl';
-    const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
-    const nav = { navigateRoot: vi.fn().mockResolvedValue(true) };
-    const close = vi.fn().mockResolvedValue(undefined);
-    const page = new BleDeviceGuidePage(
-      {} as any,
-      {
-        auth: { accessToken: 'token' },
-        sessionEpoch: 1,
-        authDataChanged: new Subject<void>(),
-      } as any,
-      users as any,
-      nav as any,
-      { instant: (key: string) => key } as any,
-      { markForCheck: () => undefined } as any,
-      { active: new BehaviorSubject(true) } as any,
-      { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any,
-    );
-    page.logicalDeviceId = logicalDeviceId;
-    (page as any).session = { close };
-
-    await page.finish();
-
-    expect(users.getAllInfo).toHaveBeenCalledOnce();
-    expect(close).toHaveBeenCalledOnce();
-    expect(nav.navigateRoot).toHaveBeenCalledWith(`/device/${logicalDeviceId}`);
+  describe('ordinary BLE completion with the production account and inventory services', () => {
+    const id = 'ble_AgICAgICAgICAgICAgICAg';
+    const owner = { id: 'fixture-owner', nickname: 'Owner' };
+    const device = { logicalDeviceId: id, name: 'Lamp', deviceType: 'ble', cloudEnabled: false, state: 'active' };
+    afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+    async function enrolled() {
+      vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() });
+      const data = new DataService();
+      Object.assign(data, { _auth: { accessToken: 'fixture', uuid: owner.id } });
+      const failed = () => throwError(() => Error('offline'));
+      const responses = { state: 'ok' };
+      const http = { get(url: string) {
+        const { state } = responses;
+        if (url === API.AUTH.ME) return state === 'account' ? failed() : of({ data: owner });
+        if (url === API.DEVICE_V2.LIST) {
+          if (state === 'directory') return failed();
+          const devices = state === 'missing' || state === 'shared' ? [] : [{ ...device,
+            cloudEnabled: state === 'cloud', state: state === 'disabled' ? 'deleted' : 'active' }];
+          return of({ data: { devices } });
+        }
+        if (url === API.DEVICE_V2.RECEIVED_SHARES) return of({ data: { devices: state === 'shared'
+          ? [{ ...device, share: { state: 'active', shareId: 'fixture', role: 'viewer' } }] : [] } });
+        if (url === API.ACCOUNT.REGIONS) return failed(); // Optional, independent of the owned card.
+        throw Error('Unexpected request');
+      } };
+      const users = new UserService(http as any, data, { hideLoading: async () => {} } as any);
+      const reads = vi.spyOn(users, 'getAllInfo');
+      const { ble, nav, session } = recoveryFixture();
+      ble.discoverProvisioningDevices.mockResolvedValue([{}]);
+      ble.enroll.mockResolvedValue({ logicalDeviceId: id, session });
+      const active = new BehaviorSubject(true);
+      const page = new BleDeviceGuidePage(ble as any, data, users, nav as any,
+        { instant: (key: string) => key } as any, { markForCheck: () => {} } as any,
+        { active } as any, { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any);
+      page.ionViewWillEnter();
+      await page.startDiscovery();
+      expect(page.phase).toBe('ready');
+      return { page, data, responses, reads, ble, nav, session, active };
+    }
+    it('refreshes inventory and enters the enrolled device instead of dropping the session on home', async () => {
+      const f = await enrolled();
+      await f.page.finish();
+      expect(f.reads).toHaveBeenCalledOnce();
+      expect(f.session.close).toHaveBeenCalledOnce();
+      expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${id}`);
+    });
+    it.each(['account', 'directory', 'missing', 'shared', 'disabled', 'cloud'])(
+      'keeps the confirmed session across %s failure and retries only the list', async state => {
+        const f = await enrolled();
+        f.data.loadGatewayData(owner as any, [device as any]); // An older matching card is insufficient.
+        f.responses.state = state;
+        await f.page.finish();
+        expect(f.page.phase).toBe('ready');
+        expect(f.page.logicalDeviceId).toBe(id);
+        expect(f.page.error).toBe('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+        expect(f.session.close).not.toHaveBeenCalled();
+        expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+        f.responses.state = 'ok';
+        await f.page.finish();
+        expect(f.page.error).toBe('');
+        expect(f.reads).toHaveBeenCalledTimes(2);
+        expect(f.ble.enroll).toHaveBeenCalledOnce();
+        expect(f.ble.discoverProvisioningDevices).toHaveBeenCalledOnce();
+        expect(f.session.close).toHaveBeenCalledOnce();
+        expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${id}`);
+      });
+    it.each(['removed', 'background'])('rechecks the target after closing the session (%s)', async reason => {
+      const f = await enrolled();
+      f.session.close.mockImplementationOnce(async () => {
+        if (reason === 'removed') f.data.loadGatewayData(owner as any, []);
+        else f.active.next(false);
+      });
+      await f.page.finish();
+      expect(f.session.close).toHaveBeenCalledOnce();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+      expect(f.page.error).toBe(reason === 'removed' ? 'DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED' : '');
+    });
   });
 
   it('requires an explicit choice when several provisioning devices are nearby', async () => {

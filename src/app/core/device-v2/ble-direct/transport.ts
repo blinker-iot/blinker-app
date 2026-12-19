@@ -332,7 +332,15 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
   ): Promise<BleDirectTarget> {
     const deviceId = this.target?.device.deviceId;
     if (!deviceId || this.connected) throw new Error('BLE_DIRECT_DISCONNECT_REQUIRED');
-    return scanFor(mode, timeoutMs, deviceId, new Set(), undefined, matcher);
+    // The provisioning peripheral may rotate its transport address when it
+    // restarts in Direct mode. Only follow a matched v3 presence advertisement.
+    // The caller must still authenticate the connection before committing.
+    if (this.target?.profile.mode === BleApplicationMode.Provisioning
+        && mode === BleApplicationMode.Direct && matcher) {
+      return scanFor(mode, timeoutMs, undefined, new Set(), this.admission?.signal,
+        candidate => candidate.profile.wireVersion === 3 && matcher(candidate));
+    }
+    return scanFor(mode, timeoutMs, deviceId, new Set(), this.admission?.signal, matcher);
   }
 
   async sendRecord(record: Uint8Array, writeTimeoutMs?: number, assertAdminTaskCurrent?: () => void): Promise<void> {
