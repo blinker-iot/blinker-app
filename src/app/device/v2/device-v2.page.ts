@@ -222,6 +222,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() embedded = false;
 
   legacyRecord?: LegacyImportRecord;
+  private linkedSession?: number;
   hasOriginal = false;
   creatingOriginal = false;
   useModern = false;
@@ -251,6 +252,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
       && !this.useModern && !this.customMode && !this.device.config.isShared
       && !this.snapshot.accessInvalidated && !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId;
+  }
+
+  get showOriginalReconnect(): boolean {
+    return this.showOriginal && !this.editingOriginal && !this.connectionReady && !this.refreshingPanel
+      && !this.legacyRecord?.previewOnly && !this.legacyRecord?.snapshot.disabled
+      && !this.device.config.disabled && !this.device.config.isPreview
+      && this.host.authenticated && this.host.sessionVersion === this.linkedSession
+      && this.pageVisible && this.appActive && !this.destroyed;
+  }
+
+  reconnectOriginal(): void {
+    if (this.showOriginalReconnect) this.retry();
   }
 
   onOriginalCommand(command: ImportedCommand): void {
@@ -832,10 +845,12 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.cloudAccountReady = undefined;
 
     this.legacyRecord = undefined;
+    this.linkedSession = undefined;
     this.hasOriginal = this.creatingOriginal = this.useModern = this.editingOriginal = false;
     if (!nextId) return;
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
+      this.linkedSession = session;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
         const next = session === this.host.sessionVersion ? record : undefined;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection

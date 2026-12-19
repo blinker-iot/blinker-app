@@ -95,6 +95,7 @@
       </section>
     } @else if (showOriginal && legacyRecord) {
       <app-imported-layout [record]="legacyRecord" [devicePage]="true" [connected]="connectionReady && !legacyRecord.previewOnly"
+        [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [endpoints]="legacyRecord.previewOnly ? [] : originalEndpoints"
         [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
@@ -107,6 +108,8 @@
             <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
               {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
             </button>
+          } @else if (showOriginalReconnect) {
+            <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
           } @else { ({{ stateLabel }}) }
         </div>
         <button originalActions class="original-action" type="button" (click)="useModern = true">切换新版界面</button>

@@ -51,6 +51,9 @@
     @if (menuOpen && !editing) {
       <button class="menu-dismiss" type="button" aria-label="关闭设备菜单" (click)="menuOpen = false"></button>
       <div class="original-menu">
+        @if (allowReconnect && !connected && !record.previewOnly) {
+          <button type="button" class="original-reconnect" (click)="menuOpen = false; reconnect.emit()">重新连接</button>
+        }
         @if (original && editable && !record.previewOnly) {
           <button type="button" class="edit-layout" (click)="edit()">编辑界面</button>
         }
@@ -90,7 +93,7 @@
       @if (cells.length) {
         <app-original-board [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
           [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
-          [enabled]="canControl" (command)="emit($event.item, $event.value)"
+          [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
           (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
       } @else {
         <p class="hint">这里还没有组件。</p>

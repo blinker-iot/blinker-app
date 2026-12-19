@@ -6,7 +6,7 @@
       [class.spacer]="(!editing || !showKeys) && isSpacer(w)"
       [class.translucent]="w.bg === 1" [class.transparent]="background(w) === 2" [class.round]="w.bg === 3">
       <app-original-tile [widget]="w" [endpoint]="target" [value]="target?.readable ? target?.value : undefined"
-        [interactive]="!editing && !!enabled && enabled(w, target)"
+        [interactive]="!editing && !!enabled && enabled(w, target)" [controlScope]="controlScope"
         (command)="!editing && enabled && enabled(w, target) && command.emit({item, value: $event})" />
       @if (editing) {
         <button type="button" class="original-handle" [attr.aria-label]="'编辑 ' + (w['t0'] || w.key || w.type)"

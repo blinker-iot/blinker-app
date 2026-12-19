@@ -42,6 +42,7 @@ export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Input() hiddenKeys: readonly string[] = [];
   @Input() pending: ReadonlySet<string> = new Set();
   @Input() offline = false;
+  @Input() controlScope = '';
   @Input() editing = false;
   @Input() showKeys = true;
   // There is no command port in the AI studio. Device pages recheck on dispatch.

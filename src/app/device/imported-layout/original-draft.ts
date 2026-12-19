@@ -2,7 +2,7 @@ import { API } from '../../configs/api.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../../core/device-v2/account-scope';
 import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { legacySource } from '../../core/model/legacy-import.model';
-import { checkedOriginalSkin, isOriginalImagePath, readOriginalDocument,
+import { checkedOriginalSkin, isOriginalImagePath, originalSkin, readOriginalDocument,
   type OriginalDocument, type OriginalSkin, type OriginalWidget } from './imported-document';
 
 export function originalDraftKey(record: LegacyImportRecord, auth: { uuid?: string } | null): string | undefined {
@@ -78,13 +78,31 @@ function identity(doc: OriginalDocument): string {
   return JSON.stringify(doc.dashboard.map(item => [item.type, item.key, item.x, item.y, item.cols, item.rows]));
 }
 
+// Compare against the authenticated layout, never the previous draft. A second
+// save keeps earlier edits, and reverting a field releases it to future syncs.
+// Older full rows remain valid overrides. New widgets (-1) have no baseline.
+function savedItem(doc: OriginalDocument, { index, widget }: DraftEntry) {
+  const original = doc.dashboard[index];
+  const props = editableProps(widget.type, widget);
+  if (original) {
+    const baseline = editableProps(original.type, original);
+    for (const field of Object.keys(props)) {
+      if (field !== 'type' && props[field] === baseline[field]) delete props[field];
+    }
+  }
+  const previous = original && imageSlots(original);
+  const images = imageSlots(widget)?.map((url, i) => url === previous?.[i] ? null : url);
+  return { index, props, images: images?.some(url => url !== null) ? images : undefined };
+}
+
 export function storeOriginalDraft(key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin): void {
   const appearance = checkedOriginalSkin(skin);
   if (skin !== undefined && !appearance) throw new Error('Invalid background');
-  const items = entries.map(({ index, widget }) => ({
-    index, props: editableProps(widget.type, widget), images: imageSlots(widget),
-  }));
-  const encoded = JSON.stringify({ identity: identity(doc), items, skin: appearance });
+  const items = entries.map(entry => savedItem(doc, entry));
+  // Null inherits the current original. An absent property also remains valid
+  // for drafts written before background editing was supported.
+  const inherited = appearance && JSON.stringify(appearance) === JSON.stringify(originalSkin(doc));
+  const encoded = JSON.stringify({ identity: identity(doc), items, skin: inherited ? null : appearance });
   if (!restoreOriginalDraft(encoded, doc)) throw new Error('Invalid edit');
   localStorage.setItem(key, encoded);
 }
@@ -107,7 +125,7 @@ function readDraft(raw: string, doc: OriginalDocument): { entries: DraftEntry[];
     if (!checked || checked.dashboard.length !== dashboard.length) return undefined;
     return {
       entries: checked.dashboard.map((widget, i) => ({ index: saved.items[i].index, widget })),
-      skin: checkedOriginalSkin(saved.skin),
+      skin: saved.skin === null ? originalSkin(doc) : checkedOriginalSkin(saved.skin),
     };
   } catch {
     return undefined;

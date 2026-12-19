@@ -84,6 +84,54 @@ describe('local layouter2 appearance and per-widget settings', () => {
     expect(restored['img']).toBeUndefined();
   });
 
+  it('keeps only changed image slots and inherits later source settings after a local edit is reverted', () => {
+    const doc = source();
+    const list = doc.dashboard[6]['list'] = [
+      { url: 'assets/img/bg/1.jpg' }, { url: 'assets/img/bg/2.jpg' },
+    ];
+    const entries = entriesOf(doc);
+    entries[6].widget['list'] = [list[0], { url: '' }];
+    entries[1].widget['rt'] = false;
+    storeOriginalDraft(key, doc, entries);
+    const raw = localStorage.getItem(key)!;
+    expect(raw).not.toContain('assets/img/bg/1.jpg');
+    list[0].url = 'assets/img/bg/3.jpg';
+    list[1].url = 'assets/img/bg/4.jpg';
+    doc.dashboard[0]['key0'] = 'new-sensor';
+    const restored = restoreOriginalDraft(raw, doc)!;
+    expect(restored[6].widget['list']).toEqual([list[0], { url: '' }]);
+    expect(restored[0].widget['key0']).toBe('new-sensor');
+    expect(restored[1].widget['rt']).toBe(false);
+    restored[1].widget['rt'] = true;
+    storeOriginalDraft(key, doc, restored);
+    doc.dashboard[1]['rt'] = false;
+    expect(restoreOriginalDraft(localStorage.getItem(key)!, doc)![1].widget['rt']).toBe(false);
+  });
+
+  it('reads pre-delta full rows and keeps removals, local overrides and additions when resaved', () => {
+    const doc = source();
+    const added = { type: 'tex', key: 'new', t0: '本地新增', x: 0, y: 2, cols: 2, rows: 1, lstyle: 0 };
+    const previous = JSON.stringify({
+      identity: JSON.stringify(doc.dashboard.map(w => [w.type, w.key, w.x, w.y, w.cols, w.rows])),
+      items: [
+        { index: 1, props: { ...doc.dashboard[1], rt: false, t0: '本机温度' } },
+        { index: -1, props: added },
+      ],
+      skin,
+    });
+    const entries = restoreOriginalDraft(previous, doc)!;
+    expect(entries[0].widget).toMatchObject({ rt: false, t0: '本机温度' });
+    expect(entries[1]).toEqual({ index: -1, widget: added });
+    storeOriginalDraft(key, doc, entries, restoreOriginalSkin(previous, doc));
+    const raw = localStorage.getItem(key)!;
+    expect(restoreOriginalDraft(raw, doc)).toEqual(entries);
+    expect(restoreOriginalSkin(raw, doc)).toEqual(skin);
+    doc.dashboard[1]['uni'] = '°C';
+    expect(restoreOriginalDraft(raw, doc)![0].widget).toMatchObject({ rt: false, t0: '本机温度', uni: '°C' });
+    doc.dashboard.reverse();
+    expect(restoreOriginalDraft(raw, doc)).toBeUndefined();
+  });
+
   it('binds the skin to a valid draft and never takes a URL, custom command or stream type from storage', () => {
     const doc = source(), entries = entriesOf(doc);
     storeOriginalDraft(key, doc, entries, skin);

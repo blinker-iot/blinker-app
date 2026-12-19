@@ -36,6 +36,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) record!: LegacyImportRecord;
   @Input() devicePage = false;
   @Input() connected = false;
+  @Input() allowReconnect = false;
+  @Output() reconnect = new EventEmitter<void>();
   skin = originalSkin();
   private savedSkin = originalSkin();
   choosingSkin?: OriginalSkin;

@@ -92,6 +92,7 @@ export class OriginalTileComponent implements DoCheck {
   @Input() value: unknown;
   @Input() endpoint?: DeviceUiEndpoint;
   @Input() interactive = false;
+  @Input() controlScope = '';
   @Output() readonly command = new EventEmitter<unknown>();
 
   readonly displayDevice = { data: { display: {} } };
@@ -133,7 +134,7 @@ export class OriginalTileComponent implements DoCheck {
     const w = this.widget;
     // The layout editor changes individual properties on the same widget.
     // Observe just the consumed scalars, never serialize a whole imported record.
-    const inputs = [this.value, this.interactive, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
+    const inputs = [this.value, this.interactive, this.controlScope, w?.type, w?.key, w?.lstyle, w?.cols, w?.['t0'],
       w?.['t1'], w?.['tex'], w?.['text'], w?.['mode'], w?.['swi'], w?.['switch'],
       w?.['min'], w?.['max'], w?.['step'], w?.['clr'], w?.['col'], w?.['color'],
       w?.['val'], w?.['value'], w?.['ico'], w?.['icon'], w?.['align'], w?.['size'], w?.['uni'], w?.['unit'],
@@ -187,7 +188,10 @@ export class OriginalTileComponent implements DoCheck {
     this.enabled = this.interactive === true && !!key && ['btn', 'ran', 'inp', 'col'].includes(this.type) &&
       (!numericControl || !!range) && (this.type !== 'btn' || mode === 0 || this.toggle);
     // A new target must never receive a late click or an old text draft.
-    this.binding = JSON.stringify([this.type, key, field?.id, mode, this.min, this.max, this.step, this.enabled, this.numericInput]);
+    // A cloud-to-BLE handoff can keep both the field and its enabled state.
+    // Retire the live controls on that handoff, but keep them for new readings.
+    this.binding = JSON.stringify([this.type, key, field?.id, mode, this.min, this.max, this.step,
+      this.enabled, this.numericInput, this.enabled ? this.controlScope : '']);
     const clr = this.textColor ?? defaultColor(w);
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
     if (this.type === 'col') {

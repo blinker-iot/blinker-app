@@ -172,6 +172,43 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(reopened.showKeys).toBe(false);
   });
 
+  it('retires a pressed switch when the route changes even if both routes are ready', async () => {
+    const record = { sourceCollection: 'devices', sourceId: 'd'.repeat(24), logicalDeviceId: 'lamp',
+      snapshot: { displayName: 'lamp', layout: { format: 'layouter', data: { dashboard: [
+        { type: 'btn', key: 'power', mode: 1, x: 0, y: 0, cols: 2, rows: 2, t0: '灯' },
+      ] } } } };
+    const send = vi.fn();
+    await TestBed.configureTestingModule({
+      imports: [ImportedLayoutComponent],
+      providers: [
+        { provide: DataService, useValue: { auth: { uuid: 'owner' }, sessionEpoch: 1 } },
+        { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: LayouterService, useValue: { send: vi.fn() } },
+        { provide: NativeService, useValue: { vibrate: vi.fn() } },
+      ],
+    }).compileComponents();
+    const view = TestBed.createComponent(ImportedLayoutComponent);
+    view.componentInstance.control.subscribe(send);
+    for (const [name, value] of Object.entries({
+      record, devicePage: true, connected: true, controlEnabled: true, controlScope: 'cloud', endpoints: [power],
+    })) view.componentRef.setInput(name, value);
+    view.detectChanges();
+    const face = () => view.nativeElement.querySelector('button.face') as HTMLButtonElement;
+    const old = face();
+    expect(old.disabled).toBe(false);
+    view.componentRef.setInput('endpoints', [{ ...power, value: true }]);
+    view.detectChanges();
+    expect(face()).toBe(old);
+    view.componentRef.setInput('controlScope', 'ble');
+    view.detectChanges();
+    old.click();
+    expect(send).not.toHaveBeenCalled();
+    expect(face()).not.toBe(old);
+    face().click();
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scope: 'ble', value: false }));
+    view.destroy();
+  });
+
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',
@@ -320,6 +357,37 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     data.auth.uuid = 'layout-owner';
     record.snapshot.layout.data.dashboard[2].key = 'changed';
     expect(create().cells[2].widget.key).toBe('changed');
+  });
+
+  it('keeps a moved caption without masking a newly synced switch, title or background on later saves', () => {
+    const { record, create } = fixture();
+    const source = record.snapshot.layout.data;
+    Object.assign(source.dashboard[0], { mode: 0, t0: '旧按钮' });
+    const page = create();
+    page.edit();
+    page.cells[1].grid.x = 4;
+    page.save();
+
+    Object.assign(source.dashboard[0], { mode: 1, t0: '电源' });
+    source.config.background.img = 'assets/img/bg/f3.jpg';
+    const synced = create();
+    synced.endpoints = [power];
+    expect(synced.cells[1].grid.x).toBe(4);
+    expect(synced.cells[0].widget).toMatchObject({ mode: 1, t0: '电源' });
+    expect(synced.field(synced.cells[0].widget)).toBe(power);
+    expect(synced.skin.background.img).toBe(source.config.background.img);
+
+    synced.edit();
+    synced.select(synced.cells[2]);
+    synced.form!['t0'] = '本机湿度';
+    synced.apply();
+    synced.save();
+    source.dashboard[0].t0 = '新电源';
+    source.dashboard[2].t0 = '新湿度';
+    const reopened = create();
+    expect(reopened.cells[0].widget['t0']).toBe('新电源');
+    expect(reopened.cells[1].grid.x).toBe(4);
+    expect(reopened.cells[2].widget['t0']).toBe('本机湿度');
   });
 
   it('keeps the draft open on storage errors and rejects a stale owner', () => {

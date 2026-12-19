@@ -115,11 +115,18 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     const records = new BehaviorSubject<typeof record | undefined>(record);
     const linkedLayout = vi.fn(() => records);
     const save = vi.fn(), sendCommand = vi.fn();
+    const host = { authenticated: true, sessionVersion: 1 };
+    let retrying = false;
+    let failRetry!: () => void;
+    const openConnection = vi.fn((_id: string, signal: AbortSignal) => ({
+      ready: retrying ? new Promise<void>((_, reject) => { failRetry = () => reject(new Error('offline')); })
+        : Promise.reject(new Error('offline')),
+      signal, closed: new Promise<void>(resolve => signal.addEventListener('abort', () => resolve())), close: vi.fn(),
+    }));
     const port = { appActive: new BehaviorSubject(true), isBleDirect: () => false,
       watchConnection: () => new BehaviorSubject('idle'), watchConnectivity: () => new Subject(),
       watchState: () => new Subject(), watchEvents: () => new Subject(), sendCommand,
-      openConnection: (_id: string, signal: AbortSignal) => ({ ready: Promise.reject(new Error('offline')),
-        signal, closed: Promise.resolve(), close: vi.fn() }) };
+      openConnection };
     await TestBed.configureTestingModule({ imports: [EmbeddedDeviceHost], providers: [
       provideRouter([]), provideIonicAngular({ animated: false }), { provide: DeviceUiPort, useValue: port },
       { provide: DeviceV2PageLayoutService, useValue: { get: async () => null, save } },
@@ -127,7 +134,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
       { provide: DataService, useValue: { auth: { uuid: 'owner', accessToken: 'fixture' }, sessionEpoch: 1,
         authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<void>() } },
       { provide: LegacyImportService, useValue: { linkedLayout } },
-      { provide: DEVICE_CONSOLE_HOST, useValue: { authenticated: true, sessionVersion: 1 } },
+      { provide: DEVICE_CONSOLE_HOST, useValue: host },
     ] }).compileComponents();
     const fixture = TestBed.createComponent(EmbeddedDeviceHost);
     fixture.autoDetectChanges();
@@ -139,6 +146,9 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(child.showOriginal).toBe(true);
     records.next({ ...record, previewOnly: true } as any);
     await vi.waitFor(() => expect(root.textContent).toContain('本机预览'));
+    expect(root.querySelector('.original-reconnect')).toBeNull();
+    child.reconnectOriginal();
+    expect(openConnection).toHaveBeenCalledOnce();
     expect(root.querySelector('.edit-layout')).toBeNull();
     expect(child.beginPanelEdit()).toBe(false);
     records.next(record);
@@ -148,6 +158,26 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     fixture.detectChanges();
     expect(root.querySelector('.edit-layout')).toBeTruthy();
     expect(root.querySelector('.original-menu')?.textContent).toContain('切换新版界面');
+    expect(root.querySelector('.original-state button')?.textContent).toContain('重连');
+    const reconnect = root.querySelector<HTMLButtonElement>('.original-menu .original-reconnect');
+    expect(reconnect?.textContent).toContain('重新连接');
+    retrying = true;
+    reconnect!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.original-menu')).toBeNull();
+    child.reconnectOriginal();
+    expect(child.showOriginalReconnect).toBe(false);
+    expect(openConnection).toHaveBeenCalledTimes(2);
+    expect(openConnection.mock.calls[1][0]).toBe('test-device');
+    expect(child.showOriginal).toBe(true);
+    expect(root.querySelector('[data-key="free-form-key"]')).toBeTruthy();
+    failRetry();
+    await vi.waitFor(() => expect(child.showOriginalReconnect).toBe(true));
+    const staleRetry = root.querySelector<HTMLButtonElement>('.original-state button')!;
+    host.sessionVersion++;
+    staleRetry.click();
+    expect(child.showOriginalReconnect).toBe(false);
+    expect(openConnection).toHaveBeenCalledTimes(2);
     records.next(undefined);
     await vi.waitFor(() => expect(root.querySelector('app-imported-layout')).toBeNull());
     expect(save).not.toHaveBeenCalled();
