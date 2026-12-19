@@ -50,6 +50,25 @@ beforeEach(() => {
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('DA-3 WiFiProv scan start -> stop -> selection handoff', () => {
+  it('ignores taps from the previous scan and pins the reviewed name during selection', async () => {
+    const { page, connectSession } = setup();
+    Object.assign(page, { capabilities: { bleScanId: true } });
+    try {
+      await page.startBleScan();
+      const { scanId } = vi.mocked(WiFiProv.startBleScan).mock.calls[0][0] as { scanId: string };
+      const stale = { ...device, scanId: 'previous' };
+      await page.selectBleDevice(stale);
+      expect(WiFiProv.stopBleScan).not.toHaveBeenCalled();
+      expect(WiFiProv.selectDevice).not.toHaveBeenCalled();
+      const current = { ...device, scanId };
+      await page.selectBleDevice(current);
+      expect(WiFiProv.selectDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        id: current.id, expectedName: current.name,
+      }));
+      expect(connectSession).toHaveBeenCalledOnce();
+    } finally { await dispose(page); }
+  });
+
   it('does not let a second page stop or clear the departing owner while its native start is pending', async () => {
     const owner = setup(), next = setup(), started = deferred<{ started: boolean }>();
     // Use the production exclusivity rules across two distinct Ionic instances.

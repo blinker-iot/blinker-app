@@ -56,7 +56,9 @@ beforeEach(() => {
   vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
   vi.mocked(WiFiProv.getProvisioningNetworkState).mockResolvedValue({ softApAttempted: false });
-  vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ platform: 'android' } as any);
+  vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({
+    platform: 'android', bleProvisioning: true, softApProvisioning: true, customEndpoints: true,
+  } as any);
   vi.mocked(WiFiProv.addListener).mockResolvedValue({ remove: vi.fn(async () => undefined) });
   vi.mocked(WiFiProv.stopBleScan).mockResolvedValue(undefined);
   vi.mocked(WiFiProv.clearState).mockResolvedValue(undefined);
@@ -88,6 +90,14 @@ describe('QA-1 real-template cold owner context and explicit reentry', () => {
     f.read.resolve(context); await f.initialized; await f.fixture.whenStable();
     expect(f.element.querySelector('main')?.getAttribute('aria-busy')).toBe('false');
     expect(scan.disabled).toBe(false); expect(WiFiProv.getCapabilities).toHaveBeenCalledOnce();
+    expectNoProvisioning(f);
+  });
+
+  it('reports an incomplete Android capability reply without auto-starting a scan', async () => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValueOnce({ platform: 'android' } as any);
+    const f = await renderColdReconfigure(true);
+    f.read.resolve(context); await f.initialized; await f.fixture.whenStable();
+    expect(f.element.querySelector('.status-card.error')?.textContent).toContain('配网信息不完整');
     expectNoProvisioning(f);
   });
 

@@ -394,6 +394,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private readonly pageOwner = Symbol('provision-page');
   private discoveryLease?: Promise<() => void>;
   private discoveryStarting?: Promise<void>;
+  private discoveryScanId?: string;
   private scanRequestPending = false;
   private interruptedBleConnect = false;
   private discoveryStopping?: Promise<boolean>;
@@ -928,10 +929,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.devices = [];
       this.phase = 'scanning';
       this.statusMessage = '正在扫描附近的 ESP32 配网设备…';
+      // Freeze the event contract before native start, including callbacks that
+      // arrive before its promise. Older APKs do not echo a scan identifier.
+      const tagged = (this.capabilities as (PlatformCapabilities & { bleScanId?: boolean }) | undefined)?.bleScanId === true;
+      this.discoveryScanId = tagged ? crypto.randomUUID() : undefined;
       nativeStart = true;
       const starting = this.discoveryStarting = WiFiProv.startBleScan({
         prefix: this.devicePrefix.trim() || undefined,
         security: this.security,
+        ...(this.discoveryScanId ? { scanId: this.discoveryScanId } : {}),
       }).then(() => undefined);
       await starting;
       if (!this.current(generation) || this.discoveryStarting !== starting
@@ -1001,7 +1007,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   async selectBleDevice(device: BleDevice): Promise<void> {
-    if (!this.canOperate || this.operationBusy || this.sessionReady) return;
+    if (!this.canOperate || this.operationBusy || this.sessionReady || !this.ownsScanEvent(device)) return;
     if (this.usesRekeyPilot && !this.rekeyPilotReady) return;
     this.validateProvisioningPoP(this.requiresBlePoP);
     if (this.provisioningPoPError) { document.getElementById('provisioning-pop')?.focus(); return; }
@@ -1015,6 +1021,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (!await this.stopBleScan() || !this.current(generation) || this.phase !== 'selecting') return;
       this.selectionStarting = this.localDiagnosticStep('select', () => WiFiProv.selectDevice({
         id: device.id,
+        ...(this.discoveryScanId ? { expectedName: device.name } : {}),
         security: this.originalAdmin || this.usesRekeyPilot ? 1 : this.security,
         ...(pop === undefined ? {} : { pop }),
       }));
@@ -3123,6 +3130,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
+  private ownsScanEvent(event: object): boolean {
+    return (event as { scanId?: unknown }).scanId === this.discoveryScanId;
+  }
+
   private async bindPluginEvents(): Promise<void> {
     const generation = this.generation;
     const update = (work: () => void) => {
@@ -3132,7 +3143,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.listeners.push(
         await WiFiProv.addListener('bleScanResult', (device) => {
           update(() => {
-            if (!this.isScanning || this.discoveryStopping) return;
+            if (!this.isScanning || this.discoveryStopping || !this.ownsScanEvent(device)) return;
             this.scanFeedback.firstResult();
             this.upsertDevice(device);
           });
@@ -3141,6 +3152,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.listeners.push(
         await WiFiProv.addListener('bleScanState', (event) => {
           update(() => {
+            if (!this.ownsScanEvent(event)) return;
             if (event.state !== 'started' && this.phase === 'scanning') {
               const cancelled = this.isScanCancellation(event.message);
               if (event.state === 'failed' && !cancelled) {
@@ -3259,6 +3271,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.isScanCancellation(event.message, event.code)) return;
           if (event.operation === 'startBleScan') {
             update(() => {
+                if (!this.ownsScanEvent(event)) return;
                 // Timing starts before permissions. Only native scanning or its
                 // pending stop can own an error from the scanner.
                 if (this.isScanning || (this.discoveryStopping && this.scanFeedback.active)) this.scanFailed(event, 'BLE 扫描失败');

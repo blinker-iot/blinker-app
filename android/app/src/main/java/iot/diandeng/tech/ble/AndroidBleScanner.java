@@ -22,6 +22,10 @@ import java.util.LinkedHashMap;
 public final class AndroidBleScanner {
     public interface Listener {
         void started();
+        // Called under the batch lock for each raw advertisement. Consumers
+        // that join split packets can update their per-scan state before the
+        // last frame for this address replaces its predecessor.
+        default boolean enqueue(String address, ScanResult value) { return true; }
         void result(ScanResult result);
         void ended(String error, long retryAfterMs);
     }
@@ -114,8 +118,10 @@ public final class AndroidBleScanner {
             @Override public void onScanResult(int type, ScanResult result) {
                 synchronized (pending) {
                     String address = result.getDevice().getAddress();
-                    if (pending.containsKey(address) || pending.size() < 64) pending.put(address, result);
-                    if (!flushScheduled) { flushScheduled = true; main.postDelayed(flush, 50); }
+                    if (!pending.containsKey(address) && pending.size() >= 64) return;
+                    if (listener.enqueue(address, result)) pending.put(address, result);
+                    else pending.remove(address);
+                    if (!pending.isEmpty() && !flushScheduled) { flushScheduled = true; main.postDelayed(flush, 50); }
                 }
             }
             @Override public void onScanFailed(int code) {

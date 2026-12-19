@@ -40,6 +40,60 @@ function cancel() {
   events.get('bleScanState')!({ state: 'stopped' });
 }
 
+describe('discovery with a native scan identifier', () => {
+  it('keeps a restarted scan active when the old bridge queue finally drains', async () => {
+    const { page, errors } = await fixture();
+    Object.assign(page, { capabilities: { bleScanId: true } });
+    await page.startBleScan();
+    const first = plugin.startBleScan.mock.calls[0][0].scanId;
+    expect(first).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    await page.stopBleScan();
+    await page.startBleScan();
+    const second = plugin.startBleScan.mock.calls[1][0].scanId;
+    expect(second).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
+    expect(first).not.toBe(second);
+    for (const scanId of [first, undefined, '', null, 42]) {
+      events.get('bleScanResult')!({ scanId, id: 'old', name: 'old', transport: 'ble' });
+      events.get('bleScanState')!({ scanId, state: 'stopped' });
+      events.get('bleScanState')!({ scanId, state: 'failed', message: 'BLE_SCAN_BUSY' });
+      events.get('error')!({ scanId, operation: 'startBleScan', message: 'BLE_SCAN_CLOSE_FAILED' });
+    }
+    expect(errors).not.toHaveBeenCalled();
+    expect(page.canOperate).toBe(true);
+    expect(page.isScanning).toBe(true);
+    expect(page.devices).toHaveLength(0);
+    events.get('bleScanResult')!({ scanId: second, id: 'current', name: 'current', transport: 'ble' });
+    expect(page.devices.map(d => d.id)).toEqual(['current']);
+    events.get('bleScanState')!({ scanId: second, state: 'completed' });
+    expect(page.phase).toBe('idle');
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('honours the matching error before the native start promise resolves', async () => {
+    const { page, errors } = await fixture();
+    Object.assign(page, { capabilities: { bleScanId: true } });
+    plugin.startBleScan.mockImplementationOnce(async ({ scanId }) => {
+      events.get('error')!({ operation: 'startBleScan', scanId, message: 'BLE_SCAN_BUSY' });
+      events.get('bleScanState')!({ scanId, state: 'failed', message: 'BLE_SCAN_BUSY' });
+      return { started: true };
+    });
+    await page.startBleScan();
+    expect(errors).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('占用'));
+    expect(page.phase).toBe('error');
+  });
+
+  it('keeps the legacy shape stable for an entire scan even if capabilities arrive late', async () => {
+    const { page } = await fixture();
+    await page.startBleScan();
+    expect(plugin.startBleScan.mock.calls[0][0]).not.toHaveProperty('scanId');
+    Object.assign(page, { capabilities: { bleScanId: true } });
+    events.get('bleScanState')!({ scanId: 'foreign', state: 'completed' });
+    expect(page.isScanning).toBe(true);
+    events.get('bleScanState')!({ state: 'completed' });
+    expect(page.phase).toBe('idle');
+  });
+});
+
 describe('normal discovery cancellation', () => {
   it.each(['completed', 'stopped'])('keeps the BLE choice when the active tab is tapped after a %s scan', async outcome => {
     const { page } = await fixture();
