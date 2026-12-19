@@ -128,6 +128,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   submissionStatus?: 'complete' | 'partial';
   diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
   private diagnosticsCollection?: Promise<void>;
+  private captureGeneration = 0;
   private destroyed = false;
   isSubmitting = false;
   isDone = false;
@@ -192,6 +193,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
 
   async submit(): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || this.isSubmitting || this.submissionRecorded) return;
+    // Never queue a form/keyboard submission for a snapshot the user has
+    // not seen yet. Opting out still permits immediate text-only feedback.
+    if (this.includeDiagnostics && this.diagnosticsLoading) return;
     if (this.activeSubmission()) {
       this.errorMessage = '上一条反馈正在提交，请稍后再试。';
       return;
@@ -225,12 +229,6 @@ export class FeedbackPage implements OnInit, OnDestroy {
       const selectedType = this.feedbackTypes.find(
         (type) => type.value === this.feedbackType
       );
-      if (this.includeDiagnostics && this.diagnosticsCollection) {
-        // The collector may finish after the form is destroyed, before any POST.
-        this.saveDraft();
-        await this.diagnosticsCollection;
-      }
-      if (this.destroyed || !this.isCurrentSession() || this.activeSubmission()) return;
       const snapshot = this.includeDiagnostics ? this.diagnosticsSnapshot : null;
       const draft = this.serializeDraft();
       this.writeDraft(draft);
@@ -284,6 +282,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
   onDiagnosticsChange(): void {
     if (this.isSubmitting || this.submissionRecorded) return;
     if (!this.includeDiagnostics) {
+      ++this.captureGeneration;
+      this.diagnosticsCollection = undefined;
+      this.diagnosticsLoading = false;
       this.diagnosticsSnapshot = null;
       this.diagnosticsPreview = '';
       this.diagnosticsNotice = '';
@@ -293,9 +294,15 @@ export class FeedbackPage implements OnInit, OnDestroy {
   }
 
   refreshDiagnostics(): Promise<void> {
-    if (this.destroyed || !this.isCurrentSession() || this.isSubmitting || this.submissionRecorded || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
+    if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.isSubmitting || this.submissionRecorded || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
+    const generation = ++this.captureGeneration;
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
+    if (this.diagnosticsSnapshot) {
+      this.diagnosticsSnapshot = null;
+      this.diagnosticsPreview = '';
+      this.saveDraft();
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const operation = (async () => {
       try {
@@ -305,23 +312,25 @@ export class FeedbackPage implements OnInit, OnDestroy {
           Promise.resolve().then(() => this.diagnostics.collect()),
           new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
         ]).finally(() => clearTimeout(timer)));
-        if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
-        if (!snapshot) { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
+        if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
+        if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
         const owned = validateFeedbackDiagnosticSnapshot(snapshot);
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);
         this.diagnosticsSnapshot = owned;
         this.diagnosticsPreview = preview;
-        this.diagnosticsNotice = '以下为本次将发送的脱敏日志；新错误不会自动加入。';
+        this.diagnosticsNotice = '本次反馈将附带下方的脱敏日志。新错误不会自动加入。';
         this.saveDraft();
       } catch {
-        if (!this.destroyed && this.includeDiagnostics) { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; }
+        if (generation === this.captureGeneration && !this.destroyed && this.isCurrentSession() && this.includeDiagnostics) {
+          this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。';
+        }
       } finally {
-        this.diagnosticsCollection = undefined;
-        if (!this.destroyed) {
+        if (generation === this.captureGeneration) {
+          this.diagnosticsCollection = undefined;
           this.diagnosticsLoading = false;
-          this.changes.markForCheck();
+          if (!this.destroyed) this.changes.markForCheck();
         }
       }
     })();

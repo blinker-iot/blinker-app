@@ -150,7 +150,7 @@
       }
 
       @if (submissionRecorded) { <button type="button" class="diagnostics-refresh" (click)="writeNewFeedback()">写新反馈</button> }
-      <button type="submit" class="primary-action" [disabled]="isSubmitting || submissionRecorded">
+      <button type="submit" class="primary-action" [disabled]="isSubmitting || submissionRecorded || (includeDiagnostics && diagnosticsLoading)">
         @if (isSubmitting) {
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <span>正在提交</span>

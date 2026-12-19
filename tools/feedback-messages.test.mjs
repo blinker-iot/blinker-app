@@ -39,7 +39,7 @@ test('feedback retains existing draft events and length limits, with semantic gr
 
 test('feedback success and retry retain the original state contract and primary pressed contrast',()=>{
  const html=read(feedback+'.html'),css=compile(feedback+'.scss');
- assert.match(html,/@if \(isDone\)/);
+  assert.match(html,/@if \(!isCurrentSession\(\)\) \{[\s\S]*?登录状态已变化[\s\S]*?} @else if \(isDone\)/);
  assert.match(html,/@if \(errorMessage\)/);
  assert.match(html,/role="alert"/);
  assert.match(html,/\(click\)="returnToProfile\(\)"/);

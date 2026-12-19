@@ -103,6 +103,87 @@ describe('FeedbackPage', () => {
     expect(feedbackService.newFeedback).not.toHaveBeenCalled();
   });
 
+  it('never queues a submit while a replacement preview is being collected', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValueOnce(collecting.promise);
+    feedbackService.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 1, diagnosticsStatus: 'CONFIRMED' });
+    const refresh = page.refreshDiagnostics();
+    fixture.detectChanges();
+    const submit = fixture.nativeElement.querySelector('button[type=submit]') as HTMLButtonElement;
+    const disabledWhileRefreshing = submit.disabled;
+    const oldPreview = fixture.nativeElement.querySelector('.diagnostics-preview');
+    const attemptedSubmit = page.submit(); // Form submit can bypass the disabled button.
+    collecting.resolve(diagnosticFixture('2.0'));
+    await Promise.all([refresh, attemptedSubmit]);
+    fixture.detectChanges();
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+    expect(disabledWhileRefreshing).toBe(true);
+    expect(oldPreview).toBeNull();
+    expect(submit.disabled).toBe(false);
+    const preview = fixture.nativeElement.querySelector('.diagnostics-preview').textContent;
+    expect(preview).toContain('"appVersion": "2.0"');
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+    expect(renderContractSnapshot(feedbackService.newFeedback.mock.calls[0][1].diagnosticsSnapshot)).toBe(preview);
+  });
+
+  it('drops the previous attachment from a saved draft before replacing an unavailable preview', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).not.toBeNull();
+    diagnosticsMock.collect.mockRejectedValueOnce(Error('metadata failed'));
+    await page.refreshDiagnostics();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!)).toMatchObject({
+      title: page.title, content: page.content, diagnosticsSnapshot: null,
+    });
+  });
+
+  it('cannot reuse or publish an opted-out collection after a rapid opt-in', async () => {
+    const first = deferred<ReturnType<typeof diagnosticFixture>>();
+    const second = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    page.includeDiagnostics = true;
+    const retired = page.refreshDiagnostics();
+    await Promise.resolve();
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    page.includeDiagnostics = true;
+    page.onDiagnosticsChange();
+    const latest = page.refreshDiagnostics();
+    first.resolve(diagnosticFixture('1.0'));
+    await retired;
+    expect(page.diagnosticsLoading).toBe(true);
+    expect(page.diagnosticsSnapshot).toBeNull();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+    second.resolve(diagnosticFixture('2.0'));
+    await latest;
+    expect(page.diagnosticsLoading).toBe(false);
+    expect(page.diagnosticsSnapshot?.appVersion).toBe('2.0');
+  });
+
+  it('lets the user send text immediately after opting out during capture', async () => {
+    const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValueOnce(collecting.promise);
+    feedbackService.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 1, diagnosticsStatus: 'NOT_INCLUDED' });
+    page.includeDiagnostics = true;
+    const retired = page.refreshDiagnostics();
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(false);
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledExactlyOnceWith(expect.anything(), { diagnosticsSnapshot: null });
+    collecting.resolve(diagnosticFixture());
+    await retired;
+    expect(page.diagnosticsPreview).toBe('');
+    expect(page.isDone).toBe(true);
+    expect(localStorage.getItem('blinker_feedback_draft')).toBeNull();
+  });
+
   it('keeps an unscoped legacy draft untouched when a logged-in user opens and leaves an empty form', async () => {
     fixture.destroy();
     session.sessionEpoch++;
