@@ -528,6 +528,7 @@ export class BleDirectClient {
     target: BleDirectTarget,
     options: BleDirectEnrollmentOptions,
     observer?: BleDirectEnrollmentObserver,
+    checkInstance?: (instance: Uint8Array) => Promise<void>,
   ): Promise<BleDirectEnrollmentResult> {
     if (target.profile.mode !== BleApplicationMode.Provisioning) {
       throw new Error('BLE_DIRECT_PROVISIONING_MODE_REQUIRED');
@@ -564,6 +565,9 @@ export class BleDirectClient {
         || hello.securityProfile !== 1) {
         throw new Error('BLE_DIRECT_SETUP_CONTEXT_MISMATCH');
       }
+      // Only the decoded hello has the instance. Never use a scan address or
+      // display name, and do not cancel a recoverable BLE grant on conflict.
+      if (checkInstance) await checkInstance(hello.deviceInstanceId.slice());
       if (options.replacePendingLogicalDeviceId && options.legacySource) {
         previousEnrollment = await this.prepareReplacement(
           options.replacePendingLogicalDeviceId, options.legacySource, hello.deviceInstanceId, hello.accessEpoch,
@@ -579,6 +583,8 @@ export class BleDirectClient {
       const secretDigest = await this.crypto.sha256(controllerSecret);
       const adminFingerprint = await this.crypto.adminFingerprint(controllerId, controllerSecret);
       const transcriptHash = noise.transcriptHash();
+      // Pending-grant cleanup may have awaited a server round trip.
+      if (checkInstance) await checkInstance(hello.deviceInstanceId.slice());
       const intent = await this.api.issue({
         ...(options.legacySource ? { legacySource: options.legacySource } : {}),
         requestId: intentId,

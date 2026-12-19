@@ -59,6 +59,29 @@ export class CapacitorWiFiProvAllocationStore implements WiFiProvAllocationStore
     return this.update(instance, async record => record);
   }
 
+  // While the phone holds a live BLE link, a stalled native read must not
+  // strand that link or lock the Wi-Fi journal. Only read-only calls may race
+  // this deadline. A late result cannot advance enrollment or perform a write.
+  async conflictsWithBleEnrollment(instance: Uint8Array, checkDevelopment: boolean): Promise<boolean> {
+    if (!Capacitor.isNativePlatform() || !(instance instanceof Uint8Array)
+      || instance.length !== 16 || !instance.some(Boolean)) throw Error('WIFIPROV_ALLOCATION_INSTANCE_INVALID');
+    const device = instance.slice();
+    return this.locked(async scope => {
+      const encoded = base64UrlEncode(device);
+      const key = deviceV2AccountStoragePrefix(PREFIX, scope) + encoded;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(Error('WIFIPROV_ALLOCATION_READ_TIMEOUT')), 4000);
+      });
+      try {
+        if (await Promise.race([this.read(key, scope, encoded, true), timeout])) return true;
+        if (!checkDevelopment || !this.sealedInstallationsAvailable) return false;
+        const sealed = await Promise.race([this.loadSealedInstallation(device, 'Development'), timeout]);
+        return !!sealed && sealed.phase !== 'wifi-confirmed';
+      } finally { clearTimeout(timer); }
+    });
+  }
+
   /** Called only after a real submitted WiFi operation has become UNKNOWN. */
   async saveUnknown(instance: Uint8Array, context: DeviceKeyContext, attemptedAt: number): Promise<WiFiProvUnknownRecovery> {
     const expected = allocationContext(context), checkpoint = createWiFiProvUnknownCheckpoint(attemptedAt);

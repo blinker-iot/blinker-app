@@ -6,6 +6,8 @@ import { TASK_BLE_CARRIER_PROFILE, TaskCarrierProfile, taskCarrierBinding } from
 export function admittedTypedBleTasksFactory() { const p=inject(TASK_BLE_CARRIER_PROFILE); return p.sealed===true && p.bindings.length>0; }
 export const ADMITTED_ADMIN_BLE_TYPED_TASKS = new InjectionToken<boolean>('admitted typed BLE task channel', {providedIn:'root',factory:admittedTypedBleTasksFactory});
 import { BleClient } from '@capacitor-community/bluetooth-le';
+import { Capacitor } from '@capacitor/core';
+import { CapacitorWiFiProvAllocationStore } from '../device-v2/provisioning/wifiprov-allocation-store';
 import { WiFiProv, type ProvisionOptions } from 'capacitor-wifiprov';
 import { BehaviorSubject, Observable, Subject, Subscription, distinctUntilChanged, filter, map, merge, switchMap } from 'rxjs';
 import { eligibleAdmin } from '../device-v2/ble-direct/network-maintenance';
@@ -71,6 +73,7 @@ import {
 } from '../protocol/device-v2';
 import { DeviceV2ManifestCache } from './device-v2-manifest-cache.service';
 import { DataService } from './data.service';
+import { getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { AppVisibilityService } from './app-visibility.service';
 import { BleDirectConnectionAdmission } from '../device-v2/ble-direct/transport';
 import { environment } from '../../../environments/environment';
@@ -829,7 +832,38 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     options: BleDirectEnrollmentOptions,
     observer?: BleDirectEnrollmentObserver,
   ): Promise<BleDirectEnrollmentResult> {
-    return this.enrollUsing(new CapacitorBleDirectRecordLink(), target, options, observer);
+    const check = !options.legacySource && Capacitor.isNativePlatform()
+      ? this.wifiEnrollmentGuard(this.accountContext()) : undefined;
+    return this.enrollUsing(new CapacitorBleDirectRecordLink(), target, options, observer, check);
+  }
+
+  // Ordinary local enrollment only. Gateway children, linked legacy imports,
+  // existing sessions and authenticated access registration have their own identity checks.
+  private wifiEnrollmentGuard(context: DeviceV2AccountContext) {
+    const region = getServiceRegion();
+    const current = () => {
+      this.assertAccount(context);
+      const auth = this.data.auth;
+      const binding = auth && getAuthSessionBinding(auth);
+      if (API.BASE_URL !== context.authority || getServiceRegion() !== region || !this.appActive
+        || (binding && (!binding.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)))) {
+        throw Error('BLE_DIRECT_WIFI_RECORD_UNAVAILABLE');
+      }
+      return context;
+    };
+    const store = new CapacitorWiFiProvAllocationStore(current);
+    return async (instance: Uint8Array) => {
+      let blocked: boolean;
+      try {
+        // A bare request may have reached CREATE. A bound record is retained
+        // even after success. Neither permits creating another identity here.
+        blocked = await store.conflictsWithBleEnrollment(instance, region === 'Development');
+        current();
+      } catch {
+        throw Error('BLE_DIRECT_WIFI_RECORD_UNAVAILABLE');
+      }
+      if (blocked) throw Error('BLE_DIRECT_WIFI_RECORD_EXISTS');
+    };
   }
 
   async enrollUsing(
@@ -837,12 +871,13 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
     target: BleDirectTarget,
     options: BleDirectEnrollmentOptions,
     observer?: BleDirectEnrollmentObserver,
+    checkInstance?: (instance: Uint8Array) => Promise<void>,
   ): Promise<BleDirectEnrollmentResult> {
     const context = this.accountContext();
     const trackedLink = this.trackLink(link);
     try {
       const result = await this.client(trackedLink, context).enroll(
-        target, options, observer,
+        target, options, observer, checkInstance,
       );
       this.trackSession(result.session, trackedLink);
       await this.assertAccountOrClose(context, result.session);

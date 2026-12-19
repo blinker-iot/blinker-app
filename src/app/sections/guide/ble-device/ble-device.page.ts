@@ -433,6 +433,8 @@ export class BleDeviceGuidePage implements OnDestroy {
       }
     }
     const code = error instanceof GatewayHttpError ? error.code : error instanceof Error ? error.message : '';
+    if (code === 'BLE_DIRECT_WIFI_RECORD_EXISTS') return '本机已有这台设备的 Wi-Fi 配网记录。请返回原设备，或继续之前的 Wi-Fi 配网。';
+    if (code === 'BLE_DIRECT_WIFI_RECORD_UNAVAILABLE') return '暂时无法核对本机 Wi-Fi 配网记录。请确认当前账号和服务区域后重试。';
     if (code === 'BLE_DIRECT_REPLACEMENT_CONTEXT_MISMATCH') return '请确认是同一台旧设备，并重新进入配网状态。旧注册记录已保留。';
     if (code === 'BLE_DIRECT_REPLACEMENT_ALREADY_REGISTERED') return '原注册已成功，请返回迁入页面打开设备。';
     if (code === 'BLE_DIRECT_ENROLLMENT_PENDING') return '设备上次注册尚未完成，请先恢复原注册。';

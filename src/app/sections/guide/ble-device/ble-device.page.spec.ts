@@ -130,6 +130,22 @@ describe('BleDeviceGuidePage', () => {
     expect(f.page.phase).toBe('idle'); expect(f.page.error).toBe('');
   });
 
+  it.each([
+    ['BLE_DIRECT_WIFI_RECORD_EXISTS', '本机已有这台设备的 Wi-Fi 配网记录。请返回原设备，或继续之前的 Wi-Fi 配网。'],
+    ['BLE_DIRECT_WIFI_RECORD_UNAVAILABLE', '暂时无法核对本机 Wi-Fi 配网记录。请确认当前账号和服务区域后重试。'],
+  ])('explains local Wi-Fi history without claiming server ownership for %s', async (code, copy) => {
+    const f = recoveryFixture();
+    f.ble.enroll.mockRejectedValue(Error(code));
+    f.page.phase = 'selecting';
+    await f.page.selectCandidate({} as any);
+    expect(f.page.phase).toBe('failed');
+    expect(f.page.error).toBe(copy);
+    expect(f.page.cloudIdentityConflict).toBe(false);
+    expect(f.page.logicalDeviceId).toBe('');
+    expect(f.ble.resume).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
   it('account replacement during finish cannot navigate to the previous account device', async () => {
     const f = recoveryFixture(); f.page.logicalDeviceId = 'ble_previous';
     f.users.getAllInfo.mockImplementation(async () => { f.data.sessionEpoch++; f.changes.next(); return true; });
