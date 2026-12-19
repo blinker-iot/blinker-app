@@ -62,6 +62,85 @@ describe('V2 task pages', () => {
     const confirmed = setup('new'); await confirmed.editor.ionViewWillEnter(); confirmed.notices.showToast.mockRejectedValueOnce(new Error('presentation'));
     await confirmed.editor.save(); expect(confirmed.nav.navigateBack).toHaveBeenCalledOnce(); expect(confirmed.timer.write).toHaveBeenCalledOnce();
   });
+  it.each(['new', 'task-7'])('drops a corrected form error before an offline write in %s', async route => {
+    const f = setup(route);
+    const timer = Object.assign(f.timer, { error: '' });
+    await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0;
+    await f.editor.save();
+    const invalid = taskErrorText(new Error('TASK_CONTRACT_INVALID'));
+    expect(f.editor.error).toBe(invalid);
+    f.editor.seconds = 3;
+    timer.canWrite = false;
+    await f.editor.save();
+    expect(f.editor.error).toBe(invalid);
+    expect(timer.write).not.toHaveBeenCalled();
+    timer.canWrite = true;
+    const offline = taskErrorText(new Error('TASK_DEVICE_OFFLINE'));
+    let errorDuringWrite: string | undefined;
+    timer.write.mockImplementationOnce(async () => {
+      errorDuringWrite = f.editor.error;
+      timer.ready = false;
+      timer.error = offline;
+      return false;
+    });
+    await f.editor.save();
+    expect(errorDuringWrite).toBe('');
+    expect(f.editor.error).toBe('');
+    expect(timer.error).toBe(offline);
+    expect(timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+  it('shows a new save rejection after correcting the form', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0; await f.editor.save();
+    f.editor.seconds = 3;
+    const changed = new Error('TASK_TABLE_CHANGED');
+    f.timer.write.mockRejectedValueOnce(changed);
+    await f.editor.save();
+    expect(f.editor.error).toBe(taskErrorText(changed));
+    expect(f.timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it('keeps a form error on delete cancellation but clears it before confirmed removal', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0; await f.editor.save();
+    f.dismissal.mockResolvedValueOnce({ role: 'cancel' });
+    await f.editor.deleteTask();
+    expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
+    expect(f.timer.write).not.toHaveBeenCalled();
+    f.timer.write.mockResolvedValueOnce(false);
+    await f.editor.deleteTask();
+    expect(f.editor.error).toBe('');
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith(
+      { operation: 'remove', expectedRevision: 2, taskId: 7 }, false);
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it.each(['cancelled', 'rejected'])('keeps a confirmed write distinct from a %s return to the list', async failure => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    if (failure === 'cancelled') f.nav.navigateBack.mockResolvedValueOnce(false);
+    else f.nav.navigateBack.mockRejectedValueOnce(new Error('navigation'));
+    await f.editor.save();
+    expect(f.editor.error).toContain('手动返回');
+    expect(f.editor.error).not.toContain('未能确认');
+    expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(f.timer.notice, 3000);
+    expect(f.timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+  it('does not let a late navigation failure replace the next editor error', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.nav.navigateBack.mockImplementationOnce(async () => {
+      f.editor.ionViewWillLeave();
+      await f.editor.ionViewWillEnter();
+      f.editor.seconds = 0;
+      await f.editor.save();
+      throw new Error('late navigation');
+    });
+    await f.editor.save();
+    expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
+    expect(f.timer.write).toHaveBeenCalledOnce();
+  });
   it('explains that countdown starts at device acceptance and persistence rather than the phone click', async () => {
     const f = setup(); await f.list.change(record, 'start');
     expect(f.alerts.create.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('设备接受并持久化开始请求后才起算') });

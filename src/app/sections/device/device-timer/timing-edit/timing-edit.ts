@@ -121,6 +121,7 @@ export class TimingEditPage implements OnDestroy {
     if (!this.canSave) return;
     try {
       const definition = this.definition();
+      this.error = '';
       const confirmed = await this.timer.write(this.taskId === undefined
         ? { operation: 'create', expectedRevision: this.revision, definition }
         : { operation: 'replace', expectedRevision: this.revision, taskId: this.taskId, definition }, false);
@@ -141,6 +142,7 @@ export class TimingEditPage implements OnDestroy {
       || this.taskNotFound || taskId !== this.record?.taskId) return;
     if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
+      this.error = '';
       if (await this.timer.write({ operation: 'remove', expectedRevision: revision, taskId }, false))
         await this.returnConfirmed();
     } catch (error) { this.error = taskErrorText(error); }
@@ -152,6 +154,12 @@ export class TimingEditPage implements OnDestroy {
       try { void this.notices?.showToast(this.timer.notice, 3000).catch(() => undefined); }
       catch { /* Presentation failure cannot turn a confirmed write into unknown. */ }
     }
-    await this.nav.navigateBack(this.defaultBackHref);
+    const generation = this.generation, view = this.timer.generation;
+    try {
+      if (await this.nav.navigateBack(this.defaultBackHref)) return;
+    } catch { /* The write is already confirmed, even if navigation fails. */ }
+    if (generation === this.generation && view === this.timer.generation && !this.error) {
+      this.error = '定时操作已确认，请手动返回任务列表核对。';
+    }
   }
 }
