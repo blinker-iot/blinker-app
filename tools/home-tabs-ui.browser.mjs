@@ -81,7 +81,9 @@ const title = text => `<ion-title><span class="fixture-title-copy">${text}<span 
 const action = label => `<ion-button class="header-action" aria-label="${label}"><i aria-hidden="true">${glyph}</i></ion-button>`;
 function header(kind, search) {
   const text = kind === 'profile' ? dictionary.PROFILE.TITLE : dictionary.NAVIGATION[kind.toUpperCase()];
-  const actions = kind === 'tools' ? '' : `<ion-buttons slot="end">${action(kind === 'community' ? '搜索本地示意内容' : '本地示意操作')}${kind === 'device' || kind === 'profile' ? action('另一项本地操作') : ''}</ion-buttons>`;
+  const communityActions = `<button type="button" class="header-action" aria-label="${search ? '关闭搜索' : '搜索'}">${glyph}</button>`
+    + (search ? '' : `<button type="button" class="hub-switch" aria-label="项目社区">${glyph}</button>`);
+  const actions = kind === 'tools' ? '' : `<ion-buttons slot="end">${kind === 'community' ? communityActions : action('本地示意操作') + action('另一项本地操作')}</ion-buttons>`;
   const categories = kind === 'community' ? `<div id="community-search-field">${search ? `<div class="search-field"><i aria-hidden="true">${glyph}</i><input type="search" aria-label="搜索本地示意内容" placeholder="搜索本地静态内容"/></div>` : ''}</div><div class="category-tabs" role="group" aria-label="内容分类">${['推荐', '灵感', '产品', '技巧', '很长的分类标签'].map((text, i) => `<button type="button" class="${i ? '' : 'active'}" aria-pressed="${!i}">${text}</button>`).join('')}</div>` : '';
   return `<ion-header class="${headerClasses[kind]}${search && kind === 'community' ? ' search-visible' : ''}"><ion-toolbar>${title(text)}${actions}</ion-toolbar>${categories}</ion-header>`;
 }
@@ -258,7 +260,7 @@ try {
         const menuTargets = [...root.querySelectorAll('app-menu-list')].flatMap(menu => [...menu.shadowRoot.querySelectorAll('button')].map(box));
         const info = { kind, title: { font: parseFloat(style.fontSize), weight: style.fontWeight, line: parseFloat(style.lineHeight), tracking: style.letterSpacing,
           x: box(root.querySelector('.fixture-title-copy')).x, baseline: box(root.querySelector('[data-baseline]')).y, rect: box(title) },
-          header: box(root.querySelector('ion-header')), toolbar: box(root.querySelector('ion-toolbar')), actions: [...root.querySelectorAll('ion-button.header-action')].map(box),
+          header: box(root.querySelector('ion-header')), toolbar: box(root.querySelector('ion-toolbar')), actions: [...root.querySelectorAll('ion-buttons .header-action, ion-buttons .hub-switch')].map(box),
           first: box(first), sections, text, stories, products,
           // auto-fit retains collapsed zero-width tracks in computed styles.
           columns: grid ? getComputedStyle(grid).gridTemplateColumns.split(/\s+/).filter(track => parseFloat(track) > .5).length : null,
@@ -296,8 +298,14 @@ try {
       check(tab.title.weight === '650', `${prefix}title weight ${tab.title.weight}`);
       check(approx(tab.title.line, tab.title.font * 1.2, .1), `${prefix}title line-height`);
       check(tab.title.tracking === '-1px', `${prefix}title letter spacing`);
-      check(approx(tab.title.x, reference.x) && approx(tab.title.baseline, reference.baseline), `${prefix}title left/baseline differs from device`);
-      check(tab.title.rect.y >= safeTop - .5, `${prefix}title under top safe area`);
+      const compactSearch = tab.kind === 'community' && scenario.search
+        && scenario.width > scenario.height && scenario.height <= 500;
+      if (compactSearch) {
+        check(tab.title.rect.w === 0 && tab.title.rect.h === 0, 'community: compact search must replace the title');
+      } else {
+        check(approx(tab.title.x, reference.x) && approx(tab.title.baseline, reference.baseline), `${prefix}title left/baseline differs from device`);
+        check(tab.title.rect.y >= safeTop - .5, `${prefix}title under top safe area`);
+      }
       check(tab.scrollWidth <= tab.scrollClient + 1, `${prefix}content horizontal overflow`);
       for (const target of [...tab.actions, ...tab.targets]) {
         check(target.w >= 47.9 && target.h >= 47.9, `${prefix}target below48 ${JSON.stringify(target)}`);
@@ -320,7 +328,15 @@ try {
         for (const product of tab.products) check(product.image.right <= product.copy.x + .5 && product.image.y < product.copy.bottom && product.image.bottom > product.copy.y, 'community: product thumbnail/copy horizontal arrangement lost');
         if (scenario.search) {
           check(tab.search && tab.search.h >= 47.9 && tab.search.bottom <= tab.categories.y + .5, 'community: expanded search overlaps categories');
-          check(tab.search?.y >= tab.toolbar.bottom - .5 && tab.searchInput?.y >= tab.search.y - .5
+          if (compactSearch) {
+            const close = tab.actions[0];
+            check(tab.actions.length === 1 && tab.search?.y >= safeTop && tab.search?.right <= close.x - 7.5
+              && close.y < tab.search.bottom && close.bottom > tab.search.y && close.bottom <= tab.categories.y + .5,
+              'community: compact search and close must share a safe row above categories');
+          } else {
+            check(tab.search?.y >= tab.toolbar.bottom - .5, 'community: expanded search overlaps toolbar');
+          }
+          check(tab.searchInput?.y >= tab.search.y - .5
             && tab.searchInput?.bottom <= tab.search.bottom + .5, 'community: expanded search obscured by toolbar');
         }
       }
