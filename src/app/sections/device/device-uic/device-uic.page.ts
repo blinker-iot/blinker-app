@@ -3,6 +3,7 @@ import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
+import { originalReadings } from '../../../device/imported-layout/original-binding';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
@@ -110,7 +111,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     const snapshot = this.snapshot;
     if (!snapshot?.manifestAccepted || snapshot.accessInvalidated || !this.canEdit) return [];
     const hidden = this.device?.config.hiddenEndpointKeys;
-    return snapshot.endpoints.filter(field => !hidden?.includes(field.key));
+    const visible = snapshot.endpoints.filter(field => !hidden?.includes(field.key));
+    return !this.telemetryValues.size || snapshot.fromCache ? visible :
+      originalReadings(visible, key => this.telemetryValues.get(key));
   }
   sourceTiles: InterfaceTile[] = [];
   tiles: InterfaceTile[] = [];
@@ -831,7 +834,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       this.telemetryDetach = lease.subscribe(snapshot => {
         if (epoch !== this.telemetryEpoch) return;
 
-        this.telemetryValues = new Map(Object.entries(snapshot.values));
+        this.telemetryValues = new Map(snapshot.active ? Object.entries(snapshot.values) : []);
 
         for (const [key, value] of this.telemetryValues) this.recordPreviewValue(key, value);
 

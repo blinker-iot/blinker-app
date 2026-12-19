@@ -100,6 +100,40 @@ describe('QA5 AI component generation original template ownership', () => {
   }
 
   const credits = API.BASE_URL + '/api/v1/credits/me';
+  it('shows live read-only samples in the old AI preview without changing controls, proposals or State', { timeout: 20000 }, async () => {
+    const t = await mount();
+    const samples = new Subject();
+    const port = TestBed.inject(DeviceUiPort);
+    const close = vi.fn(async () => undefined);
+    port.openTelemetry = vi.fn(async () => ({
+      subscribe: (next: any) => { const sub = samples.subscribe(next); return () => sub.unsubscribe(); }, close,
+    })) as any;
+    const temperature = { ...snapshot.endpoints[0], id: 2, key: 'temperature', writable: false,
+      value: 23.5, valueType: 'number' as const, telemetryMinimumIntervalMs: 1000 };
+    t.state.next({ ...snapshot, endpoints: [...snapshot.endpoints, temperature] });
+    const dom: HTMLElement = t.fixture.nativeElement;
+    dom.querySelectorAll<HTMLButtonElement>('.component-format button')[1].click();
+    t.fixture.detectChanges();
+    await vi.waitFor(() => expect(samples.observed).toBe(true));
+    const studio = t.page.originalStudio!;
+    const proposal = studio.entries;
+    const tile = () => dom.querySelector('[data-key="temperature"] widget-number')?.textContent;
+    expect(tile()).toContain('23.5');
+    samples.next({ active: true, values: { temperature: 0, power: true } });
+    t.fixture.detectChanges();
+    expect(tile()).not.toContain('23.5');
+    expect(tile()).toContain('0');
+    expect(studio.entries).toBe(proposal);
+    expect(studio.values.get('power')).toBe(false);
+    expect(temperature.value).toBe(23.5);
+    samples.next({ active: false, values: { temperature: 7 } });
+    t.fixture.detectChanges();
+    expect(tile()).toContain('23.5');
+    expect(port.openTelemetry).toHaveBeenCalledTimes(1);
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
   it('builds the original preview from visible V2 capabilities without an old panel or a V2 apply path', async () => {
     const t = await mount();
     const dom = t.fixture.nativeElement as HTMLElement;

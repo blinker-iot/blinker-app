@@ -45,7 +45,7 @@ import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
 import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
 import { readOriginalDocument } from '../imported-layout/imported-document';
-import { acceptsOriginalCommand, type ImportedCommand } from '../imported-layout/original-binding';
+import { acceptsOriginalCommand, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -238,6 +238,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.snapshot.manifestFingerprint]);
   }
   get originalGenerationActive(): boolean { return this.pageVisible && this.appActive; }
+  get originalEndpoints(): readonly DeviceUiEndpoint[] {
+    const fields = this.snapshot.endpoints;
+    if (!this.telemetryActive || !this.snapshot.manifestAccepted || this.snapshot.fromCache) return fields;
+    return originalReadings(fields, key => this.telemetryFields.get(key)?.value);
+  }
   get canOpenBlankOriginal(): boolean {
     // A previously saved local board must remain reachable before the manifest arrives.
     return this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord);

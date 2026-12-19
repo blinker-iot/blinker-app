@@ -96,7 +96,7 @@
     } @else if (showOriginal && legacyRecord) {
       <app-imported-layout [record]="legacyRecord" [devicePage]="true" [connected]="connectionReady && !legacyRecord.previewOnly"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
-        [endpoints]="legacyRecord.previewOnly ? [] : snapshot.endpoints"
+        [endpoints]="legacyRecord.previewOnly ? [] : originalEndpoints"
         [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
         [controlEnabled]="!legacyRecord.previewOnly && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"

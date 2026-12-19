@@ -1,4 +1,4 @@
-import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import type { DeviceUiEndpoint, DeviceUiValue } from '../../core/device-v2/device-ui.port';
 import { validateDeviceUiControlValue } from '../../core/device-v2/endpoint-control';
 import type { OriginalWidget } from './imported-document';
 
@@ -7,6 +7,18 @@ export interface ImportedCommand {
   widget: OriginalWidget;
   value: unknown;
   scope: string;
+}
+
+// Project an existing page-owned stream into the display only. Writable fields
+// must keep their exact State identity for the command guard in DeviceV2Page.
+export function originalReadings(
+  fields: readonly DeviceUiEndpoint[], sample: (key: string) => DeviceUiValue | undefined,
+): readonly DeviceUiEndpoint[] {
+  return fields.map(field => {
+    if (field.role !== 'property' || !field.readable || field.writable || !field.telemetryMinimumIntervalMs) return field;
+    const value = sample(field.key);
+    return value === undefined || Object.is(value, field.value) ? field : { ...field, value };
+  });
 }
 
 // A field is optional for rendering. Never use the position, label or a
