@@ -220,6 +220,29 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().classList.contains('status-offline')).toBe(true);
   });
 
+  it.each([false, true])('shows BLE connection progress over a retained nearby sighting (linked=%s)', linked => {
+    fixture.componentRef.setInput('device', { ...source(), cloudEnabled: false, data: { cloudReachable: false } });
+    if (linked) fixture.componentRef.setInput('linkedArtwork', { name: '旧卡', image: 'img/legacy-import/devices/plant1.png' });
+    state.next({ ...state.value, stateFresh: false });
+    for (const [bleState, label, hint] of [
+      ['connecting', '正在连接蓝牙', '蓝牙连接中'],
+      ['ready', '蓝牙已连接，数据待同步', '蓝牙待同步'],
+      ['nearby', '蓝牙在附近', '蓝牙在附近'],
+    ] as const) {
+      connectivity.next({ ...connectivity.value, activeTransport: 'ble', bleNearby: true, bleState });
+      fixture.detectChanges();
+      expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe(label);
+      expect(card().querySelector('.device-nearby')).toBeNull();
+      expect(card().querySelector(linked ? '.device-state' : '.device-data-hint span')?.textContent?.trim())
+        .toBe(linked ? label : hint);
+      expect(card().querySelector(linked ? '.linked-cache' : '.cache-label')?.textContent).toBe('缓存');
+      expect(fixture.componentInstance.canControl).toBe(false);
+    }
+    connectivity.next({ ...connectivity.value, bleAdapterEnabled: false });
+    fixture.detectChanges();
+    expect(card().querySelector(linked ? '.device-state' : '.device-data-hint span')?.textContent?.trim()).toBe('蓝牙不可用');
+  });
+
   it.each(['scanning', 'ready'] as const)('QA-2 keeps Cloud primary and shows BLE nearby separately while BLE is %s', bleState => {
     connectivity.next({ ...connectivity.value, bleNearby: true, bleState }); fixture.detectChanges();
     const primary = card().querySelector('.device-status')!;

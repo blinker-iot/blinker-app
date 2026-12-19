@@ -282,21 +282,24 @@ export class Deviceblock implements AfterViewInit {
       ? '蓝牙已连接'
       : '云端已同步';
 
-    if (this.status === 'reachable') {
-      if (!this.blePrimary) return '云端在线';
-      return this.connectivity.bleState === 'ready' ? '蓝牙已连接，数据待同步' : '蓝牙在附近';
-    }
-    if (this.blePrimary) {
-      if (this.connectivity.bleAdapterEnabled === false) return '蓝牙不可用';
-      if (this.connectivity.bleState === 'scanning') return '正在查找蓝牙';
-      if (['connecting', 'retrying'].includes(this.connectivity.bleState)) return '正在连接蓝牙';
-      return '蓝牙未发现';
-    }
+    if (this.blePrimary) return this.pendingBleText(false);
+    if (this.status === 'reachable') return '云端在线';
     if (this.status === 'offline') return '离线';
     if (this.connectivity.cloudSessionState === 'retrying') return '云端重连中';
     if (this.connectivity.cloudSessionState === 'connecting') return '云端连接中';
     if (this.connectivity.cloudSessionState === 'stopped') return '云端未连接';
     return '状态未知';
+  }
+
+  private pendingBleText(compact: boolean): string {
+    const { bleAdapterEnabled, bleState, bleNearby } = this.connectivity;
+    if (bleAdapterEnabled === false) return '蓝牙不可用';
+    if (bleState === 'ready') return compact ? '蓝牙待同步' : '蓝牙已连接，数据待同步';
+    // A recent advertisement remains valid while the direct session connects.
+    if (bleState === 'connecting' || bleState === 'retrying') return compact ? '蓝牙连接中' : '正在连接蓝牙';
+    if (bleNearby) return '蓝牙在附近';
+    if (bleState === 'scanning') return compact ? '查找蓝牙中' : '正在查找蓝牙';
+    return '蓝牙未发现';
   }
 
   get metrics() { return this.accessInvalidated ? [] : deviceCardMetrics(this.current, this.snapshot, this.bindings); }
@@ -332,6 +335,9 @@ export class Deviceblock implements AfterViewInit {
     // Empty cards already show status in the footer. Populated cards need a
     // visible cue even when the retained Manifest has no readings to display.
     const { activeTransport, cloudSessionState } = this.connectivity;
+    if (!this.editing && visible.length && activeTransport === 'ble') {
+      return { status: this.pendingBleText(true), cached };
+    }
     if (!this.editing && (visible.length || hasMore) && activeTransport === 'cloud'
       && (this.status === 'offline' || cloudSessionState === 'retrying'
         || cloudSessionState === 'connecting' || cloudSessionState === 'stopped')) {
