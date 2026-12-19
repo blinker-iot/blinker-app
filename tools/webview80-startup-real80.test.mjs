@@ -9,7 +9,8 @@ import { extname, join, relative, isAbsolute } from 'node:path';
 
 const phone = process.env.WEBVIEW80_QA_PHONE;
 if (phone && !['redmi', 'honor', 'oppo', 'redmi-8266', 'redmi-8266-lab195'].includes(phone)) throw new Error('Unknown QA phone');
-const root = fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
+const isolated = process.env.WEBVIEW80_QA_BROWSER;
+const root = isolated || fileURLToPath(new URL(phone ? '../dist/phone-qa/' + phone + '/browser/'
   : '../dist/webview80-candidate/browser/', import.meta.url));
 const require = createRequire(import.meta.url);
 const { WEBVIEW80_RUNTIME_CHECK, WEBVIEW80_DRIVER } = process.env;
@@ -24,6 +25,11 @@ test('real Chromium 80: the compiled app reaches the interactive login screen of
   timeout: 100000,
 }, async () => {
   assert.ok(existsSync(join(root, 'index.html')), 'Build the WebView 80 target first');
+  if (isolated) {
+    assert.ok(phone && isAbsolute(isolated), 'An isolated browser directory requires an explicit QA phone');
+    const { verifyPhoneDirectory } = await import('./verify-phone-qa.mjs');
+    console.log('Verified isolated phone bundle', verifyPhoneDirectory(phone, root));
+  }
   const runtime = require(WEBVIEW80_RUNTIME_CHECK).assertRuntime();
   const puppeteer = require(WEBVIEW80_DRIVER);
   const browser = await puppeteer.launch({executablePath:runtime.executable, headless:true,

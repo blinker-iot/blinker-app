@@ -112,8 +112,14 @@ export function verifyEsp8266Surface(chunks) {
 
 export function verifyPhone(phone, expectedCarrier) {
   assert.ok(Object.hasOwn(profiles, phone), 'Unknown QA phone');
-  if (phone === 'honor-timer') validateHonorTimerProfile(expectedCarrier);
   const root = fileURLToPath(new URL('../dist/phone-qa/' + phone + '/browser/', import.meta.url));
+  return verifyPhoneDirectory(phone, root, expectedCarrier);
+}
+
+// A disposable build can be checked without replacing the last phone release.
+export function verifyPhoneDirectory(phone, root, expectedCarrier) {
+  assert.ok(Object.hasOwn(profiles, phone), 'Unknown QA phone');
+  if (phone === 'honor-timer') validateHonorTimerProfile(expectedCarrier);
   const sha = bytes => createHash('sha256').update(bytes).digest('hex');
   const digest = createHash('sha256');
   const files = [];
