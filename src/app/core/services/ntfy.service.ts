@@ -352,17 +352,22 @@ export class NtfyService {
       && !this.sessionCleanupInFlight && !this.revokeInFlight && record.state === 'active'
       && !!record.scope && this.matchesScope(record) && record.ntfy === credentials;
     try {
-      const read = () => firstValueFrom(from(Ntfy.getStatus()).pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
+      // An open, message or tap can arrive before the bridge rejects a read.
+      // Keep that hint for one fresh check. A timeout still ends this opening
+      // because the original native read may not have completed.
+      const read = () => firstValueFrom(from(Ntfy.getStatus().catch(() => null))
+        .pipe(timeout(NOTIFICATION_IO_TIMEOUT_MS)));
       let snapshot = await read();
       if (!current()) return;
       this.noteInterruption(snapshot, credentials, epoch);
-      if (opening.recheck && snapshot?.running === true && snapshot.connected === false
-        && this.matchesDestination(snapshot, credentials)) {
+      const wasOffline = snapshot?.running === true && snapshot.connected === false
+        && this.matchesDestination(snapshot, credentials);
+      if (opening.recheck && (snapshot === null || wasOffline)) {
         snapshot = await read();
         if (!current()) return;
         this.noteInterruption(snapshot, credentials, epoch);
       }
-      if (!this.connectedTo(snapshot, credentials)) return;
+      if (!snapshot || !this.connectedTo(snapshot, credentials)) return;
       this.confirmStream(credentials, epoch, snapshot);
       const interrupted = this.interruptedStream;
       this.interruptedStream = null;

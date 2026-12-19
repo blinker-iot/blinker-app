@@ -412,6 +412,101 @@ describe('NtfyService backend installation', () => {
     },
   );
 
+  it.each(['open', 'message', 'tap'] as const)(
+    'rechecks one overlapping %s if Android rejects the original reconnect read', async hint => {
+      inherit();
+      vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      const recovered = vi.fn(), ids = vi.fn(), taps = vi.fn();
+      service.inboxRecovered$.subscribe(recovered);
+      service.messageIds$.subscribe(ids);
+      service.notificationActions$.subscribe(taps);
+      await service.init();
+      const incoming = message('event', { sequence_id: 'first-id' });
+      vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'));
+      statusListener?.(running);
+      if (hint === 'tap') vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: incoming });
+      for (let i = 0; i < 2; ++i) {
+        if (hint === 'message') messageListener?.(incoming);
+        else if (hint === 'tap') actionListener?.();
+        else statusListener?.(running);
+      }
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      expect(ids).not.toHaveBeenCalled(); expect(taps).not.toHaveBeenCalled();
+      await settle();
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+      expect(service.confirmationPending()).toBe(false);
+      expect(recovered).toHaveBeenCalledOnce();
+      expect(ids.mock.calls).toEqual(hint === 'message' ? [['first-id']] : []);
+      expect(taps.mock.calls).toEqual(hint === 'tap' ? [['first-id']] : []);
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
+      assertUntouched();
+    },
+  );
+
+  it.each(['logout', 'switch', 'foreign-message', 'no-hint'] as const)(
+    'does not recheck a rejected Android read without a still-current hint (%s)', async change => {
+      inherit();
+      vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      const delivery = vi.fn();
+      service.inboxRecovered$.subscribe(delivery);
+      service.messageIds$.subscribe(delivery);
+      await service.init();
+      vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'));
+      statusListener?.(running);
+      const incoming = message('event', { sequence_id: 'first-id' });
+      if (change === 'foreign-message') messageListener?.({ ...incoming, topic: 'other' });
+      if (change === 'switch' || change === 'logout') messageListener?.(incoming);
+      if (change === 'switch') {
+        dataService.sessionEpoch++;
+        dataService.auth = { accessToken: 'other-token', uuid: 'account-b' };
+      }
+      const logout = change === 'logout' ? service.revokeForLogout() : null;
+      await settle();
+      if (logout) {
+        httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'))
+          .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+        expect(await logout).toBe(true);
+      } else assertUntouched();
+      expect(delivery).not.toHaveBeenCalled();
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['logout', 'foreign', 'reject'] as const)(
+    'discards buffered delivery after a rejected reconnect read followed by %s, without a retry loop', async outcome => {
+      inherit();
+      vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
+      const delivery = vi.fn();
+      service.inboxRecovered$.subscribe(delivery);
+      service.messageIds$.subscribe(delivery);
+      service.notificationActions$.subscribe(delivery);
+      await service.init();
+      let finish!: (status: NtfyStatus) => void, fail!: (error: Error) => void;
+      vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('bridge busy'))
+        .mockImplementationOnce(() => new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+      const incoming = message('event', { sequence_id: 'first-id' });
+      statusListener?.(running); messageListener?.(incoming);
+      await settle();
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+      statusListener?.(running); actionListener?.(); messageListener?.(incoming);
+      const logout = outcome === 'logout' ? service.revokeForLogout() : null;
+      if (outcome === 'reject') fail(new Error('still busy'));
+      else finish(outcome === 'foreign' ? { ...running, topics: ['other'] } : running);
+      await settle();
+      if (logout) {
+        httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.DETAIL('server-installation'))
+          .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'revoked'), noStoreResponse(200, 'OK'));
+        expect(await logout).toBe(true);
+        statusListener?.(running); actionListener?.(); messageListener?.(incoming);
+        await settle();
+      } else assertUntouched();
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(3);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      expect(delivery).not.toHaveBeenCalled();
+    },
+  );
+
   it('lets a tap request a status read after an unseen reconnect, without trusting the event', async () => {
     inherit();
     vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);
