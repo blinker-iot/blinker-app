@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2/types';
 import { readOriginalDocument, type OriginalWidget } from './imported-document';
 import { entriesOf, restoreOriginalDraft, storeOriginalDraft } from './original-draft';
 import { originalStyles } from './original-editor-styles';
@@ -220,6 +221,65 @@ describe('layouter2 component settings', () => {
       expect(view.root.querySelector<HTMLInputElement>('[data-field=clr] input[type=color]')!.value).toBe(hex);
       expect(view.tiles()[3].display.clr.toLowerCase()).toBe(hex);
     });
+
+  const offset: DeviceUiEndpoint = { id: 1, key: 'offset', role: 'property', valueType: 'number',
+    manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Float64,
+    readable: true, writable: true, notifies: true, minimum: -50, maximum: 50, step: 0.25, value: -15 };
+  const rpm: DeviceUiEndpoint = { ...offset, id: 2, key: 'rpm', minimum: 200, maximum: 500, step: 5, value: 335 };
+
+  async function bind(view: ReturnType<typeof render>, key: string) {
+    await view.fixture.whenStable();
+    const select = view.root.querySelector<HTMLSelectElement>('select[aria-label="选择设备功能"]')!;
+    select.value = key;
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    view.fixture.detectChanges();
+    await view.fixture.whenStable();
+    view.fixture.detectChanges();
+  }
+
+  for (const type of ['ran', 'inp']) {
+    it(type + ' fills a fresh editor from the chosen capability and updates every style preview', async () => {
+      const view = render(type, { min: 0, max: 100, step: 1 }, [offset, rpm]);
+      view.fixture.componentRef.setInput('editing', false);
+      view.fixture.detectChanges();
+      if (type === 'inp') view.click('[data-field=inputMode] button:nth-child(2)');
+      await bind(view, 'offset');
+      expect(view.widget).toMatchObject({ key: 'offset', min: -50, max: 50, step: 0.25 });
+      for (const tile of view.tiles()) {
+        expect(tile.display).toMatchObject({ min: -50, max: 50, val: -15 });
+        expect(tile.step).toBe(0.25);
+      }
+      await bind(view, 'rpm');
+      expect(view.widget).toMatchObject({ key: 'rpm', min: 200, max: 500, step: 5 });
+      expect(view.root.querySelector<HTMLInputElement>('[name=min]')!.value).toBe('200');
+      expect(view.root.querySelector<HTMLInputElement>('[name=step]')!.value).toBe('5');
+      for (const tile of view.tiles()) expect(tile.display).toMatchObject({ min: 200, max: 500, val: 335 });
+    });
+
+    it(type + ' keeps narrower manual limits when selecting a compatible capability', async () => {
+      const view = render(type, { inputMode: 'number', min: 0, max: 100 }, [offset]);
+      view.fixture.componentRef.setInput('editing', false);
+      view.fixture.detectChanges();
+      await view.fixture.whenStable();
+      view.input('[name=min]', '-20');
+      view.input('[name=max]', '-10');
+      view.input('[name=step]', '0.5');
+      await bind(view, 'offset');
+      expect(view.widget).toMatchObject({ min: -20, max: -10, step: 0.5 });
+      expect(view.tiles()[0].display).toMatchObject({ min: -20, max: -10, val: -15 });
+      expect(view.tiles()[0].step).toBe(0.5);
+    });
+  }
+
+  it('uses device limits for untouched properties when only the step has been edited', async () => {
+    const view = render('ran', { min: 0, max: 100 }, [offset]);
+    view.fixture.componentRef.setInput('editing', false);
+    view.fixture.detectChanges();
+    await view.fixture.whenStable();
+    view.input('[name=step]', '0.5');
+    await bind(view, 'offset');
+    expect(view.widget).toMatchObject({ min: -50, max: 50, step: 0.5 });
+  });
 
   it('refreshes the allowed bindings as the button type changes and excludes ambiguous keys', () => {
     const lamp = { key: 'lamp', role: 'property', valueType: 'boolean', value: true, readable: true };

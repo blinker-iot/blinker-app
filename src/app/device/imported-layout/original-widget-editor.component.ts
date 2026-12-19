@@ -1,7 +1,7 @@
 import { NgTemplateOutlet } from '@angular/common';
 import {
   AfterViewChecked, AfterViewInit, ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener,
-  Input, OnChanges, OnDestroy, Output, ViewChild, inject,
+  Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
@@ -12,6 +12,7 @@ import { originalImages } from './original-background-picker.component';
 import { editorFields, isChoice, type EditorField } from './original-editor-fields';
 import { originalIcons } from './original-editor-icons';
 import { originalStyles } from './original-editor-styles';
+import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalTileComponent } from './original-tile';
 import { defaultColor, rgb, textSize, widgetValue } from './original-widget-values';
 
@@ -57,7 +58,12 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   pitch = 41;
   bound?: DeviceUiEndpoint;
 
-  ngOnChanges(): void { this.sync(); }
+  private readonly rangeEdits = new Set<string>();
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['widget']) this.rangeEdits.clear();
+    this.sync();
+  }
 
   ngAfterViewInit(): void {
     if (typeof ResizeObserver !== 'undefined') {
@@ -178,10 +184,34 @@ export class OriginalWidgetEditorComponent implements OnChanges, AfterViewInit, 
   update(key: string, value: string | number | boolean | null): void {
     this.widget[key] = value;
     if (key === 'cols' || key === 'rows') this.revealCurrent = true;
+    if (key === 'min' || key === 'max' || key === 'step') this.rangeEdits.add(key);
     if (key === 'inputMode' && value === 'number') {
-      this.widget['min'] ??= 0;
-      this.widget['max'] ??= 100;
-      this.widget['step'] ??= 1;
+      const { min, max, step } = originalRangeSettings(this.widget, originalField(this.widget, this.endpoints));
+      this.widget['min'] ??= min;
+      this.widget['max'] ??= max;
+      this.widget['step'] ??= step;
+    }
+    this.sync();
+  }
+
+  bind(key: string): void {
+    if (key === this.widget.key) return;
+    this.widget.key = key;
+    // Adopt limits only on an explicit choice, never while typing a key or
+    // receiving a measurement. Existing compatible custom ticks take priority.
+    if (hasNumericInput(this.widget)) {
+      const target = originalField(this.widget, this.endpoints);
+      const { live } = originalRangeSettings(this.widget, target);
+      if (live) {
+        const candidate = { ...this.widget };
+        if (!this.editing) {
+          for (const prop of ['min', 'max', 'step']) {
+            if (!this.rangeEdits.has(prop)) delete candidate[prop];
+          }
+        }
+        Object.assign(this.widget, originalRange(candidate, target)
+          ?? { min: live.minimum, max: live.maximum, step: live.step });
+      }
     }
     this.sync();
   }

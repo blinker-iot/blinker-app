@@ -15,12 +15,22 @@ function valueAt(start: number, index: number, step: number): number {
   return index === 0 || Number.isSafeInteger(value) ? value : Number(value.toPrecision(15));
 }
 
-/** Keep original limits and compatible step settings without modifying the imported document. */
-export function originalRange(w: OriginalWidget, endpoint?: DeviceUiEndpoint) {
+export function hasNumericInput(w: OriginalWidget): boolean {
+  return w.type === 'ran' || (w.type === 'inp' && w['inputMode'] === 'number');
+}
+
+/** The editor, preview and applied draft must agree about empty numeric fields. */
+export function originalRangeSettings(w: OriginalWidget, endpoint?: DeviceUiEndpoint) {
   const live = endpoint && deviceUiRange(endpoint);
   const min = numeric(w?.['min']) ?? live?.minimum ?? 0;
   const max = numeric(w?.['max']) ?? live?.maximum ?? 100;
   const step = numeric(w?.['step']) ?? live?.step ?? 1;
+  return { min, max, step, live };
+}
+
+/** Keep original limits and compatible step settings without modifying the imported document. */
+export function originalRange(w: OriginalWidget, endpoint?: DeviceUiEndpoint) {
+  const { min, max, step, live } = originalRangeSettings(w, endpoint);
   if (min >= max || !Number.isFinite(max - min) || step <= 0) return;
   if (!live) return { min, max, step };
 

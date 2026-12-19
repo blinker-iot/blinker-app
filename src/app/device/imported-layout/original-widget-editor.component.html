@@ -120,7 +120,7 @@
         </select>
       }
       @case ('binding') {
-        <select aria-label="选择设备功能" [ngModel]="widget.key" (ngModelChange)="update('key', $event)">
+        <select aria-label="选择设备功能" [ngModel]="widget.key" (ngModelChange)="bind($event)">
           @if (!bound) { <option [value]="widget.key">保留原键名</option> }
           @for (item of options; track item.key) { <option [value]="item.key">{{ item.key }}</option> }
         </select>

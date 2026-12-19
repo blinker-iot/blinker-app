@@ -12,6 +12,7 @@ import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDoc
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
+import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 
 type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
 
@@ -333,11 +334,6 @@ export class ImportedLayoutComponent implements OnChanges {
   apply(): void {
     if (!this.form || !this.editing) return;
     const w = this.form;
-    // A numeric input emits null when cleared. Persist the same defaults
-    // the preview shows so an older value cannot reappear on the next open.
-    for (const [key, fallback] of Object.entries({ size: 14, min: 0, max: 100, step: 1 })) {
-      if (w[key] === null) w[key] = fallback;
-    }
     if (![w.x, w.y, w.cols, w.rows].every(Number.isInteger)
         || w.x < 0 || w.y < 0 || w.cols < 1 || w.rows < 1 || w.x + w.cols > 8 || w.y + w.rows > 200) {
       this.status = '请将组件放在 8 列、200 行的画布内。'; return;
@@ -345,9 +341,19 @@ export class ImportedLayoutComponent implements OnChanges {
     const old = this.selected?.grid;
     if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows || old.layerIndex !== (w['layerIndex'] ?? 1))
         && !this.free(w, this.selected)) { this.status = '这里已有组件，请调整位置或大小。'; return; }
-    if ((w.type === 'ran' || w['inputMode'] === 'number')
-      && (!(Number(w['min'] ?? 0) < Number(w['max'] ?? 100)) || !(Number(w['step'] ?? 1) > 0))) {
-      this.status = '最大值应大于最小值，步长应大于零。'; return;
+    const numeric = hasNumericInput(w);
+    const field = numeric ? this.field(w) : undefined;
+    const { min, max, step } = originalRangeSettings(w, field);
+    if (numeric && !originalRange(w, field)) {
+      this.status = min < max && step > 0 && Number.isFinite(max - min)
+        ? '组件范围与设备量程不匹配，请调整最小值和最大值，至少保留两个可用刻度。'
+        : '最大值应大于最小值，步长应大于零。';
+      return;
+    }
+    // Angular emits null when a numeric field is cleared. Persist the value
+    // actually previewed, but do not overwrite a rejected draft or absent field.
+    for (const [key, fallback] of Object.entries({ size: 14, min, max, step })) {
+      if (w[key] === null) w[key] = fallback;
     }
     const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w } });
     this.cells = this.selected

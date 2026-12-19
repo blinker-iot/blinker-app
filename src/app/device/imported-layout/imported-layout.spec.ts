@@ -10,6 +10,7 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
 import { originalDraftKey } from './original-draft';
+import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
@@ -42,6 +43,50 @@ const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueTy
 
 describe('original Blinker document editing and safe endpoint binding', () => {
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+
+  for (const type of ['ran', 'inp']) {
+    const endpoint: DeviceUiEndpoint = { ...power, key: 'offset', valueType: 'number',
+      manifestType: DeviceV2ValueType.Float64, minimum: -50, maximum: 50, step: 0.25, value: -15 };
+
+    it.each([50, -10])(type + ' retains the preview range after clearing bounds and reopening (max %i)', maximum => {
+      const { page, create } = fixture();
+      const field = { ...endpoint, maximum };
+      page.endpoints = [field];
+      page.edit();
+      page.add(type);
+      Object.assign(page.form!, { inputMode: 'number', key: field.key, min: null, max: maximum, step: null });
+      const preview = originalRange(page.form!, field);
+      expect(preview).toEqual({ min: -50, max: maximum, step: 0.25 });
+      page.apply();
+      expect(page.form).toBeUndefined();
+      expect(page.cells.at(-1)!.widget).toMatchObject(preview!);
+      page.save();
+      const reopened = create();
+      const widget = reopened.cells.at(-1)!.widget;
+      expect(widget).toMatchObject({ key: field.key, ...preview });
+      expect(originalRange(widget, field)).toEqual(preview);
+    });
+
+    it(type + ' rejects an empty range intersection but permits valid custom limits and standalone edits', () => {
+      const { page } = fixture();
+      page.endpoints = [endpoint];
+      page.edit();
+      page.add(type);
+      Object.assign(page.form!, { inputMode: 'number', key: endpoint.key, min: 51, max: 100, step: null });
+      page.apply();
+      expect(page.status).toContain('设备量程');
+      expect(page.cells).toHaveLength(3);
+      expect(page.form!['step']).toBeNull();
+      Object.assign(page.form!, { min: -20, max: -12, step: 0.5 });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: -20, max: -12, step: 0.5 });
+      page.select(page.cells.at(-1)!);
+      page.hiddenKeys = [endpoint.key];
+      Object.assign(page.form!, { min: null, max: null, step: null });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: 0, max: 100, step: 1 });
+    });
+  }
 
   it('retains explicit defaults, background and layer after reopening an edited document', () => {
     const { page, create } = fixture();
