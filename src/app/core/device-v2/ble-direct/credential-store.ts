@@ -1,7 +1,7 @@
 import { LegacySource, legacySource } from '../../model/legacy-import.model';
 import { Capacitor } from '@capacitor/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
-import { Subject } from 'rxjs';
+import { merge, Subject } from 'rxjs';
 
 import { logicalDevicePeerId } from '../../protocol/device-v2';
 import { isLogicalDeviceReferenceId } from '../../protocol/device-v2/logical-device-reference';
@@ -35,7 +35,19 @@ export interface BleControllerCredentialChange extends DeviceV2AccountScope {
 // key, epoch or receipt is retained or replayed to a later subscriber.
 const credentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 export const bleControllerCredentialChanges = credentialChanges.asObservable();
+// A standalone key replacement has a single storage write. Hide its old card
+// link immediately, but leave live proximity observers alone until it succeeds.
+const pendingStandalonePresence = new Subject<Readonly<BleControllerCredentialChange>>();
+export const bleDirectoryCredentialChanges = merge(bleControllerCredentialChanges, pendingStandalonePresence);
+// A new inventory can replace the entire directory observer mid-write. Retain
+// only the account prefix while its serialized native write is outstanding.
+const presenceWrites = new Set<string>();
+export function directoryPresenceWritePending(scope: DeviceV2AccountScope): boolean {
+  return presenceWrites.has(scopedPrefix(scope));
+}
 function notifyPresence(scope: DeviceV2AccountScope, ids: string[], presence: 'changing' | 'committed') {
+  if (presence === 'changing') presenceWrites.add(scopedPrefix(scope));
+  else presenceWrites.delete(scopedPrefix(scope));
   for (const logicalDeviceId of ids) credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId, presence }));
 }
 const credentialRevisions = new Map<string, number>();
@@ -142,7 +154,12 @@ interface StoredCredential {
 const credentialWrites = new Map<string, Promise<unknown>>();
 async function mutateCredentialScope<T>(scope: DeviceV2AccountScope, work: () => Promise<T>): Promise<T> {
   const id = scopedPrefix(scope), previous = credentialWrites.get(id) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(work);
+  const next = previous.catch(() => undefined).then(work).catch(error => {
+    // A failed write has no committed notification. Do not refresh the old
+    // view, but allow a future explicit refresh after this write settles.
+    presenceWrites.delete(id);
+    throw error;
+  });
   credentialWrites.set(id, next);
   try { return await next; }
   finally { if (credentialWrites.get(id) === next) credentialWrites.delete(id); }
@@ -403,10 +420,12 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
             && sameBytes(prior.key, next.key)))) return;
           unchanged();
           const stored = this.storedForScope(scope, { ...credential, presenceKeys: replacement });
+          presenceWrites.add(scopedPrefix(scope));
           changed(scope, logicalDeviceId);
+          pendingStandalonePresence.next(Object.freeze({ ...scope, logicalDeviceId, presence: 'changing' as const }));
           await SecureStorage.setItem(storedKey, JSON.stringify(stored));
           this.assertScope(scope);
-        notifyPresence(scope, [logicalDeviceId], 'committed');
+          notifyPresence(scope, [logicalDeviceId], 'committed');
         } finally { clearBleControllerCredentialSecrets(credential); }
       });
     } finally {

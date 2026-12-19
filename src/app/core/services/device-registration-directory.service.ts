@@ -4,7 +4,7 @@ import { Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { registrationDirectoryEnabled } from '../../configs/android-lab';
 import { deviceV2AccountCacheScope } from '../device-v2/account-scope';
-import { bleControllerCredentialChanges } from '../device-v2/ble-direct/credential-store';
+import { bleDirectoryCredentialChanges, directoryPresenceWritePending } from '../device-v2/ble-direct/credential-store';
 import { isGatewayRoutedDevice } from '../device-v2/device-routing';
 import { HttpRegistrationBindingApi } from '../device-v2/registration-binding-api';
 import { RegistrationDeviceGroups, RegistrationDeviceScope } from '../device-v2/registration-device-groups';
@@ -26,6 +26,7 @@ interface DirectoryView {
   signal: AbortSignal;
   visible?: string[];
   awaitingRenewal: boolean;
+  awaitingPresence: boolean;
 }
 
 function ownedCard(id: string, d?: BlinkerDevice): boolean {
@@ -59,12 +60,12 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     }));
     this.subscriptions.add(data.authTokensRenewed.subscribe(() => {
       const view = this.view;
-      if (view?.awaitingRenewal && this.sameView(view)) void this.refresh(view.signal, view.visible);
+      if (view?.awaitingRenewal && !view.awaitingPresence && this.sameView(view)) void this.refresh(view.signal, view.visible);
     }));
     // A fresh inventory can reuse the same IDs, role and tenant after re-binding.
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => this.clear()));
     this.subscriptions.add(data.deviceLoadError.subscribe(error => { if (error) this.clear(); }));
-    this.subscriptions.add(bleControllerCredentialChanges.subscribe(change => {
+    this.subscriptions.add(bleDirectoryCredentialChanges.subscribe(change => {
       const scope = this.scope();
       if (!scope || scope.authority !== change.authority || scope.accountId !== change.accountId) return;
       const view = this.view;
@@ -73,8 +74,11 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       // both proofs, but preserve the visible list through this particular write.
       // Deletion, root invalidation and other credential changes stay retired.
       if (!change.presence || !view || !this.sameView(view)) return;
-      const request = this.view = { ...view, awaitingRenewal: !data.isAuthCommitted };
-      if (change.presence !== 'committed' || request.awaitingRenewal) return;
+      // Neither a successful token renewal nor a later room snapshot commits
+      // the nearby key. A failed key write leaves this view ungrouped.
+      const request = this.view = { ...view, awaitingRenewal: !data.isAuthCommitted,
+        awaitingPresence: change.presence === 'changing' };
+      if (request.awaitingPresence || request.awaitingRenewal) return;
       // One shared root can notify several cards in the same turn.
       queueMicrotask(() => {
         if (this.view === request && this.sameView(request)) void this.refresh(request.signal, request.visible);
@@ -134,7 +138,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     if (!view || !this.sameView(view)) return;
     const previous = new Set(view.visible ?? view.inventory.list);
     if (previous.size === visible.length && visible.every(id => previous.has(id))) return;
-    if (view.awaitingRenewal) {
+    if (view.awaitingRenewal || view.awaitingPresence) {
       view.visible = visible.slice();
       return;
     }
@@ -149,10 +153,11 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     // the later region snapshot can supply its counterpart.
     const request = this.view = {
       scope: expected, inventory, signal, visible: visible?.slice(), awaitingRenewal: !this.data.isAuthCommitted,
+      awaitingPresence: directoryPresenceWritePending(expected),
     };
     // Inventory updates and new room components can arrive during token storage.
     // Keep only the latest visible list until the committed renewal notification.
-    if (request.awaitingRenewal) return;
+    if (request.awaitingRenewal || request.awaitingPresence) return;
     const view = new Set(visible ?? inventory.list);
     const cards = inventory.list.flatMap(id => {
       if (!view.has(id)) return [];

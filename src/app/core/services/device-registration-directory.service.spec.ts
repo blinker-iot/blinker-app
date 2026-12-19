@@ -8,7 +8,7 @@ import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 import { API } from '../../configs/api.config';
-import { CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
+import { bleControllerCredentialChanges, CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
 import { BleDirectCrypto } from '../device-v2/ble-direct/crypto';
 import { base64UrlEncode } from '../device-v2/ble-direct/wire';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
@@ -128,6 +128,71 @@ describe('foreground Android lab registration directory', () => {
         expect(h.directory.alternate(cloud)).toBeUndefined();
       } finally { h.directory.ngOnDestroy(); }
     });
+
+  it.each([true, false])('keeps the old link retired if a nearby key write fails during renewal (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    const observer = vi.fn(), subscription = bleControllerCredentialChanges.subscribe(observer);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async () => {
+        expect(h.directory.alternate(cloud)).toBeUndefined();
+        expect(await h.data.replaceAuthData(h.data.auth!, {
+          accessToken: 'renewed', refreshToken: 'new-refresh', tokenType: 'Bearer',
+        })).toBe(true);
+        throw Error('nearby write failed');
+      });
+      await expect(h.rotate()).rejects.toThrow('nearby write failed');
+      if (!shared) expect(observer).not.toHaveBeenCalled();
+      expect(h.get).not.toHaveBeenCalled();
+      expect(h.directory.project(ids)).toEqual(ids);
+    } finally { subscription.unsubscribe(); h.directory.ngOnDestroy(); }
+  });
+
+  it.each([true, false])('uses only the final room after nearby keys are committed (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+        h.directory.reconcileVisible([cloud]);
+        h.directory.reconcileVisible(ids);
+        expect(h.get).not.toHaveBeenCalled();
+        stored.set(key, value);
+      });
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each([true, false])('defers even a replacement inventory during a nearby key write (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+        h.data.deviceDataLoader.next(true);
+        await h.refresh();
+        expect(h.get).not.toHaveBeenCalled();
+        expect(h.directory.project(ids)).toEqual(ids);
+        stored.set(key, value);
+      });
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it('allows an explicit new read after a nearby write has failed and fully settled', async () => {
+    const h = await presenceFixture(false);
+    try {
+      vi.mocked(SecureStorage.setItem).mockRejectedValueOnce(Error('storage refused'));
+      await expect(h.rotate()).rejects.toThrow('storage refused');
+      expect(h.get).not.toHaveBeenCalled();
+      await h.refresh();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+    } finally { h.directory.ngOnDestroy(); }
+  });
 
   it('keeps a retired root separate and does not refetch its old server pair', async () => {
     const h = await presenceFixture();
