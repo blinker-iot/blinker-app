@@ -127,7 +127,7 @@
       "STATE_error": "Update not completed",
       "ERROR_read": "Unable to read update status. Refresh and try again.",
       "ERROR_preference": "The preference could not be applied. Please try again.",
-      "ERROR_check": "The check did not complete. Try again later.",
+      "ERROR_check": "지금은 업데이트를 확인할 수 없습니다. 현재 버전을 계속 사용할 수 있습니다.",
       "ERROR_download": "Download did not complete. Refresh the status before retrying.",
       "ERROR_apply": "Update could not be enabled. Refresh to confirm the current version."
     },

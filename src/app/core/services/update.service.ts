@@ -176,7 +176,16 @@ export class UpdateService implements OnDestroy {
     // Queue through the native single-flight worker. An enqueue receipt is not a version result.
     if (!this.native.triggerUpdateCheck) throw new Error('NO_NATIVE_QUEUE');
     this.patch({ phase: 'checking', availableVersion: '', progress: null, error: null });
-    const reply = await this.observe(this.native.triggerUpdateCheck(), OPERATION_WAIT_MS, 'check');
+    let reply;
+    try {
+      reply = await this.observe(this.native.triggerUpdateCheck(), OPERATION_WAIT_MS, 'check');
+    } catch (error) {
+      // Worker events and the queue acknowledgement travel independently.
+      // A rejected acknowledgement cannot undo an observed worker result.
+      // A timeout still owns a pending native request until it actually settles.
+      if (!this.pendingNative && this.state.phase !== 'checking') return;
+      throw error;
+    }
     if (this.destroyed || this.state.phase !== 'checking') return;
     if (!(reply?.status === 'queued' && reply.queued === true)
       && !(reply?.status === 'already_running' && reply.queued === false)) throw new Error('CHECK_UNAVAILABLE');

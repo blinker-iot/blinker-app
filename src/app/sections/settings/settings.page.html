@@ -117,11 +117,15 @@
           </label>
           <p class="help">{{ 'SETTINGS.UPDATE.AUTO_HINT' | translate }}</p>
           }
+          @if (update.phase === 'error' && update.error === 'check' && update.currentVersion) {
+          <p role="status" aria-live="polite">{{ 'SETTINGS.UPDATE.ERROR_check' | translate }}</p>
+          } @else {
           <p role="status" aria-live="polite">{{ ('SETTINGS.UPDATE.STATE_' + update.phase) | translate }}
             @if (update.availableVersion) { <span>{{ update.availableVersion }}</span> }
             @if (update.phase === 'downloading' && update.progress !== null) { <span>{{ update.progress }}%</span> }
           </p>
           @if (update.error) { <p class="error" role="alert">{{ ('SETTINGS.UPDATE.ERROR_' + update.error) | translate }}</p> }
+          }
           @if (update.phase === 'waiting') { <p class="help">{{ 'SETTINGS.UPDATE.WAIT_HINT' | translate }}</p> }
           @if (update.nativeAutomatic === true && update.phase === 'ready') {
             <p class="help">{{ 'SETTINGS.UPDATE.NATIVE_READY' | translate }}</p>

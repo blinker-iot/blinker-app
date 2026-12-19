@@ -127,7 +127,7 @@
       "STATE_error": "Update not completed",
       "ERROR_read": "Unable to read update status. Refresh and try again.",
       "ERROR_preference": "The preference could not be applied. Please try again.",
-      "ERROR_check": "The check did not complete. Try again later.",
+      "ERROR_check": "Сейчас не удаётся проверить наличие обновлений. Вы можете продолжать пользоваться текущей версией.",
       "ERROR_download": "Download did not complete. Refresh the status before retrying.",
       "ERROR_apply": "Update could not be enabled. Refresh to confirm the current version."
     },

@@ -127,7 +127,7 @@
       "STATE_error": "更新未完成",
       "ERROR_read": "暂时无法读取更新状态，请刷新重试。",
       "ERROR_preference": "选项未能应用，请核对后重试。",
-      "ERROR_check": "检查未完成，请稍后重试。",
+      "ERROR_check": "暂时无法检查新版本，可继续使用当前版本。",
       "ERROR_download": "下载未完成，请刷新状态后重试。",
       "ERROR_apply": "更新未能启用，请刷新状态确认当前版本。"
     },

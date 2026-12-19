@@ -144,6 +144,35 @@ register('a native check that finishes before the queue reply cannot be overwrit
   t.mock.timers.tick(15000);await turn();
   assert.equal(h.service.state.phase,'current');assert.equal(h.service.state.error,null);h.service.ngOnDestroy();
 });
+for(const observed of ['current','downloading','download','apply']) {
+ register('a rejected enqueue cannot erase an earlier native worker outcome: '+observed,async()=>{
+  const h=harness({nativeAuto:true}),ack=deferred();
+  h.native.triggerUpdateCheck=()=>{h.calls.push(['trigger']);return ack.promise;};
+  await h.service.init();
+  const checking=h.service.checkUpdate(true);await turn();
+  if(observed==='current') h.events.get('updateCheckResult')({kind:'up_to_date',bundle:h.active});
+  if(observed==='downloading') h.events.get('download')({percent:42});
+  if(observed==='download') h.events.get('downloadFailed')({version:h.candidate.version});
+  if(observed==='apply') h.events.get('updateFailed')({bundle:h.active});
+  ack.reject(Error('bridge reply lost'));await checking;
+  const failure=['apply','download'].includes(observed);
+  assert.equal(h.service.state.phase,failure?'error':observed);
+  assert.equal(h.service.state.error,failure?observed:null);
+  assert.equal(h.service.state.nativeWorking,observed==='downloading');
+  if(observed==='downloading') assert.equal(h.service.state.progress,42);
+  assert.deepEqual(h.calls,[['trigger']]);
+  h.service.ngOnDestroy();
+ });
+}
+register('a rejected native enqueue without an outcome still leaves an explicit retry',async()=>{
+ const h=harness({nativeAuto:true});
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);throw Error('bridge unavailable');};
+ await h.service.init();await h.service.checkUpdate(true);
+ assert.equal(h.service.state.phase,'error');assert.equal(h.service.state.error,'check');
+ assert.equal(h.service.state.nativeWorking,false);assert.deepEqual(h.calls,[['trigger']]);
+ await h.service.checkUpdate(true);assert.deepEqual(h.calls,[['trigger'],['trigger']]);
+ h.service.ngOnDestroy();
+});
 async function slowNativeQueue(t, beforeTimeout) {
   t.mock.timers.enable({apis:['setTimeout']});
   const h=harness({nativeAuto:true}),gate=deferred();
