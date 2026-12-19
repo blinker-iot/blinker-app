@@ -54,6 +54,39 @@ async function render(discovery = true, active?: BehaviorSubject<boolean>) {
 describe('nearby SoftAP discovery on the production provisioning template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); vi.clearAllMocks(); });
 
+  it('keeps the hotspot choice and draft on a second tap and clears them on a real switch', async () => {
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce({
+      hotspots: [{ ssid: 'BLINKER_111111111111', rssi: -40 }],
+    });
+    const { fixture, element, page } = await render();
+    element.querySelector<HTMLButtonElement>('#discover-softap')!.click();
+    await fixture.whenStable();
+    element.querySelector<HTMLButtonElement>('.scan-options .network-row')!.click();
+    await fixture.whenStable();
+    for (const [id, value] of [['softap-password', 'test-password'], ['provisioning-pop', 'fixture-only']]) {
+      const input = element.querySelector<HTMLInputElement>('#' + id)!;
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await fixture.whenStable();
+    }
+    expect(page.provisioningPoP).toBe('fixture-only');
+    expect(page.softApPassword).toBe('test-password');
+    element.querySelector<HTMLButtonElement>('.transport-switch button[aria-pressed="true"]')!.click();
+    await fixture.whenStable();
+    expect(element.querySelector('.scan-options .network-row')?.getAttribute('aria-pressed')).toBe('true');
+    expect(page.provisioningPoP).toBe('fixture-only');
+    expect(page.softApPassword).toBe('test-password');
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    element.querySelector<HTMLButtonElement>('.transport-switch button[aria-pressed="false"]')!.click();
+    await fixture.whenStable();
+    expect(page.transport).toBe('ble');
+    expect(page.nearbySoftAp).toEqual([]);
+    expect(page.provisioningPoP).toBe('');
+    expect(page.softApPassword).toBe('');
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
+  });
+
   it('keeps manual entry available on the old native plugin and never calls the new bridge', async () => {
     const { element, page } = await render(false);
     expect(element.querySelector('#discover-softap')).toBeNull();

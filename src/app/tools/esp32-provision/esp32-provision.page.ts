@@ -770,11 +770,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   setTransport(transport: WiFiProvTransport): void {
+    if (transport === this.transport) return;
     if ((this.originalAdmin || this.usesRekeyPilot) && transport !== 'ble') return;
     const localOnly = !this.canOperate;
     if ((localOnly && !(transport === 'softap' && this.canBeginWifiReconfigure))
       || this.isScanning || this.operationBusy || this.sessionReady) return;
-    if (transport !== this.transport) this.retireSoftApDraft(false);
+    this.retireSoftApDraft(false);
     this.transport = transport;
     this.clearNearbySoftAp();
     this.clearProvisioningPoP();
@@ -3166,10 +3167,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             // A retry can still hold the previous, unconnected selection. No
             // connection event belongs to the new device until select resolves.
             if (this.phase === 'selecting' && this.transport === 'ble') return;
-            // clearState can broadcast the preceding session's disconnect.
-            // A new permission request or scan has no connection to lose.
-            if (event.state === 'disconnected' && (!this.selectedDevice || this.isScanning || this.phase === 'permissions')) return;
+            // No connection attempt belongs to a permission prompt or discovery.
+            // Late failures and disconnects must not unlock the transport switch.
+            if ((event.state === 'disconnected' || event.state === 'failed')
+              && (this.isScanning || this.phase === 'permissions')) return;
             const selected = this.selectedDevice;
+            if (event.state === 'disconnected' && !selected) return;
             if (selected?.transport === 'ble' && (event.device?.transport === 'softap' ||
                 (selected.id && event.device?.id && selected.id !== event.device.id))) return;
             if (this.phase === 'connecting' && selected?.transport === 'ble') {
@@ -3179,6 +3182,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               if (event.state === 'disconnected' || event.state === 'failed') this.interruptedBleConnect = true;
               return;
             }
+            // Android may broadcast a generic failure after rejecting connect
+            // with the specific reason. The unconnected selection can outlive that call.
+            if (event.state === 'failed' && selected?.transport === 'ble' && !selected.connected) return;
             if (event.state === 'disconnected' && selected?.transport === 'ble' && selected.connected) {
               // Retire in-flight GetInfo and scans before another transport can
               // own the bridge. A disconnect after dispatch is normal on reboot:
@@ -3253,7 +3259,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.isScanCancellation(event.message, event.code)) return;
           if (event.operation === 'startBleScan') {
             update(() => {
-              if (this.isScanning || this.scanFeedback.active) this.scanFailed(event, 'BLE 扫描失败');
+                // Timing starts before permissions. Only native scanning or its
+                // pending stop can own an error from the scanner.
+                if (this.isScanning || (this.discoveryStopping && this.scanFeedback.active)) this.scanFailed(event, 'BLE 扫描失败');
             });
             return;
           }

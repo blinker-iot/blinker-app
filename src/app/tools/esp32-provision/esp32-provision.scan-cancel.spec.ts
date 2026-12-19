@@ -41,6 +41,59 @@ function cancel() {
 }
 
 describe('normal discovery cancellation', () => {
+  it.each(['completed', 'stopped'])('keeps the BLE choice when the active tab is tapped after a %s scan', async outcome => {
+    const { page } = await fixture();
+    const candidate = { id: 'chosen', name: 'BLINKER_fixture', transport: 'ble' };
+    await page.startBleScan();
+    events.get('bleScanResult')!(candidate);
+    if (outcome === 'completed') events.get('bleScanState')!({ state: 'completed' });
+    else {
+      plugin.stopBleScan.mockImplementationOnce(async () => cancel());
+      expect(await page.stopBleScan()).toBe(true);
+    }
+    const status = page.statusMessage;
+    expect(status).toContain('已发现 1 台设备');
+    page.provisioningPoP = 'fixture-only';
+    page.setTransport('ble');
+    expect(page.devices).toEqual([candidate]);
+    expect(page.provisioningPoP).toBe('fixture-only');
+    expect(page.statusMessage).toBe(status);
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    expect(plugin.stopBleScan).toHaveBeenCalledTimes(outcome === 'completed' ? 0 : 1);
+
+    page.setTransport('softap');
+    const hotspotStatus = page.statusMessage;
+    events.get('bleScanResult')!(candidate);
+    cancel();
+    expect(page.transport).toBe('softap');
+    expect(page.devices).toEqual([]);
+    expect(page.provisioningPoP).toBe('');
+    expect(page.statusMessage).toBe(hotspotStatus);
+  });
+  it('keeps the scan failure visible when tapping the active BLE tab', async () => {
+    const { page } = await fixture();
+    await page.startBleScan();
+    events.get('bleScanState')!({ state: 'failed', message: 'Bluetooth disabled' });
+    page.setTransport('ble');
+    expect(page.phase).toBe('error');
+    expect(page.statusMessage).toContain('请打开手机蓝牙');
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+  });
+  it('ignores an old scan error before a new permission request has started native scanning', async () => {
+    const { page, errors } = await fixture();
+    await page.startBleScan();
+    expect(await page.stopBleScan()).toBe(true);
+    const pending = page.startBleScan();
+    expect(page.phase).toBe('permissions');
+    events.get('error')!({ operation: 'startBleScan', message: 'Bluetooth disabled' });
+    events.get('bleScanState')!({ state: 'failed', message: 'Bluetooth disabled' });
+    page.setTransport('softap');
+    await pending;
+    expect(errors).not.toHaveBeenCalled();
+    expect(page.transport).toBe('ble');
+    expect(page.isScanning).toBe(true);
+    expect(plugin.startBleScan).toHaveBeenCalledTimes(2);
+  });
   it('still fences an explicit close failure even if the rejected start message says cancelled', async () => {
     const { page, errors } = await fixture();
     plugin.startBleScan.mockRejectedValueOnce(Object.assign(Error('BLE_SCAN_CANCELLED'), { code: 'BLE_SCAN_CLOSE_FAILED' }));

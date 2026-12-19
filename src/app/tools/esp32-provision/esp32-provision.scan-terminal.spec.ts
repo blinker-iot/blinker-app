@@ -131,7 +131,12 @@ describe('normal provisioning scan terminal boundaries', () => {
     vi.mocked(WiFiProv.connect).mockRejectedValueOnce(Object.assign(Error('connect failed'), { code }));
     await f.page.selectBleDevice(device);
     // The Android bridge can follow the rejection with a generic status event.
+    const reason = f.page.statusMessage;
     f.callbacks.get('connectionState')!({ state: 'failed' });
+    if (code === 'WIFIPROV_PERMISSION_REQUIRED') {
+      expect(reason).toContain('权限');
+      expect(f.page.statusMessage).toBe(reason);
+    }
     expect(f.page.nativeRestartRequired).toBe(quarantined);
     expect(f.page.canOperate).toBe(!quarantined);
     if (quarantined) {
@@ -143,6 +148,33 @@ describe('normal provisioning scan terminal boundaries', () => {
     expect(WiFiProv.connect).toHaveBeenCalledOnce();
     expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
     expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['permissions', 'scanning', 'softap'] as const)('ignores a late failed BLE connection during %s', async stage => {
+    const f = setup();
+    await f.page['bindPluginEvents']();
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_PERMISSION_REQUIRED' });
+    await f.page.selectBleDevice(device);
+    expect(f.page.phase).toBe('error');
+    const permission = deferred<Awaited<ReturnType<typeof WiFiProv.requestPermissions>>>();
+    let pending: Promise<void> | undefined;
+    if (stage === 'softap') f.page.setTransport('softap');
+    else if (stage === 'scanning') await f.page.startBleScan();
+    else {
+      vi.mocked(WiFiProv.requestPermissions).mockReturnValueOnce(permission.promise);
+      pending = f.page.startBleScan();
+      await turn();
+    }
+    expect(f.page.phase).toBe(stage === 'softap' ? 'idle' : stage);
+    const status = f.page.statusMessage;
+    f.callbacks.get('connectionState')!({ state: 'failed', device: { ...device, connected: false } });
+    if (stage === 'permissions') f.page.setTransport('softap');
+    const observed = [f.page.phase, f.page.statusMessage, f.page.transport];
+    permission.resolve({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+    await pending;
+    expect(observed).toEqual([stage === 'softap' ? 'idle' : stage, status, stage === 'softap' ? 'softap' : 'ble']);
+    expect(WiFiProv.startBleScan).toHaveBeenCalledTimes(stage === 'softap' ? 0 : 1);
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
   });
 
   it.each(['disconnected', 'failed'] as const)('keeps a pending BLE connect exclusive after %s and retires its late success', async state => {
