@@ -27,12 +27,17 @@ export type BleControllerCredentialSource = 'enrollment' | 'wifiprov' | 'access-
 export interface BleControllerCredentialChange extends DeviceV2AccountScope {
   logicalDeviceId: string;
   reason?: 'root_invalidated' | 'registration_deleted';
+  /** Only a successful nearby-key write can prompt a fresh directory read. */
+  presence?: 'changing' | 'committed';
 }
 
 // In-memory invalidation only, shared by all store instances. No credential,
 // key, epoch or receipt is retained or replayed to a later subscriber.
 const credentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 export const bleControllerCredentialChanges = credentialChanges.asObservable();
+function notifyPresence(scope: DeviceV2AccountScope, ids: string[], presence: 'changing' | 'committed') {
+  for (const logicalDeviceId of ids) credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId, presence }));
+}
 const credentialRevisions = new Map<string, number>();
 const taskCredentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 function changed(scope: DeviceV2AccountScope, logicalDeviceId: string, reason?: BleControllerCredentialChange['reason']) {
@@ -401,7 +406,7 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
           changed(scope, logicalDeviceId);
           await SecureStorage.setItem(storedKey, JSON.stringify(stored));
           this.assertScope(scope);
-          credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId }));
+        notifyPresence(scope, [logicalDeviceId], 'committed');
         } finally { clearBleControllerCredentialSecrets(credential); }
       });
     } finally {
@@ -581,10 +586,11 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
       this.assertScope(scope);
       const encoded = await SecureStorage.getItem(key(scope, binding.logicalDeviceId)); this.assertScope(scope);
       if (encoded === null || !this.references(scope).isReference(encoded)) throw Error('ACCESS_REGISTRATION_PRESENCE_CONTEXT_REQUIRED');
-      const notify = (ids: string[]) => { this.assertScope(scope); for (const logicalDeviceId of ids)
-        credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId })); };
-      const ids = await this.references(scope).applyPresence(binding.logicalDeviceId, encoded, binding, notify);
-      notify(ids); return ids;
+      const ids = await this.references(scope).applyPresence(binding.logicalDeviceId, encoded, binding, changing => {
+        this.assertScope(scope); notifyPresence(scope, changing, 'changing');
+      });
+      this.assertScope(scope); notifyPresence(scope, ids, 'committed');
+      return ids;
     });
   }
 
@@ -610,9 +616,10 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
           const stored = copied.map(value => ({ ...value, key: base64UrlEncode(value.key) }));
           if (pending) await references.savePresenceCandidate(id, encoded, stored[0]);
           else {
-            const notify = (ids: string[]) => { this.assertScope(scope); for (const logicalDeviceId of ids)
-              credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId })); };
-            const ids = await references.replacePresence(id, encoded, stored, notify); notify(ids);
+            const ids = await references.replacePresence(id, encoded, stored, changing => {
+              this.assertScope(scope); notifyPresence(scope, changing, 'changing');
+            });
+            this.assertScope(scope); notifyPresence(scope, ids, 'committed');
           }
         } finally { clearBleControllerCredentialSecrets(credential); }
       });

@@ -7,6 +7,19 @@ import { environment } from '../../../environments/environment';
 import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
+import { API } from '../../configs/api.config';
+import { CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
+import { BleDirectCrypto } from '../device-v2/ble-direct/crypto';
+import { base64UrlEncode } from '../device-v2/ble-direct/wire';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+
+const stored = vi.hoisted(() => new Map<string, string>());
+vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
+  getItem: vi.fn(async (key: string) => stored.get(key) ?? null),
+  setItem: vi.fn(async (key: string, value: string) => { stored.set(key, value); }),
+  removeItem: vi.fn(async (key: string) => { stored.delete(key); }),
+  keys: vi.fn(async () => [...stored.keys()]),
+} }));
 
 const labBuild = {
   production: true, labOtaEnabled: true, labRegistrationDirectory: true,
@@ -37,12 +50,92 @@ function fixture() {
   return { get, data, active, directory, refresh: () => directory.refresh(new AbortController().signal) };
 }
 
+// Use the production credential-store notifications, including both references to
+// one root. Only the native secure-storage adapter and HTTP transport are fakes.
+async function presenceFixture(shared = true) {
+  const h = fixture();
+  const bytes = (n: number, b: number) => new Uint8Array(n).fill(b);
+  const store = new CapacitorBleControllerCredentialStore(() => ({ authority: API.BASE_URL, accountId: 'owner' }));
+  await store.save({ source: 'wifiprov', state: 'active', logicalDeviceId: cloud,
+    deviceInstanceId: bytes(16, 1), accessEpoch: 1, controllerId: bytes(16, 2), controllerSecret: bytes(32, 3),
+    credentialVersion: 1, permissions: 15, cloudContext: { credentialVersion: 1, locator: base64UrlEncode(bytes(16, 4)) },
+    intentId: new Uint8Array(), commitId: new Uint8Array(), receipt: new Uint8Array() });
+  const key = { state: 'current' as const, accessEpoch: 1, version: 2, key: bytes(16, 10) };
+  const rootBindingId = base64UrlEncode(bytes(16, 6));
+  const pair = { rootBindingId, materialOwnerLogicalDeviceId: cloud, sourceLogicalDeviceId: cloud,
+    targetLogicalDeviceId: ble, sourceProduct: 'cloud', targetProduct: 'ble_direct' };
+  h.get.mockImplementation(url => of(response(url.includes(cloud) ? cloud : ble, pair)));
+  if (shared) {
+    const expectedRoot = { deviceInstanceId: base64UrlEncode(bytes(16, 1)), accessEpoch: 1,
+      controllerId: base64UrlEncode(bytes(16, 2)), credentialVersion: 1 as const,
+      adminFingerprint: base64UrlEncode(await new BleDirectCrypto().adminFingerprint(bytes(16, 2), bytes(32, 3))),
+      cloudCredentialVersion: 1 };
+    const intentId = base64UrlEncode(bytes(16, 7));
+    await store.prepareAccessRegistrationReference({ sourceLogicalDeviceId: cloud, targetLogicalDeviceId: ble,
+      rootBindingId, bindingRevision: 1, intentId, commitId: bytes(16, 8), expectedRoot });
+    await store.confirmAccessRegistrationReference(ble, intentId);
+    for (const id of ids) await store.applyRegistrationPresence({ contract: 'access-registration-presence-v1',
+      logicalDeviceId: id, rootBindingId, bindingRevision: 1, expectedRoot, materialOwnerLogicalDeviceId: cloud,
+      canWritePresence: id === cloud, keys: [] });
+  }
+  await h.refresh();
+  const old = h.directory.alternate(cloud);
+  expect(old?.ble).toBe(ble);
+  h.get.mockClear();
+  return { ...h, old, store, rootBindingId, rotate: () => shared
+    ? store.replaceRegistrationPresenceKeys(cloud, [key]) : store.replacePresenceKeys(cloud, [key]) };
+}
+
 describe('foreground Android lab registration directory', () => {
   beforeEach(() => {
+    stored.clear();
     Object.assign(environment, labBuild);
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     vi.stubGlobal('localStorage', { getItem: () => null });
+  });
+  it.each([true, false])('checks a visible pair once after nearby key rotation (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+      await h.rotate();
+      expect(h.get).toHaveBeenCalledTimes(2);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each(['background', 'account', 'failed', 'disagree'] as const)(
+    'never brings back the previous pair across a presence change (%s)', async condition => {
+      const h = await presenceFixture();
+      try {
+        vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+          expect(h.directory.project(ids)).toEqual(ids);
+          expect(h.get).not.toHaveBeenCalled();
+          if (condition === 'failed') throw Error('write failed');
+          if (condition === 'background') h.active.next(false);
+          if (condition === 'account') { (h.data as any)._sessionEpoch++; h.data.authDataChanged.next(); }
+          if (condition === 'disagree') h.get.mockReturnValueOnce(of(response(ble, { bindingRevision: 2 })));
+          stored.set(key, value);
+        });
+        if (condition === 'failed') await expect(h.rotate()).rejects.toThrow();
+        else await h.rotate();
+        await Promise.resolve();
+        expect(h.get).toHaveBeenCalledTimes(condition === 'disagree' ? 2 : 0);
+        expect(h.directory.project(ids)).toEqual(ids);
+        expect(h.directory.alternate(cloud)).toBeUndefined();
+      } finally { h.directory.ngOnDestroy(); }
+    });
+
+  it('keeps a retired root separate and does not refetch its old server pair', async () => {
+    const h = await presenceFixture();
+    try {
+      await h.store.invalidateRootReferences(h.rootBindingId);
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.get).not.toHaveBeenCalled();
+    } finally { h.directory.ngOnDestroy(); }
   });
   afterEach(() => {
     for (const [key, descriptor] of original) {

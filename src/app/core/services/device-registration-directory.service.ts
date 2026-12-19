@@ -66,7 +66,19 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     this.subscriptions.add(data.deviceLoadError.subscribe(error => { if (error) this.clear(); }));
     this.subscriptions.add(bleControllerCredentialChanges.subscribe(change => {
       const scope = this.scope();
-      if (scope?.authority === change.authority && scope.accountId === change.accountId) this.clear();
+      if (!scope || scope.authority !== change.authority || scope.accountId !== change.accountId) return;
+      const view = this.view;
+      this.clear();
+      // Nearby keys rotate in the background without an inventory reload. Retire
+      // both proofs, but preserve the visible list through this particular write.
+      // Deletion, root invalidation and other credential changes stay retired.
+      if (!change.presence || !view || !this.sameView(view)) return;
+      const request = this.view = { ...view, awaitingRenewal: !data.isAuthCommitted };
+      if (change.presence !== 'committed' || request.awaitingRenewal) return;
+      // One shared root can notify several cards in the same turn.
+      queueMicrotask(() => {
+        if (this.view === request && this.sameView(request)) void this.refresh(request.signal, request.visible);
+      });
     }));
   }
 
