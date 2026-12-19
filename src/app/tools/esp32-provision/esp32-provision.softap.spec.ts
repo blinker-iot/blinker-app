@@ -2,6 +2,7 @@ import '@angular/compiler';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { Capacitor } from '@capacitor/core';
+import { environment } from '../../../environments/environment';
 import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-wifiprov';
 import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { Esp32ProvisionPage } from './esp32-provision.page';
@@ -241,7 +242,10 @@ describe('AR-3a SoftAP Cloud boundary in the existing identity flow', () => {
     await f.page.provision();
     expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({ ssid: f.page.ssid, password: undefined });
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'wifi-connected' });
-    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
+    if (environment.production) {
+      expect(f.page.completionDiagnostics).toEqual([]);
+      expect(f.page.completionTimingSummary).toBe('');
+    } else expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
       phase: 'assertCloud', outcome: 'failure', code: 'SOFTAP_CLOUD_NETWORK_REQUIRED',
     });
     expect(f.release).toHaveBeenCalledOnce(); expect(native.getProvisioningNetworkState).toHaveBeenCalledOnce();
@@ -275,10 +279,15 @@ describe('AR-3a SoftAP Cloud boundary in the existing identity flow', () => {
       expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
       expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled();
       expect(f.store.complete).not.toHaveBeenCalled();
-      expect(f.page.completionTimingSummary).toContain('释放配网连接 · 失败');
-      expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
-        phase: 'closeLocal', outcome: 'failure', code: 'WIFIPROV_CLOSE_UNCONFIRMED',
-      });
+      if (environment.production) {
+        expect(f.page.completionDiagnostics).toEqual([]);
+        expect(f.page.completionTimingSummary).toBe('');
+      } else {
+        expect(f.page.completionTimingSummary).toContain('释放配网连接 · 失败');
+        expect(f.page.completionDiagnostics.at(-1)).toMatchObject({
+          phase: 'closeLocal', outcome: 'failure', code: 'WIFIPROV_CLOSE_UNCONFIRMED',
+        });
+      }
     } finally { await lease?.retire(async () => undefined); }
   });
 

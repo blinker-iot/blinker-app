@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { environment } from '../../../environments/environment';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
 import { wiFiProvCompletionResult, WiFiProvOfficialReceipt, WiFiProvCompletionResult } from '../../core/device-v2/provisioning/wifiprov-completion';
 import { DataService } from '../../core/services/data.service';
@@ -55,9 +56,15 @@ describe('onboarding completion real production template', () => {
     const f = await render('confirmed', 'online');
     f.page.localDiagnostics = [{ run: 2, phase: 'connect', outcome: 'failure', elapsedMs: 413, code: 'OTHER' }];
     f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
-    const timing = f.element.querySelector<HTMLElement>('[data-provisioning-local-timings]')!;
-    expect(timing.textContent).toContain('连接配网设备 · 失败 · 413 ms');
-    expect(JSON.parse(timing.dataset['provisioningLocalTimings']!).events).toHaveLength(1);
+    const timing = f.element.querySelector<HTMLElement>('[data-provisioning-local-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.element.textContent).not.toContain('413 ms');
+    } else {
+      expect(timing?.textContent).toContain('连接配网设备 · 失败 · 413 ms');
+      expect(JSON.parse(timing!.dataset['provisioningLocalTimings']!).events).toHaveLength(1);
+    }
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备已上线');
   });
 
   it('renders scan cooldown and safe phase timings beside a disabled scan command', async () => {
@@ -71,19 +78,29 @@ describe('onboarding completion real production template', () => {
     const button = f.element.querySelector<HTMLButtonElement>('.scan-options .primary-button')!;
     expect(button.disabled).toBe(true); button.click(); expect(scan).not.toHaveBeenCalled();
     expect(f.element.querySelector('[data-ble-scan-retry-seconds]')?.textContent).toContain('30 秒');
-    const timing = f.element.querySelector<HTMLElement>('[data-ble-scan-timings]')!;
-    expect(timing.textContent).toContain('原生扫描启动');
-    expect(JSON.parse(timing.dataset['bleScanTimings']!).events.at(-1)).toMatchObject({ code: 'BLE_SCAN_THROTTLED' });
+    const timing = f.element.querySelector<HTMLElement>('[data-ble-scan-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.element.textContent).not.toContain('原生扫描启动');
+    } else {
+      expect(timing?.textContent).toContain('原生扫描启动');
+      expect(JSON.parse(timing!.dataset['bleScanTimings']!).events.at(-1)).toMatchObject({ code: 'BLE_SCAN_THROTTLED' });
+    }
   });
 
   it('exposes compact safe timing data without adding an action or changing the result', async () => {
     const f = await render('confirmed', 'unavailable', 'read-error');
     f.page.completionDiagnostics = [{ run: 1, phase: 'read', outcome: 'failure', elapsedMs: 37, code: 'OTHER', status: 0 }];
     f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
-    const timing = f.card.querySelector<HTMLElement>('[data-provisioning-timings]')!;
-    expect(timing.textContent).toContain('37 ms');
-    expect(timing.textContent).toContain('网络错误');
-    expect(JSON.parse(timing.dataset['provisioningTimings']!)).toMatchObject({ version: 1, events: [{ phase: 'read', status: 0 }] });
+    const timing = f.card.querySelector<HTMLElement>('[data-provisioning-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.card.textContent).not.toContain('37 ms');
+    } else {
+      expect(timing?.textContent).toContain('37 ms');
+      expect(timing?.textContent).toContain('网络错误');
+      expect(JSON.parse(timing!.dataset['provisioningTimings']!)).toMatchObject({ version: 1, events: [{ phase: 'read', status: 0 }] });
+    }
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('云端尚未就绪');
     expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
   });

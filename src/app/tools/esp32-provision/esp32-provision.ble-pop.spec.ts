@@ -15,7 +15,13 @@ function setup() {
     {} as any, {} as any, { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any, {} as any,
     { active: new BehaviorSubject(true) } as any);
   Object.defineProperty(page, 'nativeSupported', { value: true });
+  expect(page.provisioningDiagnosticsEnabled).toBe(!environment.production);
   return page;
+}
+function expectNoLocalTimings(page: Esp32ProvisionPage) {
+  expect(page.localDiagnostics).toEqual([]);
+  expect(page.localTimingSummary).toBe('');
+  expect(JSON.parse(page.localTimingsJson)).toEqual({ version: 1, events: [] });
 }
 beforeEach(() => {
   vi.resetAllMocks();
@@ -51,7 +57,8 @@ describe('BLE firmware PoP uses the existing WiFiProv selection and connection',
     expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith({ softApPassword: undefined, pop });
     expect(page.provisioningPoPVisible).toBe(false); expect(page.phase).toBe('ready');
     expect(storage).not.toHaveBeenCalled();
-    expect(page.localDiagnostics.filter(e => e.outcome === 'success').map(e => e.phase)).toEqual(['select', 'connect', 'wifi-scan']);
+    if (environment.production) expectNoLocalTimings(page);
+    else expect(page.localDiagnostics.filter(e => e.outcome === 'success').map(e => e.phase)).toEqual(['select', 'connect', 'wifi-scan']);
     expect(page.localTimingsJson).not.toContain(pop); expect(page.localTimingsJson).not.toContain(device.id);
   });
 
@@ -88,7 +95,8 @@ describe('BLE firmware PoP uses the existing WiFiProv selection and connection',
     await (page as any).releasePlugin();
     expect(page.provisioningPoP).toBe(''); expect(page.provisioningPoPVisible).toBe(false);
     expect(WiFiProv.connect).not.toHaveBeenCalled();
-    expect(page.localDiagnostics.filter(e => e.phase === 'select').map(e => e.outcome)).toEqual(['enter']);
+    if (environment.production) expectNoLocalTimings(page);
+    else expect(page.localDiagnostics.filter(e => e.phase === 'select').map(e => e.outcome)).toEqual(['enter']);
   });
 
   it('never automatically retries a failed PoP connection', async () => {
@@ -97,8 +105,12 @@ describe('BLE firmware PoP uses the existing WiFiProv selection and connection',
     await page.selectBleDevice(device); await turn();
     expect(page.phase).toBe('error'); expect(WiFiProv.selectDevice).toHaveBeenCalledOnce();
     expect(WiFiProv.connect).toHaveBeenCalledOnce(); expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
-    expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'connect', outcome: 'failure', code: 'OTHER' });
-    expect(page.localTimingSummary).toContain('连接配网设备'); expect(page.localTimingsJson).not.toContain('fixture-security-rejected');
+    if (environment.production) expectNoLocalTimings(page);
+    else {
+      expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'connect', outcome: 'failure', code: 'OTHER' });
+      expect(page.localTimingSummary).toContain('连接配网设备');
+    }
+    expect(page.localTimingsJson).not.toContain('fixture-security-rejected');
   });
   it('records a Wi-Fi list read failure without claiming unsupported hardware or replaying the request', async () => {
     const page = setup();
@@ -107,7 +119,8 @@ describe('BLE firmware PoP uses the existing WiFiProv selection and connection',
     vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValue({ code: 'UNKNOWN_NATIVE', message: 'private router details' });
     await page.selectBleDevice(device);
     expect(page.statusMessage).toBe('Wi-Fi 列表读取失败，可重试或手动输入 SSID');
-    expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'wifi-scan', outcome: 'failure', code: 'OTHER' });
+    if (environment.production) expectNoLocalTimings(page);
+    else expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'wifi-scan', outcome: 'failure', code: 'OTHER' });
     expect(page.localTimingsJson).not.toContain('private router details');
     expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce(); expect(present).toHaveBeenCalledOnce();
   });
