@@ -49,6 +49,12 @@ const REQUEST_AUTH_BINDING = new HttpContextToken<AuthSessionBinding | null>(() 
 const REQUEST_AUTH_EPOCH = new HttpContextToken<number>(() => -1);
 // Opt-in for management operations whose caller must reconcile explicitly.
 export const GATEWAY_NO_AUTH_REPLAY = new HttpContextToken<boolean>(() => false);
+// A short inventory timeout belongs to one GET attempt. Only a request
+// admitted to recovery may borrow the shared renewal's longer deadline.
+export const INVENTORY_RECOVERY = new HttpContextToken<{
+  renewing: () => void;
+  beginRetry: () => boolean;
+} | null>(() => null);
 // The admitted one-shot read can repair its own session, never repeat the POST.
 // Bind the opt-in to the logical device so copied contexts cannot enable it elsewhere.
 export const GATEWAY_TASK_SNAPSHOT_RENEW = new HttpContextToken<string>(() => '');
@@ -216,6 +222,8 @@ export class ServerInterceptor implements HttpInterceptor {
             return throwError(() => this.normalizeError(error));
           }
           const joinedRefresh = recovery === this.refreshRequest;
+          const inventory = prepared.method === 'GET' ? prepared.context.get(INVENTORY_RECOVERY) : null;
+          inventory?.renewing();
           return recovery.pipe(
             catchError((refreshError: unknown) => {
               if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
@@ -251,6 +259,7 @@ export class ServerInterceptor implements HttpInterceptor {
                 httpStatus: 401, code: 'TASK_SNAPSHOT_SESSION_RENEWED',
                 message: 'Session renewed. The task snapshot was not replayed.',
               }));
+              if (inventory && !inventory.beginRetry()) return this.sessionChanged();
               const replay = prepared.clone({
                 headers: prepared.headers.set(
                   'Authorization',

@@ -1,7 +1,8 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpContext, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom, timeout } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, NEVER, switchMap, takeUntil, timeout } from 'rxjs';
+import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import {
@@ -53,9 +54,7 @@ export class UserService {
     this.dataService.deviceLoadError.next(null);
     this.dataService.configLoadError.next(null);
 
-    // Each inventory read owns its timeout and unsubscribes from the HTTP request.
-    // A slow optional source must not discard the successful ones.
-    const read = <T>(url: string) => firstValueFrom(this.http.get<T>(url).pipe(timeout({ first: 8_000 })));
+    const read = <T>(url: string) => this.readInventory<T>(url, session, request);
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([
       read<AilyResponse<CurrentUser>>(API.AUTH.ME),
       read<DeviceKeyListResponse>(API.DEVICE_V2.LIST),
@@ -137,6 +136,23 @@ export class UserService {
     applyRegions();
     await this.noticeService.hideLoading();
     return true;
+  }
+
+  private readInventory<T>(url: string, session: SessionFence, request: number): Promise<T> {
+    const attemptMs = 8_000;
+    const budget = new BehaviorSubject(attemptMs);
+    const context = new HttpContext().set(INVENTORY_RECOVERY, {
+      renewing: () => budget.next(30_000),
+      beginRetry: () => {
+        if (request !== this.inventoryRequest || !this.sessionMatches(session)) return false;
+        budget.next(attemptMs);
+        return true;
+      },
+    });
+    // Reset only this request's timer on a phase change. A timeout still
+    // unsubscribes the GET and yields TimeoutError to the per-source handler.
+    const deadline = budget.pipe(switchMap(first => NEVER.pipe(timeout({ first }))));
+    return firstValueFrom(this.http.get<T>(url, { context }).pipe(takeUntil(deadline)));
   }
 
   getUserInfo(): Promise<boolean> {

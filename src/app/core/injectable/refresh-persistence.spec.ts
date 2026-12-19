@@ -7,6 +7,8 @@ import { NavController } from '@ionic/angular/standalone';
 import { firstValueFrom } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { DataService } from '../services/data.service';
+import { UserService } from '../services/user.service';
+import { NoticeService } from '../services/notice.service';
 import { ServerInterceptor } from './server.interceptor';
 
 vi.mock('@aparajita/capacitor-secure-storage', () => ({
@@ -38,7 +40,8 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
       { type: HttpBackend }, { type: NavController }, { type: DataService },
     ];
     TestBed.configureTestingModule({
-      providers: [DataService, { provide: NavController, useValue: { navigateRoot } },
+      providers: [DataService, UserService, { provide: NoticeService, useValue: { hideLoading: vi.fn() } },
+        { provide: NavController, useValue: { navigateRoot } },
         { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
         provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting()],
     });
@@ -59,6 +62,101 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
   });
 
   const read = () => firstValueFrom(http.get(API.AUTH.ME)).catch(error => error);
+  const inventory = () => ({
+    me: backend.expectOne(API.AUTH.ME), list: backend.expectOne(API.DEVICE_V2.LIST),
+    shares: backend.expectOne(API.DEVICE_V2.RECEIVED_SHARES), regions: backend.expectOne(API.ACCOUNT.REGIONS),
+  });
+  function finishInventory(requests: ReturnType<typeof inventory>) {
+    requests.me.flush({ data: { id: old.uuid, nickname: 'Owner' } });
+    requests.list.flush({ data: { devices: [{ logicalDeviceId: 'ble_one', name: 'Sensor',
+      deviceType: 'ble', cloudEnabled: true, state: 'active' }] } });
+    requests.shares.flush({ data: { devices: [] } });
+    requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
+  }
+
+  it('lets four cold inventory reads finish one slow shared renewal and retry with independent budgets', async () => {
+    vi.useFakeTimers();
+    const loading = TestBed.inject(UserService).getAllInfo();
+    const initial = inventory();
+    await vi.advanceTimersByTimeAsync(5_000);
+    for (const req of Object.values(initial)) req.flush({}, unauthorized);
+    const renewal = backend.expectOne(API.AUTH.REFRESH);
+    await vi.advanceTimersByTimeAsync(10_000);
+    renewal.flush(rotated);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const retried = inventory();
+    for (const req of Object.values(retried)) {
+      expect(req.request.method).toBe('GET');
+      expect(req.request.headers.get('Authorization')).toBe('Bearer access-b');
+      expect(req.cancelled).toBe(false);
+    }
+    finishInventory(retried);
+    await expect(loading).resolves.toBe(true);
+    expect(data.userLoadError.value).toBeNull();
+    expect(data.deviceLoadError.value).toBeNull();
+    expect(data.device.list).toEqual(['ble_one']);
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not extend an unrelated read or a stalled retry during a renewal', async () => {
+    vi.useFakeTimers();
+    const loading = TestBed.inject(UserService).getAllInfo();
+    const initial = inventory();
+    initial.me.flush({ data: { id: old.uuid } });
+    initial.list.flush({}, unauthorized);
+    initial.shares.flush({ data: { devices: [] } });
+    const renewal = backend.expectOne(API.AUTH.REFRESH);
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(initial.regions.cancelled).toBe(true);
+    renewal.flush(rotated);
+    await vi.advanceTimersByTimeAsync(0);
+    const replay = backend.expectOne(API.DEVICE_V2.LIST);
+    await vi.advanceTimersByTimeAsync(7_999);
+    expect(replay.cancelled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(replay.cancelled).toBe(true);
+    await expect(loading).resolves.toBe(true);
+    expect(data.deviceLoadError.value).toMatchObject({ name: 'TimeoutError' });
+    expect(data.configLoadError.value).toMatchObject({ name: 'TimeoutError' });
+  });
+
+  it.each(['logout', 'new-login', 'failure', 'timeout'])(
+    'does not retry abandoned inventory when renewal ends in %s', async outcome => {
+      vi.useFakeTimers();
+      const loading = TestBed.inject(UserService).getAllInfo();
+      for (const req of Object.values(inventory())) req.flush({}, unauthorized);
+      const renewal = backend.expectOne(API.AUTH.REFRESH);
+      await vi.advanceTimersByTimeAsync(10_000);
+      if (outcome === 'logout') await data.removeAuthData();
+      if (outcome === 'new-login') await data.setAuthData({ ...old, uuid: 'replacement', ...pair });
+      if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(20_000);
+      else if (outcome === 'failure') renewal.flush({}, { status: 503, statusText: 'Unavailable' });
+      else renewal.flush(rotated);
+      await vi.advanceTimersByTimeAsync(0);
+      await expect(loading).resolves.toBe(false);
+      expect(data.device.list).toEqual([]);
+      expect(data.auth?.uuid).toBe(outcome === 'logout' ? undefined : outcome === 'new-login' ? 'replacement' : old.uuid);
+      expect(navigateRoot).not.toHaveBeenCalled();
+    });
+
+  it('never replays a superseded inventory after a shared slow renewal', async () => {
+    vi.useFakeTimers();
+    const users = TestBed.inject(UserService);
+    const first = users.getAllInfo();
+    for (const req of Object.values(inventory())) req.flush({}, unauthorized);
+    const renewal = backend.expectOne(API.AUTH.REFRESH);
+    await vi.advanceTimersByTimeAsync(4_000);
+    const second = users.getAllInfo();
+    for (const req of Object.values(inventory())) req.flush({}, unauthorized);
+    await vi.advanceTimersByTimeAsync(9_000);
+    renewal.flush(rotated);
+    await vi.advanceTimersByTimeAsync(0);
+    finishInventory(inventory());
+    await expect(first).resolves.toBe(false);
+    await expect(second).resolves.toBe(true);
+    expect(data.device.list).toEqual(['ble_one']);
+  });
+
   const refresh = () => {
     const request = backend.expectOne(API.AUTH.ME);
     expect(request.request.headers.get('Authorization')).toBe('Bearer access-a');
