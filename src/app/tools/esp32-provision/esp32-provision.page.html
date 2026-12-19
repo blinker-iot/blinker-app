@@ -307,6 +307,9 @@
             <i class="fa-light fa-rotate" [class.fa-spin]="scanningNetworks" aria-hidden="true"></i>刷新
           </button>
         </div>
+        @if (networkScanMessage && canOperate) {
+          <p class="scan-timing" role="status">{{ networkScanMessage }}</p>
+        }
 
         @if (!readOnlySoftAp) {
         <div class="field-group">

@@ -233,6 +233,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   networkStorageNotice = '';
   networkClearPending = false;
   scanningNetworks = false;
+  networkScanMessage = '';
   blinkerDeviceName = 'ESP32 WiFiBLE';
 
   phase: ProvisionPhase = 'idle';
@@ -739,6 +740,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearNearbySoftAp();
     this.selectedDevice = undefined;
     this.devices = []; this.networks = []; this.scanningNetworks = false; this.result = undefined;
+    this.networkScanMessage = '';
     if (this.suspendedHandoff) {
       if (this.allocation) this.allocation.deviceKey = '';
       this.allocation = undefined; // Durable intent/CAS and UNKNOWN are not cleared.
@@ -1174,21 +1176,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearProvisioningPoP();
   }
 
+  private reportNetworkScan(message: string): void {
+    this.networkScanMessage = message;
+    // A refresh may follow an identity failure. Keep that separate recovery
+    // message until the original flow resolves it.
+    if (this.phase === 'ready') this.statusMessage = message;
+  }
+
   async scanWifiNetworks(): Promise<void> {
     if (this.verifySwitch) return;
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
     this.scanningNetworks = true;
-    this.statusMessage = '正在让 ESP32 扫描附近 Wi-Fi…';
+    // Retire old choices, not the SSID and password the user has entered.
+    this.networks = [];
+    this.reportNetworkScan('正在让 ESP32 扫描附近 Wi-Fi…');
+    this.cdr.detectChanges();
     try {
       const response = await this.localStep(() => this.localDiagnosticStep('wifi-scan', () => WiFiProv.scanWifiNetworks()));
       if (!this.current(generation)) return;
       this.networks = [...response.networks].sort((a, b) => b.rssi - a.rssi);
-      this.statusMessage = this.networks.length
+      this.reportNetworkScan(this.networks.length
         ? `ESP32 发现 ${this.networks.length} 个 Wi-Fi 网络`
-        : this.readOnlySoftAp ? 'ESP32 未返回 Wi-Fi 扫描结果' : 'ESP32 未返回 Wi-Fi 列表，也可以手动输入 SSID';
+        : this.readOnlySoftAp ? 'ESP32 未返回 Wi-Fi 扫描结果' : 'ESP32 未返回 Wi-Fi 列表，也可以手动输入 SSID');
     } catch (error) {
       if (!this.current(generation)) return;
+      this.networkScanMessage = '';
       if (this.readOnlySoftAp) {
         this.suspendPage(this.errorMessage(error, '只读扫描未完成，请检查热点连接后手动重新开始'));
         return;
@@ -1211,8 +1224,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
         return;
       }
-      this.statusMessage = 'Wi-Fi 列表读取失败，可重试或手动输入 SSID';
-      await this.showToast(this.errorMessage(error, this.statusMessage));
+      this.reportNetworkScan('Wi-Fi 列表读取失败，可重试或手动输入 SSID');
+      await this.showToast(this.errorMessage(error, this.networkScanMessage));
     } finally {
       if (this.current(generation)) { this.scanningNetworks = false; this.cdr.detectChanges(); }
     }
@@ -1225,6 +1238,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   async provision(): Promise<void> {
     if (!this.canProvision) return;
+    this.networkScanMessage = '';
     if (this.usesRekeyPilot) { await this.provisionRekeyPilot(); return; }
     // Keep the pair the user submitted across both manual network handoffs.
     const options = { ssid: this.ssid, password: this.password || undefined };
@@ -1681,6 +1695,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearNearbySoftAp();
     this.devices = [];
     this.networks = [];
+    this.networkScanMessage = '';
     this.result = undefined;
     this.progress = 0;
     this.phase = 'idle';
@@ -1806,20 +1821,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.readOnlySoftAp || this.manualWritableSoftAp || (selected.transport === 'softap' && !this.softApStages)) return;
     const generation = this.generation, controller = this.cloudNetworkAbort, stages = this.softApStages;
     const ticket = this.switchChecking = {};
+    const ownsQuery = () => this.current(generation) && this.switchChecking === ticket
+      && this.selectedDevice === selected && this.softApStages === stages;
     const fallback = '还没确认切换结果。请核对原设备和连接方式，不要重复发送切换请求。';
     this.switchCheckMessage = '正在核对上次切换…';
     try {
       const account = this.currentAccount();
       const check = () => {
         this.checkAccount(account);
-        if (this.switchChecking !== ticket || !this.current(generation) || !this.canOperate
-          || this.selectedDevice !== selected || !selected.connected || this.reconfigureContext !== expected
-          || !this.reconfigureContextCurrent() || stages !== this.softApStages || (stages && stages.state !== 'local'))
+        if (!ownsQuery() || !this.canOperate || !selected.connected || this.reconfigureContext !== expected
+          || !this.reconfigureContextCurrent() || (stages && stages.state !== 'local'))
           throw Error('WIFIPROV_DEVICE_CONTEXT_CHANGED');
       };
       const outcome = await queryOnProvisioningTransport(account, expected, selected.transport, this.controllerCredentials,
         controller.signal, check, () => {
-          if (this.current(generation) && this.selectedDevice === selected && !controller.signal.aborted)
+          if (ownsQuery() && !controller.signal.aborted)
             this.suspendPage('核对超时。请重新连接原设备，切换请求不会重发。');
         }, async () => decodeBlinkerConfigInfo(await this.provisioningTransport.request(
           BLINKER_CONFIG_ENDPOINT, encodeBlinkerConfigInfoRequest()), true),
@@ -1827,13 +1843,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           check();
           return this.rawProvisioningTransport.request('blinker-maint-v1', body);
         }, true));
-      if (!this.current(generation) || this.switchChecking !== ticket) return;
+      if (!ownsQuery()) return;
       check();
       if (outcome === 'ready') this.verifiedSwitchSession = {selected, generation};
       this.switchCheckMessage = outcome === 'ready' ? '已确认原设备进入配网模式，可以继续选择 Wi-Fi。'
         : outcome === 'rejected' ? '设备未接受切换。请返回原设备设置核对权限。' : fallback;
     } catch {
-      if (this.current(generation)) this.switchCheckMessage = fallback;
+      if (!ownsQuery()) return;
+      // A rejected local GetInfo can leave the journal pending before its
+      // timeout fires. A failed stage cannot be reused, even for another read.
+      if (selected.transport === 'softap' && stages?.state === 'failed') {
+        this.suspendPage('热点核对未完成。请点“重新开始”连接原设备，只核对原切换请求，不会重发。');
+      } else this.switchCheckMessage = fallback;
     } finally {
       if (this.switchChecking === ticket) this.switchChecking = undefined;
       if (this.current(generation)) this.cdr.markForCheck();

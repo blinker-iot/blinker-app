@@ -11,7 +11,7 @@ import { AppVisibilityService } from '../../core/services/app-visibility.service
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
-import { provisioningJournal } from '../../core/device-v2/ble-direct/provisioning-journal';
+import { provisioningJournal, provisioningKey } from '../../core/device-v2/ble-direct/provisioning-journal';
 import { WiFiProvCloudBoundary, wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 
 const bridge = vi.hoisted(() => ({
@@ -23,7 +23,7 @@ const bridge = vi.hoisted(() => ({
   requestPermissions: vi.fn(async () => ({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' })),
   addListener: vi.fn(async () => ({ remove: vi.fn(async () => undefined) })),
   stopBleScan: vi.fn(async () => undefined), clearState: vi.fn(async () => undefined),
-  startBleScan: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), provision: vi.fn(), provisionBlinkerWifiOnly: vi.fn(),
+  startBleScan: vi.fn(), scanWifiNetworks: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), provision: vi.fn(), provisionBlinkerWifiOnly: vi.fn(),
 }));
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: bridge }));
 
@@ -92,6 +92,90 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
     expect(bridge.createDevice).not.toHaveBeenCalled();
     expect(bridge.connect).not.toHaveBeenCalled();
+  });
+
+  it('retires a failed switch query without replay and waits for confirmed hotspot close before refreshing Cloud', async () => {
+    const f = await render('softap', true);
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementation(() => boundary.enter());
+    const device = { name: 'BLINKER_FIXTURE', security: 1, transport: 'softap',
+      localOwner: { kind: 'isolated-softap', version: 1, session: 'abcdefab-cdef-1234-5678-abcdefabcdef' } };
+    bridge.createDevice.mockResolvedValueOnce({ ...device, connected: false });
+    bridge.connect.mockResolvedValueOnce({ ...device, connected: true });
+    f.page.deviceName = device.name;
+    await f.page.connectSoftAp(); await f.settle();
+    expect(f.page.sessionReady).toBe(true); expect(boundary.blocked).toBe(true);
+    const page = f.page as any;
+    // The preceding fixture can finish its teardown during render(). Count
+    // only this query's delta and check ownership on this particular page.
+    const initialCloses = bridge.clearState.mock.calls.length;
+    const release = vi.spyOn(page, 'releasePlugin');
+    const key = provisioningKey(page.currentAccount(), id);
+    const prior = JSON.stringify({ target: 'softap', id: Array(16).fill(3), origin: Array(32).fill(4) });
+    localStorage.setItem(key, prior);
+    const raw = vi.spyOn(page.rawProvisioningTransport, 'request').mockRejectedValueOnce(Error('private-native-error'));
+    const bytes = (length: number) => new Uint8Array(length).fill(2);
+    vi.spyOn(page.controllerCredentials, 'load').mockResolvedValue({
+      state: 'active', permissions: 15, logicalDeviceId: id, accessEpoch: 1, credentialVersion: 1,
+      controllerId: bytes(16), controllerSecret: bytes(32), deviceInstanceId: bytes(16),
+    });
+    let close!: () => void;
+    bridge.clearState.mockReturnValueOnce(new Promise<undefined>(resolve => { close = () => resolve(undefined); }));
+    try {
+      await f.page.verifyProvisioningSwitch(); await f.settle();
+      expect(raw).toHaveBeenCalledOnce();
+      expect(raw.mock.calls[0][0]).toBe('blinker-config');
+      expect(f.page.sessionReady).toBe(false); expect(f.page.switchVerified).toBe(false);
+      expect(f.element.textContent).toContain('核对原切换请求');
+      expect(f.element.textContent).not.toMatch(/private-|安全会话已连接/);
+      expect(f.restart()?.disabled).toBe(false);
+      expect(release).toHaveBeenCalledOnce();
+      expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses + 1);
+      f.restart()!.click(); await f.settle();
+      expect(boundary.blocked).toBe(true); f.http.expectNone(() => true);
+      close();
+      const request = await f.read();
+      expect(boundary.blocked).toBe(false);
+      request.flush({ status: 200, data: context }, { headers }); await f.settle();
+      expect(f.page.verifySwitch).toBe(true); expect(f.page.canOperate).toBe(true);
+      expect(localStorage.getItem(key)).toBe(prior);
+      expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses + 1);
+      expect(bridge.connect).toHaveBeenCalledOnce(); expect(raw).toHaveBeenCalledOnce();
+      expect(bridge.scanWifiNetworks).not.toHaveBeenCalled(); expect(bridge.provision).not.toHaveBeenCalled();
+    } finally {
+      close(); localStorage.removeItem(key);
+    }
+  });
+
+  it.each(['generation', 'ticket', 'device', 'stages'])('does not retire the current connection after a stale %s switch failure', async change => {
+    const f = await render('softap', true);
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    const page = f.page as any;
+    const stages = { state: 'local', cancel: vi.fn() };
+    Object.assign(page, { phase: 'ready', softApStages: stages,
+      selectedDevice: { security: 1, connected: true, transport: 'softap' } });
+    const initialCloses = bridge.clearState.mock.calls.length;
+    const release = vi.spyOn(page, 'releasePlugin');
+    let reject!: () => void;
+    vi.spyOn(provisioningJournal, 'execute').mockReturnValueOnce(new Promise((_, fail) => {
+      reject = () => fail(Error('retired'));
+    }));
+    const work = f.page.verifyProvisioningSwitch();
+    if (change === 'generation') ++page.generation;
+    if (change === 'ticket') page.switchChecking = {};
+    if (change === 'device') page.selectedDevice = { ...page.selectedDevice };
+    if (change === 'stages') page.softApStages = { state: 'local', cancel: vi.fn() };
+    stages.state = 'failed';
+    page.switchCheckMessage = 'current';
+    reject(); await work;
+    expect(page.switchCheckMessage).toBe('current');
+    expect(f.page.sessionReady).toBe(true);
+    expect(release).not.toHaveBeenCalled();
+    expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses);
+    page.softApStages = undefined;
   });
 
   it.each([false,true])('continues only the same verified session after a separate click (replaced=%s)', async replaced => {
@@ -167,6 +251,71 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(send.disabled).toBe(false);
     expect(bridge.provision).not.toHaveBeenCalled();
     expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+  });
+
+  it.each(['softap', 'ble'] as const)('retires stale %s scan results while preserving the target draft and manual entry', async transport => {
+    const f = await render(transport);
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, {
+      phase: 'ready', ssid: 'typed-router', password: 'private-target',
+      selectedDevice: { name: 'fixture-device', security: 1, connected: true, transport },
+    });
+    const previous = { ssid: 'previous-router', security: 1, rssi: -40 };
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [previous] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    const list = () => f.element.querySelector('.wifi-card .network-row');
+    const feedback = () => f.element.querySelector('.wifi-card [role="status"]')?.textContent;
+    const refresh = f.element.querySelector<HTMLButtonElement>('.wifi-card .refresh-button')!;
+    const submit = f.element.querySelector<HTMLButtonElement>('.provision-button')!;
+    expect(list()?.textContent).toContain(previous.ssid);
+    let reject!: (error: unknown) => void;
+    bridge.scanWifiNetworks.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    const present = vi.fn(async () => undefined);
+    (f.page as any).toastController = { create: vi.fn(async () => ({ present })) };
+    refresh.click(); await f.settle();
+    expect(list()).toBeNull();
+    expect(feedback()).toContain('扫描');
+    expect(refresh.disabled).toBe(true); expect(submit.disabled).toBe(true);
+    reject({ code: 'WIFIPROV_SCAN_FAILED', message: 'private-network-diagnostics' });
+    await f.settle();
+    expect(list()).toBeNull(); expect(feedback()).toContain('手动输入 SSID');
+    // The development-only diagnostics show a fixed failure code outside
+    // the target card. The actual prompt stays actionable on every build.
+    expect(f.element.textContent).not.toMatch(/private-|previous-router/);
+    expect(f.element.querySelector('.wifi-card')!.textContent).not.toContain('WIFIPROV_');
+    if (!f.page.provisioningDiagnosticsEnabled) expect(f.element.textContent).not.toContain('WIFIPROV_');
+    expect(refresh.disabled).toBe(false); expect(submit.disabled).toBe(false);
+    expect(f.page.ssid).toBe('typed-router'); expect(f.page.password).toBe('private-target');
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [] });
+    refresh.click(); await f.settle();
+    expect(feedback()).toContain('未返回'); expect(feedback()).not.toContain('失败');
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [{ ...previous, ssid: 'new-router' }] });
+    refresh.click(); await f.settle();
+    expect(list()?.textContent).toContain('new-router');
+    expect(feedback()).not.toContain('未返回');
+    expect(bridge.scanWifiNetworks).toHaveBeenCalledTimes(4);
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it('keeps the identity error on a target refresh and a terminal scan failure takes precedence over manual entry', async () => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, {
+      phase: 'error', statusMessage: '请核对原设备身份', ssid: 'typed-router',
+      selectedDevice: { name: 'fixture-device', security: 1, connected: true, transport: 'softap' },
+    });
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(f.element.querySelector('.status-head strong')?.textContent).toContain('请核对原设备身份');
+    expect(f.element.querySelector('.wifi-card [role="status"]')?.textContent).toContain('未返回');
+    bridge.scanWifiNetworks.mockRejectedValueOnce({ code: 'WIFIPROV_RPC_TIMEOUT' });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(f.element.querySelector('.status-head strong')?.textContent).toContain('重新开始');
+    expect(f.element.querySelector('.wifi-card [role="status"]')).toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.provision-button')?.disabled).toBe(true);
+    expect(bridge.provision).not.toHaveBeenCalled();
   });
 
   it('keeps an explicit way back to BLE after switching to the local-only hotspot form on resume', async () => {
