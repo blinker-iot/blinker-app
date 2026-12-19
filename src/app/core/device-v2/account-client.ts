@@ -287,14 +287,21 @@ export class DeviceV2AccountClient {
     this.setState('ready');
     // State consumers are synchronous and may enter Local while notified.
     if (this.suspended || !this.desired || generation !== this.generation || this.session !== session) return;
-    const refreshSeconds = Math.max(1, Math.floor(response.mqtt.expiresIn * 0.8));
-    const refreshTimer = setTimeout(() => {
-      if (this.refreshTimer !== refreshTimer) return;
-      this.refreshTimer = undefined;
-      if (this.suspended || !this.desired || generation !== this.generation || this.session !== session) return;
-      void this.connect(true).catch(() => undefined);
-    }, refreshSeconds * 1000);
-    this.refreshTimer = refreshTimer;
+    // Managed credentials can outlive the signed 32-bit millisecond timer limit.
+    const delay = Math.max(1, Math.floor(response.mqtt.expiresIn * 0.8)) * 1000;
+    const refreshAt = Date.now() + delay;
+    const schedule = (remaining: number): void => {
+      const timer = setTimeout(() => {
+        if (this.refreshTimer !== timer) return;
+        this.refreshTimer = undefined;
+        if (this.suspended || !this.desired || generation !== this.generation || this.session !== session) return;
+        const left = refreshAt - Date.now();
+        if (left > 0) schedule(left);
+        else void this.connect(true).catch(() => undefined);
+      }, Math.min(remaining, 0x7fffffff));
+      this.refreshTimer = timer;
+    };
+    schedule(delay);
   }
 
   private scheduleReconnect(): void {
@@ -304,10 +311,14 @@ export class DeviceV2AccountClient {
     const generation = this.generation;
     this.setState('retrying');
     if (this.suspended || !this.desired || generation !== this.generation || this.reconnectTimer) return;
-    const delay = Math.min(
+    const backoff = Math.min(
       this.reconnectMaximumMs,
       this.reconnectBaseMs * (2 ** Math.min(this.reconnectAttempt, 10)),
     );
+    // Spread reconnects after a shared outage, including retries at the cap.
+    const earliest = Math.ceil(backoff / 2);
+    const latest = Math.min(this.reconnectMaximumMs, Math.ceil(backoff * 1.5));
+    const delay = earliest + Math.floor(Math.random() * (latest - earliest + 1));
     this.reconnectAttempt += 1;
     const reconnectTimer = setTimeout(() => {
       if (this.reconnectTimer !== reconnectTimer) return;

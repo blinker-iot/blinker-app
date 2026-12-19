@@ -157,7 +157,7 @@ export interface AccountConnectionResponse {
   wire: 'bbp2';
   protocolVersion: 2;
   transport: 'tcp' | 'websocket';
-  shard: { shard_id: number; route_version: number };
+  shard: { shard_id: number; route_version: number } | { shard_id: null; route_version: null };
 }
 
 export interface DeviceInstanceResolveResponse {

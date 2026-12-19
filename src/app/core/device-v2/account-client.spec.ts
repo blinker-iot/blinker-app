@@ -350,6 +350,55 @@ it('target-level errors do not reconnect the account', async () => {
     expect(channels[1]!.closed).toBe(true);
   });
 
+  it.each([
+    { draw: 0, delays: [500, 1000, 2000, 4000, 8000, 15000, 15000] },
+    { draw: 0.999999, delays: [1500, 3000, 6000, 12000, 24000, 30000, 30000] },
+  ])('jitters each automatic retry and caps it at 30 seconds (draw $draw)', async ({ draw, delays }) => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(draw);
+    const credentials = vi.fn().mockRejectedValue(Error('offline'));
+    const client = new DeviceV2AccountClient(credentials, async () => new HelloChannel());
+    try {
+      await expect(client.start()).rejects.toThrow('offline');
+      for (const [attempt, delay] of delays.entries()) {
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(credentials).toHaveBeenCalledTimes(attempt + 1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(credentials).toHaveBeenCalledTimes(attempt + 2);
+      }
+    } finally {
+      random.mockRestore();
+      await client.stop();
+    }
+  });
+
+  it('coalesces immediate manual restarts and resets backoff after recovery', async () => {
+    vi.useFakeTimers();
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0);
+    const channels = [new HelloChannel(), new HelloChannel(), new HelloChannel()];
+    const credentials = vi.fn(async () => credential());
+    const client = new DeviceV2AccountClient(credentials, async () => channels[credentials.mock.calls.length - 1]!);
+    try {
+      await client.start();
+      channels[0]!.fail();
+      await Promise.all([client.start(), client.start()]);
+      expect(credentials).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(credentials).toHaveBeenCalledTimes(2);
+      channels[1]!.fail();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(client.state).toBe('ready');
+      expect(credentials).toHaveBeenCalledTimes(3);
+      channels[2]!.fail();
+      await client.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(credentials).toHaveBeenCalledTimes(3);
+    } finally {
+      random.mockRestore();
+      await client.stop();
+    }
+  });
+
   it('restores inventory Presence subscriptions after reconnect', async () => {
     const channels: HelloChannel[] = [];
     const client = new DeviceV2AccountClient(
@@ -390,6 +439,23 @@ it('target-level errors do not reconnect the account', async () => {
     await vi.advanceTimersByTimeAsync(60_000);
     expect(credentials).toHaveBeenCalledOnce();
     expect(factory).not.toHaveBeenCalled();
+    await client.stop();
+  });
+
+  it('refreshes a 90-day managed session at 80% without overflowing the timer', async () => {
+    vi.useFakeTimers();
+    const response = credential();
+    response.mqtt.expiresIn = 90 * 86400;
+    response.shard = { shard_id: null, route_version: null };
+    const credentials = vi.fn(async () => response);
+    const client = new DeviceV2AccountClient(credentials, async () => new HelloChannel());
+    await client.start();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(credentials).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(72 * 86_400_000 - 2);
+    expect(credentials).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(credentials).toHaveBeenCalledTimes(2);
     await client.stop();
   });
 
@@ -567,16 +633,17 @@ it('target-level errors do not reconnect the account', async () => {
     const nextCredentials = vi.fn().mockResolvedValue(response);
     if (state === 'retrying') nextCredentials.mockRejectedValueOnce(Error('fixture offline'));
     const next = new DeviceV2AccountClient(nextCredentials, async () => new HelloChannel());
+    const random = vi.spyOn(Math, 'random').mockReturnValue(0.5);
     const timers = vi.spyOn(globalThis, 'setTimeout');
     try {
       await next.start().catch(() => undefined);
       const last = timers.mock.calls.at(-1)!;
-      expect(last[1]).toBe(1000); // Existing refresh/reconnect timings are unchanged.
+      expect(last[1]).toBe(1000);
       const stale = last[0] as () => void;
       await next.setSuspended(true); await next.setSuspended(false);
       stale(); await Promise.resolve(); await Promise.resolve();
       expect(nextCredentials).toHaveBeenCalledOnce();
       await next.stop();
-    } finally { timers.mockRestore(); }
+    } finally { timers.mockRestore(); random.mockRestore(); }
   });
 });
