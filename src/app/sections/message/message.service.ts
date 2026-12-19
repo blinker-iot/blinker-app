@@ -43,7 +43,9 @@ export class MessageService {
   private loaded = false;
   private firstPageLoading = false;
   private nextPageLoading = false;
-  private currentErrorMessage: string | null = null;
+  // Retire the retry destination together with its banner. A later list
+  // failure must never reopen (and mark read) an unrelated notification.
+  private currentError: { message: string; retry?: { cursor: string } | { detailId: string } } | null = null;
 
   private observedSessionEpoch: number;
   private generation = 0;
@@ -118,7 +120,12 @@ export class MessageService {
 
   get errorMessage(): string | null {
     this.syncSession();
-    return this.currentErrorMessage;
+    return this.currentError?.message ?? null;
+  }
+
+  get retryTarget() {
+    this.syncSession();
+    return this.currentError?.retry;
   }
 
   get unreadTotal(): number {
@@ -144,7 +151,7 @@ export class MessageService {
         await firstValueFrom(restored.pipe(filter(done => done), take(1),
           tap(() => this.captureInitialSession()), timeout(15000)));
       } catch {
-        this.currentErrorMessage = '登录状态恢复超时，请稍后重试。';
+        this.currentError = { message: '登录状态恢复超时，请稍后重试。' };
         throw new Error('MESSAGE_AUTH_RESTORE_UNAVAILABLE');
       }
     }
@@ -167,7 +174,7 @@ export class MessageService {
     this.pageChanges.clear();
     this.firstPageLoading = true;
     this.nextPageLoading = false;
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const [pageResponse, summary] = await Promise.all([
@@ -196,7 +203,7 @@ export class MessageService {
       this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
@@ -216,7 +223,7 @@ export class MessageService {
     const requestId = ++this.listRequestId;
     this.pageChanges.clear();
     this.nextPageLoading = true;
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
@@ -237,7 +244,7 @@ export class MessageService {
         await this.loadFirst(this.currentFilters);
         return;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error), retry: { cursor } };
       throw error;
     } finally {
       if (this.isCurrent(context) && requestId === this.listRequestId) {
@@ -257,7 +264,7 @@ export class MessageService {
     const context = this.requestContext();
     const pending: { id: string; readAt?: number | null } = { id: messageId };
     this.pendingDetails.add(pending);
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
@@ -292,7 +299,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
       throw error;
     } finally {
       this.pendingDetails.delete(pending);
@@ -303,7 +310,7 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.post<AilyResponse<MessageReadResult>>(
@@ -322,7 +329,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -340,7 +347,7 @@ export class MessageService {
       return null;
     }
 
-    this.currentErrorMessage = null;
+    this.currentError = null;
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<MessageMarkAllReadResult>>(
@@ -360,7 +367,7 @@ export class MessageService {
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -369,7 +376,7 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.delete<AilyResponse<MessageDeleteResult>>(
@@ -387,7 +394,7 @@ export class MessageService {
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -410,7 +417,7 @@ export class MessageService {
     this.loaded = false;
     this.firstPageLoading = false;
     this.nextPageLoading = false;
-    this.currentErrorMessage = null;
+    this.currentError = null;
   }
 
   private observeLifecycle(): void {
@@ -575,7 +582,7 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    if (!silent) this.currentErrorMessage = null;
+    if (!silent) this.currentError = null;
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
@@ -590,7 +597,7 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       if (requestId === this.summaryRequestId) {
         if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
-        if (!silent) this.currentErrorMessage = this.errorMessageFor(error);
+        if (!silent) this.currentError = { message: this.errorMessageFor(error) };
       }
       throw error;
     }

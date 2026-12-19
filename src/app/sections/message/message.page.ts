@@ -333,10 +333,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         }
         if (this.messageService.hasLoaded) return;
       }
-      // A linked item can live outside the loaded page. Retry that detail,
-      // not just the first page, and only after a user-initiated retry.
-      if (this.currentLink && this.detailError && !this.detailItem && !this.detailLoading) {
-        await this.openMessageById(this.currentLink);
+      const retry = this.messageService.retryTarget;
+      if (retry && 'cursor' in retry && retry.cursor === this.messageService.nextCursor) {
+        await this.loadMoreMessages();
+        return;
+      }
+      // A linked item can live outside the loaded page. Only retry it when
+      // the visible failure still belongs to this link and this session.
+      if (retry && 'detailId' in retry && retry.detailId === this.currentLink
+          && this.detailError && !this.detailItem && !this.detailLoading) {
+        await this.openMessageById(retry.detailId);
         return;
       }
       await this.messageService.loadFirst();

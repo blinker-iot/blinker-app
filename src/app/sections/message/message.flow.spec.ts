@@ -333,6 +333,71 @@ describe('MessagePage with MessageService', () => {
     expect(page.unreadTotal).toBe(0);
   });
 
+  it.each([false, true])('retries the failed page without losing rows or reading a previous link (link=%s)', async linked => {
+    const f = inbox();
+    const cursors: Array<string | null> = [];
+    f.server.items = [item('first'), item('second'), item('third'), item('remote')];
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (!f.server.online) return;
+      const index = cursor === 'next-2' ? 1 : cursor === 'next-3' ? 2 : 0;
+      return of(response({ items: [f.server.items[index]], nextCursor: index === 2 ? null : 'next-' + (index + 2) }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    f.server.online = false;
+    if (linked) {
+      f.routeTo('remote');
+      await tick();
+      expect(page.detailError).toContain('网络');
+    }
+    await page.loadMoreMessages();
+    expect(page.pageError).toContain('网络');
+    expect(page.messages.map(row => row.id)).toEqual(['first', 'second']);
+    f.server.online = true;
+    const beforeRetry = f.calls.length;
+    await page.loadFirst(); // Both inbox Retry buttons use this handler.
+    expect(f.calls.slice(beforeRetry).map(call => [call.method, call.url])).toEqual([['GET', api.COLLECTION]]);
+    expect(cursors).toEqual([null, 'next-2', 'next-3', 'next-3']);
+    expect(page.messages.map(row => row.id)).toEqual(['first', 'second', 'third']);
+    expect(page.detailItem).toBeNull();
+    expect(page.unreadTotal).toBe(4);
+    expect(page.pageError).toBe('');
+    expect(f.service.hasMore).toBe(false);
+  });
+
+  it.each(['refresh', 'switch'] as const)('retires old pagination and link retries after a %s', async reason => {
+    const f = inbox();
+    const cursors: Array<string | null> = [];
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      cursors.push(req.params.get('cursor'));
+      if (f.server.online) return of(response({ items: [f.server.items[0]], nextCursor: 'again' }));
+    };
+    const page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.routeTo('remote');
+    await tick();
+    await page.loadMoreMessages();
+    if (reason === 'switch') f.changeAccount();
+    f.server.online = true;
+    await f.service.refresh();
+    f.server.online = false;
+    await expect(f.service.refresh()).rejects.toBeDefined();
+    f.server.online = true;
+    f.server.items.push(item('remote'));
+    const beforeRetry = f.calls.length;
+    await page.loadFirst();
+    expect(f.calls.slice(beforeRetry).map(call => call.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+    expect(cursors).toEqual([null, 'again', null, null, null]);
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  });
+
   it('retries a linked message missing from the loaded page after an offline detail failure', async () => {
     const f = inbox(), page = f.enter();
     await tick();
