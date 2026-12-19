@@ -98,6 +98,59 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
     expect(write).toHaveBeenCalledTimes(1);
   });
 
+  it('survives a delayed first 401 and a slow replay when the cold home already shows saved cards', async () => {
+    vi.useFakeTimers();
+    const users = TestBed.inject(UserService);
+    const initial = users.getAllInfo();
+    finishInventory(inventory());
+    await initial;
+    expect(data.device.list).toEqual(['ble_one']);
+    const loading = users.getAllInfo('startup');
+    const first = inventory();
+    await vi.advanceTimersByTimeAsync(10_100);
+    expect(data.device.list).toEqual(['ble_one']);
+    for (const req of Object.values(first)) {
+      expect(req.cancelled).toBe(false);
+      req.flush({}, unauthorized);
+    }
+    const renewal = backend.expectOne(API.AUTH.REFRESH);
+    await vi.advanceTimersByTimeAsync(10_100);
+    renewal.flush(rotated);
+    await vi.advanceTimersByTimeAsync(10_100);
+    const retry = inventory();
+    retry.me.flush({ data: { id: old.uuid } });
+    retry.list.flush({ data: { devices: [] } });
+    retry.shares.flush({ data: { devices: [] } });
+    retry.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
+    await expect(loading).resolves.toBe(true);
+    expect(data.device.list).toEqual([]);
+    expect(data.userLoadError.value).toBeNull();
+    expect(data.deviceLoadError.value).toBeNull();
+  });
+
+  it.each([
+    ['startup', false, 8_000],
+    ['startup', true, 15_000],
+    ['interactive', true, 8_000],
+  ] as const)('bounds a stalled %s inventory with cached cards = %s at %i ms', async (mode, cached, ms) => {
+    vi.useFakeTimers();
+    const users = TestBed.inject(UserService);
+    if (cached) {
+      const seed = users.getAllInfo();
+      finishInventory(inventory());
+      await seed;
+    }
+    const loading = users.getAllInfo(mode);
+    const pending = Object.values(inventory());
+    await vi.advanceTimersByTimeAsync(ms - 1);
+    expect(pending.every(req => !req.cancelled)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pending.every(req => req.cancelled)).toBe(true);
+    await expect(loading).resolves.toBe(false);
+    expect(data.userLoadError.value).toMatchObject({ name: 'TimeoutError' });
+    expect(data.device.list).toEqual(cached ? ['ble_one'] : []);
+  });
+
   it('does not extend an unrelated read or a stalled retry during a renewal', async () => {
     vi.useFakeTimers();
     const loading = TestBed.inject(UserService).getAllInfo();

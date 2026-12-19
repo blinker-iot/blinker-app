@@ -46,7 +46,7 @@ export class UserService {
     private noticeService: NoticeService,
   ) {}
 
-  async getAllInfo(): Promise<boolean> {
+  async getAllInfo(mode: 'interactive' | 'startup' = 'interactive'): Promise<boolean> {
     const request = ++this.inventoryRequest;
     const session = this.captureSession();
     if (!session) return false;
@@ -54,7 +54,11 @@ export class UserService {
     this.dataService.deviceLoadError.next(null);
     this.dataService.configLoadError.next(null);
 
-    const read = <T>(url: string) => this.readInventory<T>(url, session, request);
+    // Restored cards are usable while startup runs in the background. A cold
+    // WebView can spend more than 8s on its first preflight and 401 alone.
+    // Do not extend an empty home or a user's pull-to-refresh gesture.
+    const attemptMs = mode === 'startup' && this.dataService.device?.list?.length ? 15_000 : 8_000;
+    const read = <T>(url: string) => this.readInventory<T>(url, session, request, attemptMs);
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([
       read<AilyResponse<CurrentUser>>(API.AUTH.ME),
       read<DeviceKeyListResponse>(API.DEVICE_V2.LIST),
@@ -138,8 +142,7 @@ export class UserService {
     return true;
   }
 
-  private readInventory<T>(url: string, session: SessionFence, request: number): Promise<T> {
-    const attemptMs = 8_000;
+  private readInventory<T>(url: string, session: SessionFence, request: number, attemptMs: number): Promise<T> {
     const budget = new BehaviorSubject(attemptMs);
     const context = new HttpContext().set(INVENTORY_RECOVERY, {
       renewing: () => budget.next(30_000),
