@@ -4,6 +4,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 import { API } from 'src/app/configs/api.config';
+import { wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { BLINKER_CONFIG_ENDPOINT, decodeBlinkerConfigInfo, encodeBlinkerConfigInfoRequest }
   from '../../core/device-v2/provisioning/esp32-wifiprov';
 import { consumeWiFiProvSoftApHandoff, WiFiProvSoftApStages }
@@ -106,6 +107,70 @@ describe('AR-4j Page fixed manual GetInfo', () => {
     expect(WiFiProv.readBlinkerConfigInfo).toHaveBeenCalledOnce(); expect(f.page.canProvision).toBe(false);
     expect(WiFiProv.sendCustomData).not.toHaveBeenCalled(); expect(WiFiProv.provision).not.toHaveBeenCalled();
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('retires a lost hotspot during the fixed read, even if its successful reply arrives later', async () => {
+    let connection!: (event: { state: 'disconnected'; device?: { transport: string } }) => void;
+    vi.mocked(WiFiProv.addListener).mockImplementation(async (name: string, callback: any) => {
+      if (name === 'connectionState') connection = callback;
+      return { remove: vi.fn(async () => undefined) };
+    });
+    const f = await setup();
+    let finish!: (value: ReturnType<typeof info>) => void;
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...cap, softApSystemConnectedConfigInfoRead: true } as any);
+    vi.mocked(WiFiProv.readBlinkerConfigInfo).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = f.page.connectSoftAp('system-connected'); await turn();
+    expect(WiFiProv.readBlinkerConfigInfo).toHaveBeenCalledOnce();
+    expect(f.page.phase).toBe('connecting');
+    connection({ state: 'disconnected', device: { transport: 'ble' } });
+    expect(f.page.phase).toBe('connecting');
+    let release!: () => void;
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(new Promise<void>(resolve => { release = resolve; }));
+    try {
+      connection({ state: 'disconnected' });
+      connection({ state: 'disconnected' });
+      await turn();
+      finish(info()); await pending;
+      expect(f.page.phase).toBe('error');
+      expect(f.page.statusMessage).toContain('重新开始');
+      expect(f.page.sessionReady).toBe(false);
+      expect(f.page.canOperate).toBe(false);
+      expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      expect(WiFiProv.clearState).toHaveBeenCalledTimes(2);
+      expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+      expect(WiFiProv.sendCustomData).not.toHaveBeenCalled();
+      expect(WiFiProv.provision).not.toHaveBeenCalled();
+      expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    } finally { release?.(); await turn(); }
+    expect(wiFiProvCloudBoundary.blocked).toBe(false);
+    await f.page.startOver();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    const next = device('22222222-2222-4222-8222-222222222222');
+    vi.mocked(WiFiProv.createDevice).mockResolvedValue({ ...next, connected: false });
+    vi.mocked(WiFiProv.connect).mockResolvedValue(next);
+    vi.mocked(WiFiProv.readBlinkerConfigInfo).mockResolvedValue({ ...info(), localOwner: next.localOwner });
+    await f.page.connectSoftAp('system-connected');
+    expect(f.page.phase).toBe('ready');
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
+    expect(WiFiProv.readBlinkerConfigInfo).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not publish a decoded fixed read after its page leaves before the ready transition', async () => {
+    const f = await setup();
+    let finish!: (value: ReturnType<typeof info>) => void;
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...cap, softApSystemConnectedConfigInfoRead: true } as any);
+    vi.mocked(WiFiProv.readBlinkerConfigInfo).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = f.page.connectSoftAp('system-connected'); await turn();
+    finish(info());
+    // The native read has returned to the decoder, but the page still awaits its result.
+    await Promise.resolve();
+    expect(f.page.phase).toBe('connecting');
+    f.page.ionViewWillLeave();
+    await pending; await turn();
+    expect(f.page.sessionReady).toBe(false);
+    expect(f.page.phase).toBe('error');
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(wiFiProvCloudBoundary.blocked).toBe(false);
   });
 
   it('a late fixed read after real stop cannot restore the owner, scan or resume identity work', async () => {

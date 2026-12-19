@@ -1799,6 +1799,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       try {
         const info = await readSystemConnectedConfigInfo(WiFiProv, this.capabilities, connected,
           () => this.checkAccount(expected!));
+        // A leave or disconnect can retire the session between the decoder's
+        // final native check and this continuation. Never publish that result.
+        this.checkAccount(expected!);
         if (this.suspendedHandoff) {
           this.assertHandoffContext();
           assertWiFiProvSoftApHandoff(this.suspendedHandoff.checkpoint, owner, info);
@@ -3156,10 +3159,14 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
                 return;
               }
             }
+            // After acquisition the manual fixed read still uses 'connecting'.
+            // A disconnect here must retire the generation before its reply.
+            const readingHotspotInfo = this.phase === 'connecting' && this.readOnlySoftAp
+              && selected?.transport === 'softap' && !!this.softApIsolatedOwner;
             // A failed identity check can leave the hotspot connected and
             // permits a fresh Wi-Fi scan. Retire that scan on link loss too.
             if (event.state === 'disconnected' && this.softApCloudLease
-                && (this.phase === 'ready' || (this.phase === 'error' && selected?.transport === 'softap'
+                && (readingHotspotInfo || this.phase === 'ready' || (this.phase === 'error' && selected?.transport === 'softap'
                   && selected.connected && !this.completionAttempt))
                 && !this.isProvisioning && !this.pendingWiFi && !this.unknownWiFi) {
               this.suspendPage('与设备热点的连接已断开，请确认热点后手动重新开始。');
