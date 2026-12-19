@@ -184,6 +184,7 @@
     "BLE_REGISTRATION_READY_DESCRIPTION": "The original Wi-Fi card and device authorization are unchanged. Registration does not confirm a control command.",
     "BLE_REGISTRATION_PRESENCE_PENDING": "裝置卡已註冊，藍牙附近狀態尚待裝置確認。本次不會自動重試。",
     "BLE_REGISTRATION_REJECTED": "本次新增未建立新裝置卡。請檢查原裝置的藍牙運行狀態後重新新增。",
+    "BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT": "新增時偵測到另一塊板正在連接這張 Wi-Fi 裝置卡，未建立藍牙卡。請核對原板的連線和授權碼。",
     "BLE_REGISTRATION_LIMIT": "No device slots are available. The original device is unchanged.",
     "BLE_REGISTRATION_EXISTS": "This device already has a Bluetooth registration or a pending addition. Read its original result.",
     "BLE_REGISTRATION_ADMIN_REQUIRED": "This phone does not have the original administrator credential. Signing in cannot restore it.",

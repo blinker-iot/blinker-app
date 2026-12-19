@@ -40,7 +40,7 @@
             {{ 'DEVICE_GUIDE.BLE_REGISTRATION_READ' | translate }}
           </button>
           } @else {
-            <p role="status">{{ 'DEVICE_GUIDE.BLE_REGISTRATION_REJECTED' | translate }}</p>
+            <p role="status">{{ registration.rejectionKey(record) | translate }}</p>
           }
           @if (registration.canContinue(record)) {
             <button type="button" class="ble-registration-continue" [disabled]="registrationBlocked" (click)="registration.continuePrepared(record)">

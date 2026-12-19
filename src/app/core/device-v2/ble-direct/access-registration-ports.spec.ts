@@ -1,7 +1,7 @@
 import '@angular/compiler';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { HttpHeaders, HttpResponse } from '@angular/common/http';
-import { Observable, of } from 'rxjs';
+import { HttpClient, HttpErrorResponse, HttpHeaders, HttpRequest, HttpResponse } from '@angular/common/http';
+import { Observable, of, throwError } from 'rxjs';
 const values = vi.hoisted(() => new Map<string, string>());
 vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
   keys: vi.fn(async () => [...values.keys()]), getItem: vi.fn(async (key: string) => values.get(key) ?? null),
@@ -9,7 +9,9 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
   removeItem: vi.fn(async (key: string) => { values.delete(key); }),
 } }));
 import { API, isGatewayUrl } from '../../../configs/api.config';
-import { GATEWAY_NO_AUTH_REPLAY } from '../../injectable/server.interceptor';
+import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_PRESERVE_CONFLICT, ServerInterceptor } from '../../injectable/server.interceptor';
+import { DataService } from '../../services/data.service';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../services/auth-session-scope';
 import { HttpAccessRegistrationApi } from './access-registration-api';
 import { AccessRegistrationIntent } from './access-registration-contract';
 import { SecureAccessRegistrationCheckpoints, snapshotCheckpoint } from './access-registration-checkpoints';
@@ -22,6 +24,7 @@ const scope = { authority: 'https://fixture.invalid', accountId: 'owner' };
 const root = { deviceInstanceId: b64(16, 1), accessEpoch: 1, controllerId: b64(16, 2),
   credentialVersion: 1 as const, adminFingerprint: b64(32, 3), cloudCredentialVersion: 1 };
 const source = 'device_11111111-1111-4111-8111-111111111111', targetId = 'ble_AAECAwQFBgcICQoLDA0ODw';
+const rejectedCodes = ['ACCESS_REGISTRATION_ROOT_OPERATION_PENDING', 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT'] as const;
 function fixture(afterCommitted?: (...args: any[]) => Promise<void>) {
   const request = { requestId: b64(16, 4), sourceLogicalDeviceId: source,
     targetProduct: 'ble_direct' as const, name: 'Fixture card', expectedRoot: { ...root } };
@@ -60,6 +63,7 @@ describe('registration account HTTP and checkpoints', () => {
     const [method, url, options] = http.request.mock.calls[0] as any;
     expect(method).toBe('POST'); expect(url).toBe(API.DEVICE_V2.ACCESS_REGISTRATION_INTENTS);
     expect(options.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    expect(options.context.get(GATEWAY_PRESERVE_CONFLICT)).toBe(true);
     expect(options.body).toEqual(f.request); expect(JSON.stringify(options)).not.toContain('do-not-project');
     await api.read(f.intent.intentId, f.signal);
     http.request.mockReturnValueOnce(of(response(f.committed)));
@@ -72,9 +76,49 @@ describe('registration account HTTP and checkpoints', () => {
       API.DEVICE_V2.ACCESS_REGISTRATION_INTENTS, API.DEVICE_V2.ACCESS_REGISTRATION_INTENT(f.intent.intentId),
       API.DEVICE_V2.ACCESS_REGISTRATION_COMMIT(f.intent.intentId), API.DEVICE_V2.ACCESS_REGISTRATION_CANCEL(f.intent.intentId)]);
     for (const url of http.request.mock.calls.map((value: any) => value[1])) expect(isGatewayUrl(url)).toBe(true);
+    for (const call of http.request.mock.calls.slice(1) as any[])
+      expect(call[2].context.get(GATEWAY_PRESERVE_CONFLICT)).toBe(false);
     for (const suffix of ['/arbitrary', '/commit/extra', '?token=x', '#x'])
       expect(isGatewayUrl(API.DEVICE_V2.ACCESS_REGISTRATION_INTENT(f.intent.intentId) + suffix)).toBe(false);
   });
+  it.each(rejectedCodes)('checks original prepare HTTP 409 through ServerInterceptor for %s', async errorCode => {
+    const data = new DataService();
+    (data as any)._auth = { uuid: 'synthetic-owner', accessToken: 'synthetic-access', refreshToken: 'synthetic-refresh' };
+    bindAuthSessionScope(data.auth!, captureAuthSessionScope(), () => true);
+    const url = API.DEVICE_V2.ACCESS_REGISTRATION_INTENTS;
+    const valid = { status: 409, errorCode, data: null, errorMessage: 'Device access request failed' };
+    const headers = new HttpHeaders({ 'Cache-Control': 'private, no-store' });
+    const cases = [
+      { error: valid, terminal: true },
+      { error: { ...valid, errorMessage: 'Complete the existing presence operation first' }, terminal: true },
+      { error: { ...valid, errorCode: [errorCode] } },
+      { error: { status: 409, code: errorCode, errorMessage: valid.errorMessage, data: null } },
+      { error: { ...valid, code: 'ROOT_CONTEXT_CHANGED' } },
+      { error: { ...valid, status: 503 } }, { error: { ...valid, data: {} } },
+      { error: JSON.stringify(valid) }, { error: valid, headers: new HttpHeaders() },
+      { error: valid, redirected: true }, { error: valid, url: url + '/commit' },
+    ];
+    for (const { terminal, ...options } of cases) {
+      values.clear();
+      const f = fixture();
+      const backend = { handle: vi.fn((request: HttpRequest<unknown>) => {
+        expect(request.headers.get('Authorization')).toBe('Bearer synthetic-access');
+        return throwError(() => new HttpErrorResponse({ status: 409, headers, url, ...options }));
+      }) };
+      const interceptor = new ServerInterceptor(backend, { navigateRoot: vi.fn() } as any, data);
+      const api = new HttpAccessRegistrationApi(new HttpClient({ handle: request => interceptor.intercept(request, backend) }));
+      f.api.prepare.mockImplementationOnce(() => api.prepare(f.request, f.signal));
+      const operation = f.coordinator.begin(f.request, f.target, f.signal);
+      if (terminal) await expect(operation).rejects.toMatchObject({ httpStatus: 409, code: errorCode });
+      else await expect(operation).rejects.toThrow('ACCESS_REGISTRATION_RESPONSE_INVALID');
+      const record = await f.checkpoints.load(f.request.requestId);
+      expect(record?.phase).toBe(terminal ? 'rejected' : 'unknown');
+      expect(record?.prepareRejection?.code).toBe(terminal ? errorCode : undefined);
+      expect(backend.handle).toHaveBeenCalledOnce();
+      expect(f.api.commit).not.toHaveBeenCalled();
+    }
+  });
+
   it('rejects a cacheable or miscorrelated response, and cancellation unsubscribes without retry', async () => {
     const f = fixture(), http = { request: vi.fn(() => of(response(f.intent, false))) }, api = new HttpAccessRegistrationApi(http as any);
     await expect(api.read(f.intent.intentId, f.signal)).rejects.toThrow('RESPONSE_INVALID');
@@ -123,8 +167,8 @@ describe('registration account HTTP and checkpoints', () => {
       expect(await f.checkpoints.load(f.request.requestId)).toBeDefined();
     }
   });
-  it('strictly validates the one rejected prepare terminal tuple and preserves the original request journal', async () => {
-    const f = fixture(), rejection = { httpStatus: 409 as const, code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' as const };
+  it.each(rejectedCodes)('strictly validates rejected prepare %s and preserves the original request journal', async code => {
+    const f = fixture(), rejection = { httpStatus: 409 as const, code };
     const terminal = { request: f.request, commitId: b64(16, 8), phase: 'rejected' as const,
       prepareRejection: rejection, localReferencePending: false };
     values.set('request_journal_fixture', 'preserved');
@@ -155,14 +199,13 @@ describe('registration explicit coordinator ports', () => {
     expect(order).toEqual(['local-pending', 'new-auth', 'commit', 'active']);
     expect(f.session.close).toHaveBeenCalledOnce(); expect((await f.checkpoints.load(f.request.requestId))?.phase).toBe('committed');
   });
-  it('records only an exact pre-intent pending-root 409 as rejected, without fabricating an intent or recovery read', async () => {
-    const f = fixture(), failure = new GatewayHttpError({ httpStatus: 409,
-      code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING', message: 'Complete the existing presence operation first' });
+  it.each(rejectedCodes)('records prepare 409 %s as rejected, without fabricating an intent or recovery read', async code => {
+    const f = fixture(), failure = new GatewayHttpError({ httpStatus: 409, code, message: 'Prepare declined' });
     f.api.prepare.mockRejectedValueOnce(failure);
     await expect(f.coordinator.begin(f.request, f.target, f.signal)).rejects.toBe(failure);
     expect(await f.checkpoints.load(f.request.requestId)).toEqual({ request: f.request, commitId: expect.any(String),
       phase: 'rejected', localReferencePending: false, prepareRejection: {
-        httpStatus: 409, code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' } });
+        httpStatus: 409, code } });
     await expect(f.coordinator.recover(f.request.requestId, f.signal)).rejects.toThrow('PREPARE_REJECTED');
     expect(f.api.read).not.toHaveBeenCalled(); expect(f.client.authenticateAccessRegistration).not.toHaveBeenCalled();
     expect(f.api.commit).not.toHaveBeenCalled(); expect(f.references.prepareAccessRegistrationReference).not.toHaveBeenCalled();
@@ -171,6 +214,8 @@ describe('registration explicit coordinator ports', () => {
   });
   it.each([
     [404, 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING'], [503, 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING'],
+    [404, 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT'], [503, 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT'],
+    [409, 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT_EXTRA'],
     [409, 'ROOT_CONTEXT_CHANGED'], [404, 'ACCESS_REGISTRATION_NOT_FOUND'],
   ])('keeps prepare HTTP %s / %s uncertain rather than broadening the narrow rejection', async (httpStatus, code) => {
     const f = fixture(); f.api.prepare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus, code, message: 'Fixture failure' }));
@@ -185,21 +230,25 @@ describe('registration explicit coordinator ports', () => {
     await expect(f.coordinator.clearResolved(f.request.requestId, f.signal)).rejects.toThrow('RECOVERY_REQUIRED');
     expect(f.api.prepare).toHaveBeenCalledOnce();
   });
-  it.each([Error('TIMEOUT'), { name: 'GatewayHttpError', httpStatus: 409,
-    code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' }])('keeps transport failures and look-alike objects as UNKNOWN', async failure => {
+  it.each([Error('TIMEOUT'), ...rejectedCodes.map(code => ({ name: 'GatewayHttpError', httpStatus: 409, code }))])(
+    'keeps transport failures and look-alike objects as UNKNOWN', async failure => {
     const f = fixture(); f.api.prepare.mockRejectedValueOnce(failure);
     await expect(f.coordinator.begin(f.request, f.target, f.signal)).rejects.toBe(failure);
     expect((await f.checkpoints.load(f.request.requestId))?.phase).toBe('unknown');
     expect((await f.checkpoints.load(f.request.requestId))?.prepareRejection).toBeUndefined();
   });
-  it('keeps the same pending-root 409 UNKNOWN when it occurs at commit after a prepared intent exists', async () => {
-    const f = fixture(); f.api.commit.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409,
-      code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING', message: 'Concurrent root operation' }));
-    await expect(f.coordinator.begin(f.request, f.target, f.signal)).rejects.toThrow('Concurrent root operation');
+  it.each(rejectedCodes)('keeps 409 %s UNKNOWN at commit and on recovery of a prepared intent', async code => {
+    const f = fixture(), failure = new GatewayHttpError({ httpStatus: 409, code, message: 'Concurrent root operation' });
+    f.api.commit.mockRejectedValueOnce(failure);
+    await expect(f.coordinator.begin(f.request, f.target, f.signal)).rejects.toBe(failure);
     const record = await f.checkpoints.load(f.request.requestId);
     expect(record?.phase).toBe('unknown'); expect(record?.unknownOperation).toBe('commit');
     expect(record?.intent?.state).toBe('prepared'); expect(record?.prepareRejection).toBeUndefined();
     expect(f.session.close).toHaveBeenCalledOnce();
+    f.api.read.mockRejectedValueOnce(failure);
+    await expect(f.coordinator.recover(f.request.requestId, f.signal)).rejects.toBe(failure);
+    expect(await f.checkpoints.load(f.request.requestId)).toEqual(record);
+    expect(f.api.commit).toHaveBeenCalledOnce();
   });
   it('initializes presence only after settled commit and before closing this fresh Method2 session', async () => {
     const order: string[] = [], setup = vi.fn(async () => { order.push('presence'); });

@@ -1,5 +1,5 @@
 import { AccessRegistrationApi, AccessRegistrationRequest, sameIntent } from './access-registration-api';
-import { AccessRegistrationCheckpoint, AccessRegistrationCheckpoints, snapshotCheckpoint } from './access-registration-checkpoints';
+import { AccessRegistrationCheckpoint, AccessRegistrationCheckpoints, isPrepareRejectionCode, snapshotCheckpoint } from './access-registration-checkpoints';
 import { AccessRegistrationIntent, accessRegistrationRootTuple, validateAccessRegistrationIntent } from './access-registration-contract';
 import { BleDirectClient } from './client';
 import { CapacitorBleControllerCredentialStore } from './credential-store';
@@ -36,13 +36,12 @@ export class AccessRegistrationCoordinator {
     let intent: AccessRegistrationIntent;
     try { intent = await this.api.prepare(checkpoint.request, signal); }
     catch (error) {
-      // The repository replays an existing intent before this exact guard;
-      // this response is only possible before new intent/reservation writes.
-      if (error instanceof GatewayHttpError && error.httpStatus === 409
-        && error.code === 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING') {
+      // The gateway replays an existing intent before these prepare guards.
+      // The same status or code at commit must remain recoverable.
+      if (error instanceof GatewayHttpError && error.httpStatus === 409 && isPrepareRejectionCode(error.code)) {
         this.check(signal);
         await this.checkpoints.save({ ...checkpoint, phase: 'rejected', localReferencePending: false,
-          prepareRejection: { httpStatus: 409, code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' } });
+          prepareRejection: { httpStatus: 409, code: error.code } });
         this.check(signal);
       } else await this.unknown(checkpoint, 'prepare', signal);
       throw error;

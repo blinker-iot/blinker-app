@@ -87,6 +87,11 @@ export class BleAccessRegistrationGuide {
         && ['cancelled', 'expired', 'invalidated'].includes(record.intent?.state ?? '')));
   }
 
+  rejectionKey(record: AccessRegistrationCheckpoint): string {
+    return record.prepareRejection?.code === 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT'
+      ? 'DEVICE_GUIDE.BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT' : 'DEVICE_GUIDE.BLE_REGISTRATION_REJECTED';
+  }
+
   // Leave, background and account replacement cancel work, not the durable
   // server intent. In particular UNKNOWN must never cause another POST.
   retire(clear = false): void {
@@ -140,8 +145,17 @@ export class BleAccessRegistrationGuide {
         : 'DEVICE_GUIDE.BLE_REGISTRATION_CLOSED';
     } catch (error) {
       if (!this.current(generation)) return;
-      this.errorKey = registrationErrorKey(error);
+      // Only a newly persisted prepare rejection can confirm that no card
+      // was created. Its row already explains what to do. A commit failure
+      // with the same error code is still unresolved.
+      const source = phase === 'registering' && !this.selection?.requestId ? this.selection?.sourceId : undefined;
+      const previous = new Set(this.records.map(record => record.request.requestId));
       await this.readLocal(generation);
+      if (!this.current(generation)) return;
+      if (!source || !this.records.some(record => record.phase === 'rejected'
+        && record.request.sourceLogicalDeviceId === source && !previous.has(record.request.requestId))) {
+        this.errorKey ||= registrationErrorKey(error);
+      }
     } finally { this.finish(generation, abort); }
   }
   private current(generation: number): boolean { return generation === this.generation && this.available(); }
@@ -169,7 +183,9 @@ function registrationErrorKey(error: unknown): string {
   const code = value?.code ?? value?.error?.errorCode ?? value?.message ?? '';
   if (code === 'DEVICE_LIMIT_REACHED') return 'DEVICE_GUIDE.BLE_REGISTRATION_LIMIT';
   if (code === 'PRODUCT_ALREADY_REGISTERED') return 'DEVICE_GUIDE.BLE_REGISTRATION_EXISTS';
-  if (code === 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING') return 'DEVICE_GUIDE.BLE_REGISTRATION_REJECTED';
+  // The local initial-presence check can stop before a checkpoint exists.
+  if (error instanceof Error && !value?.code && error.message === 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING')
+    return 'DEVICE_GUIDE.BLE_REGISTRATION_REJECTED';
   if (/CREDENTIAL_NOT_FOUND|SOURCE_ACTIVE_REQUIRED|LOCAL_ADMIN/.test(code)) return 'DEVICE_GUIDE.BLE_REGISTRATION_ADMIN_REQUIRED';
   if (/CONTEXT_CHANGED|AMBIGUOUS|STALE|SCOPE_CHANGED|TARGET_REQUIRED/.test(code)) return 'DEVICE_GUIDE.BLE_REGISTRATION_CONTEXT_CHANGED';
   if (/CAPABILITY_REQUIRED|DIRECT_REQUIRED/.test(code)) return 'DEVICE_GUIDE.BLE_REGISTRATION_UNSUPPORTED';

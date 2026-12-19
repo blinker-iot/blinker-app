@@ -237,6 +237,7 @@
     "BLE_REGISTRATION_READY_DESCRIPTION": "原 Wi-Fi 设备卡和设备授权保持不变。注册确认不等于控制指令已执行。",
     "BLE_REGISTRATION_PRESENCE_PENDING": "设备卡已注册，蓝牙附近状态尚待设备确认。本次不会自动重试。",
     "BLE_REGISTRATION_REJECTED": "本次添加未创建新设备卡。请检查原设备的蓝牙运行状态后重新添加。",
+    "BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT": "添加时检测到另一块板在连接这张 Wi-Fi 设备卡，未创建蓝牙卡。请核对原板的连接和授权码。",
     "BLE_REGISTRATION_LIMIT": "设备额度已用满，原设备保持不变。",
     "BLE_REGISTRATION_EXISTS": "该设备已有蓝牙注册或正在添加，请读取原结果。",
     "BLE_REGISTRATION_ADMIN_REQUIRED": "此手机缺少原管理员凭据；重新登录不能恢复该凭据。",

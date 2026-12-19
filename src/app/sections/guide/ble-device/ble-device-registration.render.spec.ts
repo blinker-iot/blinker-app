@@ -5,6 +5,7 @@ import { provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
@@ -160,6 +161,38 @@ describe('IP-2 original BLE guide explicit product registration', () => {
     expect(f.element.querySelector<HTMLButtonElement>('.ble-registration-sources button')?.disabled).toBe(false);
     expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
     expect(f.ble.beginAccessRegistration).not.toHaveBeenCalled();
+  });
+  it('explains a different active board after an explicit rejection, without showing an uncertain result', async () => {
+    const code = 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT';
+    const rejected = { ...checkpoint('rejected'), localReferencePending: false, prepareRejection: { httpStatus: 409, code } };
+    const f = await render();
+    await f.click('.ble-registration-sources button');
+    f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([rejected]);
+    f.ble.beginAccessRegistration.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409, code, message: 'Fixture' }));
+    await f.click('.ble-registration-targets button');
+    const message = dictionary.DEVICE_GUIDE.BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT;
+    expect(message).toContain('另一块板');
+    expect(f.element.querySelector('.ble-registration-records [role="status"]')?.textContent).toContain(message);
+    expect(f.element.querySelector('[role="alert"]')).toBeNull();
+    expect(f.element.textContent).not.toContain(code);
+    expect(f.element.querySelector('.ble-registration-read')).toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.ble-registration-sources button')?.disabled).toBe(false);
+    expect(f.ble.beginAccessRegistration).toHaveBeenCalledOnce();
+    expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
+  });
+  it('keeps an unconfirmed commit recoverable when the same error arrives without a rejected prepare', async () => {
+    const f = await render();
+    await f.click('.ble-registration-sources button');
+    f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([{ ...checkpoint(), unknownOperation: 'commit' }]);
+    f.ble.beginAccessRegistration.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409,
+      code: 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT', message: 'Fixture' }));
+    await f.click('.ble-registration-targets button');
+    expect(f.element.querySelector('[role="alert"]')?.textContent).toContain(dictionary.DEVICE_GUIDE.BLE_REGISTRATION_UNCONFIRMED);
+    expect(f.element.textContent).not.toContain(dictionary.DEVICE_GUIDE.BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT);
+    expect(f.element.querySelector('.ble-registration-read')).not.toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.ble-registration-sources button')?.disabled).toBe(true);
+    expect(f.ble.beginAccessRegistration).toHaveBeenCalledOnce();
+    expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
   });
   it('reports missing Direct runtime candidates without starting an empty-root enrollment or prepare', async () => {
     const f = await render(); f.ble.discoverAccessRegistrationTargets.mockResolvedValueOnce([]);

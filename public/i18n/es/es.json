@@ -184,6 +184,7 @@
     "BLE_REGISTRATION_READY_DESCRIPTION": "The original Wi-Fi card and device authorization are unchanged. Registration does not confirm a control command.",
     "BLE_REGISTRATION_PRESENCE_PENDING": "The card is registered. Nearby status still needs device confirmation; no automatic retry will run.",
     "BLE_REGISTRATION_REJECTED": "No new card was created. Check the original device's Bluetooth runtime before adding it again.",
+    "BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT": "Otra placa estaba conectándose a esta tarjeta de dispositivo Wi-Fi. No se creó la tarjeta Bluetooth. Revisa la conexión y el código de autorización de la placa original.",
     "BLE_REGISTRATION_LIMIT": "No device slots are available. The original device is unchanged.",
     "BLE_REGISTRATION_EXISTS": "This device already has a Bluetooth registration or a pending addition. Read its original result.",
     "BLE_REGISTRATION_ADMIN_REQUIRED": "This phone does not have the original administrator credential. Signing in cannot restore it.",
