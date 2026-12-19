@@ -40,6 +40,32 @@ describe('Original device cards', () => {
     expect(legacyDeviceImage({ displayName: '盆栽养护' })).toBe('plant1');
     expect(legacyDeviceImage({ displayName: '客厅风扇' })).toBe('fan');
   });
+  it('replaces a broken illustration once, keeps the route and restores a new source', () => {
+    const fixture = TestBed.createComponent(Gallery);
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const page = fixture.componentInstance;
+    const previous = root.querySelector('img.device-art')!;
+    previous.dispatchEvent(new Event('error'));
+    fixture.detectChanges();
+    const fallback = root.querySelector('svg.device-art');
+    expect(fallback).not.toBeNull();
+    expect(root.querySelector('img')).toBeNull();
+    expect(root.querySelector('a')?.getAttribute('href')).toBe('/detail');
+    fallback!.dispatchEvent(new Event('error'));
+    page.record.update(r => ({ ...r, snapshot: { ...r.snapshot, displayName: '养护' } }));
+    fixture.detectChanges();
+    expect(root.querySelector('svg.device-art')).toBe(fallback);
+    expect(root.querySelector('img')).toBeNull();
+    page.record.update(r => ({ ...r, snapshot: { ...r.snapshot, display: { image: 'fan.png' } } }));
+    fixture.detectChanges();
+    previous.dispatchEvent(new Event('error'));
+    fixture.detectChanges();
+    expect(root.querySelector('svg.device-art')).toBeNull();
+    expect(root.querySelector('img')?.getAttribute('src')).toBe('img/legacy-import/devices/fan.png');
+    expect(root.querySelector('.device-name')?.textContent).toContain('养护');
+  });
+
   it('shows the import state, never legacy power, and resets the previous item on reuse', () => {
     const fixture = TestBed.createComponent(Gallery);
     fixture.detectChanges();

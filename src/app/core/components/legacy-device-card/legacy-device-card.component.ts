@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, Input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Input, type OnChanges, type SimpleChanges } from '@angular/core';
 import { canUseLegacySource, type LegacyImportRecord } from '../../model/legacy-import.model';
 import { legacyDeviceImage } from '../../model/legacy-device-image';
 
@@ -25,7 +25,18 @@ export class LegacyDeviceGrid {}
     <div class="card-face">
       <div class="art-row">
         @if (image) {
-          <img class="device-art" [src]="image" alt="" loading="lazy" decoding="async" />
+          @if (artFailed) {
+            <svg class="device-art" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+              <rect x="8" y="8" width="48" height="48" rx="11" fill="#dceefa" />
+              <g stroke="#438bcc" stroke-width="3" stroke-linecap="round">
+                <path d="M23 14v36M32 14v36M41 14v36M14 23h36M14 32h36M14 41h36" />
+                <rect x="19" y="19" width="26" height="26" rx="5" fill="#fff" />
+              </g>
+              <rect x="26" y="26" width="12" height="12" rx="3" fill="#438bcc" />
+            </svg>
+          } @else {
+            <img class="device-art" [src]="image" alt="" loading="lazy" decoding="async" (error)="artFailed = true" />
+          }
         } @else {
           <div class="device-art" aria-hidden="true"><ng-content select="[customArt]" /></div>
         }
@@ -49,13 +60,18 @@ export class LegacyDeviceGrid {}
   `,
   styleUrl: './legacy-device-face.scss',
 })
-export class LegacyDeviceFace {
+export class LegacyDeviceFace implements OnChanges {
   @Input({ required: true }) name!: string;
   @Input({ required: true }) image!: string;
   @Input({ required: true }) status!: string;
   @Input() active = false;
   @Input() bluetooth = false;
   @Input() hasNote = false;
+  protected artFailed = false;
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['image']) this.artFailed = false;
+  }
 }
 
 // Keep navigation on the anchor. A legacy snapshot carries no live power or presence data.
