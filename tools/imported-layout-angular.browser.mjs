@@ -581,6 +581,15 @@ try {
   await page.setViewportSize({width:320, height:685});
   // The first free 4x4 slot in the greenhouse is below a compact phone's fold.
   // Check where the app puts it before Playwright has any chance to scroll.
+  // Reproduce a WebView that misses an intersection after a scripted jump.
+  await page.evaluate(() => {
+    window.savedObserver = window.IntersectionObserver;
+    window.IntersectionObserver = class extends window.savedObserver {
+      observe(target) {
+        if (!target.classList.contains('edit-start')) super.observe(target);
+      }
+    };
+  });
   await layout.locator('.more').click();
   await openEditor();
   await wholeBoard();
@@ -602,6 +611,14 @@ try {
   });
   console.log('relocated greenhouse control', revealed);
   assert.ok(revealed.cancel >= 0 && revealed.start >= revealed.header && revealed.end <= revealed.toolbar);
+  await page.waitForFunction(() => {
+    const bar = getComputedStyle(document.querySelector('.edit-header'));
+    return bar.backgroundColor === 'rgb(245, 245, 245)' && bar.color === 'rgb(85, 85, 85)';
+  });
+  await page.evaluate(() => {
+    window.IntersectionObserver = window.savedObserver;
+    delete window.savedObserver;
+  });
   await capture('revealed');
   await cancelEditor();
   await page.waitForFunction(() => document.querySelector('gridster-item[data-key="sw0"]').getBoundingClientRect().top > 0);

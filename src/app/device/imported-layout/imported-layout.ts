@@ -100,10 +100,16 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       marker.classList.add('scrolled');
       return;
     }
-    this.topObserver = new IntersectionObserver(([entry]) => {
-      marker.classList.toggle('scrolled', !entry.isIntersecting);
-    });
+    this.topObserver = new IntersectionObserver(() => this.syncToolbar());
     this.topObserver.observe(marker);
+  }
+
+  private syncToolbar(): void {
+    const marker = this.top;
+    if (!marker?.isConnected || !marker.clientHeight) return;
+    const header = marker.nextElementSibling;
+    if (!header) return;
+    marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
   }
 
   ngOnDestroy(): void { this.topObserver?.disconnect(); }
@@ -423,7 +429,14 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
           const page = item.el.closest('.device-page');
           const header = page?.querySelector('.edit-header')?.getBoundingClientRect().bottom ?? 0;
           const palette = page?.querySelector('nav')?.getBoundingClientRect().top ?? innerHeight;
-          if (box.top < header || box.bottom > palette) item.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+          if (box.top < header || box.bottom > palette) {
+            item.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            // On Android a programmatic jump inside ion-content can leave
+            // the observer at its old state. Measure after the scroll lands.
+            requestAnimationFrame(() => {
+              if (this.editing && this.cells.includes(replacement)) this.syncToolbar();
+            });
+          }
         });
       };
     }
