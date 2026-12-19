@@ -390,6 +390,77 @@ describe('V2 task pages', () => {
     expect(taskErrorText({ code: 'TASK_OUTCOME_UNKNOWN' })).toContain('不是只读查询');
     await status.forget(); expect(f.timer.forget).toHaveBeenCalledWith(f.timer.journal);
   });
+  it.each(['timer', 'device', 'grant', 'view', 'eligibility', 'unchanged'])(
+    'keeps retry bound to the device and grant that opened its confirmation: %s', async change => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const journal = { held: false, pending: { operation: 'start', requestId: 'reviewed' } };
+      const timer = Object.assign(f.timer, { id: 'device_a', canRetry: true, editScope: {}, journal });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (change === 'timer') status.timer = { ...timer } as any;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'view') timer.generation++;
+        if (change === 'eligibility') timer.canRetry = false;
+        return { role: 'confirm' };
+      });
+      await status.retry();
+      if (change === 'unchanged') expect(timer.retry).toHaveBeenCalledExactlyOnceWith(journal);
+      else expect(timer.retry).not.toHaveBeenCalled();
+    });
+  it('passes the reviewed payload to the service even if the live journal is mutated during confirmation', async () => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const journal = { held: false, pending: { operation: 'start', requestId: 'reviewed' } };
+    status.timer = Object.assign(f.timer, { canRetry: true, journal }) as any;
+    f.dismissal.mockImplementationOnce(async () => {
+      journal.pending.requestId = 'other';
+      return { role: 'confirm' };
+    });
+    await status.retry();
+    expect(f.timer.retry).toHaveBeenCalledExactlyOnceWith({ held: false, pending: { operation: 'start', requestId: 'reviewed' } });
+  });
+  it.each(['timer', 'device', 'view', 'grant', 'revision', 'journal', 'request', 'sync', 'held', 'eligibility', 'cancel'])(
+    'does not stop tracking after the reviewed task changes or confirmation is cancelled: %s', async change => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const pending = { operation: 'start', requestId: 'original' };
+      const journal = { pending, held: true, authority: { operation: 'initialize', requestId: 'sync' } };
+      const timer = Object.assign(f.timer, { canReviewPending: true, editScope: {}, pending, journal });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (change === 'timer') status.timer = { ...timer } as any;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'view') timer.generation++;
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'revision') timer.revision++;
+        if (change === 'journal') timer.journal = structuredClone(journal);
+        if (change === 'request') journal.pending.requestId = 'replacement';
+        if (change === 'sync') journal.authority.requestId = 'replacement';
+        if (change === 'held') journal.held = false;
+        if (change === 'eligibility') timer.canReviewPending = false;
+        return { role: change === 'cancel' ? 'cancel' : 'confirm' };
+      });
+      await status.forget();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(timer.forget).not.toHaveBeenCalled();
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+    });
+  it.each(['current', 'device', 'journal'])('scopes an uncertain stop-tracking result to the reviewed request: %s', async change => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const pending = { operation: 'start', requestId: 'original' }, journal = { pending, held: false };
+    const timer = Object.assign(f.timer, { canReviewPending: true, pending, journal });
+    status.timer = timer as any;
+    timer.forget.mockImplementationOnce(async () => {
+      if (change === 'device') timer.id = 'device_b';
+      if (change === 'journal') timer.journal = { held: false };
+      throw new Error('TASK_READBACK_TIMEOUT');
+    });
+    await status.forget();
+    expect(timer.forget).toHaveBeenCalledExactlyOnceWith(journal);
+    expect(status.error).toBe(change === 'current' ? '停止追踪的结果尚未确认，请刷新核对。' : '');
+    timer.journal = { held: false };
+    expect(status.error).toBe('');
+  });
   it('Manifest hints cannot introduce any extra scheduling target; progress is not physical output proof', () => {
     const manifest = { revision: 1, fingerprint: 'a'.repeat(64), fields: [
       { id: 1, key: 'level', kind: 0, type: 2, access: 3, constraints: { maximum: 10 } },

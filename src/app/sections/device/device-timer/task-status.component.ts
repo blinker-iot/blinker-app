@@ -41,7 +41,7 @@ import { taskOperationText } from './device-timer.models';
     @if (timer.pending) {
       <section class="task-pending surface-card" aria-label="未确认请求">
         <strong>尚未确认：{{ operationText(timer.pending.operation) }}</strong>
-        <p>断线不代表未执行；原请求和日志已保留，不自动生成新请求。</p>
+        <p>断线后设备可能已经执行操作。请查询当前任务核对，应用不会自动重发。</p>
         @if (timer.journal.carrierRecord) {
           <p>查询当前任务只读取设备上的任务列表，不会重新下发原蓝牙请求。停止本地追踪不会取消设备任务。</p>
         } @else {
@@ -70,7 +70,8 @@ import { taskOperationText } from './device-timer.models';
 })
 export class TaskStatusComponent {
   @Input({ required: true }) timer!: TimerService;
-  error = '';
+  private feedback?: { current: () => boolean; text: string };
+  get error(): string { return this.feedback?.current() ? this.feedback.text : ''; }
   readonly operationText = taskOperationText;
   constructor(@Inject(AlertController) private readonly alerts: AlertController) {}
   async initialize(): Promise<void> {
@@ -93,38 +94,60 @@ export class TaskStatusComponent {
     const { id, editScope, generation, journal } = timer;
     const current = () => this.timer === timer && timer.id === id && timer.generation === generation
       && timer.editScope === editScope && timer.journal === journal;
-    this.error = '';
+    this.feedback = undefined;
     try {
       const expired = await timer.checkAuthority(journal);
       if (!current()) return;
       if (!expired) {
-        this.error = '暂时无法确认这次申请未签发，已保留原记录。请稍后再核对。';
+        this.feedback = { current, text: '暂时无法确认这次申请未签发，已保留原记录。请稍后再核对。' };
         return;
       }
       if (!timer.canCheckAuthority || !await this.confirm('结束这次授权申请？',
         '服务端已确认申请过期且从未签发。只结束这次申请的追踪，其他任务和请求不变。需要时请重新确认授权。')) return;
       if (current() && timer.canCheckAuthority) await timer.releaseAuthority(journal, true);
     } catch {
-      if (current()) this.error = '未能核对授权记录，请刷新后再查看。';
+      if (current()) this.feedback = { current, text: '未能核对授权记录，请刷新后再查看。' };
     }
   }
   async retry(): Promise<void> {
-    if (!this.timer.canRetry) return;
-    const expected = this.timer.journal;
-    if (await this.confirm('恢复原请求？', '使用原请求号和参数重新提交；如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。'))
-      await this.timer.retry(expected);
+    const timer = this.timer;
+    if (!timer.canRetry) return;
+    const { id, editScope } = timer;
+    // The service compares this snapshot with both the view and durable intent.
+    // Never substitute a different device or retry a payload edited in place.
+    const expected = JSON.parse(JSON.stringify(timer.journal)) as typeof timer.journal;
+    if (!await this.confirm('恢复原请求？', '使用原请求号和参数重新提交。如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。')) return;
+    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope || !timer.canRetry) return;
+    await timer.retry(expected);
   }
   async forget(): Promise<void> {
-    const expected = this.timer.journal;
-    if (!expected.pending || !this.timer.canReviewPending) return;
-    if (await this.confirm('仅停止追踪，不取消任务', '你已核对本次查询的任务表。原操作或授权同步可能已执行或仍在处理；只停止这两项的本地追踪，不撤销设备任务，也不自动重发。'))
-      try { await this.timer.forget(expected); } catch { this.error = '未能停止追踪；原请求仍保留，请重新查询核对。'; }
+    const timer = this.timer;
+    const { id, editScope, generation, revision, journal } = timer;
+    if (!journal.pending || !timer.canReviewPending) return;
+    // The review covers this table and both request IDs, even when a new
+    // device or BLE grant has the same revision and page generation.
+    const request = journal.pending.requestId, authority = journal.authority?.requestId;
+    const reviewed = JSON.stringify(journal);
+    const current = () => this.timer === timer && timer.id === id && timer.generation === generation
+      && timer.editScope === editScope && timer.revision === revision && timer.journal === journal
+      && journal.pending?.requestId === request && journal.authority?.requestId === authority;
+    if (!await this.confirm('仅停止追踪，不取消任务',
+      '你已核对本次查询的任务表。原操作或授权同步可能已执行或仍在处理。只停止这两项的本地追踪，不撤销设备任务，也不自动重发。')) return;
+    if (!current() || !timer.canReviewPending || JSON.stringify(journal) !== reviewed) return;
+    try { await timer.forget(journal); }
+    catch {
+      if (current()) this.feedback = { current, text: '停止追踪的结果尚未确认，请刷新核对。' };
+    }
   }
   private async confirm(header: string, message: string): Promise<boolean> {
-    this.error = '';
-    const generation = this.timer.generation;
+    this.feedback = undefined;
+    const timer = this.timer;
+    const { id, editScope, generation } = timer;
+    const current = () => this.timer === timer && timer.id === id && timer.editScope === editScope && timer.generation === generation;
     const alert = await this.alerts.create({ header, message,
       buttons: [{ text: '取消', role: 'cancel' }, { text: '确认', role: 'confirm' }] });
-    await alert.present(); return (await alert.onDidDismiss()).role === 'confirm' && generation === this.timer.generation;
+    if (!current()) { alert.remove(); return false; }
+    await alert.present();
+    return (await alert.onDidDismiss()).role === 'confirm' && current();
   }
 }

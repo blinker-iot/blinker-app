@@ -226,15 +226,41 @@ export class DeviceTaskClient {
   }
   // Only the explicit UI decision after a fresh table read calls this. It
   // releases the local intent, NOT the remote task/request or its execution.
-  async forgetPending(id: string, expected: TaskPendingState): Promise<void> {
+  async forgetPending(id: string, expected: TaskPendingState, signal = new AbortController().signal,
+    limitMonotonic?: number, assertView?: () => void): Promise<void> {
     const account = this.capture(), key = this.key(account, id);
+    const deadline = taskOperationDeadline(limitMonotonic);
+    const reviewed = JSON.stringify(expected);
+    const current = () => {
+      this.assertAccount(account);
+      assertView?.();
+      if (!expected.pending || JSON.stringify(expected) !== reviewed) throw Error('TASK_JOURNAL_CHANGED');
+      assertTaskOperation(deadline, signal);
+    };
     await this.exclusive(key, async () => {
-      if (!expected.pending || !same(await this.load(key), expected)) throw new Error('TASK_JOURNAL_CHANGED');
-      this.assertAccount(account);
-      if(expected.carrierRecord){const raw=await this.storage.getItem(key);this.assertAccount(account);if(!raw||!same(parseTaskCarrierJournal(raw),expected.carrierRecord)
-        ||!this.storage.compareAndSet||!await this.storage.compareAndSet(key,raw,null))throw Error('TASK_JOURNAL_CHANGED');}
-      else await this.storage.removeItem(key);
-      this.assertAccount(account);
+      current();
+      // A late observation alone cannot change the journal. A dispatched
+      // deletion still owns the storage fence after the page stops waiting.
+      const raw = await this.storageWithin(key, deadline, signal, () => this.storage.getItem(key), 'read-only');
+      current();
+      if (raw === null || !same(this.parseJournal(raw), expected)) throw Error('TASK_JOURNAL_CHANGED');
+      const removed = await this.storageWithin(key, deadline, signal, async () => {
+        current();
+        if (this.storage.compareAndSet) return this.storage.compareAndSet(key, raw, null);
+        // Older in-memory clients can only drop a legacy intent. Recheck
+        // synchronously in the same turn as removal; BLE always requires CAS.
+        if (expected.carrierRecord) throw Error('TASK_JOURNAL_CHANGED');
+        const latest = this.storage.getItem(key);
+        if (latest !== raw) {
+          if (latest instanceof Promise) void latest.catch(() => undefined);
+          throw Error('TASK_JOURNAL_CHANGED');
+        }
+        current();
+        await this.storage.removeItem(key);
+        return true;
+      });
+      current();
+      if (!removed) throw Error('TASK_JOURNAL_CHANGED');
     });
   }
   async submit(id: string, intent: Exclude<TaskIntent, { operation: 'read' | 'catalog' }>, signal = new AbortController().signal, onDispatch?: () => void, onTiming?: TaskTimingObserver, limitMonotonic?: number): Promise<TaskResponse> {
@@ -604,10 +630,12 @@ export class DeviceTaskClient {
 
   carrierFor(id:string):'cloud-v1'|'ble-typed-v3'{return carrierApi(this.api)?.selectCarrier(id,this.capture())??'cloud-v1';}
 
-  private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>T|Promise<T>):Promise<T>{
+  private storageWithin<T>(key:string,deadline:TaskOperationDeadline,signal:AbortSignal,work:()=>T|Promise<T>,
+    mode: 'fenced' | 'read-only' = 'fenced'):Promise<T>{
     assertTaskOperation(deadline,signal);
     if(this.storagePending.has(key))throw Error('TASK_JOURNAL_SETTLEMENT_UNKNOWN');
-    this.storagePending.add(key);
+    const fenced = mode === 'fenced';
+    if(fenced)this.storagePending.add(key);
     // Timeout is caller publication only, never cancellation of an IDB commit.
     // Keep the key fenced until its real storage promise settles successfully.
     return new Promise<T>((resolve,reject)=>{
@@ -617,14 +645,23 @@ export class DeviceTaskClient {
       const arm=()=>{const n=Math.min(deadline.wall-Date.now(),deadline.monotonic-performance.now());
         if(n<=0||signal.aborted){stop();return;}timer=setTimeout(arm,Math.max(1,n));};
       signal.addEventListener('abort',stop,{once:true});arm();
-      const task=Promise.resolve().then(()=>{assertTaskOperation(deadline,signal);return work();});
+      const task=Promise.resolve().then(()=>{
+        try { assertTaskOperation(deadline,signal); }
+        catch (error) {
+          // Cancellation before dispatch has no outstanding transaction.
+          if(fenced)this.storagePending.delete(key);
+          throw error;
+        }
+        return work();
+      });
       void task.then(value=>{
-        this.storagePending.delete(key);
+        if(fenced)this.storagePending.delete(key);
         if(done)return;
         try{assertTaskOperation(deadline,signal);done=true;clean();resolve(value);}catch{stop();}
       },error=>{
         if(done)return; // late rejection has unknown durable outcome, retain fence
-        this.storagePending.delete(key);done=true;clean();reject(error);
+        if(fenced)this.storagePending.delete(key);
+        done=true;clean();reject(error);
       });
     });
   }

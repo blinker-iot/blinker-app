@@ -361,6 +361,101 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
     } finally { held.resolve(); f.close(); }
   });
 
+  it('does not start a local stop-tracking write if the read resumes at the deadline', async () => {
+    const f = deadlineRoute();
+    try {
+      const original = f.seed(true);
+      await f.openForWrite();
+      f.storage.getItem.mockImplementationOnce(f.lateRead);
+      await expect(f.timer.forget(f.timer.journal)).rejects.toThrow('TASK_READBACK_TIMEOUT');
+      expect(f.timer.canRefresh).toBe(true);
+      expect(f.storage.compareAndSet).not.toHaveBeenCalled();
+      expect(f.stored()).toBe(original);
+    } finally { f.close(); }
+  });
+
+  it.each(['timeout', 'close'])('releases a stalled stop-tracking read on %s without a late delete', async exit => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const f = deadlineRoute(), held = deferred();
+    try {
+      const original = f.seed(false);
+      await f.openForWrite();
+      const expected = f.timer.journal;
+      f.storage.getItem.mockImplementationOnce(async () => { await held.promise; return original; });
+      const finished = vi.fn();
+      const work = f.timer.forget(expected).then(() => finished('cleared'), () => finished('cancelled'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.timer.busy).toBe(true);
+      if (exit === 'close') f.timer.close();
+      else f.advance(3000);
+      await vi.advanceTimersByTimeAsync(exit === 'close' ? 0 : 3000);
+      expect(finished).toHaveBeenCalledWith('cancelled');
+      expect(f.timer.busy).toBe(false);
+      // This abandoned read has no side effects and cannot block future operations.
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_PENDING_INTENT');
+      held.resolve(); await vi.advanceTimersByTimeAsync(0); await work;
+      expect(f.storage.compareAndSet).not.toHaveBeenCalled();
+      expect(f.stored()).toBe(original);
+      expect(f.prepareTask).not.toHaveBeenCalled();
+    } finally { held.resolve(); f.close(); }
+  });
+
+  it.each(['revoked grant', 'mutated confirmation'])('rechecks the original stop-tracking approval after a delayed read (%s)', async change => {
+    const f = deadlineRoute(), entered = deferred(), held = deferred();
+    try {
+      const original = f.seed(false);
+      await f.openForWrite();
+      const reviewed = f.timer.journal;
+      f.storage.getItem.mockImplementationOnce(async () => { entered.resolve(); await held.promise; return f.stored(); });
+      const work = f.timer.forget(reviewed);
+      await entered.promise;
+      let retained = original;
+      if (change === 'revoked grant') {
+        // No native event or page transition signals this authorization change.
+        f.route.allowed.mockReturnValue(false);
+      } else {
+        // Mutate the same object to match a different durable record. Neither
+        // identity checks nor comparing only after storage resolves can detect it.
+        retained = f.seed(true);
+        Object.assign(reviewed, await f.client.inspect(id));
+        expect(f.timer.journal).toBe(reviewed);
+      }
+      held.resolve();
+      await expect(work).rejects.toThrow(change === 'revoked grant' ? 'TASK_BLE_ACCESS_UNAVAILABLE' : 'TASK_JOURNAL_CHANGED');
+      expect(f.storage.compareAndSet).not.toHaveBeenCalled();
+      expect(f.stored()).toBe(retained);
+      expect(f.timer.busy).toBe(false);
+    } finally { held.resolve(); f.close(); }
+  });
+
+  it('times out stop-tracking but fences an in-flight CAS and preserves a replacement journal', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    const f = deadlineRoute(), held = deferred();
+    try {
+      const original = f.seed(false);
+      await f.openForWrite();
+      const expected = f.timer.journal;
+      const commit = f.storage.compareAndSet.getMockImplementation()!;
+      f.storage.compareAndSet.mockImplementationOnce(async (...args) => { await held.promise; return commit(...args); });
+      const finished = vi.fn();
+      const work = f.timer.forget(expected).then(() => finished('cleared'), error => finished(error.message));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.storage.compareAndSet).toHaveBeenCalledWith(expect.any(String), original, null);
+      f.advance(3000);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(finished).toHaveBeenCalledWith('TASK_READBACK_TIMEOUT');
+      expect(f.timer.canRefresh).toBe(true);
+      expect(f.timer.journal).toEqual(expected);
+      await expect(f.client.submit(id, f.intent)).rejects.toThrow('TASK_BUSY');
+      const replacement = f.seed(true);
+      held.resolve(); await vi.advanceTimersByTimeAsync(0); await work;
+      expect(f.stored()).toBe(replacement);
+      await expect(f.client.forgetPending(id, expected)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+      expect(f.storage.compareAndSet).toHaveBeenCalledOnce();
+      expect(f.prepareTask).not.toHaveBeenCalled();
+    } finally { held.resolve(); f.close(); }
+  });
+
   it.each(['authority', 'receipt'])('does not borrow a replaced journal for an explicit %s lookup', async step => {
     const f = deadlineRoute();
     try {

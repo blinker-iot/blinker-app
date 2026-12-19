@@ -678,10 +678,19 @@ export class TimerService implements OnDestroy {
   async forget(expected: TaskPendingState): Promise<void> {
     this.checkIdleConnection();
     if (!this.canReviewPending) throw new Error('TASK_TABLE_UNAVAILABLE');
+    const deadline = performance.now() + OPERATION_BUDGET_MS;
+    const journal = this.journal;
+    if (JSON.stringify(expected) !== JSON.stringify(journal)) throw Error('TASK_JOURNAL_CHANGED');
     const controller = this.controller!; this.assertCurrent(controller); this.busy = true;
+    const current = () => {
+      this.assertCurrent(controller);
+      if (this.journal !== journal) throw Error('TASK_JOURNAL_CHANGED');
+    };
     try {
-      await this.checkJournal(() => this.client.forgetPending(this.id, expected));
-      this.assertCurrent(controller); this.journal = { held: false };
+      await this.checkJournal(() => this.bounded(controller,
+        signal => this.client.forgetPending(this.id, expected, signal, deadline, current),
+        deadline, 'TASK_READBACK_TIMEOUT'));
+      current(); this.journal = { held: false };
       this.notice = '仅停止追踪原请求；设备上可能已安装/执行的任务没有被取消。';
     } finally { if (this.controller === controller) this.busy = false; }
   }
