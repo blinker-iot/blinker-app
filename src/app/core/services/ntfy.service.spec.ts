@@ -406,6 +406,72 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  it.each(['waitingForNetwork', 'reconnecting'] as const)(
+    'keeps notification settings available for an owned offline startup (%s) without accepting taps', async state => {
+      inherit();
+      const offline: NtfyStatus = { ...disconnected, state, notificationPermission: 'denied' };
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(offline);
+      await service.init();
+      expect(service.confirmationPending()).toBe(true);
+      expect(service.notificationPermissionRequired()).toBe(true);
+      statusListener?.(offline);
+      statusListener?.({ ...offline, state: 'connecting' });
+      expect(service.notificationPermissionRequired()).toBe(true);
+
+      // Changing the permission in Settings need not bring back the network.
+      active.next(false);
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(disconnected);
+      active.next(true); await settle();
+      expect(service.notificationPermissionRequired()).toBe(false);
+      expect(service.confirmationPending()).toBe(true);
+      statusListener?.(offline);
+      expect(service.notificationPermissionRequired()).toBe(false);
+      expect(Ntfy.getStatus).toHaveBeenCalledTimes(2);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
+  it.each(['denied', 'prompt'] as const)('carries a confirmed %s hint across a network handoff only for its own stream', async permission => {
+    inherit();
+    vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, notificationPermission: permission });
+    await service.init();
+    expect(service.notificationPermissionRequired()).toBe(true);
+    const offline = { ...disconnected, notificationPermission: permission };
+    statusListener?.(offline);
+    expect(service.confirmationPending()).toBe(true);
+    expect(service.notificationPermissionRequired()).toBe(true);
+    statusListener?.({ ...offline, topics: ['other'] });
+    expect(service.notificationPermissionRequired()).toBe(false);
+    statusListener?.(offline);
+    expect(service.notificationPermissionRequired()).toBe(false);
+    expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+    assertUntouched();
+  });
+
+  it.each(['hide', 'switch', 'topic', 'origin', 'stopped', 'inconsistent'] as const)(
+    'ignores an obsolete or unrelated offline permission snapshot (%s)', async change => {
+      inherit();
+      let release!: (value: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+      const starting = service.init();
+      await settle();
+      expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+      const offline: NtfyStatus = { ...disconnected, notificationPermission: 'denied' };
+      if (change === 'hide') active.next(false);
+      if (change === 'switch') ++dataService.sessionEpoch;
+      if (change === 'topic') offline.topics = ['other'];
+      if (change === 'origin') offline.baseUrl = 'https://other.example.test';
+      if (change === 'stopped') { offline.running = false; offline.state = 'stopped'; }
+      if (change === 'inconsistent') offline.state = 'connected';
+      release(offline); await starting;
+      expect(service.notificationPermissionRequired()).toBe(false);
+      expect(service.confirmationPending()).toBe(true);
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      assertUntouched();
+    },
+  );
+
   it('recovers an existing stream on native reconnect without changing foreground or re-registering', async () => {
     inherit();
     vi.mocked(Ntfy.getStatus).mockResolvedValueOnce(disconnected);

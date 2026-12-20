@@ -123,6 +123,8 @@ export class NtfyService {
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
+  // Permission can be read offline. This hint never authorizes delivery or navigation.
+  private deniedFor: { credentials: NtfyCredentials; epoch: number } | null = null;
   // A paused stream can lose its live proof before the foreground status
   // read. Keep a hint for reconciliation only, never for accepting a tap.
   private pausedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
@@ -264,7 +266,7 @@ export class NtfyService {
     if (reading && reading.epoch === epoch && this.storedInstallation?.ntfy === reading.credentials
       && this.storedInstallation.ownerAccountId === accountId && this.matchesScope(this.storedInstallation)) return;
     const revision = ++this.statusRevision;
-    if (!accountId) { this.permissionRequired.set(false); this.pending.set(true); return; }
+    if (!accountId) { this.setDeniedFor(null); this.pending.set(true); return; }
     const current = () => revision === this.statusRevision && this.visibility.active.value
       && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
       && !this.sessionCleanupInFlight && !this.nativeStartInFlight;
@@ -320,12 +322,27 @@ export class NtfyService {
     } catch { return false; }
   }
 
+  private setDeniedFor(owner: { credentials: NtfyCredentials; epoch: number } | null): void {
+    this.deniedFor = owner;
+    this.permissionRequired.set(!!owner);
+  }
+
+  private permissionMissing(status: NtfyStatus): boolean {
+    return status.notificationPermission === 'denied' || status.notificationPermission === 'prompt';
+  }
+
+  private offlineDenial(status: NtfyStatus | null, credentials: NtfyCredentials): boolean {
+    return status?.running === true && status.connected === false && this.permissionMissing(status)
+      && (status.state === 'waitingForNetwork' || status.state === 'reconnecting' || status.state === 'connecting')
+      && this.matchesDestination(status, credentials);
+  }
+
   // A verified stream can still refresh the inbox when Android blocks alerts.
   // Only an owned native reply can update this hint, never an unsolicited event.
   private confirmStream(credentials: NtfyCredentials, epoch: number, status: NtfyStatus): void {
     this.verifiedStream = { credentials, epoch };
     this.pausedStream = null;
-    this.permissionRequired.set(status.notificationPermission === 'denied' || status.notificationPermission === 'prompt');
+    this.setDeniedFor(this.permissionMissing(status) ? this.verifiedStream : null);
     this.pending.set(false);
     if (status.notificationPermission === 'granted') {
       const stream = this.verifiedStream;
@@ -340,9 +357,9 @@ export class NtfyService {
     }
   }
 
-  private clearVerifiedStream(): void {
+  private clearVerifiedStream(keepDenial = false): void {
     this.verifiedStream = null;
-    this.permissionRequired.set(false);
+    if (!keepDenial) this.setDeniedFor(null);
   }
 
   private noteInterruption(status: NtfyStatus | null, credentials: NtfyCredentials, epoch: number, fromRead = false): void {
@@ -374,7 +391,10 @@ export class NtfyService {
       this.noteInterruption(status, credentials, epoch);
       this.statusRevision++;
       this.opening = null;
-      this.clearVerifiedStream();
+      // A handoff event can preserve the last owned denial, never establish one.
+      const keepDenial = this.visibility.active.value && this.deniedFor?.epoch === epoch
+        && this.deniedFor.credentials === credentials && this.offlineDenial(status, credentials);
+      this.clearVerifiedStream(keepDenial);
       this.pending.set(true);
       return;
     }
@@ -423,7 +443,10 @@ export class NtfyService {
         if (!current()) return;
         this.noteInterruption(snapshot, credentials, epoch, true);
       }
-      if (!snapshot || !this.connectedTo(snapshot, credentials)) return;
+      if (!snapshot || !this.connectedTo(snapshot, credentials)) {
+        this.setDeniedFor(this.offlineDenial(snapshot, credentials) ? { credentials, epoch } : null);
+        return;
+      }
       this.confirmStream(credentials, epoch, snapshot);
       const interrupted = this.interruptedStream;
       this.interruptedStream = null;
