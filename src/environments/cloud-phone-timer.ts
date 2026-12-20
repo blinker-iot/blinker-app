@@ -4,6 +4,20 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
 }
 
+// A forward-paired BLE card can use the original card's active task scope.
+// It cannot bootstrap or rebind it. 'existing' is local to the App and is
+// never serialized as a protocol operation. Only the four canonical final
+// characters are valid when encoding a 16-byte peer ID without padding.
+export function cloudTimerTarget(id: unknown, operation: unknown): boolean {
+  if (typeof id !== 'string') return false;
+  if (operation === 'existing') {
+    return /^ble_[A-Za-z0-9_-]{21}[AQgw]$/.test(id) && id !== 'ble_AAAAAAAAAAAAAAAAAAAAAA';
+  }
+  return (operation === 1 || operation === 2)
+    && /^device_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)
+    && id !== 'device_00000000-0000-0000-0000-000000000000';
+}
+
 export function cloudPhoneTimerProfile(text: unknown, origin: string,
   snapshots?: readonly { authority: string; deviceId: string }[]) {
   check(typeof text === 'string' && text.length > 0 && text.length <= 2048);
@@ -18,10 +32,7 @@ export function cloudPhoneTimerProfile(text: unknown, origin: string,
     check(!warm || row.offlineAnchor === 'warm');
     check(origin.startsWith('https://') && new URL(origin).origin === origin && row.authority === origin);
     check(typeof row.accountId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(row.accountId));
-    check(typeof row.deviceId === 'string'
-      && /^device_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(row.deviceId)
-      && row.deviceId !== 'device_00000000-0000-0000-0000-000000000000');
-    check(row.authorityOperation === 1 || row.authorityOperation === 2);
+    check(cloudTimerTarget(row.deviceId, row.authorityOperation));
     const budget = row.snapshotBudget;
     check(Object.keys(budget).sort().join() === 'maxRecords,maxTargets'
       && Number.isSafeInteger(budget.maxRecords) && budget.maxRecords >= 1 && budget.maxRecords <= 10

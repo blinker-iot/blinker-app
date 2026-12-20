@@ -5,12 +5,14 @@ import type { TaskApi, TaskTimingObserver } from './client';
 import type { TaskRequest, TaskResponse, TaskCatalog, TaskRecord } from './contract';
 import type { TaskCarrierJournalRecord } from './task-carrier-journal';
 import {environment} from '../../../../environments/environment';
+import {cloudTimerTarget} from '../../../../environments/cloud-phone-timer';
 import type {DigestPeer} from '../ble-direct/admin-task-digest-contract';
 import type {AdminTaskNonceReservation} from '../ble-direct/admin-task-private-holder';
 
+type TaskAuthorityMode = 1 | 2 | 'existing';
 export interface TaskCarrierProfile {
   readonly contract: 'admin-ble-tasks/3'; readonly sealed: boolean;
-  readonly bindings: ReadonlyArray<Readonly<{authority:string;accountId:string;deviceId:string;authorityOperation:1|2;offlineAnchor?:'warm';
+  readonly bindings: ReadonlyArray<Readonly<{authority:string;accountId:string;deviceId:string;authorityOperation:TaskAuthorityMode;offlineAnchor?:'warm';
     att20Pacing?:'esp32-nimble-ack';
     snapshotBudget?:Readonly<{maxTargets:number;maxRecords:number}>}>>;
 }
@@ -21,7 +23,15 @@ export function environmentTaskCarrierProfile(source:object):TaskCarrierProfile 
   const local=Object.getOwnPropertyDescriptor(source,'typedBleTaskCarrier');
   const company=Object.getOwnPropertyDescriptor(source,'cloudPhoneBleTaskCarrier');
   const profile=readTaskCarrierProfile(company??local);
-  if(company&&(local||!profile.sealed||profile.bindings.length!==1))throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+  if (company) {
+    const [row] = profile.bindings;
+    if (local || !profile.sealed || profile.bindings.length !== 1 || !cloudTimerTarget(row.deviceId, row.authorityOperation)) {
+      throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+    }
+  } else if (profile.bindings.some(row => row.authorityOperation === 'existing')) {
+    // The existing-scope option is reserved for the company phone build.
+    throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+  }
   return profile;
 }
 export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):TaskCarrierProfile {
@@ -51,7 +61,11 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    }
    if(typeof x['authority']!=='string'||x['authority'].length>512||!/^https?:\/\//.test(x['authority'])||x['authority'].includes('\0')
     ||typeof x['accountId']!=='string'||!x['accountId']||x['accountId'].length>128||x['accountId'].includes('\0')
-    ||typeof x['deviceId']!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x['deviceId'])||![1,2].includes(x['authorityOperation']))return off();
+    ||typeof x['deviceId']!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x['deviceId']))return off();
+   if(x['authorityOperation']==='existing'){
+    if(!d['sealed'].value||d['bindings'].value.length!==1||!hasBudget||hasPacing
+     ||!cloudTimerTarget(x['deviceId'],x['authorityOperation'])||!isLogicalDeviceId(x['deviceId']))return off();
+   }else if(![1,2].includes(x['authorityOperation']))return off();
    // The faster ATT20 path is a reviewed single-board opt-in. Never infer
    // queue behavior from advertisements, the radio address or the BLE UUID.
    if(hasPacing&&(!d['sealed'].value||d['bindings'].value.length!==1||x['authorityOperation']!==1
@@ -83,7 +97,7 @@ export function assertTaskOperation(deadline:TaskOperationDeadline,signal:AbortS
 }
 export interface TaskCarrierChoice {
   readonly carrier:'cloud-v1'|'ble-typed-v3';readonly account:Readonly<DeviceV2AccountContext>;readonly deviceId:string;
-  readonly authorityOperation:1|2;readonly deadline:TaskOperationDeadline;assertCurrent():void;
+  readonly authorityOperation:TaskAuthorityMode;readonly deadline:TaskOperationDeadline;assertCurrent():void;
   readonly offlineAnchor?:'warm';
   readonly peer?:Readonly<DigestPeer>;
   readonly nonceReservation?:AdminTaskNonceReservation;

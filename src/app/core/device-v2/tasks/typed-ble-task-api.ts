@@ -119,7 +119,10 @@ export class TypedBleTaskApi implements TaskCarrierApi {
  private async run(c:TaskCarrierChoice,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,
   checkpoint?:TaskCarrierCheckpoint,prepared?:ReturnType<typeof localTaskPrepare>,expectedPeer?:Readonly<DigestPeer>,authorityRecovery=false,statusChecked=false):Promise<TaskWireResult>{
   this.check(c,signal);const connection=this.peerContext(c,signal),peer=snapshotDigestPeer(connection.peer);
-  if(request.operation==='initialize')this.directory.delete(connection.peer);
+  if(request.operation==='initialize'){
+   need(c.authorityOperation!=='existing','TASK_PAIRED_ORIGINAL_REQUIRED');
+   this.directory.delete(connection.peer);
+  }
   if(expectedPeer)need(JSON.stringify(peer)===JSON.stringify(expectedPeer),'TASK_CONNECTION_CHANGED');
   if(!statusChecked){
    need(this.bootstrap,'TASK_BOOTSTRAP_STATUS_REQUIRED');
@@ -127,6 +130,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    this.check(c,signal);connection.assertCurrent();need(status.scopeStatus!=='UNKNOWN','TASK_BOOTSTRAP_STATUS_UNKNOWN');
    // Status may prompt the owner, but cannot select a different authority operation.
    if(status.scopeStatus==='ABSENT'||status.scopeStatus==='NEEDS_REBIND'){
+    need(c.authorityOperation!=='existing','TASK_PAIRED_ORIGINAL_REQUIRED');
     const required=status.scopeStatus==='ABSENT'?1:2;
     need(status.proofStatus==='CURRENT_SESSION'&&c.authorityOperation===required
      &&taskCarrierBinding(this.profile,c.account,c.deviceId)?.authorityOperation===required,'TASK_BOOTSTRAP_PROFILE_MISMATCH');
@@ -149,6 +153,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   let publicationDeadline=c.deadline;
   let prepareAttempted=false;
   const tag=request.operation==='initialize'?c.authorityOperation:(prepared??localTaskPrepare(request)).operationClass;
+  need(tag!=='existing','TASK_PAIRED_ORIGINAL_REQUIRED');
   const lease=this.ble.captureAdminTaskPrivateLease(c.deviceId,c.nonceReservation);
   need(lease,'TASK_BLE_CONNECTION_REQUIRED');
   const check=()=>{this.check(c,signal);connection.assertCurrent();lease.assertCurrent();};

@@ -97,6 +97,7 @@ function rowBytes(r:any){return a([u(r.taskId),u(r.definitionRevision),u(r.consu
 
 export interface Stage2IssuerTransportReply {status:number;headers:Record<string,string>;body:unknown;}
 export interface Stage2FixtureOptions {
+ pairedCard?: boolean;
  beginRemainingMs?: number;
  additionalTarget?:boolean;
  count?:number;sealed?:boolean;selected?:boolean;listEnabled?:boolean;loseComplete?:boolean;mutateAfterFirstList?:boolean;wideRecords?:boolean;
@@ -119,7 +120,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const originalDeployment=environment.deployment;
  Object.defineProperty(environment,'deployment',{configurable:true,value:{...originalDeployment,directAccess:true,tasks:true}});
  const normalNative=options.normalNativeAcquisition===true,previousNativePort=nativePortBinding.current;
- const binding=options.syntheticBinding,deviceId=binding?.deviceId??(options.att20Pacing?'ble_'+base64UrlEncode(bytes(16,2)):SYNTHETIC_BLE_TASK_ID),crypto=new BleDirectCrypto(webcrypto as unknown as Crypto),pair=options.syntheticKeys??{
+ const binding=options.syntheticBinding,deviceId=binding?.deviceId??(options.att20Pacing||options.pairedCard?'ble_'+base64UrlEncode(bytes(16,2)):SYNTHETIC_BLE_TASK_ID),crypto=new BleDirectCrypto(webcrypto as unknown as Crypto),pair=options.syntheticKeys??{
   adminSecret:bytes(32,6),deviceKey:bytes(32,11),...generateKeyPairSync('ec',{namedCurve:'prime256v1'})};
  const instance=binding?.deviceInstanceId.slice()??bytes(16,2),root=binding?.rootDigest.slice()??bytes(32,4),controllerId=binding?.controllerId.slice()??bytes(16,5),locator=new HostBytes(protocol.deriveDeviceKeyLocator(new HostBytes(pair.deviceKey)));
  let scope=binding?.taskScope?.slice()??bytes(16,3);
@@ -161,7 +162,7 @@ export async function createNormalTimerBleFixture(options:Stage2FixtureOptions={
  const authEpoch=data.sessionEpoch;
  bindAuthSessionScope(data.auth,captureAuthSessionScope(),()=>data.sessionEpoch===authEpoch);
  const profile=readTaskCarrierProfile({value:{contract:'admin-ble-tasks/3',sealed:options.sealed??true,bindings:options.selected===false?[]:
-  [{authority:API.BASE_URL,accountId:data.auth.uuid,deviceId,authorityOperation:1,
+  [{authority:API.BASE_URL,accountId:data.auth.uuid,deviceId,authorityOperation:options.pairedCard?'existing':1,
    ...(options.att20Pacing?{att20Pacing:options.att20Pacing}:{}),
    ...(options.offlineAnchor?{offlineAnchor:options.offlineAnchor}:{}),
    ...(options.genericSnapshotBudget?{}:{snapshotBudget:{maxTargets:targets.length,maxRecords:4}})}]}});
@@ -470,6 +471,40 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    for(const request of f.trace.http){expect(request).not.toHaveProperty('intent');expect(request).not.toHaveProperty('exactPrepare');expect(request).not.toHaveProperty('exactResult');expect(JSON.stringify(request)).not.toContain('power');}
   }finally{await f.close();}
  },15000);
+ it.each(['ABSENT','NEEDS_REBIND'])('never bootstraps a paired BLE card with scope %s',async scopeStatus=>{
+  const f=await createNormalTimerBleFixture({pairedCard:true,count:0,
+    bootstrapTransport:async(logicalDeviceId,body)=>({status:200,headers:{'Cache-Control':'no-store'},
+      body:{status:200,data:{...(body as object),logicalDeviceId,scopeStatus,proofStatus:'CURRENT_SESSION'}}})});
+  try{
+   await expect(f.client.snapshot(f.deviceId)).rejects.toThrow('TASK_PAIRED_ORIGINAL_REQUIRED');
+   expect(f.trace.http).toHaveLength(0);
+   expect(f.trace.ble).toHaveLength(0);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+  }finally{await f.close();}
+ });
+
+ it('manages an already activated paired BLE card without creating authority requests or new pending entries',async()=>{
+  const f=await createNormalTimerBleFixture({pairedCard:true,count:0,normalNativeAcquisition:true,mtu:247});
+  try{
+   await f.timer.open(f.deviceId);
+   expect(f.timer.ready,f.timer.error).toBe(true);
+   const http=f.trace.http.length,ble=f.trace.ble.length;
+   await expect(f.client.submit(f.deviceId,{operation:'initialize'})).rejects.toThrow('TASK_PAIRED_ORIGINAL_REQUIRED');
+   expect(f.trace.http).toHaveLength(http);expect(f.trace.ble).toHaveLength(ble);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+   expect(await f.timer.write({operation:'create',expectedRevision:f.timer.revision,definition:{
+    schedule:{kind:'countdown',durationMillis:1000},enabled:false,key:'power',valueType:'boolean',value:false}})).toBe(true);
+   await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:12000});
+   expect(f.timer.records).toHaveLength(1);
+   expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
+   await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:12000});
+   expect(f.timer.records).toHaveLength(0);
+   expect(f.trace.http.length).toBeGreaterThan(0);
+   expect(f.trace.http.every(r=>r.operationClass>2)).toBe(true);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+  }finally{await f.close();}
+ },20000);
+
  it('normal Timer creates and deletes only through BLE while retaining fifth timing and full refresh',async()=>{
   const f=await createNormalTimerBleFixture({count:0});try{await f.timer.open(f.deviceId);expect(f.timer.ready).toBe(true);
    expect(await f.timer.write({operation:'create',expectedRevision:f.timer.revision,definition:{schedule:{kind:'countdown',durationMillis:1000},enabled:false,key:'power',valueType:'boolean',value:false}})).toBe(true);
