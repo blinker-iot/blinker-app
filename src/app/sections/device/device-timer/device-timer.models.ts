@@ -1,5 +1,6 @@
 import { TaskCatalog, TaskDefinition, TaskIntent, TaskRecord } from '../../../core/device-v2/tasks/contract';
 import { decimalInput } from '../../../core/device-v2/numeric-input';
+import { directTaskCard, isGatewayRoutedDevice } from '../../../core/device-v2/device-routing';
 import { DeviceV2EndpointAccess, DeviceV2EndpointKind, DeviceV2Manifest, DeviceV2ManifestConstraints } from '../../../core/protocol/device-v2/types';
 
 export type TaskTarget = TaskCatalog['targets'][number] & { constraints?: DeviceV2ManifestConstraints };
@@ -12,7 +13,7 @@ export function taskOperationText(operation: TaskIntent['operation']): string { 
 
 type TaskEntryDevice = {
   config?: { mode?: string; isPreview?: boolean; isShared?: boolean; disabled?: boolean };
-  deviceType?: string; gatewayRouted?: boolean;
+  deviceType?: string; gatewayRouted?: boolean; cloudEnabled?: boolean;
 };
 
 export const bleTaskSourceText = '设备本地执行。查询和新操作通过已认证的蓝牙连接完成，手机需联网授权。';
@@ -27,9 +28,13 @@ export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected
   else if (device.config?.disabled) description = '设备已停用，暂不能管理定时任务。';
   else if (device.config?.mode !== 'bbp2') description = '此设备未使用 BBP/2，暂不能查询定时任务。';
   else if (device.deviceType === 'edge-hub') description = '网关设备的定时管理暂未开放。';
-  else if (device.gatewayRouted) description = '网关子设备的定时管理暂未开放。';
-  else if (device.deviceType === 'ble' && !typedBleSelected) description = 'BLE 设备的定时管理暂未开放。';
-  else if (typedBleSelected) return { available: true, description: bleTaskSourceText };
+  else if (isGatewayRoutedDevice(device)) description = '网关子设备的定时管理暂未开放。';
+  else if (typedBleSelected) {
+    if (directTaskCard(device)) return { available: true, description: bleTaskSourceText };
+    description = '蓝牙定时暂不可用，请核对设备类型和管理权限。';
+  } else if (device.deviceType === 'ble') description = 'BLE 设备的定时管理暂未开放。';
+  // Older Wi-Fi inventories omit this flag. An explicit false cannot use Cloud.
+  else if (device.cloudEnabled === false) description = '此设备未启用云端连接，无法通过云端管理定时任务。';
   else return { available: true, description: '设备本地执行，通过云端查询和管理；容量以设备查询结果为准。' };
   return { available: false, description };
 }
@@ -112,6 +117,7 @@ export function taskErrorText(error: unknown): string {
     TASK_BOOTSTRAP_STATUS_UNKNOWN: '蓝牙定时授权状态尚未确认，请稍后手动查询，勿重复下发。',
     TASK_BOOTSTRAP_STATUS_REQUIRED: '当前版本无法查询蓝牙定时授权，请检查应用版本。',
     TASK_BOOTSTRAP_PROFILE_MISMATCH: '设备与当前应用的蓝牙定时授权配置不匹配，请核对绑定的设备和服务。',
+    TASK_PAIRED_ORIGINAL_REQUIRED: '请先在原 Wi-Fi 设备上启用或重新绑定定时，再用这张蓝牙卡管理。',
     TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE: '服务已核对回执，但本机没有原操作结果。请查询当前任务，勿重复下发。',
     TASK_PROFILE_NOT_ADMITTED: '本设备暂未开放任务管理试点。',
     TASK_FORBIDDEN: '只有当前设备所有者可以管理任务。',

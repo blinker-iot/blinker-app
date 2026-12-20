@@ -68,6 +68,8 @@ describe('V2 task page lifecycle and original intent', () => {
       checkpoints: { pending: { phase: 'prepared', operationClass: 1, resultDigest: null } }
     } } as any;
     (page as any).journal = journal;
+    Object.assign(f.data.device.dict[id], { deviceType: 'diy', cloudEnabled: true });
+    Object.assign(f.data.device.dict[id].config, { disabled: false, isShared: false });
     (page as any).displayedCarrier.set('ble-typed-v3');
     (page as any).lastCode = 'TASK_SCOPE_REQUIRED';
     page.ready = false;
@@ -429,6 +431,8 @@ describe('V2 task page lifecycle and original intent', () => {
   it.each([
     { config: { mode: 'bbp2', disabled: true } },
     { config: { mode: 'bbp2' }, deviceType: 'ble' },
+    { config: { mode: 'bbp2' }, deviceType: 'diy', cloudEnabled: false },
+    { config: { mode: 'bbp2' }, cloudEnabled: false },
     undefined,
   ])('DS-4 preserves the actual denied-entry reason for %j without reading or granting capacity', async device => {
     const f = fixture();
@@ -585,6 +589,25 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute).not.toHaveBeenCalled(); expect(f.storage.size).toBe(0);
       expect(page.error).toBe(taskEntryState(f.data.device.dict[id]).description);
       expect(page.ready).toBe(false); expect(page.records).toEqual([]);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each(['table', 'create'] as const)('retires a cloud %s view if only the offline card remains', async view => {
+    const f = fixture(), page = f.page();
+    const device = f.data.device.dict[id];
+    Object.assign(device, { deviceType: 'diy', cloudEnabled: true });
+    try {
+      await page.open(id, view);
+      expect(page.canCreate).toBe(true);
+      f.execute.mockClear();
+      Object.assign(device, { cloudEnabled: false });
+      f.data.deviceDataLoader.next(true);
+      expect(page.ready).toBe(false);
+      expect(page.canWrite).toBe(false);
+      expect(page.error).toContain('未启用云端连接');
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.storage.size).toBe(0);
     } finally { page.ngOnDestroy(); }
   });
   it.each(['isShared', 'disabled'])('retires a live cloud view on %s without discarding the UNKNOWN journal', async field => {

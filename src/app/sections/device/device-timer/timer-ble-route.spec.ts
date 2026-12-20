@@ -293,7 +293,7 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       const journal = { held: false, pending: { operation: 'create', requestId: 'cloud-original' } };
       f.client.inspect.mockResolvedValue(journal);
       await f.timer.open(id);
-      const entry = taskEntryState({ config: { mode: 'bbp2' }, deviceType: 'diy' }, true);
+      const entry = taskEntryState({ ...f.device, deviceType: 'diy', cloudEnabled: true }, true);
       expect(entry.description).toContain('查询和新操作通过已认证的蓝牙连接');
       expect(f.timer.sourceText).toContain('查询和新操作通过已认证的蓝牙连接');
       f.client.inspect.mockResolvedValue({ held: false });

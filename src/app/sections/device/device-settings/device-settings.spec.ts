@@ -114,8 +114,11 @@ describe('DeviceSettingsPage V2 access flow', () => {
       bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: logicalDeviceId, authorityOperation: 1 }],
     } });
     const f = harness('confirm', undefined, profile);
+    const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     try {
       f.device.deviceType = 'ble';
+      f.device.cloudEnabled = false;
+      f.device.config.disabled = false;
       const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
       const entry = timer();
       expect(entry.disabled).toBe(false);
@@ -127,13 +130,25 @@ describe('DeviceSettingsPage V2 access flow', () => {
       f.device.config.isShared = true;
       f.page.selectMenuItem(entry);
       f.device.config.isShared = false;
+      native.mockReturnValue(false);
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      native.mockReturnValue(true);
+      environment.deployment = { ...localCapabilities, directAccess: false };
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      environment.deployment = localCapabilities;
+      f.device.cloudEnabled = true;
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      f.device.cloudEnabled = false;
       f.page.selectMenuItem({ ...entry, route: '/device-manager/other/timer' });
       expect(f.nav.navigateForward).not.toHaveBeenCalled();
       f.page.selectMenuItem(entry);
       expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(`/device-manager/${logicalDeviceId}/timer`);
       environment.deployment = cloudBetaCapabilities;
       expect(timer().disabled).toBe(true);
-    } finally { f.page.ngOnDestroy(); }
+    } finally { native.mockRestore(); f.page.ngOnDestroy(); }
   });
 
   it.each(['ble', 'wifi'])('blocks an unsealed BLE binding on a %s card without falling back to Cloud', deviceType => {
@@ -144,6 +159,8 @@ describe('DeviceSettingsPage V2 access flow', () => {
     const f = harness('confirm', undefined, profile);
     try {
       f.device.deviceType = deviceType;
+      f.device.cloudEnabled = deviceType !== 'ble';
+      f.device.config.disabled = false;
       const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
       f.data.auth.uuid = 'other';
       const previous = timer();
@@ -157,6 +174,22 @@ describe('DeviceSettingsPage V2 access flow', () => {
       expect.soft(f.nav.navigateForward).not.toHaveBeenCalled();
       expect(entry.disabled).toBe(true); expect(entry.showChevron).toBe(false);
       expect(entry.route).toBeUndefined(); expect(entry.description).toContain('蓝牙定时暂不可用');
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('does not open a stale cloud task route when the directory turns off cloud access', () => {
+    const f = harness();
+    try {
+      f.device.deviceType = 'diy';
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      const previous = timer();
+      expect(previous.disabled).toBe(false);
+      f.device.cloudEnabled = false;
+      expect(timer().disabled).toBe(true);
+      expect(timer().route).toBeUndefined();
+      expect(timer().description).toContain('未启用云端连接');
+      f.page.selectMenuItem(previous);
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); }
   });
 
