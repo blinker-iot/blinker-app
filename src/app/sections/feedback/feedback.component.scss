@@ -132,9 +132,9 @@ main {
 
 .diagnostics-section { min-width: 0; width: 100%; }
 .diagnostics-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.diagnostics-choice { display: inline-flex; align-items: center; gap: 8px; min-height: 44px; font-size: .875rem; color: var(--blinker-text-primary); }
+.diagnostics-choice { display: inline-flex; align-items: center; gap: 8px; min-height: 48px; font-size: .875rem; color: var(--blinker-text-primary); }
 .diagnostics-choice input { flex: 0 0 auto; width: 18px; height: 18px; accent-color: var(--ion-color-primary); }
-.diagnostics-refresh { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; padding: 0 8px; border: 0; background: transparent; color: var(--ion-color-primary); font-size: .8125rem; }
+.diagnostics-refresh { display: inline-flex; align-items: center; gap: 6px; min-height: 48px; padding: 0 8px; border: 0; background: transparent; color: var(--ion-color-primary); font-size: .8125rem; }
 .diagnostics-refresh:disabled { opacity: .5; }
 .diagnostics-note { margin: 0 0 8px; font-size: .75rem; line-height: 1.5; color: var(--blinker-text-secondary); }
 .diagnostics-preview { box-sizing: border-box; width: 100%; max-height: 160px; margin: 0; padding: 10px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border: 1px solid var(--blinker-border-color, #d8dce2); border-radius: 6px; background: var(--blinker-surface-muted); color: var(--blinker-text-secondary); font: .6875rem/1.5 ui-monospace, monospace; text-align: start; }
