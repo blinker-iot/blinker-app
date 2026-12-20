@@ -1,6 +1,6 @@
 import '@angular/compiler';
 import { HttpHeaders, HttpResponse } from '@angular/common/http';
-import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
+import { BehaviorSubject, delay, NEVER, of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../../environments/environment';
@@ -287,6 +287,78 @@ describe('foreground Android lab registration directory', () => {
     expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list.filter(id => id !== ble));
     h.directory.ngOnDestroy();
   });
+
+  it('checks the smaller side in each tenant before unrelated reads exhaust the directory budget', async () => {
+    vi.useFakeTimers();
+    const h = fixture();
+    const otherCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const otherBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    const add = (id: string, tenantId: string, cloudEnabled: boolean) => {
+      h.data.device.list.push(id);
+      h.data.device.dict[id] = { ...card(id), tenantId, cloudEnabled };
+    };
+    add(otherCloud, 'second', true);
+    add(otherBle, 'second', false);
+    for (let i = 0; i < 28; i++) {
+      add('device_33333333-3333-4333-8333-' + String(i).padStart(12, '0'), 'same', true);
+      add('ble_' + base64UrlEncode(new Uint8Array(16).fill(10 + i)), 'second', false);
+    }
+    const actual: string[] = [];
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      actual.push(id);
+      const res = response(id, id === otherCloud || id === otherBle ? {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: otherCloud,
+        sourceLogicalDeviceId: otherCloud, targetLogicalDeviceId: otherBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct', cloudCredentialVersion: 2,
+      } : {});
+      if (![cloud, ble, otherCloud, otherBle].includes(id)) {
+        Object.assign(res.body!.data, { state: 'unbound', binding: null });
+      }
+      return of(res).pipe(delay(1100));
+    });
+    try {
+      const pending = h.refresh();
+      await vi.advanceTimersByTimeAsync(8100);
+      await pending;
+      expect(h.directory.alternate(cloud)?.ble).toBe(ble);
+      expect(h.directory.alternate(otherCloud)?.ble).toBe(otherBle);
+      expect(actual.sort()).toEqual([cloud, ble, otherCloud, otherBle].sort());
+      expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list.filter(id => id !== ble && id !== otherBle));
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each([true, false])('does not pick a winner when two cards claim the same binding and peer (Cloud first=%s)',
+    async fromCloud => {
+      const h = fixture();
+      const extra = (n: number, enabled: boolean) => {
+        const id = (enabled ? 'device_' : 'ble_') + base64UrlEncode(new Uint8Array(16).fill(n));
+        h.data.device.list.push(id);
+        h.data.device.dict[id] = { ...card(id), cloudEnabled: enabled };
+        return id;
+      };
+      const first = fromCloud ? cloud : ble, peer = fromCloud ? ble : cloud;
+      const second = extra(3, fromCloud);
+      extra(4, !fromCloud);
+      extra(5, !fromCloud);
+      h.get.mockImplementation(url => {
+        const id = url.split('/').at(-2)!;
+        const source = id === peer ? first : id;
+        return of(response(id, { materialOwnerLogicalDeviceId: source,
+          sourceLogicalDeviceId: source, targetLogicalDeviceId: peer,
+          sourceProduct: fromCloud ? 'cloud' : 'ble_direct', targetProduct: fromCloud ? 'ble_direct' : 'cloud' }));
+      });
+      try {
+        for (const reverse of [false, true]) {
+          if (reverse) h.data.device.list.reverse();
+          h.get.mockClear();
+          await h.refresh();
+          expect(h.get.mock.calls.map(([url]) => url.split('/').at(-2)).sort()).toEqual([first, second, peer].sort());
+          expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list);
+          expect(h.directory.alternate(cloud)).toBeUndefined();
+        }
+      } finally { h.directory.ngOnDestroy(); }
+    });
 
   it.each([401, 403, 404, 429, 503])('stops an unsupported or rejected directory read (%i) and retires the previous pair', async httpStatus => {
     const h = fixture();

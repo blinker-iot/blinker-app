@@ -166,15 +166,27 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       return [{ id, tenantId: d.tenantId, cloudEnabled: d.cloudEnabled, config: d.config }];
     });
     if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length) return;
-    const candidates = cards.filter(card => cards.some(other =>
-      other.tenantId === card.tenantId && other.cloudEnabled !== card.cloudEnabled));
+    // Peers can only belong to the same tenant. A large Cloud inventory in
+    // one tenant must not send us through every BLE card in another.
+    const counts = new Map<string, { cloud: number; ble: number }>();
+    for (const card of cards) {
+      const count = counts.get(card.tenantId) ?? { cloud: 0, ble: 0 };
+      if (card.cloudEnabled) count.cloud++;
+      else count.ble++;
+      counts.set(card.tenantId, count);
+    }
+    const candidates = cards.filter(card => {
+      const { cloud, ble } = counts.get(card.tenantId)!;
+      return cloud > 0 && ble > 0;
+    });
     if (!candidates.length) return;
     this.groups.syncInventory(candidates, expected);
-    // A mixed directory may contain hundreds of unrelated Cloud devices.
-    // Start on the smaller side and read only its named, visible counterparts.
-    const cloud = candidates.filter(c => c.cloudEnabled);
-    const ble = candidates.filter(c => !c.cloudEnabled);
-    const queue = candidates.length === 2 ? candidates.slice() : (cloud.length < ble.length ? cloud : ble);
+    // Keep the single-pair parallel read. Otherwise probe the smaller side
+    // of each tenant in display order, then check only its named peers.
+    const queue = candidates.length === 2 ? candidates.slice() : candidates.filter(card => {
+      const { cloud, ble } = counts.get(card.tenantId)!;
+      return card.cloudEnabled === (cloud < ble);
+    });
     const scheduled = new Set(queue.map(c => c.id));
     const controller = this.pending = new AbortController();
     const cancel = () => controller.abort();
