@@ -47,6 +47,7 @@ import { taskOperationText } from './device-timer.models';
         @if (timer.journal.carrierRecord) {
           <p>查询当前任务只读取设备上的任务列表，不会重新下发原蓝牙请求。停止本地追踪不会取消设备任务。</p>
         } @else {
+          <p>原请求来自云端。恢复请求或同步这项授权仍通过云端。</p>
           @if (timer.journal.held) { <p>原操作已暂停重提。同步授权无法确认原操作是否已执行。请先查询核对，再决定是否停止本地追踪。</p> }
           <p>查询只读取当前任务。恢复原请求可能执行原操作。停止本地追踪不会取消设备任务。</p>
         }
@@ -88,8 +89,11 @@ export class TaskStatusComponent {
     if (!timer.canInitialize) return;
     const { id, editScope } = timer;
     const expected = JSON.stringify(timer.journal);
+    const sync = timer.journal.carrierRecord
+      ? '需通过蓝牙同步当前所有者的任务授权，手机需联网。'
+      : '将通过云端同步当前所有者的任务授权。';
     const message = timer.pending
-      ? '仅同步当前所有者的任务授权。保留并暂停重提原未确认操作，不能据此判断它是否执行；同步后需查询核对，不会自动重新开始任务。'
+      ? sync + '原未确认操作将保留并暂停重提。同步无法确认它是否执行，请查询核对。任务不会自动重新开始。'
       : '将初始化或同步当前所有者的任务授权。任务由设备本地执行，退出 App 不会取消。';
     const confirmation = await this.confirm('启用/同步本机任务？', message);
     if (!confirmation) return;
@@ -145,7 +149,7 @@ export class TaskStatusComponent {
     // The service compares this snapshot with both the view and durable intent.
     // Never substitute a different device or retry a payload edited in place.
     const expected = JSON.parse(JSON.stringify(timer.journal)) as typeof timer.journal;
-    const confirmation = await this.confirm('恢复原请求？', '使用原请求号和参数重新提交。如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。');
+    const confirmation = await this.confirm('恢复原请求？', '将使用原请求号和参数通过云端重新提交。如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。');
     if (!confirmation) return;
     if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope || !timer.canRetry) return;
     if (confirmation.at === undefined) await timer.retry(expected);

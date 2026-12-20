@@ -18,6 +18,24 @@ function countdownMillis(seconds: number): number {
   return millis;
 }
 
+function localDateTime(utcMillis: number): string {
+  const offset = new Date(utcMillis).getTimezoneOffset();
+  return new Date(utcMillis - offset * 60000).toISOString().slice(0, 23);
+}
+
+function onceMillis(input: string, loaded?: { local: string; utcMillis: number }): number {
+  // datetime-local may omit zero seconds or trim fractional trailing zeros.
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(input);
+  if (!parts) throw new Error('TASK_LOCAL_TIME_INVALID');
+  const local = `${parts[1]}:${parts[2] ?? '00'}.${(parts[3] ?? '').padEnd(3, '0')}`;
+  // A wall time can occur twice at the end of daylight saving time.
+  if (loaded?.local === local) return loaded.utcMillis;
+  const utcMillis = new Date(local).getTime();
+  // Date silently advances skipped hours and some impossible calendar dates.
+  if (!Number.isFinite(utcMillis) || localDateTime(utcMillis) !== local) throw new Error('TASK_LOCAL_TIME_INVALID');
+  return utcMillis;
+}
+
 @Component({
   selector: 'app-timing-edit', templateUrl: 'timing-edit.html', styleUrls: ['timing-edit.scss'],
   imports: [IonBackButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, FormsModule, TaskStatusComponent],
@@ -32,6 +50,7 @@ export class TimingEditPage implements OnDestroy {
   readonly days = ['一', '二', '三', '四', '五', '六', '日'];
   private generation = 0;
   private record?: TaskRecord;
+  private loadedOnce?: { local: string; utcMillis: number };
   private loaded = false;
   private loadedScope?: object;
   constructor(public readonly timer: TimerService, private readonly route: ActivatedRoute,
@@ -66,6 +85,7 @@ export class TimingEditPage implements OnDestroy {
   ionViewWillLeave(): void { ++this.generation; this.loaded = false; this.timer.close(); }
   ngOnDestroy(): void { this.ionViewWillLeave(); }
   private resetForm(): void {
+    this.loadedOnce = undefined;
     this.record = undefined; this.loaded = false; this.loadedScope = undefined;
     this.error = ''; this.key = ''; this.kind = 'countdown';
     this.seconds = 1800; this.value = ''; this.enabled = true;
@@ -79,6 +99,7 @@ export class TimingEditPage implements OnDestroy {
     this.loadedScope = this.timer.editScope;
     this.revision = this.timer.revision;
     this.record = this.timer.records.find(record => record.taskId === this.taskId);
+    this.loadedOnce = undefined;
     this.loaded = true;
     if (this.taskId === undefined) { this.selectTarget(this.timer.targets[0]?.key || ''); return; }
     if (!this.record) return;
@@ -87,8 +108,8 @@ export class TimingEditPage implements OnDestroy {
     this.value = typeof d.value === 'boolean' ? d.value : String(d.value);
     if (d.schedule.kind === 'countdown') this.seconds = d.schedule.durationMillis / 1000;
     if (d.schedule.kind === 'once') {
-      const date = new Date(d.schedule.utcMillis);
-      this.dateTime = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 23);
+      this.dateTime = localDateTime(d.schedule.utcMillis);
+      this.loadedOnce = { local: this.dateTime, utcMillis: d.schedule.utcMillis };
     }
     if (d.schedule.kind === 'weekly') {
       this.time = `${String(Math.floor(d.schedule.minuteOfDay / 60)).padStart(2, '0')}:${String(d.schedule.minuteOfDay % 60).padStart(2, '0')}`;
@@ -105,8 +126,8 @@ export class TimingEditPage implements OnDestroy {
     let schedule: TaskSchedule;
     if (this.kind === 'countdown') schedule = { kind: 'countdown', durationMillis: countdownMillis(this.seconds) };
     else if (this.kind === 'once') {
-      const utcMillis = new Date(this.dateTime).getTime();
-      if (!this.dateTime || !Number.isFinite(utcMillis) || utcMillis <= Date.now()) throw new Error('TASK_CONTRACT_INVALID');
+      const utcMillis = onceMillis(this.dateTime, this.loadedOnce);
+      if (utcMillis <= Date.now()) throw new Error('TASK_CONTRACT_INVALID');
       schedule = { kind: 'once', utcMillis };
     } else {
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(this.time)

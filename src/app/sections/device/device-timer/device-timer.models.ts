@@ -14,6 +14,8 @@ type TaskEntryDevice = {
   deviceType?: string; gatewayRouted?: boolean;
 };
 
+export const bleTaskSourceText = '设备本地执行。查询和新操作通过已认证的蓝牙连接完成，手机需联网授权。';
+
 // Availability grants access to a read-only query, not task support or authority.
 // Only the fresh authenticated catalog/table can confirm capacity and targets.
 export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected = false): { available: boolean; description: string } {
@@ -26,7 +28,7 @@ export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected
   else if (device.deviceType === 'edge-hub') description = '网关设备的定时管理暂未开放。';
   else if (device.gatewayRouted) description = '网关子设备的定时管理暂未开放。';
   else if (device.deviceType === 'ble' && !typedBleSelected) description = 'BLE 设备的定时管理暂未开放。';
-  else if (typedBleSelected) return { available: true, description: '任务数据仅通过当前认证蓝牙连接读取和下发，手机联网完成授权。' };
+  else if (typedBleSelected) return { available: true, description: bleTaskSourceText };
   else return { available: true, description: '设备本地执行，通过云端查询和管理；容量以设备查询结果为准。' };
   return { available: false, description };
 }
@@ -137,6 +139,7 @@ export function taskErrorText(error: unknown): string {
     TASK_ATTEMPT_WRITE_BUDGET: '设备写入额度不足，' + rejected,
     TASK_ATTEMPT_START_COOLDOWN: '任务仍在启动冷却期，' + rejected,
     TASK_RETRY_LIMIT: '原请求重试次数已用完，请先刷新核对任务。',
+    TASK_LOCAL_TIME_INVALID: '所选日期或时间在手机当前时区不存在，请重新选择。',
     TASK_CONTRACT_INVALID: '参数或响应不符合任务合同，请核对数值和时间。',
     TASK_ACCOUNT_CHANGED: '账号会话已变化，请重新进入任务页面。',
     TASK_CONTEXT_UNAVAILABLE: '账号或设备列表尚未加载完成，请检查连接后手动重新查询。',

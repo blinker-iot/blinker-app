@@ -11,6 +11,7 @@ import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
 import { base64UrlEncode } from '../../../core/device-v2/base64url';
 import { snapshotDigestPeer } from '../../../core/device-v2/ble-direct/admin-task-digest-contract';
 import { DeviceTaskClient } from '../../../core/device-v2/tasks/client';
+import { taskEntryState } from './device-timer.models';
 import { IndexedDbIntentStorage } from '../../../core/device-v2/intent-storage';
 import { newTaskCarrierJournal } from '../../../core/device-v2/tasks/task-carrier-journal';
 import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-api';
@@ -254,6 +255,9 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       const journal = { held: false, pending: { operation: 'create', requestId: 'cloud-original' } };
       f.client.inspect.mockResolvedValue(journal);
       await f.timer.open(id);
+      const entry = taskEntryState({ config: { mode: 'bbp2' }, deviceType: 'diy' }, true);
+      expect(entry.description).toContain('查询和新操作通过已认证的蓝牙连接');
+      expect(f.timer.sourceText).toContain('查询和新操作通过已认证的蓝牙连接');
       f.client.inspect.mockResolvedValue({ held: false });
       f.client.retry.mockImplementationOnce(async (_id, _signal, dispatch) => {
         dispatch();

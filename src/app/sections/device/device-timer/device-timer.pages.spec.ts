@@ -24,6 +24,53 @@ function setup(routeId = 'task-7') {
     list: new DeviceTimerPage(timer as any, route as any, router as any, alerts as any) };
 }
 
+describe('once task wall time', () => {
+  beforeEach(() => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2031, 0, 1));
+    return () => { now.mockRestore(); };
+  });
+  it('keeps the original instant when only the action changes, including the second 01:30 in Los Angeles', async () => {
+    const f = setup();
+    const schedule = { kind: 'once' as const, utcMillis: Date.parse('2032-11-07T09:30:00.120Z') };
+    f.timer.records[0].definition.schedule = schedule;
+    await f.editor.ionViewWillEnter();
+    f.editor.dateTime = f.editor.dateTime.replace(/\.120$/, '.12'); // datetime-local may trim zeros.
+    f.editor.value = false;
+    await f.editor.save();
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'replace', taskId: 7, expectedRevision: 2,
+      definition: { ...record.definition, value: false, schedule } }, false);
+  });
+  it('retains an unchanged date after a phone timezone change, but interprets an edit in the new zone', async () => {
+    const f = setup();
+    const schedule = { kind: 'once' as const, utcMillis: Date.parse('2032-08-11T10:30:00.000Z') };
+    f.timer.records[0].definition.schedule = schedule;
+    const offset = new Date(schedule.utcMillis).getTimezoneOffset();
+    const prior = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(offset + 60);
+    try { await f.editor.ionViewWillEnter(); } finally { prior.mockRestore(); }
+    f.editor.dateTime = f.editor.dateTime.slice(0, 16);
+    expect(f.editor.definition().schedule).toEqual(schedule);
+    f.editor.dateTime = '2032-08-13T17:20:14.056';
+    expect(f.editor.definition().schedule).toEqual({ kind: 'once', utcMillis: new Date(2032, 7, 13, 17, 20, 14, 56).getTime() });
+  });
+  it('blocks calendar overflow and local times skipped by a daylight saving transition before writing', async () => {
+    const f = setup('new'); await f.editor.ionViewWillEnter(); f.editor.kind = 'once';
+    f.editor.dateTime = '2032-02-30T13:00';
+    await f.editor.save();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toBe('所选日期或时间在手机当前时区不存在，请重新选择。');
+    f.editor.error = '';
+    f.editor.dateTime = '2032-03-14T02:30';
+    const local = new Date(2032, 2, 14, 2, 30);
+    if (local.getHours() !== 2 || local.getMinutes() !== 30) {
+      await f.editor.save();
+      expect(f.timer.write).not.toHaveBeenCalled();
+      expect(f.editor.error).toBe('所选日期或时间在手机当前时区不存在，请重新选择。');
+    } else {
+      expect(f.editor.definition().schedule).toEqual({ kind: 'once', utcMillis: local.getTime() });
+    }
+  });
+});
+
 describe('V2 task pages', () => {
   it.each(['unknown', 'cancel', 'replaced', 'account', 'confirmed'])(
     'ends only the exact unissued authorization after explicit review: %s', async outcome => {

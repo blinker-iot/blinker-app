@@ -17,7 +17,7 @@ import { DataService } from '../../../core/services/data.service';
 import { DeviceV2ManifestCache } from '../../../core/services/device-v2-manifest-cache.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { capabilityBooleanLabel, capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
-import { TaskTarget, taskEntryState, taskErrorCode, taskErrorText, taskTargets, taskManifestCandidate } from './device-timer.models';
+import { TaskTarget, bleTaskSourceText, taskEntryState, taskErrorCode, taskErrorText, taskTargets, taskManifestCandidate } from './device-timer.models';
 import { waitForTaskPageBootstrap } from './task-page-bootstrap';
 import { TIMER_BLE_ROUTE, type TimerBleRoute } from './timer-ble-route';
 import type { DeviceUiConnection } from '../../../core/device-v2/connection-scope';
@@ -279,7 +279,7 @@ export class TimerService implements OnDestroy {
       ? '蓝牙连接已断开。上次查询的任务仅供查看，重新连接后才能修改。'
       : '蓝牙连接已断开。请重新连接并查询当前任务。';
     return carrier === 'ble-typed-v3'
-      ? '设备本地执行，任务数据仅经当前认证蓝牙连接读写。手机需联网完成授权。'
+      ? bleTaskSourceText
       : '设备本地执行，通过云端查询和管理。查询与管理需要设备云端连接。';
   }
   get canInitialize(): boolean {
