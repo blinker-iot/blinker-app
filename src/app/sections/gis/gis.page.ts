@@ -241,9 +241,15 @@ export class GisPage implements OnDestroy {
   }
 
   selectMetric(event: Event): void {
+    const request = this.request;
+    if (!request || this.phase !== 'ready') return;
+    if (!this.isCurrent(request)) { this.sessionChanged(); return; }
     const id = (event.target as HTMLSelectElement).value;
-    this.heatmapMetric = this.metrics.find(metric => metric.id === id) ?? null;
-    this.preferredMetric = this.heatmapMetric?.id ?? '';
+    if (!this.metrics.some(metric => metric.id === id)) return;
+    this.preferredMetric = id;
+    // Losing the previous metric cleared its dataset. Rebuild from current
+    // owners and recheck GNSS age before plotting the replacement.
+    this.publish(request);
   }
 
   selectMarker(id: string | null): void {

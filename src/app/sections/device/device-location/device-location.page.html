@@ -111,18 +111,26 @@
         @if (error) { <p class="error" role="alert">{{ error }}</p> }
         @if (!fresh) { <button class="text-action reload" type="button" [disabled]="!!busy" (click)="reload()">{{ busy === 'read' ? '加载中…' : '查看最新位置' }}</button> }
         @if (reviewRequired && fresh) {
-          <p>选点已保留，请核对后继续。</p>
-          <button class="text-action compare" type="button" [disabled]="!!busy" (click)="viewingSaved = !viewingSaved">{{ viewingSaved ? '返回我的选点' : record?.location ? '查看已保存标记' : '最新记录未设置位置' }}</button>
-          <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">确认当前选点</button>
+          @if (editing) {
+            <p>已取得最新位置，请核对后继续。</p>
+            @if (record?.location) {
+              <button class="text-action compare" type="button" [disabled]="!!busy" (click)="viewingSaved = !viewingSaved">{{ viewingSaved ? '返回我的选点' : '查看已保存标记' }}</button>
+            } @else {
+              <p>最新记录未设置位置。</p>
+            }
+            <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">{{ viewingSaved ? '返回并确认我的选点' : '确认当前选点' }}</button>
+          } @else {
+            <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">确认最新记录</button>
+          }
         }
       </div>
       }
       @if (notice) { <p class="notice" role="status">{{ notice }}</p> }
       @if (editing && record?.location && !clearPrompt) {
-      <button class="text-action remove" type="button" [disabled]="!canClear" (click)="clearPrompt = true">移除位置</button>
+      <button class="text-action remove" type="button" [disabled]="!canClear" (click)="requestRemoval()">移除位置</button>
       }
       @if (clearPrompt) {
-      <div class="remove-confirm"><p>移除设备位置？</p><button class="text-action" type="button" [disabled]="!!busy" (click)="clearPrompt = false">取消</button>
+      <div class="remove-confirm"><p>移除设备位置？</p><button class="text-action" type="button" [disabled]="!!busy" (click)="cancelRemoval()">取消</button>
         <button class="text-action clear" type="button" [disabled]="!canClear" (click)="clearLocation()">确认移除</button></div>
       }
     </section>

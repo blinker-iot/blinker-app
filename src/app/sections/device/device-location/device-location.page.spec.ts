@@ -223,6 +223,68 @@ describe('Device location server-authoritative manual production template', () =
     expect(f.map()?.point).toEqual(recorded.location); f.http.expectNone(() => true);
   });
 
+  it.each(['same', 'changed', 'conflict'] as const)(
+    'expires a removal prompt before reading a location again (%s)', async mode => {
+      const f = await render({ record: recorded });
+      f.element.querySelector<HTMLButtonElement>('.edit')!.click(); await f.settle();
+      f.element.querySelector<HTMLButtonElement>('.remove')!.click(); await f.settle();
+      expect(f.page.clearPrompt).toBe(true);
+      if (mode === 'conflict') {
+        f.element.querySelector<HTMLButtonElement>('.clear')!.click(); await f.settle();
+        const put = f.http.expectOne(url());
+        expect(put.request.body).toEqual({ expectedRevision: 1, location: null });
+        put.flush({ status: 409, errorCode: 'DEVICE_V2_LOCATION_CONFLICT' }, { status: 409, statusText: 'Conflict' });
+        await f.settle();
+        f.element.querySelector<HTMLButtonElement>('.reload')!.click();
+      } else {
+        f.visibility.active.next(false); await f.settle();
+        f.visibility.active.next(true);
+      }
+      const current = mode === 'same' ? recorded :
+        { ...recorded, revision: 2, location: { ...recorded.location!, longitude: 80 } };
+      await f.read(current);
+      if (mode !== 'same') {
+        expect(f.page.reviewRequired).toBe(true);
+        f.element.querySelector<HTMLButtonElement>('.review')!.click(); await f.settle();
+      }
+      expect(f.element.querySelector('.clear')).toBeNull();
+      expect(f.element.querySelector<HTMLButtonElement>('.remove')?.disabled).toBe(false);
+      await f.page.clearLocation();
+      f.http.expectNone(url());
+      expect(f.page.record).toEqual(current);
+    });
+
+  it.each(['tap', 'type', 'locate'] as const)('retires the removal prompt when selecting a point via %s', async mode => {
+    const f = await render({ record: recorded });
+    f.element.querySelector<HTMLButtonElement>('.edit')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.remove')!.click(); await f.settle();
+    expect(f.page.clearPrompt).toBe(true);
+    expect(f.page.canSave).toBe(false);
+    if (mode === 'tap') f.map()!.pointChange.emit({ longitude: 0, latitude: 0 });
+    if (mode === 'type') await f.type('longitude', '80');
+    if (mode === 'locate') await f.page.locate();
+    await f.settle();
+    expect(f.element.querySelector('.clear')).toBeNull();
+    expect(f.page.canSave).toBe(true);
+    await f.page.clearLocation();
+    f.http.expectNone(url());
+  });
+
+  it('does not compare or offer to save a discarded draft after resuming the editor', async () => {
+    const f = await render({ record: recorded });
+    await f.type('longitude', '80');
+    f.visibility.active.next(false); f.visibility.active.next(true); await f.read(recorded);
+    f.element.querySelector<HTMLButtonElement>('.cancel')!.click(); await f.settle();
+    expect(f.page.longitude).toBe('120');
+    expect(f.element.querySelector('.compare')).toBeNull();
+    expect(f.element.textContent).not.toContain('选点已保留');
+    f.element.querySelector<HTMLButtonElement>('.review')!.click(); await f.settle();
+    expect(f.element.textContent).not.toContain('选点尚未保存');
+    expect(f.element.querySelector<HTMLButtonElement>('.edit')!.disabled).toBe(false);
+    await f.page.clearLocation();
+    f.http.expectNone(url());
+  });
+
   it('clears through one explicit CAS PUT with null and never uses DELETE or a full inventory refresh', async () => {
     const f = await render({ record: recorded });
     f.element.querySelector<HTMLButtonElement>('.edit')!.click(); await f.settle();

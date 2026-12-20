@@ -36,7 +36,8 @@ export class DeviceLocationPage implements OnDestroy {
   busy: 'read' | 'write' | null = null;
   fresh = false; reviewRequired = false;
   error = ''; notice = '';
-  editing = false; locating = false; clearPrompt = false; viewingSaved = false;
+  editing = false; locating = false; viewingSaved = false;
+  private removalRecord?: DeviceLocationRecord;
   locationError = '';
   draftPoint: Wgs84MapPoint | null = null;
   summary: { label: string; value: string }[] = [];
@@ -84,6 +85,7 @@ export class DeviceLocationPage implements OnDestroy {
     this.subscriptions.add(visibility.active.subscribe(active => {
       if (!this.visible) return;
       if (!active) {
+        this.removalRecord = undefined;
         // A system permission sheet also pauses Android. Keep the original
         // one-shot GPS owner; only an active, unchanged page may accept it.
         this.locationWatch.pause(); this.cancelNetwork(); this.cancelHttp(); this.stopSummary(); this.record = null; this.fresh = false; this.mark();
@@ -106,8 +108,9 @@ export class DeviceLocationPage implements OnDestroy {
     return this.canQuery && this.locationSource === 'installation' && !this.busy && this.fresh && !this.reviewRequired
       && !!this.record && this.record.revision < 0x7fffffff;
   }
-  get canSave(): boolean { return this.editing && !this.viewingSaved && !this.locating && this.canMutate && !!manualLocationDraft(this.longitude, this.latitude); }
-  get canClear(): boolean { return this.canMutate && !!this.record?.location; }
+  get canSave(): boolean { return this.editing && !this.clearPrompt && !this.viewingSaved && !this.locating && this.canMutate && !!manualLocationDraft(this.longitude, this.latitude); }
+  get canClear(): boolean { return this.editing && !this.locating && this.canMutate && !!this.record?.location; }
+  get clearPrompt(): boolean { return !!this.removalRecord && this.removalRecord === this.record; }
   get deviceName(): string { return deviceDisplayName(this.data.device?.dict?.[this.id]); }
   get point(): Wgs84MapPoint | null {
     return this.locationSource === 'network' ? null : this.locationSource === 'device' ? this.reportedMapPoint
@@ -223,7 +226,7 @@ export class DeviceLocationPage implements OnDestroy {
 
   edit(field: 'longitude' | 'latitude', value: string): void {
     if (!this.canQuery || this.busy || !this.editing) return;
-    this.cancelPosition();
+    this.cancelPosition(); this.removalRecord = undefined;
     this[field] = value; this.dirty = true; this.notice = ''; this.locationError = ''; this.viewingSaved = false;
     this.draftPoint = manualLocationDraft(this.longitude, this.latitude);
     this.mark();
@@ -232,14 +235,15 @@ export class DeviceLocationPage implements OnDestroy {
   startEditing(): void {
     if (!this.canMutate || !this.record || this.editing || this.locationSource !== 'installation') return;
     this.locationWatch.pause();
-    this.editing = true; this.viewingSaved = false; this.clearPrompt = false; this.notice = ''; this.locationError = '';
+    this.editing = true; this.viewingSaved = false; this.removalRecord = undefined; this.notice = ''; this.locationError = '';
     this.useRecord(this.record);
     this.mark();
     // Opening the editor is a map preview, never consent to phone positioning.
   }
   cancelEditing(): void {
     if (this.busy) return;
-    this.cancelPosition(); this.editing = false; this.viewingSaved = false; this.clearPrompt = false; this.locationError = '';
+    this.cancelPosition(); this.editing = false; this.viewingSaved = false; this.removalRecord = undefined; this.locationError = '';
+    this.notice = '';
     if (this.record) this.useRecord(this.record);
     else { this.longitude = ''; this.latitude = ''; this.draftPoint = null; this.dirty = false; }
     this.mark();
@@ -247,10 +251,11 @@ export class DeviceLocationPage implements OnDestroy {
   selectPoint(point: Wgs84MapPoint): void {
     if (!this.canQuery || this.busy || !this.editing || this.viewingSaved || !Number.isFinite(point.longitude) || !Number.isFinite(point.latitude)
       || Math.abs(point.longitude) > 180 || Math.abs(point.latitude) > 90) return;
-    this.cancelPosition(); this.setPoint(point); this.mark();
+    this.cancelPosition(); this.removalRecord = undefined; this.setPoint(point); this.mark();
   }
   async locate(): Promise<void> {
     if (!this.canQuery || this.busy || !this.editing || this.locating) return;
+    this.removalRecord = undefined;
     const controller = this.positionController = new AbortController();
     this.locating = true; this.locationError = ''; this.mark();
     try {
@@ -286,7 +291,7 @@ export class DeviceLocationPage implements OnDestroy {
       this.record = record; this.fresh = true; this.knownRevision = record.revision;
       this.reviewRequired = needsReview || (this.editing && previousRevision !== undefined && previousRevision !== record.revision);
       if (!this.dirty) this.useRecord(record);
-      this.notice = this.reviewRequired ? '已取得最新位置，选点已保留。' : '';
+      this.notice = '';
     } catch (error) {
       if (!this.current(request)) return;
       this.record = null; this.fresh = false;
@@ -297,13 +302,19 @@ export class DeviceLocationPage implements OnDestroy {
   review(): void {
     if (!this.canQuery || this.busy || !this.fresh || !this.record) return;
     this.reviewRequired = false; this.uncertain = false; this.viewingSaved = false;
-    this.notice = '选点尚未保存。'; this.mark();
+    this.notice = this.editing && this.dirty ? '选点尚未保存。' : ''; this.mark();
   }
   save(): Promise<void> {
     const location = manualLocationDraft(this.longitude, this.latitude);
     return this.canSave && location ? this.write(location) : Promise.resolve();
   }
-  clearLocation(): Promise<void> { return this.canClear ? this.write(null) : Promise.resolve(); }
+  requestRemoval(): void {
+    if (this.canClear && this.record) this.removalRecord = this.record;
+  }
+  cancelRemoval(): void { this.removalRecord = undefined; }
+  clearLocation(): Promise<void> {
+    return this.clearPrompt && this.canClear ? this.write(null) : Promise.resolve();
+  }
 
   private async write(location: ManualDeviceLocation | null): Promise<void> {
     if (!this.canMutate || !this.record) return;
@@ -313,7 +324,7 @@ export class DeviceLocationPage implements OnDestroy {
       const record = await this.locations.save(this.id, input, request.controller.signal);
       if (!this.current(request)) return;
       this.record = record; this.fresh = true; this.knownRevision = record.revision; this.reviewRequired = false; this.uncertain = false;
-      this.cancelPosition(); this.editing = false; this.clearPrompt = false;
+      this.cancelPosition(); this.editing = false; this.removalRecord = undefined;
       this.useRecord(record); this.notice = location ? '位置已保存' : '位置已移除';
     } catch (error) {
       if (this.current(request)) this.fail(error, true);
@@ -393,6 +404,8 @@ export class DeviceLocationPage implements OnDestroy {
   }
   private stopSummary(): void { this.stateSubscription?.unsubscribe(); this.stateSubscription = undefined; this.summary = []; }
   private begin(kind: 'read' | 'write') {
+    // A removal must be confirmed against the same visible record, once.
+    this.removalRecord = undefined;
     const request = { generation: ++this.generation, controller: this.controller = new AbortController() };
     this.busy = kind; this.error = ''; this.notice = ''; this.mark(); return request;
   }
@@ -410,7 +423,7 @@ export class DeviceLocationPage implements OnDestroy {
     this.cancel(); this.stopSummary(); this.account = undefined; this.record = null; this.fresh = false; this.knownRevision = undefined;
     this.longitude = ''; this.latitude = ''; this.dirty = false; this.uncertain = false;
     this.reviewRequired = false; this.error = ''; this.notice = ''; this.state = 'unavailable'; this.mark();
-    this.editing = false; this.locationError = ''; this.draftPoint = null; this.clearPrompt = false; this.viewingSaved = false;
+    this.editing = false; this.locationError = ''; this.draftPoint = null; this.removalRecord = undefined; this.viewingSaved = false;
   }
   private invalidate(message: string): void {
     // Retire the old watch scope before stop can submit a lease close under a revoked identity.
