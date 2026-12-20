@@ -1239,7 +1239,10 @@ export class DeviceUiPort {
   }
 
   isOnline(logicalDeviceId: string): boolean {
+    // The default card order also counts an existing, selected LAN session.
+    // A sort must not create a route, start discovery or imply cloud reachability.
     return this.data.getDevice(logicalDeviceId)?.data?.cloudReachable === true
+      || (this.transports.get(logicalDeviceId)?.value === 'lan' && !!this.lanSession(logicalDeviceId))
       || this.ble.adapterEnabledSnapshot() !== false && this.ble.connectionSnapshot(logicalDeviceId) === 'ready';
   }
 
