@@ -104,7 +104,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   state: WifiOtaState = 'idle';
   progress = 0;
-  private unconfirmedUpload = false;
+  protected unconfirmedUpload = false;
   statusMessage = '请选择固件并填写目标地址';
   statusDetail = '';
   isScanning = false;
