@@ -169,6 +169,7 @@
     "FEATURE_PENDING": "この機能は近日公開予定です"
   },
   "DEVICE_GUIDE": {
+    "COMPLETE": "完了",
     "BLE_REGISTRATION_TITLE": "Add a Bluetooth card for an existing device",
     "BLE_REGISTRATION_DESCRIPTION": "Keep the Wi-Fi card and its authorization. A separate Bluetooth card uses one additional device slot.",
     "BLE_REGISTRATION_RECORDS": "Previous Bluetooth additions",
@@ -191,7 +192,9 @@
     "BLE_REGISTRATION_CONTEXT_CHANGED": "Device authorization or account context changed. Verify the original device before continuing.",
     "BLE_REGISTRATION_UNSUPPORTED": "This device does not support this registration path. No authorization was replaced.",
     "BLE_REGISTRATION_UNCONFIRMED": "The result is not confirmed. Read the original record; configuration will not be resent automatically.",
-    "BLE_REGISTRATION_REFRESH_FAILED": "Registration is confirmed, but the device list could not refresh. Tap Complete again to refresh.",
+    "BLE_RECOVERY_LOAD_FAILED": "未完了の連携記録を読み込めませんでした。このページを開き直してください。",
+    "BLE_REGISTRATION_REFRESH_FAILED": "登録は確認できましたが、デバイス一覧を更新できませんでした。もう一度「完了」をタップしてください。",
+    "BLE_REGISTRATION_OPEN_FAILED": "登録は確認できましたが、デバイスカードを開けませんでした。下のボタンをもう一度タップしてください。",
     "BLE_REGISTRATION_LOAD_RECORDS": "Existing devices and addition records",
     "BLE_REGISTRATION_CANCEL_OPERATION": "Stop this operation without resubmitting",
     "BLE_REGISTRATION_NOT_FOUND": "No device in Bluetooth Direct mode was found. Check the device firmware and running mode.",

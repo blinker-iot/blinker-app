@@ -30,12 +30,14 @@ export class BleAccessRegistrationGuide {
 
   async loadLocal(): Promise<void> {
     if (!this.available() || this.busy) return;
+    // A refresh supersedes both the previous read and any uncommitted
+    // selection. Retire the radio handle before awaiting either local read.
+    this.retire(true);
     await this.readLocal(this.generation);
   }
 
   async selectSource(source: Source): Promise<void> {
-    if (!this.sources.some(item => item.logicalDeviceId === source.logicalDeviceId)
-      || this.sourceBlocked(source.logicalDeviceId)) return;
+    if (!this.sources.includes(source) || this.sourceBlocked(source.logicalDeviceId)) return;
     await this.discover({ sourceId: source.logicalDeviceId });
   }
 
@@ -63,7 +65,7 @@ export class BleAccessRegistrationGuide {
   }
 
   async clearResolved(record: AccessRegistrationCheckpoint): Promise<void> {
-    if (!this.canClear(record) || !this.available() || this.busy) return;
+    if (!this.records.includes(record) || !this.canClear(record) || !this.available() || this.busy) return;
     const generation = ++this.generation, abort = this.abort = new AbortController();
     this.phase = 'recovering'; this.errorKey = ''; this.changed();
     try {
@@ -171,9 +173,12 @@ export class BleAccessRegistrationGuide {
       this.port.accessRegistrationSources(), this.port.accessRegistrationCheckpoints(),
     ]);
     if (!this.current(generation)) return;
-    this.sources = sources.status === 'fulfilled' ? sources.value : [];
-    if (records.status === 'fulfilled') this.records = records.value;
-    else if (!this.errorKey) this.errorKey = 'DEVICE_GUIDE.BLE_RECOVERY_LOAD_FAILED';
+    // Unknown checkpoints cannot establish that a source has no pending operation.
+    this.sources = sources.status === 'fulfilled' && records.status === 'fulfilled' ? sources.value : [];
+    this.records = records.status === 'fulfilled' ? records.value : [];
+    if ((sources.status === 'rejected' || records.status === 'rejected') && !this.errorKey) {
+      this.errorKey = 'DEVICE_GUIDE.BLE_RECOVERY_LOAD_FAILED';
+    }
     this.changed();
   }
 }

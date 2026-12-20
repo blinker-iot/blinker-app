@@ -245,6 +245,7 @@
     "BLE_REGISTRATION_UNSUPPORTED": "当前设备不支持此接入路径，未替换设备授权。",
     "BLE_REGISTRATION_UNCONFIRMED": "结果尚未确认，请读取原记录；不会自动重新下发配置。",
     "BLE_REGISTRATION_REFRESH_FAILED": "注册已确认，但设备列表刷新失败。可再次点完成刷新。",
+    "BLE_REGISTRATION_OPEN_FAILED": "注册已确认，但未能打开设备卡。请再次点“完成”。",
     "BLE_REGISTRATION_LOAD_RECORDS": "查看已有设备与添加记录",
     "BLE_REGISTRATION_CANCEL_OPERATION": "停止本次操作，不重新提交",
     "BLE_REGISTRATION_NOT_FOUND": "未发现处于蓝牙直连模式的设备，请检查设备固件与运行状态。",

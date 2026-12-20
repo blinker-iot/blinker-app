@@ -169,6 +169,7 @@
     "FEATURE_PENDING": "Esta función estará disponible próximamente"
   },
   "DEVICE_GUIDE": {
+    "COMPLETE": "Listo",
     "BLE_REGISTRATION_TITLE": "Add a Bluetooth card for an existing device",
     "BLE_REGISTRATION_DESCRIPTION": "Keep the Wi-Fi card and its authorization. A separate Bluetooth card uses one additional device slot.",
     "BLE_REGISTRATION_RECORDS": "Previous Bluetooth additions",
@@ -191,7 +192,9 @@
     "BLE_REGISTRATION_CONTEXT_CHANGED": "Device authorization or account context changed. Verify the original device before continuing.",
     "BLE_REGISTRATION_UNSUPPORTED": "This device does not support this registration path. No authorization was replaced.",
     "BLE_REGISTRATION_UNCONFIRMED": "The result is not confirmed. Read the original record; configuration will not be resent automatically.",
-    "BLE_REGISTRATION_REFRESH_FAILED": "Registration is confirmed, but the device list could not refresh. Tap Complete again to refresh.",
+    "BLE_RECOVERY_LOAD_FAILED": "No se han podido cargar las vinculaciones pendientes. Vuelve a abrir esta página.",
+    "BLE_REGISTRATION_REFRESH_FAILED": "Registro confirmado. No se ha podido actualizar la lista de dispositivos. Vuelve a tocar «Listo».",
+    "BLE_REGISTRATION_OPEN_FAILED": "El registro se ha confirmado, pero no se ha podido abrir la tarjeta del dispositivo. Vuelve a tocar el botón de abajo.",
     "BLE_REGISTRATION_LOAD_RECORDS": "Existing devices and addition records",
     "BLE_REGISTRATION_CANCEL_OPERATION": "Stop this operation without resubmitting",
     "BLE_REGISTRATION_NOT_FOUND": "No device in Bluetooth Direct mode was found. Check the device firmware and running mode.",
