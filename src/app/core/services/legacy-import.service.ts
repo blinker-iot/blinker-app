@@ -1,7 +1,7 @@
 import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { ParamMap } from '@angular/router';
-import { BehaviorSubject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
+import { BehaviorSubject, Subject, catchError, defer, firstValueFrom, from, map, of, startWith, switchMap } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { legacyDeviceImage } from '../model/legacy-device-image';
 import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource, legacySource, canUseLegacySource } from '../model/legacy-import.model';
@@ -15,15 +15,28 @@ import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device
 
 type EnrollmentCover = Readonly<{ name: string; icon: string }>;
 
-function interrupted(error: unknown): boolean {
-  const status = error instanceof HttpErrorResponse ? error.status
+type DisplayRead = { source: LegacySource; inventory: LegacyImportRecord[]; revision: number; target?: string | null };
+type InventoryRead = { retired: Set<string>; denied: Set<string> };
+
+function sourceKeyOf(source: LegacySource): string {
+  return source.sourceCollection + '/' + source.sourceId;
+}
+
+function responseStatus(error: unknown): number | undefined {
+  return error instanceof HttpErrorResponse ? error.status
     : error instanceof GatewayHttpError ? error.httpStatus : undefined;
+}
+
+function interrupted(error: unknown): boolean {
+  const status = responseStatus(error);
   return status !== undefined && [0, 408, 502, 503, 504].includes(status);
 }
 
 @Injectable({ providedIn: 'root' })
 export class LegacyImportService {
   readonly records = new BehaviorSubject<LegacyImportRecord[]>([]);
+  private readonly invalidated = new Subject<LegacySource | null>();
+  readonly displayInvalidated = this.invalidated.asObservable();
   private loadedEpoch?: number;
   private inventoryRevision = 0;
   private readonly enrollments = new WeakMap<LegacyImportRecord, {
@@ -32,9 +45,9 @@ export class LegacyImportService {
   }>();
   private readonly receiptCovers = new Map<string, { source: LegacySource; cover: EnrollmentCover }>();
   private readonly reading = new Map<string, symbol>();
-  private readonly displays = new Map<string, { inventory: LegacyImportRecord[]; task: Promise<LegacyImportRecord> }>();
+  private readonly displays = new Map<string, { read: DisplayRead; task: Promise<LegacyImportRecord> }>();
   private get cacheKey() { return previewKey(this.data.auth, API.ACCOUNT.LEGACY_IMPORTS); }
-  private loadTask?: { epoch: number; cache?: string; promise: Promise<LegacyImportRecord[]>; retired: Set<string> };
+  private loadTask?: { epoch: number; cache?: string; promise: Promise<LegacyImportRecord[]>; scan: InventoryRead };
 
   constructor(private readonly http: HttpClient, private readonly data: DataService) {
     let epoch = data.sessionEpoch;
@@ -60,6 +73,7 @@ export class LegacyImportService {
         this.loadTask = undefined;
         this.reading.clear();
         this.displays.clear();
+        this.invalidated.next(null);
         this.records.next([]);
       }
       epoch = data.sessionEpoch;
@@ -75,27 +89,57 @@ export class LegacyImportService {
     const epoch = this.data.sessionEpoch, cache = this.cacheKey;
     const result = await this.post<LegacyImportSync>('/sync', { authorization, offset });
     this.assertSession(epoch, cache);
-    if (Array.isArray(result?.results) && result.results.some(item => item?.record)) {
+    if (Array.isArray(result?.results) && result.results.some(item => item?.record && !item.code)) {
       // A completed import can link a device without revisiting the home tab.
       // Retire any inventory GET started before the write, including empty lists.
-      this.loadTask = undefined;
-      this.loadedEpoch = undefined;
-      this.inventoryRevision++;
-      const bySource = new Map(this.records.value.map(row => [row.sourceCollection + '/' + row.sourceId, row]));
-      const changed: LegacySource[] = [];
+      const bySource = new Map(this.records.value.map(row => [sourceKeyOf(row), row]));
+      const changes = new Map<string, LegacyImportRecord>();
       for (const item of result.results) {
         if (!item?.record || item.code) continue;
         const row = this.record(item.record);
-        changed.push(row);
-        bySource.set(row.sourceCollection + '/' + row.sourceId, row);
+        changes.set(sourceKeyOf(row), row);
+        bySource.set(sourceKeyOf(row), row);
       }
+      this.loadTask = undefined;
+      this.loadedEpoch = undefined;
       const rows = [...bySource.values()];
+      const changed = [...changes.values()];
+      this.reconcileDisplays(cache, rows, changes, true);
       // An incremental receipt can retire a binding but isn't a full inventory.
       forgetDirectoryCards(cache, changed);
-      keepListedPreviews(cache, rows);
+      keepListedPreviews(cache, changed, true);
       this.records.next(rows);
     }
     return result;
+  }
+
+  /** Project only a saved layout for this account and the same binding. */
+  cachedLayout(source: LegacySource): LegacyImportRecord | undefined {
+    if (!this.data.auth?.accessToken) return;
+    const key = legacySource(source);
+    const listed = this.records.value.find(row => sameSource(row, key));
+    if (listed && !listed.previewOnly && listed.snapshot.disabled) return;
+    return previews(this.cacheKey).find(row => sameSource(row, key)
+      && (!listed || (row.logicalDeviceId ?? null) === (listed.logicalDeviceId ?? null)));
+  }
+
+  private displayCards(cache?: string): LegacyImportRecord[] {
+    // Only summaries belong on the home page. A cached row cannot grant
+    // permission to issue commands, even after a cold start.
+    const rows = previews(cache).map(row => ({ ...row, snapshot: { ...row.snapshot,
+      layout: { format: 'dashboard' } } }));
+    // Detail previews are MRU. Keep the directory's positions on cold
+    // start, and the existing list's positions (including links) in-session.
+    const available = new Map<string, LegacyImportRecord>();
+    for (const row of directoryCards(cache)) available.set(sourceKeyOf(row), row);
+    for (const row of this.records.value) if (!row.previewOnly) available.set(sourceKeyOf(row), row);
+    for (const row of rows) available.set(sourceKeyOf(row), row);
+    const display: LegacyImportRecord[] = [];
+    for (const row of this.records.value) {
+      const item = available.get(sourceKeyOf(row));
+      if (item) { display.push(item); available.delete(sourceKeyOf(row)); }
+    }
+    return [...display, ...available.values()];
   }
 
   load(): Promise<LegacyImportRecord[]> {
@@ -103,36 +147,18 @@ export class LegacyImportService {
     const cache = this.cacheKey;
     if (this.loadTask?.epoch === epoch && this.loadTask.cache === cache) return this.loadTask.promise;
     const revision = this.inventoryRevision;
-    const retired = new Set<string>();
-    const promise = this.loadPages(epoch, cache, revision, retired).catch(error => {
+    const scan: InventoryRead = { retired: new Set(), denied: new Set() };
+    const promise = this.loadPages(epoch, cache, revision, scan).catch(error => {
       if (revision !== this.inventoryRevision && this.data.sessionEpoch === epoch && cache === this.cacheKey) return this.records.value;
       if (this.data.auth?.accessToken && this.data.sessionEpoch === epoch && cache === this.cacheKey) {
         this.loadedEpoch = undefined;
         if (interrupted(error)) {
-          // Only summaries belong on the home page. A cached row cannot grant
-          // permission to issue commands, even after a cold start.
-          const rows = previews(cache).map(row => ({ ...row, snapshot: { ...row.snapshot,
-            layout: { format: 'dashboard' } } }));
-          // A temporary list failure cannot invalidate an in-flight detail
-          // read. A linked summary can also be the only route while the
-          // ordinary device directory is still loading. Detail always rechecks.
-          // Detail previews are MRU. Keep the directory's positions on cold
-          // start, and the existing list's positions (including links) in-session.
-          const id = (row: LegacySource) => row.sourceCollection + '/' + row.sourceId;
-          const available = new Map<string, LegacyImportRecord>();
-          for (const row of directoryCards(cache)) available.set(id(row), row);
-          for (const row of this.records.value) if (!row.previewOnly) available.set(id(row), row);
-          for (const row of rows) available.set(id(row), row);
-          const display: LegacyImportRecord[] = [];
-          for (const row of this.records.value) {
-            const item = available.get(id(row));
-            if (item) { display.push(item); available.delete(id(row)); }
-          }
-          this.records.next([...display, ...available.values()]);
+          this.records.next(this.displayCards(cache));
         } else {
           this.inventoryRevision++;
           keepListedPreviews(cache, []);
           forgetDirectoryCards(cache);
+          this.invalidated.next(null);
           this.records.next([]);
         }
       }
@@ -140,12 +166,18 @@ export class LegacyImportService {
     }).finally(() => {
       if (this.loadTask?.promise === promise) this.loadTask = undefined;
     });
-    this.loadTask = { epoch, cache, promise, retired };
+    this.loadTask = { epoch, cache, promise, scan };
+    // A live inventory always wins. A cold start can show read-only tiles
+    // while the first page is still in flight without marking the list loaded.
+    if (cache && this.data.auth?.accessToken && !this.records.value.length && this.loadedEpoch === undefined) {
+      const cards = this.displayCards(cache);
+      if (cards.length) this.records.next(cards);
+    }
     return promise;
   }
 
   async detail(source: LegacySource, displayOnlyFallback = false): Promise<LegacyImportRecord> {
-    if (!displayOnlyFallback) return this.readDetail(source, false);
+    if (!displayOnlyFallback) return this.readDetail(source);
     // The detail route and its cached device page can be live together.
     // Coalesce display reads only. Enrollment always performs a fresh GET.
     const key = legacySource(source);
@@ -154,29 +186,36 @@ export class LegacyImportService {
     // A source can be removed and reintroduced in the same session, with
     // identical IDs. The new inventory must not join the retired request.
     const inventory = this.records.value;
-    if (pending?.inventory === inventory) return pending.task;
-    const task = this.readDetail(key, true);
-    this.displays.set(id, { inventory, task });
+    if (pending?.read.inventory === inventory) return pending.task;
+    const listed = inventory.find(row => !row.previewOnly && sameSource(row, key));
+    const read: DisplayRead = { source: key, inventory, revision: this.inventoryRevision,
+      target: listed ? listed.logicalDeviceId ?? null : undefined };
+    const task = this.readDetail(key, read);
+    this.displays.set(id, { read, task });
     try { return await task; }
     finally { if (this.displays.get(id)?.task === task) this.displays.delete(id); }
   }
 
-  private async readDetail(source: LegacySource, displayOnlyFallback: boolean): Promise<LegacyImportRecord> {
+  private async readDetail(source: LegacySource, display?: DisplayRead): Promise<LegacyImportRecord> {
     const key = legacySource(source);
     const epoch = this.data.sessionEpoch;
     const cache = this.cacheKey;
     this.assertSession(epoch, cache);
     const revision = this.inventoryRevision;
-    const sourceKey = key.sourceCollection + '/' + key.sourceId;
+    const sourceKey = sourceKeyOf(key);
     const token = Symbol();
     this.reading.set(sourceKey, token);
-    const current = () => this.reading.get(sourceKey) === token && revision === this.inventoryRevision;
-    const retireCard = () => {
-      // A list begun before this detail cannot reinstate a denied summary.
-      this.loadTask?.retired.add(sourceKey);
+    const current = () => this.reading.get(sourceKey) === token && (display?.revision ?? revision) === this.inventoryRevision;
+    const retireCard = (denied = false, disabled = false) => {
+      // Binding a source retires its cached tile, not the live association.
+      // An explicit denial also withdraws the route from the running inventory.
+      this.loadTask?.scan.retired.add(sourceKey);
+      if (denied || disabled) this.loadTask?.scan.denied.add(sourceKey);
       forgetDirectoryCards(cache, [key]);
       const rows = this.records.value;
-      const kept = rows.filter(row => !(row.previewOnly && row.snapshot.layout?.format === 'none' && sameSource(row, key)));
+      const kept = rows.filter(row => !sameSource(row, key)
+        || (!denied && !disabled && !(row.previewOnly && row.snapshot.layout?.format === 'none')));
+      if (denied) this.invalidated.next(key);
       if (kept.length !== rows.length) this.records.next(kept);
     };
     try {
@@ -187,8 +226,15 @@ export class LegacyImportService {
       const record = this.record(this.body(response));
       if (!sameSource(record, key)) throw new Error('旧设备资料不匹配，请重新选择');
       if (!current()) throw new Error('旧设备资料已更新，请重新打开');
+      if (display?.target !== undefined && (record.logicalDeviceId ?? null) !== display.target) {
+        // Never offer enrollment from a detail that contradicts a live binding.
+        rememberPreview(cache, key);
+        retireCard(true);
+        throw new Error('旧设备资料已更新，请重新打开');
+      }
       const listed = this.records.value.find(item => sameSource(item, key) && !item.previewOnly);
-      if (listed?.snapshot.disabled || record.snapshot.disabled || record.logicalDeviceId != null) retireCard();
+      if (record.snapshot.disabled && !listed?.snapshot.disabled) retireCard(false, true);
+      else if (listed?.snapshot.disabled || record.logicalDeviceId != null) retireCard();
       if (listed?.snapshot.disabled) {
         rememberPreview(cache, key);
         return { ...record, snapshot: { ...record.snapshot, disabled: true } };
@@ -198,9 +244,13 @@ export class LegacyImportService {
     } catch (error) {
       this.assertSession(epoch, cache);
       if (!interrupted(error)) {
-        if (current()) { retireCard(); rememberPreview(cache, key); }
-      } else if (displayOnlyFallback) {
-        const cached = previews(cache).find(row => sameSource(row, key));
+        if (current()) {
+          const status = responseStatus(error);
+          rememberPreview(cache, key);
+          retireCard(status === 401 || status === 403 || status === 404 || status === 410);
+        }
+      } else if (display && current()) {
+        const cached = this.cachedLayout(key);
         if (cached) return cached;
       }
       throw error;
@@ -262,6 +312,7 @@ export class LegacyImportService {
     if (row.previewOnly && attempt.cover) {
       this.receiptCovers.set(logicalDeviceId, { source: attempt.source, cover: attempt.cover });
     }
+    this.invalidated.next(attempt.source);
     this.records.next(current.map(item => item === row ? linked : item));
   }
 
@@ -279,6 +330,21 @@ export class LegacyImportService {
       const matches = records.filter(record => record.logicalDeviceId === logicalDeviceId);
       return matches.length === 1 ? matches[0] : undefined;
     }));
+  }
+
+  /** Resolve the preview button only after this device's existing display
+   * read settles. Never initiate a second detail request or await enrollment. */
+  async refreshLinkedLayout(logicalDeviceId: string): Promise<void> {
+    const rows = await this.load();
+    if (rows !== this.records.value) return;
+    const matches = rows.filter(row => row.logicalDeviceId === logicalDeviceId);
+    if (matches.length !== 1) return;
+    for (const { read, task } of this.displays.values()) {
+      if (read.inventory === rows && sameSource(read.source, matches[0])) {
+        await task;
+        return;
+      }
+    }
   }
 
   linkedLayout(logicalDeviceId: string) {
@@ -302,7 +368,7 @@ export class LegacyImportService {
     });
   }
 
-  private async loadPages(epoch: number, cache: string | undefined, revision: number, retired: Set<string>): Promise<LegacyImportRecord[]> {
+  private async loadPages(epoch: number, cache: string | undefined, revision: number, scan: InventoryRead): Promise<LegacyImportRecord[]> {
     const records = new Map<string, LegacyImportRecord>();
     let cursor: string | null = null;
     const seen = new Set<string>();
@@ -327,13 +393,46 @@ export class LegacyImportService {
         seen.add(cursor);
       }
     } while (cursor !== null);
+    for (const key of scan.denied) records.delete(key);
     const result = [...records.values()];
-    this.inventoryRevision++;
-    saveDirectoryCards(cache, result.filter(row => !retired.has(row.sourceCollection + '/' + row.sourceId)));
+    this.reconcileDisplays(cache, result, records);
+    saveDirectoryCards(cache, result.filter(row => !scan.retired.has(sourceKeyOf(row))));
     keepListedPreviews(cache, result);
     this.loadedEpoch = epoch;
     this.records.next(result);
     return result;
+  }
+
+  private reconcileDisplays(cache: string | undefined, result: LegacyImportRecord[],
+    records: Map<string, LegacyImportRecord>, partial = false): void {
+    const before = new Map(this.records.value.map(row => [sourceKeyOf(row), row]));
+    for (const row of previews(cache)) if (!before.has(sourceKeyOf(row))) before.set(sourceKeyOf(row), row);
+    const priorRevision = this.inventoryRevision++;
+    const withdrawn = new Set<string>();
+    for (const [key, previous] of before) {
+      const listed = records.get(key);
+      if (partial && !listed) continue;
+      if (!listed || (previous.logicalDeviceId ?? null) !== (listed.logicalDeviceId ?? null)
+        || (listed.snapshot.disabled && (previous.previewOnly || !previous.snapshot.disabled))
+        || (listed.snapshot.layout?.format === 'none' && previous.snapshot.layout
+          && previous.snapshot.layout.format !== 'none')) {
+        withdrawn.add(key);
+        this.invalidated.next(legacySource(previous));
+      }
+    }
+    // Keep display reads across unchanged bindings or unrelated receipts.
+    // Enrollment requests never cross a directory revision.
+    for (const { read } of this.displays.values()) {
+      const key = sourceKeyOf(read.source);
+      const listed = records.get(key);
+      if (read.revision !== priorRevision || withdrawn.has(key) || listed?.snapshot.disabled) continue;
+      if (listed) {
+        if (!before.has(key)) continue;
+        read.target = listed.logicalDeviceId ?? null;
+      } else if (!partial) continue;
+      read.revision = this.inventoryRevision;
+      read.inventory = result;
+    }
   }
 
   private async post<T>(path: string, input: unknown): Promise<T> {

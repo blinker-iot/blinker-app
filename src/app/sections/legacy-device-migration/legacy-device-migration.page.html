@@ -1,4 +1,4 @@
-@if (!detail || !selected || busy) {
+@if (!detail || !selected) {
 <ion-header>
   <ion-toolbar>
     @if (!busy || detail) {
@@ -8,11 +8,11 @@
   </ion-toolbar>
 </ion-header>
 }
-<ion-content fullscreen="true" [class.detail]="detail" [class.original-page]="detail && selected && !busy">
-  <main [class.wizard]="!detail" [class.original-content]="detail && selected && !busy">
+<ion-content fullscreen="true" [class.detail]="detail" [class.original-page]="detail && selected">
+  <main [class.wizard]="!detail" [class.original-content]="detail && selected">
     @if (detail) {
       @if (error && !selected) { <p class="notice" role="alert">{{ error }}</p> }
-      @if (busy) {
+      @if (busy && !selected) {
         <p role="status">正在读取旧设备资料…</p>
       } @else if (selected; as record) {
         @if (error && !record.previewOnly) {
@@ -21,12 +21,14 @@
             <button type="button" aria-label="关闭授权码提示" (click)="error = ''">关闭</button>
           </div>
         }
-        <app-imported-layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly"
+        <app-imported-layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly && !record.snapshot.disabled"
           (editingChange)="error = ''">
           <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
           <div originalState class="original-state">
             @if (record.previewOnly) {
-              <button type="button" class="header-action" (click)="refresh()">离线预览 · 重新读取</button>
+              <button type="button" class="header-action" [disabled]="busy" (click)="refresh()">
+                {{ busy ? '本机预览 · 读取中…' : '离线预览 · 重新读取' }}
+              </button>
             } @else if (canGetAuthorizationCode(record)) {
               <button class="header-action get-key" type="button" (click)="getAuthorizationCode()" [disabled]="openingAuthorizationCode">
                 {{ openingAuthorizationCode ? '正在打开…' : '获取此设备授权码' }}
@@ -39,8 +41,8 @@
           </div>
           <div originalInfo>
           @if (record.previewOnly) {
-            <p role="status">暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。</p>
-            <button type="button" (click)="refresh()">重新读取资料</button>
+            <p role="status">{{ busy ? '正在读取最新资料，当前仅可查看本机保存的旧界面。' : '暂时连不上服务。正在显示本机保存的旧界面，恢复连接后可继续编辑或接入。' }}</p>
+            <button type="button" [disabled]="busy" (click)="refresh()">重新读取资料</button>
           } @else {
         <section>
           <h2>设备资料</h2>
@@ -50,7 +52,12 @@
             <dt>接入提示</dt><dd>{{ record.snapshot.mode || '—' }}</dd>
             @if (record.snapshot.deviceMac) { <dt>硬件标识</dt><dd>{{ record.snapshot.deviceMac }}</dd> }
           </dl>
-          @if (record.snapshot.disabled) { <p class="notice">旧设备已禁用，解除后重新验证并同步以核对状态。</p> }
+          @if (record.snapshot.disabled) {
+            <p class="notice">旧设备已禁用，界面仅供查看。解除禁用后请重新验证并同步。</p>
+            @if (allowBle && canUse(record, 'ble')) {
+              <button type="button" (click)="connect('ble')">核对已有蓝牙注册</button>
+            }
+          }
           @if (needsCheck(record)) {
             <p class="notice" role="alert">设备信息需要核对，暂时无法接入。请检查原设备的名称、类型和启用状态，再重新验证。</p>
           }
@@ -61,6 +68,7 @@
             </details>
           }
         </section>
+        @if (!record.snapshot.disabled) {
         <section>
           <h2>接入设备</h2>
           <p>先为这台硬件安装对应的 V2 固件，再选择固件支持的接入方式。只改服务器地址无法升级旧协议。</p>
@@ -77,6 +85,7 @@
             }
           </div>
         </section>
+        }
         @let displaySettings = (record.snapshot.display || {} | keyvalue).length;
         @if (displaySettings || record.snapshot.layout?.data != null || record.snapshot.parameters) {
         <section>

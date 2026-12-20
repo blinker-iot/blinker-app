@@ -132,7 +132,7 @@ const fixture = window.layoutFixture = {
 class Fixture {
   model = fixture;
   error = '';
-  canGetAuthorizationCode(record) { return !record.logicalDeviceId && !record.previewOnly; }
+  canGetAuthorizationCode(record) { return !record.logicalDeviceId && !record.previewOnly && !record.snapshot.disabled; }
   getAuthorizationCode() {
     if (fixture.failKeyNavigation) this.error = '暂时无法打开授权码页面，请重试';
     else attempts.push('unexpected navigation');
@@ -527,6 +527,17 @@ try {
       assert.ok((await layout.locator('.cancel-layout').boundingBox()).y >= 30, 'restore the editor safe area');
       await cancelEditor();
       await page.evaluate(() => { window.layoutFixture.failKeyNavigation = false; });
+      const setDisabled = disabled => page.evaluate(value => {
+        const model = window.layoutFixture, current = model.record();
+        model.record.set({ ...current, snapshot: { ...current.snapshot, disabled: value } });
+      }, disabled);
+      await setDisabled(true);
+      await layout.locator('.original-state').getByText('（已禁用）').waitFor();
+      await layout.locator('.more').click();
+      await layout.getByRole('button', { name: '设备资料', exact: true }).waitFor();
+      assert.equal(await layout.locator('.edit-layout, .get-key, .header-action').count(), 0);
+      await setDisabled(false);
+      await layout.locator('.get-key').waitFor();
       await quiet();
     }
   }
