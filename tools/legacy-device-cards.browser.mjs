@@ -303,6 +303,31 @@ try {
       assert.equal(await tab.locator('app-legacy-device-grid').count(),0);
       console.log('PASS: dark theme, long name, untrusted artwork, keyboard focus, same-source update, delayed directory and removal');
     } else {
+      // Exercise the sheet's own scroll area with a short viewport. Scrolling
+      // the whole document could hide an unreachable final card in a modal.
+      const sheetViewport = tab.locator('.sheet');
+      for (const [width, height] of [[320, 620], [568, 320], [685, 320], [320, 620]]) {
+        await tab.setViewportSize({width, height});
+        const hit = await sheetViewport.evaluate(sheet => {
+          const links = sheet.querySelectorAll('a.source');
+          const reachable = el => {
+            const b = el.getBoundingClientRect();
+            const r = sheet.getBoundingClientRect();
+            const x = b.left + b.width / 2, y = b.top + b.height / 2;
+            return x >= r.left && x < r.right && y >= r.top && y < r.bottom
+              && el.contains(document.elementFromPoint(x, y));
+          };
+          sheet.scrollTop = sheet.scrollHeight;
+          const bottom = reachable(links[links.length - 1]);
+          const scrolled = sheet.scrollTop > 0;
+          sheet.scrollTop = 0;
+          return { bottom, scrolled, first: reachable(links[0]), close: reachable(sheet.querySelector('header button')),
+            fits: sheet.scrollWidth <= sheet.clientWidth + 1 && sheet.clientHeight <= innerHeight };
+        });
+        assert.ok(hit.bottom && hit.first && hit.close && hit.fits, JSON.stringify({width, height, hit}));
+        if (height === 320) assert.ok(hit.scrolled, 'short landscape must exercise internal scrolling');
+      }
+      console.log('PASS: migration sheet first and last card and close after rotation');
       const linked = tab.locator('a.source[href="/legacy-device-migration/devices/'+cards[1].sourceId+'"]');
       await tab.evaluate(() => {
         const rows = structuredClone(window.records);

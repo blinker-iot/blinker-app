@@ -82,6 +82,8 @@ import { DataService } from './src/app/core/services/data.service';
 import { NativeService } from './src/app/core/services/native.service';
 import { LayouterService } from './src/app/device/layouter.service';
 import { ImportedLayoutComponent } from './src/app/device/imported-layout/imported-layout';
+import { readOriginalDocument } from './src/app/device/imported-layout/imported-document';
+import { restoreOriginalDraft } from './src/app/device/imported-layout/original-draft';
 import { WidgetButtonComponent } from './src/app/device/layouter2/widgets/widget-button/widget-button';
 import { WidgetNumberComponent } from './src/app/device/layouter2/widgets/widget-number/widget-number';
 import { WidgetRangeComponent } from './src/app/device/layouter2/widgets/widget-range/widget-range';
@@ -104,6 +106,9 @@ const attempts = [];
 const fixture = window.layoutFixture = {
   record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts, full: signal(false),
   create: signal(false), proposal: false, generations: 0,
+  restore(raw) {
+    return restoreOriginalDraft(raw, readOriginalDocument(this.record().snapshot.layout));
+  },
   signedIn() {
     data.isAuthCommitted = true;
     data.user = { id: data.auth.uuid, subscriptionPlan: { status: 'active', name: 'pro' } };
@@ -317,6 +322,26 @@ try {
   await layout.locator('.properties .apply-widget').waitFor().catch(err => { console.log(failures);throw err; });
   await capture('text-settings');
   assert.equal(await title.inputValue(), 'blinker入门示例');
+  // Rotation must keep the selected widget and the unsaved field. A control
+  // can be attached to the page but covered by the editor header or a tile.
+  const reachable = async target => {
+    await target.scrollIntoViewIfNeeded();
+    assert.ok(await target.evaluate(el => {
+      const b = el.getBoundingClientRect();
+      return b.left >= 0 && b.top >= 0 && b.right <= innerWidth && b.bottom <= innerHeight
+        && el.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2));
+    }), 'editor control must be visible and hit-testable');
+  };
+  await title.fill('横屏未保存标题');
+  for (const [width, height] of [[568, 320], [320, 620]]) {
+    await atSize(width, height, true);
+    await reachable(title);
+    assert.equal(await title.inputValue(), '横屏未保存标题');
+    await reachable(layout.locator('.properties header .back'));
+    await reachable(layout.locator('.properties header .apply-widget'));
+    assert.equal(await page.evaluate(() => localStorage.length), 0);
+    await quiet();
+  }
   await layout.locator('details summary').click();
   assert.equal(await layout.getByLabel('左侧空列').inputValue(), '4');
   assert.equal(await layout.locator('input[name="key"]').inputValue(), 'tex-272');
@@ -809,7 +834,25 @@ try {
   await layout.getByText('已保存到本机', { exact: true }).waitFor();
   const stored = (await snapshot()).filter(([key]) => key.endsWith('0123456789abcdef01234569'));
   assert.equal(stored.length, 1);
-  assert.deepEqual(JSON.parse(stored[0][1]).items.map(i => [i.props.x, i.props.y, i.props.layerIndex]), [[1,1,undefined],[1,1,undefined]]);
+  // Untouched coordinates inherit from the source. Test the persisted delta
+  // and the real loader, so neither a stale override nor a lost layer passes.
+  const overlap = JSON.parse(stored[0][1]);
+  assert.deepEqual(overlap.items.map(i => [i.index, i.props]), [[0, {type:'tex'}], [1, {type:'tex'}]]);
+  const restored = await page.evaluate(raw => window.layoutFixture.restore(raw)
+    .map(({widget: i}) => [i.key, i.x, i.y, i.layerIndex]), stored[0][1]);
+  assert.deepEqual(restored, [['below',1,1,undefined],['above',1,1,undefined]]);
+  const originalBounds = await tile('above').boundingBox();
+  await page.evaluate(() => {
+    const m = window.layoutFixture;
+    window.stackedRecord = m.record();
+    m.record.set(window.initialRecord);
+  });
+  await tile('above').waitFor({state:'detached'});
+  await page.evaluate(() => window.layoutFixture.record.set(window.stackedRecord));
+  await tile('above').waitFor();
+  await page.waitForFunction(() => [...document.querySelectorAll('gridster-item')].every(t=>t.clientWidth>0 && !t.getAnimations().length));
+  assert.deepEqual(await tile('below').boundingBox(), originalBounds);
+  assert.deepEqual(await tile('above').boundingBox(), originalBounds);
   await quiet();
   // A read-only sensor advertises a negative range without a writable tick.
   // Keep the original layout, its settings and the saved draft on that scale.
