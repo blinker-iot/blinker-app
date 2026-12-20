@@ -3,8 +3,13 @@ import { DataService } from '../../../core/services/data.service';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
+import { environment } from 'src/environments/environment';
+import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deployment';
 
 describe('ShareManagerPage input and inventory', () => {
+  const originalDeployment = environment.deployment;
+  beforeEach(() => { environment.deployment = localCapabilities; });
+  afterEach(() => { environment.deployment = originalDeployment; });
   function fixture(inventory?: DataService) {
     const sharing = { acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
       listPendingInvitations: vi.fn().mockResolvedValue({ items: [], nextCursor: null }) };
@@ -28,6 +33,23 @@ describe('ShareManagerPage input and inventory', () => {
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  it('does not call a closed directed inbox or hide active shares and open invitation links', async () => {
+    environment.deployment = cloudBetaCapabilities;
+    const f = fixture();
+    const shared = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 's' } };
+    f.sharing.listReceived.mockResolvedValue([shared]);
+    f.sharing.listPendingInvitations.mockRejectedValue(new Error('route not enabled'));
+    await f.page.loadShares();
+    await f.page.loadPendingInvitations();
+    f.page.openPendingInvitation('A'.repeat(22));
+    expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
+    expect(f.invitation.stageDirected).not.toHaveBeenCalled();
+    expect(f.page.invitationError).toBe('');
+    expect(f.page.receivedDevices).toEqual([shared]);
+    await f.page.showAcceptInvitation();
+    f.alerts.create.mock.calls[0][0].buttons[1].handler({ code: 'diandeng://share/' + 'A'.repeat(43) });
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/share-invitation', 'A'.repeat(43)]);
+  });
   it('keeps one exit pending through repeated taps and a same-session token renewal', async () => {
     const f = fixture(), result = deferred<any>();
     const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };

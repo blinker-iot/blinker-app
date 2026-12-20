@@ -158,7 +158,12 @@
       } @if (membersLoading) {
       <p class="empty-members" role="status"><ion-spinner name="crescent" />正在读取共享成员…</p>
       } @else if (membersError) {
-      <p class="empty-members error" role="alert">{{ membersError }}</p>
+      <p class="empty-members error" role="alert">
+        {{ membersError }}
+        @if (device && !device.config.isShared) {
+          <button type="button" class="text-action" [disabled]="!!busyId" (click)="retryMembers()">重新读取</button>
+        }
+      </p>
       } @else if (!sharedUserCount) {
       <p class="empty-members">暂无成员</p>
       }
@@ -191,14 +196,18 @@
         </label>
         <label class="invitation-setting">
           <span>编辑控制台</span>
-          <input class="toggle" type="checkbox" role="switch" [checked]="item.canEditConsole === true" [disabled]="!!busyId"
+          <input class="toggle" type="checkbox" role="switch" [checked]="item.canEditConsole === true" [disabled]="!!busyId || !canGrantConsoleEdit"
             (change)="updateInvitationPermission('edit', $any($event.target).checked)" />
         </label>
       </div>
-      <p class="public-link invitation-link">{{ invitationLink }}</p>
-      <button type="button" class="options-save" [disabled]="!!busyId" (click)="copyInvitation()">
-        <i class="fa-light fa-copy" aria-hidden="true"></i>复制邀请链接
-      </button>
+      @if (invitationNeedsReplacement) {
+        <p class="empty-members" role="status">此邀请含控制台编辑权限，当前服务无法接收。请关闭此窗口，撤销旧邀请后重新创建。</p>
+      } @else {
+        <p class="public-link invitation-link">{{ invitationLink }}</p>
+        <button type="button" class="options-save" [disabled]="!!busyId" (click)="copyInvitation()">
+          <i class="fa-light fa-copy" aria-hidden="true"></i>复制邀请链接
+        </button>
+      }
     </section>
     }
 
@@ -225,11 +234,16 @@
             role="switch"
 
             [checked]="permissionRole === 'operator'"
+            [disabled]="!!busyId"
             (change)="permissionRole = $any($event.target).checked ? 'operator' : 'viewer'"
           />
         </label>
         <label class="permission-option">
-          <span class="setting-copy"><strong>编辑控制台</strong><small>修改对所有查看者生效</small></span>
+          <span class="setting-copy">
+            <strong>编辑控制台</strong>
+            <small>{{ canGrantConsoleEdit ? '修改对所有查看者生效' : membersLoading ? '正在读取权限…' :
+              membersError ? '请重新读取权限' : '当前服务暂不支持更改此项' }}</small>
+          </span>
           <input
             class="toggle"
 
@@ -237,13 +251,17 @@
 
             role="switch"
 
-            [checked]="permissionEdit"
+            [checked]="displayedPermissionEdit"
+            [disabled]="!!busyId || !canGrantConsoleEdit"
             (change)="permissionEdit = $any($event.target).checked"
           />
         </label>
       </div>
-      <button type="button" class="options-save" [disabled]="!!busyId" (click)="savePermissions()">
-        {{ busyId ? '正在保存…' : '确认' }}
+      @if (membersError) {
+        <button type="button" class="text-action" [disabled]="!!busyId" (click)="retryMembers()">重新读取成员</button>
+      }
+      <button type="button" class="options-save" [disabled]="permissionSaveBlocked" (click)="savePermissions()">
+        {{ busyId ? '正在保存…' : permissionSaveBlocked && membersLoading ? '正在读取成员…' : '确认' }}
       </button>
     </section>
   </ng-template>

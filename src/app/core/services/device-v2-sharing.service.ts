@@ -167,7 +167,11 @@ export class DeviceV2SharingService {
       ),
     ));
 
-    return this.invitation(this.body(response).data, false);
+    const result = this.invitation(this.body(response).data, false);
+    if (result.invitationId !== invitationId || result.state === 'pending') {
+      throw new Error('未确认邀请撤销结果');
+    }
+    return result;
   }
 
   async acceptInvitation(reference: ShareInvitationReference): Promise<DeviceV2ShareMutation> {
@@ -263,12 +267,18 @@ export class DeviceV2SharingService {
     role: DeviceV2ShareRole,
     commandEndpointKeys?: readonly string[],
     canEditConsole?: boolean,
+    expectedVersion?: number,
   ): Promise<DeviceV2ShareMutation> {
     const id = this.deviceId(logicalDeviceId);
+    if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
+      throw new Error('共享权限版本无效');
+    }
 
     const response = await firstValueFrom(this.http.patch<ShareMutationResponse>(
       API.DEVICE_V2.SHARE(id, this.text(shareId, 64)),
-      { ...this.access(role, commandEndpointKeys), ...(canEditConsole === undefined ? {} : { canEditConsole }) },
+      { ...this.access(role, commandEndpointKeys),
+        ...(canEditConsole === undefined ? {} : { canEditConsole }),
+        ...(expectedVersion === undefined ? {} : { expectedVersion }) },
     ));
 
     return this.mutation(this.body(response).data, id);
@@ -327,12 +337,16 @@ export class DeviceV2SharingService {
 
   private ownerShares(value: DeviceV2OwnerShares, id: string): DeviceV2OwnerShares {
     if (!value || value.logicalDeviceId !== id
+      || ('supportsGrantVersionCheck' in value && value.supportsGrantVersionCheck !== true)
+      || ('canGrantConsoleEdit' in value && typeof value.canGrantConsoleEdit !== 'boolean')
       || !Array.isArray(value.shares) || !Array.isArray(value.invitations)) {
       throw new Error('设备共享响应无效');
     }
 
     return {
       logicalDeviceId: id,
+      ...(value.supportsGrantVersionCheck ? { supportsGrantVersionCheck: true as const } : {}),
+      ...(value.canGrantConsoleEdit === undefined ? {} : { canGrantConsoleEdit: value.canGrantConsoleEdit }),
       shares: value.shares.map((share) => this.grant(share)),
       invitations: value.invitations.map((item) => this.invitation(item, false)),
     };

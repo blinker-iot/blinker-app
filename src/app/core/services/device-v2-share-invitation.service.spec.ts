@@ -1,4 +1,5 @@
 import { Subject } from 'rxjs';
+import { DataService } from './data.service';
 import { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
 
 const previewFixture = {
@@ -17,6 +18,52 @@ describe('one share invitation flow', () => {
     return { data, api, flow, changeAccount };
   }
   const tick = async () => { await Promise.resolve(); await Promise.resolve(); };
+
+  it('drops a pending response after another login by the same account', async () => {
+    const f = fixture();
+    f.flow.stage('A'.repeat(43)); await tick();
+    let finish!: (value: unknown) => void;
+    f.api.acceptInvitation.mockReturnValue(new Promise(done => { finish = done; }));
+    const first = f.flow.accept();
+    f.changeAccount('reader');
+    finish({ logicalDeviceId: 'device-one', share: { state: 'active' } });
+    await first;
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.flow.state().phase).toBe('empty');
+    expect(f.api.previewInvitation).toHaveBeenCalledOnce();
+  });
+
+  it.each(['accept', 'decline'] as const)('retains one in-flight %s and its result through in-session renewals', async action => {
+    const data = new DataService();
+    vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+    const pair = (n: number) => ({ accessToken: 'test-a-' + n, refreshToken: 'test-r-' + n, tokenType: 'Bearer' });
+    data.auth = { ...pair(1), uuid: 'reader' };
+    const id = 'A'.repeat(22);
+    const api = { previewInvitation: vi.fn().mockResolvedValue({ ...previewFixture, invitationId: id, targeted: true }),
+      acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
+    const flow = new DeviceV2ShareInvitationService(data, api as any);
+    flow.stageDirected(id); await tick();
+    let finish!: (value: unknown) => void;
+    const call = action === 'accept' ? api.acceptInvitation : api.declineInvitation;
+    call.mockReturnValue(new Promise(done => { finish = done; }));
+    const task = flow[action]();
+    await expect(data.replaceAuthData(pair(1), pair(2))).resolves.toBe(true);
+    await tick();
+    expect(api.previewInvitation).toHaveBeenCalledOnce();
+    expect(flow.state().phase).toBe(action === 'accept' ? 'accepting' : 'declining');
+    await flow.accept(); await flow.decline();
+    expect(call).toHaveBeenCalledOnce();
+    expect(action === 'accept' ? api.declineInvitation : api.acceptInvitation).not.toHaveBeenCalled();
+    finish(action === 'accept' ? { logicalDeviceId: 'device-one', share: { state: 'active' } } : { state: 'declined' });
+    await task;
+    const settled = flow.state();
+    expect(settled.phase).toBe(action === 'accept' ? 'accepted' : 'declined');
+    expect(flow.hasPending).toBe(false);
+    await expect(data.replaceAuthData(pair(2), pair(3))).resolves.toBe(true);
+    expect(flow.state()).toBe(settled);
+    data.auth = { ...pair(4), uuid: 'reader' };
+    expect(flow.state().phase).toBe('empty');
+  });
 
   it('pasting previews only; acceptance requires explicit confirmation and drops the proof', async () => {
     const f = fixture();

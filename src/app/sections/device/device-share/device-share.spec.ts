@@ -1,5 +1,6 @@
 import { DeviceSharePage } from './device-share';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { GatewayHttpError } from 'src/app/core/model/response.model';
 
 import { environment } from 'src/environments/environment';
 import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deployment';
@@ -51,8 +52,192 @@ describe('DeviceSharePage sharing contract', () => {
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
 
+  it('does not fall back to cached unversioned writes on a failed read and retries the list only', async () => {
+    const f = fixture();
+    const cached = { ...ownerList(), shares: [member] };
+    const latest = { ...cached, supportsGrantVersionCheck: true, canGrantConsoleEdit: true };
+    f.data.share.byDevice = { 'device-one': cached };
+    f.sharing.listDevice.mockRejectedValueOnce(new Error('invalid owner policy')).mockResolvedValue(latest);
+    f.sharing.updateShare.mockResolvedValue({ share: { ...member, version: 2, canEditConsole: true } });
+    await f.page.ionViewWillEnter();
+    f.page.editPermissions(member);
+    expect(f.page.permissionSaveBlocked).toBe(true);
+    expect(f.page.canGrantConsoleEdit).toBe(false);
+    await f.page.savePermissions();
+    await f.page.retryMembers();
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+    expect(f.page.permissionSaveBlocked).toBe(false);
+    expect(f.page.canGrantConsoleEdit).toBe(true);
+    f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'operator', undefined, true, 1);
+  });
+
+  it('keeps new invitations available without granting edit access when the member list is offline', async () => {
+    const f = fixture();
+    f.sharing.listDevice.mockRejectedValue(new Error('offline'));
+    f.sharing.createInvitation.mockResolvedValue({ ...open, replayed: false });
+    await f.page.ionViewWillEnter();
+    await f.page.addShare();
+    expect(f.page.permissionSaveBlocked).toBe(false);
+    expect(f.page.canGrantConsoleEdit).toBe(false);
+    await f.page.savePermissions();
+    expect(f.sharing.createInvitation).toHaveBeenCalledExactlyOnceWith(
+      'device-one', 'viewer', expect.any(String), undefined, undefined, false);
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+  });
+
+  it.each([true, false])('reloads a version conflict without resending or falling back (reload succeeds: %s)', async loaded => {
+    const f = fixture();
+    const policy = { ...ownerList(), supportsGrantVersionCheck: true, canGrantConsoleEdit: true };
+    f.data.share.byDevice = { 'device-one': { ...policy, shares: [member] } };
+    f.sharing.updateShare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409,
+      code: 'DEVICE_V2_SHARE_VERSION_CONFLICT', message: 'changed' }));
+    if (loaded) f.sharing.listDevice.mockResolvedValueOnce({ ...policy, shares: [{ ...member, role: 'viewer', version: 2 }] });
+    else f.sharing.listDevice.mockRejectedValueOnce(new Error('offline'));
+    f.page.editPermissions(member);
+    f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'operator', undefined, true, 1);
+    expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+    expect(f.page.permissionsOpen).toBe(false);
+    expect(f.page.busyId).toBe('');
+    expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('重新'));
+    if (loaded) expect(f.page.activeShares[0]).toMatchObject({ role: 'viewer', version: 2 });
+    else expect(f.page.membersError).not.toBe('');
+  });
+
+  it.each([
+    [409, 'DEVICE_V2_SHARE_REVOKED'],
+    [404, 'DEVICE_V2_SHARE_NOT_FOUND'],
+  ] as const)('closes the stale editor and reads the directory once after %i %s', async (httpStatus, code) => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.sharing.updateShare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus, code, message: 'changed' }));
+    f.sharing.listDevice.mockResolvedValueOnce(ownerList());
+    f.page.editPermissions(member);
+    await f.page.savePermissions();
+    await f.page.savePermissions();
+    expect(f.page.permissionsOpen).toBe(false);
+    expect(f.sharing.updateShare).toHaveBeenCalledOnce();
+    expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+    expect(f.page.activeShares).toHaveLength(0);
+  });
+
+  it('hides an unclaimable console invitation after switching to the shared pool', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), canGrantConsoleEdit: false } };
+    f.page.invitationDetails = { ...open, canEditConsole: true };
+    expect(f.page.invitationLink).toBe('');
+    await f.page.copyInvitation();
+    expect(f.host.copyText).not.toHaveBeenCalled();
+    f.page.invitationDetails = { ...open, canEditConsole: false };
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+    f.data.share.byDevice = { 'device-one': ownerList() };
+    f.page.invitationDetails = { ...open, canEditConsole: true };
+    expect(f.page.invitationLink).toContain(open.invitationCode);
+  });
+
+  it('does not refresh the old device for a late version conflict after leaving', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), supportsGrantVersionCheck: true, shares: [member] } };
+    f.sharing.updateShare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409,
+      code: 'DEVICE_V2_SHARE_VERSION_CONFLICT', message: 'changed' }));
+    f.page.editPermissions(member);
+    const task = f.page.savePermissions();
+    f.page.ionViewWillLeave();
+    await task;
+    expect(f.sharing.updateShare).toHaveBeenCalledOnce();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('keeps existing console edit (%s) unchanged when only control can be edited', async canEditConsole => {
+    const f = fixture();
+    const item = { ...member, canEditConsole };
+    const policy = { ...ownerList(), canGrantConsoleEdit: false, supportsGrantVersionCheck: true, shares: [item] };
+    f.data.share.byDevice = { 'device-one': policy };
+    f.sharing.listDevice.mockResolvedValueOnce({ ...policy, shares: [{ ...item, role: 'viewer', version: 2 }] });
+    f.sharing.updateShare.mockResolvedValue({ share: { ...item, role: 'viewer', version: 2 } });
+    f.page.editPermissions(item);
+    expect(f.page.permissionEdit).toBe(canEditConsole);
+    f.page.permissionEdit = !canEditConsole;
+    expect(f.page.canGrantConsoleEdit).toBe(false);
+    expect(f.page.displayedPermissionEdit).toBe(canEditConsole);
+    f.page.permissionRole = 'viewer';
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'viewer', undefined, undefined, 1);
+    expect(f.page.activeShares[0].canEditConsole).toBe(canEditConsole);
+  });
+
+  it('never grants console editing in a new invitation or alters existing invite edit rights on a restricted server', async () => {
+    const f = fixture();
+    const policy = { ...ownerList(pending), canGrantConsoleEdit: false };
+    f.data.share.byDevice = { 'device-one': policy };
+    f.sharing.listDevice.mockResolvedValue(policy);
+    f.sharing.createInvitation.mockResolvedValue(open);
+    await f.page.addShare();
+    f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    expect(f.sharing.createInvitation).toHaveBeenCalledExactlyOnceWith(
+      'device-one', 'viewer', expect.any(String), undefined, undefined, false);
+    const old = { ...open, canEditConsole: true };
+    const updateInvitation = vi.fn().mockResolvedValue({ ...old, role: 'operator' });
+    Object.assign(f.sharing, { updateInvitation });
+    f.page.invitationDetails = old;
+    await f.page.updateInvitationPermission('edit', false);
+    expect(updateInvitation).not.toHaveBeenCalled();
+    await f.page.updateInvitationPermission('control', true);
+    expect(updateInvitation).toHaveBeenCalledExactlyOnceWith('device-one', old.invitationId, { role: 'operator' });
+    expect(f.page.invitationDetails?.canEditConsole).toBe(true);
+  });
+
+  it.each(['downgraded', 'revoked', 'reassigned', 'restricted', 'missing'])(
+    'does not overwrite a %s member with a permission sheet opened from the cached list', async change => {
+      const f = fixture();
+      f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+      const latest = { ...member, version: 2,
+        ...(change === 'downgraded' ? { role: 'viewer' } : {}),
+        ...(change === 'revoked' ? { state: 'revoked' } : {}),
+        ...(change === 'reassigned' ? { shareId: 'other' } : {}),
+        ...(change === 'restricted' ? { commandEndpointKeys: ['power'] } : {}) };
+      const fresh = { ...ownerList(), shares: change === 'missing' ? [] : [latest] };
+      f.sharing.listDevice.mockResolvedValueOnce(fresh);
+      const entering = f.page.ionViewWillEnter();
+      f.page.editPermissions(f.page.activeShares[0]);
+      f.page.permissionEdit = true;
+      await entering;
+      await f.page.savePermissions();
+      expect(f.sharing.updateShare).not.toHaveBeenCalled();
+      expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+      expect(f.page.permissionsOpen).toBe(false);
+      expect(f.page.access).toBe(fresh);
+      expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('重新'));
+    },
+  );
+
+  it('waits for the owner read and keeps an unchanged member draft for explicit confirmation', async () => {
+    const f = fixture();
+    const restricted = { ...member, commandEndpointKeys: ['power'] };
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [restricted] } };
+    f.sharing.listDevice.mockResolvedValueOnce({ ...ownerList(), shares: [{ ...restricted }] });
+    f.sharing.updateShare.mockResolvedValue({ share: { ...restricted, version: 2, canEditConsole: true } });
+    const entering = f.page.ionViewWillEnter();
+    f.page.editPermissions(f.page.activeShares[0]);
+    f.page.permissionEdit = true;
+    await f.page.savePermissions();
+    await entering;
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+    expect(f.page.permissionsOpen).toBe(true);
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'operator', ['power'], true, undefined);
+    expect(f.page.permissionsOpen).toBe(false);
+  });
+
   it.each(['remove', 'downgrade', 'cancel'])('drops a late %s after switching accounts before any follow-up', async action => {
     const f = fixture(); f.page.ngOnInit();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
     f.ble.canManagePresenceCredential.mockResolvedValue(true);
     f.sharing.revokeShare.mockResolvedValue({ share: { ...member, state: 'revoked' } });
     f.sharing.updateShare.mockResolvedValue({ share: { ...member, role: 'viewer' } });
@@ -344,7 +529,8 @@ describe('DeviceSharePage sharing contract', () => {
   it('does not report pending Broker delivery or offline local retirement as complete', async () => {
     const f = fixture(); f.sharing.updateShare.mockResolvedValue({ realtimeRefreshPending: true,
       share: { ...member, shareId: 'share', role: 'viewer' } });
-    f.page.editPermissions({ shareId: 'share', role: 'operator', commandEndpointKeys: null } as any);
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [{ ...member, shareId: 'share' }] } };
+    f.page.editPermissions(f.page.activeShares[0]);
     f.page.permissionRole = 'viewer';
     await f.page.savePermissions();
     expect(f.notices.showToast).toHaveBeenCalledWith('权限已保存，通信权限同步中');

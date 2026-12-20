@@ -231,6 +231,8 @@ export interface DeviceV2ShareInvitation {
 
 export interface DeviceV2OwnerShares {
   logicalDeviceId: string;
+  supportsGrantVersionCheck?: true;
+  canGrantConsoleEdit?: boolean;
 
   shares: DeviceV2ShareGrant[];
   invitations: DeviceV2ShareInvitation[];
