@@ -25,6 +25,31 @@ const device = (session = '11111111-1111-4111-8111-111111111111', connected = tr
 });
 
 describe('AR-4j Page fixed manual GetInfo', () => {
+  it('labels a manual connection permission denial separately from the automatic and discovery paths', async () => {
+    const f = await setup();
+    Object.defineProperty(f.page, 'provisioningDiagnosticsEnabled', { value: true });
+    vi.mocked(WiFiProv.requestPermissions).mockResolvedValueOnce({ ...permissions, location: 'denied' });
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'softap', softApConnectionMode: 'system-connected' });
+    expect(f.page.localDiagnostics.at(-1)).toMatchObject({
+      phase: 'softap-manual-permissions', outcome: 'failure', code: 'WIFIPROV_LOCATION_PERMISSION_REQUIRED',
+    });
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+  });
+  it('preserves exact manual SSID spaces while retiring the credentials of a previously named device', async () => {
+    const f = await setup();
+    const next = f.page.deviceName + ' ';
+    f.page.softApPassword = 'previous-ap'; f.page.provisioningPoP = 'previous-code';
+    f.page.beginSoftApNameEdit();
+    f.page.editSoftApName(next);
+    expect(f.page.deviceName).toBe(next);
+    expect(f.page.softApPassword).toBe('');
+    expect(f.page.provisioningPoP).toBe('');
+    await f.page.connectSoftAp('system-connected');
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: next, softApPassword: undefined }));
+    expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith({ softApConnectionMode: 'system-connected', softApPassword: undefined });
+  });
+
   it('checks the exact manual SSID before retiring the page and ignores a non-transmitted hotspot password', async () => {
     const f = await setup();
     const name = ' ' + '热'.repeat(10) + ' ';

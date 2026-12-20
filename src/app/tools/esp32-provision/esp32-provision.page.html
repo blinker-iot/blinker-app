@@ -294,7 +294,11 @@
     }
 
     @if (provisioningDiagnosticsEnabled && localTimingSummary) {
-      <p class="scan-timing" [attr.data-provisioning-local-timings]="localTimingsJson">{{ localTimingSummary }}</p>
+      <details class="completion-diagnostics" [attr.data-provisioning-local-timings]="localTimingsJson">
+        <summary>本地配网耗时 · {{ localTimingSummary }}</summary>
+        @for (line of localTimingHistory; track $index) { <p>{{ line }}</p> }
+        <p>权限按一次系统请求计时，定位没有单独计时。扫描附近热点显示整次扫描的等待时间。</p>
+      </details>
     }
 
     @if (!completion && sessionReady && !wifiReceiptUnknown) {

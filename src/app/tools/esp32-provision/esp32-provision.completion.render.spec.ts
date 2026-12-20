@@ -52,6 +52,27 @@ describe('onboarding completion real production template', () => {
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备已上线');
     expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
   });
+  it('explains aggregate permission timing in a collapsed development view distinct from OPPO connection diagnostics', async () => {
+    const f = await render('confirmed', 'online');
+    Object.defineProperty(f.page, 'provisioningDiagnosticsEnabled', { value: true });
+    Object.defineProperty(f.page, 'oppoBle', { value: undefined });
+    f.page.localDiagnostics = [
+      { phase: 'softap-discovery', outcome: 'failure', elapsedMs: 13, run: 1, code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' },
+      { phase: 'softap-manual-permissions', outcome: 'success', elapsedMs: 87, run: 2 },
+      { phase: 'select', outcome: 'success', elapsedMs: 34, run: 3 },
+    ];
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const details = f.element.querySelector<HTMLDetailsElement>('details[data-provisioning-local-timings]');
+    expect(details?.open).toBe(false);
+    expect(details?.querySelector('summary')?.textContent).toContain('本地配网耗时');
+    expect(details?.textContent).toContain('扫描附近热点 · 失败 · 13 ms');
+    expect(details?.textContent).toContain('手动连接热点权限 · 已完成 · 87 ms');
+    expect(details?.textContent).toContain('选择配网设备 · 已完成 · 34 ms');
+    expect(details?.textContent).toContain('定位');
+    expect(f.element.textContent).not.toContain('蓝牙连接诊断');
+    expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
+  });
+
   it('shows connection failure phase and safe timing data after device selection is no longer visible', async () => {
     const f = await render('confirmed', 'online');
     f.page.localDiagnostics = [{ run: 2, phase: 'connect', outcome: 'failure', elapsedMs: 413, code: 'OTHER' }];

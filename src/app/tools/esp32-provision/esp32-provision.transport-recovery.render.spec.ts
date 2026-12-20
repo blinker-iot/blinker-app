@@ -454,6 +454,29 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     f.http.expectNone(() => true);
   });
 
+  it.each(['ble', 'softap'] as const)('renders the busy state with the %s timing before requesting permission', async transport => {
+    const f = await render(transport);
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    const main = f.element.querySelector('main')!;
+    expect(main.getAttribute('aria-busy')).toBe('false');
+    // Capture the first change detection, before a later test tick can repair a stale view.
+    let pending: { busy: string | null; timing?: string | null } | undefined;
+    bridge.requestPermissions.mockImplementationOnce(async () => {
+      pending = { busy: main.getAttribute('aria-busy'),
+        timing: main.querySelector('[data-provisioning-local-timings] summary')?.textContent };
+      return { bluetooth: 'granted', location: 'denied', nearbyWifi: 'granted' };
+    });
+    await (transport === 'ble' ? f.page.startBleScan() : f.page.connectSoftAp());
+    await f.settle();
+    expect(pending).toEqual({ busy: 'true', timing: expect.stringContaining('权限 · 进行中') });
+    expect(main.getAttribute('aria-busy')).toBe('false');
+    expect(bridge.requestPermissions).toHaveBeenCalledOnce();
+    expect(bridge.startBleScan).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+  });
+
   it.each(['permissions', 'scanning'] as const)('keeps BLE %s in control when the hotspot capability fails late', async phase => {
     let incomplete!: () => void;
     bridge.getCapabilities.mockReturnValueOnce(new Promise((resolve, reject) => {

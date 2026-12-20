@@ -1,11 +1,16 @@
 import { observeWiFiProvLocal } from './wifiprov-local-diagnostic';
 import type { WiFiProvLocalDiagnostic, WiFiProvLocalPhase } from './wifiprov-local-diagnostic';
 
-const phases: WiFiProvLocalPhase[] = ['select', 'connect', 'wifi-scan'];
+const phases: WiFiProvLocalPhase[] = ['ble-permissions', 'softap-permissions', 'softap-manual-permissions',
+  'softap-discovery', 'select', 'connect', 'wifi-scan'];
 const codes = ['BLE_SCAN_BUSY', 'BLE_SCAN_PERMISSION', 'BLE_SCAN_THROTTLED', 'BLE_SCAN_CLOSE_FAILED',
   'WIFIPROV_OPERATION_CANCELLED', 'WIFIPROV_CLOSE_UNCONFIRMED', 'WIFIPROV_OWNER_NOT_CURRENT',
   'WIFIPROV_LOCAL_OWNER_MISMATCH', 'WIFIPROV_SESSION_FAILED', 'WIFIPROV_CONNECT_TIMEOUT',
   'WIFIPROV_CONNECT_FAILED', 'WIFIPROV_PERMISSION_REQUIRED', 'WIFIPROV_SERVICE_REQUIRED',
+  'WIFIPROV_PERMISSION_TIMEOUT', 'WIFIPROV_LOCATION_PERMISSION_REQUIRED', 'WIFIPROV_OPERATION_BUSY',
+  'SOFTAP_DISCOVERY_PERMISSION_REQUIRED', 'SOFTAP_DISCOVERY_LOCATION_DISABLED', 'SOFTAP_DISCOVERY_TIMEOUT',
+  'SOFTAP_DISCOVERY_BUSY', 'SOFTAP_DISCOVERY_NOT_STARTED', 'SOFTAP_DISCOVERY_CANCELLED',
+  'SOFTAP_DISCOVERY_SCAN_FAILED', 'SOFTAP_DISCOVERY_UNSUPPORTED',
   'WIFIPROV_SCOPE_QUARANTINED', 'WIFIPROV_CONNECT_LOST',
   'WIFIPROV_SCAN_FAILED', 'WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'PROVISIONING_RESULT_UNKNOWN'] as const;
 
@@ -15,6 +20,15 @@ function deferred<T>() {
 }
 
 describe('opt-in safe local WiFi provisioning diagnostics', () => {
+  it.each(['WIFIPROV_PERMISSION_TIMEOUT', 'WIFIPROV_LOCATION_PERMISSION_REQUIRED'])(
+    'allows a narrow permission reason without serializing the operator message (%s)', async code => {
+      const events: WiFiProvLocalDiagnostic[] = [];
+      const failure = Object.assign(Error('private permission detail'), { code });
+      await expect(observeWiFiProvLocal('softap-permissions', () => Promise.reject(failure), event => events.push(event)))
+        .rejects.toBe(failure);
+      expect(events.at(-1)?.code).toBe(code);
+      expect(JSON.stringify(events)).not.toContain('private permission detail');
+    });
   it('distinguishes a scan RPC timeout without repeating the scan or recording private details', async () => {
     const events: WiFiProvLocalDiagnostic[] = [];
     const timeout = Object.assign(Error('private scan details'), { code: 'WIFIPROV_RPC_TIMEOUT' });

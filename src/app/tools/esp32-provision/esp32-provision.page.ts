@@ -260,13 +260,39 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private completionDiagnosticRun = 0;
   localDiagnostics: readonly (WiFiProvLocalDiagnostic & { readonly run: number })[] = [];
   private localDiagnosticRun = 0;
+  private retiredLocalRun = 0;
   get localTimingsJson(): string { return JSON.stringify({ version: 1, events: this.localDiagnostics }); }
   get localTimingSummary(): string {
     const last = this.localDiagnostics[this.localDiagnostics.length - 1];
     if (!last) return '';
-    const phase = { select: '选择配网设备', connect: '连接配网设备', 'wifi-scan': '读取 Wi-Fi 列表' }[last.phase];
-    const outcome = { enter: '进行中', success: '已完成', failure: '失败' }[last.outcome];
-    return `${phase} · ${outcome}${last.outcome === 'enter' ? '' : ` · ${last.elapsedMs} ms`}${last.code ? ` · ${last.code}` : ''}`;
+    if (last.outcome === 'enter' && last.run <= this.retiredLocalRun) return `${this.localPhaseTitle(last.phase)} · 已暂停`;
+    return this.formatLocalTiming(last);
+  }
+  get localTimingHistory(): string[] {
+    // The latest event is already in the summary. Never show an old start as still running.
+    return this.localDiagnostics.slice(0, -1).filter(row => row.outcome !== 'enter').map(row => this.formatLocalTiming(row));
+  }
+  private localPhaseTitle(phase: WiFiProvLocalPhase): string {
+    return {
+      'ble-permissions': '蓝牙配网权限', 'softap-permissions': '热点配网权限',
+      'softap-manual-permissions': '手动连接热点权限', 'softap-discovery': '扫描附近热点',
+      select: '选择配网设备', connect: '连接配网设备', 'wifi-scan': '读取 Wi-Fi 列表',
+    }[phase];
+  }
+  private formatLocalTiming(row: WiFiProvLocalDiagnostic): string {
+    const phase = this.localPhaseTitle(row.phase);
+    if (row.outcome === 'enter') return `${phase} · 进行中`;
+    const outcome = row.outcome === 'success' ? '已完成' : '失败';
+    let reason = '';
+    switch (row.code) {
+      case 'WIFIPROV_LOCATION_PERMISSION_REQUIRED':
+      case 'SOFTAP_DISCOVERY_PERMISSION_REQUIRED': reason = '定位权限未授予'; break;
+      case 'SOFTAP_DISCOVERY_LOCATION_DISABLED': reason = '系统定位未开启'; break;
+      case 'WIFIPROV_PERMISSION_REQUIRED': reason = '权限未确认'; break;
+      case 'WIFIPROV_PERMISSION_TIMEOUT':
+      case 'SOFTAP_DISCOVERY_TIMEOUT': reason = '等待超时'; break;
+    }
+    return `${phase} · ${outcome} · ${row.elapsedMs} ms${reason ? ' · ' + reason : ''}`;
   }
   private localDiagnosticStep<T>(phase: WiFiProvLocalPhase, work: () => Promise<T>): Promise<T> {
     if (!this.provisioningDiagnosticsEnabled) return work();
@@ -752,6 +778,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.retireSoftApDraft(preserveHandoff);
     this.clearProvisioningPoP();
     const uncertain = this.isProvisioning;
+    this.retiredLocalRun = this.localDiagnosticRun;
     ++this.generation;
     this.cancelPermissionWait?.();
     this.localAcquisition?.cancel();
@@ -822,7 +849,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.nearbySoftApMessage = '正在扫描附近的 ESP32 热点…';
     this.nearbySoftApScanning = true;
     try {
-      const hotspots = await readNearbySoftAp(WiFiProv);
+      const hotspots = await this.localDiagnosticStep('softap-discovery', () => readNearbySoftAp(WiFiProv));
       if (!this.current(generation)) return;
       this.nearbySoftAp = hotspots;
       this.nearbySoftApMessage = hotspots.length ? '选择仅填写热点名，不会自动连接。'
@@ -899,7 +926,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private replaceSoftApName(ssid: string, previousName: string): void {
     this.deviceName = ssid;
     this.softApNameError = '';
-    if (!this.hasSoftApName(previousName) || previousName.trim() === ssid.trim()) return;
+    // Manual connections send the SSID verbatim. Edge spaces can select a different hotspot.
+    if (!this.hasSoftApName(previousName) || previousName === ssid) return;
     if (this.softApPassword || this.provisioningPoP) {
       this.nearbySoftApMessage = '已更换热点名，已清除上一台设备的热点密码和配网码。请核对后再连接。';
     }
@@ -1711,6 +1739,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try { this.assertHandoffContext(); }
     catch { this.setError('原配网交接的账号或设备凭据上下文已变化，请退出后重新核对；不会重发。'); return; }
     this.oppoBle?.close();
+    this.retiredLocalRun = this.localDiagnosticRun;
     const generation = ++this.generation;
     this.firstInstallPort?.retire();
     this.wifiReconfigurePort?.retire();
@@ -3111,10 +3140,23 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (navigated === false) throw Error('WIFIPROV_DEVICE_NAVIGATION_FAILED');
   }
 
-  private async ensurePermissions(transport: WiFiProvTransport, mode: SoftApConnectionMode = 'sdk-managed'): Promise<void> {
-    if (this.permissionRequest) throw new ProvisioningNotice('上一次权限确认尚未结束，请先处理手机的权限提示，再手动重试。');
-    this.phase = 'permissions';
-    this.statusMessage = transport === 'ble' ? '正在确认蓝牙配网所需权限…' : '正在确认热点配网所需权限…';
+  private ensurePermissions(transport: WiFiProvTransport, mode: SoftApConnectionMode = 'sdk-managed'): Promise<void> {
+    const phase = transport === 'ble' ? 'ble-permissions'
+      : mode === 'system-connected' ? 'softap-manual-permissions' : 'softap-permissions';
+    // The timing observer renders its entry synchronously. Set the busy state
+    // first, except when the old native prompt still owns the permission slot.
+    if (!this.permissionRequest) {
+      this.phase = 'permissions';
+      this.statusMessage = transport === 'ble' ? '正在确认蓝牙配网所需权限…' : '正在确认热点配网所需权限…';
+    }
+    // Observe the existing bounded wait (including grant validation), not the
+    // raw native promise. A late prompt result cannot record a second outcome.
+    return this.localDiagnosticStep(phase, () => this.requestTransportPermissions(transport, mode));
+  }
+
+  private async requestTransportPermissions(transport: WiFiProvTransport, mode: SoftApConnectionMode): Promise<void> {
+    if (this.permissionRequest) throw Object.assign(
+      new ProvisioningNotice('上一次权限确认尚未结束，请先处理手机的权限提示，再手动重试。'), { code: 'WIFIPROV_OPERATION_BUSY' });
     // Keep the operation snapshot even before a native device has been selected.
     // The narrow port also works with an existing declaration that omits options;
     // runtime acceptance still requires the matching native plugin.
@@ -3130,14 +3172,20 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const wait = new Promise<never>((_, reject) => {
       this.cancelPermissionWait = () => reject(new ProvisioningNotice('权限确认已暂停，请手动重试。'));
-      timer = setTimeout(() => reject(new ProvisioningNotice('权限确认超时，请检查手机的权限提示后手动重试。')), 15_000);
+      timer = setTimeout(() => reject(Object.assign(
+        new ProvisioningNotice('权限确认超时，请检查手机的权限提示后手动重试。'), { code: 'WIFIPROV_PERMISSION_TIMEOUT' })), 15_000);
     });
     const permissions = await Promise.race([request, wait]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
       this.cancelPermissionWait = undefined;
     });
-    if (!(['bluetooth', 'location', 'nearbyWifi'] as const).every(key => permissions?.[key] === 'granted')) {
-      throw new ProvisioningNotice('配网所需权限尚未完整授权，请在系统设置中确认后手动重试');
+    const { bluetooth, location, nearbyWifi } = permissions ?? {};
+    if (bluetooth !== 'granted' || location !== 'granted' || nearbyWifi !== 'granted') {
+      // These arrive together. Only a definite, isolated location denial
+      // identifies a cause; absent keys are not evidence of a denied grant.
+      const code = bluetooth === 'granted' && nearbyWifi === 'granted' && location === 'denied'
+        ? 'WIFIPROV_LOCATION_PERMISSION_REQUIRED' : 'WIFIPROV_PERMISSION_REQUIRED';
+      throw Object.assign(new ProvisioningNotice('配网所需权限尚未完整授权，请在系统设置中确认后手动重试'), { code });
     }
   }
 
