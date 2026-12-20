@@ -1,0 +1,877 @@
+diff --git a/README.md b/README.md
+index 3d6e7987ff5d511e9887d51c1ccddb76ea012f07..6f13d2f2d6331bffb2c76792c7751a6ecd2230f1 100644
+--- a/README.md
++++ b/README.md
+@@ -155,6 +155,17 @@ For SoftAP provisioning, enable **Signing & Capabilities → Hotspot Configurati
+ 
+ ## Basic BLE flow
+ 
++For repeated scans, check `(await WiFiProv.getCapabilities()).bleScanId`.
++When supported, pass a unique `scanId` to each `startBleScan` call. Use 1–64
++ASCII letters, digits, underscores or hyphens. Keep the ID before starting
++because a result may arrive before the start promise resolves. Match the ID
++on `bleScanResult`, `bleScanState` and errors from `startBleScan`. On older
++installations omit the field and process the legacy events.
++
++Await `stopBleScan()` before selection. Pass the displayed name as
++`expectedName` to reject a candidate whose name changed while the user was
++choosing it. A matching name alone does not establish device identity.
++
+ ```ts
+ import { WiFiProv } from 'capacitor-wifiprov';
+ 
+@@ -165,7 +176,8 @@ const scanListener = await WiFiProv.addListener('bleScanResult', device => {
+ });
+ 
+ await WiFiProv.startBleScan({ prefix: 'PROV_', security: 1 });
+-// Choose one of the emitted devices, then:
++// Choose one of the emitted devices, then stop discovery before connecting.
++await WiFiProv.stopBleScan();
+ await WiFiProv.selectDevice({
+   id: 'native-device-id',
+   security: 1,
+diff --git a/android/src/main/java/com/wifiprov/capacitor/BleDiscovery.java b/android/src/main/java/com/wifiprov/capacitor/BleDiscovery.java
+index 333fc8e33b4dedeabf99738e5d702297e84fc5eb..a0827987b9e55d7c608f233c6735e971bc9786ae 100644
+--- a/android/src/main/java/com/wifiprov/capacitor/BleDiscovery.java
++++ b/android/src/main/java/com/wifiprov/capacitor/BleDiscovery.java
+@@ -7,6 +7,11 @@ import android.content.Context;
+ public interface BleDiscovery {
+     interface Listener {
+         void result(ScanResult result);
++        // Both packets must belong to the same device and discovery round.
++        // Older listeners can continue consuming the matching named packet.
++        default void result(ScanResult named, ScanResult services) { result(named); }
++        /** A previously matching address now advertises a different name. */
++        default void invalidated(String address) {}
+         void ended(String error);
+     }
+     interface Completion { void complete(String error); }
+diff --git a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+index cba0a98c65c98db320d3b96fa7d7a6f7226b7b7b..59b4506b02c72d7324351435e6bd37c95b763d0c 100644
+--- a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
++++ b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+@@ -87,6 +87,15 @@ public class WiFiProvPlugin extends Plugin {
+     // Capacitor calls and injected Android scan callbacks can use different threads.
+     // Snapshot before calling SDK/user listeners; never hold this lock across them.
+     private final Map<String, BleCandidate> discoveredDevices = Collections.synchronizedMap(new LinkedHashMap<>());
++    // The scanner, Capacitor call handler and JS event queue run independently.
++    // Object identity fences native callbacks even when a legacy caller sends no ID.
++    private static final class DiscoveryRound {
++        final String id;
++        boolean ended;
++        boolean stopping;
++        DiscoveryRound(String id) { this.id = id; }
++    }
++    private DiscoveryRound explicitScan; // guarded by discoveredDevices
+ 
+     private ESPDevice selectedDevice;
+     private BleCandidate selectedCandidate;
+@@ -230,6 +239,7 @@ public class WiFiProvPlugin extends Plugin {
+         result.put("platform", "android");
+         result.put("androidSdk", Build.VERSION.SDK_INT);
+         result.put("bleProvisioning", true);
++        result.put("bleScanId", true);
+         result.put("softApProvisioning", Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q);
+         result.put("softApNearbyDiscovery", nearbySoftApDiscovery != null);
+         result.put("softApSystemConnectedReadOnly", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S);
+@@ -368,61 +378,107 @@ public class WiFiProvPlugin extends Plugin {
+ 
+     @PluginMethod
+     public void startBleScan(PluginCall call) {
+-        if (softApWorker != null && !softApWorker.dead()) {
+-            call.reject("Close the current local owner first.", ProvisioningCallScope.BUSY); return;
+-        }
++        actor.post(() -> startBleScanNow(call));
++    }
++
++    private void startBleScanNow(PluginCall call) {
++        // Serialize reservation and actual SDK start with clearState and destroy.
++        if (!canSelect(call)) return;
++        if (nativeStopped) { call.reject("BLE_SCAN_BACKGROUND", "BLE_SCAN_BACKGROUND"); return; }
+         if (!hasBleScanPermission()) {
+             call.reject("Bluetooth scan permission is not granted. Call requestPermissions() first.");
+             return;
+         }
+ 
++        Object supplied = call.getData().opt("scanId");
++        if (call.getData().has("scanId") && (!(supplied instanceof String)
++                || !((String) supplied).matches("[A-Za-z0-9_-]{1,64}"))) {
++            call.reject("Invalid scan identifier.", "WIFIPROV_INVALID_REQUEST"); return;
++        }
+         String prefix = call.getString("prefix", DEFAULT_PREFIX);
+-        discoveredDevices.clear();
+-        emitScanState("started", null);
++        final DiscoveryRound round = new DiscoveryRound((String) supplied);
++        synchronized (discoveredDevices) {
++            if (explicitScan != null && (!explicitScan.ended || explicitScan.stopping)) {
++                call.reject("BLE_SCAN_BUSY", "BLE_SCAN_BUSY"); return;
++            }
++            explicitScan = round;
++            discoveredDevices.clear();
++        }
++        emitScanState("started", null, round.id);
+ 
+         try {
+-            startBleDiscovery(prefix, new BleScanListener() {
++            startBleDiscovery(prefix, new DiscoveryListener() {
++                @Override void invalidated(String address) {
++                    synchronized (discoveredDevices) {
++                        if (explicitScan == round && !round.ended && !round.stopping && !destroyed) {
++                            discoveredDevices.remove("android:" + address);
++                        }
++                    }
++                }
++
+                 @Override
+                 public void scanStartFailed() {
+-                    emitScanState("failed", "Bluetooth is disabled or scanning could not start.");
++                    if (endDiscovery(round)) emitScanState("failed", "Bluetooth is disabled or scanning could not start.", round.id);
+                 }
+ 
+                 @Override
+-                public void onPeripheralFound(BluetoothDevice device, ScanResult scanResult) {
+-                    BleCandidate candidate = candidateFrom(device, scanResult);
++                void onAdvertisement(BluetoothDevice device, ScanResult scanResult, ScanResult services, boolean grouped) {
++                    BleCandidate candidate = candidateFrom(device, scanResult, services);
+                     if (candidate == null) {
+                         return;
+                     }
+-                    candidate = remember(candidate);
+-                    if (candidate == null) return;
+-                    notifyListeners("bleScanResult", candidate.toJSObject());
++                    synchronized (discoveredDevices) {
++                        if (explicitScan != round || round.ended || round.stopping || destroyed) return;
++                        candidate = remember(candidate, grouped);
++                        if (candidate == null) return;
++                    }
++                    JSObject event = candidate.toJSObject();
++                    if (round.id != null) event.put("scanId", round.id);
++                    notifyListeners("bleScanResult", event);
+                 }
+ 
+                 @Override
+                 public void scanCompleted() {
+-                    emitScanState("completed", null);
++                    if (endDiscovery(round)) emitScanState("completed", null, round.id);
+                 }
+ 
+                 @Override
+                 public void onFailure(Exception error) {
+-                    emitError("startBleScan", error);
+-                    emitScanState("failed", message(error));
++                    if (!endDiscovery(round)) return;
++                    emitError("startBleScan", error, round.id);
++                    emitScanState("failed", message(error), round.id);
+                 }
+             });
+             JSObject result = new JSObject();
+             result.put("started", true);
+             call.resolve(result);
+         } catch (Exception error) {
+-            emitError("startBleScan", error);
++            if (endDiscovery(round)) emitError("startBleScan", error, round.id);
+             call.reject(message(error));
+         }
+     }
+ 
++    private boolean endDiscovery(DiscoveryRound round) {
++        synchronized (discoveredDevices) {
++            if (explicitScan != round || round.ended || destroyed) return false;
++            round.ended = true;
++            return true;
++        }
++    }
++
+     @PluginMethod
+     public void stopBleScan(PluginCall call) {
++        actor.post(() -> stopBleScanNow(call));
++    }
++
++    private void stopBleScanNow(PluginCall call) {
++        final String scanId;
++        synchronized (discoveredDevices) {
++            scanId = explicitScan == null ? null : explicitScan.id;
++        }
+         stopBleDiscovery(error -> {
+             if (error != null) { call.reject(error); return; }
+-            emitScanState("stopped", null); call.resolve();
++            emitScanState("stopped", null, scanId); call.resolve();
+         });
+     }
+ 
+@@ -447,7 +503,8 @@ public class WiFiProvPlugin extends Plugin {
+         if (!canSelect(call)) return;
+         String id = call.getString("id");
+         BleCandidate candidate = id == null ? null : discoveredDevices.get(id);
+-        if (candidate == null) {
++        if (candidate == null || (call.getData().has("expectedName")
++                && !candidate.name.equals(call.getData().opt("expectedName")))) {
+             call.reject("Unknown BLE device id. Scan again before selecting a device.");
+             return;
+         }
+@@ -1053,7 +1110,17 @@ public class WiFiProvPlugin extends Plugin {
+         AtomicReference<BleCandidate> match = new AtomicReference<>();
+         AtomicBoolean settled = new AtomicBoolean(false);
+         emitScanState("started", null);
+-        try { startBleDiscovery(name, new BleScanListener() {
++        try { startBleDiscovery(name, new DiscoveryListener() {
++            @Override void invalidated(String address) {
++                actor.post(() -> {
++                    if (!selectionCurrent(call, selecting)) return;
++                    String id = "android:" + address;
++                    discoveredDevices.remove(id);
++                    BleCandidate found = match.get();
++                    if (found != null && found.id.equals(id)) match.set(null);
++                });
++            }
++
+             @Override
+             public void scanStartFailed() {
+                 actor.post(() -> { if (selectionCurrent(call, selecting) && settled.compareAndSet(false, true)) {
+@@ -1064,13 +1131,13 @@ public class WiFiProvPlugin extends Plugin {
+             }
+ 
+             @Override
+-            public void onPeripheralFound(BluetoothDevice device, ScanResult scanResult) {
++            void onAdvertisement(BluetoothDevice device, ScanResult scanResult, ScanResult services, boolean grouped) {
+                 actor.post(() -> { if (!selectionCurrent(call, selecting)) return;
+-                BleCandidate candidate = candidateFrom(device, scanResult);
++                BleCandidate candidate = candidateFrom(device, scanResult, services);
+                 if (candidate == null) {
+                     return;
+                 }
+-                candidate = remember(candidate);
++                candidate = remember(candidate, grouped);
+                 if (candidate == null) return;
+                 notifyListeners("bleScanResult", candidate.toJSObject());
+                 if (name.equalsIgnoreCase(candidate.name)) {
+@@ -1147,10 +1214,24 @@ public class WiFiProvPlugin extends Plugin {
+         remoteRequest("createDevice", call, spec);
+     }
+ 
+-    private void startBleDiscovery(String prefix, BleScanListener listener) {
++    private abstract static class DiscoveryListener implements BleScanListener {
++        @Override public final void onPeripheralFound(BluetoothDevice device, ScanResult result) {
++            onAdvertisement(device, result, null, false);
++        }
++        abstract void onAdvertisement(BluetoothDevice device, ScanResult named, ScanResult services, boolean grouped);
++        abstract void invalidated(String address);
++    }
++
++    private void startBleDiscovery(String prefix, DiscoveryListener listener) {
+         if (discovery == null) { manager.searchBleEspDevices(prefix, listener); return; }
+         discovery.start(prefix, new BleDiscovery.Listener() {
++            public void invalidated(String address) { listener.invalidated(address); }
+             public void result(ScanResult result) { listener.onPeripheralFound(result.getDevice(), result); }
++            public void result(ScanResult named, ScanResult services) {
++                String name = named == null || named.getScanRecord() == null ? null : named.getScanRecord().getDeviceName();
++                if (name == null || name.isEmpty() || !name.startsWith(prefix) || named.getDevice() == null) return;
++                listener.onAdvertisement(named.getDevice(), named, services, true);
++            }
+             public void ended(String error) {
+                 if (error == null) listener.scanCompleted();
+                 else listener.onFailure(new IllegalStateException(error));
+@@ -1158,13 +1239,16 @@ public class WiFiProvPlugin extends Plugin {
+         });
+     }
+ 
+-    private BleCandidate remember(BleCandidate candidate) {
++    private BleCandidate remember(BleCandidate candidate, boolean grouped) {
+         synchronized (discoveredDevices) {
+             BleCandidate previous = discoveredDevices.get(candidate.id);
+             if (previous == null && discoveredDevices.size() >= 64) return null;
+             // Advertising and scan-response packets can carry different fields.
+             // Keep only a service actually observed for this address in this scan.
+-            if (candidate.serviceUuid == null && previous != null && previous.serviceUuid != null) {
++            // Grouped observations have already discarded stale or mismatched
++            // names. A missing service there must not resurrect a prior result.
++            if (!grouped && candidate.serviceUuid == null && previous != null && previous.serviceUuid != null
++                    && candidate.name.equals(previous.name)) {
+                 candidate = new BleCandidate(candidate.id, candidate.name, candidate.rssi, previous.serviceUuid, candidate.device);
+             }
+             discoveredDevices.put(candidate.id, candidate); return candidate;
+@@ -1176,9 +1260,22 @@ public class WiFiProvPlugin extends Plugin {
+     }
+ 
+     private void stopBleDiscovery(BleDiscovery.Completion completed) {
+-        if (discovery != null) { discovery.stop(completed); return; }
+-        try { manager.stopBleScan(); completed.complete(null); }
+-        catch (RuntimeException error) { completed.complete("BLE_SCAN_CLOSE_FAILED"); }
++        final DiscoveryRound closing;
++        synchronized (discoveredDevices) {
++            closing = explicitScan;
++            if (closing != null) closing.stopping = true;
++        }
++        BleDiscovery.Completion finish = error -> {
++            synchronized (discoveredDevices) {
++                if (error == null && explicitScan == closing) explicitScan = null;
++            }
++            completed.complete(error);
++        };
++        try {
++            if (discovery != null) { discovery.stop(finish); return; }
++            manager.stopBleScan();
++        } catch (RuntimeException error) { finish.complete("BLE_SCAN_CLOSE_FAILED"); return; }
++        finish.complete(null);
+     }
+ 
+     private void selectCandidate(BleCandidate candidate, int security, String pop, String username) {
+@@ -1256,8 +1353,8 @@ public class WiFiProvPlugin extends Plugin {
+         return value;
+     }
+ 
+-    private BleCandidate candidateFrom(BluetoothDevice device, ScanResult result) {
+-        if (result == null || result.getScanRecord() == null) {
++    private BleCandidate candidateFrom(BluetoothDevice device, ScanResult result, ScanResult services) {
++        if (device == null || result == null || result.getScanRecord() == null) {
+             return null;
+         }
+         String name = result.getScanRecord().getDeviceName();
+@@ -1273,6 +1370,16 @@ public class WiFiProvPlugin extends Plugin {
+             serviceUuid = serviceUuids.get(0).toString();
+         }
+         String address = device.getAddress();
++        if (serviceUuid == null && services != null && services.getDevice() != null
++                && address != null && !address.isEmpty() && address.equals(services.getDevice().getAddress())
++                && services.getScanRecord() != null) {
++            String otherName = services.getScanRecord().getDeviceName();
++            List<ParcelUuid> observed = services.getScanRecord().getServiceUuids();
++            if ((otherName == null || otherName.isEmpty() || name.equals(otherName))
++                    && observed != null && observed.size() == 1 && observed.get(0) != null) {
++                serviceUuid = observed.get(0).toString();
++            }
++        }
+         return new BleCandidate("android:" + address, name, result.getRssi(), serviceUuid, device);
+     }
+ 
+@@ -1791,7 +1898,12 @@ public class WiFiProvPlugin extends Plugin {
+     }
+ 
+     private void emitScanState(String state, String detail) {
++        emitScanState(state, detail, null);
++    }
++
++    private void emitScanState(String state, String detail, String scanId) {
+         JSObject event = new JSObject();
++        if (scanId != null) event.put("scanId", scanId);
+         event.put("state", state);
+         if (detail != null) {
+             event.put("message", detail);
+@@ -1824,7 +1936,12 @@ public class WiFiProvPlugin extends Plugin {
+     }
+ 
+     private void emitError(String operation, Exception error) {
++        emitError(operation, error, null);
++    }
++
++    private void emitError(String operation, Exception error, String scanId) {
+         JSObject event = new JSObject();
++        if (scanId != null) event.put("scanId", scanId);
+         event.put("operation", operation);
+         event.put("message", message(error));
+         notifyListeners("error", event);
+diff --git a/ios/Sources/WiFiProvPlugin/WiFiProvPlugin.swift b/ios/Sources/WiFiProvPlugin/WiFiProvPlugin.swift
+index 22201ba8968bee1b7aa6010c4a04cef477781984..85fac54f63c7ffb2565fdee304b78bdad33c8271 100644
+--- a/ios/Sources/WiFiProvPlugin/WiFiProvPlugin.swift
++++ b/ios/Sources/WiFiProvPlugin/WiFiProvPlugin.swift
+@@ -36,6 +36,11 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+     ]
+ 
+     private let manager = ESPProvisionManager.shared
++    // Discovery and its candidate list are owned by the main queue. The caller's
++    // id can be absent or reused, so only the native token admits SDK callbacks.
++    private var activeScanToken: UUID?
++    private var lastScanId: String?
++    private var pendingBleLookup: CAPPluginCall?
+     private var discoveredDevices: [String: ESPDevice] = [:]
+     private var discoveryOrder: [String] = []
+     private var selectedDevice: ESPDevice?
+@@ -59,6 +64,7 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+         call.resolve([
+             "platform": "ios",
+             "bleProvisioning": true,
++            "bleScanId": true,
+             "softApProvisioning": true,
+             "softApSystemConnectedReadOnly": false,
+             "softApSystemConnectedConfigInfoRead": false,
+@@ -93,48 +99,94 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+     }
+ 
+     @objc func startBleScan(_ call: CAPPluginCall) {
++        DispatchQueue.main.async { self.beginBleScan(call) }
++    }
++
++    private func beginBleScan(_ call: CAPPluginCall) {
++        let scanId: String?
++        if let raw = call.options["scanId"] {
++            guard let value = raw as? String,
++                  value.range(of: #"\A[A-Za-z0-9_-]{1,64}\z"#, options: .regularExpression) != nil else {
++                call.reject("Invalid BLE scan id.", "WIFIPROV_INVALID_REQUEST")
++                return
++            }
++            scanId = value
++        } else {
++            scanId = nil
++        }
++        guard activeScanToken == nil && pendingBleLookup == nil else {
++            call.reject("BLE_SCAN_BUSY", "BLE_SCAN_BUSY")
++            return
++        }
+         let prefix = call.getString("prefix") ?? "PROV_"
+         let security = securityValue(call.getInt("security"))
++        let token = UUID()
++        activeScanToken = token
++        lastScanId = scanId
+         discoveredDevices.removeAll()
+         discoveryOrder.removeAll()
+-        emitScanState("started")
++        emitScanState("started", scanId: scanId)
+         call.resolve(["started": true])
+ 
+         manager.searchESPDevices(devicePrefix: prefix, transport: .ble, security: security) { devices, error in
+             DispatchQueue.main.async {
++                guard self.activeScanToken == token else { return }
++                // Keep lastScanId for the explicit stop after natural completion.
++                self.activeScanToken = nil
+                 if let error = error {
+-                    self.emitError(operation: "startBleScan", message: error.description)
+-                    self.emitScanState("failed", message: error.description)
++                    self.emitError(operation: "startBleScan", message: error.description, scanId: scanId)
++                    self.emitScanState("failed", message: error.description, scanId: scanId)
+                     return
+                 }
+                 for device in devices ?? [] {
+                     let id = "ios:\(UUID().uuidString)"
+                     self.discoveredDevices[id] = device
+                     self.discoveryOrder.append(id)
+-                    self.notifyListeners("bleScanResult", data: self.bleDeviceInfo(id: id, device: device))
++                    var result = self.bleDeviceInfo(id: id, device: device)
++                    if let scanId = scanId { result["scanId"] = scanId }
++                    self.notifyListeners("bleScanResult", data: result)
+                 }
+-                self.emitScanState("completed")
++                self.emitScanState("completed", scanId: scanId)
+             }
+         }
+     }
+ 
+     @objc func stopBleScan(_ call: CAPPluginCall) {
++        DispatchQueue.main.async {
++            let scanId = self.lastScanId
++            self.stopDiscovery()
++            self.emitScanState("stopped", scanId: scanId)
++            call.resolve()
++        }
++    }
++
++    private func stopDiscovery() {
++        activeScanToken = nil
++        lastScanId = nil
++        let lookup = pendingBleLookup
++        pendingBleLookup = nil
+         manager.stopESPDevicesSearch()
+-        emitScanState("stopped")
+-        call.resolve()
++        lookup?.reject("BLE_SCAN_CANCELLED", "BLE_SCAN_CANCELLED")
+     }
+ 
+     @objc func getDiscoveredDevices(_ call: CAPPluginCall) {
+-        let devices = discoveryOrder.compactMap { id -> [String: Any]? in
+-            guard let device = discoveredDevices[id] else { return nil }
+-            return bleDeviceInfo(id: id, device: device)
++        DispatchQueue.main.async {
++            let devices = self.discoveryOrder.compactMap { id -> [String: Any]? in
++                guard let device = self.discoveredDevices[id] else { return nil }
++                return self.bleDeviceInfo(id: id, device: device)
++            }
++            call.resolve(["devices": devices])
+         }
+-        call.resolve(["devices": devices])
+     }
+ 
+     @objc func selectDevice(_ call: CAPPluginCall) {
+         guard acceptsFirstInstallPurpose(call) else { return }
+-        guard let id = call.getString("id"), let device = discoveredDevices[id] else {
++        DispatchQueue.main.async { self.selectDiscoveredDevice(call) }
++    }
++
++    private func selectDiscoveredDevice(_ call: CAPPluginCall) {
++        guard let id = call.getString("id"), let device = discoveredDevices[id],
++              call.options["expectedName"] == nil || call.getString("expectedName") == device.name else {
+             call.reject("Unknown BLE device id. Scan again before selecting a device.")
+             return
+         }
+@@ -434,7 +486,11 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+     }
+ 
+     @objc func clearState(_ call: CAPPluginCall) {
+-        manager.stopESPDevicesSearch()
++        DispatchQueue.main.async { self.clearStateOnMain(call) }
++    }
++
++    private func clearStateOnMain(_ call: CAPPluginCall) {
++        stopDiscovery()
+         selectedDevice?.disconnect()
+         discoveredDevices.removeAll()
+         discoveryOrder.removeAll()
+@@ -459,16 +515,42 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+         username: String,
+         softAPPassword: String
+     ) {
+-        if transport == .ble,
+-           let existing = discoveryOrder.compactMap({ id in discoveredDevices[id].map { (id, $0) } }).first(where: { $0.1.name == name }) {
+-            select(device: existing.1, id: existing.0, transport: .ble, security: security, pop: pop, username: username, softAPPassword: "")
+-            call.resolve(deviceInfo())
+-            return
++        let create = {
++            self.createSDKDevice(call: call, name: name, transport: transport, security: security,
++                                 pop: pop, username: username, softAPPassword: softAPPassword)
+         }
++        guard transport == .ble else { create(); return }
+ 
+-        if transport == .ble {
+-            emitScanState("started")
++        // A name lookup can start the same SDK scanner. Keep its events untagged
++        // and prevent a cancelled lookup from selecting a device in a later scan.
++        DispatchQueue.main.async {
++            guard self.activeScanToken == nil && self.pendingBleLookup == nil else {
++                call.reject("BLE_SCAN_BUSY", "BLE_SCAN_BUSY")
++                return
++            }
++            if let id = self.discoveryOrder.first(where: { self.discoveredDevices[$0]?.name == name }),
++               let device = self.discoveredDevices[id] {
++                self.select(device: device, id: id, transport: .ble, security: security,
++                            pop: pop, username: username, softAPPassword: "")
++                call.resolve(self.deviceInfo())
++                return
++            }
++            self.lastScanId = nil
++            self.pendingBleLookup = call
++            self.emitScanState("started")
++            create()
+         }
++    }
++
++    private func createSDKDevice(
++        call: CAPPluginCall,
++        name: String,
++        transport: ESPTransport,
++        security: ESPSecurity,
++        pop: String,
++        username: String,
++        softAPPassword: String
++    ) {
+         manager.createESPDevice(
+             deviceName: name,
+             transport: transport,
+@@ -480,6 +562,8 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+         ) { device, error in
+             DispatchQueue.main.async {
+                 if transport == .ble {
++                    guard self.pendingBleLookup === call else { return }
++                    self.pendingBleLookup = nil
+                     self.emitScanState(error == nil ? "completed" : "failed", message: error?.description)
+                 }
+                 if let error = error {
+@@ -637,9 +721,10 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+         return result
+     }
+ 
+-    private func emitScanState(_ state: String, message: String? = nil) {
++    private func emitScanState(_ state: String, message: String? = nil, scanId: String? = nil) {
+         var data: [String: Any] = ["state": state]
+         if let message = message { data["message"] = message }
++        if let scanId = scanId { data["scanId"] = scanId }
+         notifyListeners("bleScanState", data: data)
+     }
+ 
+@@ -656,8 +741,10 @@ public class WiFiProvPlugin: CAPPlugin, CAPBridgedPlugin {
+         notifyListeners("provisioningProgress", data: data)
+     }
+ 
+-    private func emitError(operation: String, message: String) {
+-        notifyListeners("error", data: ["operation": operation, "message": message])
++    private func emitError(operation: String, message: String, scanId: String? = nil) {
++        var data: [String: Any] = ["operation": operation, "message": message]
++        if let scanId = scanId { data["scanId"] = scanId }
++        notifyListeners("error", data: data)
+     }
+ }
+ 
+diff --git a/src/definitions.ts b/src/definitions.ts
+index 4b2a68aa518c8460731ba1962993be4237f0b879..d6c235660856eef778c7f5605af5e54307f10453 100644
+--- a/src/definitions.ts
++++ b/src/definitions.ts
+@@ -19,6 +19,8 @@ export interface CustomEndpointCapability {
+ export interface PlatformCapabilities {
+   platform: 'android' | 'ios' | 'web';
+   bleProvisioning: boolean;
++  /** Explicit BLE discovery echoes a caller-provided scanId on all scan events. */
++  bleScanId?: boolean;
+   softApProvisioning: boolean;
+   softApNearbyDiscovery?: boolean;
+   /** Android 12+ explicit, system-connected SoftAP connection/scan only. Missing means unsupported. */
+@@ -73,12 +75,16 @@ export interface ProvisioningPermissionStatus {
+ }
+ 
+ export interface BleScanOptions {
++  /** Unique per explicit scan, 1–64 ASCII letters, digits, underscores or hyphens. */
++  scanId?: string;
+   /** BLE name prefix. Espressif examples normally use PROV_. */
+   prefix?: string;
+   security?: WiFiProvSecurity;
+ }
+ 
+ export interface BleDevice {
++  /** Only attached to a tagged bleScanResult, never a device address. */
++  scanId?: string;
+   id: string;
+   name: string;
+   rssi?: number;
+@@ -104,6 +110,8 @@ export interface DeviceOptions {
+ 
+ export interface SelectDeviceOptions {
+   id: string;
++  /** Reject a candidate whose advertised name changed before selection. */
++  expectedName?: string;
+   security?: WiFiProvSecurity;
+   pop?: string;
+   username?: string;
+@@ -229,6 +237,7 @@ export interface CustomDataResult {
+ }
+ 
+ export interface BleScanStateEvent {
++  scanId?: string;
+   state: 'started' | 'stopped' | 'completed' | 'failed';
+   message?: string;
+ }
+@@ -251,6 +260,8 @@ export interface ProvisioningProgressEvent {
+ }
+ 
+ export interface WiFiProvErrorEvent {
++  /** Present for an error from a tagged startBleScan operation. */
++  scanId?: string;
+   operation: string;
+   message: string;
+   code?: string;
+diff --git a/test/ble-diagnostic-types.ts b/test/ble-diagnostic-types.ts
+index 48e751544732369acb868a89723cab41d1d022f0..8fa9b779e728de71cc8213f2e49d7c1246324611 100644
+--- a/test/ble-diagnostic-types.ts
++++ b/test/ble-diagnostic-types.ts
+@@ -14,3 +14,17 @@ void WiFiProv.connect({ operationId: 123 });
+ // @ts-expect-error Native phase does not claim handshake observations.
+ const unsupported: BlePhaseDiagnosticEvent['phase'] = 'handshake';
+ void unsupported;
++
++// Scan identity is optional for older native installations and is never numeric.
++void WiFiProv.startBleScan({ prefix: 'BLINKER_' });
++void WiFiProv.startBleScan({ prefix: 'BLINKER_', scanId: 'scan_2' });
++void WiFiProv.selectDevice({ id: 'example', expectedName: 'BLINKER_example' });
++// @ts-expect-error Scan identities must be strings.
++void WiFiProv.startBleScan({ scanId: 2 });
++void WiFiProv.getCapabilities().then(caps => {
++  const supported: boolean | undefined = caps.bleScanId;
++  void supported;
++});
++void WiFiProv.addListener('bleScanResult', event => { const id: string | undefined = event.scanId; void id; });
++void WiFiProv.addListener('bleScanState', event => { const id: string | undefined = event.scanId; void id; });
++void WiFiProv.addListener('error', event => { const id: string | undefined = event.scanId; void id; });
+diff --git a/test/bridge-host/WiFiProvPluginBridgeTest.java b/test/bridge-host/WiFiProvPluginBridgeTest.java
+index 1b5b4c9fe93ce8a3fbaf4694dacede9476e930fd..48af1fa0d216ff234508939182a2f5bd6e4003f2 100644
+--- a/test/bridge-host/WiFiProvPluginBridgeTest.java
++++ b/test/bridge-host/WiFiProvPluginBridgeTest.java
+@@ -294,12 +294,144 @@ public class WiFiProvPluginBridgeTest {
+         }
+     }
+ 
++    @Test public void scanCallbacksAreScopedAcrossStopRestartAndAnonymousClients() throws Exception {
++        PluginCall caps = call(); plugin.getCapabilities(caps); resolvedOnce(caps);
++        assertTrue(caps.result.optBoolean("bleScanId"));
++        BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
++        ScanResult row = new ScanResult(device, new ScanRecord("BLINKER_fixture", null), -42);
++        PluginCall start = call("scanId", "first-1"); plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        BleScanListener first = sdk.discoveryListener;
++        first.onPeripheralFound(device, row);
++        PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain(); resolvedOnce(stop);
++        assertEquals(3, plugin.notifies.size());
++        assertEquals("bleScanResult", plugin.notifies.get(1).name);
++        for (var notification : plugin.notifies) assertEquals("first-1", notification.data.opt("scanId"));
++        plugin.notifies.clear();
++        start = call("scanId", "second_2"); plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        first.onPeripheralFound(device, row);
++        first.scanCompleted(); first.onFailure(new Exception("old error"));
++        assertEquals(1, plugin.notifies.size());
++        PluginCall list = call(); plugin.getDiscoveredDevices(list); resolvedOnce(list);
++        assertEquals(0, list.result.getJSONArray("devices").length());
++        sdk.discoveryListener.onFailure(new Exception("current error"));
++        sdk.discoveryListener.scanCompleted();
++        assertEquals(3, plugin.notifies.size());
++        assertEquals("error", plugin.notifies.get(1).name);
++        assertEquals("failed", plugin.notifies.get(2).data.opt("state"));
++        for (var notification : plugin.notifies) assertEquals("second_2", notification.data.opt("scanId"));
++        plugin.notifies.clear();
++        start = call(); plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        sdk.discoveryListener.onPeripheralFound(device, row);
++        sdk.discoveryListener.scanCompleted();
++        assertEquals(3, plugin.notifies.size());
++        for (var notification : plugin.notifies) assertFalse(notification.data.has("scanId"));
++    }
++
++    @Test public void invalidScanIdentitiesDoNotEnterDiscovery() {
++        for (Object value : new Object[]{ "", "contains space", 13, "a".repeat(65) }) {
++            PluginCall start = call("scanId", value); plugin.startBleScan(start); Looper.drain();
++            rejectedOnce(start, "WIFIPROV_INVALID_REQUEST");
++        }
++        assertEquals(0, sdk.discoveryCalls);
++        assertEquals(0, plugin.notifies.size());
++    }
++
++    @Test public void injectedDiscoveryOnlyCombinesTheSameNamedPeerWithinThisRound() throws Exception {
++        List<BleDiscovery.Listener> listeners = new ArrayList<>();
++        WiFiProvPlugin.setBleDiscoveryFactory(context -> new BleDiscovery() {
++            public void start(String prefix, Listener listener) { listeners.add(listener); }
++            public void stop(Completion done) { done.complete(null); }
++        });
++        plugin = bridge();
++        BluetoothDevice a = new BluetoothDevice("00:11:22:33:44:55", "cached");
++        BluetoothDevice b = new BluetoothDevice("00:11:22:33:44:66", "cached");
++        String uuid = "0000ffff-0000-1000-8000-00805f9b34fb";
++        ScanRecord advertised = new ScanRecord(null, List.of(ParcelUuid.fromString(uuid)));
++        ScanResult named = new ScanResult(a, new ScanRecord("BLINKER_first", null), -42);
++        ScanResult service = new ScanResult(a, advertised, -61);
++        ScanResult otherName = new ScanResult(a, new ScanRecord("BLINKER_next", null), -51);
++        PluginCall start = call("scanId", "r1", "prefix", "BLINKER_");
++        plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        BleDiscovery.Listener first = listeners.get(0);
++        first.result(named, new ScanResult(b, advertised, -35));
++        assertFalse(plugin.notifies.get(1).data.has("serviceUuid"));
++        first.result(named, new ScanResult(a, new ScanRecord("unrelated", advertised.getServiceUuids()), -35));
++        assertFalse(plugin.notifies.get(2).data.has("serviceUuid"));
++        first.result(named, service);
++        assertEquals(uuid, plugin.notifies.get(3).data.optString("serviceUuid"));
++        assertEquals("BLINKER_first", plugin.notifies.get(3).data.optString("name"));
++        assertEquals("r1", plugin.notifies.get(3).data.optString("scanId"));
++        first.result(otherName);
++        assertFalse(plugin.notifies.get(4).data.has("serviceUuid"));
++        first.result(named, service);
++        first.result(named, null);
++        assertFalse(plugin.notifies.get(6).data.has("serviceUuid"));
++        first.result(named, new ScanResult(a, new ScanRecord(null,
++            List.of(ParcelUuid.fromString(uuid), ParcelUuid.fromString(uuid))), -53));
++        assertFalse(plugin.notifies.get(7).data.has("serviceUuid"));
++        first.result(named, service);
++        PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain(); resolvedOnce(stop);
++        start = call("scanId", "r2", "prefix", "BLINKER_");
++        plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        int before = plugin.notifies.size();
++        first.result(named, service);
++        assertEquals(before, plugin.notifies.size());
++        listeners.get(1).result(named);
++        assertFalse(plugin.notifies.get(before).data.has("serviceUuid"));
++    }
++
++    @Test public void nativeCleanupExcludesQueuedDiscoveryBeforeDispatch() {
++        PluginCall clear = call(), late = call("scanId", "late");
++        plugin.clearState(clear);
++        plugin.startBleScan(late);
++        Looper.drain();
++        resolvedOnce(clear);
++        assertEquals(0, sdk.discoveryCalls);
++        assertEquals(1, late.rejects);
++        PluginCall after = call("scanId", "after");
++        plugin.startBleScan(after); Looper.drain(); resolvedOnce(after);
++        assertEquals(1, sdk.discoveryCalls);
++        plugin.handleOnDestroy();
++        PluginCall dead = call(); plugin.startBleScan(dead); Looper.drain();
++        assertEquals(1, dead.rejects);
++        assertEquals(1, sdk.discoveryCalls);
++    }
++
++    @Test public void addressNameChangeRevokesDeliveredCandidatesAndPendingLookups() {
++        List<BleDiscovery.Listener> listeners = new ArrayList<>();
++        WiFiProvPlugin.setBleDiscoveryFactory(context -> new BleDiscovery() {
++            public void start(String prefix, Listener listener) { listeners.add(listener); }
++            public void stop(Completion done) { done.complete(null); }
++        });
++        plugin = bridge();
++        String address = "00:11:22:33:44:55";
++        BluetoothDevice device = new BluetoothDevice(address, "cached");
++        ScanResult first = new ScanResult(device, new ScanRecord("BLINKER_first", null), -42);
++        ScanResult changed = new ScanResult(device, new ScanRecord("BLINKER_next", null), -35);
++        PluginCall start = call("scanId", "A", "prefix", "BLINKER_");
++        plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++        BleDiscovery.Listener scan = listeners.get(0);
++        scan.result(first, null); scan.invalidated(address); Looper.drain();
++        PluginCall stale = call("id", "android:" + address, "security", 1);
++        plugin.selectDevice(stale); Looper.drain(); assertEquals(1, stale.rejects);
++        scan.result(changed, null);
++        PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain(); resolvedOnce(stop);
++        PluginCall mismatch = call("id", "android:" + address, "expectedName", "BLINKER_first", "security", 1);
++        plugin.selectDevice(mismatch); Looper.drain(); assertEquals(1, mismatch.rejects);
++        PluginCall lookup = call("transport", "ble", "name", "BLINKER_first", "security", 1);
++        plugin.createDevice(lookup); Looper.drain();
++        BleDiscovery.Listener find = listeners.get(1);
++        find.result(first, null); find.invalidated(address); find.ended(null); Looper.drain();
++        assertEquals(1, lookup.rejects);
++        assertEquals(0, lookup.resolves);
++    }
++
+     @Test public void sparseAdvertisementKeepsOnlyThisScansObservedService() throws Exception {
+         for (int api : new int[] { 34, 36 }) {
+             newProcessFixture(); Build.VERSION.SDK_INT = api;
+             BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
+             String service = "0000ffff-0000-1000-8000-00805f9b34fb";
+-            PluginCall scan = call(); plugin.startBleScan(scan); resolvedOnce(scan);
++            PluginCall scan = call(); plugin.startBleScan(scan); Looper.drain(); resolvedOnce(scan);
+             sdk.discoveryListener.onPeripheralFound(device, new ScanResult(device,
+                 new ScanRecord("BLINKER_fixture", List.of(ParcelUuid.fromString(service))), -50));
+             sdk.discoveryListener.onPeripheralFound(device, new ScanResult(device,
+@@ -311,7 +443,7 @@ public class WiFiProvPluginBridgeTest {
+             assertEquals(1, sdk.last.bleConnectCalls); assertEquals(0, connection.rejects);
+             event(ESPConstants.EVENT_DEVICE_CONNECTED); resolvedOnce(connection); resolvedOnce(close(true));
+ 
+-            scan = call(); plugin.startBleScan(scan); resolvedOnce(scan);
++            scan = call(); plugin.startBleScan(scan); Looper.drain(); resolvedOnce(scan);
+             sdk.discoveryListener.onPeripheralFound(device, new ScanResult(device,
+                 new ScanRecord("BLINKER_fixture", null), -40));
+             selected = call("id", "android:00:11:22:33:44:55", "security", 1);
+@@ -326,7 +458,7 @@ public class WiFiProvPluginBridgeTest {
+         String replacement = "00000001-0000-1000-8000-00805f9b34fb";
+         BluetoothDevice first = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
+         BluetoothDevice second = new BluetoothDevice("00:11:22:33:44:66", "BLINKER_fixture");
+-        plugin.startBleScan(call());
++        plugin.startBleScan(call()); Looper.drain();
+         sdk.discoveryListener.onPeripheralFound(first, new ScanResult(first,
+             new ScanRecord("BLINKER_fixture", List.of(ParcelUuid.fromString(service))), -40));
+         sdk.discoveryListener.onPeripheralFound(second, new ScanResult(second,
+@@ -359,7 +491,7 @@ public class WiFiProvPluginBridgeTest {
+     @Test public void bleFailureTimingKeepsTheExactServiceRequiredTerminalWithoutAnSdkCall() {
+         plugin = new WiFiProvPlugin(); plugin.context = new Context(); plugin.config.bleDiagnostics = true; plugin.load();
+         BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
+-        plugin.startBleScan(call());
++        plugin.startBleScan(call()); Looper.drain();
+         sdk.discoveryListener.onPeripheralFound(device, new ScanResult(device, new ScanRecord("BLINKER_fixture", null), -40));
+         PluginCall selected = call("id", "android:00:11:22:33:44:55", "security", 1);
+         plugin.selectDevice(selected); Looper.drain(); resolvedOnce(selected);
+@@ -1229,7 +1361,7 @@ public class WiFiProvPluginBridgeTest {
+         SoftApWorkerClient worker = softAp();
+         PluginCall selection = call("transport", "ble", "name", "other");
+         plugin.createDevice(selection); Looper.drain(); rejectedOnce(selection, "WIFIPROV_OPERATION_BUSY");
+-        PluginCall scan = call(); plugin.startBleScan(scan); rejectedOnce(scan, "WIFIPROV_OPERATION_BUSY");
++        PluginCall scan = call(); plugin.startBleScan(scan); Looper.drain(); rejectedOnce(scan, "WIFIPROV_OPERATION_BUSY");
+         assertEquals(0, sdk.discoveryCalls); assertEquals(1, worker.requests.size()); mainNetworkUntouched();
+     }
+ 
+diff --git a/test/bridge-host/run.mjs b/test/bridge-host/run.mjs
+index a467e541e09753fc8493d5e78d2f4b2e35c25d71..f70c92a5a3705590fb595b8e3bb14bfa0394933e 100644
+--- a/test/bridge-host/run.mjs
++++ b/test/bridge-host/run.mjs
+@@ -26,7 +26,7 @@ if (jsonSha256 !== '3cf6cd6892e32e2b4c1c39e0f52f5248a2f5b37646fdfbb79a66b46b6184
+ }
+ const capacitorSource = required('--capacitor-source');
+ const root = realpathSync(fileURLToPath(new URL('../../', import.meta.url)));
+-const build = path.join(root, '.build', 'bridge-host');
++const build = options.has('--build-dir') ? required('--build-dir') : path.join(root, '.build', 'bridge-host');
+ mkdirSync(build, { recursive: true });
+ const runDir = mkdtempSync(path.join(build, 'run-'));
+ const classes = path.join(runDir, 'classes');
