@@ -1,5 +1,4 @@
 import { Capacitor } from '@capacitor/core';
-import { Wechat } from 'capacitor-wechat';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -438,7 +437,7 @@ export class LoginPage implements OnDestroy {
           native: Capacitor.isNativePlatform(),
           platform: Capacitor.getPlatform(),
           pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
-          installed: () => Wechat.isInstalled(),
+          guard,
         });
         if (!current()) return;
         if (unavailable) {

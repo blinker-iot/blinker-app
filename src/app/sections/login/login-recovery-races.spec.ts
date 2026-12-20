@@ -2,6 +2,7 @@
 import '@angular/compiler';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
+import { Wechat } from 'capacitor-wechat';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { API } from '../../configs/api.config';
@@ -21,8 +22,8 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({
 }));
 vi.mock('capacitor-wechat', () => ({
   Wechat: {
-    isInstalled: async () => ({ value: true }),
-    login: async () => ({ state: 'fixture', code: 'code' }),
+    isInstalled: vi.fn(async () => ({ value: true })),
+    login: vi.fn(async () => ({ state: 'fixture', code: 'code' })),
   },
 }));
 
@@ -82,6 +83,7 @@ async function setupRetry() {
 }
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.clearAllMocks();
   localStorage.clear();
@@ -89,6 +91,51 @@ afterEach(() => {
 });
 
 describe('Login recovery with real session ownership', () => {
+  it('checks WeChat once per page submission without timing out the user authorization dialog', async () => {
+    vi.useFakeTimers();
+    const f = setup(), authorization = deferred<{ state: string; code: string }>();
+    vi.mocked(Wechat.login).mockReturnValueOnce(authorization.promise);
+    const login = f.page.loginWithWechat();
+    await f.page.loginWithWechat();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(Wechat.isInstalled).toHaveBeenCalledOnce();
+    expect(Wechat.login).toHaveBeenCalledOnce();
+    expect(f.http.post.mock.calls.map(([url]) => url)).toEqual([API.AUTH.WECHAT_MOBILE_START]);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(f.page.socialPending).toBe(true);
+    authorization.resolve({ state: 'fixture', code: 'code' });
+    await f.sent.promise;
+    vi.useRealTimers();
+    f.response.next(emailResponse);
+    await login;
+    expect(f.http.post.mock.calls.map(([url]) => url)).toEqual([API.AUTH.WECHAT_MOBILE_START, API.AUTH.WECHAT_MOBILE_LOGIN]);
+    expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
+  });
+
+  it('releases the page after a hung installation check and ignores its late completion', async () => {
+    vi.useFakeTimers();
+    const f = setup(), stalled = deferred<{ value: boolean }>();
+    vi.mocked(Wechat.isInstalled).mockReturnValueOnce(stalled.promise);
+    const login = f.page.loginWithWechat();
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(f.page.socialPending).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    await login;
+    expect(f.page.socialPending).toBe(false);
+    expect(f.page.socialMessage).toContain('超时');
+    stalled.resolve({ value: true });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.http.post).not.toHaveBeenCalled();
+    expect(Wechat.login).not.toHaveBeenCalled();
+    vi.useRealTimers();
+    const email = f.page.login();
+    await f.sent.promise;
+    f.response.next(emailResponse);
+    await email;
+    expect(f.http.post.mock.calls.map(([url]) => url)).toEqual([API.AUTH.EMAIL_LOGIN]);
+    expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
+  });
+
   it.each(['email', 'wechat'])('prevents a late %s response from replacing the account being restored', async method => {
     const f = await setupRetry();
     const old = method === 'email' ? f.page.login() : f.page.loginWithWechat();

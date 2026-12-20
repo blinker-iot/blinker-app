@@ -24,6 +24,7 @@ import { sha256 } from '../functions/func';
 import { AuthData } from '../model/data.model';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { checkWechatInstallation } from './wechat-installation';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
 export interface EmailCodeGuard {
@@ -333,8 +334,10 @@ export class AuthService {
   }
 
   private async authorizeWechat(attempt: LoginAttempt, deviceId: string, platform: string) {
-    if (!(await Wechat.isInstalled()).value) return 'not_installed';
+    const installation = await checkWechatInstallation(attempt.guard);
     if (!this.isLoginAttemptCurrent(attempt)) return 'failed';
+    if (installation === 'not_installed') return 'not_installed';
+    if (installation !== 'installed') return 'failed';
     const response = await firstValueFrom(
       this.http.post<AilyResponse<WechatStartData>>(API.AUTH.WECHAT_MOBILE_START, {
         device_id: deviceId, platform,
