@@ -223,7 +223,14 @@ export class ViewService {
 
   // Route shortcuts, app links and native notification taps through validated inputs.
   checkShortcut() {
-    this.ntfyService.notificationActions$.subscribe(messageId => this.openMessageFromLink(messageId));
+    this.ntfyService.notificationActions$.subscribe(messageId => {
+      const opened = this.openMessageFromLink(messageId);
+      // Only the iOS provider reserves a tap until routing succeeds.
+      if ('trackNotificationNavigation' in this.ntfyService
+        && typeof this.ntfyService.trackNotificationNavigation === 'function') {
+        this.ntfyService.trackNotificationNavigation(messageId, opened);
+      }
+    });
 
     void AndroidShortcuts.addListener("shortcut", (response) => {
       const deviceId = parseShortcutDeviceId(response.data, response.id);
@@ -298,7 +305,7 @@ export class ViewService {
     const message = parseMessageDeepLink(url);
 
     if (message) {
-      this.openMessageFromLink(message.messageId);
+      void this.openMessageFromLink(message.messageId);
 
       return;
     }
@@ -316,13 +323,15 @@ export class ViewService {
     });
   }
 
-  private openMessageFromLink(messageId: string | null): void {
-    this.ngzone.run(() => {
-      void this.router.navigate(["/message"], {
+  private async openMessageFromLink(messageId: string | null): Promise<boolean> {
+    try {
+      return await this.ngzone.run(() => this.router.navigate(["/message"], {
         queryParams: messageId ? { messageId } : undefined,
         replaceUrl: true,
-      });
-    });
+      }));
+    } catch {
+      return false;
+    }
   }
 
   statusBarHeight = 0;

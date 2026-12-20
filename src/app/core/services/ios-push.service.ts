@@ -85,7 +85,7 @@ export class NtfyService implements OnDestroy {
 
   private subscriptions?: Subscription;
   private ready = Promise.resolve();
-  private readonly seen = new Set<string>();
+  private readonly seen = new Map<string, Hint>();
   private hints: Hint[] = [];
   private destroyed = false;
   private logoutEpoch?: number;
@@ -477,12 +477,25 @@ export class NtfyService implements OnDestroy {
     for (const hint of this.hints.splice(0)) {
       if (!this.current(session) || !this.verified || !this.visibility.active.value) break;
       if (hint.installation !== this.installation?.serverId || this.installation.retired) continue;
-      const key = (hint.tap ? 'tap.' : 'inbox.') + hint.message;
+      const key = (hint.tap ? 'tap.' : 'inbox.') + hint.installation + '.' + hint.message;
       if (this.seen.has(key)) continue;
-      this.seen.add(key);
-      if (this.seen.size > 128) this.seen.delete(this.seen.values().next().value!);
+      this.seen.set(key, hint);
+      if (this.seen.size > 128) this.seen.delete(this.seen.keys().next().value!);
       (hint.tap ? this.actions : this.incoming).next(hint.message);
     }
+  }
+
+  /** A cancelled navigation must not swallow the user's next explicit tap. */
+  trackNotificationNavigation(messageId: string, opened: Promise<boolean>): void {
+    const key = 'tap.' + this.installation?.serverId + '.' + messageId;
+    const attempt = this.seen.get(key);
+    if (!attempt) return;
+    const release = () => {
+      // A prior navigation can finish after logout, a new tap or eviction.
+      // Never clear a newer attempt or route an old action into a new session.
+      if (this.seen.get(key) === attempt) this.seen.delete(key);
+    };
+    void opened.then(success => { if (!success) release(); }, release);
   }
 
   private async stopLocal(record?: Installation): Promise<boolean> {

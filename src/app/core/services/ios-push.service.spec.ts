@@ -10,6 +10,15 @@ import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { NtfyService as IosPush } from './ios-push.service';
 import type { NtfyService as AndroidPush } from './ntfy.service';
+import { ViewService } from './view.service';
+
+vi.mock('@capacitor/app', () => ({ App: {
+  addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+  getLaunchUrl: vi.fn(async () => undefined),
+} }));
+vi.mock('capacitor-android-shortcuts', () => ({ AndroidShortcuts: {
+  addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+} }));
 
 const originalDeployment = environment.deployment;
 const native = vi.hoisted(() => ({
@@ -99,6 +108,59 @@ describe('iOS-only message delivery', () => {
     vi.useRealTimers();
     vi.restoreAllMocks(); vi.unstubAllGlobals();
     setServiceRegion('China');
+  });
+
+  // Real ViewService subscribes to real iOS receive/flush. Only native,
+  // storage, HTTP, zone and router are ports; no synthetic tap Subject.
+  function attachTapView(navigate: ReturnType<typeof vi.fn>): ViewService {
+    const args = [ {}, {}, { is: () => false }, {}, {},
+      { url: '/', navigate }, {}, { run: (work: () => unknown) => work() },
+      {}, {}, {}, {}, h.service,
+    ] as unknown as ConstructorParameters<typeof ViewService>;
+    const view = new ViewService(...args);
+    view.checkShortcut();
+    return view;
+  }
+
+  it.each(['false', 'reject'] as const)(
+    'reoffers an iOS tap through real ViewService after navigation %s, and deduplicates only success', async outcome => {
+      let resolve!: (value: boolean) => void;
+      let reject!: (reason: Error) => void;
+      const firstNavigation = new Promise<boolean>((yes, no) => { resolve = yes; reject = no; });
+      // Observe the synthetic router rejection without converting its result.
+      void firstNavigation.catch(() => undefined);
+      const navigate = vi.fn().mockReturnValueOnce(firstNavigation).mockResolvedValue(true);
+      attachTapView(navigate);
+      await h.service.init(); await h.confirm();
+      tap(); tap();
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: message }, replaceUrl: true,
+      });
+      if (outcome === 'false') resolve(false); else reject(new Error('synthetic router not ready'));
+      for (let i = 0; i < 32; i++) await Promise.resolve();
+      tap();
+      await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(2));
+      for (let i = 0; i < 32; i++) await Promise.resolve();
+      tap(); tap();
+      expect(navigate).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('retires an old iOS tap awaiting real ViewService navigation when the account changes', async () => {
+    let finish!: (value: boolean) => void;
+    const navigate = vi.fn().mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
+      .mockResolvedValue(true);
+    attachTapView(navigate);
+    await h.service.init(); await h.confirm();
+    tap(); tap(); expect(navigate).toHaveBeenCalledTimes(1);
+    h.data.auth = auth('two'); h.data.sessionEpoch++; h.data.authDataChanged.next();
+    finish(false);
+    await h.service['tail'];
+    h.active.next(false); h.active.next(true);
+    await h.service['tail'];
+    for (let i = 0; i < 32; i++) await Promise.resolve();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(h.service['hints']).toEqual([]);
   });
 
   it('does not activate the iOS adapter for other notification-enabled builds', async () => {
