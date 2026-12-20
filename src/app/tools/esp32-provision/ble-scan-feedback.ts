@@ -8,7 +8,13 @@ export interface BleScanTiming {
   readonly code?: string;
 }
 
-const codes = new Set(['BLE_SCAN_BUSY', 'BLE_SCAN_THROTTLED', 'BLE_SCAN_CANCELLED', 'BLE_SCAN_PERMISSION',
+const permissionReasons = new Map([
+  ['WIFIPROV_PERMISSION_TIMEOUT', '确认超时'],
+  ['WIFIPROV_PERMISSION_REQUIRED', '授权不完整'],
+  ['WIFIPROV_LOCATION_PERMISSION_REQUIRED', '需要位置权限'],
+  ['WIFIPROV_OPERATION_BUSY', '等待确认'],
+]);
+const codes = new Set([...permissionReasons.keys(), 'BLE_SCAN_BUSY', 'BLE_SCAN_THROTTLED', 'BLE_SCAN_CANCELLED', 'BLE_SCAN_PERMISSION',
   'BLE_SCAN_DISABLED', 'BLE_SCAN_FAILED', 'BLE_SCAN_CLOSE_FAILED', 'BLE_SCAN_BUDGET_STORAGE_FAILED',
   'BLE_SCAN_FILTER_INVALID', 'BLE_SCAN_ID_INVALID', 'BLE_SCAN_DEADLINE']);
 export function bleScanFailureCode(error: unknown): string {
@@ -31,6 +37,11 @@ const sharedCooldown = new BleScanCooldown();
 export class BleScanFeedback {
   events: readonly BleScanTiming[] = [];
   active = false;
+  get permissionFailure(): string | undefined {
+    const last = this.events[this.events.length - 1];
+    return last?.phase === 'permissions' && last.outcome === 'failure'
+      ? permissionReasons.get(last.code ?? '') : undefined;
+  }
   private run = 0;
   private phase: BleScanPhase = 'permissions';
   private phaseStarted = 0;

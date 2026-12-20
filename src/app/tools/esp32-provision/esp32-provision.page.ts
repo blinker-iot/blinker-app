@@ -340,7 +340,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       discovery: '发现设备', 'native-stop': '停止扫描' }[last.phase];
     const outcome = { enter: '进行中', ok: '已完成', 'first-result': '首个结果', completed: '已结束',
       stopped: '已停止', cancelled: '已取消', failure: '失败' }[last.outcome];
-    return `${phase} · ${outcome} · ${last.elapsedMs} ms`;
+    const reason = this.scanFeedback.permissionFailure;
+    return `${phase} · ${reason ?? outcome} · ${last.elapsedMs} ms`;
   }
   get scanFailureHint(): string {
     const last = this.scanFeedback.events[this.scanFeedback.events.length - 1];
