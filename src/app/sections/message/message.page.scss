@@ -52,8 +52,9 @@ main::before { display: none !important; }
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 8px;
-  button { max-width: 100%; margin-inline-start: 0; white-space: normal; }
+  // WebView 80 supports flex wrapping but ignores flex gap.
+  margin: -4px;
+  button { max-width: calc(100% - 8px); margin: 4px; white-space: normal; }
   .cancel-review { background: var(--blinker-surface); color: var(--blinker-text-primary); }
 }
 .message-summary {

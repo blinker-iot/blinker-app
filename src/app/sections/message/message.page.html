@@ -169,7 +169,7 @@
     } @else if ((listError || actionError) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
-      <strong>{{ pageError }}</strong>
+      <strong>{{ listError || actionError }}</strong>
       <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
     </div>
     } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {

@@ -125,9 +125,10 @@ const states = [
   { kind: 'messages', name: 'loading', model: { ...messageBase, initialLoading: true } },
   { kind: 'messages', name: 'empty', model: { ...messageBase } },
   { kind: 'messages', name: 'error', model: { ...messageBase, pageError: fixture.failure, listError: fixture.failure } },
-  ...['notification-error', 'notification-refreshed', 'notification-counter-error'].map(name => ({
+  ...['notification-error', 'notification-refreshed', 'notification-counter-error', 'notification-cold-offline'].map(name => ({
     kind: 'messages', name, model: { ...messageBase, failedNotification: { id: 'outside-first-page' },
-      messages: name === 'notification-error' ? [] : [item],
+      messages: name === 'notification-error' || name === 'notification-cold-offline' ? [] : [item],
+      listError: name === 'notification-cold-offline' ? fixture.failure : '',
       messageService: { ...messageBase.messageService, unreadUnavailable: name === 'notification-counter-error',
         retryTarget: name === 'notification-error' ? { detailId: 'outside-first-page' } : null,
         errorMessage: name === 'notification-error' ? fixture.failure : '' } },
@@ -329,10 +330,17 @@ try {
             const buttons = [...host.querySelectorAll('main button')];
             const reopen = buttons.filter(b => b.textContent.trim() === '重试打开');
             check(hint && reopen.length === 1 && hint.contains(reopen[0]) && !reopen[0].disabled, 'Notification retry is not reachable');
-            check(buttons.filter(b => b.textContent.trim() === '重试').length === (stateName === 'notification-counter-error' ? 1 : 0),
+            check(buttons.filter(b => b.textContent.trim() === '重试').length === (stateName === 'notification-counter-error' || stateName === 'notification-cold-offline' ? 1 : 0),
               'Counter and notification must have distinct retry buttons');
             if (reopen.length) {
               const b = box(reopen[0]);
+              const cancel = hint.querySelector('.cancel-review');
+              check(!!cancel, 'Notification cancellation is missing');
+              if (cancel) {
+                const c = box(cancel);
+                check(Math.max(c.x - b.right, b.x - c.right, c.y - b.bottom, b.y - c.bottom) >= 7,
+                  'Notification actions require touch separation even without flex gap');
+              }
               check(reopen[0].contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)), 'Notification retry is obscured');
             }
           }

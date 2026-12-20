@@ -41,6 +41,9 @@ export class MessageService {
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
+  // A cold notification can fail after the inbox itself failed to load.
+  // Dismissing the linked detail must leave the first page retry available.
+  private firstPageFailure: string | null = null;
   private firstPageLoading = false;
   private nextPageLoading = false;
   // Retire the retry destination together with its banner. A later list
@@ -126,6 +129,11 @@ export class MessageService {
     return this.currentError?.message ?? null;
   }
 
+  get initialListError(): string | null {
+    this.syncSession();
+    return this.firstPageFailure;
+  }
+
   get retryTarget() {
     this.syncSession();
     return this.currentError?.retry;
@@ -181,6 +189,7 @@ export class MessageService {
     const summaryRequestId = ++this.summaryRequestId;
     this.pageChanges.clear();
     this.firstPageLoading = true;
+    this.firstPageFailure = null;
     this.nextPageLoading = false;
     this.currentError = null;
 
@@ -212,6 +221,7 @@ export class MessageService {
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
       this.currentError = { message: this.errorMessageFor(error) };
+      if (!this.loaded) this.firstPageFailure = this.currentError.message;
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
@@ -427,6 +437,7 @@ export class MessageService {
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
     this.loaded = false;
+    this.firstPageFailure = null;
     this.firstPageLoading = false;
     this.nextPageLoading = false;
     this.currentError = null;

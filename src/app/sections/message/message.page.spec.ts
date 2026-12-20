@@ -364,6 +364,41 @@ describe('MessagePage', () => {
     expect(service.markRead).not.toHaveBeenCalled();
   });
 
+  it('leaves a visible list retry after closing a failed notification on a cold offline start', async () => {
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    service.hasLoaded = false;
+    service.init.mockImplementationOnce(async () => {
+      service.initialListError = '暂时无法加载列表';
+      throw Error('offline');
+    });
+    service.getMessage.mockImplementationOnce(async () => {
+      service.errorMessage = '详情请求超时';
+      service.retryTarget = { detailId: 'remote' };
+      throw Error('timeout');
+    });
+    service.dismissDetailRetry.mockImplementationOnce(() => {
+      service.errorMessage = null;
+      service.retryTarget = undefined;
+    });
+    queryParamMap.next(convertToParamMap({ messageId: 'remote' }));
+    createFixture();
+    await vi.waitFor(() => expect(page.failedNotification?.id).toBe('remote'));
+    fixture.detectChanges();
+    const el = fixture.nativeElement as HTMLElement;
+    const error = () => el.querySelector<HTMLElement>('[data-testid="message-error"]')!;
+    expect(error().textContent).toContain('暂时无法加载列表');
+    expect(error().textContent).not.toContain('详情请求超时');
+    el.querySelector<HTMLButtonElement>('[data-testid="notification-open-error"] .cancel-review')!.click();
+    fixture.detectChanges();
+    expect(el.querySelector('[data-testid="notification-open-error"]')).toBeNull();
+    expect(error().textContent).toContain('暂时无法加载列表');
+    expect(service.loadFirst).not.toHaveBeenCalled();
+    error().querySelector('button')!.click();
+    await vi.waitFor(() => expect(service.loadFirst).toHaveBeenCalledTimes(1));
+    expect(service.getMessage).toHaveBeenCalledTimes(1);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
   it('keeps the unread-count retry separate and cancels the failed notification without reading it', async () => {
     const router = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
     service.items = [message()];
@@ -874,6 +909,7 @@ function createMessageService() {
     notificationPermissionRequired: false,
     loading: false,
     loadingMore: false,
+    initialListError: null as string | null,
     errorMessage: null as string | null,
     retryTarget: undefined as { detailId: string } | undefined,
     dismissDetailRetry: vi.fn(),

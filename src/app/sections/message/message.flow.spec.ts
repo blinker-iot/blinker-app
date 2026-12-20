@@ -638,6 +638,37 @@ describe('MessagePage with MessageService', () => {
     } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
+  it.each(['cancel', 'keep', 'reset'])('retains the first page failure independently of an offline notification (%s)', async action => {
+    const f = inbox();
+    f.server.online = false;
+    f.routeTo('remote');
+    const page = f.enter();
+    try {
+      await tick();
+      const failed = page.failedNotification!;
+      expect(failed?.id).toBe('remote');
+      expect(f.service.hasLoaded).toBe(false);
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.listError).toBeTruthy();
+      const before = f.calls.length;
+      if (action === 'reset') {
+        f.service.reset();
+        expect(page.listError).toBe('');
+        return;
+      }
+      if (action === 'cancel') page.cancelNotification(failed);
+      expect(page.listError).toBeTruthy();
+      expect(f.calls).toHaveLength(before);
+      f.server.online = true;
+      await page.loadFirst('list');
+      expect(f.calls.slice(before).map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      expect(page.messages[0].unread).toBe(true);
+      expect(page.listError).toBe('');
+      expect(page.failedNotification?.id).toBe(action === 'keep' ? 'remote' : undefined);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   it('retries a linked message missing from the loaded page after an offline detail failure', async () => {
     const f = inbox(), page = f.enter();
     await tick();

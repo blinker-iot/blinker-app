@@ -189,6 +189,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   get listError(): string {
+    const initial = this.messageService.initialListError;
+    if (initial) return initial;
     const target = this.messageService.retryTarget;
     return target && 'detailId' in target ? '' : this.messageService.errorMessage || '';
   }
