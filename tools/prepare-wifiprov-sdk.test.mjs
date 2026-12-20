@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { prepareWifiProvSdk } from './prepare-wifiprov-sdk.mjs';
+import { APP_FILES } from './source-handoff.mjs';
+import { prepareWifiProvSdk, prepareWifiProvPlugin, pluginBase, pluginTree, sdkOverride } from './prepare-wifiprov-sdk.mjs';
 
 // Use the patch shipped with the App. No adjacent checkout, temporary files
 // or Git process are needed for these tests.
@@ -13,6 +14,83 @@ const patch = appPatch.replace(/\r\n/g, '\n').split('+++ b/patches/esp-provision
 const parent = fileURLToPath(new URL('../../', import.meta.url));
 const sdk = path.join(parent, 'esp-idf-provisioning-android');
 const tree = 'b1ab35850843341e620284fc5a79f1471ee27c9c';
+
+test('both source handoffs include every patch required for the documented developer setup', () => {
+  const { tooling } = JSON.parse(readFileSync(new URL('./access-source-files.json', import.meta.url), 'utf8'));
+  for (const id of ['8cc0af3-e7154fa', 'e7154fa-03ae281', '03ae281-0f08aeb']) {
+    const file = 'docs/patches/capacitor-wifiprov-' + id + '.patch';
+    assert.ok(APP_FILES.includes(file) && tooling.includes(file), file);
+  }
+});
+
+test('a fresh plugin uses all three App patches in order and checks each tree before continuing', () => {
+  const plugin = path.join(parent, 'capacitor-wifiprov');
+  const trees = ['d9beeffcc255333702b56ee30d661dcdccc175aa', '18ce070df2e9b5bac9970945d965c1c64f6993c6', pluginTree];
+  const calls = [];
+  const io = {
+    lstatSync: () => undefined, mkdirSync: name => assert.equal(name, plugin),
+    readFileSync: name => name instanceof URL ? readFileSync(name, 'utf8').replace(/\r?\n/g, '\r\n') : patch,
+  };
+  const run = (args, input, cwd) => {
+    assert.equal(cwd, plugin);
+    calls.push(args);
+    if (args[0] === 'apply') {
+      assert.match(input, /diff --git/);
+      assert.ok(!input.includes('\r'));
+    }
+    if (args[0] === 'write-tree') return trees.shift();
+  };
+  assert.match(prepareWifiProvPlugin({ io, run }), /三份补丁/);
+  assert.deepEqual(calls, [
+    ['clone', '-c', 'core.autocrlf=false', '--no-checkout', 'https://github.com/i3water/capacitor-wifiprov.git', '.'],
+    ['checkout', '--detach', pluginBase],
+    ...Array(3).fill([['apply', '--check', '--index', '-'], ['apply', '--index', '-'], ['write-tree']]).flat(),
+  ]);
+  calls.length = 0;
+  assert.throws(() => prepareWifiProvPlugin({ io, run }), /Git 树/);
+  assert.equal(calls.length, 5);
+  io.readFileSync = () => 'changed';
+  assert.throws(() => prepareWifiProvPlugin({ io, run }), /补丁/);
+  assert.equal(calls.length, 5);
+});
+
+test('never writes to an existing or concurrently created plugin, including dirty sources', () => {
+  const io = { lstatSync: () => ({ isFile: () => true }), readFileSync: () => patch };
+  for (const state of ['clean', 'modified', 'untracked']) {
+    const calls = [];
+    const run = args => {
+      calls.push(args[0]);
+      if (state === 'modified') throw Error();
+      if (state === 'untracked' && args[0] === 'ls-files') return 'android/src/Other.java';
+    };
+    const prepare = () => prepareWifiProvPlugin({ io, run });
+    if (state === 'clean') assert.match(prepare(), /未修改/);
+    else assert.throws(prepare, /未写入/);
+    assert.deepEqual(calls, state === 'modified' ? ['diff'] : ['diff', 'ls-files']);
+  }
+  const race = { lstatSync: () => undefined, readFileSync, mkdirSync() { throw Error('EEXIST'); } };
+  assert.throws(() => prepareWifiProvPlugin({ io: race, run: () => assert.fail() }), /EEXIST/);
+});
+
+test('an explicit SDK location prevents a redundant download, even if blank or using Windows separators', () => {
+  const gradle = path.join(parent, 'gradle-user');
+  const env = { GRADLE_USER_HOME: gradle };
+  const local = fileURLToPath(new URL('../android/local.properties', import.meta.url));
+  const settings = new Map([[local, '# wifiProvSdkDir=/old\nsdk.dir=C:/Android\n']]);
+  const io = { existsSync: file => settings.has(file), readFileSync: file => settings.get(file) };
+  assert.equal(sdkOverride(io, env), undefined);
+  for (const value of ['wifiProvSdkDir=', '  wifiProvSdkDir : C:/My SDK', 'wifiProvSdkDir ../sdk']) {
+    settings.set(local, value);
+    assert.equal(sdkOverride(io, env), local);
+  }
+  const project = path.join(path.dirname(local), 'gradle.properties');
+  settings.set(project, 'wifiProvSdkDir=x');
+  assert.equal(sdkOverride(io, env), project);
+  const user = path.join(gradle, 'gradle.properties');
+  settings.set(user, 'wifiProvSdkDir=y');
+  assert.equal(sdkOverride(io, env), user);
+  assert.equal(sdkOverride(io, { ...env, ORG_GRADLE_PROJECT_wifiProvSdkDir: 'z' }), 'ORG_GRADLE_PROJECT_wifiProvSdkDir');
+});
 
 function fixture({ existing = false, diffFails = false, untracked = '', result = tree, failCheck = false } = {}) {
   const calls = [];

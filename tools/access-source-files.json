@@ -219,6 +219,8 @@
     "tools/prepare-wifiprov-sdk.mjs",
     "tools/prepare-wifiprov-sdk.test.mjs",
     "docs/patches/capacitor-wifiprov-8cc0af3-e7154fa.patch",
+    "docs/patches/capacitor-wifiprov-e7154fa-03ae281.patch",
+    "docs/patches/capacitor-wifiprov-03ae281-0f08aeb.patch",
     "tools/access-ci.mjs",
     "tools/access-ci.test.mjs",
     "tools/access-source-selection.mjs",

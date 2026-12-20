@@ -30,9 +30,10 @@ export function inputs(env) {
 // checkout. Only the reviewed Gradle source and matching patch use a source SDK.
 export function provisioningSdk(build, readPatch) {
   const source = build.replace(/\r\n/g, '\n');
-  const legacy = source.includes("implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'");
-  if (legacy && !source.includes(':wifiprov-esp-provisioning')) return 'maven';
   const digest = createHash('sha256').update(source).digest('hex');
+  // An old dependency can still be present in a comment or another block.
+  // Match the reviewed 8cc0af3 module just as strictly as the source variant.
+  if (digest === 'e9e54f799979174f5178559a619fc2af6d4eec784c5b576160e6700dcf14189d') return 'maven';
   if (digest !== 'bdfa25938e4b2a2bf857fcfaa224a800ac10699245c896db942735703686226f') {
     throw Error('Unreviewed WiFiProv SDK dependency');
   }

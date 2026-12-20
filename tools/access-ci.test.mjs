@@ -81,10 +81,21 @@ test('an unknown SDK or a mixed Maven and source build cannot start preparation'
   const legacy = "implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'";
   const source = "rootProject.findProject(':wifiprov-esp-provisioning')";
   const unexpected = () => assert.fail('Should not read a patch');
-  assert.equal(provisioningSdk(legacy, unexpected), 'maven');
-  for (const build of [source, legacy + '\n' + source, legacy.replace('2.4.4', '2.4.5'), '']) {
+  for (const build of [legacy, '// ' + legacy, source, legacy + '\n' + source, legacy.replace('2.4.4', '2.4.5'), '']) {
     assert.throws(() => provisioningSdk(build, unexpected), /Unreviewed WiFiProv/);
   }
+});
+
+test('match the checked-out WiFiProv build and its Windows line endings when the plugin is present', t => {
+  const sibling = new URL('../../capacitor-wifiprov/', import.meta.url);
+  const file = new URL('android/build.gradle', sibling);
+  if (!fs.existsSync(file)) return t.skip('standalone App checkout without plugin');
+  const gradle = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  const expected = gradle.includes(':wifiprov-esp-provisioning') ? 'source' : 'maven';
+  const readPatch = () => fs.readFileSync(new URL('patches/esp-provisioning-owner-lifecycle.patch', sibling), 'utf8');
+  for (const text of [gradle, gradle.replace(/\n/g, '\r\n')]) assert.equal(provisioningSdk(text, readPatch), expected);
+  assert.throws(() => provisioningSdk(gradle + '// different build', readPatch), /Unreviewed WiFiProv/);
+  if (expected === 'source') assert.throws(() => provisioningSdk(gradle, () => 'wrong patch'), /补丁/);
 });
 
 test('workspace refuses commit/repository/dirty drift before lock checks or any installer', () => {
