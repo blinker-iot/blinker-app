@@ -19,6 +19,7 @@ export type DeviceV2AccountState = 'idle' | 'connecting' | 'ready' | 'retrying' 
 export type DeviceV2CredentialProvider = (signal?: AbortSignal) => Promise<AccountConnectionResponse>;
 export type DeviceV2ChannelFactory = (
   response: AccountConnectionResponse,
+  signal: AbortSignal,
 ) => Promise<DeviceV2Channel>;
 
 export interface DeviceV2AccountClientOptions {
@@ -254,7 +255,7 @@ export class DeviceV2AccountClient {
     this.validateCredential(response);
     await this.closeSession();
     if (this.suspended || !this.desired || generation !== this.generation) return;
-    const channel = await this.channels(response);
+    const channel = await this.channels(response, signal);
     if (this.suspended || !this.desired || generation !== this.generation) {
       await channel.close?.();
       return;
@@ -291,14 +292,16 @@ export class DeviceV2AccountClient {
     const delay = Math.max(1, Math.floor(response.mqtt.expiresIn * 0.8)) * 1000;
     const refreshAt = Date.now() + delay;
     const schedule = (remaining: number): void => {
+      const slice = Math.min(remaining, 0x7fffffff);
       const timer = setTimeout(() => {
         if (this.refreshTimer !== timer) return;
         this.refreshTimer = undefined;
         if (this.suspended || !this.desired || generation !== this.generation || this.session !== session) return;
-        const left = refreshAt - Date.now();
+        // Count at least the elapsed timer slice even if the device clock moved back.
+        const left = Math.min(remaining - slice, refreshAt - Date.now());
         if (left > 0) schedule(left);
         else void this.connect(true).catch(() => undefined);
-      }, Math.min(remaining, 0x7fffffff));
+      }, slice);
       this.refreshTimer = timer;
     };
     schedule(delay);

@@ -8,7 +8,7 @@ import { DeviceV2TransportConfigError } from './transport-config.error';
 
 export type DeviceV2MqttConnect = (url: string, options: IClientOptions) => MqttClient;
 
-const CONNECT_TIMEOUT_MS = 10_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 
 function validTopic(value: string): boolean {
   return typeof value === 'string'
@@ -35,41 +35,56 @@ function requiresSecureWebSocket(): boolean {
   return true;
 }
 
-function waitForConnect(client: MqttClient, timeoutMs: number): Promise<void> {
+function waitForSubscription(
+  client: MqttClient,
+  connection: MqttConnection,
+  signal?: AbortSignal,
+): Promise<MqttDeviceV2Channel> {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let phase = 'CONNACK';
     const cleanup = (): void => {
       clearTimeout(timer);
       client.off('connect', onConnect);
-      client.off('error', onError);
+      client.off('error', fail);
       client.off('close', onClose);
+      signal?.removeEventListener('abort', onAbort);
     };
-    const onConnect = (): void => {
+    const fail = (error: unknown): void => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      resolve();
-    };
-    const onError = (error: Error): void => {
-      cleanup();
+      // A graceful end can itself wait forever for the outstanding SUBACK.
+      try { client.end(true, {}, () => undefined); } catch { /* Preserve the startup error. */ }
       reject(error);
     };
-    const onClose = (): void => {
-      cleanup();
-      reject(new Error('MQTT connection closed before CONNACK'));
+    const onAbort = (): void => fail(signal?.reason ?? new Error('MQTT connection aborted'));
+    const onClose = (): void => fail(new Error(`MQTT connection closed before ${phase}`));
+    const onConnect = (): void => {
+      if (settled) return;
+      clearTimeout(timer);
+      phase = 'SUBACK';
+      timer = setTimeout(() => fail(new Error('MQTT subscription timed out')), HANDSHAKE_TIMEOUT_MS);
+      try {
+        client.subscribe(connection.subscribeTopic, { qos: 0 }, error => {
+          if (settled) return;
+          if (error) return fail(error);
+          const channel = new MqttDeviceV2Channel(client, connection.publishTopic, connection.subscribeTopic);
+          settled = true;
+          cleanup();
+          resolve(channel);
+        });
+      } catch (error) {
+        fail(error);
+      }
     };
-    const timer = setTimeout(() => {
-      cleanup();
-      reject(new Error('MQTT connection timed out'));
-    }, timeoutMs);
+    let timer = setTimeout(() => fail(new Error('MQTT connection timed out')), HANDSHAKE_TIMEOUT_MS);
     client.once('connect', onConnect);
-    client.once('error', onError);
+    client.once('error', fail);
     client.once('close', onClose);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (signal?.aborted) onAbort();
   });
-}
-
-function subscribe(client: MqttClient, topic: string): Promise<void> {
-  return new Promise((resolve, reject) => client.subscribe(topic, { qos: 0 }, error => {
-    if (error) reject(error);
-    else resolve();
-  }));
 }
 
 function end(client: MqttClient): Promise<void> {
@@ -151,6 +166,7 @@ export class MqttDeviceV2Channel implements DeviceV2Channel {
 export async function openMqttDeviceV2Channel(
   connection: MqttConnection,
   connect: DeviceV2MqttConnect = mqtt.connect.bind(mqtt),
+  signal?: AbortSignal,
 ): Promise<MqttDeviceV2Channel> {
   if (!connection || (connection.protocol !== 'ws' && connection.protocol !== 'wss')
     || typeof connection.url !== 'string' || !connection.url.trim()
@@ -183,6 +199,7 @@ export async function openMqttDeviceV2Channel(
       'Device V2 MQTT WebSocket URL must use wss in this context',
     );
   }
+  if (signal?.aborted) throw signal.reason ?? new Error('MQTT connection aborted');
   const client = connect(connection.url, {
     clientId: connection.clientId,
     username: connection.username,
@@ -193,16 +210,5 @@ export async function openMqttDeviceV2Channel(
     reconnectPeriod: 0,
     resubscribe: false,
   });
-  try {
-    await waitForConnect(client, CONNECT_TIMEOUT_MS);
-    await subscribe(client, connection.subscribeTopic);
-    return new MqttDeviceV2Channel(
-      client,
-      connection.publishTopic,
-      connection.subscribeTopic,
-    );
-  } catch (error) {
-    await end(client);
-    throw error;
-  }
+  return waitForSubscription(client, connection, signal);
 }
