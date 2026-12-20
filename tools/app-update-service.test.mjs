@@ -154,6 +154,91 @@ register('a native foreground check uses one native queue and never treats enque
   h.service.ngOnDestroy();
  }
 });
+for (const arrival of ['register', 'snapshot', 'alone', 'after']) {
+ register('automatic check can fail for the running version without any download: '+arrival,async()=>{
+  const h=harness({nativeAuto:true}), add=h.native.addListener, list=h.native.list;
+  Object.assign(h.active,{id:'verified',version:'3.0.154',checksum:'verified-content'});
+  const fail=()=>{
+   if(arrival!=='alone') h.events.get('updateCheckResult')?.({kind:'failed',bundle:h.active,version:h.active.version});
+   h.events.get('downloadFailed')({version:h.active.version});
+  };
+  h.native.addListener=async(name,cb)=>{
+   const handle=await add(name,cb);
+   if(arrival==='register'&&name==='downloadFailed') fail();
+   return handle;
+  };
+  let first=true;
+  h.native.list=async()=>{
+   if(first&&['snapshot','alone'].includes(arrival))fail();
+   first=false;return {bundles:[...(await list()).bundles,{...h.candidate,version:'3.0.75'}]};
+  };
+  await h.service.init();
+  if(arrival==='after') h.events.get('downloadFailed')({version:h.active.version});
+  for(let step=0;step<2;step++){
+   assert.equal(h.service.state.currentVersion,h.active.version);
+   assert.equal(h.service.state.error,'check');
+   assert.equal(h.service.state.phase,'error');
+   assert.equal(h.service.state.nativeWorking,false);
+   await h.service.refreshStatus();
+  }
+  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ });
+}
+for(const kind of ['up_to_date','failed','stale','other-download','same-version-worker','activation','selected']) {
+ register('first native snapshot reconciles check events without hiding actual work: '+kind,async()=>{
+  const h=harness({nativeAuto:true});
+  const add=h.native.addListener;
+  let delivered=false;
+  h.native.addListener=async(name,cb)=>{
+   const handle=await add(name,cb);
+   if (name==='updateCheckResult' && (kind==='failed'||kind==='up_to_date')) {
+    delivered=true;cb({kind,bundle:h.active});
+   }
+   return handle;
+  };
+  h.native.list=async()=>{
+   if(!delivered){
+    delivered=true;
+    h.events.get('updateCheckResult')({kind:'failed',bundle:kind==='stale'?{...h.active,id:'elsewhere'}:h.active});
+    if(kind==='other-download') h.events.get('downloadFailed')({version:h.candidate.version});
+    if(kind==='same-version-worker'){
+     h.events.get('download')({percent:13});
+     h.events.get('downloadFailed')({version:h.active.version});
+    }
+    if(kind==='activation') h.events.get('updateFailed')({bundle:h.active});
+    if(kind==='selected') h.events.get('downloadFailed')({version:h.active.version});
+   }
+   return {bundles:[h.active,h.candidate]};
+  };
+  if(kind==='selected') h.native.getNextBundle=async()=>h.candidate;
+  await h.service.init();await turn();
+  const expected={up_to_date:'current',failed:'check',stale:'idle','other-download':'download','same-version-worker':'download',activation:'apply',selected:'ready'};
+  assert.equal(h.service.state.error??h.service.state.phase,expected[kind]);
+  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ });
+}
+for (const beforeSnapshot of [true,false]) {
+ register('only a correlated companion belongs to a failed check, before snapshot: '+beforeSnapshot,async()=>{
+  const h=harness({nativeAuto:true});
+  const pair=()=>{
+   h.events.get('updateCheckResult')({kind:'failed',bundle:h.active,version:'1.6'});
+   h.events.get('downloadFailed')({version:'1.6'});
+  };
+  if(beforeSnapshot)h.native.list=async()=>{pair();return {bundles:[h.active]};};
+  await h.service.init();
+  if(!beforeSnapshot)pair();
+  assert.equal(h.service.state.error,'check');
+  h.events.get('downloadFailed')({version:h.candidate.version});
+  assert.equal(h.service.state.error,'download');
+  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ });
+}
+register('an explicit worker error is never a check error even for the installed version',async()=>{
+ const h=harness({nativeAuto:true});await h.service.init();
+ h.events.get('updateCheckResult')({kind:'failed',bundle:h.active});
+ h.events.get('downloadFailed')({version:h.active.version,error:'storage'});
+ assert.equal(h.service.state.error,'download');h.service.ngOnDestroy();
+});
 register('native offline failure can be retried without manual downloading and ready requires actual next',async t=>{
  t.mock.timers.enable({apis:['setTimeout']});
  const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;

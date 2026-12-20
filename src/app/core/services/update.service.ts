@@ -46,6 +46,12 @@ export class UpdateService implements OnDestroy {
   private automaticGeneration = 0;
   private queryComplete = false;
   private currentId = '';
+  private currentAccepted = false;
+  // Android can report a failed version check before the initial current/list read.
+  // Keep only its public identity and outcome, never a bridge payload or URL.
+  private startupCheck?: { id: string; version: string; current: boolean; companion?: string };
+  private checkCompanion?: string;
+  private startupFailureVersion?: string;
   private readonly listeners: PluginListenerHandle[] = [];
 
   constructor(@Inject(APP_UPDATER) private readonly native: AppUpdaterPort,
@@ -95,21 +101,24 @@ export class UpdateService implements OnDestroy {
         await add(this.host.onActive(active => {
           if (!listening || this.destroyed) return;
           this.active = active;
-          if (!active) { this.foregroundVisit++; this.cancelCheck(); }
+          if (!active) { this.foregroundVisit++; this.clearStartupResult(); this.checkCompanion = undefined; this.cancelCheck(); }
           else if (this.initialized) {
             if (this.nativeAutomatic || this.lateDownload) this.requestNativeRefresh();
             else this.maybeAutomatic();
           }
         }));
         const events = ['download', 'downloadComplete', 'downloadFailed', 'updateFailed'];
-        if (this.nativeAutomatic) events.push('updateCheckResult', 'updateAvailable', 'setNext');
+        if (this.nativeAutomatic) {
+          events.unshift('updateCheckResult');
+          events.push('updateAvailable', 'setNext');
+        }
         for (const name of events) {
           if (this.destroyed) break;
           await add(this.native.addListener(name, event => { if (listening) this.nativeEvent(name, event); }));
         }
         if (this.destroyed) this.removeListeners(added);
         else this.listeners.push(...added);
-      } catch (error) { listening = false; this.removeListeners(added); throw error; }
+      } catch (error) { listening = false; this.clearStartupResult(); this.removeListeners(added); throw error; }
     }
     if (this.destroyed) return;
     // A setNext arriving mid-read queues one refresh behind init(), even
@@ -187,6 +196,7 @@ export class UpdateService implements OnDestroy {
   }
   checkForUpdate(): Promise<boolean> { return this.checkUpdate().then(() => this.hasNewVersion); }
   private async requestNativeCheck(): Promise<void> {
+    this.checkCompanion = undefined;
     // Queue through the native single-flight worker. An enqueue receipt is not a version result.
     if (!this.native.triggerUpdateCheck) throw new Error('NO_NATIVE_QUEUE');
     this.patch({ phase: 'checking', availableVersion: '', progress: null, error: null });
@@ -399,7 +409,10 @@ export class UpdateService implements OnDestroy {
         throw new Error('NEXT_UNRESOLVED');
       this.selected = failedSelection ? undefined : pending;
     } else if (this.selected && (auto.enabled || changed || !bundles.some(bundle => this.sameCandidate(this.selected, bundle)))) this.selected = undefined;
+    const initial = !this.currentId;
+    if (changed || this.selected) this.checkCompanion = undefined;
     this.currentId = active.id;
+    this.currentAccepted = active.status === 'success';
     if (changed) { this.latest = undefined; this.queryComplete = false; }
     this.nativeWorking = bundles.some(bundle => bundle.status === 'downloading' || bundle.status === 'deleting');
     if (receipt && this.lateDownload === receipt && !this.nativeWorking) {
@@ -429,8 +442,31 @@ export class UpdateService implements OnDestroy {
       ...(phase !== 'error' ? { error: null } : failedSelection ? { error: 'apply' as const } : {}),
       ...(this.selected ? { availableVersion: this.selected.version }
         : previousSelectedId || changed || failedSelection ? { availableVersion: '', cached: false, progress: null } : {}) });
+    if (initial && auto.enabled && this.active && !this.selected && !this.nativeWorking && !failedSelection
+      && !this.destroyed && this.state.error !== 'apply') {
+      const check = this.startupCheck;
+      const matches = check && check.id === active.id && check.version === active.version;
+      if (this.startupFailureVersion) {
+        const paired = matches && check.companion === this.startupFailureVersion;
+        this.patch({ phase: 'error', error: paired || this.sameRunningVersion(this.startupFailureVersion) ? 'check' : 'download' });
+      } else if (matches && this.state.phase === 'idle') {
+        this.checkCompanion = check.companion;
+        this.patch(check.current ? { phase: 'current', error: null } : { phase: 'error', error: 'check' });
+      }
+    }
+    this.clearStartupResult();
     return bundles;
   }
+
+  private clearStartupResult(): void {
+    this.startupCheck = undefined;
+    this.startupFailureVersion = undefined;
+  }
+
+  private sameRunningVersion(version: string): boolean {
+    return this.currentAccepted && !!version && version === this.currentVersion && !this.nativeWorking && !this.selected;
+  }
+
   private nativeEvent(name: string, event: any): void {
     if (this.destroyed || !this.state.supported) return;
     if (name === 'setNext') {
@@ -440,13 +476,24 @@ export class UpdateService implements OnDestroy {
       return;
     }
     if (name === 'updateCheckResult') {
-      if (!this.nativeAutomatic || !this.active || this.nativeWorking || this.selected
-        || event?.bundle?.id !== this.currentId || event.bundle.version !== this.currentVersion) return;
+      if (!this.nativeAutomatic || !this.active || this.nativeWorking || this.selected) return;
+      const companion = event?.kind === 'failed' && typeof event.version === 'string' ? event.version : undefined;
+      if (!this.currentId) {
+        const bundle = event?.bundle;
+        if (typeof bundle?.id === 'string' && typeof bundle.version === 'string') {
+          this.startupCheck = { id: bundle.id, version: bundle.version, current: event.kind === 'up_to_date', companion };
+        }
+        return;
+      }
+      if (event?.bundle?.id !== this.currentId || event.bundle.version !== this.currentVersion) return;
+      this.checkCompanion = companion;
       this.patch(event.kind === 'up_to_date'
         ? { phase: 'current', error: null } : { phase: 'error', error: 'check' });
       return;
     }
     if (name === 'download') {
+      this.clearStartupResult();
+      this.checkCompanion = undefined;
       this.downloadRevision++;
       this.nativeWorking = true;
       this.patch({ nativeWorking: true, ...(this.nativeAutomatic ? { phase: 'downloading', error: null } as const : {}) });
@@ -463,7 +510,24 @@ export class UpdateService implements OnDestroy {
         }, 500);
       }
       if (name === 'downloadFailed' || name === 'updateFailed') {
-        if (this.nativeAutomatic && name === 'downloadFailed' && this.state.error === 'check') return;
+        const companion = this.checkCompanion;
+        this.checkCompanion = undefined;
+        if (this.nativeAutomatic && name === 'downloadFailed' && !this.nativeWorking) {
+          // A failed getLatest also fires downloadFailed with the running version,
+          // even if no download began. Never report it as an installation failure.
+          if (this.selected || this.state.error === 'apply') return;
+          if (typeof event?.version === 'string' && event.version && !event.error) {
+            if (!this.currentId) {
+              this.startupFailureVersion = event.version;
+              return;
+            }
+            if ((this.state.error === 'check' && companion === event.version) || this.sameRunningVersion(event.version)) {
+              this.patch({ phase: 'error', error: 'check' });
+              return;
+            }
+          }
+        }
+        this.clearStartupResult();
         this.patch({ phase: 'error', error: name === 'updateFailed' ? 'apply' : 'download' });
         if (this.nativeAutomatic && this.nativeWorking) this.requestNativeRefresh();
       }
