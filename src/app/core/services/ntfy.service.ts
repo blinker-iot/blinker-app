@@ -131,6 +131,8 @@ export class NtfyService {
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean } | null = null;
   private readonly tapReads = new Set<{ revision: number }>();
+  private tapReadSequence = 0;
+  private lastDeliveredTap = 0;
   private storedInstallation: StoredInstallation | null = null;
   private pendingCleanup: PendingCleanup[] = [];
   private storageMutation: Promise<void> = Promise.resolve();
@@ -1369,7 +1371,7 @@ export class NtfyService {
     if (!this.visibility.active.value || !accountId || !installationId || record?.ownerAccountId !== accountId || !record.scope
       || !this.matchesScope(record) || !this.isCurrentSession(accountId, epoch)
       || this.verifiedStream?.epoch !== epoch || this.verifiedStream.credentials !== record.ntfy) return;
-    const tap = { revision: this.statusRevision };
+    const tap = { revision: this.statusRevision, sequence: ++this.tapReadSequence };
     this.tapReads.add(tap);
     try {
       const stream = this.verifiedStream;
@@ -1378,7 +1380,11 @@ export class NtfyService {
       if (stream !== this.verifiedStream || !this.visibility.active.value || !this.isCurrentSession(accountId, epoch)
         || installationId !== this.storedInstallation?.serverInstallationId || !message) return;
       const messageId = this.currentMessageId(message);
-      if (messageId) this.notificationActionSubject.next(messageId);
+      // A cold-start read can finish after a newer tap has already opened its
+      // detail. Empty or unrelated replies must not suppress a valid pending tap.
+      if (!messageId || tap.sequence <= this.lastDeliveredTap) return;
+      this.lastDeliveredTap = tap.sequence;
+      this.notificationActionSubject.next(messageId);
     } catch {
       // Old native builds or evicted/retired notifications still open the app.
       // Authenticated inbox remains available; never route from arbitrary raw/click.

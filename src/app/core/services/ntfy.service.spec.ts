@@ -2101,6 +2101,79 @@ describe('NtfyService backend installation', () => {
     expect(offers).toEqual([]);
   });
 
+  it.each(['account-a', 'account-b', null])('opens a cold Android notification only after its account is restored (%s)', async owner => {
+    const { router } = attachTapRouter();
+    dataService.authRestoreCompleted.next(false);
+    dataService.auth = null;
+    vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+      message: message('cold', { sequence_id: 'destination' }),
+    });
+    await startWithStoredInstallation();
+    actionListener?.();
+    await settle();
+    expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+    expect(router.navigate).not.toHaveBeenCalled();
+
+    dataService.sessionEpoch++;
+    dataService.auth = owner ? { accessToken: 'restored', uuid: owner } : null;
+    dataService.authDataChanged.next();
+    dataService.authRestoreCompleted.next(true);
+    await settle();
+    if (owner === 'account-a') {
+      expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce();
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: 'destination' }, replaceUrl: true,
+      });
+    } else {
+      expect(Ntfy.consumeNotificationAction).not.toHaveBeenCalled();
+      expect(router.navigate).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each(['cold', 'warm'])('does not let a late %s tap replace a newer Android destination or its retry', async origin => {
+    const { router, tap, offers, retry } = attachTapRouter();
+    if (origin === 'warm') await startWithStoredInstallation();
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.consumeNotificationAction).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const startup = origin === 'cold' ? startWithStoredInstallation() : undefined;
+    if (startup) await vi.waitFor(() => expect(Ntfy.consumeNotificationAction).toHaveBeenCalledOnce());
+    else actionListener?.();
+
+    router.navigate.mockResolvedValueOnce(false);
+    await tap('newer');
+    expect(offers).toHaveLength(1);
+    finish({ message: message('old', { sequence_id: 'earlier' }) });
+    await startup;
+    await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(1);
+    retry();
+    await settle();
+    expect(router.navigate.mock.calls).toEqual([
+      [['/message'], { queryParams: { messageId: 'newer' }, replaceUrl: true }],
+      [['/message'], { queryParams: { messageId: 'newer' }, replaceUrl: true }],
+    ]);
+  });
+
+  it.each(['empty', 'wrong topic'])('keeps the pending Android tap when a faster read returns %s', async result => {
+    const { router } = attachTapRouter();
+    await startWithStoredInstallation();
+    let finish!: (value: { message: NtfyMessage }) => void;
+    vi.mocked(Ntfy.consumeNotificationAction)
+      .mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockResolvedValueOnce(result === 'empty' ? {} : {
+        message: { ...message('other', { sequence_id: 'unrelated' }), topic: 'another-installation' },
+      });
+    actionListener?.();
+    actionListener?.();
+    await settle();
+    expect(router.navigate).not.toHaveBeenCalled();
+    finish({ message: message('valid', { sequence_id: 'original' }) });
+    await settle();
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: 'original' }, replaceUrl: true,
+    });
+  });
+
   it('consumes a cold-start tap then routes warm taps independently of received-message deduplication', async () => {
     const tapped = message('transport-1', { sequence_id: 'message-1', click: 'https://untrusted.invalid' });
     vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: tapped });
