@@ -81,6 +81,74 @@ describe('panel editor offline and permission boundaries', () => {
     expect(page.message).toContain('已保存');
   });
 
+  it.each(['cancel', 'error'])('retries only navigation after a confirmed save and return %s', async outcome => {
+    const { page, nav, consoles } = setup(online);
+    await page.load();
+    page.updateWidget({ ...page.document!.widgets[0], title: '灯光' });
+    if (outcome === 'error') nav.navigateBack.mockRejectedValueOnce(new Error('route unavailable'));
+    else nav.navigateBack.mockResolvedValueOnce(false);
+    expect(await page.save()).toBe(true);
+    expect(page.message).toContain('已保存');
+
+    let finish!: () => void;
+    nav.navigateBack.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = () => resolve(true); }));
+    const retry = page.save();
+    await vi.waitFor(() => expect(nav.navigateBack).toHaveBeenCalledTimes(2));
+    expect(await page.canDeactivate(`/device/${id}`)).toBe(true);
+    expect(await page.canDeactivate('/home')).toBe(false);
+    expect(await page.save()).toBe(false);
+    finish();
+    expect(await retry).toBe(true);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    expect(page.saving).toBe(false);
+  });
+
+  it('returns to the device without rewriting a property already saved through the child page', async () => {
+    const { page, nav, contexts, consoles } = setup(online);
+    await page.load();
+    const widget = page.document!.widgets[0];
+    await page.openWidget(widget.widgetId);
+    const context = contexts.get(id, widget.widgetId)!;
+    expect(await context.save({ ...widget, title: '照明' })).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save(false)).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save()).toBe(true);
+    expect(nav.navigateBack).toHaveBeenCalledExactlyOnceWith(`/device/${id}`);
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the initial save, a real change and a fresh load, and allows retry after rejection', async () => {
+    const { page, consoles, nav } = setup(online);
+    await page.load();
+    expect(await page.save(false)).toBe(true);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    page.updateWidget({ ...page.document!.widgets[0], title: '新标题' });
+    consoles.save.mockRejectedValueOnce({ httpStatus: 400 });
+    expect(await page.save()).toBe(false);
+    expect(page.dirty).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save(false)).toBe(true);
+    expect(consoles.save).toHaveBeenCalledTimes(3);
+    await page.load();
+    expect(await page.save()).toBe(true);
+    expect(consoles.save).toHaveBeenCalledTimes(4);
+    expect(nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
+  it.each(['device', 'account', 'epoch', 'permission'])('rejects an unchanged return after a %s change', async change => {
+    const { page, consoles, nav, data, device } = setup(online);
+    await page.load();
+    expect(await page.save(false)).toBe(true);
+    if (change === 'device') data.device.dict[id] = { ...device };
+    if (change === 'account') data.auth.uuid = 'other';
+    if (change === 'epoch') data.sessionEpoch++;
+    if (change === 'permission') device.config.canEditConsole = false;
+    expect(await page.save()).toBe(false);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
   it('allows only the confirmed return while the router is still leaving the saved page', async () => {
     const { page, nav, consoles } = setup(online);
     await page.load();

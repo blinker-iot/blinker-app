@@ -132,6 +132,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private consoleConflict = false;
   private unconfirmedSave = '';
   private confirmedReturnUrl?: string;
+  private confirmedSaveScope?: string;
   private connection?: DeviceUiConnection;
   private connectionSubscription?: Subscription;
   private connectionReady = false;
@@ -387,6 +388,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.consoleConflict = false;
     this.unconfirmedSave = '';
     this.confirmedReturnUrl = undefined;
+    this.confirmedSaveScope = undefined;
     this.editContext = undefined;
     this.loadedFingerprint = '';
     this.message = this.error = this.savedState = this.fieldKey = this.newKey = this.choices = '';
@@ -804,6 +806,20 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.refreshCards();
   }
 
+  private standaloneSaveScope(device: BlinkerDevice): string {
+    const account = this.editAccountSource();
+    return JSON.stringify([API.BASE_URL, account.sessionEpoch, account.auth?.uuid || account.user?.id,
+      device.id, device.deviceName, device.config.mode, !!device.config.isPreview, !!device.config.isShared, cloudConsole(device)]);
+  }
+
+  private async returnAfterSave(retired: () => boolean): Promise<void> {
+    this.confirmedReturnUrl = `/device/${encodeURIComponent(this.id)}`;
+    let returned = false;
+    try { returned = await this.nav.navigateBack(this.confirmedReturnUrl); }
+    catch { /* Keep the editor open with the saved document. */ }
+    if (!retired() && !returned) this.message = '组件面板已保存，请点击左上角返回。';
+  }
+
   async save(returnToDevice = true): Promise<boolean> {
     if (!this.document || !this.device || this.saving || !canEditConsole(this.device)) return false;
     const version = this.loadVersion;
@@ -834,6 +850,22 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     let consoleRevision: number | undefined;
 
     try {
+      const scope = this.embedded ? undefined : this.standaloneSaveScope(this.device);
+      // An initial default layout also starts clean. Only a confirmed write
+      // from this load can turn a later save into a navigation-only retry.
+      if (this.confirmedSaveScope !== undefined) {
+        if (this.confirmedSaveScope !== scope || this.device.config.canEditConsole === false
+          || (cloudConsole(this.device) && installedConsoleRevision(this.device) !== this.consoleRevision)) {
+          this.error = '账号、权限或设备布局已改变，请重新读取后确认。';
+          return false;
+        }
+        if (this.serialize() === this.savedState) {
+          if (returnToDevice) await this.returnAfterSave(retired);
+          return true;
+        }
+        // A new write may persist its layout even if the subsequent mode switch fails.
+        this.confirmedSaveScope = undefined;
+      }
       const component = this.isV2 ? 'DeviceV2' : 'Layouter2Component';
       const config = { component, panelMode: 'normal' as const };
 
@@ -915,6 +947,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
       this.dirty = false;
       this.savedState = this.serialize();
+      this.confirmedSaveScope = scope;
 
       // Presentation failures must not roll back a confirmed property change or invite a second write.
       try { await this.notice.showToast(matchedReadback ? '已核对，云端布局与当前草稿一致' : '组件面板已保存'); }
@@ -925,11 +958,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         this.saving = false;
         this.saved.emit({ record: this.record, legacyRecord: this.legacyRecord, consoleRevision });
       } else if (returnToDevice) {
-        this.confirmedReturnUrl = `/device/${encodeURIComponent(this.id)}`;
-        let returned = false;
-        try { returned = await this.nav.navigateBack(this.confirmedReturnUrl); }
-        catch { /* Keep the editor open with the saved document. */ }
-        if (!retired() && !returned) this.message = '组件面板已保存，请点击左上角返回。';
+        await this.returnAfterSave(retired);
       }
 
       return true;
