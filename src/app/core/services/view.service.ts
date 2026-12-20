@@ -228,7 +228,15 @@ export class ViewService {
       // Only the iOS provider reserves a tap until routing succeeds.
       if ('trackNotificationNavigation' in this.ntfyService
         && typeof this.ntfyService.trackNotificationNavigation === 'function') {
-        this.ntfyService.trackNotificationNavigation(messageId, opened);
+        this.ntfyService.trackNotificationNavigation(messageId, opened, () => {
+          // Only re-open after leaving this exact detail. A different query
+          // parameter or a fragment on the same message need not re-navigate.
+          const url = this.router.url;
+          if (!url) return true;
+          if (!/^\/message\/?(?:[?#]|$)/.test(url)) return false;
+          const query = url.split('#', 1)[0].split('?')[1] ?? '';
+          return new URLSearchParams(query).get('messageId') === messageId;
+        });
       }
     });
 

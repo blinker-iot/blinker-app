@@ -112,9 +112,23 @@ describe('iOS-only message delivery', () => {
 
   // Real ViewService subscribes to real iOS receive/flush. Only native,
   // storage, HTTP, zone and router are ports; no synthetic tap Subject.
-  function attachTapView(navigate: ReturnType<typeof vi.fn>): ViewService {
+  function attachTapView(navigate: (...args: unknown[]) => unknown, route?: { url: string }): ViewService {
+    // A successful synthetic navigation must also expose the destination
+    // to later taps, just as the application router does.
+    const current = route ?? { url: '/' };
+    const router = {
+      get url() { return current.url; },
+      navigate: async (...args: unknown[]) => {
+        const opened = await navigate(...args);
+        if (opened && !route) {
+          const { queryParams } = args[1] as { queryParams: { messageId: string } };
+          current.url = '/message?messageId=' + encodeURIComponent(queryParams.messageId);
+        }
+        return opened;
+      },
+    };
     const args = [ {}, {}, { is: () => false }, {}, {},
-      { url: '/', navigate }, {}, { run: (work: () => unknown) => work() },
+      router, {}, { run: (work: () => unknown) => work() },
       {}, {}, {}, {}, h.service,
     ] as unknown as ConstructorParameters<typeof ViewService>;
     const view = new ViewService(...args);
@@ -145,6 +159,73 @@ describe('iOS-only message delivery', () => {
       expect(navigate).toHaveBeenCalledTimes(2);
     },
   );
+
+  it.each(['/home/device', '/message', '/message?messageId=' + other])(
+    'accepts a new explicit tap once the previously opened detail has been left for %s', async destination => {
+      const route = { url: '/home/device' };
+      const navigate = vi.fn(async () => { route.url = '/message?messageId=' + message + '&from=notification'; return true; });
+      attachTapView(navigate, route);
+      await h.service.init(); await h.confirm();
+      notify(); tap(); tap();
+      await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      tap();
+      expect(navigate).toHaveBeenCalledTimes(1);
+      route.url = destination;
+      notify(); tap(); tap();
+      expect(navigate).toHaveBeenCalledTimes(2);
+      expect(h.actions).toHaveBeenCalledTimes(2);
+      expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
+      expect(h.post).toHaveBeenCalledOnce();
+    },
+  );
+
+  function inboxBurst(count: number): void {
+    for (let i = 0; i < count; i++) notify({
+      ...payload, sequence_id: '55555555-5555-4555-8555-' + String(i).padStart(12, '0'),
+    });
+  }
+
+  it('keeps a pending navigation reserved during a burst of passive deliveries', async () => {
+    let finish!: (opened: boolean) => void;
+    const navigate = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    attachTapView(navigate);
+    await h.service.init(); await h.confirm();
+    tap(); inboxBurst(128); tap();
+    finish(true);
+    expect(h.inbox).toHaveBeenCalledTimes(128);
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an explicit tap across queued passive deliveries before resuming', async () => {
+    const navigate = vi.fn(async () => true);
+    attachTapView(navigate);
+    await h.service.init(); await h.confirm();
+    h.active.next(false);
+    tap(); inboxBurst(33);
+    expect(navigate).not.toHaveBeenCalled();
+    h.active.next(true);
+    await h.service['tail'];
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(h.inbox).toHaveBeenCalledTimes(31);
+  });
+
+  it('keeps the in-flight tap reserved if a different route appears before navigation settles', async () => {
+    const route = { url: '/home/device' };
+    let finish!: (opened: boolean) => void;
+    const navigate = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    attachTapView(navigate, route);
+    await h.service.init(); await h.confirm();
+    tap();
+    route.url = '/home/profile';
+    tap();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    finish(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    tap();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    finish(true);
+  });
 
   it('retires an old iOS tap awaiting real ViewService navigation when the account changes', async () => {
     let finish!: (value: boolean) => void;

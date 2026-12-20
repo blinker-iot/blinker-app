@@ -31,7 +31,7 @@ interface Installation extends Owner {
   retired?: boolean;
   tokenInUse?: boolean;
 }
-interface Hint { installation: string; message: string; tap: boolean }
+interface Hint { installation: string; message: string; tap: boolean; stillOpen?: () => boolean }
 interface RecordEnvelope {
   status: number;
   data: { installation: { platform: string; state: string; id: string; installationId: string } };
@@ -465,7 +465,13 @@ export class NtfyService implements OnDestroy {
     const hint = { installation, message, tap };
     // The retained launch action can precede account restore. Keep only
     // bounded opaque IDs, never an alert, URL, credentials or native payload.
-    if (this.hints.length >= 32) this.hints.shift();
+    if (this.hints.length >= 32) {
+      // Passive refresh hints can be recovered from the inbox. They must
+      // not evict a user's explicit action while the app is resuming.
+      const passive = this.hints.findIndex(item => !item.tap);
+      if (passive < 0 && !tap) return;
+      this.hints.splice(Math.max(0, passive), 1);
+    }
     this.hints.push(hint);
     this.flush();
   }
@@ -478,15 +484,27 @@ export class NtfyService implements OnDestroy {
       if (!this.current(session) || !this.verified || !this.visibility.active.value) break;
       if (hint.installation !== this.installation?.serverId || this.installation.retired) continue;
       const key = (hint.tap ? 'tap.' : 'inbox.') + hint.installation + '.' + hint.message;
-      if (this.seen.has(key)) continue;
+      const prior = this.seen.get(key);
+      // A bridge replay while routing, or a second callback for the open
+      // detail, is a duplicate. An explicit tap after leaving it is not.
+      if (prior && (!prior.stillOpen || prior.stillOpen())) continue;
+      if (prior) this.seen.delete(key);
       this.seen.set(key, hint);
-      if (this.seen.size > 128) this.seen.delete(this.seen.keys().next().value!);
+      if (this.seen.size > 128) {
+        // Keep the bounded history, preferring to evict an inbox entry or
+        // a completed tap whose detail is no longer open.
+        let oldest = this.seen.keys().next().value!;
+        for (const [id, item] of this.seen) {
+          if (!item.tap || item.stillOpen?.() === false) { oldest = id; break; }
+        }
+        this.seen.delete(oldest);
+      }
       (hint.tap ? this.actions : this.incoming).next(hint.message);
     }
   }
 
   /** A cancelled navigation must not swallow the user's next explicit tap. */
-  trackNotificationNavigation(messageId: string, opened: Promise<boolean>): void {
+  trackNotificationNavigation(messageId: string, opened: Promise<boolean>, stillOpen?: () => boolean): void {
     const key = 'tap.' + this.installation?.serverId + '.' + messageId;
     const attempt = this.seen.get(key);
     if (!attempt) return;
@@ -495,7 +513,10 @@ export class NtfyService implements OnDestroy {
       // Never clear a newer attempt or route an old action into a new session.
       if (this.seen.get(key) === attempt) this.seen.delete(key);
     };
-    void opened.then(success => { if (!success) release(); }, release);
+    void opened.then(success => {
+      if (!success) release();
+      else if (this.seen.get(key) === attempt) attempt.stillOpen = stillOpen;
+    }, release);
   }
 
   private async stopLocal(record?: Installation): Promise<boolean> {

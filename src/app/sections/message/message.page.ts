@@ -405,6 +405,10 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async openMessage(message: MessageItem): Promise<void> {
     if (!this.currentItem(message)) return;
+    // A failed link can leave the list visible with a different message in
+    // the URL. Retire that link before starting a new detail. The query
+    // removal callback then cannot dismiss the newly selected item.
+    if (this.routeMessageId && this.routeMessageId !== message.id) this.closeDetail();
     await this.openMessageDetail(message.id, message);
   }
 

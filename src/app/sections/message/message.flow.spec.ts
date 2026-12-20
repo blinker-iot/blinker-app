@@ -406,6 +406,27 @@ describe('MessagePage with MessageService', () => {
     expect(f.service.nextCursor).toBe(pull ? 'p2' : null);
   });
 
+  it('retires an offline notification link when a different list item opens and accepts the next tap', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.routeTo('remote');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    expect(page.detailItem).toBeNull();
+    f.server.online = true;
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem?.id).toBe('first');
+    f.server.items.push(item('remote'));
+    f.routeTo('remote');
+    await tick();
+    expect(page.detailItem?.id).toBe('remote');
+    expect(f.router.navigate).toHaveBeenCalledExactlyOnceWith([], expect.objectContaining({
+      queryParams: { messageId: null }, replaceUrl: true,
+    }));
+    expect(f.calls.filter(call => call.url === api.READ('remote'))).toHaveLength(1);
+  });
+
   it.each(['network', 'missing', 'read'] as const)('keeps the latest failed link retry when an earlier detail settles late (%s)', async outcome => {
     const f = inbox(), old = new Subject<HttpEvent<unknown>>();
     const page = f.enter();
