@@ -292,9 +292,17 @@ describe('V2 task pages', () => {
     if (change === 'revision') expect(f.editor.error).toContain('重新载入');
   });
 
-  it.each(['create', 'present', 'shown'])('retires an editor delete dialog at %s and refuses a second tap', async phase => {
+  it.each(['create', 'present', 'shown'].flatMap(phase =>
+    ['editor', 'list', 'authority'].map(source => ({ phase, source }))))(
+    'retires a $source dialog at $phase and refuses a second tap', async ({ phase, source }) => {
     const f = setup();
-    await f.editor.ionViewWillEnter();
+    const status = new TaskStatusComponent(f.alerts as any);
+    status.timer = f.timer as any;
+    f.timer.canInitialize = source === 'authority';
+    const view = source === 'editor' ? f.editor : f.list;
+    const request = () => source === 'editor' ? f.editor.deleteTask()
+      : source === 'list' ? f.list.change(record, 'start') : status.initialize();
+    await view.ionViewWillEnter();
     let resume!: () => void, started!: () => void;
     const pending = new Promise<void>(resolve => { resume = resolve; });
     const ready = new Promise<void>(resolve => { started = resolve; });
@@ -307,11 +315,11 @@ describe('V2 task pages', () => {
       remove: vi.fn(), dismiss: vi.fn(async () => true),
     };
     f.alerts.create.mockImplementation(async () => { await waitAt('create'); return dialog; });
-    const first = f.editor.deleteTask();
+    const first = request();
     await ready;
-    const second = f.editor.deleteTask();
-    f.editor.ionViewWillLeave();
-    await f.editor.ionViewWillEnter();
+    const second = request();
+    view.ionViewWillLeave();
+    await view.ionViewWillEnter();
     const closedOnLeave = dialog.dismiss.mock.calls.length;
     resume();
     await Promise.all([first, second]);
@@ -326,6 +334,44 @@ describe('V2 task pages', () => {
     expect(f.timer.write).not.toHaveBeenCalled();
     expect(f.nav.navigateBack).not.toHaveBeenCalled();
     expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'device'])('dismisses the active task prompt on %s loss without waiting for navigation', async loss => {
+    const f = setup(), authDataChanged = new Subject<void>(), deviceDataLoader = new Subject<boolean>();
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged, deviceDataLoader,
+      device: { dict: { device_a: { config: { mode: 'bbp2', disabled: false } } } } };
+    const client = { carrierFor: () => 'cloud-v1', inspect: async () => ({ held: false }),
+      snapshot: async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+        table: { revision: 2, records: structuredClone([record]) } }), submit: vi.fn() };
+    const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+    const page = new DeviceTimerPage(timer, f.route as any, f.router as any, f.alerts as any);
+    let shown!: () => void, resolve!: (value: { role: string }) => void;
+    const ready = new Promise<void>(done => { shown = done; });
+    const pending = new Promise<{ role: string }>(done => { resolve = done; });
+    const dialog = { present: vi.fn(async () => undefined), onDidDismiss: vi.fn(async () => { shown(); return pending; }),
+      dismiss: vi.fn(async () => true) };
+    f.alerts.create.mockResolvedValueOnce(dialog);
+    try {
+      await timer.open('device_a');
+      expect(timer.canWrite).toBe(true);
+      const work = page.change(record, 'enable');
+      await ready;
+      if (loss === 'account') { data.sessionEpoch++; authDataChanged.next(); }
+      else { data.device.dict.device_a.config.disabled = true; deviceDataLoader.next(true); }
+      expect(dialog.dismiss).toHaveBeenCalledExactlyOnceWith(undefined, 'cancel');
+      resolve({ role: 'confirm' });
+      await work;
+      expect(client.submit).not.toHaveBeenCalled();
+    } finally { timer.ngOnDestroy(); }
+  });
+  it('allows a single new list confirmation after presentation fails, without an automatic write', async () => {
+    const f = setup();
+    f.alerts.create.mockRejectedValueOnce(new Error('presentation failed'));
+    await f.list.change(record, 'start');
+    expect(f.timer.write).not.toHaveBeenCalled();
+    await Promise.all([f.list.change(record, 'enable'), f.list.change(record, 'start')]);
+    expect(f.alerts.create).toHaveBeenCalledTimes(2);
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'enable', taskId: 7, enabled: false, expectedRevision: 2 });
   });
 
   it('releases the delete prompt after a presentation failure without dispatching the operation', async () => {

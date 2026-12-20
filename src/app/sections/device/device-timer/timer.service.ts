@@ -148,7 +148,10 @@ export class TimerService implements OnDestroy {
   get reconnectRequired(): boolean { return this.interrupted(); }
   // The editor compares this opaque identity only. A replacement grant may
   // reuse both the device ID and the task revision of the previous owner.
-  get editScope(): object | undefined { return this.direct?.scope; }
+  private cloudEditScope = {};
+  get editScope(): object | undefined {
+    return this.displayedCarrier() === 'cloud-v1' ? this.cloudEditScope : this.direct?.scope;
+  }
   private readonly connectionMs = signal<number | null>(null);
   private readonly activeTimings = new Map<ClientTimingTrace, () => void>();
   get timingJson(): string { return clientTimings.json('timer'); }
@@ -164,6 +167,7 @@ export class TimerService implements OnDestroy {
   private view: TaskView = 'table';
   private readFailed = false;
   get generation(): number { return this.viewGeneration; }
+  get viewSignal(): AbortSignal | undefined { return this.controller?.signal; }
   constructor(@Inject(TASK_CLIENT) private readonly client: DeviceTaskClient,
     private readonly data: DataService, private readonly manifests: DeviceV2ManifestCache,
     @Inject(AppVisibilityService) private readonly visibility: AppVisibilityService | null = null,
@@ -175,10 +179,17 @@ export class TimerService implements OnDestroy {
       }
       if (this.account && !this.sameAccount) this.accountChanged();
     });
+    this.subscription.add(data.deviceDataLoader?.subscribe(() => {
+      if (this.direct && !this.directAllowed()) this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
+      // Only a previously admitted cloud view owns data to retire. Inventory
+      // bootstrap and a display-name update must not invalidate a draft.
+      else if (this.displayedCarrier() === 'cloud-v1' && !this.entryAvailable) {
+        this.stopView();
+        this.readFailed = true;
+        this.fail(new Error('TASK_PAGE_UNAVAILABLE'));
+      }
+    }));
     if (bleRoute) {
-      this.subscription.add(data.deviceDataLoader.subscribe(() => {
-        if (this.direct && !this.directAllowed()) this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
-      }));
       this.subscription.add(manifests.changes$.subscribe(change => {
         if (this.direct && change.id === this.id && change.invalidated) this.retireDirect('TASK_BLE_ACCESS_UNAVAILABLE');
       }));
@@ -239,6 +250,7 @@ export class TimerService implements OnDestroy {
       this.account.accountId === this.data.auth?.uuid && this.account.sessionEpoch === this.data.sessionEpoch;
   }
   private accountChanged(): void {
+    this.cloudEditScope = {};
     this.close();
     this.error = taskErrorText(new Error('TASK_ACCOUNT_CHANGED'));
   }
@@ -876,6 +888,11 @@ export class TimerService implements OnDestroy {
     this.lastCode = taskErrorCode(error);
     const entry = taskEntryState(this.data.device?.dict?.[this.id], this.displayedCarrier() === 'ble-typed-v3');
     if (!entry.available) {
+      if (this.displayedCarrier() === 'cloud-v1') {
+        this.cloudEditScope = {};
+        const handoff = submissionHandoff.get(this.client);
+        if (handoff?.id === this.id && handoff.scope === JSON.stringify(this.account)) submissionHandoff.delete(this.client);
+      }
       this.displayedCarrier.set(null);
       this.journal = { held: false };
       this.notice = '';

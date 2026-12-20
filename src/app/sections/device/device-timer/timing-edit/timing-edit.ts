@@ -5,6 +5,7 @@ import { AlertController, IonBackButton, IonButtons, IonContent, IonHeader, IonT
 import { TaskDefinition, TaskRecord, TaskSchedule, taskDefinition } from '../../../../core/device-v2/tasks/contract';
 import { TaskTarget, taskErrorText, taskValue } from '../device-timer.models';
 import { TaskStatusComponent } from '../task-status.component';
+import { cancelTaskConfirmation, confirmTask } from '../task-confirmation';
 import { TimerService } from '../timer.service';
 import { timerBleRouteProvider } from '../timer-ble-route';
 import { NoticeService } from '../../../../core/services/notice.service';
@@ -49,7 +50,6 @@ export class TimingEditPage implements OnDestroy {
   key = ''; value: string | boolean = ''; enabled = true; revision = 0; error = '';
   readonly days = ['一', '二', '三', '四', '五', '六', '日'];
   private generation = 0;
-  private deleteConfirmation?: { shown?: HTMLIonAlertElement };
   private record?: TaskRecord;
   private loadedOnce?: { local: string; utcMillis: number };
   private loaded = false;
@@ -68,7 +68,7 @@ export class TimingEditPage implements OnDestroy {
   }
   async ionViewWillEnter(): Promise<void> {
     const generation = ++this.generation;
-    this.cancelDeleteConfirmation();
+    cancelTaskConfirmation(this.timer);
     this.id = this.route.snapshot.paramMap.get('id') || '';
     const routeId = this.route.snapshot.paramMap.get('taskid') || '';
     const match = /^task-([1-9]\d*)$/.exec(routeId);
@@ -86,23 +86,11 @@ export class TimingEditPage implements OnDestroy {
   }
   ionViewWillLeave(): void {
     ++this.generation;
-    this.cancelDeleteConfirmation();
+    cancelTaskConfirmation(this.timer);
     this.loaded = false;
     this.timer.close();
   }
 
-  private cancelDeleteConfirmation(): void {
-    const alert = this.deleteConfirmation?.shown;
-    this.deleteConfirmation = undefined;
-    if (alert) void this.dismissDeleteAlert(alert);
-  }
-
-  private async dismissDeleteAlert(alert: HTMLIonAlertElement): Promise<void> {
-    try {
-      if (await alert.dismiss(undefined, 'cancel')) return;
-    } catch { /* Still remove the old view's overlay. */ }
-    alert.remove();
-  }
   ngOnDestroy(): void { this.ionViewWillLeave(); }
   private resetForm(): void {
     this.loadedOnce = undefined;
@@ -183,34 +171,16 @@ export class TimingEditPage implements OnDestroy {
     if (this.revision !== this.timer.revision) { this.error = changed; return; }
     const current = this.captureView();
     const taskId = this.record.taskId, revision = this.revision;
-    let confirmedAt: number | undefined;
-    if (this.deleteConfirmation) return;
-    const request: { shown?: HTMLIonAlertElement } = {};
-    this.deleteConfirmation = request;
-    let alert: HTMLIonAlertElement | undefined;
-    try {
-      alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
-        buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm',
-          handler: () => { confirmedAt ??= performance.now(); } }] });
-      if (!current()) { alert.remove(); return; }
-      await alert.present();
-      if (!current()) { await this.dismissDeleteAlert(alert); return; }
-      request.shown = alert;
-      if ((await alert.onDidDismiss()).role !== 'confirm' || !current() || !this.timer.canWrite || !this.formLoaded
-        || this.taskNotFound || taskId !== this.record?.taskId) return;
-    } catch {
-      alert?.remove();
-      if (current()) this.error = '无法完成删除确认，请重试。';
-      return;
-    } finally {
-      if (this.deleteConfirmation === request) this.deleteConfirmation = undefined;
-    }
+    const confirmation = await confirmTask(this.timer, this.alerts, current,
+      '删除任务？', '删除定义不会撤销已经执行的属性赋值。', () => { this.error = '无法完成删除确认，请重试。'; }, '删除');
+    if (!confirmation || !current() || !this.timer.canWrite || !this.formLoaded
+      || this.taskNotFound || taskId !== this.record?.taskId) return;
     if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
       this.error = '';
       const intent = { operation: 'remove' as const, expectedRevision: revision, taskId };
-      const confirmed = confirmedAt === undefined ? await this.timer.write(intent, false)
-        : await this.timer.write(intent, false, confirmedAt);
+      const confirmed = confirmation.at === undefined ? await this.timer.write(intent, false)
+        : await this.timer.write(intent, false, confirmation.at);
       if (confirmed) await this.returnConfirmed(current);
     } catch (error) { if (current()) this.error = taskErrorText(error); }
   }

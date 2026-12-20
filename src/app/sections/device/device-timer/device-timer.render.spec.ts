@@ -221,6 +221,30 @@ describe('task pages production template rendering', () => {
     expect(timer.write).not.toHaveBeenCalled(); expect(timer.retry).not.toHaveBeenCalled();
   });
 
+  it('removes the old cloud task list and pending request details as soon as the device disappears', async () => {
+    const deviceDataLoader = new Subject<boolean>();
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader,
+      device: { dict: { device_a: { config: { mode: 'bbp2' } } } } };
+    const client = { carrierFor: () => 'cloud-v1',
+      inspect: async () => ({ held: false, pending: { operation: 'start', requestId: 'old-cloud-task-request' } }),
+      snapshot: vi.fn(async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+        table: { revision: 2, records: structuredClone([record]) } })), submit: vi.fn() };
+    const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+    try {
+      await timer.open('device_a');
+      const { fixture, element } = await render('list', timer);
+      expect(element.querySelector('.task-main')).not.toBeNull();
+      expect(element.textContent).toContain('old-cloud-task-request');
+      Reflect.deleteProperty(data.device.dict, 'device_a');
+      deviceDataLoader.next(true);
+      fixture.detectChanges();
+      expect(element.querySelector('.task-main, .task-pending, .add-task-button')).toBeNull();
+      expect(element.textContent).not.toContain('old-cloud-task-request');
+      expect(element.textContent).toContain('尚未找到设备');
+      expect(client.snapshot).toHaveBeenCalledOnce();
+      expect(client.submit).not.toHaveBeenCalled();
+    } finally { timer.ngOnDestroy(); }
+  });
   it.each(['full', 'no-target', 'pending'])('disables only creation and explains %s without writing', async mode => {
     const timer = timerState();
     if (mode === 'full') timer.capacity = 1;

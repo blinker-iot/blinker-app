@@ -1,6 +1,7 @@
 import { Component, Inject, Input } from '@angular/core';
 import { AlertController, IonButton, IonSpinner } from '@ionic/angular/standalone';
 import { TimerService } from './timer.service';
+import { confirmTask } from './task-confirmation';
 import { taskOperationText } from './device-timer.models';
 
 @Component({
@@ -87,7 +88,7 @@ export class TaskStatusComponent {
   async initialize(): Promise<void> {
     const timer = this.timer;
     if (!timer.canInitialize) return;
-    const { id, editScope } = timer;
+    const { id, editScope, generation } = timer;
     const expected = JSON.stringify(timer.journal);
     const sync = timer.journal.carrierRecord
       ? '需通过蓝牙同步当前所有者的任务授权，手机需联网。'
@@ -98,7 +99,7 @@ export class TaskStatusComponent {
     const confirmation = await this.confirm('启用/同步本机任务？', message);
     if (!confirmation) return;
     // A replacement timer or BLE grant can have the same generation and empty journal.
-    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope
+    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope || timer.generation !== generation
         || !timer.canInitialize || expected !== JSON.stringify(timer.journal)) return;
     if (confirmation.at === undefined) await timer.write({ operation: 'initialize' });
     else await timer.write({ operation: 'initialize' }, true, confirmation.at);
@@ -145,13 +146,13 @@ export class TaskStatusComponent {
   async retry(): Promise<void> {
     const timer = this.timer;
     if (!timer.canRetry) return;
-    const { id, editScope } = timer;
+    const { id, editScope, generation } = timer;
     // The service compares this snapshot with both the view and durable intent.
     // Never substitute a different device or retry a payload edited in place.
     const expected = JSON.parse(JSON.stringify(timer.journal)) as typeof timer.journal;
     const confirmation = await this.confirm('恢复原请求？', '将使用原请求号和参数通过云端重新提交。如果原操作尚未执行，这次可能执行。仅查看现状请先查询当前任务。');
     if (!confirmation) return;
-    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope || !timer.canRetry) return;
+    if (this.timer !== timer || timer.id !== id || timer.editScope !== editScope || timer.generation !== generation || !timer.canRetry) return;
     if (confirmation.at === undefined) await timer.retry(expected);
     else await timer.retry(expected, confirmation.at);
   }
@@ -174,19 +175,12 @@ export class TaskStatusComponent {
       if (current()) this.feedback = { current, text: '停止追踪的结果尚未确认，请刷新核对。' };
     }
   }
-  private async confirm(header: string, message: string): Promise<{ at?: number } | undefined> {
+  private confirm(header: string, message: string): Promise<{ at?: number } | undefined> {
     this.feedback = undefined;
     const timer = this.timer;
     const { id, editScope, generation } = timer;
     const current = () => this.timer === timer && timer.id === id && timer.editScope === editScope && timer.generation === generation;
-    // Keep the timestamp local to this alert. A second tap during animation
-    // cannot extend the first confirmation or submit a second operation.
-    const confirmation: { at?: number } = {};
-    const alert = await this.alerts.create({ header, message,
-      buttons: [{ text: '取消', role: 'cancel' }, { text: '确认', role: 'confirm',
-        handler: () => { confirmation.at ??= performance.now(); } }] });
-    if (!current()) { alert.remove(); return; }
-    await alert.present();
-    if ((await alert.onDidDismiss()).role === 'confirm' && current()) return confirmation;
+    return confirmTask(timer, this.alerts, current, header, message,
+      () => { this.feedback = { current, text: '无法完成任务确认，请重试。' }; });
   }
 }
