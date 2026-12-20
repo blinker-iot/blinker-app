@@ -59,9 +59,27 @@ class Root {
   readonly cards = signal<PanelCard[] | undefined>(undefined);
   readonly events: Pick<PanelAction, 'kind' | 'value' | 'widgetId'>[] = [];
   constructor() { (window as any).panelFixture = this; }
-  capture({ kind, value, widgetId }: PanelAction) { this.events.push({ kind, value, widgetId }); }
+  capture({ kind, value, widgetId }: PanelAction) {
+    this.events.push({ kind, value, widgetId });
+    if (kind === 'draft' && typeof value === 'string') {
+      this.cards.update(cards => cards?.map(card =>
+        card.widget.widgetId === widgetId ? { ...card, draft: value } : card));
+    }
+  }
 
-  show(rows: number, showTitle: boolean, columns: number, value: number, widgetId: string) {
+  showNumberInput() {
+    this.events.length = 0;
+    this.cards.set([{
+      draft: '', error: '', disabled: false, value: 0.5, display: '0.5',
+      widget: { widgetId: 'number-input', endpointKey: 'level', type: 'input', variant: 'text',
+        title: '目标值', grid: { x: 0, y: 0, width: 4, height: 2 }, options: {} },
+      field: { id: 1, key: 'level', role: 'property', valueType: 'number', readable: true,
+        writable: true, notifies: true, minimum: 0.5, maximum: 9.5, step: 1 },
+    }]);
+  }
+
+  show(rows: number, showTitle: boolean, columns: number, value: number, widgetId: string,
+       range = { minimum: 0, maximum: Math.max(100, value), step: 1 }) {
     this.events.length = 0;
     const base = { draft: '', error: '', disabled: false };
     const access = { readable: true, writable: true, notifies: true };
@@ -70,7 +88,7 @@ class Root {
       widget: { widgetId, endpointKey: 'level', type: 'slider', variant: 'stepper', title: '调节数值',
         grid: { x: 0, y: 0, width: columns, height: rows }, options: { showTitle } },
       field: { ...access, id: 1, key: 'level', role: 'action', valueType: 'number',
-        minimum: 0, maximum: Math.max(100, value), step: 1, unit: '%' },
+        ...range, unit: '%' },
     }, {
       ...base, value: '自动', display: '自动',
       widget: { widgetId: 'mode', endpointKey: 'mode', type: 'select', variant: 'mode', title: '模式选择',

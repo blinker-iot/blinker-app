@@ -357,6 +357,61 @@ try {
 
   for (const rows of [1,2]) await controls(rows,true,4,123456);
   for (const showTitle of [false,true]) await controls(2,showTitle,2);
+// Drive actual input/blur/send handlers. A fractional lower limit is part
+// of the step grid even when the increment itself is a whole number.
+const results = [];
+for (const [minimum, maximum, step, entry, expected] of [
+  [0.5, 9.5, 1, '1.5', 1.5],
+  [-1.25, 4, 0.5, '-0.75', -0.75],
+  [0, 1, 0.00001, '0.00001', 0.00001],
+  [0, 100, 15, '100', 90],
+  [0, 0.3, 0.1, '0.3', 0.3],
+]) {
+  const widgetId = 'range-' + results.length;
+  await page.evaluate(args => window.panelFixture.show(...args),
+    [2, true, 4, minimum, widgetId, { minimum, maximum, step }]);
+  const panel = page.locator('.interactive');
+  const input = panel.locator('.ns-input');
+  await page.waitForFunction(([min,max,increment]) => {
+    const el = document.querySelector('.ns-input');
+    return el?.min === String(min) && el.max === String(max) && el.step === String(increment);
+  }, [minimum, maximum, step]);
+  await input.click();
+  await input.fill(entry);
+  assert.deepEqual(await page.evaluate(() => window.panelFixture.events), [], 'draft never sends on its own');
+  await panel.locator('.ns-go').click();
+  const events = await page.evaluate(() => window.panelFixture.events);
+  await page.waitForFunction(value => Number(document.querySelector('.ns-digits > span')?.textContent) === value,
+    events[0]?.value, {timeout: 2500});
+  const digits = panel.locator('.ns-digits');
+  const visible = await digits.evaluate(el => {
+    const label = el.getBoundingClientRect(), card = el.closest('app-stepper-widget').getBoundingClientRect();
+    const button = el.closest('app-stepper-widget').querySelector('.ns-go').getBoundingClientRect();
+    return label.left >= card.left && label.right <= card.right &&
+      (label.right <= button.left || label.left >= button.right || label.bottom <= button.top || label.top >= button.bottom);
+  });
+  results.push({ entry, expected, events, input: await input.inputValue(), visible });
+}
+console.log('panel step grids', JSON.stringify(results));
+for (const [index, {entry, expected, events, input, visible}] of results.entries()) {
+  assert.deepEqual(events, [{kind:'range', value:expected, widgetId:'range-' + index}], entry + ' stepper command');
+  assert.equal(Number(input), expected, entry + ' displayed input');
+  assert.ok(visible, entry + ' digits fit inside the card without hitting Send');
+}
+await page.evaluate(() => window.panelFixture.showNumberInput());
+const keyboard = page.locator('.interactive .tx-in');
+const post = page.locator('.interactive .tx-send');
+await keyboard.waitFor();
+assert.equal(await keyboard.getAttribute('inputmode'), 'decimal');
+await keyboard.fill('1.2');
+await page.locator('.interactive .tx-in[aria-invalid="true"]').waitFor();
+await keyboard.press('Enter');
+assert.ok(await post.isDisabled());
+assert.equal(await page.evaluate(() => window.panelFixture.events.some(e => e.kind === 'commit')), false);
+await keyboard.fill('1.5');
+await post.click();
+assert.deepEqual(await page.evaluate(() => window.panelFixture.events.map(e => [e.kind, e.value ?? null])),
+  [['draft', '1.2'], ['draft', '1.5'], ['commit', null]], 'keyboard sends only an exact step, once');
   assert.deepEqual(failures, []);
   console.log('PASS: editor and panel interactions');
 } finally { await browser.close(); }

@@ -4,7 +4,7 @@ import { Component, ElementRef, Input, OnDestroy, ViewChild, signal } from '@ang
 import { UiIconComponent } from '../icon/ui-icon';
 import { RangeWidgetBase } from '../range-base';
 import { ValueTransitionDirective } from '../value-transition.directive';
-import { quantize } from '../widget-kit';
+import { numericInput, quantize } from '../widget-kit';
 
 const SENT_MS = 1200;
 
@@ -30,6 +30,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   private numberStart = '';
   private sentTimer?: ReturnType<typeof setTimeout>;
   private binding?: string;
+  lastStep = 0;
   sendKeys: { id: string }[] = [];
 
   get hold(): boolean { return this.options.longPress !== false; }
@@ -46,6 +47,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   override ngOnChanges(): void {
     const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rows, this.unit]);
     const rebound = this.binding !== undefined && this.binding !== binding;
+    if (this.binding !== binding) this.lastStep = quantize(this.max, this.min, this.max, this.step) ?? this.max;
     // Retire the pressed button with its listener when a target or control
     // window changes. Fresh keyboard and assistive clicks need no pointerdown.
     const sendKey = (this.inputBlocked ? 'blocked/' : 'ready/') + binding;
@@ -65,8 +67,8 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   }
 
   private get parsedDraft(): number | undefined {
-    const raw = Number(this.numberDraft);
-    return this.numberDraft.trim() && Number.isFinite(raw) && raw >= this.min && raw <= this.max
+    const raw = numericInput(this.numberDraft);
+    return raw !== undefined && raw >= this.min && raw <= this.max
       ? quantize(raw, this.min, this.max, this.step) : undefined;
   }
 
@@ -171,7 +173,9 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
       if (input && this.finishNumber(input, true)) input.blur();
       return;
     }
-    this.act.emit({ kind: 'range', value: this.value });
+    const value = this.value;
+    if (quantize(value, this.min, this.max, this.step) !== value) return;
+    this.act.emit({ kind: 'range', value });
     this.sent.set(true);
     clearTimeout(this.sentTimer);
     this.sentTimer = setTimeout(() => this.sent.set(false), SENT_MS);

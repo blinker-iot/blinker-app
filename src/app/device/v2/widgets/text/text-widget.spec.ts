@@ -109,6 +109,22 @@ describe('QA5 text submission', () => {
     expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'commit' });
   });
 
+  it('accepts the exact offset steps without rounding a nearby keyboard draft', () => {
+    const fixture = TestBed.createComponent(TextWidgetComponent), action = vi.fn();
+    const model = card();
+    model.field = { ...model.field, valueType: 'number', minimum: 25, maximum: 1e16, step: 0.1 };
+    fixture.componentInstance.act.subscribe(action);
+    const submit = (draft: string) => {
+      fixture.componentRef.setInput('card', { ...model, draft });
+      fixture.detectChanges();
+      fixture.nativeElement.querySelector('.tx-in').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    };
+    for (const draft of ['25.15', '25.10000000000000001', '9007199254740993']) submit(draft);
+    expect(action).not.toHaveBeenCalled();
+    submit('2510e-2');
+    expect(action).toHaveBeenCalledExactlyOnceWith({ kind: 'commit' });
+  });
+
   it('retires old input events on rebinding and blocks local drafts while control is unavailable', () => {
     const fixture = TestBed.createComponent(TextWidgetComponent), action = vi.fn(), model = card();
     model.field = { ...model.field, valueType: 'integer', minimum: -1, maximum: 5 };

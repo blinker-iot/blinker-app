@@ -122,6 +122,52 @@ describe('stepper native numeric entry', () => {
     expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 45 }); expect(t.input.value).toBe('45');
   });
 
+  it.each([
+    { minimum: 0.5, maximum: 9.5, step: 1, draft: '1.5', expected: 1.5, display: '1.5' },
+    { minimum: 0.25, maximum: 4.25, step: 0.5, draft: '1.25', expected: 1.25, display: '1.25' },
+    { minimum: -1.25, maximum: 1, step: 0.5, draft: '-1', expected: -0.75, display: '-0.75' },
+    { minimum: -0.3, maximum: 0.3, step: 0.1, draft: '0.3', expected: 0.3, display: '0.3' },
+    { minimum: 0, maximum: 1, step: 1e-5, draft: '0.00001', expected: 1e-5, display: '0.00001' },
+    { minimum: 0, maximum: 1, step: 2.5e-7, draft: '5e-7', expected: 5e-7, display: '0.00000050' },
+    { minimum: 0, maximum: 1, step: 1e-110, draft: '1e-110', expected: 1e-110, display: '1e-110' },
+  ])('preserves the grid origin and reading for $draft / $step', ({ minimum, maximum, step, draft, expected, display }) => {
+    const t = create();
+    t.update({ ...t.model, value: minimum, field: { ...t.model.field, minimum, maximum, step } });
+    t.focus(); t.type(draft); t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: expected });
+    expect(t.component.reading.text).toBe(display);
+    expect(Number(t.input.value)).toBe(expected);
+  });
+
+  it('stops on the last full step and disables plus when the limit is off grid', () => {
+    const t = create();
+    t.update({ ...t.model, value: 75, field: { ...t.model.field, step: 15 } });
+    t.focus(); t.type('100'); t.key('Enter');
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 90 });
+    expect(t.fixture.nativeElement.querySelector('button[aria-label="增加"]').disabled).toBe(true);
+    t.step('pointerdown', '减少'); t.step('pointerup', '减少');
+    expect(t.act).toHaveBeenLastCalledWith({ kind: 'range', value: 75 });
+  });
+
+  it('keeps an offset action on grid across typing, increment and explicit send', () => {
+    const t = create('action', 1);
+    t.update({ ...t.model, value: 0.03, field: { ...t.model.field, minimum: 0.03, maximum: 1, step: 0.1 } });
+    t.focus(); t.type('0.13'); t.step('pointerdown'); t.step('pointerup');
+    expect(t.act).not.toHaveBeenCalled();
+    expect(t.component.reading.text).toBe('0.23');
+    t.send();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0.23 });
+  });
+
+  it('never sends a rounded unsafe integer from an action draft or its initial state', () => {
+    const t = create('action');
+    t.update({ ...t.model, value: 9007199254740993n,
+      field: { ...t.model.field, valueType: 'integer', maximum: 1e16, step: 1 } });
+    t.send();
+    t.focus(); t.type('9007199254740993'); t.key('Enter'); t.send(); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
   it('keeps an action blur draft local until its existing send button is clicked', () => {
     const t = create('action'); t.focus(); t.type('70'); t.blur(); expect(t.act).not.toHaveBeenCalled();
     expect(t.component.value).toBe(70); t.send(); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 70 });
