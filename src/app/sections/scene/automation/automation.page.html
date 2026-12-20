@@ -48,7 +48,7 @@
             <header class="rule-heading"><h3>{{ ruleTitle(rule) }}</h3><p class="workflow-status rule-status">{{ ruleStatus(rule) }}</p></header>
             <dl class="rule-summary"><div><dt>当</dt><dd>{{ automation.endpointLabel(rule.source) }}{{ triggerText(rule.condition, rule.source) }}</dd></div>
               <div><dt>执行</dt><dd>{{ actionText(rule) }}</dd></div></dl>
-            @if (rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">请先核对上次执行结果，不能重复创建来绕过。</p> }
+            @if (rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">待确认的动作可能来自其他规则。请先核对目标设备的状态，暂时不要重复创建规则。</p> }
             @if (rangeIssue) { <p class="workflow-feedback warning" role="status">{{ rangeIssue }}</p> }
             <div class="workflow-actions">
             <ion-button size="small" fill="clear" [disabled]="automation.state().busy" (click)="inspect(rule)">详情与结果</ion-button>
@@ -65,7 +65,8 @@
     }
     <details class="help surface-card workflow-details"><summary>使用说明与支持范围</summary>
       <p>目前支持所属账号的普通 WiFi 设备，一条自动化包含一个条件和一个开关或非负整数属性动作。按钮、多步骤、延时暂不支持。</p>
-      <p>首次数据和重连只建立起点，不执行动作。持续保持条件不会重复执行。每次动作间隔至少 30 秒，间隔内的新触发不会稍后补发。</p>
+      <p>首次数据和重连只建立起点，不执行动作。持续保持条件不会重复执行。</p>
+      <p>可以为同一开关的打开和关闭分别设置一条规则。每条规则独立计时，30 秒冷却期内再次触发同一条规则不会执行，也不会补发。目标设备有动作待确认时，发往它的其他自动化动作也会暂停。</p>
       <ion-button fill="clear" routerLink="/scene-archive">查看原场景配置（仅存档）</ion-button>
     </details>
   }
@@ -151,8 +152,8 @@
         <dl class="rule-summary"><div><dt>当</dt><dd>{{ automation.endpointLabel(detail.rule.source) }}{{ triggerText(detail.rule.condition, detail.rule.source) }}</dd></div>
           <div><dt>执行</dt><dd>{{ actionText(detail.rule) }}</dd></div></dl>
         @if (rangeIssue) { <p class="workflow-feedback warning" role="status">{{ rangeIssue }}</p> }
-        @else { <p class="hint">{{ conditionText(detail.rule.condition, detail.rule.source) }}。每次动作间隔至少 30 秒。</p> }
-        @if (detail.rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">上次执行结果待确认，不会自动重发；删除规则也不会撤回已发出的动作。</p> }
+        @else { <p class="hint">{{ conditionText(detail.rule.condition, detail.rule.source) }}。本规则的冷却时间为 30 秒。</p> }
+        @if (detail.rule.targetOutcomeUnknown) { <p class="workflow-feedback warning" role="status">目标设备待确认的动作可能来自其他规则，不会自动重发。删除规则也不会撤回已发出的动作。</p> }
         <div class="workflow-actions">
         @if (detail.rule.retiredAtMs === null) {
           <ion-button [disabled]="!automation.state().ready || automation.state().busy || hasPending(detail.rule.ruleId) || (!detail.rule.enabled && !!rangeIssue)" (click)="automation.toggle(detail.rule)">{{ detail.rule.enabled ? '停用' : '启用' }}</ion-button>
@@ -170,7 +171,9 @@
       <section class="surface-card execution-history"><h2>最近执行</h2><details class="workflow-details"><summary>执行结果说明</summary><p>“设备已确认”表示设备收到并确认命令，不代表实物动作已完成。</p></details>
         <div class="execution-list">
         @for (execution of detail.recentExecutions; track execution.executionId) {
-          <p>{{ execution.createdAtMs | date:'MM-dd HH:mm:ss' }} · {{ executionText[execution.state] }}</p>
+          <p>{{ execution.createdAtMs | date:'MM-dd HH:mm:ss' }} · {{ executionText[execution.state] }}
+            @if (execution.definitionRevision !== detail.rule.definitionRevision) { <span> · 旧配置 {{ execution.definitionRevision }}</span> }
+          </p>
         } @empty { <p>暂无执行记录。保存或启用不等于已经触发。</p> }
         </div>
       </section>

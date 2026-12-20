@@ -505,6 +505,71 @@ describe('automation rendered form management flow (local API/cache/storage doub
     expect(fixture.nativeElement.querySelectorAll('.rule-card')).toHaveLength(2);
     expect(api.write).toHaveBeenCalledTimes(4);
   });
+  it('DOM keeps the opposite rule visible when a pending create has no detail yet', async () => {
+    await fillCreate(); await click('保存自动化'); await click('启用'); await click('返回');
+    const on = [...replies.values()][0];
+    await fillCreate(); await input('ion-input', '名称', '关闭');
+    await input('ion-select', '触发条件', 'falling'); await input('ion-select', '目标值', false);
+    api.write.mockRejectedValueOnce(new Error('network lost'));
+    await click('保存自动化'); await click('取消'); await click('详情与结果');
+    const [pending] = await client.pending();
+    expect(pending.ruleId).not.toBe(on.rule.ruleId);
+    await click('查询原请求');
+    expect(api.get).toHaveBeenLastCalledWith(pending.ruleId, expect.any(AbortSignal));
+    expect(service.state().detail).toEqual(on);
+    expect(fixture.nativeElement.querySelector('.rule-detail h2')?.textContent).toContain(on.rule.name);
+    expect(fixture.nativeElement.textContent).toContain('尚未确认原写入');
+    expect(await client.pending()).toEqual([pending]);
+    expect(api.write).toHaveBeenCalledTimes(3);
+  });
+  it('DOM returns to the list if the pending create being viewed can no longer be found', async () => {
+    await fillCreate();
+    api.write.mockImplementationOnce(async (intent, signal) => {
+      await createApi().write(intent, signal);
+      throw new Error('lost response');
+    });
+    await click('保存自动化'); await click('取消'); await click('刷新'); await click('详情与结果');
+    const [pending] = await client.pending();
+    expect(service.state().detail?.rule.ruleId).toBe(pending.ruleId);
+    replies.clear();
+    await click('查询原请求');
+    expect(fixture.componentInstance.view).toBe('list');
+    expect(fixture.nativeElement.querySelector('.rule-list')).not.toBeNull();
+    expect(service.state().detail).toBeUndefined();
+    expect(await client.pending()).toEqual([pending]);
+    expect(api.write).toHaveBeenCalledTimes(1);
+  });
+  it('DOM distinguishes a pending command on the target from this rule’s own execution history', async () => {
+    for (const [id, direction, value] of [['on', 'rising', true], ['off', 'falling', false]] as const) {
+      replies.set(id, automationDetail({ rule: { ruleId: id, definitionRevision: 3, enabled: true,
+        source: { deviceId: 'source', key: 'power', fingerprint: manifest.fingerprint, valueType: 'boolean' },
+        target: { deviceId: 'target', key: 'power', fingerprint: manifest.fingerprint, valueType: 'boolean', value },
+        condition: { kind: 'boolean-edge', direction }, policyVersion: 2,
+        status: 'execution-unknown', targetOutcomeUnknown: true, retiredAtMs: null, updatedAtMs: 200 },
+        recentExecutions: [{ executionId: id, definitionRevision: value ? 2 : 3,
+          state: value ? 'acknowledged' : 'outcome_unknown', createdAtMs: 120, updatedAtMs: 130 }] }, id));
+    }
+    await click('刷新');
+    const cards = [...fixture.nativeElement.querySelectorAll('.rule-card')];
+    expect(cards).toHaveLength(2);
+    for (const card of cards) {
+      expect(card.querySelector('.rule-status').textContent).toContain('目标设备有待确认的动作');
+      expect(card.textContent).not.toContain('上次执行待确认');
+    }
+    expect(fixture.nativeElement.querySelector('.help').textContent).toContain('每条规则独立计时');
+    await click('详情与结果');
+    expect(fixture.nativeElement.querySelector('.rule-detail [role="status"]').textContent).toContain('可能来自其他规则');
+    const history = fixture.nativeElement.querySelector('.execution-list').textContent;
+    expect(history).toContain('旧配置 2');
+    expect(history).toContain('设备已确认');
+    expect(history).not.toContain('结果未知');
+    await click('返回');
+    fixture.nativeElement.querySelectorAll('.rule-card')[1].querySelector('ion-button').click();
+    await settled();
+    expect(fixture.nativeElement.querySelector('.execution-list').textContent).toContain('结果未知');
+    expect(fixture.nativeElement.querySelector('.execution-list').textContent).not.toContain('旧配置');
+    expect(api.write).not.toHaveBeenCalled();
+  });
   it('DOM retired history retains the UNKNOWN warning and never writes to settle it', async () => {
     const ruleId = 'retired-unknown';
     replies.set(ruleId, automationDetail({ rule: { ruleId, definitionRevision: 2, enabled: false,
@@ -514,8 +579,8 @@ describe('automation rendered form management flow (local API/cache/storage doub
       status: 'retired', targetOutcomeUnknown: true, retiredAtMs: 200, updatedAtMs: 200 }, recentExecutions: [] }, ruleId));
     const before = structuredClone(replies.get(ruleId));
     await click('已删除记录');
-    expect(fixture.nativeElement.querySelector('.rule-status').textContent).toContain('已删除 · 上次执行待确认');
-    expect(fixture.nativeElement.textContent).toContain('不能重复创建来绕过');
+    expect(fixture.nativeElement.querySelector('.rule-status').textContent).toContain('已删除 · 目标设备有待确认的动作');
+    expect(fixture.nativeElement.textContent).toContain('暂时不要重复创建规则');
     await click('详情与结果'); await click('刷新');
     expect(replies.get(ruleId)).toEqual(before); expect(api.write).not.toHaveBeenCalled();
     expect(service.state().detail?.rule.targetOutcomeUnknown).toBe(true);

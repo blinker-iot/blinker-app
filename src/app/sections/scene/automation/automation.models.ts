@@ -143,10 +143,10 @@ export function automationTriggerText(condition: AutomationRule['condition'] | A
 }
 // Enabled is configuration, not evidence of device presence or recent execution.
 export function automationRuleStatus(rule: AutomationRule): string {
-  if (rule.retiredAtMs !== null) return rule.targetOutcomeUnknown ? '已删除 · 上次执行待确认' : '已删除';
-  if (rule.targetOutcomeUnknown || rule.status === 'execution-unknown') return `${rule.enabled ? '已启用' : '未启用'} · 上次执行待确认`;
-  if (!rule.enabled) return '未启用';
-  return rule.status === 'waiting-baseline' ? '已启用 · 等待首次数据' : '已启用';
+  // The gateway reports unresolved commands for the whole target device.
+  const state = rule.retiredAtMs !== null ? '已删除' : rule.enabled ? '已启用' : '未启用';
+  if (rule.targetOutcomeUnknown || rule.status === 'execution-unknown') return `${state} · 目标设备有待确认的动作`;
+  return rule.retiredAtMs === null && rule.enabled && rule.status === 'waiting-baseline' ? `${state} · 等待首次数据` : state;
 }
 export const automationStatusText: Record<AutomationStatus, string> = { disabled: '已保存 · 停用', 'waiting-baseline': '等待源设备基线',
   observing: '近期收到源设备数据', paused: '暂无近期观察确认（不代表停用或离线）', 'execution-unknown': '目标执行结果未知', retired: '已删除，历史保留' };

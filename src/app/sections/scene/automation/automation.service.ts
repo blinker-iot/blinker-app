@@ -201,7 +201,11 @@ export class AutomationService implements OnDestroy {
           notice: '规则已存在较新配置，请核对详情。不会自动覆盖或重发原操作。' });
         return 'refresh-list' as const;
       }
-      this.patch({ detail: result.detail, reviewed: undefined, notice: '尚未确认原写入；可稍后查询，或明确恢复同一请求。' });
+      // A missing create can coexist with a different rule open for inspection.
+      // Do not discard that rule or its explicit review just because this GET had no detail.
+      if (result.detail || this.state().detail?.rule.ruleId === intent.ruleId)
+        this.patch({ detail: result.detail, reviewed: undefined });
+      this.patch({ notice: '尚未确认原写入。可稍后查询，或明确恢复同一请求。' });
       return this.list(signal, this.state().retired);
     });
   }
