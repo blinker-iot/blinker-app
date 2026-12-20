@@ -68,7 +68,7 @@
       }
       @if (refreshError) {
       <p class="field-error" role="alert">{{ refreshError }}</p>
-      <button type="button" class="clear-button" [disabled]="loading || saving || refreshing"
+      <button type="button" class="clear-button" [disabled]="busy"
         (click)="retryRefresh()">重试刷新</button>
       }
     </section>
