@@ -140,7 +140,7 @@ test('BC-5 native candidate is off by default and allowed only in explicit HTTPS
   }
   assert.throws(() => evaluate(explicitCandidate), /explicit cloud beta profile/);
   const selected = evaluate(cloudBetaEnvironment(explicitCandidate));
-  assert.equal(selected.appId, 'iot.diandeng.tech.beta');
+  assert.equal(selected.appId, 'tech.diandeng.iot.beta');
   assert.equal(selected.loggingBehavior, 'none');
   assert.equal(selected.server.androidScheme, 'https');
   assert.equal(selected.server.cleartext, false);
@@ -221,7 +221,7 @@ test('the pinned Capacitor loader resolves the host-only admission reader for th
     const result = spawnSync(process.execPath, ['-e', `
       const { requireTS } = require('./node_modules/@capacitor/cli/dist/util/node.js');
       requireTS(require('typescript'), 'capacitor.config.ts').then(({ default: config }) => {
-        if (config.appId !== 'iot.diandeng.tech.beta' || !config.plugins.BlinkerBc5Checkpoint.${profile}.intentId) process.exitCode = 1;
+        if (config.appId !== 'tech.diandeng.iot.beta' || !config.plugins.BlinkerBc5Checkpoint.${profile}.intentId) process.exitCode = 1;
       }).catch(() => { process.exitCode = 2; });
     `], { cwd: new URL('../', import.meta.url), env: nativeLoaderEnvironment(selected) });
     assert.equal(result.status, 0);
@@ -234,7 +234,7 @@ test('the pinned Capacitor loader resolves the independent network recovery inpu
     const { requireTS } = require('./node_modules/@capacitor/cli/dist/util/node.js');
     requireTS(require('typescript'), 'capacitor.config.ts').then(({ default: config }) => {
       const checkpoint = config.plugins.BlinkerBc5Checkpoint;
-      if (config.appId !== 'iot.diandeng.tech.beta' || !config.plugins.WiFiProv.initialCloudWifiCandidate ||
+      if (config.appId !== 'tech.diandeng.iot.beta' || !config.plugins.WiFiProv.initialCloudWifiCandidate ||
           Object.keys(checkpoint).join() !== 'initialNetworkAdmission' || !checkpoint.initialNetworkAdmission.operation.operationId)
         process.exitCode = 1;
     }).catch(() => { process.exitCode = 2; });
@@ -278,7 +278,7 @@ test('ordinary debug and release builds cannot consume leftover private beta ass
 });
 
 test('explicit beta modes share only the checkpoint read; recovery cannot mutate it', () => {
-  const java = 'android/app/src/main/java/iot/diandeng/tech/';
+  const java = 'android/app/src/main/java/tech/diandeng/iot/';
   assert.match(read(java + 'MainActivity.java'),
     /if \(BlinkerBc5CheckpointPlugin\.enabled\(this\)\) registerPlugin\(BlinkerBc5CheckpointPlugin\.class\)/);
   const native = read(java + 'bc5/BlinkerBc5CheckpointPlugin.java');

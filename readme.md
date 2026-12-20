@@ -62,7 +62,7 @@ cd android
 .\gradlew.bat assembleBeta
 ```
 
-该入口先构建 production Web＋cloud-beta 配置，再运行官方 `cap sync android` 生成原生注册表；不能以 `cap copy` 或手抄旧注册表替代。`beta` 使用独立包名 `iot.diandeng.tech.beta`／“Blinker 内测”、HTTPS WebView、禁止明文和本地 debug CA，仍为内部 debug 签名，不是商店 release。原普通 debug／release 包名不变；不得卸载旧包、清数据或复用另一 authority 的凭据来处理安装签名冲突。安装前另备份已有 beta 的账号和日志，并核对签名；本次源码入口的软件验证不等于新 APK 已编译／安装或真机验收。
+该入口先构建 production Web＋cloud-beta 配置，再运行官方 `cap sync android` 生成原生注册表；不能以 `cap copy` 或手抄旧注册表替代。`beta` 使用独立包名 `tech.diandeng.iot.beta`／“Blinker 内测”、HTTPS WebView、禁止明文和本地 debug CA，仍为内部 debug 签名，不是商店 release。正式包名为 `tech.diandeng.iot`，普通调试包为 `tech.diandeng.iot.debug`；不得卸载旧包、清数据或复用另一 authority 的凭据来处理安装签名冲突。安装前另备份已有 beta 的账号和日志，并核对签名；本次源码入口的软件验证不等于新 APK 已编译／安装或真机验收。
 
 `BLINKER_LOCAL_CLEARTEXT` 和 `BLINKER_DEBUG_NETWORK_CONFIG_DIR` 不得用于 beta。切回本机或普通包时，重新构建对应 Web 配置并执行正常 Capacitor sync，不混用共享的 `www`／原生 assets；本入口不自动安装、操作 ADB 或部署服务。
 
@@ -75,9 +75,17 @@ authority 同时参与本机凭据隔离；换服务地址不是只改一条 URL
 
 ## 微信原生登录配置
 
-在 Capacitor 同步前按目标包设置微信开放平台**移动应用**的公开 AppID。普通包读取 `BLINKER_WECHAT_APP_ID`，云端内测包只读取 `BLINKER_BETA_WECHAT_APP_ID`。没有指定时仍可构建，微信登录和需要微信绑定的流程将无法完成。内测同步还会核对 AppID 和 Android 插件注册表。
+在 Capacitor 同步前按目标包设置微信开放平台**移动应用**的公开 AppID。普通包默认使用 `capacitor.config.ts` 中的 AppID，可用 `BLINKER_WECHAT_APP_ID` 覆盖。云端内测包只读取 `BLINKER_BETA_WECHAT_APP_ID`。内测包未指定 AppID 时仍可构建，微信登录和需要微信绑定的流程将无法完成。内测同步还会核对 AppID 和 Android 插件注册表。
 
-请核对该移动应用登记的包名、签名及服务端登录配置。内测 Android 包名为 `iot.diandeng.tech.beta`。修改后需要重新同步和打包，单独更新网页资源无法改变原生配置。AppSecret 仅由服务端保管。
+请核对该移动应用登记的包名、签名及服务端登录配置。内测 Android 包名为 `tech.diandeng.iot.beta`。修改后需要重新同步和打包，单独更新网页资源无法改变原生配置。AppSecret 仅由服务端保管。
+
+## iOS 微信登录配置
+
+1. 在[微信开放平台](https://open.weixin.qq.com/)的「管理中心 → 移动应用 → Blinker → 开发信息」核对 iOS 的 Bundle ID 为 `tech.diandeng.iot`。Universal Links 与 [Capacitor 配置](capacitor.config.ts)中的 `plugins.Wechat.universalLink` 均使用 `https://iot.yiyu.pro/wechat/`，保留末尾的斜杠。
+2. 在 [Apple Developer 的 Identifiers](https://developer.apple.com/account/resources/identifiers/list/bundleId) 中核对该 App ID 的 App ID Prefix 并启用 Associated Domains。[Xcode 关联域](ios/App/App/App.entitlements)使用 `applinks:iot.yiyu.pro`。
+3. 按 [Apple 关联域说明](https://developer.apple.com/documentation/xcode/supporting-associated-domains)，让 `https://iot.yiyu.pro/.well-known/apple-app-site-association` 直接返回 JSON，不重定向。文件中 `applinks.details` 的 `appIDs` 使用 `4NPGNG8Z23.tech.diandeng.iot`，`components` 的 `/` 匹配 `/wechat/*`。
+
+微信移动应用 AppID 用于 `plugins.Wechat.appId` 和 iOS URL Scheme。AppSecret 只存放在服务端。修改配置后在 Mac 上执行 `pnpm exec cap sync ios` 并重新构建。
 
 ## 协议与服务文档
 
