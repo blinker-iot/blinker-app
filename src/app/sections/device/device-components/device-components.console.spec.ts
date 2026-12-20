@@ -1,6 +1,6 @@
 import { BehaviorSubject, Subject } from 'rxjs';
 import { TemplateRef } from '@angular/core';
-import { TestBed } from '@angular/core/testing';
+import { type ComponentFixture, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { IonModal, provideIonicAngular } from '@ionic/angular/standalone';
@@ -28,8 +28,9 @@ describe('component settings Console/legacy routing', () => {
 
   function deferred<T>() {
     let resolve!: (value: T) => void;
-    const promise = new Promise<T>(finish => { resolve = finish; });
-    return { promise, resolve };
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((finish, fail) => { resolve = finish; reject = fail; });
+    return { promise, resolve, reject };
   }
 
   function setup(options: { cloud?: boolean; preview?: boolean; shared?: boolean } = {}) {
@@ -500,11 +501,10 @@ describe('component settings Console/legacy routing', () => {
     expect(f.page.configReady).toBe(false);
   });
 
-  describe('style conflict recovery inside the component modal', () => {
+  describe('component settings and style modal', () => {
     afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
-    async function conflict() {
-      const f = setup();
+    async function renderPage(f = setup()) {
       vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
       await TestBed.configureTestingModule({ imports: [DeviceComponentsPage], providers: [
         provideRouter([]), provideIonicAngular({ animated: false }),
@@ -517,16 +517,116 @@ describe('component settings Console/legacy routing', () => {
       const page = fixture.componentInstance;
       fixture.detectChanges();
       await vi.waitFor(() => expect(page.configReady).toBe(true));
-      await page.openStyle('temperature');
-      page.updateStyleWidget({ ...page.editing!.widget, title: '本次未保存' });
-      f.consoles.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
-      await page.saveStyle();
+      fixture.detectChanges();
+      return { ...f, fixture, page, root: fixture.nativeElement as HTMLElement };
+    }
+
+    function renderModal(fixture: ComponentFixture<DeviceComponentsPage>) {
       const modal = fixture.debugElement.query(By.directive(IonModal)).componentInstance;
       const view = (modal.template as TemplateRef<unknown>).createEmbeddedView({});
       fixture.componentRef.onDestroy(() => view.destroy());
       view.detectChanges();
       const element = document.createElement('div');
       for (const node of view.rootNodes) element.appendChild(node);
+      return { element, update: () => view.detectChanges() };
+    }
+
+    it('explains cached controls while connecting and offline, then clears the hint on a live manifest', async () => {
+      const f = setup(), pending = deferred<void>(), live = f.state.value;
+      f.port.openConnection.mockReturnValueOnce({ ready: pending.promise, close: f.close });
+      f.state.next({ ...live, fromCache: true, stateFresh: false });
+      const { page, fixture, root } = await renderPage(f);
+      const hint = () => root.querySelector('.connection-hint[role=status]')?.textContent;
+      expect(hint()).toContain('正在连接设备');
+      expect(root.querySelectorAll('.row')).toHaveLength(2);
+      expect(root.querySelector<HTMLButtonElement>('.edit-names')!.disabled).toBe(true);
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(true);
+      pending.reject(new Error('timeout'));
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(hint()).toContain('暂未连上设备，仅可查看缓存');
+      });
+      expect(root.querySelector('.retry, .error, .empty')).toBeNull();
+      await page.setVisible('temperature', f.toggle(false));
+      await page.openStyle('temperature');
+      expect(page.editing).toBeUndefined();
+      expect(f.consoles.save).not.toHaveBeenCalled();
+      f.state.next(live);
+      fixture.detectChanges();
+      expect(hint()).toBeUndefined();
+      expect(root.querySelector<HTMLButtonElement>('.edit-names')!.disabled).toBe(false);
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(false);
+      expect(f.port.openConnection).toHaveBeenCalledOnce();
+      expect(f.consoles.get).toHaveBeenCalledOnce();
+      expect(f.consoles.save).not.toHaveBeenCalled();
+    });
+
+    it('preserves the style draft when only cached capabilities remain, without repeating a save on recovery', async () => {
+      const { state, page, fixture, consoles } = await renderPage();
+      const live = state.value;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '保留草稿' });
+      state.next({ ...live, fromCache: true, stateFresh: false });
+      const { element, update } = renderModal(fixture);
+      const save = element.querySelector<HTMLIonButtonElement>('ion-buttons[slot=end] ion-button')!;
+      expect(element.querySelector('.connection-hint')?.textContent).toContain('暂时无法保存');
+      expect(save.disabled).toBe(true);
+      await page.saveStyle();
+      state.next(live);
+      update();
+      expect(element.querySelector('.connection-hint')).toBeNull();
+      expect(save.disabled).toBe(false);
+      expect(page.editing?.widget.title).toBe('保留草稿');
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+  it.each(['load', 'visibility', 'style'] as const)('discards a late Console %s reply after access is revoked', async operation => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    if (operation !== 'load') await f.page.load();
+    if (operation === 'style') await f.page.openStyle('temperature');
+    const onChange = vi.fn();
+    f.device.subject.subscribe(onChange);
+    const next = f.source();
+    next.revision++;
+    next.uiConfig.hiddenEndpointKeys = ['temperature'];
+    if (operation === 'load') f.consoles.get.mockReturnValueOnce(pending.promise);
+    else f.consoles.save.mockReturnValueOnce(pending.promise);
+    const result = operation === 'load' ? f.page.load()
+      : operation === 'style' ? f.page.saveStyle() : f.page.setVisible('temperature', f.toggle(false));
+    expect(operation === 'load' ? f.consoles.get : f.consoles.save).toHaveBeenCalledOnce();
+    f.state.next({ ...f.state.value, accessInvalidated: true, manifestAccepted: false, endpoints: [] });
+    f.state.complete();
+    pending.resolve(next);
+    await result;
+    expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+    expect(f.page.error).toContain('访问权限已失效');
+    expect(f.page.configReady).toBe(false);
+    expect(f.page.layout).toBeUndefined();
+    expect(f.page.editing).toBeUndefined();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+    it('keeps revoked access distinct from a pending connection and its late rejection', async () => {
+      const f = setup(), pending = deferred<void>();
+      f.port.openConnection.mockReturnValueOnce({ ready: pending.promise, close: f.close });
+      f.state.next({ ...f.state.value, fromCache: true, stateFresh: false });
+      const { fixture, root } = await renderPage(f);
+      f.state.next({ ...f.state.value, manifestAccepted: false, accessInvalidated: true, endpoints: [] });
+      pending.reject(new Error('closed'));
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(root.querySelector('[role=alert]')?.textContent).toContain('访问权限已失效');
+      expect(root.querySelector('.connection-hint, .row, .retry, .empty')).toBeNull();
+    });
+
+    async function conflict() {
+      const f = await renderPage();
+      const { page } = f;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '本次未保存' });
+      f.consoles.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+      await page.saveStyle();
+      const { element, update } = renderModal(f.fixture);
       const button = (label: string) => Array.from(element.querySelectorAll('button'))
         .find(item => item.textContent?.includes(label))!;
       const latest = f.source();
@@ -535,7 +635,7 @@ describe('component settings Console/legacy routing', () => {
       latest.layout!.widgets[0].title = '另一处修改的电压';
       latest.layout!.widgets[1].title = '最新温度';
       f.replace(latest);
-      return { ...f, page, latest, button, element, draft: page.editing!.widget, update: () => view.detectChanges() };
+      return { ...f, latest, button, element, draft: page.editing!.widget, update };
     }
 
     it('disables stale Save and only replaces the draft after an explicit second choice', async () => {
@@ -688,7 +788,8 @@ describe('component settings Console/legacy routing', () => {
     const owner = setup(), source = owner.source(); source.capabilities.canEditConsole = false; owner.replace(source);
     await owner.page.load();
     expect(owner.page.configReady).toBe(false);
-    expect(owner.page.error).toBe('读取组件配置失败，请重试。');
+    expect(owner.page.error).toBe('当前账号没有组件配置权限。');
+    expect(owner.page.connectionHint).toBe('');
     owner.oldApisUnused();
   });
 

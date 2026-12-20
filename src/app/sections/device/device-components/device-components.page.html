@@ -19,6 +19,7 @@
         <p class="hint">控制、自动化和定时共用功能名称。留空恢复默认。面板标题可在「改样式」中单独设置。</p>
       }
       @if (aliasError && !aliases) { <p class="error" role="alert">{{ aliasError }}</p> }
+      @if (!editing && connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
     </section>
     @if (saving && !editing) {
       <p class="save-status" role="status">正在保存组件显示设置…</p>
@@ -27,7 +28,9 @@
     @if (error) {
       <div class="error" role="alert">
         <span>{{ error }}</span>
-        <button type="button" class="retry" [disabled]="saving || loading" (click)="load()">重新读取</button>
+        @if (!snapshot?.accessInvalidated) {
+          <button type="button" class="retry" [disabled]="saving || loading" (click)="load()">重新读取</button>
+        }
       </div>
     }
 
@@ -60,7 +63,7 @@
             }
           </div>
         } @empty {
-          <p class="empty">尚未读取到可配置的设备字段。</p>
+          @if (!error && !connectionHint) { <p class="empty">尚未读取到可配置的设备字段。</p> }
         }
       </section>
       @if (aliases) {
@@ -135,6 +138,7 @@
         </div>
         <section class="editor-fields" aria-label="组件属性" tabindex="0">
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
+          @if (connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
           @if (saving) { <p class="save-status" role="status">正在保存组件与页面布局…</p> }
           @if (editing?.invalid) { <p class="validation-hint" role="status">请先修正标出的属性，再保存。</p> }
           @if (editing?.conflicted) {
