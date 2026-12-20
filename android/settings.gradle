@@ -7,12 +7,30 @@ apply from: 'capacitor.settings.gradle'
 // Same JS/plugin identity and SDK versions; maintained Android one-shot fix.
 project(':capacitor-geolocation').projectDir = new File(rootDir, 'geolocation')
 
-// The reviewed WiFiProv SDK adds connection ownership to the provisioning module.
+// The patched plugin requires connection ownership. Older plugins still use
+// Maven, so a sibling SDK must not silently change their dependency graph.
+def wifiProv = findProject(':capacitor-wifiprov')
+def requiresSourceSdk = wifiProv != null && wifiProv.buildFile.isFile() &&
+        wifiProv.buildFile.getText('UTF-8').contains(':wifiprov-esp-provisioning')
 def wifiProvSdkDir = providers.gradleProperty('wifiProvSdkDir').orNull
-if (wifiProvSdkDir) {
-    def sdkModule = new File(file(wifiProvSdkDir), 'provisioning')
-    if (!new File(sdkModule, 'build.gradle').isFile()) {
-        throw new GradleException('wifiProvSdkDir must point to the patched ESP provisioning SDK checkout.')
+if (wifiProvSdkDir == null) {
+    def local = file('local.properties')
+    if (local.isFile()) {
+        def props = new Properties()
+        local.withReader('UTF-8') { props.load(it) }
+        wifiProvSdkDir = props.getProperty('wifiProvSdkDir')
+    }
+}
+if (requiresSourceSdk || wifiProvSdkDir != null) {
+    // Resolve relative to App/android, even when the plugin is a symlink.
+    def sdkRoot = wifiProvSdkDir == null ? file('../../esp-idf-provisioning-android') :
+            (wifiProvSdkDir.trim() ? file(wifiProvSdkDir.trim()) : null)
+    def sdkModule = sdkRoot == null ? null : new File(sdkRoot, 'provisioning')
+    if (sdkModule == null || !new File(sdkModule, 'build.gradle').isFile() ||
+            !new File(sdkModule, 'src/main/java/com/espressif/provisioning/ESPDevice.java').isFile()) {
+        throw new GradleException('WiFiProv needs the patched ESP SDK. Run node tools/prepare-wifiprov-sdk.mjs ' +
+                'from the App root, or set wifiProvSdkDir in android/local.properties to the patched SDK root ' +
+                '(the parent of provisioning). An explicit Gradle property takes precedence.')
     }
     include ':wifiprov-esp-provisioning'
     project(':wifiprov-esp-provisioning').projectDir = sdkModule

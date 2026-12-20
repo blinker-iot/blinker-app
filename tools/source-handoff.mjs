@@ -29,6 +29,7 @@ export const APP_FILES = [
   'device-template/vite.config.ts', 'device-template/index.html',
   'tests/fixtures/time_sync_golden_vectors.properties',
   'tools/source-handoff.mjs', 'tools/source-handoff.test.mjs',
+  'tools/prepare-wifiprov-sdk.mjs',
   'tools/test-access-registration.mjs', 'tools/test-access-registration.tsconfig.json',
   'tools/test-access-registration.vitest.mts', 'tools/test-access-registration.setup.ts',
   'tools/access-ci.mjs', 'tools/access-ci.test.mjs',
@@ -163,6 +164,9 @@ export function exportSource(appRoot, destination, git = 'git') {
     const trees = name === 'blinker-app' ? APP_TREES : ['src', 'android/src'];
     for (const entry of [...files, ...trees]) copyInput(from, to, entry);
     if (name !== 'blinker-app') copyInput(from, to, 'android/proguard-rules.pro', true);
+    if (name === 'capacitor-wifiprov') {
+      copyInput(from, to, 'patches/esp-provisioning-owner-lifecycle.patch', true);
+    }
     const head = spawnSync(git, ['-C', from, 'rev-parse', 'HEAD'], { windowsHide: true, encoding: 'utf8' });
     if (head.status !== 0 || !/^[a-f0-9]{40}$/.test(head.stdout.trim())) throw Error('Git HEAD provenance unavailable');
     provenance[name] = { head: head.stdout.trim(), inputsSha256: hash(JSON.stringify(inventory(to))) };

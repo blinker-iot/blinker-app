@@ -64,9 +64,14 @@ test('six-source closure includes untracked inputs but no caches, signing materi
     'public/custom-panel-runtime/runtime.json', 'public/custom-panel-runtime/atoms.json',
     'public/custom-panel-runtime/template.html']) f.put('blinker-app', file, 'private/generated');
   f.put('capacitor-ntfy', 'dist/plugin.js', 'old dist');
+  f.put('capacitor-wifiprov', 'patches/esp-provisioning-owner-lifecycle.patch', 'SDK patch');
+  f.put('capacitor-wifiprov', 'patches/private.patch', 'unrelated');
   const m = f.create();
   assert.equal(Object.keys(m.provenance).length, 6);
   assert.ok(m.files['blinker-app/src/new-feature.ts']);
+  assert.ok(m.files['blinker-app/tools/prepare-wifiprov-sdk.mjs']);
+  assert.ok(m.files['capacitor-wifiprov/patches/esp-provisioning-owner-lifecycle.patch']);
+  assert.ok(!m.files['capacitor-wifiprov/patches/private.patch']);
   assert.ok(m.files['blinker-app/tests/fixtures/time_sync_golden_vectors.properties']);
   for (const file of ['tools/sync-cloud-beta.mjs', 'tools/cloud-beta.test.mjs',
     'tools/custom-panel/pack.mjs']) {
