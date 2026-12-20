@@ -40,7 +40,7 @@ if (cloudBeta && (localCleartext || process.env['BLINKER_DEBUG_NETWORK_CONFIG_DI
 }
 
 const config: CapacitorConfig = {
-  appId: cloudBeta ? 'iot.diandeng.tech.beta' : 'iot.diandeng.tech',
+  appId: cloudBeta ? 'tech.diandeng.iot.beta' : 'tech.diandeng.iot',
   appName: cloudBeta ? 'Blinker 内测' : '点灯·blinker',
   webDir: 'www',
   // Capacitor's debug bridge logs complete plugin arguments and return values.
@@ -54,7 +54,12 @@ const config: CapacitorConfig = {
   },
   plugins: {
     CapacitorUpdater: appOtaProfile(process.env),
-    ...(wechatId ? { Wechat: { appId: wechatId } } : {}),
+    ...(!cloudBeta ? {
+      Wechat: {
+        appId: wechatId ?? 'wx8e6d58df422fff14',
+        universalLink: 'https://iot.yiyu.pro/wechat/',
+      },
+    } : wechatId ? { Wechat: { appId: wechatId } } : {}),
     ...(bc5 === 'admission' || initialNetwork ? { WiFiProv: { initialCloudWifiCandidate: true } } : {}),
     ...(bc5 ? { BlinkerBc5Checkpoint: { [bc5]: bc5Admission } } : {}),
     ...(sealedInstall === '1' ? { BlinkerWiFiProvAllocation: { enabled: true } } : {}),

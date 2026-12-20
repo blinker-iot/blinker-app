@@ -257,7 +257,7 @@ export class WidgetMapComponent
           text: '高德地图',
           handler: () => {
             window.open(
-              `androidamap://viewMap?sourceApplication=iot.diandeng.tech&lat=${this.latitude}&lon=${this.longitude}&poiname=${this.device.config.customName}&dev=0`
+              `androidamap://viewMap?sourceApplication=tech.diandeng.iot&lat=${this.latitude}&lon=${this.longitude}&poiname=${this.device.config.customName}&dev=0`
             );
           },
         },
@@ -265,7 +265,7 @@ export class WidgetMapComponent
           text: '百度地图',
           handler: () => {
             window.open(
-              `bdapp://map/marker?location=${this.latitude},${this.longitude}&title=${this.device.config.customName}&coord_type=wgs84&src=iot.diandeng.tech`
+              `bdapp://map/marker?location=${this.latitude},${this.longitude}&title=${this.device.config.customName}&coord_type=wgs84&src=tech.diandeng.iot`
             );
           },
         },

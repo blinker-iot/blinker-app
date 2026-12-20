@@ -131,7 +131,7 @@ export function bc5Profile(env) {
 
 export function verifyNativeInputs(config, plugins, profile, expectedAdmission, sealed = false, expectedWechatId) {
   if (profile !== undefined && (!['admission', 'recoveryAdmission', 'initialNetworkAdmission'].includes(profile) || sealed)) throw admissionError();
-  if (config.appId !== 'iot.diandeng.tech.beta' || config.loggingBehavior !== 'none' ||
+  if (config.appId !== 'tech.diandeng.iot.beta' || config.loggingBehavior !== 'none' ||
       config.server?.androidScheme !== 'https' || config.server?.cleartext !== false ||
       Object.hasOwn(config.server, 'url') || !Array.isArray(plugins) ||
       !plugins.some(p => p.pkg === '@aparajita/capacitor-secure-storage' && p.classpath)) {

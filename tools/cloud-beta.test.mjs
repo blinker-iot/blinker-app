@@ -9,7 +9,7 @@ import { bc5Profile, cloudBetaEnvironment, verifyNativeInputs } from './sync-clo
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const read = name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
-const beta = { appId: 'iot.diandeng.tech.beta', loggingBehavior: 'none',
+const beta = { appId: 'tech.diandeng.iot.beta', loggingBehavior: 'none',
   server: { androidScheme: 'https', cleartext: false } };
 const plugins = [{ pkg: '@aparajita/capacitor-secure-storage', classpath: 'SecureStorage' }];
 const cleanNetworkSecurityXml = xml => xml.replace(/^\uFEFF/, '')
@@ -99,8 +99,12 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
     vm.runInNewContext(compiled, sandbox);
     return sandbox.exports.default;
   }
-  assert.equal(config({}).appId, 'iot.diandeng.tech');
+  const standard = config({});
+  assert.equal(standard.appId, 'tech.diandeng.iot');
+  assert.match(standard.plugins.Wechat?.appId ?? '', /^wx[0-9a-f]{16}$/);
+  assert.equal(standard.plugins.Wechat.universalLink, 'https://iot.yiyu.pro/wechat/');
   const selected = config(cloudBetaEnvironment({}));
+  assert.equal(selected.plugins.Wechat, undefined);
   verifyNativeInputs(selected, plugins);
   const productionId = 'wx1111111111111111';
   const betaId = 'wx2222222222222222';
@@ -109,7 +113,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
     pkg: 'capacitor-wechat', classpath: 'tech.diandeng.capacitor.wechat.WechatPlugin',
   }];
   assert.equal(config(both).plugins.Wechat.appId, productionId);
-  assert.equal(config({ BLINKER_BETA_WECHAT_APP_ID: betaId }).plugins.Wechat, undefined);
+  assert.equal(config({ BLINKER_BETA_WECHAT_APP_ID: betaId }).plugins.Wechat.appId, standard.plugins.Wechat.appId);
   assert.equal(config(cloudBetaEnvironment({ BLINKER_WECHAT_APP_ID: productionId })).plugins.Wechat, undefined);
   const configured = config(cloudBetaEnvironment(both));
   assert.equal(configured.plugins.Wechat.appId, betaId);
@@ -132,7 +136,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
 
 test('native gate rejects missing registration, wrong package, remote server and insecure origin', () => {
   verifyNativeInputs(beta, plugins);
-  for (const config of [{ ...beta, appId: 'iot.diandeng.tech.debug' },
+  for (const config of [{ ...beta, appId: 'tech.diandeng.iot.debug' },
     { ...beta, loggingBehavior: 'debug' }, { ...beta, server: { androidScheme: 'http', cleartext: true } },
     { ...beta, server: { ...beta.server, url: 'https://example.com' } }]) {
     assert.throws(() => verifyNativeInputs(config, plugins));

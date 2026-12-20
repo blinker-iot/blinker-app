@@ -6,11 +6,12 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>iot.diandeng.tech</string>
+			<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
 				<string>diandeng</string>
 				<string>tech.diandeng.iot</string>
+				<string>wx8e6d58df422fff14</string>
 			</array>
 		</dict>
 	</array>

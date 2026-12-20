@@ -26,7 +26,7 @@ test('production and company beta both require the explicit OTA pair at native c
     return sandbox.exports.default;
   };
   const pair = { BLINKER_OTA_UPDATE_URL: feed, BLINKER_OTA_PUBLIC_KEY: publicKey };
-  for (const [appId, profile] of [['iot.diandeng.tech', env => env], ['iot.diandeng.tech.beta', cloudBetaEnvironment]]) {
+  for (const [appId, profile] of [['tech.diandeng.iot', env => env], ['tech.diandeng.iot.beta', cloudBetaEnvironment]]) {
     const disabled = resolve(profile({}));
     assert.equal(disabled.appId, appId);
     assert.deepEqual(disabled.plugins.CapacitorUpdater, appOtaProfile({}));
