@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { angularSuites, coreSuites } from './test-access-registration.suites.mjs';
 import { APP_FILES, APP_TREES, PLUGIN_FILES, PLUGINS, REBUILD_CONFIGURATIONS,
   checkLocks, exportSource, inventory, rebuild, rebuildEnvironment, verifySource } from './source-handoff.mjs';
 
@@ -85,6 +86,8 @@ test('six-source closure includes untracked inputs but no caches, signing materi
 
 const accessTestTools = [
   'tools/test-access-registration.mjs',
+  'tools/test-access-registration.suites.mjs',
+  'tools/test-wifiprov.tsconfig.json',
   'tools/test-access-registration.tsconfig.json',
   'tools/test-access-registration.vitest.mts',
   'tools/test-access-registration.setup.ts',
@@ -106,10 +109,7 @@ test('independent-access public test entry and sibling native sources survive so
     f.put('blinker-app', file, fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'));
   }
   const inputs = [
-    ['blinker-app', 'src/app/core/device-v2/ble-direct/access-registration-ports.spec.ts'],
-    ['blinker-app', 'src/app/core/services/device-v2-ble-access-registration.spec.ts'],
-    ['blinker-app', 'src/app/core/services/device-v2-ble-registration-presence.spec.ts'],
-    ['blinker-app', 'src/app/sections/guide/ble-device/ble-device-registration.render.spec.ts'],
+    ...[...coreSuites, ...angularSuites].map(name => ['blinker-app', name]),
     ['blinker-app', 'src/test-setup.ts'],
     ['capacitor-wifiprov', 'src/index.ts'],
     ['capacitor-wifiprov', 'src/definitions.ts'],

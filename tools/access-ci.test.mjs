@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { inputs, plan, FIXED_PLUGINS, TOOLCHAIN, verifyWorkspace } from './access-ci.mjs';
+import { inputs, plan, FIXED_PLUGINS, TOOLCHAIN, verifyWorkspace, provisioningSdk } from './access-ci.mjs';
 
 const valid = { ACCESS_APP_SHA: '1'.repeat(40), ACCESS_WIFIPROV_SHA: '2'.repeat(40),
   ACCESS_LIBRARY_SHA: '3'.repeat(40), ACCESS_ANDROID: 'false' };
@@ -61,6 +61,30 @@ test('Android opt-in adds exactly the existing cloud-beta sync and native compil
     'gradlew', '--no-daemon', ':capacitor-wifiprov:compileDebugJavaWithJavac',
     ':capacitor-wifiprov:testDebugUnitTest', ':app:assembleBeta',
   ] });
+});
+
+test('only verified source SDK Android builds prepare the SDK before the existing beta tasks', () => {
+  const noAndroid = inputs(valid), android = { ...noAndroid, android: true };
+  assert.deepEqual(plan(noAndroid, 'source').steps, plan(noAndroid, 'maven').steps);
+  const legacy = plan(android, 'maven').steps;
+  const patched = plan(android, 'source').steps;
+  assert.deepEqual(patched.slice(0, -4), legacy.slice(0, -2));
+  assert.deepEqual(patched.slice(-4, -2), [
+    { directory: 'blinker-app', command: 'sdkmanager', args: ['platforms;android-35'] },
+    { directory: 'blinker-app', command: 'node', args: ['tools/prepare-wifiprov-sdk.mjs'] },
+  ]);
+  assert.deepEqual(patched.slice(-2), legacy.slice(-2));
+  assert.throws(() => plan(android, 'other'), /Unknown provisioning SDK/);
+});
+
+test('an unknown SDK or a mixed Maven and source build cannot start preparation', () => {
+  const legacy = "implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'";
+  const source = "rootProject.findProject(':wifiprov-esp-provisioning')";
+  const unexpected = () => assert.fail('Should not read a patch');
+  assert.equal(provisioningSdk(legacy, unexpected), 'maven');
+  for (const build of [source, legacy + '\n' + source, legacy.replace('2.4.4', '2.4.5'), '']) {
+    assert.throws(() => provisioningSdk(build, unexpected), /Unreviewed WiFiProv/);
+  }
 });
 
 test('workspace refuses commit/repository/dirty drift before lock checks or any installer', () => {

@@ -1,4 +1,4 @@
-// Manual setup only. Android Studio and Gradle never invoke this download.
+// Explicit manual or Android CI setup only. Gradle sync never invokes this download.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -22,6 +22,12 @@ function git(args, input) {
   return result.stdout.trim();
 }
 
+export function verifiedSdkPatch(text) {
+  const patch = text.replace(/\r\n/g, '\n');
+  if (createHash('sha256').update(patch).digest('hex') !== patchHash) throw Error('WiFiProv SDK 补丁校验失败，未下载。');
+  return patch;
+}
+
 export function prepareWifiProvSdk({ io = fs, run = git } = {}) {
   const stat = name => io.lstatSync(name, { throwIfNoEntry: false });
   const existing = stat(sdk);
@@ -41,11 +47,11 @@ export function prepareWifiProvSdk({ io = fs, run = git } = {}) {
 
   let patch;
   try {
-    patch = io.readFileSync(patchFile, 'utf8').replace(/\r\n/g, '\n');
+    patch = io.readFileSync(patchFile, 'utf8');
   } catch {
     throw Error(`缺少配套补丁 ${patchFile}。请先按 docs/QZL-APP-20261218.md 还原 WiFiProv 插件。`);
   }
-  if (createHash('sha256').update(patch).digest('hex') !== patchHash) throw Error('WiFiProv SDK 补丁校验失败，未下载。');
+  patch = verifiedSdkPatch(patch);
 
   // Reserve the exact path exclusively. Even an empty existing folder is
   // never a clone destination. Keep partial work for inspection on failure.

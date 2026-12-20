@@ -73,12 +73,41 @@ const INTEGRATED_HUNKS = [
       || parts[1] === 'tasks:admin-ble-bootstrap-status'
 `,
 ];
+// The Android directory update (bd6106e0..4d8cfe27) also brought in unrelated
+// account, task and sharing changes. Require the whole reviewed set, in its
+// original context, before comparing with the earlier integrated API. None of
+// these changes are copied into the access candidate.
+const ANDROID_ADDITIONS = [
+  ["  INTERFACE_GENERATE: API_V1_URL + '/interface/generate',", "  CREDITS_ME: API_V1_URL + '/credits/me',"],
+  ["    ALTCHA_CHALLENGE: API_V1_URL + '/auth/altcha/challenge',", String.raw`    PHONE_CODE: API_V1_URL + '/auth/phone/code',
+    PHONE_LOGIN: API_V1_URL + '/auth/phone/login',`],
+  ["    REGIONS: API_V2_URL + '/account/regions',", "    LEGACY_IMPORTS: API_V2_URL + '/account/legacy-imports',"],
+  ["    TASKS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:execute',", "    TASK_SNAPSHOT: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:snapshot',"],
+  ["      deviceKeyV2Url(logicalDeviceId) + '/direct-access/admin',", String.raw`    ORIGINAL_ADMIN: (logicalDeviceId: string) =>
+      deviceKeyV2Url(logicalDeviceId) + '/direct-admin:bootstrap',`],
+  ["    || url === API.INTERFACE_GENERATE", "    || url === API.CREDITS_ME"],
+  ["    || url === API.ACCOUNT.REGIONS", String.raw`    || url === API.ACCOUNT.LEGACY_IMPORTS
+    || (url.startsWith(API.ACCOUNT.LEGACY_IMPORTS + '/')
+      && /^\/(?:preview|sync|(?:devices|diy_devices)\/[0-9a-f]{24})$/.test(url.slice(API.ACCOUNT.LEGACY_IMPORTS.length)))`],
+  ["    return parts[1] === 'manifest'", String.raw`      || (parts[1] === 'direct-admin:bootstrap' && originalUrl === url
+        && parts[0].startsWith('device_') && isLogicalDeviceReferenceId(parts[0]))`],
+  ["      || parts[1] === 'tasks:execute'", "      || (parts[1] === 'tasks:snapshot' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))"],
+];
+const ANDROID_REPLACEMENTS = [
+  ["import { registrationDirectoryEnabled } from './android-lab';", "import { oppoLabEnabled } from './oppo-lab';"],
+  ["    ROOT: API_V1_URL + '/account',", String.raw`    ROOT: API_V1_URL + '/account',
+    DELETION_CODE: API_V1_URL + '/account/deletion-code',`],
+  [String.raw`    RECEIVED_SHARE: (logicalDeviceId: string, shareId: string) =>
+      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId) + '/' + encodeURIComponent(shareId),`, String.raw`    RECEIVED_SHARE: (logicalDeviceId: string) =>
+      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId),`],
+  ["      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && registrationDirectoryEnabled();", "      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');"],
+];
 const REGISTRATION_KEYS = [
   'TITLE', 'DESCRIPTION', 'RECORDS', 'READ', 'CONTINUE', 'CANCEL', 'CLEAR',
   'SELECT_TARGET', 'LOCAL_PENDING', 'PREPARED', 'CLOSED', 'READY_TITLE',
-  'READY_DESCRIPTION', 'PRESENCE_PENDING', 'REJECTED', 'LIMIT', 'EXISTS',
+  'READY_DESCRIPTION', 'PRESENCE_PENDING', 'REJECTED', 'CLOUD_INSTANCE_CONFLICT', 'LIMIT', 'EXISTS',
   'ADMIN_REQUIRED', 'CONTEXT_CHANGED', 'UNSUPPORTED', 'UNCONFIRMED',
-  'REFRESH_FAILED', 'LOAD_RECORDS', 'CANCEL_OPERATION', 'NOT_FOUND', 'WORKING',
+  'REFRESH_FAILED', 'OPEN_FAILED', 'LOAD_RECORDS', 'CANCEL_OPERATION', 'NOT_FOUND', 'WORKING',
 ].map(key => 'BLE_REGISTRATION_' + key).concat('BLE_CLOUD_IDENTITY_CONFLICT');
 
 export function selectAccessApi(base, current) {
@@ -103,6 +132,14 @@ export function selectAccessApi(base, current) {
 }
 
 function withoutUnrelatedApi(text) {
+  if (text.includes(ANDROID_REPLACEMENTS[0][0])) {
+    for (const [anchor, addition] of ANDROID_ADDITIONS) {
+      text = replaceOne(text, anchor + '\n' + addition + '\n', anchor + '\n', 'ACCESS_SOURCE_API_SHAPE');
+    }
+    for (const [current, previous] of ANDROID_REPLACEMENTS) {
+      text = replaceOne(text, current + '\n', previous + '\n', 'ACCESS_SOURCE_API_SHAPE');
+    }
+  }
   if (text.includes(INTEGRATED_GITHUB)) {
     text = replaceOne(text, INTEGRATED_GITHUB, "    GITHUB_LOGIN: API_V1_URL + '/user/oauth/github',\n", 'ACCESS_SOURCE_API_SHAPE');
     for (const part of INTEGRATED_HUNKS) text = replaceOne(text, part, '', 'ACCESS_SOURCE_API_SHAPE');

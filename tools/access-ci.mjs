@@ -1,5 +1,7 @@
 // Explicit source/Android CI only. No deployment, model, account or device calls.
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { verifiedSdkPatch } from './prepare-wifiprov-sdk.mjs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -24,7 +26,22 @@ export function inputs(env) {
   return { ...result, android: env.ACCESS_ANDROID === 'true' };
 }
 
-export function plan(selected) {
+// The manual workflow first verifies the requested WiFiProv commit and clean
+// checkout. Only the reviewed Gradle source and matching patch use a source SDK.
+export function provisioningSdk(build, readPatch) {
+  const source = build.replace(/\r\n/g, '\n');
+  const legacy = source.includes("implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'");
+  if (legacy && !source.includes(':wifiprov-esp-provisioning')) return 'maven';
+  const digest = createHash('sha256').update(source).digest('hex');
+  if (digest !== 'bdfa25938e4b2a2bf857fcfaa224a800ac10699245c896db942735703686226f') {
+    throw Error('Unreviewed WiFiProv SDK dependency');
+  }
+  verifiedSdkPatch(readPatch());
+  return 'source';
+}
+
+export function plan(selected, sdk = 'detect-after-checkout') {
+  if (!['maven', 'source', 'detect-after-checkout'].includes(sdk)) throw Error('Unknown provisioning SDK');
   // Revalidate caller-supplied objects too; no branch names or implicit Android run.
   const value = inputs({ ACCESS_APP_SHA: selected.app, ACCESS_WIFIPROV_SHA: selected.wifiprov,
     ACCESS_LIBRARY_SHA: selected.library, ACCESS_ANDROID: String(selected.android) });
@@ -44,15 +61,20 @@ export function plan(selected) {
   add('blinker-app', 'pnpm', 'install', '--frozen-lockfile', '--ignore-scripts');
   add('capacitor-wifiprov', 'node', '--test', 'test/platform-mode-contract.test.mjs');
   add('blinker-app', 'node', '--test', 'tools/access-ci.test.mjs', 'tools/access-source-selection.test.mjs',
-    'tools/prepare-access-sources.test.mjs', 'tools/source-handoff.test.mjs', 'tools/cloud-beta.test.mjs', 'tools/cloud-bc5-profile.test.mjs');
+    'tools/prepare-access-sources.test.mjs', 'tools/source-handoff.test.mjs', 'tools/prepare-wifiprov-sdk.test.mjs',
+    'tools/cloud-beta.test.mjs', 'tools/cloud-bc5-profile.test.mjs');
   add('blinker-app', 'node', 'tools/test-access-registration.mjs', '--preflight');
   add('blinker-app', 'node', 'tools/test-access-registration.mjs');
   if (value.android) {
+    if (sdk === 'source') {
+      add('blinker-app', 'sdkmanager', 'platforms;android-35');
+      add('blinker-app', 'node', 'tools/prepare-wifiprov-sdk.mjs');
+    }
     add('blinker-app', 'pnpm', 'run', 'sync:cloud-beta');
     add('blinker-app/android', 'sh', 'gradlew', '--no-daemon', ':capacitor-wifiprov:compileDebugJavaWithJavac',
       ':capacitor-wifiprov:testDebugUnitTest', ':app:assembleBeta');
   }
-  return { checkouts, toolchain: TOOLCHAIN, androidRequested: value.android, steps,
+  return { checkouts, toolchain: TOOLCHAIN, androidRequested: value.android, provisioningSdk: sdk, steps,
     scope: 'Finite access-registration source checks; optional cloud-beta Android compilation, never deployment or hardware acceptance',
     serviceGolden: 'HOLD: access-registration-auth.spec.ts/server golden and Service protocol compatibility are not covered',
     libraryCompilation: 'Not run here; require the same library SHA to pass its existing device-v2-ci workflow',
@@ -74,11 +96,10 @@ export function verifyWorkspace(workspace, selected, git = spawnSync) {
     if (query(['status', '--porcelain'])) throw Error(`Checkout is not clean: ${item.directory}`);
   }
   checkLocks(workspace);
-  const sdk = fs.readFileSync(path.join(workspace, 'capacitor-wifiprov/android/build.gradle'), 'utf8');
-  if (!sdk.includes("implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'")) {
-    throw Error('Original WiFiProv SDK 2.4.4 is required');
-  }
-  return expected;
+  const plugin = path.join(workspace, 'capacitor-wifiprov');
+  const sdk = provisioningSdk(fs.readFileSync(path.join(plugin, 'android/build.gradle'), 'utf8'),
+    () => fs.readFileSync(path.join(plugin, 'patches/esp-provisioning-owner-lifecycle.patch'), 'utf8'));
+  return plan(selected, sdk);
 }
 
 function execute(selected, env) {

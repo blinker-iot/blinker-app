@@ -227,3 +227,20 @@ preflight只检查原依赖声明、三份源码和runner存在，不证明插�
 新增维护工具与workflow已纳入原导出白名单。App `.github/workflows/device-v2-access.yml`仅手动、精确SHA／原锁，Android显式选择；私有旁仓缺权限失败，不借服务端部署凭据。固定base测试保留历史，不用提交后的新HEAD作旧输入。Git源码CI需相应历史，不能把无Git的旧交接快照当完整维护测试环境。
 
 新增维护回归、一次隔离产品TS检查及失败停点取[提交计划§7](../../blinker-library/docs/DEVICE_V2_IP4_SOURCE_SUBMISSION_PLAN.md#7-混合源码隔离与匹配-ci-实施2026-11-03)；未重跑95项、构建APK、安装App、发码或真机重测。尚未触发远端CI或提交推送，私有golden发行HOLD不变。
+
+### 10.5 App 3.0 的配网回归与源码筛选（2026-12-21）
+
+在 App 根目录运行下列命令。先安装锁定的依赖，并将匹配的 `capacitor-wifiprov` 插件放在与 App 同级的位置。涉及 Git 对照的测试需要完整历史。
+
+```sh
+node --test tools/access-source-selection.test.mjs tools/prepare-access-sources.test.mjs tools/source-handoff.test.mjs tools/access-ci.test.mjs tools/prepare-wifiprov-sdk.test.mjs
+node tools/test-access-registration.mjs --preflight
+node tools/test-access-registration.mjs
+node tools/test-initial-network.mjs --preflight
+node tools/test-initial-network.mjs
+```
+
+- `test-access-registration.suites.mjs` 列出 15 份核心测试和 2 份 Angular 测试。Angular 的类型检查还包含 7 份核心文件，这些文件只在 Vitest 执行。两种配网入口共用 `test-wifiprov.tsconfig.json`。插件类型从同级源码读取，Capacitor Core 的路径只指向声明，避免把运行时打包进测试而使原生平台的替身失效。
+- `access-source-selection.mjs` 只从当前接口配置中提取注册所需的四段代码。测试把结果与 `3fc39ffb` 的注册代码逐字比较。手机号、积分、旧版导入、分享、任务和原始设备管理的修改不随注册代码迁入。11 种语言各提取 29 个明确列出的键，包括云端实例冲突和打开失败提示。缺少必需字段、键名未知或接口形状改变时先复核。
+- `prepare-access-sources.mjs --out` 保留历史提交前的约束，要求检出 `access-source-files.json` 固定的基线。日常在当前 3.0 工作树上用上方命令验证。隔离筛选的输出仍需单独检查应用依赖是否完整。
+- 手动 CI 仍要求完整提交号与干净的 App、插件和设备库检出。旧版插件沿用 Maven。对使用补丁版 SDK 的插件，CI 核对 Gradle 脚本和补丁，只有显式选中 Android 构建才准备 Android 35 平台和固定版本的乐鑫源码。App 仍使用 Android 36。源码检查不会触发 SDK 下载。若插件版本只在本地存在，远程工作流需要先能检出该版本。
