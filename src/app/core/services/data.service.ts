@@ -145,8 +145,10 @@ export class DataService {
     this.authDataLoader.next(true);
     this.authDataChanged.next();
 
+    let loginWriteId: string | undefined;
     try {
-      await this.persistAuthData(next, scope);
+      if (Capacitor.isNativePlatform()) loginWriteId = this.createInstallationId();
+      await this.persistAuthData(next, scope, undefined, loginWriteId);
 
       if (this._sessionEpoch !== epoch || !this.authMatches(next)
         || !isAuthSessionScopeCurrent(scope) || (binding && !binding.isCurrent())) {
@@ -166,9 +168,14 @@ export class DataService {
 
       try {
         this.getLocalStorage()?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
-        this.getLocalStorage()?.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        const storage = this.getLocalStorage();
+        const marker = storage?.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+        if (marker === '1') storage?.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        else if (loginWriteId && marker?.startsWith('only:')) {
+          storage?.setItem(AUTH_INVALIDATED_STORAGE_KEY, 'only:' + loginWriteId);
+        }
       } catch {
-        // Authentication still succeeds when local storage is unavailable.
+        // Draft cleanup remains best-effort.
       }
 
       if (this._auth) this.committedAuth.add(this._auth);
@@ -182,6 +189,20 @@ export class DataService {
         this.authDataChanged.next();
       }
 
+      // A rejected first login must stay rejected even if the bridge wrote
+      // its record. Roll back memory first so repair cannot await itself or
+      // promote this attempt. Never overwrite an unrelated stored session.
+      if (loginWriteId && this.secureStorageReady) {
+        // A restart during readback must not restore the rejected write.
+        const unmarkAbsentWrite = this.rejectNativeLogin(loginWriteId);
+        const written = await this.authRecordStored({ ...next, ...scope, loginWriteId });
+        try {
+          if (written === false) unmarkAbsentWrite?.();
+          if (written === true) await this.persistCurrentAuth();
+        } catch {
+          this.authStorageCleanupError.next(new Error('Could not reconcile the native session.'));
+        }
+      }
       throw error;
     } finally {
       settled();
@@ -321,9 +342,9 @@ export class DataService {
 
   private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true, requireBound = false): Promise<void> {
     const retry = { epoch, scope: requireBound ? undefined : scope, native: true };
-    const eligible = () => {
+    const eligible = (loginWriteId?: unknown) => {
       if (this._sessionEpoch !== epoch || !current()) return false;
-      const invalidated = this.authIsInvalidated();
+      const invalidated = this.authIsInvalidated(loginWriteId);
       if (invalidated === true) {
         this.failedRestore = undefined;
         return false;
@@ -340,7 +361,7 @@ export class DataService {
       await this.configureSecureStorage();
       if (!eligible()) return;
       const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
-      if (!eligible()) return;
+      if (!eligible(this.isRecord(saved) ? saved['loginWriteId'] : undefined)) return;
       reading = false;
       this.failedRestore = undefined;
 
@@ -351,9 +372,12 @@ export class DataService {
           && (stored['authority'] !== scope.authority || stored['region'] !== scope.region)) return;
         this.restoreAuthData(saved, scope);
       } else if (saved !== null) {
-        await SecureStorage.remove(AUTH_STORAGE_KEY);
-
-        if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
+        try {
+          await SecureStorage.remove(AUTH_STORAGE_KEY);
+        } finally {
+          // A failed acknowledgement does not prove the removal was skipped.
+          if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
+        }
       }
     } catch {
       if (!eligible()) return;
@@ -756,7 +780,8 @@ export class DataService {
     this.user.avatar = this.user.avatar.split('?')[0] + '?date=' + Date.now();
   }
 
-  private async persistAuthData(auth: AuthData, scope = this.authScope, rotationEpoch?: number): Promise<void> {
+  private async persistAuthData(auth: AuthData, scope = this.authScope, rotationEpoch?: number,
+    loginWriteId?: string): Promise<void> {
     if (!scope || !isAuthSessionScopeCurrent(scope)) return;
     this.removeLegacyAuthData();
 
@@ -770,14 +795,15 @@ export class DataService {
     if (!isAuthSessionScopeCurrent(scope)) return;
 
     const save = async (pair: AuthData) => {
-      const record = { ...pair, authority: scope.authority, region: scope.region };
+      const record = { ...pair, authority: scope.authority, region: scope.region,
+        ...(loginWriteId ? { loginWriteId } : {}) };
       try {
         await SecureStorage.set(AUTH_STORAGE_KEY, record);
       } catch (error) {
         if (rotationEpoch === undefined) throw error;
         // A rejected bridge call can still have committed. Never restore a
         // session from this read. Confirm only the exact grant we just wrote.
-        if (this._sessionEpoch === rotationEpoch && await this.rotationStored(record)) return;
+        if (this._sessionEpoch === rotationEpoch && await this.authRecordStored(record)) return;
         // A late native write may have overwritten a logout or another login,
         // even if the bridge also failed to return a readable result.
         if (this._sessionEpoch !== rotationEpoch) await this.persistCurrentAuth();
@@ -798,20 +824,22 @@ export class DataService {
     }
   }
 
-  private async rotationStored(expected: AuthData & Pick<AuthSessionScope, 'authority' | 'region'>): Promise<boolean> {
+  private async authRecordStored(expected: AuthData & AuthSessionScope & { loginWriteId?: string }): Promise<boolean | undefined> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const saved: unknown = await Promise.race([
         SecureStorage.get(AUTH_STORAGE_KEY),
-        new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1_000); }),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1_000); }),
       ]);
+      if (saved === undefined) return undefined;
       return this.isRecord(saved) && saved['invalidated'] === undefined &&
+        saved['loginWriteId'] === expected.loginWriteId &&
         saved['authority'] === expected.authority && saved['region'] === expected.region &&
         saved['uuid'] === expected.uuid && saved['accessToken'] === expected.accessToken &&
         saved['refreshToken'] === expected.refreshToken && saved['tokenType'] === expected.tokenType &&
         saved['token'] === expected.token;
     } catch {
-      return false;
+      return undefined;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
@@ -895,11 +923,47 @@ export class DataService {
     }
   }
 
-  private authIsInvalidated(): boolean | undefined {
+  private authIsInvalidated(loginWriteId?: unknown): boolean | undefined {
     try {
       const storage = this.getLocalStorage();
-      return storage ? storage.getItem(AUTH_INVALIDATED_STORAGE_KEY) === '1' : undefined;
+      if (!storage) return undefined;
+      const marker = storage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      // Legacy records and ordinary rotations do not have a write ID.
+      if (marker === '1') return true;
+      if (!marker || typeof loginWriteId !== 'string') return false;
+      if (marker.startsWith('only:')) return marker !== 'only:' + loginWriteId;
+      return marker.split(',').includes(loginWriteId);
     } catch {
+      return undefined;
+    }
+  }
+
+  // If a rejected write may still be on disk, quarantine just the opaque
+  // login write ID. Never store credentials or discard an unrelated record.
+  private rejectNativeLogin(id: string): (() => void) | undefined {
+    try {
+      const storage = this.getLocalStorage();
+      if (!storage) throw new Error();
+      const marker = storage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      if (marker === '1' || marker?.startsWith('only:')) return;
+      const ids = marker ? marker.split(',') : [];
+      // At saturation, require the next acknowledged login for tagged
+      // records instead of dropping an unresolved ID or growing forever.
+      if (ids.length >= 64) {
+        storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, 'only:');
+        return;
+      }
+      const held = [...ids, id].join(',');
+      storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, held);
+      // A read that rules this write out may release its own marker, never
+      // a newer failure or an explicit logout from another operation.
+      return () => {
+        if (storage.getItem(AUTH_INVALIDATED_STORAGE_KEY) !== held) return;
+        if (marker === null) storage.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        else storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, marker);
+      };
+    } catch {
+      this.authStorageCleanupError.next(new Error('The native login marker is unavailable.'));
       return undefined;
     }
   }
