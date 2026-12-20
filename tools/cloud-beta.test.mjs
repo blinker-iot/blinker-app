@@ -137,6 +137,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
 test('native gate rejects missing registration, wrong package, remote server and insecure origin', () => {
   verifyNativeInputs(beta, plugins);
   for (const config of [{ ...beta, appId: 'tech.diandeng.iot.debug' },
+    { ...beta, appId: 'iot.diandeng.tech.beta' },
     { ...beta, loggingBehavior: 'debug' }, { ...beta, server: { androidScheme: 'http', cleartext: true } },
     { ...beta, server: { ...beta.server, url: 'https://example.com' } }]) {
     assert.throws(() => verifyNativeInputs(config, plugins));
@@ -151,6 +152,11 @@ test('Android beta stays separate from debug local trust and has a guarded nativ
   assert.match(gradle, /beta\s*\{\s*initWith debug\s*applicationIdSuffix "\.beta"/);
   assert.match(gradle, /name == 'preBetaBuild'.*verifyCloudBetaConfig/);
   assert.match(gradle, /android\.sourceSets\.debug\.manifest/);
+  assert.match(gradle, /mainAssets = android\.sourceSets\.getByName\('main'\)\.assets/);
+  assert.match(gradle, /roots = mainAssets\.srcDirs/);
+  assert.match(gradle, /roots\.size\(\) != 1 \|\| betaAssets\.srcDirs\.any/);
+  assert.match(gradle, /def assets = roots\.iterator\(\)\.next\(\)/);
+  assert.doesNotMatch(gradle, /file\('src\/main\/assets/);
   assert.doesNotMatch(gradle, /android\.sourceSets\.beta/);
   assert.match(read('android/app/src/beta/AndroidManifest.xml'), /usesCleartextTraffic="false"/);
 });
