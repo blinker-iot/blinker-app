@@ -134,8 +134,10 @@ export class TimingEditPage implements OnDestroy {
     if (this.revision !== this.timer.revision) { this.error = changed; return; }
     const generation = this.generation, view = this.timer.generation;
     const taskId = this.record.taskId, revision = this.revision;
+    let confirmedAt: number | undefined;
     const alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
-      buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm' }] });
+      buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm',
+        handler: () => { confirmedAt ??= performance.now(); } }] });
     await alert.present();
     if ((await alert.onDidDismiss()).role !== 'confirm' || generation !== this.generation
       || view !== this.timer.generation || !this.timer.canWrite || !this.formLoaded
@@ -143,8 +145,10 @@ export class TimingEditPage implements OnDestroy {
     if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
       this.error = '';
-      if (await this.timer.write({ operation: 'remove', expectedRevision: revision, taskId }, false))
-        await this.returnConfirmed();
+      const intent = { operation: 'remove' as const, expectedRevision: revision, taskId };
+      const confirmed = confirmedAt === undefined ? await this.timer.write(intent, false)
+        : await this.timer.write(intent, false, confirmedAt);
+      if (confirmed) await this.returnConfirmed();
     } catch (error) { this.error = taskErrorText(error); }
   }
   private async returnConfirmed(): Promise<void> {

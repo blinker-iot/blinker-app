@@ -610,7 +610,7 @@ export class TimerService implements OnDestroy {
       this.activeTimings.delete(timing);
     }
   }
-  async write(intent: Mutation, refreshAfter = true): Promise<boolean> {
+  async write(intent: Mutation, refreshAfter = true, confirmedAt?: number): Promise<boolean> {
     this.checkIdleConnection();
     if (this.view === 'create' && intent.operation !== 'create' && intent.operation !== 'initialize') return false;
     if (intent.operation === 'initialize' ? !this.canInitialize : !this.canWrite) return false;
@@ -622,15 +622,15 @@ export class TimerService implements OnDestroy {
     const authorityRecovery = intent.operation === 'initialize' && !!expected.pending;
     return this.mutate((signal, onDispatch, deadline) => authorityRecovery
       ? this.client.synchronizeAuthority(this.id, expected, signal, onDispatch, undefined, deadline)
-      : this.client.submit(this.id, intent, signal, onDispatch, undefined, deadline), refreshAfter, authorityRecovery, intent.operation);
+      : this.client.submit(this.id, intent, signal, onDispatch, undefined, deadline), refreshAfter, authorityRecovery, intent.operation, confirmedAt);
   }
-  async retry(expected: TaskPendingState = this.journal): Promise<boolean> {
+  async retry(expected: TaskPendingState = this.journal, confirmedAt?: number): Promise<boolean> {
     this.checkIdleConnection();
     if (!this.canRetry) return false;
     if (JSON.stringify(expected) !== JSON.stringify(this.journal)) {
       this.fail(new Error('TASK_JOURNAL_CHANGED')); return false;
     }
-    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline, expected), true, false, 'retry');
+    return this.mutate((signal, onDispatch, deadline) => this.client.retry(this.id, signal, onDispatch, undefined, deadline, expected), true, false, 'retry', confirmedAt);
   }
   get canDiscardAuthorityDraft(): boolean {
     return this.canAct && this.readFailed && !this.ready && this.displayedCarrier() === 'ble-typed-v3'
@@ -724,9 +724,18 @@ export class TimerService implements OnDestroy {
     } finally { if (this.controller === controller) this.busy = false; }
   }
   get canReviewPending(): boolean { return this.canAct && this.ready && this.state().creationCount === null && !!this.pending; }
-  private async mutate(send: (signal: AbortSignal, onDispatch: () => void, deadline: number) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry'): Promise<boolean> {
+  private async mutate(send: (signal: AbortSignal, onDispatch: () => void, deadline: number) => Promise<TaskResponse>, refreshAfter = true, authorityRecovery = false, operationKind: TimingOperation = 'retry', confirmedAt?: number): Promise<boolean> {
     const controller = this.controller; if (!controller) return false;
-    const started = performance.now(), operation = ++this.operation;
+    // Retries and authority recovery belong to the journal's original carrier.
+    // Only BLE charges Ionic's dismissal time to the confirmation budget.
+    const recovering = operationKind === 'retry' || authorityRecovery;
+    const bleDispatch = this.usesBle(recovering);
+    const enteredAt = performance.now();
+    const started = bleDispatch && confirmedAt !== undefined ? confirmedAt : enteredAt;
+    if (!Number.isFinite(started) || started < 0 || started > enteredAt) {
+      this.fail(new Error('TASK_SUBMISSION_TIMEOUT'), false, recovering); return false;
+    }
+    const operation = ++this.operation;
     const deadline = started + OPERATION_BUDGET_MS;
     let dispatched: number | undefined, confirmed = false, finished = false;
     const timing = clientTimings.begin('timer', operationKind);
@@ -736,7 +745,7 @@ export class TimerService implements OnDestroy {
       confirmationMs: null,
     }));
     this.busy = true; this.phase = 'submitting'; this.readFailed = false;
-    this.timings = { ...emptyTimings(), bleDispatch: this.usesBle(operationKind === 'retry' || authorityRecovery) };
+    this.timings = { ...emptyTimings(), bleDispatch };
     this.state.update(s => ({ ...s, readbackBusy: false, readbackCode: '' }));
     this.clearTable(); this.error = ''; this.notice = '';
     try {
@@ -768,7 +777,7 @@ export class TimerService implements OnDestroy {
         // A late error cannot authorize inspection of a replacement account's
         // journal. The old intent remains owned by its original client scope.
         try { this.assertCurrent(controller); } catch (changed) { this.fail(changed); return false; }
-        this.fail(error, false, operationKind === 'retry' || authorityRecovery);
+        this.fail(error, false, recovering);
         // A rejection covers only this submission. Inspect the local journal
         // for any earlier unresolved attempt without starting a device readback.
         try {
