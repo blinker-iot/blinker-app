@@ -33,7 +33,7 @@
         </div>
       </section>
     }
-    @if (unknownRecoveries.length && !wifiReceiptUnknown) {
+    @if (unknownRecoveries.length && !wifiReceiptUnknown && !completion) {
       <section class="form-card" aria-labelledby="unknown-recoveries-title">
         <div class="section-title"><div><h2 id="unknown-recoveries-title">待核对的配网</h2></div></div>
         @for (entry of unknownRecoveries; track entry.requestId) {
@@ -479,10 +479,8 @@
           } @else if (!nativeRestartRequired && completed.officialReceipt !== 'rejected' && completed.outcome !== 'ready' && (!usesRekeyPilot || canCheckCompletion)) {
             <button type="button" class="retry-button" [disabled]="!canCheckCompletion" (click)="checkCompletionCloud()">{{ completionChecking ? '正在检查…' : '再次检查状态' }}</button>
           }
-          @if (completed.outcome !== 'ready') {
-            <button type="button" class="retry-button" data-action="return-to-devices" [disabled]="!canReturnToDeviceList"
-              (click)="returnToDeviceList()">返回设备列表</button>
-          }
+          <button type="button" class="retry-button" data-action="return-to-devices" [disabled]="!canReturnToDeviceList"
+            (click)="returnToDeviceList()">返回设备列表</button>
         </div>
         @if (completionActionMessage) {
           <p class="completion-action-message" role="status">{{ completionActionMessage }}</p>

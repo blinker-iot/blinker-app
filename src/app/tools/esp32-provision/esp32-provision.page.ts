@@ -592,7 +592,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       ? this.wifiCloudState === 'online' && this.canCheckWiFiCloud : !!this.completionAttempt;
   }
   get canReturnToDeviceList(): boolean {
-    return !!this.completion && this.completion.outcome !== 'ready' && this.current(this.generation)
+    // A ready result can outlive the checkpoint or a failed device route.
+    // Leaving it only navigates home and shares the entry action's busy guard.
+    return !!this.completion && this.current(this.generation)
       && !this.completionChecking && !this.isProvisioning && !this.completionOpening && !this.checkpointSaving
       && !this.retryingCompletionClose;
   }
@@ -2907,8 +2909,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   canRecoverUnknown(entry: WiFiProvUnknownRecovery): boolean {
-    return this.current(this.generation) && !this.operationBusy && !this.sessionReady && !this.unknownWiFi
-      && this.unknownRecoveries.includes(entry) && wiFiProvUnknownAvailability(entry.checkpoint, Date.now()) === 'available';
+    // Recovery takes over the result and closes the plugin. A foreground
+    // return can drop the selected device without retiring the current receipt.
+    return this.current(this.generation) && !this.operationBusy && !this.sessionReady && !this.isScanning
+      && !this.completion && !this.unknownWiFi && this.unknownRecoveries.includes(entry)
+      && wiFiProvUnknownAvailability(entry.checkpoint, Date.now()) === 'available';
   }
 
   unknownRecoveryMessage(entry: WiFiProvUnknownRecovery): string {

@@ -5,6 +5,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
 import { wiFiProvCompletionResult, WiFiProvOfficialReceipt, WiFiProvCompletionResult } from '../../core/device-v2/provisioning/wifiprov-completion';
+import { createWiFiProvUnknownCheckpoint } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { DataService } from '../../core/services/data.service';
 import { DeviceV2ManagementService } from '../../core/services/device-v2-management.service';
 import { UserService } from '../../core/services/user.service';
@@ -293,6 +294,25 @@ describe('onboarding completion real production template', () => {
     expect(f.card.querySelector('.completion-action-message')?.getAttribute('role')).toBe('status');
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备未能连接 Wi-Fi');
     expect(f.nav.navigateRoot).toHaveBeenCalledOnce(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'unknown'] as const)('keeps a list exit when a ready %s result cannot open the device', async receipt => {
+    const f = await render(receipt, 'online');
+    vi.spyOn(f.page, 'canOpenCompletion', 'get').mockReturnValue(false);
+    f.page.unknownRecoveries = [{ requestId: 'older', name: 'Previous', availability: 'available',
+      context: { logicalDeviceId: 'previous', credentialVersion: 1, locator: 'fixture' },
+      deviceInstanceId: new Uint8Array(16).fill(3), checkpoint: createWiFiProvUnknownCheckpoint(Date.now()) }];
+    f.fixture.componentRef.changeDetectorRef.markForCheck();
+    f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.element.querySelector('#unknown-recoveries-title')).toBeNull();
+    expect(f.page.unknownRecoveries).toHaveLength(1);
+    expect(f.card.querySelector('.primary-button')).toBeNull();
+    const back = f.card.querySelector<HTMLButtonElement>('[data-action="return-to-devices"]');
+    expect(back?.disabled).toBe(false);
+    back!.click(); await f.fixture.whenStable();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
+    expect(f.page.completion).toMatchObject({ officialReceipt: receipt, outcome: 'ready' });
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
   });
 
   it('renders a navigation failure on the existing ready card without hiding success or offering a resend', async () => {

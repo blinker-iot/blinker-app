@@ -6,7 +6,7 @@ import { base64UrlEncode } from '../../core/device-v2/ble-direct/wire';
 import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-wifiprov';
 import type { WiFiProvAllocationRecord } from '../../core/device-v2/provisioning/wifiprov-allocation';
 import { WIFI_PROV_COMPLETION_WINDOW_MS } from '../../core/device-v2/provisioning/wifiprov-completion';
-import { createWiFiProvUnknownCheckpoint } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
+import { createWiFiProvUnknownCheckpoint, WIFI_PROV_UNKNOWN_TTL_MS } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { GatewayHttpError } from '../../core/model/response.model';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
@@ -337,6 +337,45 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.page.canOpenCompletion).toBe(true);
     await f.page.openCompletionDevice();
     expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${context.logicalDeviceId}`);
+    expect(f.page.wifiReceiptUnknown).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled(); noGenericWrites();
+  });
+
+  it('keeps an older recovery hint from replacing a confirmed SoftAP result after a background round trip', async () => {
+    const f = await setup();
+    const previous = { requestId: 'wifiprov-' + '3'.repeat(32), name: 'Previous device',
+      deviceInstanceId: new Uint8Array(16).fill(3), checkpoint: createWiFiProvUnknownCheckpoint(Date.now() - 1000),
+      context: { ...context, logicalDeviceId: 'device_33333333-3333-4333-8333-333333333333' }, availability: 'available' as const };
+    await f.connect(); f.page.unknownRecoveries = [previous];
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    const result = f.page.completion;
+    expect(result).toMatchObject({ officialReceipt: 'confirmed', cloud: 'online' });
+    f.visibility.active.next(false); await turn(); f.visibility.active.next(true); await turn();
+    expect(f.page.sessionReady).toBe(false);
+    expect(f.page.unknownRecoveries).toEqual([previous]);
+    const reads = f.store.load.mock.calls.length;
+    await f.page.recoverUnknownWiFi(previous);
+    expect(f.page.completion).toBe(result);
+    expect(f.page.wifiReceiptUnknown).toBe(false);
+    expect(f.page.canRecoverUnknown(previous)).toBe(false);
+    expect(f.store.load).toHaveBeenCalledTimes(reads); expect(f.store.clearUnknown).not.toHaveBeenCalled();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce(); noGenericWrites();
+  });
+
+  it('can leave an online result after the original SoftAP checkpoint expires without any further device action', async () => {
+    const f = await unknownWiFi();
+    await f.page.checkCompletionCloud();
+    expect(f.page.canOpenCompletion).toBe(true);
+    const reads = f.management.readProvisioningCloudV2.mock.calls.length;
+    vi.setSystemTime(Date.now() + WIFI_PROV_UNKNOWN_TTL_MS);
+    expect(f.page.canOpenCompletion).toBe(false); expect(f.page.canCheckCompletion).toBe(false);
+    await f.page.openCompletionDevice(); await f.page.checkCompletionCloud();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    await f.page.returnToDeviceList();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(reads);
     expect(f.page.wifiReceiptUnknown).toBe(true);
     expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
     expect(f.store.complete).not.toHaveBeenCalled(); noGenericWrites();
