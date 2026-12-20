@@ -94,12 +94,11 @@ export class TimingEditPage implements OnDestroy {
   }
   loadForm(): void {
     if (!this.timer.ready || this.taskNotFound) return;
-    if (this.loaded && !this.formLoaded) this.resetForm();
-    this.error = '';
+    // Reload replaces the entire draft, including fields hidden by the selected schedule.
+    this.resetForm();
     this.loadedScope = this.timer.editScope;
     this.revision = this.timer.revision;
     this.record = this.timer.records.find(record => record.taskId === this.taskId);
-    this.loadedOnce = undefined;
     this.loaded = true;
     if (this.taskId === undefined) { this.selectTarget(this.timer.targets[0]?.key || ''); return; }
     if (!this.record) return;

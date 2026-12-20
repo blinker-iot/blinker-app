@@ -24,7 +24,7 @@
               <span class="task-copy">
                 <span class="task-heading"><strong>{{ scheduleText(record) }}</strong><small>#{{ record.taskId }}</small></span>
                 <span class="task-detail"><strong>{{ timer.targetLabel(record.definition.key, record.definition.valueType) }}：{{ timer.valueLabel(record.definition.key, record.definition.value, record.definition.valueType) }}</strong>
-                  <small>{{ record.definition.enabled ? '定义已启用' : '定义已停用' }} · {{ progressText(record) }}</small></span>
+                  <small>定义{{ progressText(record) }}</small></span>
               </span><i class="fa-light fa-chevron-right row-arrow" aria-hidden="true"></i>
             </button>
             <div class="task-actions">

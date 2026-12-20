@@ -285,6 +285,25 @@ describe('V2 task pages', () => {
     expect(f.timer.write).toHaveBeenCalledWith(expect.objectContaining({ operation: 'replace', taskId: 7, expectedRevision: 2 }), false);
     f.editor.loadForm(); expect(f.editor.revision).toBe(9); expect(f.editor.seconds).toBe(4); expect(f.editor.value).toBe(true);
   });
+  it.each(['new', 'task-7'])('discards the whole schedule draft only on explicit reload for %s', async routeId => {
+    const f = setup(routeId); await f.editor.ionViewWillEnter();
+    const offset = f.editor.utcOffsetMinutes;
+    f.editor.kind = 'weekly'; f.editor.weekdays = 64; f.editor.time = '23:50'; f.editor.utcOffsetMinutes = -210;
+    f.editor.seconds = 12; f.editor.dateTime = '2032-05-06T10:00'; f.editor.enabled = false;
+    f.editor.selectTarget('level'); f.editor.value = '25';
+    f.timer.revision = 9;
+    expect(f.editor.definition()).toEqual({ key: 'level', valueType: 'uint', value: 25, enabled: false,
+      schedule: { kind: 'weekly', minuteOfDay: 1430, weekdays: 64, utcOffsetMinutes: -210 } });
+    f.editor.loadForm();
+    expect(f.editor.revision).toBe(9);
+    expect(f.editor.definition()).toEqual(routeId === 'new'
+      ? { key: 'power', valueType: 'boolean', value: false, enabled: true, schedule: { kind: 'countdown', durationMillis: 1800000 } }
+      : record.definition);
+    expect(f.editor.dateTime).toBe('');
+    f.editor.kind = 'weekly';
+    expect(f.editor.definition().schedule).toEqual({ kind: 'weekly', minuteOfDay: 480, weekdays: 31, utcOffsetMinutes: offset });
+    expect(f.timer.write).not.toHaveBeenCalled();
+  });
   it.each(['task-7', 'new'])('recovers a failed first query through an explicit form load for %s', async routeId => {
     const f = setup(routeId); f.timer.ready = false;
     await f.editor.ionViewWillEnter(); expect(f.editor.formLoaded).toBe(false);
@@ -389,6 +408,27 @@ describe('V2 task pages', () => {
     f.editor.kind = 'countdown'; f.editor.seconds = 0;
     await f.editor.save(); expect(f.timer.write).not.toHaveBeenCalled(); expect(f.timer.ready).toBe(true);
     f.editor.seconds = 3; f.editor.value = '-1'; await f.editor.save(); expect(f.timer.write).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['uint', '0x10'], ['int', '1.0000000000000001'], ['uint', '1e-999'],
+    ['float32', '0b10'], ['float64', '1.0000000000000001'],
+  ])('does not send a different %s action for the typed value %s', async (type, input) => {
+    const f = setup('new'); f.timer.targets[1].valueType = type;
+    await f.editor.ionViewWillEnter(); f.editor.selectTarget('level'); f.editor.value = input;
+    await f.editor.save();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toContain('十进制');
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['uint', '  +120.0 ', 120], ['uint', '1.e2', 100], ['int', '-9007199254740991', Number.MIN_SAFE_INTEGER],
+    ['uint', '9007199254740991', Number.MAX_SAFE_INTEGER], ['float32', '-.5', -0.5],
+    ['float32', '3.4028234663852886e+38', Math.fround(3.4028234663852886e+38)],
+    ['float64', '5e-324', Number.MIN_VALUE], ['float64', '1.7976931348623157e+308', Number.MAX_VALUE],
+  ] as const)('preserves valid %s decimal %s and its exact action', async (type, input, value) => {
+    const f = setup('new'); f.timer.targets[1].valueType = type;
+    await f.editor.ionViewWillEnter(); f.editor.selectTarget('level'); f.editor.value = input;
+    expect(f.editor.definition()).toMatchObject({ valueType: type, value });
   });
   it('enable does not mean Start; Start is explicit and rejects active/claimed countdowns', async () => {
     const f = setup(); f.list.ionViewWillEnter();

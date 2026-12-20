@@ -56,11 +56,11 @@ describe('UI5 task grouping and truthful state rendering', () => {
     expect(cards).toHaveLength(2);
     expect(f.element.querySelector('.task-list')?.classList.contains('surface-card')).toBe(false);
     expect(cards[0].textContent).toContain('#7');
-    expect(cards[0].textContent).toContain('定义已启用');
+    expect(cards[0].querySelector('.task-detail small')?.textContent).toBe('定义已启用 · 等待手动开始');
     expect(cards[0].textContent).toContain('电源开关：开启');
     expect(cards[0].textContent).toContain('开始新倒计时');
     expect(cards[1].textContent).toContain('#9');
-    expect(cards[1].textContent).toContain('定义已停用');
+    expect(cards[1].querySelector('.task-detail small')?.textContent).toBe('定义已停用 · 尚无执行记录');
     expect(cards[1].textContent).not.toContain('开始新倒计时');
     expect(timer.write).not.toHaveBeenCalled();
   });

@@ -1,4 +1,5 @@
 import type { DeviceUiEndpoint, DeviceUiValue } from '../../../core/device-v2/device-ui.port';
+import { decimal, decimalInput } from '../../../core/device-v2/numeric-input';
 import type { HistoryPoint } from '../../../core/device-v2/endpoint-history';
 import type { PageLayoutWidget } from '../../../core/device-v2/page-layout';
 import { PAGE_WIDGET_TONES, PAGE_WIDGET_VARIANTS, PageWidgetOptions, PageWidgetVariant, parsePairs } from '../../../core/device-v2/page-widget';
@@ -78,20 +79,6 @@ export function numeric(value: DeviceUiValue | undefined): number | undefined {
   return undefined;
 }
 
-// Use the decimal spelling of the manifest numbers, including an exponent.
-// Removing zeroes on both ends lets us compare a draft with its Number
-// round trip without rejecting e.g. 0.50 or 5e-1.
-function decimal(raw: string): { digits: string; exponent: number } {
-  const [mantissa, power = '0'] = raw.toLowerCase().split('e');
-  const [whole, fraction = ''] = mantissa.split('.');
-  const digits = (whole + fraction).replace(/^-?0*/, '');
-  if (!digits) return { digits: '0', exponent: 0 };
-  let end = digits.length;
-  while (digits[end - 1] === '0') end--;
-  return { digits: (raw.startsWith('-') ? '-' : '') + digits.slice(0, end),
-    exponent: Number(power) - fraction.length + digits.length - end };
-}
-
 // Scale only finite JS numbers. Never use a user-supplied exponent as
 // the size of a BigInt or allocate it from unbounded keyboard input.
 function decimalGrid(...values: number[]) {
@@ -102,11 +89,9 @@ function decimalGrid(...values: number[]) {
 }
 
 export function numericInput(raw: string): number | undefined {
-  if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) return;
-  const value = Number(raw);
-  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) return;
-  const input = decimal(raw), output = decimal(String(value));
-  if (input.digits === output.digits && input.exponent === output.exponent) return value;
+  const value = decimalInput(raw);
+  if (value === undefined || (Number.isInteger(value) && !Number.isSafeInteger(value))) return;
+  return value;
 }
 
 // A keyboard value is explicit. Unlike a drag, do not silently round it to a

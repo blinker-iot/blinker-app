@@ -1,4 +1,5 @@
 import { TaskCatalog, TaskDefinition, TaskIntent, TaskRecord } from '../../../core/device-v2/tasks/contract';
+import { decimalInput } from '../../../core/device-v2/numeric-input';
 import { DeviceV2EndpointAccess, DeviceV2EndpointKind, DeviceV2Manifest, DeviceV2ManifestConstraints } from '../../../core/protocol/device-v2/types';
 
 export type TaskTarget = TaskCatalog['targets'][number] & { constraints?: DeviceV2ManifestConstraints };
@@ -139,6 +140,7 @@ export function taskErrorText(error: unknown): string {
     TASK_ATTEMPT_WRITE_BUDGET: '设备写入额度不足，' + rejected,
     TASK_ATTEMPT_START_COOLDOWN: '任务仍在启动冷却期，' + rejected,
     TASK_RETRY_LIMIT: '原请求重试次数已用完，请先刷新核对任务。',
+    TASK_NUMBER_INVALID: '请输入有效的十进制数值，检查小数位数和数值范围。',
     TASK_LOCAL_TIME_INVALID: '所选日期或时间在手机当前时区不存在，请重新选择。',
     TASK_CONTRACT_INVALID: '参数或响应不符合任务合同，请核对数值和时间。',
     TASK_ACCOUNT_CHANGED: '账号会话已变化，请重新进入任务页面。',
@@ -154,8 +156,10 @@ export function taskValue(target: TaskTarget, input: string | boolean): TaskDefi
     if (typeof input !== 'boolean') throw new Error('TASK_CONTRACT_INVALID');
     return input;
   }
-  if (typeof input !== 'string' || input.trim() === '') throw new Error('TASK_CONTRACT_INVALID');
-  const value = Number(input);
-  if (!Number.isFinite(value)) throw new Error('TASK_CONTRACT_INVALID');
+  if (typeof input !== 'string') throw new Error('TASK_CONTRACT_INVALID');
+  // The task editor also accepts a leading plus and a trailing dot (e.g. +1.e2).
+  const raw = input.trim().replace(/^\+(?=[\d.])/, '').replace(/^(-?\d+)\.(?=[eE]|$)/, '$1');
+  const value = decimalInput(raw);
+  if (value === undefined) throw new Error('TASK_NUMBER_INVALID');
   return value; // Exact scalar widths/ranges are checked by the shared contract.
 }
