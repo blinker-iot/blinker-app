@@ -349,6 +349,80 @@ describe('MessagePage', () => {
     });
   });
 
+  it('defers an unread receipt returned in background until the same detail resumes once', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    service.markRead.mockResolvedValue({ id: item.id, readAt: 123 });
+    createFixture();
+    const opening = page.openMessage(item);
+    active.next(false); finish(item); await opening;
+    expect(service.markRead).not.toHaveBeenCalled();
+    active.next(true);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledTimes(1));
+    active.next(false); active.next(true);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['close', 'leave', 'account'] as const)('retires a background deferred receipt on %s', async reason => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    createFixture(); const opening = page.openMessage(item);
+    active.next(false); finish(item); await opening;
+    if (reason === 'close') page.closeDetail();
+    if (reason === 'leave') page.ionViewWillLeave();
+    if (reason === 'account') service.sessionEpoch++;
+    active.next(true);
+    await Promise.resolve(); await Promise.resolve();
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('only coordinates the newer detail when two unread details complete in background', async () => {
+    const first = message({ id: 'first', unread: true, readAt: null });
+    const second = message({ id: 'second', unread: true, readAt: null });
+    service.items = [first, second];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    service.markRead.mockResolvedValue({ id: second.id, readAt: 123 });
+    createFixture(); active.next(false);
+    await page.openMessage(first); await page.openMessage(second);
+    expect(service.markRead).not.toHaveBeenCalled();
+    active.next(true);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(second.id));
+  });
+
+  it('does not resend a still pending read on foreground transitions', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (value: { id: string; readAt: number }) => void;
+    service.getMessage.mockResolvedValue(item);
+    service.markRead.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    createFixture(); const opening = page.openMessage(item);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledTimes(1));
+    active.next(false); active.next(true); active.next(false); active.next(true);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+    finish({ id: item.id, readAt: 123 }); await opening;
+  });
+
+  it('does not resend an unknown read after foreground transitions or detail retry', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    service.getMessage.mockResolvedValue(item);
+    service.markRead.mockRejectedValue(new Error('unknown transport outcome'));
+    createFixture(); await page.openMessage(item);
+    active.next(false); active.next(true);
+    await page.openMessage(item);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+    expect(page.detailItem?.unread).toBe(true);
+    service.getMessage.mockResolvedValue({ ...item, unread: false, readAt: 123 });
+    await page.openMessage(item);
+    expect(page.detailItem?.unread).toBe(false);
+    expect(page.detailError).toBe('');
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+  });
+
   it('opens the pushed business message id without requiring it in the list', async () => {
     const item = message({ id: 'pushed-message', unread: false, readAt: 100 });
     service.getMessage.mockResolvedValue(item);

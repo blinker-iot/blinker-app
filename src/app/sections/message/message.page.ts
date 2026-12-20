@@ -109,6 +109,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   deletingMessageId: string | null = null;
 
   private detailRequestId = 0;
+  private deferredRead?: { request: number; epoch: number; item: MessageItem };
+  // A dispatched write may have succeeded even when its response was lost.
+  private readonly readAttempts = new Map<string, number>();
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
   private linkOnEnter?: number;
@@ -241,7 +244,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   ngOnInit(): void {
     this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
       this.foreground = active;
-      if (active) this.scheduleExpiry();
+      if (active) {
+        this.scheduleExpiry();
+        const pending = this.deferredRead;
+        if (pending) void this.coordinateDetailRead(pending.item, pending.request, pending.epoch);
+      }
       else {
         this.cancelExpiry();
         this.inviteRequest.set(null);
@@ -291,6 +298,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.deferredRead = undefined;
     this.cancelExpiry();
     this.notificationSettingsFailed = false;
     this.cancelNotificationReview();
@@ -412,6 +420,10 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (this.destroyed || !this.visible) return;
     const epoch = this.messageService.sessionEpoch;
     const requestId = ++this.detailRequestId;
+    this.deferredRead = undefined;
+    for (const [id, owner] of this.readAttempts) {
+      if (owner !== epoch) this.readAttempts.delete(id);
+    }
     this.detailLoading = true;
     this.detailItem = initialItem;
     this.detailError = '';
@@ -427,21 +439,12 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
 
       this.detailItem = detail;
-      if (!detail.unread) return;
-
-      const readResult = await this.messageService.markRead(detail.id);
-      if (!this.currentRequest(requestId, epoch)) return;
-      if (!readResult) {
-        this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+      if (!detail.unread) {
+        this.readAttempts.delete(detail.id);
         return;
       }
 
-      this.detailItem = {
-        ...detail,
-        readAt: readResult.readAt,
-        unread: false,
-      };
+      await this.coordinateDetailRead(detail, requestId, epoch);
     } catch {
       if (this.currentRequest(requestId, epoch)) {
         this.detailError =
@@ -450,6 +453,44 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     } finally {
       if (this.currentRequest(requestId, epoch)) {
+        this.detailLoading = false;
+        this.scheduleExpiry();
+      }
+    }
+  }
+
+  private async coordinateDetailRead(item: MessageItem, request: number, epoch: number): Promise<void> {
+    if (!this.currentRequest(request, epoch) || this.detailItem !== item || !item.unread) {
+      if (this.deferredRead?.request === request) this.deferredRead = undefined;
+      return;
+    }
+    if (this.readAttempts.get(item.id) === epoch) {
+      this.detailError = '已读状态待确认，请刷新详情。';
+      return;
+    }
+    if (!this.foreground) {
+      this.deferredRead = { item, request, epoch };
+      return;
+    }
+    this.deferredRead = undefined;
+    this.readAttempts.set(item.id, epoch);
+    this.detailLoading = true;
+    try {
+      const result = await this.messageService.markRead(item.id);
+      if (this.readAttempts.get(item.id) === epoch) this.readAttempts.delete(item.id);
+      if (!this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      if (!result) {
+        this.closeDetail();
+        this.actionError = '该消息已不可用，列表已更新';
+        return;
+      }
+      this.detailItem = { ...item, readAt: result.readAt, unread: false };
+    } catch {
+      if (this.currentRequest(request, epoch) && this.detailItem === item) {
+        this.detailError = this.messageService.errorMessage || '已读状态待确认，请刷新详情。';
+      }
+    } finally {
+      if (this.currentRequest(request, epoch)) {
         this.detailLoading = false;
         this.scheduleExpiry();
       }
@@ -515,6 +556,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   private resetDetail(): void {
+    this.deferredRead = undefined;
     this.detailRequestId += 1;
     this.detailItem = null;
     this.detailLoading = false;
