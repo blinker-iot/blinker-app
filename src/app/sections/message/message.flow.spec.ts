@@ -4,6 +4,7 @@ import { HttpClient, HttpErrorResponse, HttpEvent, HttpRequest, HttpResponse } f
 import { convertToParamMap } from '@angular/router';
 import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
+import { GatewayHttpError } from 'src/app/core/model/response.model';
 import { localCapabilities } from 'src/environments/deployment';
 import { environment } from 'src/environments/environment';
 import { MessageItem } from './message.model';
@@ -147,6 +148,109 @@ describe('MessagePage with MessageService', () => {
     await tick();
     expect(page.detailItem?.unread).toBe(false);
     expect(page.unreadTotal).toBe(0);
+  });
+
+  it.each(['detail', 'read', 'delete'] as const)('keeps the unread row on a misleading %s error', async operation => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    const method = operation === 'detail' ? 'GET' : operation === 'read' ? 'POST' : 'DELETE';
+    const url = operation === 'read' ? api.READ('first') : api.DETAIL('first');
+    f.server.override = req => req.method === method && req.url === url ? throwError(() => operation === 'detail'
+      ? new HttpErrorResponse({ status: 503, error: { errorCode: 'MESSAGE_NOT_FOUND' } })
+      : new GatewayHttpError({ httpStatus: 503, code: 'MESSAGE_NOT_FOUND', message: 'internal details' })) : undefined;
+    if (operation === 'delete') await page.deleteMessage(page.messages[0]);
+    else await page.openMessage(page.messages[0]);
+    expect(page.messages).toMatchObject([{ id: 'first', unread: true }]);
+    expect(page.unreadTotal).toBe(1);
+    expect(operation === 'delete' ? page.actionError : page.detailError).toBe('消息服务暂时不可用，请稍后重试。');
+    expect(f.calls.some(c => c.url === api.UNREAD_SUMMARY)).toBe(false);
+  });
+
+  it.each(['HTTP_404', 'MESSAGE_NOT_FOUND'])('requires a message-specific 404 to remove a row (%s)', async code => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.override = req => {
+      if (req.method !== 'DELETE') return undefined;
+      if (code === 'MESSAGE_NOT_FOUND') f.server.items = [];
+      return throwError(() => new GatewayHttpError({ httpStatus: 404, code, message: 'internal details' }));
+    };
+    await page.deleteMessage(page.messages[0]);
+    const missing = code === 'MESSAGE_NOT_FOUND';
+    expect(page.messages).toHaveLength(missing ? 0 : 1);
+    expect(page.unreadTotal).toBe(missing ? 0 : 1);
+    expect(page.actionError).toContain(missing ? '该消息已不可用' : '暂时不可用');
+  });
+
+  it.each([
+    { operation: 'read', reason: 'other id', reply: response({ id: 'other', readAt: 1 }) },
+    { operation: 'read', reason: 'no time', reply: response({ id: 'first' }) },
+    { operation: 'read', reason: 'zero time', reply: response({ id: 'first', readAt: 0 }) },
+    { operation: 'read', reason: 'not final', reply: new HttpResponse({
+      status: 202, body: { status: 200, data: { id: 'first', readAt: 1 } },
+    }) },
+    { operation: 'delete', reason: 'other id', reply: response({ id: 'other', deletedAt: 1 }) },
+    { operation: 'delete', reason: 'bad time', reply: response({ id: 'first', deletedAt: 1.5 }) },
+    { operation: 'delete', reason: 'failed envelope', reply: new HttpResponse({
+      body: { status: 503, data: { id: 'first', deletedAt: 1 } },
+    }) },
+    { operation: 'delete', reason: 'conflicting error', reply: new HttpResponse({
+      body: { status: 200, errorCode: 'MESSAGE_NOT_FOUND', data: { id: 'first', deletedAt: 1 } },
+    }) },
+    { operation: 'all', reason: 'bad count', reply: response({ marked: -1, readAt: 1 }) },
+    { operation: 'all', reason: 'bad time', reply: response({ marked: 1, readAt: '1' }) },
+  ])('keeps state on an unconfirmed $operation receipt ($reason)', async ({ operation, reply }) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    f.server.override = req => req.method === 'GET' ? undefined : of(reply);
+    if (operation === 'read') await page.openMessage(page.messages[0]);
+    else if (operation === 'delete') await page.deleteMessage(page.messages[0]);
+    else await page.markAllRead();
+
+    expect(page.messages).toMatchObject([{ id: 'first', unread: true, readAt: null }]);
+    expect(page.unreadTotal).toBe(1);
+    expect(operation === 'read' ? page.detailError : page.actionError).toContain('待确认');
+    expect(f.calls.filter(c => c.url === api.UNREAD_SUMMARY)).toHaveLength(operation === 'all' ? 1 : 0);
+    if (operation === 'read') {
+      expect(page.detailItem?.unread).toBe(true);
+      page.retryDetail();
+      await tick();
+      expect(page.detailError).toContain('待确认');
+      f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+      page.retryDetail();
+      await tick();
+      expect(page.detailItem?.readAt).toBe(123);
+      expect(page.unreadTotal).toBe(0);
+    }
+    expect(f.calls.filter(c => c.method !== 'GET')).toHaveLength(1);
+  });
+
+  it.each([
+    ['NETWORK_ERROR', '网络连接失败'], ['HTTP_0', '网络连接失败'], ['GATEWAY_TIMEOUT', '超时'],
+  ])('shows a safe detail hint after the interceptor normalizes %s', async (code, hint) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.override = () => throwError(() => new GatewayHttpError({ httpStatus: 0, code, message: 'internal details' }));
+    await page.openMessage(page.messages[0]);
+    expect(page.detailError).toContain(hint);
+    expect(page.detailError).not.toContain('internal');
+    expect(page.detailItem?.unread).toBe(true);
+  });
+
+  it.each([
+    [403, 'ACCOUNT_UNAVAILABLE', '账号权限'],
+    [401, 'AUTH_REQUIRED', '重新登录'],
+  ] as const)('distinguishes access denial from an expired login (%s)', async (httpStatus, code, hint) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    f.server.override = () => throwError(() => new GatewayHttpError({ httpStatus, code, message: 'internal' }));
+    await page.openMessage(page.messages[0]);
+    expect(page.detailError).toContain(hint);
+    if (httpStatus === 403) expect(page.detailError).not.toContain('重新登录');
+    expect(page.unreadTotal).toBe(1);
+    expect(f.calls.map(c => c.method)).toEqual(['GET']);
   });
 
   it('does not open an earlier account link after an in-flight initial list settles', async () => {
