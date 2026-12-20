@@ -6,7 +6,7 @@ const invalid = () => Error('ADMIN_TASK_DEVICE_PROOF_INVALID');
 function check(value: unknown): asserts value { if (!value) throw invalid(); }
 function bytes(value: Uint8Array, length: number, nonzero = true): Uint8Array {
   check(value instanceof Uint8Array && value.length === length && (!nonzero || value.some(Boolean)));
-  return value.slice();
+  return new Uint8Array(value);
 }
 /** Unverified sideframe projection. The MAC is opaque; parsing proves no possession. */
 export function decodeUnverifiedAdminTaskDeviceProof(input: Uint8Array) {
@@ -32,16 +32,28 @@ export async function matchUnverifiedAdminTaskDeviceProof(
   input: Uint8Array, expected: AdminTaskDeviceProofExpectation,
   crypto: Pick<BleDirectCrypto, 'sha256'> = new BleDirectCrypto(),
 ): Promise<void> {
+  await correlatedAdminTaskResultDigest(input, expected, crypto);
+}
+
+/** Same correlation checks as the void API. Only the private holder uses the
+ * detached digest, never a caller-provided digest or a claim of DeviceKey verification. */
+export async function correlatedAdminTaskResultDigest(
+  input: Uint8Array, expected: AdminTaskDeviceProofExpectation,
+  crypto: Pick<BleDirectCrypto, 'sha256'>,
+): Promise<Uint8Array> {
   const p = decodeUnverifiedAdminTaskDeviceProof(input);
   const challenge = bytes(expected.challenge, 138, false);
   check(expected.role2Result instanceof Uint8Array && expected.role2Result.length > 0 && expected.role2Result.length <= 197);
-  const result = expected.role2Result.slice();
+  const result = new Uint8Array(expected.role2Result);
   const binding = bytes(expected.committedSessionBinding, 16);
   const c = decodeAdminTaskChallenge(challenge);
   // Enforce the existing full canonical role-2 format, without claiming its Admin MAC is verified.
   decodeUnverifiedAdminTaskResult(result, challenge);
   check(constantTimeEqual(p.requestId, c.requestId) && constantTimeEqual(p.nonce, c.nonce)
     && constantTimeEqual(p.committedBinding, binding));
-  const digest = await crypto.sha256(result);
-  check(digest instanceof Uint8Array && digest.length === 32 && constantTimeEqual(p.resultSha256, digest));
+  const computed = await crypto.sha256(result);
+  check(computed instanceof Uint8Array && computed.length === 32);
+  const digest = new Uint8Array(computed);
+  check(constantTimeEqual(p.resultSha256, digest));
+  return digest;
 }

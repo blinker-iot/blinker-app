@@ -104,8 +104,8 @@
                         <small>{{ roleLabel(item.share.role) }}{{ item.share.canEditConsole ? ' · 可编辑' : '' }}</small>
                       </span>
                     </a>
-                    <button type="button" class="text-action leave-action" [disabled]="busyDeviceId === item.logicalDeviceId"
-                      [attr.aria-label]="'退出 ' + item.name + ' 的共享'" (click)="leaveShare(item.logicalDeviceId)">退出</button>
+                    <button type="button" class="text-action leave-action" [disabled]="!!busyDeviceId"
+                      [attr.aria-label]="'退出 ' + item.name + ' 的共享'" (click)="leaveShare(item.logicalDeviceId, item.share.shareId)">退出</button>
                   </div>
                 }
               </div>

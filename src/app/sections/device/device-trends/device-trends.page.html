@@ -12,15 +12,45 @@
       <h2>在线记录</h2>
       <p class="runtime-phase">{{ phaseLabel }}</p>
       <p class="policy-note">设置：{{ detail.policy?.enabled ? '已启用' : '未启用' }} · 每 60 秒 · 最多 4 项。最多保留 30 天、每设备 200,000 条；容量上限可能提前移除旧记录。</p>
+      @if (!detail.fields.length && canQuery) {
+        <p class="empty-state">
+          @if (!detail.manifestFingerprint) {
+            还没收到设备的功能列表。请确认设备已联网，再点「只读刷新」。
+          } @else {
+            这台设备暂时没有可定时采样的数值。可先查看状态历史，了解设备上报过哪些变化。
+          }
+        </p>
+        @if (canConfigure && detail.manifestFingerprint) {
+          <details class="sampling-help">
+            <summary>怎样开启趋势记录？</summary>
+            <p>固件需要提供支持实时采样的只读数值。使用新版设备库时，用 <code>blinker::realtime()</code> 声明属性，并用 <code>onSample()</code> 绑定采样函数。仅调用 <code>report()</code> 不会开启周期记录。</p>
+            <p>更新固件并重新联网后，点「只读刷新」，选择要记录的数值并保存。等设备上报后，点「回到最近窗口」查看新样本。</p>
+          </details>
+        }
+        <a class="history-link" [routerLink]="['/device-manager', id, 'storage']">查看状态历史</a>
+      }
       @if (canConfigure) {
+        @if (unavailableFields; as missing) {
+          <p class="policy-note unavailable-fields" role="status">
+            旧设置中的以下项目当前无法记录：{{ missing }}。
+            @if (detail.policy?.enabled && !state().draftEnabled) {
+              保存只会关闭记录，保留原来的项目。
+            } @else if (detail.fields.length) {
+              启用并保存后，只有下方勾选的项目会继续记录。
+            }
+          </p>
+        }
+        @if (detail.fields.length || detail.policy?.enabled) {
         <label class="enabled-control"><input type="checkbox" [ngModel]="state().draftEnabled" (ngModelChange)="setEnabled($event)" [disabled]="state().busy || state().writeBlocked" /><span>启用在线记录</span></label>
-        @if (!detail.fields.length) { <p class="empty-state">当前没有可记录的只读数值实时能力；请先让设备获取并上报匹配的能力目录。</p> }
+        @if (detail.fields.length) {
         <fieldset [disabled]="state().busy || state().writeBlocked"><legend>选择数值功能（最多 4 项）</legend>
           @for (field of detail.fields; track field.key) {
             <label><input type="checkbox" [checked]="state().draftKeys.includes(field.key)" [disabled]="!state().draftKeys.includes(field.key) && state().draftKeys.length >= 4" (change)="selectField(field.key, $any($event.target).checked)" /><span>{{ fieldLabel(field) }}</span></label>
           }
         </fieldset>
+        }
         <button class="secondary-action save-recording-action" type="button" [disabled]="!canSave" (click)="save()">保存记录设置</button>
+        }
       } @else { <p class="readonly-note">仅设备所有者可以更改记录设置；分享用户可按当前权限查看。</p> }
     </section>
   }
@@ -59,7 +89,7 @@
     @if (!state().rows.length) { <p class="surface-card empty-state" role="status">该范围暂无归档样本。未启用、离线或采样间断时不会补点。</p> }
     @for (curve of curves; track curve.key + ':' + curve.type) {
       <section class="surface-card chart-card" aria-label="有界接收时间曲线">
-        <h2>{{ fieldLabel(curve) }}</h2><small>{{ curve.min }} ～ {{ curve.max }} · 已读取 {{ curve.dots.length }} 个点</small>
+        <h2>{{ fieldLabel(curve) }}</h2><small>{{ reading(curve.type, curve.min) }} ～ {{ reading(curve.type, curve.max) }} · 已读取 {{ curve.dots.length }} 个点</small>
         <svg viewBox="0 0 300 100" role="img" [attr.aria-label]="fieldLabel(curve) + '服务器接收时间趋势'">
           @for (path of curve.paths; track $index) { <path [attr.d]="path" /> }
           @for (dot of curve.dots; track $index) { <circle [attr.cx]="dot.x" [attr.cy]="dot.y" r="1.8" /> }
@@ -71,7 +101,7 @@
       <p class="section-label">已读取 {{ state().rows.length }} 条（最多 {{ viewLimit }} 条），最新记录在前；精确大整数仅显示数值，不绘制近似曲线。</p>
       <section class="surface-card history-list" aria-label="真实归档样本">
         @for (row of state().rows; track row.id) {
-          <article class="history-row"><div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ row.state.value }}</span></div>
+          <article class="history-row"><div class="history-main"><strong>{{ fieldLabel(row) }}</strong><span>{{ reading(row.type, row.state.value) }}</span></div>
             <time [attr.datetime]="utcDate(row.receivedAt)">{{ localText(row.receivedAt) }}</time>
             <small>服务器接收时间 · 来源：云端实时采样</small>
           </article>

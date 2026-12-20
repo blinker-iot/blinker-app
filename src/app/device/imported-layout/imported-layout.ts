@@ -1,0 +1,456 @@
+import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
+import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
+import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
+import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
+import { originalStyles } from './original-editor-styles';
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
+import { DataService } from '../../core/services/data.service';
+import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
+import { configList, widgetList } from '../layouter2/widgets/config';
+import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
+import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry } from './original-draft';
+import { OriginalAiStudioComponent } from './original-ai-studio.component';
+import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
+
+type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
+
+// The original Blinker listbar uses iconfont for its first-party symbols.
+const symbols: Record<string, string> = {
+  tex: 'text', btn: 'button', num: 'number', ran: 'slider', col: 'color',
+  tim: 'timer', deb: 'debug', cha: 'chart', map: 'map',
+};
+const tools = widgetList.filter(w => !['wea', 'air'].includes(w.type));
+tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '定时', icon: '' });
+
+@Component({
+  standalone: true,
+  selector: 'app-imported-layout',
+  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent],
+  templateUrl: './imported-layout.html',
+  styleUrls: ['./imported-layout.scss'],
+})
+export class ImportedLayoutComponent implements OnChanges, OnDestroy {
+  private readonly data = inject(DataService);
+  @Input({ required: true }) record!: LegacyImportRecord;
+  @Input() devicePage = false;
+  @Input() connected = false;
+  @Input() allowReconnect = false;
+  @Output() reconnect = new EventEmitter<void>();
+  skin = originalSkin();
+  private savedSkin = originalSkin();
+  choosingSkin?: OriginalSkin;
+  showKeys = false;
+  editorEndpoints: readonly DeviceUiEndpoint[] = [];
+  readonly canControl = (widget: OriginalWidget, field?: DeviceUiEndpoint) => this.enabled(widget, field);
+  menuOpen = false;
+  infoOpen = false;
+  @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() generationScope = '';
+  @Input() generationActive = false;
+  @Input() allowBlank = false;
+  @Input() controlScope = '';
+  @Input() controlEnabled = false;
+  @Input() editable = true;
+  @Input() pending: ReadonlySet<string> = new Set();
+  @Input() errors: ReadonlyMap<string, string> = new Map();
+  @Input() hiddenKeys: readonly string[] = [];
+  @Output() readonly control = new EventEmitter<ImportedCommand>();
+  @Output() readonly editingChange = new EventEmitter<boolean>();
+
+  readonly palette = tools.map(w => ({
+    ...w, icon: symbols[w.type] ? 'original-icons icon-' + symbols[w.type] : w.icon,
+  }));
+
+  availableStyles(w: OriginalWidget) { return originalStyles(w.type); }
+
+  setStyle(w: OriginalWidget, index: number): void {
+    const size = this.availableStyles(w)[index];
+    if (!size) return;
+    w.lstyle = index;
+    w.cols = size.cols;
+    w.rows = size.rows;
+    w.x = Math.min(w.x, 8 - w.cols);
+    w.y = Math.min(w.y, 200 - w.rows);
+  }
+  original?: OriginalDocument;
+  cells: Cell[] = [];
+  editing = false;
+  customized = false;
+  selected?: Cell;
+  form?: OriginalWidget;
+  relocationFor?: OriginalWidget;
+  status = '';
+  studio?: StudioSession;
+  private generatedScope?: string;
+  private storageKey?: string;
+  private epoch = -1;
+  private saved: DraftEntry[] = [];
+  private press?: { x: number; y: number };
+  private top?: HTMLElement;
+  private topObserver?: IntersectionObserver;
+
+  // Keep the original photograph under the toolbar at the top. Once it
+  // scrolls away, give the pinned buttons a solid, readable background.
+  @ViewChild('editStart')
+  set watchTop(ref: ElementRef<HTMLElement> | undefined) {
+    this.topObserver?.disconnect();
+    const marker = this.top = ref?.nativeElement;
+    if (!marker) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      marker.classList.add('scrolled');
+      return;
+    }
+    this.topObserver = new IntersectionObserver(() => this.syncToolbar());
+    this.topObserver.observe(marker);
+  }
+
+  private syncToolbar(): void {
+    const marker = this.top;
+    if (!marker?.isConnected || !marker.clientHeight) return;
+    const header = marker.nextElementSibling;
+    if (!header) return;
+    marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
+  }
+
+  ngOnDestroy(): void { this.topObserver?.disconnect(); }
+
+  ngOnChanges(changes: SimpleChanges): void {
+    if (changes['record'] || changes['allowBlank']) {
+      this.menuOpen = this.infoOpen = false;
+      this.status = '';
+      this.customized = false;
+      this.epoch = this.data.sessionEpoch;
+      this.storageKey = this.draftKey();
+      this.original = readOriginalDocument(this.record.snapshot.layout);
+      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId && !hasLegacyLayout(this.record)) {
+        this.original = { dashboard: [], config: {} };
+      }
+      this.savedSkin = originalSkin(this.original);
+      this.saved = this.original ? entriesOf(this.original) : [];
+      if (this.storageKey && this.original) {
+        try {
+          const raw = localStorage.getItem(this.storageKey);
+          if (raw) {
+            const local = restoreOriginalDraft(raw, this.original);
+            if (local) {
+              this.saved = local;
+              this.savedSkin = restoreOriginalSkin(raw, this.original) ?? this.savedSkin;
+              this.customized = true;
+            }
+            else this.status = '原布局有变化，已显示新同步的版本。';
+          }
+        } catch { this.status = '本机存储暂不可用，已显示原布局。'; }
+      }
+      this.resetBoard(false);
+    }
+    if (changes['hiddenKeys'] || changes['endpoints']) this.editorEndpoints = this.visibleEndpoints();
+    if (this.editing && (!this.editable || this.record.previewOnly)) this.cancel();
+    if (this.generatedScope && this.generatedScope !== this.currentScope()) {
+      this.cancel();
+    } else if (this.studio && (!this.generationActive || this.studio.scopeKey !== this.currentScope())) {
+      this.studio = undefined;
+    } else if (this.studio && changes['endpoints']) {
+      this.studio.endpoints = this.visibleEndpoints();
+    }
+  }
+
+  private resetBoard(editing: boolean): void {
+    this.relocationFor = undefined;
+    this.studio = this.generatedScope = undefined;
+    this.selected = this.form = undefined;
+    this.cells = this.saved.map(entry => cell({ index: entry.index, widget: { ...entry.widget } }));
+    this.choosingSkin = undefined;
+    this.skin = this.savedSkin;
+    this.showKeys = false;
+    this.editing = editing;
+  }
+
+  edit(): void {
+    this.menuOpen = this.infoOpen = false;
+    if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
+    this.resetBoard(true);
+    this.status = '';
+    this.editingChange.emit(true);
+  }
+
+  cancel(): void {
+    if (this.top?.getBoundingClientRect().top < 0) this.top.scrollIntoView?.({ block: 'start' });
+    this.resetBoard(false);
+    this.status = '';
+    this.editingChange.emit(false);
+  }
+
+  openBackground(): void {
+    if (this.editing && !this.studio && !this.form) this.choosingSkin = this.skin;
+  }
+
+  finishBackground(next?: OriginalSkin): void {
+    if (!this.choosingSkin) return;
+    this.skin = next ?? this.choosingSkin;
+    this.choosingSkin = undefined;
+  }
+
+  private draftKey(): string | undefined {
+    const key = originalDraftKey(this.record, this.data.auth);
+    // A missing original has no dashboard identity. Keep this board separate
+    // from a previous import and from future associations of the source.
+    return key && this.allowBlank && this.record.logicalDeviceId
+      ? key + ':blank:' + this.record.logicalDeviceId : key;
+  }
+
+  private sameOwner(): boolean {
+    return this.epoch === this.data.sessionEpoch && !!this.data.auth?.accessToken &&
+      !!this.storageKey && this.storageKey === this.draftKey();
+  }
+
+  get canGenerate(): boolean {
+    return this.generationActive && this.hasGenerationAccess() && !this.form && !this.choosingSkin
+      && this.endpoints.some(field => !this.hiddenKeys.includes(field.key));
+  }
+
+  private hasGenerationAccess(): boolean {
+    return !!this.original && this.devicePage && !!this.generationScope && this.editable && this.sameOwner()
+      && !!this.record.logicalDeviceId && !this.record.previewOnly && !this.record.snapshot.disabled;
+  }
+
+  private currentScope(): string {
+    return this.hasGenerationAccess() ? JSON.stringify([this.record.logicalDeviceId, this.generationScope,
+      this.epoch, this.visibleEndpoints().map(e => [e.id, e.key, e.role, e.valueType, e.manifestKind, e.manifestType,
+        e.readable, e.writable, e.minimum, e.maximum, e.step, e.maxLength, e.unit, e.choices])]) : '';
+  }
+
+  private visibleEndpoints(): DeviceUiEndpoint[] {
+    return this.endpoints.filter(field => !this.hiddenKeys.includes(field.key));
+  }
+
+  openStudio(): void {
+    if (!this.canGenerate || this.studio) return;
+    if (!this.editing && !this.cells.length) this.edit();
+    if (!this.editing) return;
+    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints() };
+    this.status = '';
+  }
+
+  closeStudio(request: StudioSession): void {
+    if (this.studio === request) this.studio = undefined;
+  }
+
+  applyGenerated(request: StudioSession, entries: DraftEntry[]): void {
+    if (!request || this.studio !== request) return;
+    this.closeStudio(request);
+    if (!this.editing || !this.canGenerate || request.scopeKey !== this.currentScope()) return;
+    const keys = new Set<string>();
+    if (!entries.length || entries.some(({ index, widget }) => {
+      if (index !== -1 || keys.has(widget.key) || !this.field(widget)) return true;
+      keys.add(widget.key);
+      return false;
+    })) {
+      this.status = '生成的组件与当前设备不匹配，请重新生成。';
+      return;
+    }
+    this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
+    this.generatedScope = request.scopeKey;
+    this.status = '已应用到草稿，确认后请点保存。';
+  }
+
+  save(): void {
+    if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
+    if (!this.sameOwner()) { this.status = '账号尚未就绪，请重新打开旧界面。'; return; }
+    if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
+    const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
+    try {
+      storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);
+    } catch {
+      this.status = '未能保存到本机，请检查可用空间后重试。';
+      return;
+    }
+    this.savedSkin = this.skin;
+    this.saved = entries;
+    this.customized = true;
+    this.cancel();
+    this.status = '已保存到本机';
+  }
+
+  restore(): void {
+    if (!this.editable || !this.editing || !this.original || this.studio) return;
+    this.generatedScope = undefined;
+    this.skin = originalSkin(this.original);
+    this.cells = entriesOf(this.original).map(cell);
+    this.form = this.selected = undefined;
+    this.status = '已载入原布局，保存后生效。';
+  }
+
+  field(w: OriginalWidget): DeviceUiEndpoint | undefined {
+    return this.hiddenKeys.includes(w.key) ? undefined : originalField(w, this.endpoints);
+  }
+
+  hasUnlinked(): boolean {
+    return this.cells.some(({ widget }) => ['btn','ran','num','inp','col'].includes(widget.type) && !this.field(widget));
+  }
+
+  controlErrors(): string[] {
+    return Array.from(new Set(this.cells.map(({widget}) => this.errors.get(widget.key)).filter(Boolean))) as string[];
+  }
+
+  enabled(w: OriginalWidget, field?: DeviceUiEndpoint): boolean {
+    return !!field && this.controlEnabled && !this.editing && !this.record.previewOnly && !this.record.snapshot.disabled &&
+      !!this.record.logicalDeviceId && !!this.controlScope && !this.pending.has(w.key) &&
+      canUseOriginalControl(w, field);
+  }
+
+  emit(item: Cell, value: unknown): void {
+    const field = this.field(item.widget);
+    if (!this.cells.includes(item) || !field || !this.enabled(item.widget, field)) return;
+    if (!acceptsOriginalCommand(item.widget, field, value)) {
+      this.status = '输入值超出当前设备允许的范围，请检查数值或步长。';
+      return;
+    }
+    this.status = '';
+    this.control.emit({ field, widget: item.widget, value, scope: this.controlScope });
+  }
+
+  beginPress(event: PointerEvent): void {
+    this.press = { x: event.clientX, y: event.clientY };
+  }
+
+  select(item: Cell, event?: MouseEvent): void {
+    const start = this.press;
+    this.press = undefined;
+    if (!this.editing || this.form || this.studio || this.choosingSkin || (event?.detail && start &&
+      Math.hypot(event.clientX - start.x, event.clientY - start.y) > 6)) return;
+    this.selected = item;
+    this.form = { ...item.widget, ...positions(item.grid) };
+    this.status = '';
+  }
+
+  add(type: string): void {
+    if (!this.editing || this.form || this.studio || this.choosingSkin || !this.palette.some(w => w.type === type)) return;
+    if (this.cells.length >= 200) { this.status = '已达到旧布局的组件数量上限。'; return; }
+    const defaults = type === 'tim' ? { type } : configList[type];
+    const { cols, rows } = this.availableStyles(defaults)[0];
+    let id = 1;
+    while (this.cells.some(c => c.widget.key === type + '-' + id)) id++;
+    const reserved: Record<string, string> = { deb: 'debug', vid: 'video', tim: 'timing' };
+    if (reserved[type] && this.cells.some(c => c.widget.type === type)) {
+      this.status = '画布上已有该组件，轻点它即可编辑。'; return;
+    }
+    const form = { ...defaults, ...(type === 'tex' ? { t0: '文本1', t1: '文本2', size: 14, ico: 'fal fa-font' } : {}),
+      bg: 0, cols, rows, lstyle: 0, x: 0, y: 0, key: reserved[type] ?? type + '-' + id };
+    const slot = this.emptySlot(form);
+    if (slot) {
+      this.selected = undefined;
+      this.form = { ...form, ...slot };
+      this.status = '';
+      return;
+    }
+    this.status = '可用空间不足，请先移除一些组件。';
+  }
+
+  closeForm(): void {
+    this.relocationFor = undefined;
+    this.form = this.selected = undefined;
+    this.status = '';
+  }
+
+  private free(w: OriginalWidget, skip?: Cell): boolean {
+    return this.cells.every(item => {
+      const p = item.grid;
+      return item === skip || p.layerIndex !== (w['layerIndex'] ?? 1)
+        || w.x + w.cols <= p.x || p.x + p.cols <= w.x || w.y + w.rows <= p.y || p.y + p.rows <= w.y;
+    });
+  }
+
+  private emptySlot(widget: OriginalWidget, skip?: Cell): { x: number; y: number } | undefined {
+    const candidate = { ...widget };
+    for (let y = 0; y + widget.rows <= 200; y++) {
+      for (let x = 0; x + widget.cols <= 8; x++) {
+        candidate.x = x;
+        candidate.y = y;
+        if (this.free(candidate, skip)) return { x, y };
+      }
+    }
+    return undefined;
+  }
+
+  apply(relocate = false): void {
+    if (!this.form || !this.editing) return;
+    const w = this.form;
+    const moveRequested = relocate && this.relocationFor === w;
+    this.relocationFor = undefined;
+    if (![w.x, w.y, w.cols, w.rows].every(Number.isInteger)
+        || w.x < 0 || w.y < 0 || w.cols < 1 || w.rows < 1 || w.x + w.cols > 8 || w.y + w.rows > 200) {
+      this.status = '请将组件放在 8 列、200 行的画布内。'; return;
+    }
+    const old = this.selected?.grid;
+    let destination: { x: number; y: number } | undefined;
+    if ((!old || old.x !== w.x || old.y !== w.y || old.cols !== w.cols || old.rows !== w.rows || old.layerIndex !== (w['layerIndex'] ?? 1))
+        && !this.free(w, this.selected)) {
+      // Recheck the slot on confirmation in case size or layer changed.
+      // Never move another widget or alter an unchanged legacy overlap.
+      destination = this.emptySlot(w, this.selected);
+      if (!destination) { this.status = '本层没有足够的空位，请缩小组件或更换图层。'; return; }
+      if (!moveRequested) {
+        this.relocationFor = w;
+        this.status = '这里已有组件，可调整位置或移到空位。';
+        return;
+      }
+    }
+    const numeric = hasNumericInput(w);
+    const field = numeric || w.type === 'num' ? this.field(w) : undefined;
+    const { min, max, step } = originalRangeSettings(w, field);
+    if (w.type === 'num' && w.lstyle >= 2 && w.lstyle <= 5 && (!(min < max) || !Number.isFinite(max - min))) {
+      this.status = '表盘最大值应大于最小值。';
+      return;
+    }
+    if (numeric && !originalRange(w, field)) {
+      this.status = min < max && step > 0 && Number.isFinite(max - min)
+        ? '组件范围与设备量程不匹配，请调整最小值和最大值，至少保留两个可用刻度。'
+        : '最大值应大于最小值，步长应大于零。';
+      return;
+    }
+    // Angular emits null when a numeric field is cleared. Persist the value
+    // actually previewed, but do not overwrite a rejected draft or absent field.
+    // Do not turn an inherited pair into a legacy max-only (0..max) scale.
+    if (w.type === 'num' && w['min'] == null && w['max'] == null &&
+        (w['min'] === null || w['max'] === null)) Object.assign(w, { min, max });
+    for (const [key, fallback] of Object.entries({ size: 14, min, max, step })) {
+      if (w[key] === null) w[key] = fallback;
+    }
+    const replacement = cell({ index: this.selected?.index ?? -1, widget: { ...w, ...destination } });
+    if (this.devicePage && (destination || !this.selected)) {
+      // Gridster resolves overlaps into separate drawing layers. Use the
+      // mounted element for this exact cell, never a possibly repeated key.
+      replacement.grid.initCallback = (_, item) => {
+        delete replacement.grid.initCallback;
+        requestAnimationFrame(() => {
+          if (!this.editing || this.form || this.studio || !this.cells.includes(replacement) ||
+              !item.el.isConnected || !item.el.clientHeight) return;
+          const box = item.el.getBoundingClientRect();
+          const page = item.el.closest('.device-page');
+          const header = page?.querySelector('.edit-header')?.getBoundingClientRect().bottom ?? 0;
+          const palette = page?.querySelector('nav')?.getBoundingClientRect().top ?? innerHeight;
+          if (box.top < header || box.bottom > palette) {
+            item.el.scrollIntoView({ block: 'center', inline: 'nearest' });
+            // On Android a programmatic jump inside ion-content can leave
+            // the observer at its old state. Measure after the scroll lands.
+            requestAnimationFrame(() => {
+              if (this.editing && this.cells.includes(replacement)) this.syncToolbar();
+            });
+          }
+        });
+      };
+    }
+    this.cells = this.selected
+      ? this.cells.map(entry => entry === this.selected ? replacement : entry)
+      : [...this.cells, replacement];
+    this.closeForm();
+  }
+
+  remove(): void {
+    if (!this.editing || !this.selected) return;
+    this.cells = this.cells.filter(item => item !== this.selected);
+    this.closeForm();
+  }
+}

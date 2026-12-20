@@ -14,6 +14,22 @@ ion-header.main-tab-header ion-toolbar ion-buttons {
   margin-inline-end: 0;
 }
 
+// The full support menu falls below the tab bar on compact phones.
+ion-button.feedback-shortcut {
+  width: 48px;
+  height: 48px;
+  margin: 0;
+  --padding-start: 0;
+  --padding-end: 0;
+  --border-radius: 12px;
+  --color: var(--ion-color-primary);
+  --background-hover: var(--blinker-surface-muted);
+  --background-activated: var(--blinker-surface-active);
+  font-size: min(0.9375rem, 16px);
+  font-weight: 600;
+  i { font-size: 18px; }
+}
+
 ion-content {
   --background: var(--blinker-bg);
   --overflow: auto;

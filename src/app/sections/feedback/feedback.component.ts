@@ -1,6 +1,9 @@
 import {
   ChangeDetectionStrategy,
+  ChangeDetectorRef,
   Component,
+  inject,
+  NgZone,
   OnDestroy,
   OnInit,
 } from '@angular/core';
@@ -17,7 +20,15 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { TranslatePipe } from '@ngx-translate/core';
-import { FeedbackService } from './feedback.service';
+import {
+  FeedbackDiagnostics,
+  FeedbackOutcomeUnknown,
+  FeedbackService,
+  FeedbackSubmitResult,
+  feedbackHttpStatus,
+} from './feedback.service';
+import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
+import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -30,11 +41,29 @@ interface FeedbackTypeOption {
 }
 
 interface FeedbackDraft {
+  ownerId?: string;
   feedbackType: FeedbackTypeId;
   title: string;
   content: string;
   email: string;
+  includeDiagnostics?: boolean;
+  diagnosticsSnapshot?: FeedbackDiagnosticSnapshot | null;
+  submissionRecorded?: boolean;
+  submissionUnknown?: boolean;
+  submissionStatus?: 'complete' | 'partial';
+  diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
 }
+
+// A router transition can destroy the sender before the Gateway replies.
+// Keep the one in-flight request alive across pages, never across sessions.
+interface FeedbackSubmission {
+  sender: FeedbackPage;
+  draft: string;
+  pages: Set<FeedbackPage>;
+}
+const pendingSubmissions = new WeakMap<DataService, FeedbackSubmission>();
+const DRAFT_CHANGED = '反馈未发送，本机已有更新的草稿。请先复制当前文字，再重新打开反馈页核对。';
+const DRAFT_UNAVAILABLE = '反馈未发送，无法确认草稿已保存。请先复制当前文字，检查本机存储权限或释放空间后重试。';
 
 @Component({
   selector: 'app-feedback',
@@ -54,7 +83,14 @@ interface FeedbackDraft {
   ],
 })
 export class FeedbackPage implements OnInit, OnDestroy {
+  private readonly diagnostics = inject(FeedbackDiagnostics);
+  private readonly zone = inject(NgZone);
+  private readonly changes = inject(ChangeDetectorRef);
   private readonly draftStorageKey = 'blinker_feedback_draft';
+  private readonly sessionEpoch: number;
+  private readonly ownerId?: string;
+  private storedDraft: string | null = null;
+  private unrecognizedDraft = false;
 
   readonly feedbackTypes: readonly FeedbackTypeOption[] = [
     {
@@ -91,9 +127,26 @@ export class FeedbackPage implements OnInit, OnDestroy {
   title = '';
   content = '';
   email = '';
+  includeDiagnostics = true;
+  diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
+  diagnosticsPreview = '';
+  diagnosticsLoading = false;
+  diagnosticsNotice = '';
+  submittedDiagnosticsPreview = '';
+  submissionRecorded = false;
+  submissionUnknown = false;
+  submissionStatus?: 'complete' | 'partial';
+  diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
+  private diagnosticsCollection?: Promise<void>;
+  private captureGeneration = 0;
+  private destroyed = false;
   isSubmitting = false;
   isDone = false;
   errorMessage = '';
+
+  get formLocked(): boolean {
+    return this.isSubmitting || this.submissionRecorded || this.submissionUnknown;
+  }
 
   get selectedTypeLabel(): string {
     return (
@@ -106,31 +159,62 @@ export class FeedbackPage implements OnInit, OnDestroy {
     private feedbackService: FeedbackService,
     private dataService: DataService,
     private navController: NavController
-  ) {}
+  ) {
+    this.sessionEpoch = dataService.sessionEpoch;
+    this.ownerId = dataService.auth?.uuid;
+  }
+
+  isCurrentSession(): boolean {
+    return this.sessionEpoch === this.dataService.sessionEpoch && this.ownerId === this.dataService.auth?.uuid;
+  }
+
+  private activeSubmission(): FeedbackSubmission | undefined {
+    const pending = pendingSubmissions.get(this.dataService);
+    return pending?.sender.isCurrentSession() ? pending : undefined;
+  }
 
   ngOnInit() {
-    this.loadDraft();
+    this.recordAction('FEEDBACK_OPENED');
+    const pending = this.activeSubmission();
+    this.loadDraft(pending);
+    if (pending && pending.sender.storedDraft === this.storedDraft) {
+      pending.pages.add(this);
+      this.isSubmitting = true;
+      this.submittedDiagnosticsPreview = this.diagnosticsPreview;
+      return;
+    }
+    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.formLocked) void this.refreshDiagnostics();
   }
 
   ngOnDestroy(): void {
-    if (!this.isDone) {
+    this.destroyed = true;
+    if (!this.isDone && !this.isSubmitting) {
       this.saveDraft();
     }
   }
 
   selectType(type: FeedbackTypeId): void {
-    if (this.isSubmitting) return;
+    if (this.formLocked) return;
     this.feedbackType = type;
     this.errorMessage = '';
     this.saveDraft();
   }
 
   onFormChange(): void {
+    if (this.formLocked) return;
     this.errorMessage = '';
     this.saveDraft();
   }
 
   async submit(): Promise<void> {
+    if (this.destroyed || !this.isCurrentSession() || this.formLocked) return;
+    // Never queue a form/keyboard submission for a snapshot the user has
+    // not seen yet. Opting out still permits immediate text-only feedback.
+    if (this.includeDiagnostics && this.diagnosticsLoading) return;
+    if (this.activeSubmission()) {
+      this.errorMessage = '上一条反馈正在提交，请稍后再试。';
+      return;
+    }
     const title = this.title.trim();
     const content = this.content.trim();
     const email = this.email.trim();
@@ -155,30 +239,198 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.isSubmitting = true;
     this.errorMessage = '';
 
+    let pending: FeedbackSubmission | undefined;
+    let draftError: string | undefined;
     try {
       const selectedType = this.feedbackTypes.find(
         (type) => type.value === this.feedbackType
       );
+      const snapshot = this.includeDiagnostics ? this.diagnosticsSnapshot : null;
+      // A full WebView restart loses the in-memory request. In that case the
+      // saved draft must remain unavailable for submission until reviewed.
+      const draft = this.serializeDraft(true);
+      draftError = this.writeDraft(draft, true);
+      if (draftError) {
+        this.errorMessage = draftError;
+        return;
+      }
+      pending = { sender: this, draft, pages: new Set([this]) };
+      pendingSubmissions.set(this.dataService, pending);
+      this.submittedDiagnosticsPreview = snapshot ? this.diagnosticsPreview : '';
+      this.recordAction('FEEDBACK_SUBMIT_STARTED');
       const result = await this.feedbackService.newFeedback({
         title,
         content,
         label: selectedType?.gatewayLabel ?? 'other',
         email: email || undefined,
-      });
+      }, snapshot ? {
+        diagnosticsSnapshot: snapshot,
+        // The service checks this after the asynchronous digest, just before POST.
+        isCurrent: () => {
+          if (!this.isCurrentSession()) return false;
+          draftError = this.checkDraftMarker(draft);
+          return !draftError;
+        },
+      } : { diagnosticsSnapshot: null });
 
+      if (!this.isCurrentSession()) return;
       if (!result) {
-        this.errorMessage = '提交失败，请稍后重试';
+        for (const page of pending.pages) page.showFailure('提交失败，请稍后重试');
         return;
       }
 
-      this.isDone = true;
-      this.clearDraft();
+      this.recordAction(result.status === 'partial' ? 'FEEDBACK_SUBMIT_PARTIAL' : 'FEEDBACK_SUBMIT_COMPLETE');
+      for (const page of pending.pages) page.applyReceipt(result, !!snapshot);
     } catch (error) {
-      console.warn('提交反馈失败:', error);
-      this.errorMessage = '网络连接异常，请稍后重试';
+      if (!this.isCurrentSession()) return;
+      this.recordAction('FEEDBACK_SUBMIT_FAILED');
+      for (const page of pending?.pages ?? [this]) {
+        if (draftError) page.errorMessage = draftError;
+        else if (error instanceof FeedbackOutcomeUnknown) page.showUncertainSubmission();
+        else page.showFailure(page.failureMessage(feedbackHttpStatus(error)));
+      }
     } finally {
-      this.isSubmitting = false;
+      if (pending && pendingSubmissions.get(this.dataService) === pending) pendingSubmissions.delete(this.dataService);
+      for (const page of pending?.pages ?? [this]) {
+        page.isSubmitting = false;
+        if (!page.destroyed) page.changes.markForCheck();
+      }
     }
+  }
+
+  private failureMessage(status?: number): string {
+    if (status === 401 || status === 403) return '无法提交反馈，请检查登录状态和账号权限。';
+    if (status === 429) return '反馈提交过于频繁，请稍后再试。';
+    if (status === 400 || status === 413 || status === 422) {
+      return this.includeDiagnostics && this.diagnosticsSnapshot
+        ? '反馈未通过校验，请检查填写内容，或取消附带诊断日志后再提交。'
+        : '反馈未通过校验，请检查填写内容后再提交。';
+    }
+    if (status !== undefined && status >= 400 && status < 500) return '服务器拒绝了本次反馈，请检查后再提交。';
+    return '网络连接异常，请稍后重试';
+  }
+
+  private showFailure(message: string): void {
+    this.errorMessage = message;
+    this.saveDraft();
+  }
+
+  private showUncertainSubmission(): void {
+    this.submissionUnknown = true;
+    this.errorMessage = '提交结果尚未确认，反馈可能已送达。请先核对收件情况，避免重复提交。';
+    this.diagnosticsNotice = this.diagnosticsSnapshot ? '上次提交的诊断预览已保留，接收情况未知。' : '';
+  }
+
+  resumeDraft(): void {
+    if (!this.submissionUnknown || this.isSubmitting || this.destroyed || !this.isCurrentSession()) return;
+    this.submissionUnknown = false;
+    this.errorMessage = '';
+    this.diagnosticsNotice = this.diagnosticsSnapshot ? '已保留上次的诊断日志，可刷新后再提交。'
+      : this.includeDiagnostics ? '未附带日志，可刷新后再提交。' : '';
+    this.saveDraft();
+  }
+
+  private applyReceipt(result: FeedbackSubmitResult, sentSnapshot: boolean): void {
+    this.submissionRecorded = true;
+    this.submissionStatus = result.status;
+    this.diagnosticsReceipt = !sentSnapshot ? 'NOT_INCLUDED'
+      : result.diagnosticsStatus === 'CONFIRMED' ? 'CONFIRMED' : 'UNCONFIRMED';
+    this.describeReceipt();
+    if (result.status === 'partial' || (this.includeDiagnostics && this.diagnosticsReceipt !== 'CONFIRMED')) {
+      this.saveDraft();
+      return;
+    }
+    this.isDone = true;
+    this.clearDraft();
+  }
+
+  onDiagnosticsChange(): void {
+    if (this.formLocked) return;
+    if (!this.includeDiagnostics) {
+      ++this.captureGeneration;
+      this.diagnosticsCollection = undefined;
+      this.diagnosticsLoading = false;
+      this.diagnosticsSnapshot = null;
+      this.diagnosticsPreview = '';
+      this.diagnosticsNotice = '';
+    }
+    this.saveDraft();
+    if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.diagnosticsCollection) void this.refreshDiagnostics();
+  }
+
+  refreshDiagnostics(): Promise<void> {
+    if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
+    const generation = ++this.captureGeneration;
+    this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
+    this.diagnosticsLoading = true;
+    if (this.diagnosticsSnapshot) {
+      this.diagnosticsSnapshot = null;
+      this.diagnosticsPreview = '';
+      this.saveDraft();
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const operation = (async () => {
+      try {
+        // The native metadata timer is independent of UI stability. Retire it in
+        // the same outer zone, then publish the preview on the Angular side.
+        const snapshot = await this.zone.runOutsideAngular(() => Promise.race([
+          Promise.resolve().then(() => this.diagnostics.collect()),
+          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+        ]).finally(() => clearTimeout(timer)));
+        if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
+        if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
+        const owned = validateFeedbackDiagnosticSnapshot(snapshot);
+        const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
+        const preview = this.diagnostics.render(owned);
+        freeze(owned);
+        this.diagnosticsSnapshot = owned;
+        this.diagnosticsPreview = preview;
+        this.diagnosticsNotice = '本次反馈将附带下方的脱敏日志。新错误不会自动加入。';
+        this.saveDraft();
+      } catch {
+        if (generation === this.captureGeneration && !this.destroyed && this.isCurrentSession() && this.includeDiagnostics) {
+          this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。';
+        }
+      } finally {
+        if (generation === this.captureGeneration) {
+          this.diagnosticsCollection = undefined;
+          this.diagnosticsLoading = false;
+          if (!this.destroyed) this.changes.markForCheck();
+        }
+      }
+    })();
+    this.diagnosticsCollection = operation;
+    return operation;
+  }
+
+  private recordAction(code: Parameters<FeedbackDiagnostics['record']>[0]): void {
+    try { this.diagnostics.record(code); } catch { /* Logging cannot prevent feedback. */ }
+  }
+
+  private describeReceipt(): void {
+    const confirmed = this.diagnosticsReceipt === 'CONFIRMED';
+    const missing = this.diagnosticsReceipt === 'NOT_INCLUDED';
+    this.diagnosticsNotice = confirmed ? '本次诊断日志已确认接收。'
+      : missing ? (this.includeDiagnostics ? '未能获取诊断日志，本次只提交了文字。' : '本次未附带诊断日志。')
+      : this.diagnosticsSnapshot ? '本次诊断日志未确认接收，原快照已保留。' : '本次诊断日志未确认接收。';
+    const partial = this.submissionStatus === 'partial';
+    if (partial || (this.includeDiagnostics && !confirmed)) {
+      const saved = confirmed ? '反馈和诊断日志已保存' : '反馈已保存';
+      const pending = partial ? '，后续处理尚未完成' : '';
+      this.errorMessage = saved + pending + '。草稿已保留，请勿重复提交。';
+    }
+  }
+
+  writeNewFeedback(): void {
+    if (this.isSubmitting || (!this.submissionRecorded && !this.submissionUnknown) || !this.isCurrentSession() || this.destroyed) return;
+    this.clearDraft();
+    this.title = ''; this.content = ''; this.email = ''; this.feedbackType = 'device';
+    this.submissionRecorded = false; this.submissionStatus = undefined; this.diagnosticsReceipt = undefined;
+    this.submissionUnknown = false;
+    this.errorMessage = ''; this.isDone = false; this.includeDiagnostics = true;
+    this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; this.submittedDiagnosticsPreview = ''; this.diagnosticsNotice = '';
+    this.saveDraft();
+    void this.refreshDiagnostics();
   }
 
   returnToProfile(): void {
@@ -189,12 +441,22 @@ export class FeedbackPage implements OnInit, OnDestroy {
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
   }
 
-  private loadDraft(): void {
+  private loadDraft(pending?: FeedbackSubmission): void {
     try {
-      const savedDraft = localStorage.getItem(this.draftStorageKey);
+      this.storedDraft = localStorage.getItem(this.draftStorageKey);
+    } catch {
+      // The mounted request can still reattach without persistent storage.
+      if (!pending) return;
+    }
+    try {
+      const attached = pending && pending.sender.storedDraft === this.storedDraft;
+      const savedDraft = attached ? pending.draft : this.storedDraft;
       if (!savedDraft) return;
 
+      this.unrecognizedDraft = true;
       const draft = JSON.parse(savedDraft) as Partial<FeedbackDraft>;
+      if (draft.ownerId !== this.ownerId) return;
+      this.unrecognizedDraft = false;
       if (
         typeof draft.feedbackType === 'string' &&
         this.feedbackTypes.some((type) => type.value === draft.feedbackType)
@@ -204,30 +466,89 @@ export class FeedbackPage implements OnInit, OnDestroy {
       this.title = typeof draft.title === 'string' ? draft.title : '';
       this.content = typeof draft.content === 'string' ? draft.content : '';
       this.email = typeof draft.email === 'string' ? draft.email : '';
-    } catch (error) {
-      console.warn('加载反馈草稿失败:', error);
+      this.includeDiagnostics = draft.includeDiagnostics !== false;
+      this.submissionRecorded = draft.submissionRecorded === true;
+      if (this.submissionRecorded) {
+        this.submissionStatus = draft.submissionStatus === 'partial' ? 'partial' : 'complete';
+        this.diagnosticsReceipt = ['CONFIRMED','UNCONFIRMED','NOT_INCLUDED'].includes(draft.diagnosticsReceipt ?? '') ? draft.diagnosticsReceipt : 'UNCONFIRMED';
+      }
+      if (this.includeDiagnostics && draft.diagnosticsSnapshot) {
+        try {
+          const validated = validateFeedbackDiagnosticSnapshot(draft.diagnosticsSnapshot);
+          this.diagnosticsPreview = this.diagnostics.render(validated);
+          const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
+          freeze(validated);
+          this.diagnosticsSnapshot = validated;
+          this.diagnosticsNotice = '保留的本次脱敏日志；如需更换，请明确刷新。';
+        } catch { this.diagnosticsSnapshot = null; this.diagnosticsPreview = ''; }
+      }
+      if (this.submissionRecorded) this.describeReceipt();
+      else if (!attached && draft.submissionUnknown === true) this.showUncertainSubmission();
+    } catch {
+      console.warn('加载反馈草稿失败');
     }
+  }
+
+  private serializeDraft(submissionUnknown = this.submissionUnknown): string {
+    const draft: FeedbackDraft = {
+      ownerId: this.ownerId,
+      feedbackType: this.feedbackType,
+      title: this.title,
+      content: this.content,
+      email: this.email,
+      includeDiagnostics: this.includeDiagnostics,
+      diagnosticsSnapshot: this.includeDiagnostics ? this.diagnosticsSnapshot : null,
+      submissionRecorded: this.submissionRecorded,
+      submissionUnknown: submissionUnknown || undefined,
+      submissionStatus: this.submissionStatus,
+      diagnosticsReceipt: this.diagnosticsReceipt,
+    };
+    return JSON.stringify(draft);
   }
 
   private saveDraft(): void {
-    try {
-      const draft: FeedbackDraft = {
-        feedbackType: this.feedbackType,
-        title: this.title,
-        content: this.content,
-        email: this.email,
-      };
-      localStorage.setItem(this.draftStorageKey, JSON.stringify(draft));
-    } catch (error) {
-      console.warn('保存反馈草稿失败:', error);
-    }
+    this.writeDraft(this.serializeDraft());
   }
 
   private clearDraft(): void {
+    this.writeDraft(null);
+  }
+
+  private checkDraftMarker(marker: string, previous?: string | null): string | undefined {
     try {
-      localStorage.removeItem(this.draftStorageKey);
-    } catch (error) {
-      console.warn('清除反馈草稿失败:', error);
+      const saved = localStorage.getItem(this.draftStorageKey);
+      if (saved === marker) return;
+      if (saved === previous) {
+        // Some WebViews silently ignore writes. Retain the previous version for retry.
+        this.storedDraft = previous;
+        return DRAFT_UNAVAILABLE;
+      }
+      return DRAFT_CHANGED;
+    } catch {
+      return DRAFT_UNAVAILABLE;
+    }
+  }
+
+  private writeDraft(next: string | null, submitting = false): string | undefined {
+    if (!this.isCurrentSession()) return DRAFT_CHANGED;
+    // Merely opening, refreshing diagnostics or closing must not erase an
+    // unscoped pre-upgrade draft or a different account's remaining draft.
+    if (this.unrecognizedDraft && (submitting || (!this.title.trim() && !this.content.trim() && !this.email.trim()))) {
+      return DRAFT_CHANGED;
+    }
+    try {
+      // Do not let a delayed acknowledgment or destroy overwrite a newer draft.
+      // Even a matching submission marker may belong to a different open page.
+      const current = localStorage.getItem(this.draftStorageKey);
+      if (current !== this.storedDraft && (submitting || current !== next)) return DRAFT_CHANGED;
+      if (next === null) localStorage.removeItem(this.draftStorageKey);
+      else localStorage.setItem(this.draftStorageKey, next);
+      this.storedDraft = next;
+      this.unrecognizedDraft = false;
+      if (submitting && next !== null) return this.checkDraftMarker(next, current);
+    } catch {
+      console.warn('更新反馈草稿失败');
+      return DRAFT_UNAVAILABLE;
     }
   }
 }

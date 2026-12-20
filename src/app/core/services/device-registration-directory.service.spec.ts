@@ -1,16 +1,28 @@
 import '@angular/compiler';
 import { HttpHeaders, HttpResponse } from '@angular/common/http';
-import { BehaviorSubject, NEVER, of, Subject } from 'rxjs';
+import { BehaviorSubject, NEVER, of, Subject, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Capacitor } from '@capacitor/core';
 import { environment } from '../../../environments/environment';
-import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { DataService } from './data.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
+import { API } from '../../configs/api.config';
+import { bleControllerCredentialChanges, CapacitorBleControllerCredentialStore } from '../device-v2/ble-direct/credential-store';
+import { BleDirectCrypto } from '../device-v2/ble-direct/crypto';
+import { base64UrlEncode } from '../device-v2/ble-direct/wire';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+
+const stored = vi.hoisted(() => new Map<string, string>());
+vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
+  getItem: vi.fn(async (key: string) => stored.get(key) ?? null),
+  setItem: vi.fn(async (key: string, value: string) => { stored.set(key, value); }),
+  removeItem: vi.fn(async (key: string) => { stored.delete(key); }),
+  keys: vi.fn(async () => [...stored.keys()]),
+} }));
 
 const labBuild = {
-  production: true, labOtaEnabled: true, labOppoRegistrationDirectory: true,
+  production: true, labOtaEnabled: true, labRegistrationDirectory: true,
   gatewayBaseUrl: 'http://192.168.0.195:17000',
 };
 const original = Object.keys(labBuild).map(key => [key, Object.getOwnPropertyDescriptor(environment, key)] as const);
@@ -30,20 +42,165 @@ function response(id: string, extra = {}) {
 }
 function fixture() {
   const data = new DataService(), active = new BehaviorSubject(true);
-  (data as any)._auth = { uuid: 'owner', accessToken: 'test' };
-  bindAuthSessionScope(data.auth!, captureAuthSessionScope(), () => true);
+  vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+  data.auth = { uuid: 'owner', accessToken: 'test', refreshToken: 'fixture', tokenType: 'Bearer' };
   data.device = { dict: { [cloud]: card(cloud), [ble]: card(ble) }, list: ids.slice() };
   const get = vi.fn((url: string) => of(response(url.includes(cloud) ? cloud : ble)));
   const directory = new DeviceRegistrationDirectoryService({ get } as any, data, { active } as any);
   return { get, data, active, directory, refresh: () => directory.refresh(new AbortController().signal) };
 }
 
-describe('foreground OPPO registration directory', () => {
+// Use the production credential-store notifications, including both references to
+// one root. Only the native secure-storage adapter and HTTP transport are fakes.
+async function presenceFixture(shared = true) {
+  const h = fixture();
+  const bytes = (n: number, b: number) => new Uint8Array(n).fill(b);
+  const store = new CapacitorBleControllerCredentialStore(() => ({ authority: API.BASE_URL, accountId: 'owner' }));
+  await store.save({ source: 'wifiprov', state: 'active', logicalDeviceId: cloud,
+    deviceInstanceId: bytes(16, 1), accessEpoch: 1, controllerId: bytes(16, 2), controllerSecret: bytes(32, 3),
+    credentialVersion: 1, permissions: 15, cloudContext: { credentialVersion: 1, locator: base64UrlEncode(bytes(16, 4)) },
+    intentId: new Uint8Array(), commitId: new Uint8Array(), receipt: new Uint8Array() });
+  const key = { state: 'current' as const, accessEpoch: 1, version: 2, key: bytes(16, 10) };
+  const rootBindingId = base64UrlEncode(bytes(16, 6));
+  const pair = { rootBindingId, materialOwnerLogicalDeviceId: cloud, sourceLogicalDeviceId: cloud,
+    targetLogicalDeviceId: ble, sourceProduct: 'cloud', targetProduct: 'ble_direct' };
+  h.get.mockImplementation(url => of(response(url.includes(cloud) ? cloud : ble, pair)));
+  if (shared) {
+    const expectedRoot = { deviceInstanceId: base64UrlEncode(bytes(16, 1)), accessEpoch: 1,
+      controllerId: base64UrlEncode(bytes(16, 2)), credentialVersion: 1 as const,
+      adminFingerprint: base64UrlEncode(await new BleDirectCrypto().adminFingerprint(bytes(16, 2), bytes(32, 3))),
+      cloudCredentialVersion: 1 };
+    const intentId = base64UrlEncode(bytes(16, 7));
+    await store.prepareAccessRegistrationReference({ sourceLogicalDeviceId: cloud, targetLogicalDeviceId: ble,
+      rootBindingId, bindingRevision: 1, intentId, commitId: bytes(16, 8), expectedRoot });
+    await store.confirmAccessRegistrationReference(ble, intentId);
+    for (const id of ids) await store.applyRegistrationPresence({ contract: 'access-registration-presence-v1',
+      logicalDeviceId: id, rootBindingId, bindingRevision: 1, expectedRoot, materialOwnerLogicalDeviceId: cloud,
+      canWritePresence: id === cloud, keys: [] });
+  }
+  await h.refresh();
+  const old = h.directory.alternate(cloud);
+  expect(old?.ble).toBe(ble);
+  h.get.mockClear();
+  return { ...h, old, store, rootBindingId, rotate: () => shared
+    ? store.replaceRegistrationPresenceKeys(cloud, [key]) : store.replacePresenceKeys(cloud, [key]) };
+}
+
+describe('foreground Android lab registration directory', () => {
   beforeEach(() => {
+    stored.clear();
     Object.assign(environment, labBuild);
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
     vi.stubGlobal('localStorage', { getItem: () => null });
+  });
+  it.each([true, false])('checks a visible pair once after nearby key rotation (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+      await h.rotate();
+      expect(h.get).toHaveBeenCalledTimes(2);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each(['background', 'account', 'failed', 'disagree'] as const)(
+    'never brings back the previous pair across a presence change (%s)', async condition => {
+      const h = await presenceFixture();
+      try {
+        vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+          expect(h.directory.project(ids)).toEqual(ids);
+          expect(h.get).not.toHaveBeenCalled();
+          if (condition === 'failed') throw Error('write failed');
+          if (condition === 'background') h.active.next(false);
+          if (condition === 'account') { (h.data as any)._sessionEpoch++; h.data.authDataChanged.next(); }
+          if (condition === 'disagree') h.get.mockReturnValueOnce(of(response(ble, { bindingRevision: 2 })));
+          stored.set(key, value);
+        });
+        if (condition === 'failed') await expect(h.rotate()).rejects.toThrow();
+        else await h.rotate();
+        await Promise.resolve();
+        expect(h.get).toHaveBeenCalledTimes(condition === 'disagree' ? 2 : 0);
+        expect(h.directory.project(ids)).toEqual(ids);
+        expect(h.directory.alternate(cloud)).toBeUndefined();
+      } finally { h.directory.ngOnDestroy(); }
+    });
+
+  it.each([true, false])('keeps the old link retired if a nearby key write fails during renewal (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    const observer = vi.fn(), subscription = bleControllerCredentialChanges.subscribe(observer);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async () => {
+        expect(h.directory.alternate(cloud)).toBeUndefined();
+        expect(await h.data.replaceAuthData(h.data.auth!, {
+          accessToken: 'renewed', refreshToken: 'new-refresh', tokenType: 'Bearer',
+        })).toBe(true);
+        throw Error('nearby write failed');
+      });
+      await expect(h.rotate()).rejects.toThrow('nearby write failed');
+      if (!shared) expect(observer).not.toHaveBeenCalled();
+      expect(h.get).not.toHaveBeenCalled();
+      expect(h.directory.project(ids)).toEqual(ids);
+    } finally { subscription.unsubscribe(); h.directory.ngOnDestroy(); }
+  });
+
+  it.each([true, false])('uses only the final room after nearby keys are committed (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+        h.directory.reconcileVisible([cloud]);
+        h.directory.reconcileVisible(ids);
+        expect(h.get).not.toHaveBeenCalled();
+        stored.set(key, value);
+      });
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it.each([true, false])('defers even a replacement inventory during a nearby key write (shared=%s)', async shared => {
+    const h = await presenceFixture(shared);
+    try {
+      vi.mocked(SecureStorage.setItem).mockImplementationOnce(async (key, value) => {
+        h.data.deviceDataLoader.next(true);
+        await h.refresh();
+        expect(h.get).not.toHaveBeenCalled();
+        expect(h.directory.project(ids)).toEqual(ids);
+        stored.set(key, value);
+      });
+      await h.rotate();
+      await Promise.resolve();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it('allows an explicit new read after a nearby write has failed and fully settled', async () => {
+    const h = await presenceFixture(false);
+    try {
+      vi.mocked(SecureStorage.setItem).mockRejectedValueOnce(Error('storage refused'));
+      await expect(h.rotate()).rejects.toThrow('storage refused');
+      expect(h.get).not.toHaveBeenCalled();
+      await h.refresh();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it('keeps a retired root separate and does not refetch its old server pair', async () => {
+    const h = await presenceFixture();
+    try {
+      await h.store.invalidateRootReferences(h.rootBindingId);
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.get).not.toHaveBeenCalled();
+    } finally { h.directory.ngOnDestroy(); }
   });
   afterEach(() => {
     for (const [key, descriptor] of original) {
@@ -89,9 +246,9 @@ describe('foreground OPPO registration directory', () => {
 
   it('never reads for a disabled profile, shared card, missing tenant or offline catalog', async () => {
     const h = fixture();
-    Object.assign(environment, { labOppoRegistrationDirectory: false });
+    Object.assign(environment, { labRegistrationDirectory: false });
     await h.refresh();
-    Object.assign(environment, { labOppoRegistrationDirectory: true });
+    Object.assign(environment, { labRegistrationDirectory: true });
     h.data.device.dict[cloud].config.isShared = true;
     await h.refresh();
     h.data.device.dict[cloud].config.isShared = false;
@@ -101,6 +258,62 @@ describe('foreground OPPO registration directory', () => {
     h.data.deviceLoadError.next(Error('offline'));
     await h.refresh();
     expect(h.get).not.toHaveBeenCalled();
+    expect(h.directory.project(ids)).toEqual(ids);
+    h.directory.ngOnDestroy();
+  });
+
+  it('does not query a mixed view with no eligible same-tenant pair', async () => {
+    const h = fixture();
+    h.data.device.dict[ble].tenantId = 'unrelated';
+    await h.refresh();
+    expect(h.get).not.toHaveBeenCalled();
+    h.data.device.dict[ble].tenantId = 'same';
+    await h.directory.refresh(new AbortController().signal, [cloud]);
+    expect(h.get).not.toHaveBeenCalled();
+    h.directory.ngOnDestroy();
+  });
+
+  it('reads one BLE candidate and only its named visible Cloud peer in a large directory', async () => {
+    const h = fixture();
+    for (let index = 1; index <= 100; index++) {
+      const id = 'device_22222222-2222-4222-8222-' + String(index).padStart(12, '0');
+      h.data.device.list.push(id);
+      h.data.device.dict[id] = { ...card(id), cloudEnabled: true };
+    }
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(2);
+    expect(h.get.mock.calls[0][0]).toContain('/' + ble + '/registration-binding');
+    expect(h.get.mock.calls[1][0]).toContain('/' + cloud + '/registration-binding');
+    expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list.filter(id => id !== ble));
+    h.directory.ngOnDestroy();
+  });
+
+  it.each([401, 403, 404, 429, 503])('stops an unsupported or rejected directory read (%i) and retires the previous pair', async httpStatus => {
+    const h = fixture();
+    const other = 'device_33333333-3333-4333-8333-333333333333';
+    h.data.device.list.push(other);
+    h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+    await h.refresh();
+    expect(h.directory.project(ids)).toEqual([cloud]);
+    h.get.mockClear();
+    h.get.mockReturnValueOnce(throwError(() => ({ httpStatus })));
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(1);
+    expect(h.directory.project(ids)).toEqual(ids);
+    expect(h.directory.alternate(cloud)).toBeUndefined();
+    h.directory.ngOnDestroy();
+  });
+
+  it('does not follow an invisible or foreign peer named in a server response', async () => {
+    const h = fixture();
+    const foreign = 'device_33333333-3333-4333-8333-333333333333';
+    const other = 'device_44444444-4444-4444-8444-444444444444';
+    h.data.device.list.push(foreign, other);
+    h.data.device.dict[foreign] = { ...card(foreign), cloudEnabled: true, tenantId: 'foreign' };
+    h.data.device.dict[other] = { ...card(other), cloudEnabled: true };
+    h.get.mockReturnValueOnce(of(response(ble, { targetLogicalDeviceId: foreign })));
+    await h.refresh();
+    expect(h.get).toHaveBeenCalledTimes(1);
     expect(h.directory.project(ids)).toEqual(ids);
     h.directory.ngOnDestroy();
   });

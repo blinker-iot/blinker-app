@@ -7,6 +7,7 @@ import {
   HttpTestingController,
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
+import { Component, NgZone } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { API, isGatewayUrl } from 'src/app/configs/api.config';
@@ -15,6 +16,11 @@ import { DataService } from 'src/app/core/services/data.service';
 import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { MessageItem, MessagePage, UnreadSummary } from './message.model';
 import { MessageService } from './message.service';
+
+@Component({ template: '{{ inbox.items[0]?.title }}|{{ inbox.unreadTotal }}' })
+class InboxPreview {
+  inbox!: MessageService;
+}
 
 const originalDeployment = environment.deployment;
 beforeEach(() => { environment.deployment = localCapabilities; });
@@ -32,6 +38,7 @@ describe('MessageService', () => {
   };
   let appVisibility: { active: BehaviorSubject<boolean> };
   let ntfyMessageIds: Subject<string>;
+  let inboxRecovered: Subject<() => boolean>;
 
   beforeEach(() => {
     dataService = {
@@ -47,6 +54,7 @@ describe('MessageService', () => {
     };
     appVisibility = { active: new BehaviorSubject(true) };
     ntfyMessageIds = new Subject<string>();
+    inboxRecovered = new Subject<() => boolean>();
 
     TestBed.configureTestingModule({
       providers: [
@@ -59,7 +67,7 @@ describe('MessageService', () => {
       TestBed.inject(HttpClient),
       dataService as unknown as DataService,
       appVisibility as unknown as AppVisibilityService,
-      { messageIds$: ntfyMessageIds } as unknown as NtfyService,
+      { messageIds$: ntfyMessageIds, inboxRecovered$: inboxRecovered } as unknown as NtfyService,
     );
     httpTesting = TestBed.inject(HttpTestingController);
   });
@@ -135,6 +143,81 @@ describe('MessageService', () => {
     const rejection = expect(mismatched).rejects.toThrow('Message identity mismatch');
     httpTesting.expectOne(API.MESSAGE.DETAIL('target')).flush(envelope(message('other')));
     await rejection;
+  });
+
+  it.each(['network', 'unavailable', 'invalid'] as const)(
+    'keeps the new list and its cursor if only the unread count fails (%s)', async kind => {
+      const first = service.loadFirst();
+      const old = { total: 8, categories: { device_sharing: 8 }, beforeCursor: 'old' };
+      flushFirstPage([message('old')], null, old);
+      await first;
+      const next = service.refresh();
+      const badge = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      if (kind === 'invalid') badge.flush(envelope({ ...old, categories: null }));
+      else if (kind === 'network') badge.error(new ProgressEvent('error'));
+      else badge.flush(null, { status: 503, statusText: 'Unavailable' });
+      await settleAsync();
+      httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+        .flush(envelope({ items: [message('new')], nextCursor: 'more' }));
+      await expect(next).resolves.toBeUndefined();
+      expect(service.items.map(row => row.id)).toEqual(['new']);
+      expect(service.nextCursor).toBe('more');
+      expect(service.errorMessage).toBeNull();
+      expect(service.unreadUnavailable).toBe(true);
+      const recovery = service.refresh();
+      flushFirstPage([message('new')], 'more', { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'new' });
+      await recovery;
+      expect(service.unreadUnavailable).toBe(false);
+      expect(service.unreadTotal).toBe(1);
+    });
+
+  it('does not apply a partial response on access denial or across accounts', async () => {
+    const cold = service.loadFirst();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('denied')], nextCursor: null }));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(null, { status: 403, statusText: 'Forbidden' });
+    await expect(cold).rejects.toMatchObject({ status: 403 });
+    expect(service.hasLoaded).toBe(false);
+    const denied = service.loadFirst();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('secret')], nextCursor: null }));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush({ status: 401, data: null });
+    await expect(denied).rejects.toMatchObject({ httpStatus: 401 });
+    expect(service.items).toEqual([]);
+    const old = service.loadFirst();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(null, { status: 503, statusText: 'Unavailable' });
+    ++dataService.sessionEpoch;
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+      .flush(envelope({ items: [message('other-account')], nextCursor: null }));
+    await old;
+    expect(service.items).toEqual([]);
+    expect(service.unreadUnavailable).toBe(false);
+  });
+
+  it('bounds a hung unread counter and does not reuse an earlier bulk cursor', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending = service.loadFirst();
+      httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION)
+        .flush(envelope({ items: [message('live')], nextCursor: null }));
+      const badge = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(badge.cancelled).toBe(true);
+      await pending;
+      expect(service.items[0]?.id).toBe('live');
+      expect(service.loading).toBe(false);
+      expect(service.unreadUnavailable).toBe(true);
+      const fresh = service.refresh();
+      flushFirstPage([message('live')], null, { total: 1, categories: { system: 1 }, beforeCursor: 'old' });
+      await fresh;
+      const bulk = service.markAllRead();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ total: 1, categories: {}, beforeCursor: 5 }));
+      await expect(bulk).rejects.toBeTruthy();
+      expect(service.unreadUnavailable).toBe(true);
+      httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('loads the first page and summary with the V2 filter contract', async () => {
@@ -322,6 +405,73 @@ describe('MessageService', () => {
     expect(service.unreadTotal).toBe(0);
   });
 
+  it.each(['read', 'delete'] as const)(
+    'keeps the pushed row and fresh badge when a %s overtakes the list and notification detail',
+    async operation => {
+      const initialized = service.init();
+      const summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' };
+      flushFirstPage([message('old')], null, summary);
+      await initialized;
+      const detail = service.getMessage('old');
+      const lateDetail = httpTesting.expectOne(API.MESSAGE.DETAIL('old'));
+      ntfyMessageIds.next('new');
+      await settleAsync();
+      const list = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+      const oldSummary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+
+      const mutation = operation === 'read' ? service.markRead('old') : service.deleteMessage('old');
+      httpTesting.expectOne(operation === 'read' ? API.MESSAGE.READ('old') : API.MESSAGE.DETAIL('old'))
+        .flush(envelope(operation === 'read' ? { id: 'old', readAt: 42 } : { id: 'old', deletedAt: 42 }));
+      await settleAsync();
+      httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({ ...summary, beforeCursor: 'new' }));
+      await mutation;
+
+      list.flush(envelope<MessagePage>({ items: [message('new'), message('old')], nextCursor: 'cursor' }));
+      if (operation === 'read') {
+        oldSummary.flush(envelope({ total: 2, categories: { device_sharing: 2 }, beforeCursor: 'stale' }));
+      } else {
+        oldSummary.flush(null, { status: 503, statusText: 'Unavailable' });
+      }
+      await settleAsync();
+      lateDetail.flush(envelope(message('old')));
+      const result = await detail;
+      expect(service.items[0]).toMatchObject({ id: 'new', unread: true });
+      if (operation === 'read') {
+        expect(result).toMatchObject({ id: 'old', readAt: 42, unread: false });
+        expect(service.items[1]).toMatchObject({ id: 'old', readAt: 42, unread: false });
+      } else {
+        expect(result).toBeNull();
+        expect(service.items).toHaveLength(1);
+      }
+      expect(service.nextCursor).toBe('cursor');
+      expect(service.summary).toEqual({ ...summary, beforeCursor: 'new' });
+      expect(service.errorMessage).toBeNull();
+      expect(service.loading).toBe(false);
+    },
+  );
+
+  it('keeps unread pagination moving when a notification detail is read before its page arrives', async () => {
+    const first = service.loadFirst({ unread: true });
+    flushFirstPage([message('first')], 'page-2', {
+      total: 3, categories: { device_sharing: 3 }, beforeCursor: 'first',
+    });
+    await first;
+    const more = service.loadMore();
+    const list = httpTesting.expectOne(req => req.params.get('cursor') === 'page-2');
+    const read = service.markRead('linked');
+    httpTesting.expectOne(API.MESSAGE.READ('linked')).flush(envelope({ id: 'linked', readAt: 42 }));
+    await settleAsync();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+      total: 2, categories: { device_sharing: 2 }, beforeCursor: 'first',
+    }));
+    await read;
+    list.flush(envelope<MessagePage>({ items: [message('linked'), message('last')], nextCursor: null }));
+    await more;
+    expect(service.items.map(item => item.id)).toEqual(['first', 'last']);
+    expect(service.loadingMore).toBe(false);
+    expect(service.nextCursor).toBeNull();
+  });
+
   it('uses the summary snapshot for mark-all and refreshes newer messages', async () => {
     const first = service.loadFirst();
     flushFirstPage(
@@ -357,6 +507,70 @@ describe('MessageService', () => {
     expect(service.items[0]).toMatchObject({ id: 'new-message', unread: true });
     expect(service.unreadTotal).toBe(1);
     expect(service.summary.beforeCursor).toBe('snapshot-2');
+  });
+
+  it('preserves the mark-all snapshot when a push refreshes the badge before the snapshot returns', async () => {
+    const first = service.init();
+    const before = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' };
+    flushFirstPage([message('old')], null, before);
+    await first;
+    const marked = service.markAllRead();
+    const snapshot = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    ntfyMessageIds.next('new');
+    await settleAsync();
+    flushFirstPage([message('new'), message('old')], null, {
+      total: 2, categories: { device_sharing: 2 }, beforeCursor: 'new',
+    });
+    await settleAsync();
+    snapshot.flush(envelope({ ...before, beforeCursor: 'user-action' }));
+    await settleAsync();
+    expect(service.unreadTotal).toBe(2);
+    const post = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
+    expect(post.request.body).toEqual({ beforeCursor: 'user-action' });
+    post.flush(envelope({ marked: 1, readAt: 5 }));
+    await settleAsync();
+    flushFirstPage([message('new'), message('old', { unread: false, readAt: 5 })], null,
+      { ...before, beforeCursor: 'new' });
+    await marked;
+    expect(service.items.map(x => x.unread)).toEqual([true, false]);
+    expect(service.unreadTotal).toBe(1);
+  });
+
+  it('does not commit an older mark-all request after a newer action took its place', async () => {
+    const older = service.markAllRead();
+    const previous = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    const latest = service.markAllRead();
+    const current = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    current.flush(envelope({ total: 0, categories: {}, beforeCursor: null }));
+    await latest;
+    previous.flush(envelope({ total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' }));
+    await expect(older).resolves.toBeNull();
+    httpTesting.expectNone(API.MESSAGE.MARK_ALL_READ);
+    expect(service.unreadTotal).toBe(0);
+  });
+
+  it('keeps an externally read detail out of an in-flight unread page and its stale badge', async () => {
+    const unread = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' };
+    const first = service.loadFirst({ unread: true });
+    flushFirstPage([message('old')], null, unread);
+    await first;
+    const refresh = service.refresh();
+    const list = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    const oldSummary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    const detail = service.getMessage('old');
+    httpTesting.expectOne(API.MESSAGE.DETAIL('old')).flush(envelope(message('old', { unread: false, readAt: 42 })));
+    await settleAsync();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope({
+      total: 0, categories: {}, beforeCursor: null,
+    }));
+    await detail;
+    expect(service.items).toEqual([]);
+    list.flush(envelope({ items: [message('old')], nextCursor: 'next' }));
+    oldSummary.flush(envelope(unread));
+    await refresh;
+    expect(service.items).toEqual([]);
+    expect(service.unreadTotal).toBe(0);
+    expect(service.nextCursor).toBe('next');
   });
 
   it('drops stale responses after an account switch', async () => {
@@ -561,6 +775,171 @@ describe('MessageService', () => {
     expect(service.unreadTotal).toBe(1);
   });
 
+  describe('expiration checks while the inbox is open', () => {
+    const survivor = message('keep');
+    const remaining: UnreadSummary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: survivor.id };
+    const original: UnreadSummary = { total: 2, categories: { device_sharing: 2 }, beforeCursor: 'expiring' };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      vi.setSystemTime(Date.UTC(2026, 11, 19, 8));
+    });
+
+    afterEach(() => {
+      try { service.reset(); } finally { vi.useRealTimers(); }
+    });
+
+    function expiring(): MessageItem {
+      return message('expiring', { createdAt: Date.now(), visibleAt: Date.now(), expiresAt: Date.now() + 5000 });
+    }
+
+    async function initialize(): Promise<MessageItem> {
+      const item = expiring();
+      const initialized = service.init();
+      flushFirstPage([item, survivor], 'page-2', original);
+      await initialized;
+      return item;
+    }
+
+    function detail() {
+      return httpTesting.expectOne({ method: 'GET', url: API.MESSAGE.DETAIL('expiring') });
+    }
+
+    function missing(request: ReturnType<typeof detail>): void {
+      request.flush({ status: 404, errorCode: 'MESSAGE_NOT_FOUND', data: null },
+        { status: 404, statusText: 'Not Found' });
+    }
+
+    async function flushRemainingSummary(): Promise<void> {
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectOne({ method: 'GET', url: API.MESSAGE.UNREAD_SUMMARY }).flush(envelope(remaining));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+
+    it('shares the automatic GET with a detail check and only removes the confirmed missing row', async () => {
+      const item = await initialize();
+      await vi.advanceTimersByTimeAsync(5999);
+      httpTesting.expectNone(() => true);
+      await vi.advanceTimersByTimeAsync(1);
+      const automatic = detail();
+      expect(service.items).toEqual([item, survivor]);
+      const duplicate = service.recheckExpiration({ ...item });
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectNone(() => true);
+      missing(automatic);
+      await flushRemainingSummary();
+      expect(await duplicate).toBe(true);
+      expect(service.items).toEqual([survivor]);
+      expect(service.summary).toEqual(remaining);
+      expect(service.nextCursor).toBe('page-2');
+      expect(service.errorMessage).toBeNull();
+      httpTesting.expectNone(() => true);
+    });
+
+    it.each(['visible', 'unavailable', 'untyped-404', 'wrong-status'] as const)(
+      'retains the item without a tight retry loop when the server says %s', async outcome => {
+        const item = await initialize();
+        await vi.advanceTimersByTimeAsync(6000);
+        const request = detail();
+        const duplicate = service.recheckExpiration({ ...item });
+        if (outcome === 'visible') {
+          request.flush(envelope(item));
+        } else if (outcome === 'unavailable') {
+          request.flush({ errorCode: 'MESSAGE_UNAVAILABLE' }, { status: 503, statusText: 'Unavailable' });
+        } else if (outcome === 'wrong-status') {
+          request.flush({ errorCode: 'MESSAGE_NOT_FOUND' }, { status: 503, statusText: 'Unavailable' });
+        } else {
+          request.flush({}, { status: 404, statusText: 'Not Found' });
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        httpTesting.expectNone(() => true);
+        expect(await duplicate).toBe(false);
+        expect(service.items).toEqual([item, survivor]);
+        expect(service.summary).toEqual(original);
+        expect(service.nextCursor).toBe('page-2');
+      },
+    );
+
+    it('stays idle while hidden and schedules the fresh row returned on foreground recovery', async () => {
+      await initialize();
+      appVisibility.active.next(false);
+      await vi.advanceTimersByTimeAsync(6000);
+      httpTesting.expectNone(() => true);
+      appVisibility.active.next(true);
+      await vi.advanceTimersByTimeAsync(0);
+      const fresh = expiring();
+      flushFirstPage([fresh, survivor], 'resumed', original);
+      await vi.advanceTimersByTimeAsync(4999);
+      httpTesting.expectNone(() => true);
+      await vi.advanceTimersByTimeAsync(1001);
+      missing(detail());
+      await flushRemainingSummary();
+      expect(service.items).toEqual([survivor]);
+      expect(service.nextCursor).toBe('resumed');
+      httpTesting.expectNone(() => true);
+    });
+
+    it.each(['account', 'expiry', 'hidden'] as const)(
+      'ignores a late absence for the same id after a change of %s', async change => {
+        const item = await initialize();
+        await vi.advanceTimersByTimeAsync(6000);
+        const previous = detail();
+        const previousResult = service.recheckExpiration(item);
+        if (change === 'account') {
+          dataService.sessionEpoch++;
+          dataService.authDataExpire.next(true);
+        }
+        // Keep the exact same ID and deadline across accounts to exercise the session guard.
+        const replacement = { ...item, title: 'current',
+          expiresAt: change === 'expiry' ? Date.now() + 60000 : item.expiresAt };
+        const refresh = service.refresh();
+        flushFirstPage([replacement, survivor], 'current', original);
+        await refresh;
+        if (change === 'hidden') appVisibility.active.next(false);
+        missing(previous);
+        await vi.advanceTimersByTimeAsync(0);
+        httpTesting.expectNone(() => true);
+        expect(await previousResult).toBe(false);
+        expect(service.items).toEqual([replacement, survivor]);
+        expect(service.summary).toEqual(original);
+        expect(service.nextCursor).toBe('current');
+      },
+    );
+
+    it('ignores a pre-background 404 received after a successful resume', async () => {
+      const item = await initialize();
+      await vi.advanceTimersByTimeAsync(6000);
+      const old = detail();
+      appVisibility.active.next(false);
+      appVisibility.active.next(true);
+      await vi.advanceTimersByTimeAsync(0);
+      flushFirstPage([{ ...item }, survivor], 'resumed', original);
+      await vi.advanceTimersByTimeAsync(0);
+      missing(old);
+      await vi.advanceTimersByTimeAsync(0);
+      httpTesting.expectNone(() => true);
+      expect(service.items).toEqual([item, survivor]);
+      expect(service.nextCursor).toBe('resumed');
+    });
+
+    it('does not restore an expired message from a page already in flight', async () => {
+      const item = await initialize();
+      const more = service.loadMore();
+      const page = httpTesting.expectOne(req => req.method === 'GET' && req.url === API.MESSAGE.COLLECTION
+        && req.params.get('cursor') === 'page-2');
+      await vi.advanceTimersByTimeAsync(6000);
+      missing(detail());
+      await flushRemainingSummary();
+      const older = message('older', { unread: false, readAt: 2 });
+      page.flush(envelope<MessagePage>({ items: [item, older], nextCursor: 'page-3' }));
+      await more;
+      expect(service.items).toEqual([survivor, older]);
+      expect(service.summary).toEqual(remaining);
+      expect(service.nextCursor).toBe('page-3');
+      httpTesting.expectNone(() => true);
+    });
+  });
+
   it('refreshes loaded state on foreground recovery and ntfy message ids', async () => {
     const initialized = service.init();
     flushFirstPage(
@@ -591,6 +970,58 @@ describe('MessageService', () => {
     await settleAsync();
     expect(service.items.map(item => item.id)).toEqual(['message-3']);
   });
+
+  it('renders the new row and badge after a native push without another tap or resume', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: 'old' });
+    await initialized;
+    const view = TestBed.createComponent(InboxPreview);
+    view.componentInstance.inbox = service;
+    view.autoDetectChanges();
+    expect(view.nativeElement.textContent).toBe('|0');
+
+    await TestBed.inject(NgZone).runOutsideAngular(async () => {
+      ntfyMessageIds.next('fresh');
+      await settleAsync();
+      flushFirstPage([message('fresh')], null, {
+        total: 1, categories: { device_sharing: 1 }, beforeCursor: 'new',
+      });
+      await settleAsync();
+    });
+    expect(service.unreadTotal).toBe(1);
+    await view.whenStable();
+    expect(view.nativeElement.textContent).toBe('title-fresh|1');
+  });
+
+  it('coalesces a verified recovery with a buffered push into one list and summary read', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await initialized;
+    inboxRecovered.next(() => true);
+    ntfyMessageIds.next('first-after-reconnect');
+    await settleAsync();
+    flushFirstPage([message('first-after-reconnect')], null,
+      { total: 1, categories: { device_sharing: 1 }, beforeCursor: null });
+    await settleAsync();
+    expect(service.unreadTotal).toBe(1);
+  });
+
+  it.each(['retired', 'with-id', 'hidden', 'switch', 'reset'] as const)(
+    'discards a queued recovery if its session or stream changed (%s)', async change => {
+      const initialized = service.init();
+      flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+      await initialized;
+      let valid = true;
+      inboxRecovered.next(() => valid);
+      if (change === 'with-id') ntfyMessageIds.next('buffered');
+      if (change === 'retired' || change === 'with-id') valid = false;
+      if (change === 'hidden') appVisibility.active.next(false);
+      if (change === 'switch') dataService.sessionEpoch++;
+      if (change === 'reset') dataService.authDataExpire.next(true);
+      await settleAsync();
+      httpTesting.expectNone(() => true);
+    },
+  );
 
   function flushFirstPage(
     items: MessageItem[],

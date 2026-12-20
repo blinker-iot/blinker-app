@@ -557,6 +557,21 @@ describe('bounded fresh task table', () => {
     const f = pages(); f.execute.mockImplementationOnce(async (_, r) => response(r, true));
     await expect(f.client.table(id)).rejects.toThrow('TASK_TABLE_UNAVAILABLE');
   });
+  it('compares the exact observed bytes before dropping a legacy intent when storage supports CAS', async () => {
+    const f = setup();
+    f.execute.mockRejectedValueOnce(new Error('unknown'));
+    await expect(f.client.submit(id, start)).rejects.toThrow();
+    const expected = await f.client.inspect(id);
+    const [key, original] = [...f.data.entries()][0];
+    const replacement = JSON.stringify({ ...expected.pending, taskId: 9 });
+    const compareAndSet = vi.fn(async () => { f.data.set(key, replacement); return false; });
+    const removeItem = vi.spyOn(f.storage, 'removeItem');
+    const client = new DeviceTaskClient({ execute: f.execute }, { ...f.storage, compareAndSet }, () => f.account);
+    await expect(client.forgetPending(id, expected)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+    expect(compareAndSet).toHaveBeenCalledWith(key, original, null);
+    expect(removeItem).not.toHaveBeenCalled();
+    expect(f.data.get(key)).toBe(replacement);
+  });
   it('does not clear unknown writes; explicit forget compares full intent and rejects during I/O', async () => {
     const f = pages(); f.execute.mockRejectedValueOnce(new Error('unknown'));
     await expect(f.client.submit(id, start)).rejects.toThrow();

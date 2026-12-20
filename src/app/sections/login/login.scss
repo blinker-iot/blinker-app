@@ -20,7 +20,8 @@ $text-muted: var(--blinker-text-tertiary);
     linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
   --login-surface: #ffffff;
   --login-border: rgba(137, 154, 178, 0.28);
-  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 44px);
+  // Match main-tab-header's 56px toolbar and 4px top padding so its blur ends above the logo.
+  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 60px);
 
   ion-content {
     --background: var(--login-page-background);
@@ -59,11 +60,11 @@ $text-muted: var(--blinker-text-tertiary);
 // Background glow orbs
 .login-container {
   box-sizing: border-box;
+  flex: 0 0 auto;
   min-height: 100%;
   width: 100%;
   max-width: 480px;
   margin: 0 auto;
-  flex-shrink: 0;
   position: relative;
   padding: var(--login-header-offset) 0 calc(20px + var(--ion-safe-area-bottom, 0px));
   background: transparent;
@@ -220,6 +221,54 @@ i {
   &[type="submit"] {
     margin-top: 26px;
   }
+}
+
+.retry-session {
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: $bg-card;
+  border: 1px solid $border-color;
+  border-radius: 12px;
+  color: $text-primary;
+  line-height: 1.4;
+  font-size: 14px;
+}
+
+.code-progress {
+  display: flex;
+  align-items: center;
+  margin-top: 6px;
+  width: 100%;
+  color: $text-primary;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+
+  span { flex: 1; min-width: 0; }
+  button {
+    min-width: 48px;
+    min-height: 44px;
+    margin-inline-start: 8px;
+    background: transparent;
+    color: $accent;
+    font: inherit;
+  }
+}
+
+.login-status {
+  margin: 12px 0 0;
+  width: 100%;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: $text-primary;
+}
+
+.login-status + .login-btn[type="submit"] {
+  margin-top: 8px;
 }
 
 // Tip text

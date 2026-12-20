@@ -1,13 +1,13 @@
 import { Inject } from '@angular/core';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
-import { formatValue } from './widgets/widget-kit';
-import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, canEditConsole } from '../../core/services/device-console.service';
+import { formatValue, numericDraft } from './widgets/widget-kit';
+import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
-import { Bbp2ErrorCode, DeviceV2RouteError } from '../../core/protocol/device-v2';
+import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { visiblePageWidgets } from '../../core/device-v2/page-layout';
 import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from './panel/page-layout-panel';
@@ -43,6 +43,9 @@ import {
 import { Subscription } from 'rxjs';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { LegacyImportRecord, hasLegacyLayout, legacyImportPath } from '../../core/model/legacy-import.model';
+import { ImportedLayoutComponent } from '../imported-layout/imported-layout';
+import { readOriginalDocument } from '../imported-layout/imported-document';
+import { acceptsOriginalCommand, originalReadings, type ImportedCommand } from '../imported-layout/original-binding';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { capabilityBooleanLabel, capabilityDisplayName } from '../../core/device-v2/display-metadata';
 import { canWriteDeviceEndpoint } from '../../core/device-v2/endpoint-control';
@@ -87,6 +90,34 @@ import {
 const BLE_FOREGROUND_RECONNECT_DELAYS_MS = [1000, 2500, 5000] as const;
 const READY_TIMEOUT_MESSAGE = '设备尚未就绪，本次未发送控制指令，请确认设备在线后重试连接';
 const CONSOLE_SYNC_ERROR = '页面布局同步失败';
+const UNKNOWN_COMMAND = '操作结果尚未确认，请先检查设备状态，勿重复操作';
+const MATCHED_STATE = '当前读数已符合目标，指令回执未确认，勿重复操作';
+
+interface CommandNotice {
+  session: number;
+  id: number;
+  routeRetired?: boolean;
+  valueType: DeviceUiEndpoint['valueType'];
+  manifestType: DeviceUiEndpoint['manifestType'];
+  widgetId?: string;
+  comparison?: { revision: number; target: number | boolean };
+}
+
+// State revisions are device-wide. A newer revision alone does not mean
+// this property changed. Store no prior readings or free-form user input.
+function comparableTarget(field: DeviceUiEndpoint, value: unknown, revision: number | null): CommandNotice['comparison'] {
+  if (field.role !== 'property' || !field.readable || !field.writable
+    || revision === null || !Number.isSafeInteger(revision) || revision < 0) return;
+  if (field.valueType === 'boolean' && typeof value === 'boolean' && typeof field.value === 'boolean') {
+    return value !== field.value ? { revision, target: value } : undefined;
+  }
+  if ((field.valueType !== 'integer' && field.valueType !== 'number') || typeof value !== 'number'
+    || typeof field.value !== 'number' || !Number.isFinite(field.value)) return;
+  const target = field.manifestType === DeviceV2ValueType.Float32 ? Math.fround(value) : value;
+  if (!Number.isFinite(target) || target === field.value || (field.valueType === 'integer'
+    && (!Number.isSafeInteger(target) || !Number.isSafeInteger(field.value)))) return;
+  return { revision, target };
+}
 const ROUTE_ERROR_MESSAGES: Record<Bbp2ErrorCode, string> = {
   [Bbp2ErrorCode.MalformedMessage]: '设备无法识别本次请求，请检查设备固件',
   [Bbp2ErrorCode.AuthenticationRequired]: '设备连接鉴权已失效，请重新连接',
@@ -131,6 +162,7 @@ function emptySnapshot(): DeviceUiSnapshot {
     TelemetryChartComponent,
     PageLayoutPanelComponent,
     CustomPanelFrameComponent,
+    ImportedLayoutComponent,
     PanelEditorPage,
   ],
   templateUrl: './device-v2.page.html',
@@ -139,11 +171,17 @@ function emptySnapshot(): DeviceUiSnapshot {
 
 export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @ViewChild(PanelEditorPage) panelEditor?: PanelEditorPage;
+  @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
   @Output() panelEditChanged = new EventEmitter<void>();
   panelEditSession?: EmbeddedPanelSession;
   get panelRevision(): number { return this.storedLayout?.revision ?? 0; }
 
   beginPanelEdit(): boolean {
+    if (this.showOriginal && this.originalEditor) {
+      if (this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
+      this.originalEditor.edit();
+      return true;
+    }
     if (this.customMode || !this.canEdit || this.device.config.canEditConsole === false
       || !this.panelLayoutReady || !this.layout || !this.snapshot.manifestAccepted || this.pending.size || this.layoutStale || this.layoutError) return false;
     if (cloudConsole(this.device) && (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion
@@ -184,8 +222,69 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() embedded = false;
 
   legacyRecord?: LegacyImportRecord;
+  private linkedSession?: number;
+  hasOriginal = false;
+  creatingOriginal = false;
+  useModern = false;
+  editingOriginal = false;
+  private get mayEditLinkedDevice(): boolean {
+    const record = this.legacyRecord;
+    return this.host.authenticated && !!this.logicalDeviceId && !!record && record.logicalDeviceId === this.logicalDeviceId
+      && !record.previewOnly && !record.snapshot.disabled && !this.customMode && !this.device.config.isShared
+      && !this.device.config.disabled && !this.device.config.isPreview && !this.snapshot.accessInvalidated
+      && this.canEdit && this.device.config.canEditConsole !== false;
+  }
+  get originalGenerationScope(): string {
+    if (!this.mayEditLinkedDevice || !this.snapshot.manifestAccepted || !this.snapshot.manifestFingerprint) return '';
+    return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.snapshot.manifestFingerprint]);
+  }
+  get originalGenerationActive(): boolean { return this.pageVisible && this.appActive; }
+  get originalEndpoints(): readonly DeviceUiEndpoint[] {
+    const fields = this.snapshot.endpoints;
+    if (!this.telemetryActive || !this.snapshot.manifestAccepted || this.snapshot.fromCache) return fields;
+    return originalReadings(fields, key => this.telemetryFields.get(key)?.value);
+  }
+  get canOpenBlankOriginal(): boolean {
+    // A previously saved local board must remain reachable before the manifest arrives.
+    return this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord);
+  }
+  get showOriginal(): boolean {
+    return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
+      && !this.useModern && !this.customMode && !this.device.config.isShared
+      && !this.snapshot.accessInvalidated && !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId;
+  }
+
+  get showOriginalReconnect(): boolean {
+    return this.showOriginal && !this.editingOriginal && !this.connectionReady && !this.refreshingPanel
+      && !this.legacyRecord?.previewOnly && !this.legacyRecord?.snapshot.disabled
+      && !this.device.config.disabled && !this.device.config.isPreview
+      && this.host.authenticated && this.host.sessionVersion === this.linkedSession
+      && this.pageVisible && this.appActive && !this.destroyed;
+  }
+
+  reconnectOriginal(): void {
+    if (this.showOriginalReconnect) this.retry();
+  }
+
+  onOriginalCommand(command: ImportedCommand): void {
+    const { field, widget, value, scope } = command;
+    const current = this.endpointsByKey.get(field.key);
+    if (!this.showOriginal || this.editingOriginal || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || !this.canControl
+      || scope !== this.controlScope || current !== field || this.pending.has(field.key)
+      || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
+      || !acceptsOriginalCommand(widget, field, value)) return;
+    void this.send(field, value, scope);
+  }
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
+  refreshingOriginal = false;
+  async refreshOriginal(): Promise<void> {
+    if (this.refreshingOriginal || !this.legacyImports || this.snapshot.accessInvalidated || !this.host.authenticated) return;
+    this.refreshingOriginal = true;
+    try { await this.legacyImports.load(); }
+    catch { /* The inventory stream selects a read-only preview or removes the association. */ }
+    finally { this.refreshingOriginal = false; this.requestRender(); }
+  }
 
   accountState: DeviceUiConnectionState = 'idle';
 
@@ -252,13 +351,14 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private readonly eventValues = new Map<string, DeviceUiValue | undefined>();
   // The newest value waiting behind a field's command in flight; sent once that
   // settles, so a release (false, stop) is never lost behind its press.
-  private readonly queued = new Map<string, { value: unknown; controlScope?: string; timing: ClientTimingTrace }>();
+  private readonly queued = new Map<string, { value: unknown; controlScope?: string; timing: ClientTimingTrace; widgetId?: string }>();
+  private readonly commandNotices = new Map<string, CommandNotice>();
   private readonly commandTimings = new Map<ClientTimingTrace, () => void>();
   get timingJson(): string { return clientTimings.json('control'); }
   get timingText(): string { return clientTimingSummary('control'); }
   private history?: EndpointHistory;
   private readonly drafts = new Map<string, string>();
-  private readonly fieldErrors = new Map<string, string>();
+  readonly fieldErrors = new Map<string, string>();
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
   private readonly subscriptions = new Subscription();
   private deviceSubscriptions = new Subscription();
@@ -374,13 +474,23 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   get panelCards(): PanelCard[] {
-    return this.widgets.flatMap(widget => {
+    const widgets = this.widgets;
+    return widgets.flatMap(widget => {
       const field = this.endpoint(widget);
+      let error = field ? this.fieldError(field) : '';
+      // A slider and keyboard may bind the same property. Announce the
+      // uncertainty only once, preferably on the originating card.
+      if (field && this.fieldErrors.get(field.key) === UNKNOWN_COMMAND) {
+        const source = this.commandNotices.get(field.key)?.widgetId;
+        const owner = (source && widgets.find(w => w.widgetId === source && w.endpointKey === field.key))
+          || widgets.find(w => w.endpointKey === field.key);
+        if (widget !== owner) error = '';
+      }
 
       return field ? [{ widget: { ...widget, title: this.fieldTitle(widget, field) }, field,
         value: this.value(field), extras: this.extras(widget),
         history: this.history?.points(field.key),
-        display: this.display(field), draft: this.draft(field), error: this.fieldError(field),
+        display: this.display(field), draft: this.draft(field), error,
         disabled: !this.readOnly && (this.pending.has(field.key) || !this.canControl || !this.allowedEndpoint(field)),
         controlScope: this.controlScope, controlAvailable: this.canControl && this.allowedEndpoint(field) }] : [];
     });
@@ -408,11 +518,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     if (action.kind === 'invoke') void this.execute(field);
 
-    else if (action.kind === 'commit') void this.commit(field);
-    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope);
-    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value);
-    else if (action.kind === 'select' && typeof value === 'string') void this.send(field, value);
+    else if (action.kind === 'commit') void this.commit(field, action.widgetId);
+    else if (action.kind === 'toggle' && typeof value === 'boolean') void this.send(field, value, action.hold?.target.scope, action.widgetId);
+    else if (action.kind === 'range' && typeof value === 'number' && Number.isFinite(value)) void this.send(field, value, undefined, action.widgetId);
+    else if (action.kind === 'select' && typeof value === 'string') {
+      const current = this.endpointsByKey.get(field.key);
+      if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+        || current.valueType !== 'text' || field.valueType !== 'text' || !this.allowedEndpoint(current)
+        || !current.choices?.includes(value)) return;
+      void this.send(current, value, undefined, action.widgetId);
+    }
     else if (action.kind === 'draft' && typeof value === 'string') {
+      const current = this.endpointsByKey.get(field.key);
+      if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+        || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
       this.drafts.set(field.key, value);
       this.setFieldError(field.key, '');
     }
@@ -450,12 +569,12 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return !this.readOnly && this.connectionReady;
   }
 
-  private get controlScope(): string {
+  get controlScope(): string {
     return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.commandGeneration,
       this.holdEpoch, this.snapshot.manifestFingerprint]);
   }
 
-  private get connectionReady(): boolean {
+  protected get connectionReady(): boolean {
     // Both signals are scoped to the selected carrier by DeviceUiPort. Its
     // fresh snapshot already fences offline/lost cloud presence and stale
     // manifests. Inventory presence is only a hint, not LAN readiness or ACL.
@@ -565,30 +684,39 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   fieldError(field: DeviceUiEndpoint): string {
-    return this.fieldErrors.get(field.key) ?? '';
+    const error = this.fieldErrors.get(field.key) ?? '';
+    const notice = this.commandNotices.get(field.key);
+    if (error !== UNKNOWN_COMMAND || !notice?.comparison || !this.canControl
+      || notice.session !== this.host.sessionVersion || this.snapshot.stateRevision === null
+      || !Number.isSafeInteger(this.snapshot.stateRevision) || this.snapshot.stateRevision <= notice.comparison.revision) return error;
+    // State is the evidence. A draft, an event or an overriding telemetry
+    // sample cannot establish agreement. Re-evaluate if the value changes.
+    const current = this.endpointsByKey.get(field.key);
+    return current && current.id === notice.id && current.valueType === notice.valueType
+      && current.manifestType === notice.manifestType && current.role === 'property'
+      && current.readable && this.allowedEndpoint(current) && current.value === notice.comparison.target
+      && this.value(current) === current.value ? MATCHED_STATE : error;
   }
 
   async execute(field: DeviceUiEndpoint): Promise<void> {
     await this.send(field, field.valueType === 'null' ? null : true);
   }
 
-  async commit(field: DeviceUiEndpoint): Promise<void> {
-    const raw = this.draft(field);
-    let value: string | number;
-
-    if (field.valueType === 'text') {
-      value = raw;
-    } else {
-      value = Number(raw);
-      if (raw.trim() === '' || !Number.isFinite(value)
-        || (field.valueType === 'integer' && !Number.isSafeInteger(value))) {
-        this.setFieldError(field.key, '请输入有效数值');
-
-        return;
-      }
+  async commit(field: DeviceUiEndpoint, widgetId?: string): Promise<void> {
+    const current = this.endpointsByKey.get(field.key);
+    if (!this.canControl || !current || current.id !== field.id || current.role !== field.role
+      || current.valueType !== field.valueType || !this.allowedEndpoint(current)) return;
+    const raw = this.draft(current);
+    const value = current.valueType === 'text' ? raw : numericDraft(current, raw);
+    if (value === undefined) {
+      this.setFieldError(field.key, '请输入有效数值');
+      return;
     }
-
-    await this.send(field, value);
+    if (current.choices?.length && (typeof value !== 'string' || !current.choices.includes(value))) {
+      this.setFieldError(field.key, '请选择设备支持的选项');
+      return;
+    }
+    await this.send(current, value, undefined, widgetId);
   }
 
   retry(): void {
@@ -632,9 +760,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         if (retired()) return;
 
-        this.consoleRevision = source.revision;
-
         installConsole(this.device, source);
+        this.consoleRevision = source.revision;
 
         record = consoleLayout(source)!;
       } else {
@@ -718,11 +845,23 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.cloudAccountReady = undefined;
 
     this.legacyRecord = undefined;
+    this.linkedSession = undefined;
+    this.hasOriginal = this.creatingOriginal = this.useModern = this.editingOriginal = false;
     if (!nextId) return;
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
-      this.deviceSubscriptions.add(this.legacyImports.linkedTo(nextId).subscribe(record => {
-        this.legacyRecord = session === this.host.sessionVersion ? record : undefined;
+      this.linkedSession = session;
+      this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
+        const next = session === this.host.sessionVersion ? record : undefined;
+        if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
+          && next.sourceId === this.legacyRecord.sourceId && next.logicalDeviceId === this.legacyRecord.logicalDeviceId
+          && (this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
+          && next.previewOnly === this.legacyRecord.previewOnly
+          && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
+          && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
+        this.legacyRecord = next;
+        this.creatingOriginal = this.editingOriginal = false;
+        this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
         this.requestRender();
       }));
     }
@@ -740,7 +879,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     try {
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(nextId).subscribe(state => {
-        if (this.accountState === 'ready' && state !== 'ready') this.holdEpoch += 1;
+        if (this.accountState === 'ready' && state !== 'ready') {
+          this.holdEpoch += 1;
+          this.retireCommandRoute();
+        }
         this.accountState = state;
 
         this.requestRender();
@@ -762,6 +904,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           const carrier = connectivity.activeTransport;
           if (this.activeTransport !== carrier) {
             this.holdEpoch += 1;
+            this.retireCommandRoute();
             this.activeTransport = carrier;
             this.releaseTelemetry();
             this.refreshTelemetry();
@@ -945,14 +1088,16 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private olderConsole(revision: number): boolean {
-    if (this.consoleRevision !== undefined) return revision < this.consoleRevision;
+    const installed = installedConsoleRevision(this.device);
+    if (this.consoleRevision !== undefined) {
+      return revision < this.consoleRevision || (installed !== undefined && revision < installed);
+    }
     const preview = this.previews?.read(this.device, this.host, this.snapshot);
-    if (!preview || revision >= preview.revision) return false;
-    if (!this.snapshot.stateFresh) {
+    if (preview && revision < preview.revision && !this.snapshot.stateFresh) {
       this.layout = preview.layout;
       this.previewFallback = 'last';
     }
-    return true;
+    return (installed !== undefined && revision < installed) || (!!preview && revision < preview.revision);
   }
 
   private previewUnavailableConsole(error: unknown): void {
@@ -1308,6 +1453,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       if (this.connection !== connection) return;
 
       this.holdEpoch += 1;
+      this.retireCommandRoute();
       this.synchronized = false;
 
       this.requestRender();
@@ -1319,7 +1465,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         const previous = this.connection;
 
-        if (previous && previous !== connection) this.retireCommands();
+        if (previous && previous !== connection) this.retireCommands(true);
         this.connection = connection;
         this.synchronized = true;
         this.slowConnection = false;
@@ -1376,8 +1522,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.connection = undefined;
   }
 
-  private retireCommands(): void {
+  private retireCommandRoute(): void {
+    // A synchronous disconnect can beat the pending rejection. Keep only
+    // permission to display a generic warning, never compare a new route's
+    // readings or send the old queue through it.
+    for (const notice of this.commandNotices.values()) {
+      notice.routeRetired = true;
+      notice.comparison = undefined;
+    }
+  }
+
+  private retireCommands(replacingConnection = false): void {
     this.commandGeneration += 1;
+    if (replacingConnection) this.retireCommandRoute();
+    else this.commandNotices.clear();
     for (const cancel of this.commandTimings.values()) cancel();
     this.commandTimings.clear();
     this.queued.clear();
@@ -1469,11 +1627,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (resetAttempt) this.bleReconnectAttempt = 0;
   }
 
-  async send(field: DeviceUiEndpoint, value: unknown, controlScope?: string): Promise<void> {
-    return this.sendTimed(field, value, controlScope);
+  async send(field: DeviceUiEndpoint, value: unknown, controlScope?: string, widgetId?: string): Promise<void> {
+    return this.sendTimed(field, value, controlScope, undefined, widgetId);
   }
 
-  private async sendTimed(field: DeviceUiEndpoint, value: unknown, controlScope?: string, queuedTiming?: ClientTimingTrace): Promise<void> {
+  private async sendTimed(field: DeviceUiEndpoint, value: unknown, controlScope?: string, queuedTiming?: ClientTimingTrace, widgetId?: string): Promise<void> {
     const current = this.endpointsByKey.get(field.key);
     if (this.panelEditSession || controlScope !== undefined && controlScope !== this.controlScope
       || !this.allowedEndpoint(field) || !this.logicalDeviceId || !this.canControl
@@ -1488,7 +1646,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       const previous = this.queued.get(field.key)?.timing;
       if (previous) { this.commandTimings.get(previous)?.(); this.commandTimings.delete(previous); }
       this.commandTimings.set(timing, () => timing.finish('cancelled', { queueMs: timing.elapsed() }));
-      this.queued.set(field.key, { value, controlScope, timing });
+      this.queued.set(field.key, { value, controlScope, timing, widgetId });
 
       return;
     }
@@ -1499,10 +1657,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     this.setFieldError(field.key, '');
 
+    // A brief state resync can span the timeout. A new connection, account,
+    // carrier or Manifest must never inherit this comparison.
+    const notice: CommandNotice = {
+      session: this.host.sessionVersion, id: current.id, valueType: current.valueType, manifestType: current.manifestType, widgetId,
+      comparison: comparableTarget(current, value, this.snapshot.stateRevision),
+    };
+    this.commandNotices.set(field.key, notice);
     this.pending = new Set(this.pending).add(field.key);
     const generation = this.commandGeneration;
     const deviceId = this.logicalDeviceId;
     const connection = this.connection;
+    const carrier = this.activeTransport;
     const fingerprint = this.snapshot.manifestFingerprint;
     const isCurrent = () => generation === this.commandGeneration && deviceId === this.logicalDeviceId
       && connection === this.connection && fingerprint === this.snapshot.manifestFingerprint && !this.destroyed;
@@ -1520,7 +1686,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           ? clientTimingFailureCode(this.errorCode(error) || (error instanceof Error ? error.message : 'OTHER'))
           : 'DEVICE_V2_WIRE_REJECTION',
         wireError,
-        carrier: this.activeTransport,
+        commandStage: error instanceof DeviceV2CommandOutcomeUnknownError ? error.stage : undefined,
+        publishAttempts: error instanceof DeviceV2CommandOutcomeUnknownError ? error.publishAttempts : undefined,
+        carrier,
         viewReady: this.accountState === 'ready',
         cloudAccountReady: this.cloudAccountReady,
         connectionOpen: !!this.connection && !this.connection.signal.aborted,
@@ -1528,10 +1696,20 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
         manifestAccepted: this.snapshot.manifestAccepted,
         stateFresh: this.snapshot.stateFresh,
       });
-      if (isCurrent()) this.setFieldError(field.key, this.messageOf(error, '指令发送失败'));
+      if (!this.destroyed && deviceId === this.logicalDeviceId && fingerprint === this.snapshot.manifestFingerprint
+        && notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice) {
+        const message = this.messageOf(error, '指令发送失败');
+        if (message === UNKNOWN_COMMAND && (isCurrent() || notice.routeRetired)) {
+          this.fieldErrors.set(field.key, message);
+          this.requestRender();
+        } else if (isCurrent() && !notice.routeRetired) this.setFieldError(field.key, message);
+      }
     } finally {
       this.commandTimings.delete(timing);
       if (!isCurrent()) return;
+      const ownsNotice = notice.session === this.host.sessionVersion && this.commandNotices.get(field.key) === notice;
+      const sameRoute = ownsNotice && !notice.routeRetired;
+      if (confirmed && ownsNotice) this.commandNotices.delete(field.key);
       const pending = new Set(this.pending);
 
       pending.delete(field.key);
@@ -1543,7 +1721,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
         this.queued.delete(field.key);
         // Never turn an unknown/rejected command into an automatic follow-up.
-        if (confirmed) void this.sendTimed(current, next.value, next.controlScope, next.timing);
+        if (confirmed && sameRoute) void this.sendTimed(current, next.value, next.controlScope, next.timing, next.widgetId);
         else { this.commandTimings.get(next.timing)?.(); this.commandTimings.delete(next.timing); }
       }
 
@@ -1568,6 +1746,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   private setFieldError(key: string, message: string): void {
+    this.commandNotices.delete(key);
     if (message) this.fieldErrors.set(key, message);
     else this.fieldErrors.delete(key);
   }
@@ -1580,7 +1759,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     if (code === 'DEVICE_V2_READY_TIMEOUT') return READY_TIMEOUT_MESSAGE;
     if (code === 'DEVICE_V2_READY_RETIRED') return '连接已变化，请重新连接设备';
     if (code === 'DEVICE_V2_READY_CANCELLED') return '';
-    if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return '操作结果尚未确认，请先检查设备状态，勿重复操作';
+    if (code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN') return UNKNOWN_COMMAND;
 
     if (message === 'DEVICE_UI_COMMAND_PENDING') return '该控件的上一笔操作尚未结束，请等待结果';
     if (message === 'DEVICE_UI_COMMAND_CAPACITY') return '当前操作较多，请稍后手动重试';

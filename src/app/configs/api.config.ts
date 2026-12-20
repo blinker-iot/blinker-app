@@ -1,6 +1,6 @@
 import { environment } from '../../environments/environment';
 import { isLogicalDeviceReferenceId } from '../core/protocol/device-v2/logical-device-reference';
-import { oppoLabEnabled } from './oppo-lab';
+import { registrationDirectoryEnabled } from './android-lab';
 
 const GATEWAY_BASE_URL = environment.gatewayBaseUrl.replace(/\/$/, '');
 const API_V1_URL = GATEWAY_BASE_URL + '/api/v1';
@@ -17,6 +17,7 @@ export const API = {
   INTERFACE_REFINE: API_V1_URL + '/interface/refine',
   INTERFACE_WORKFLOW: API_V1_URL + '/interface/workflow',
   INTERFACE_GENERATE: API_V1_URL + '/interface/generate',
+  CREDITS_ME: API_V1_URL + '/credits/me',
   LOGIN: API_V1_URL + '/user/login',
   REGISTER: API_V1_URL + '/web/register',
   RETRIEVE: API_V1_URL + '/web/password',
@@ -79,6 +80,7 @@ export const API = {
     PERIODIC_HISTORY: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/periodic-history',
     PERIODIC_HISTORY_POLICY: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/periodic-history-policy',
     TASKS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:execute',
+    TASK_SNAPSHOT: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:snapshot',
     TASK_BOOTSTRAP_STATUS: (logicalDeviceId: string) => deviceKeyV2Url(logicalDeviceId) + '/tasks:admin-ble-bootstrap-status',
     MANIFEST: (id: string) => deviceKeyV2Url(id) + '/manifest',
     STATE: (id: string) => deviceKeyV2Url(id) + '/state',
@@ -86,6 +88,8 @@ export const API = {
     CONSOLE_LINK: (id: string) => deviceKeyV2Url(id) + "/console-link",
     DIRECT_ADMIN: (logicalDeviceId: string) =>
       deviceKeyV2Url(logicalDeviceId) + '/direct-access/admin',
+    ORIGINAL_ADMIN: (logicalDeviceId: string) =>
+      deviceKeyV2Url(logicalDeviceId) + '/direct-admin:bootstrap',
     LOCAL_ACCESS: (logicalDeviceId: string) =>
       deviceKeyV2Url(logicalDeviceId) + '/local-access',
     REVEAL: (logicalDeviceId: string) =>
@@ -111,8 +115,8 @@ export const API = {
     INVITATION_INBOX: API_V2_URL + '/share-invitations/received',
     SHARE_SUMMARY: API_V2_URL + '/shares/summary',
     RECEIVED_SHARES: API_V2_URL + '/shares/received',
-    RECEIVED_SHARE: (logicalDeviceId: string) =>
-      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId),
+    RECEIVED_SHARE: (logicalDeviceId: string, shareId: string) =>
+      API_V2_URL + '/shares/received/' + encodeURIComponent(logicalDeviceId) + '/' + encodeURIComponent(shareId),
     BLE_ENROLLMENT_INTENTS: API_V2_URL + '/ble-enrollment/intents',
     BLE_ENROLLMENT_COMMIT: (intentId: string) =>
       API_V2_URL + '/ble-enrollment/intents/' + encodeURIComponent(intentId) + '/commit',
@@ -187,6 +191,7 @@ export function isGatewayUrl(url: string): boolean {
     || url.startsWith(API_V2_URL + '/device-panels/')
     || url === API.INTERFACE_WORKFLOW
     || url === API.INTERFACE_GENERATE
+    || url === API.CREDITS_ME
     || url.startsWith(API_V1_URL + '/auth/')
     || url === API_V1_URL + '/account'
     || url.startsWith(API_V1_URL + '/account/')
@@ -272,12 +277,15 @@ function isDeviceKeyManagementUrl(url: string): boolean {
 
   if (parts.length === 2) {
     if (parts[1] === 'registration-binding') {
-      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && oppoLabEnabled('labOppoRegistrationDirectory');
+      return originalUrl === url && isLogicalDeviceReferenceId(parts[0]) && registrationDirectoryEnabled();
     }
     return parts[1] === 'manifest'
+      || (parts[1] === 'direct-admin:bootstrap' && originalUrl === url
+        && parts[0].startsWith('device_') && isLogicalDeviceReferenceId(parts[0]))
       || (parts[1] === 'state' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))
       || parts[1] === 'device-key:reveal'
       || parts[1] === 'tasks:execute'
+      || (parts[1] === 'tasks:snapshot' && originalUrl === url && /^[A-Za-z0-9_-]{1,128}$/.test(parts[0]))
       || parts[1] === 'tasks:admin-ble-digest'
       || parts[1] === 'tasks:admin-ble-bootstrap-status'
       || parts[1] === 'local-access'

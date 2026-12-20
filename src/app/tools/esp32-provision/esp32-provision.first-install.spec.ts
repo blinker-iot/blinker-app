@@ -7,6 +7,7 @@ import { BlinkerConfigOperation } from '../../core/device-v2/provisioning/esp32-
 import type { WiFiProvAllocationRecord } from '../../core/device-v2/provisioning/wifiprov-allocation';
 import { WIFI_PROV_COMPLETION_WINDOW_MS } from '../../core/device-v2/provisioning/wifiprov-completion';
 import { createWiFiProvUnknownCheckpoint } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
+import { GatewayHttpError } from '../../core/model/response.model';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -152,7 +153,7 @@ afterEach(async () => {
 });
 
 describe('sealed ordinary BLE first-install page boundary', () => {
-  async function sealed(loseCreate = false) {
+  async function sealed(loseCreate: boolean | Error = false) {
     vi.stubGlobal('localStorage', { getItem: (key: string) => key === 'service-region' ? 'Development' : null });
     const f = await setup(), trace: string[] = [];
     const page = f.page as any;
@@ -175,6 +176,7 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     const create = vi.fn(async (_name, _request, _instance, beforeDispatch) => {
       await beforeDispatch(base64UrlEncode(new Uint8Array(32).fill(2)));
       trace.push('http-create');
+      if (loseCreate instanceof Error) throw loseCreate;
       if (loseCreate) throw Error('lost response');
       return { ...context, deviceKey };
     });
@@ -201,6 +203,32 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     expect(f.internal.allocation.deviceKey).toBe('');
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('leaves no sealed request behind on the second phone after a pending warning', async () => {
+    const f = await sealed();
+    f.management.resolveDeviceInstanceV2.mockResolvedValue({ status: 200,
+      data: { device: null, wifiProvCreate: 'instance-v1', wifiProvPending: 'wifi' } } as any);
+    await expect(f.internal.installBlinkerIdentity()).rejects.toThrow('原手机');
+    expect(f.trace).toEqual([]);
+    expect(f.create).not.toHaveBeenCalled();
+    expect(f.checkpoint()).toBeUndefined();
+  });
+
+  it('preserves a dispatched sealed request when the server reports a pending BLE enrollment', async () => {
+    const f = await sealed(new GatewayHttpError({ httpStatus: 409, code: 'WIFIPROV_BLE_PENDING', message: 'private details' }));
+    f.page.ssid = 'fixture-target'; f.page.password = 'fixture-target-password';
+    expect(f.page.canProvision).toBe(true);
+    await f.page.provision();
+    expect(f.page.statusMessage).toContain('原手机');
+    expect(f.page.statusMessage).toContain('蓝牙添加尚未完成');
+    expect(f.page.statusMessage).not.toContain('private details');
+    expect(f.checkpoint().phase).toBe('create-dispatched');
+    expect(f.create).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.trace).not.toContain('bootstrap');
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
   it('fences a lost response even after the pilot switch is off and manually reads only its original record', async () => {
@@ -288,6 +316,42 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     await f.page.openUnknownWiFiDevice();
     expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${context.logicalDeviceId}`);
     expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce(); noGenericWrites();
+  });
+
+  it.each(['background', 'leave'] as const)('offers a fresh read after %s instead of a dead open button on a cloud-only confirmation', async reason => {
+    const f = await unknownWiFi();
+    await f.page.checkCompletionCloud();
+    expect(f.page.canOpenCompletion).toBe(true);
+    const reads = f.management.readProvisioningCloudV2.mock.calls.length;
+    if (reason === 'background') f.visibility.active.next(false); else f.page.ionViewWillLeave();
+    await turn();
+    if (reason === 'background') f.visibility.active.next(true); else await f.page.ionViewWillEnter();
+    await turn();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'unknown', cloud: 'unconfirmed', reason: 'cancelled' });
+    expect(f.page.canOpenCompletion).toBe(false);
+    expect(f.page.canCheckCompletion).toBe(true);
+    expect(f.page.canReturnToDeviceList).toBe(true);
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(reads);
+    await f.page.checkCompletionCloud();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(reads + 1);
+    expect(f.page.canOpenCompletion).toBe(true);
+    await f.page.openCompletionDevice();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith(`/device/${context.logicalDeviceId}`);
+    expect(f.page.wifiReceiptUnknown).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled(); noGenericWrites();
+  });
+
+  it('shows failed navigation on a cloud-only confirmation without retrying any write', async () => {
+    const f = await unknownWiFi();
+    await f.page.checkCompletionCloud();
+    f.nav.navigateRoot.mockResolvedValueOnce(false);
+    await f.page.openCompletionDevice();
+    expect(f.page.completionActionMessage).toContain('暂无法打开设备页面');
+    expect(f.page.wifiReceiptUnknown).toBe(true);
+    expect(f.page.canOpenCompletion).toBe(true);
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
   });
 
   it('does not query on a ready snapshot before the real owner-death promise resolves', async () => {
@@ -463,6 +527,34 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled(); noGenericWrites();
   });
 
+  it('rejects an oversized target SSID before creating a device identity and lets the user correct it in place', async () => {
+    const f = await setup(); await f.connect();
+    f.page.ssid = '路'.repeat(11);
+    const first = tracked(f.page.provision()); await turn();
+    // Follow the normal user prompts if an invalid submission leaked into a handoff.
+    if (f.state() === 'await-cloud') {
+      f.page.continueHandoff();
+      await vi.waitFor(() => expect(f.state()).toBe('await-local'));
+      f.page.continueHandoff();
+    }
+    await first;
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    expect(f.page.canProvision).toBe(false);
+    expect(f.page.phase).toBe('ready');
+    expect(f.page.sessionReady).toBe(true);
+
+    const ssid = ' ' + '路'.repeat(10) + ' ', password = '密'.repeat(21) + ' ';
+    f.page.ssid = ssid; f.page.password = password;
+    expect(f.page.canProvision).toBe(true);
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith({ ssid, password });
+  });
+
   it('waits for confirmed SoftAP close and WebView return before the first Cloud request', async () => {
     const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
     const f = await setup(); await f.connect();
@@ -489,6 +581,27 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
   });
 
+  it('starts one identity lookup when WebView recovers silently and never retries an unreachable gateway', async () => {
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
+    const f = await setup(); await f.connect();
+    f.management.resolveDeviceInstanceV2.mockRejectedValueOnce(Error('unreachable'));
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud');
+    f.page.continueHandoff(); await turn();
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    online.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledOnce();
+    await work;
+    expect(f.page.phase).toBe('error');
+    window.dispatchEvent(new Event('online')); await turn();
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledOnce();
+    expect(f.store.prepareNew).not.toHaveBeenCalled();
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+  });
+
   it.each(['deadline', 'page leave', 'account change'] as const)(
     'ends the pre-write SoftAP network wait on %s without Cloud or WiFi',
     async outcome => {
@@ -506,6 +619,7 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
       await work;
 
       expect(f.page.phase).toBe('error');
+      if (outcome === 'deadline') expect(f.page.statusMessage).toContain('手机网络');
       expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
       expect(f.store.prepareNew).not.toHaveBeenCalled();
       expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
@@ -582,7 +696,7 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
 
       expect(reloaded.page.phase).toBe('error');
       if (root === 'empty') {
-        expect(reloaded.page.statusMessage).toBe('WIFIPROV_IDENTITY_UNCONFIRMED');
+        expect(reloaded.page.statusMessage).toBe('设备身份尚未确认，请核对原设备。不会自动重发配置。');
         expect(reloaded.store.load).toHaveBeenCalledWith(new Uint8Array(16).fill(1));
       } else {
         expect(reloaded.page.statusMessage).toContain('配网回执未知');

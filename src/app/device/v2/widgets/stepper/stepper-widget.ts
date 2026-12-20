@@ -4,7 +4,7 @@ import { Component, ElementRef, Input, OnDestroy, ViewChild, signal } from '@ang
 import { UiIconComponent } from '../icon/ui-icon';
 import { RangeWidgetBase } from '../range-base';
 import { ValueTransitionDirective } from '../value-transition.directive';
-import { quantize } from '../widget-kit';
+import { numericInput, quantize } from '../widget-kit';
 
 const SENT_MS = 1200;
 
@@ -30,22 +30,32 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   private numberStart = '';
   private sentTimer?: ReturnType<typeof setTimeout>;
   private binding?: string;
+  lastStep = 0;
+  sendKeys: { id: string }[] = [];
 
   get hold(): boolean { return this.options.longPress !== false; }
   get showRange(): boolean { return this.options.showRange !== false; }
   get command(): boolean { return this.card.field.role === 'action'; }
 
   get inputBlocked(): boolean {
-    return this.card.disabled || this.readOnly || this.card.controlAvailable === false;
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || (field.role !== 'property' && field.role !== 'action')
+      || (field.valueType !== 'integer' && field.valueType !== 'number');
   }
 
   override ngOnChanges(): void {
     const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rows, this.unit]);
     const rebound = this.binding !== undefined && this.binding !== binding;
+    if (this.binding !== binding) this.lastStep = quantize(this.max, this.min, this.max, this.step) ?? this.max;
+    // Retire the pressed button with its listener when a target or control
+    // window changes. Fresh keyboard and assistive clicks need no pointerdown.
+    const sendKey = (this.inputBlocked ? 'blocked/' : 'ready/') + binding;
+    if (this.sendKeys[0]?.id !== sendKey) this.sendKeys = [{ id: sendKey }];
     // A pending command can briefly disable the card. Keep its feedback,
     // but stop active gestures and discard input when control is revoked.
     if (rebound || this.inputBlocked) this.cancelNumber();
-    if (rebound || this.readOnly || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
+    if (rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
       this.resetInput();
       clearTimeout(this.sentTimer);
       this.sentTimer = undefined;
@@ -56,8 +66,35 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = String(this.value);
   }
 
+  private get parsedDraft(): number | undefined {
+    const raw = numericInput(this.numberDraft);
+    return raw !== undefined && raw >= this.min && raw <= this.max
+      ? quantize(raw, this.min, this.max, this.step) : undefined;
+  }
+
+  get stepBase(): number {
+    return this.numberEditing && this.numberDraft !== this.numberStart ? this.parsedDraft ?? this.value : this.value;
+  }
+
   override repeatStart(event: PointerEvent, direction: number, hold = true): void {
-    if (!this.inputBlocked) super.repeatStart(event, direction, hold);
+    if (this.inputBlocked || this.dragging) return;
+    if (!this.numberEditing) return super.repeatStart(event, direction, hold);
+
+    // Pointerdown precedes input blur. Consume the edit as the starting
+    // point of this gesture, without first submitting the unstepped value.
+    event.preventDefault();
+    const input = this.numberInput?.nativeElement;
+    if (!input || this.numberComposing) return;
+    if (this.parsedDraft === undefined) {
+      this.finishNumber(input, true);
+      return;
+    }
+    const base = this.stepBase;
+    this.cancelNumber(input, true);
+    // Capture the pre-edit value for cancellation and keep all subsequent
+    // repeats at one step, even when the typed value was far away.
+    super.repeatStart(event, direction, hold);
+    this.preview(base + direction * this.step);
   }
 
   beginNumber(input: HTMLInputElement): void {
@@ -89,9 +126,9 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
 
   finishNumber(input: HTMLInputElement, submit = false): boolean {
     if (!this.numberEditing) return false;
-    const raw = Number(this.numberDraft);
     if (this.inputBlocked || this.numberComposing) { this.cancelNumber(input); return false; }
-    if (!this.numberDraft.trim() || !Number.isFinite(raw) || raw < this.min || raw > this.max) {
+    const value = this.parsedDraft;
+    if (value === undefined) {
       if (!submit) this.cancelNumber(input);
       else {
         this.numberInvalid = true;
@@ -104,7 +141,6 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     this.numberEditing = false;
     this.numberInvalid = false;
     input.setCustomValidity('');
-    const value = quantize(raw, this.min, this.max, this.step);
     // Focusing alone must not overwrite a newer device report. Actions keep
     // their existing draft-only behavior until an explicit send or Enter.
     if (changed && value !== this.value) this.commit(value);
@@ -137,7 +173,9 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
       if (input && this.finishNumber(input, true)) input.blur();
       return;
     }
-    this.act.emit({ kind: 'range', value: this.value });
+    const value = this.value;
+    if (quantize(value, this.min, this.max, this.step) !== value) return;
+    this.act.emit({ kind: 'range', value });
     this.sent.set(true);
     clearTimeout(this.sentTimer);
     this.sentTimer = setTimeout(() => this.sent.set(false), SENT_MS);

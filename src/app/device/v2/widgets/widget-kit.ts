@@ -78,6 +78,54 @@ export function numeric(value: DeviceUiValue | undefined): number | undefined {
   return undefined;
 }
 
+// Use the decimal spelling of the manifest numbers, including an exponent.
+// Removing zeroes on both ends lets us compare a draft with its Number
+// round trip without rejecting e.g. 0.50 or 5e-1.
+function decimal(raw: string): { digits: string; exponent: number } {
+  const [mantissa, power = '0'] = raw.toLowerCase().split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = (whole + fraction).replace(/^-?0*/, '');
+  if (!digits) return { digits: '0', exponent: 0 };
+  let end = digits.length;
+  while (digits[end - 1] === '0') end--;
+  return { digits: (raw.startsWith('-') ? '-' : '') + digits.slice(0, end),
+    exponent: Number(power) - fraction.length + digits.length - end };
+}
+
+// Scale only finite JS numbers. Never use a user-supplied exponent as
+// the size of a BigInt or allocate it from unbounded keyboard input.
+function decimalGrid(...values: number[]) {
+  const parts = values.map(value => decimal(String(value)));
+  const precision = Math.max(0, ...parts.map(part => -part.exponent));
+  const units = parts.map(part => BigInt(part.digits) * 10n ** BigInt(precision + part.exponent));
+  return { precision, units };
+}
+
+export function numericInput(raw: string): number | undefined {
+  if (!/^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(raw)) return;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))) return;
+  const input = decimal(raw), output = decimal(String(value));
+  if (input.digits === output.digits && input.exponent === output.exponent) return value;
+}
+
+// A keyboard value is explicit. Unlike a drag, do not silently round it to a
+// neighbouring step, coerce an empty string to zero, or submit numeric hex.
+export function numericDraft(field: DeviceUiEndpoint, raw: string): number | undefined {
+  if (field.valueType !== 'integer' && field.valueType !== 'number') return;
+  const value = numericInput(raw);
+  const { minimum, maximum, step } = field;
+  if (value === undefined || (field.valueType === 'integer' && !Number.isSafeInteger(value))
+    || (minimum != null && (!Number.isFinite(minimum) || value < minimum))
+    || (maximum != null && (!Number.isFinite(maximum) || value > maximum))) return;
+  if (step != null) {
+    if (!Number.isFinite(step) || step <= 0) return;
+    const { units: [target, start, stride] } = decimalGrid(value, minimum ?? 0, step);
+    if ((target - start) % stride !== 0n) return;
+  }
+  return value;
+}
+
 export function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }
@@ -87,17 +135,19 @@ export function ratio(value: number, minimum: number, maximum: number): number {
   return maximum > minimum ? clamp((value - minimum) / (maximum - minimum), 0, 1) : 0;
 }
 
-// Snap to the endpoint's own step grid; the port still validates the result.
-export function quantize(value: number, minimum: number, maximum: number, step: number): number {
-  const snapped = minimum + Math.round((value - minimum) / step) * step;
-
-  return Number(clamp(snapped, minimum, maximum).toFixed(decimalsOf(step)));
+// Round from the endpoint's origin, with ties going up as in Math.round.
+// Clamp the step index, since the upper limit need not itself be a step.
+export function quantize(value: number, minimum: number, maximum: number, step: number): number | undefined {
+  if (![value, minimum, maximum, step].every(Number.isFinite) || minimum > maximum || step <= 0) return;
+  const { precision, units: [target, start, end, stride] } = decimalGrid(clamp(value, minimum, maximum), minimum, maximum, step);
+  const index = (2n * (target - start) + stride) / (2n * stride);
+  const last = (end - start) / stride;
+  const snapped = start + (index > last ? last : index) * stride;
+  return numericInput(String(snapped) + 'e-' + precision);
 }
 
 export function decimalsOf(step: number | undefined): number {
-  if (!step || Number.isInteger(step)) return 0;
-
-  return Math.min(4, String(step).split('.')[1]?.length ?? 0);
+  return step && Number.isFinite(step) ? Math.max(0, -decimal(String(step)).exponent) : 0;
 }
 
 export function formatValue(value?: DeviceUiValue): string {
@@ -109,6 +159,8 @@ export function formatValue(value?: DeviceUiValue): string {
 }
 
 export function formatNumber(value: number, decimals?: number): string {
+  // Tiny ranges can require more places than Number.toFixed supports.
+  if (decimals > 15) return String(value);
   if (decimals !== undefined) return value.toFixed(decimals);
 
   return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));

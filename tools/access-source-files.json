@@ -152,6 +152,7 @@
     "src/app/core/device-v2/ble-direct/cloud-registration-carrier.ts",
     "src/app/core/device-v2/ble-direct/bc5-acceptance-client.ts",
     "src/app/core/device-v2/ble-direct/bc5-acceptance-client.spec.ts",
+    "src/app/core/device-v2/ble-direct/bc5-checkpoint-native.ts",
     "src/app/core/device-v2/ble-direct/bc5-install-checkpoint.ts",
     "src/app/core/device-v2/ble-direct/bc5-launch-profile.ts",
     "src/app/core/device-v2/ble-direct/bc5-launch-profile.spec.ts",

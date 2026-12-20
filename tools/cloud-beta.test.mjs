@@ -19,6 +19,23 @@ const cleanNetworkSecurityXml = xml => xml.replace(/^\uFEFF/, '')
 const assertProvisioningCleartextScope = xml => assert.match(cleanNetworkSecurityXml(xml),
   /^<network-security-config>\s*<base-config\s+cleartextTrafficPermitted="false"\s*\/>\s*<domain-config\s+cleartextTrafficPermitted="true">\s*<domain\s+includeSubdomains="false">\s*192\.168\.4\.1\s*<\/domain>\s*<\/domain-config>\s*<\/network-security-config>$/);
 
+test('company test phones boot the idle guard without changing the regular beta entry', () => {
+  const build = JSON.parse(read('angular.json')).projects.app.architect.build;
+  const profile = build.configurations['cloud-phone-qa'];
+  const scripts = JSON.parse(read('package.json')).scripts;
+  assert.equal(scripts['build:cloud-phone-qa'], 'ng build app --configuration production,cloud-phone-qa');
+  assert.equal(scripts['prebuild:cloud-phone-qa'], 'pnpm run prebuild');
+  assert.equal(scripts['sync:cloud-phone-qa'], 'pnpm run build:cloud-phone-qa && node tools/sync-cloud-beta.mjs');
+  assert.equal(profile.browser, 'src/main.phone-qa.ts');
+  assert.match(read(profile.browser), /import '\.\/compat\/phone-qa-screen'/);
+  assert.deepEqual(JSON.parse(read(profile.tsConfig)).files, [profile.browser, 'src/polyfills.ts']);
+  assert.deepEqual(profile.fileReplacements, [{
+    replace: 'src/environments/environment.ts', with: 'src/environments/environment.cloud-phone-qa.ts',
+  }]);
+  assert.equal(build.configurations['cloud-beta'].browser ?? build.options.browser, 'src/main.ts');
+  assert.equal(build.configurations.production.browser ?? build.options.browser, 'src/main.ts');
+});
+
 test('cloud beta has an explicit production Web build followed by official native sync', () => {
   const pkg = JSON.parse(read('package.json'));
   const angular = JSON.parse(read('angular.json'));
@@ -85,6 +102,24 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
   assert.equal(config({}).appId, 'iot.diandeng.tech');
   const selected = config(cloudBetaEnvironment({}));
   verifyNativeInputs(selected, plugins);
+  const productionId = 'wx1111111111111111';
+  const betaId = 'wx2222222222222222';
+  const both = { BLINKER_WECHAT_APP_ID: productionId, BLINKER_BETA_WECHAT_APP_ID: betaId };
+  const registered = [...plugins, {
+    pkg: 'capacitor-wechat', classpath: 'tech.diandeng.capacitor.wechat.WechatPlugin',
+  }];
+  assert.equal(config(both).plugins.Wechat.appId, productionId);
+  assert.equal(config({ BLINKER_BETA_WECHAT_APP_ID: betaId }).plugins.Wechat, undefined);
+  assert.equal(config(cloudBetaEnvironment({ BLINKER_WECHAT_APP_ID: productionId })).plugins.Wechat, undefined);
+  const configured = config(cloudBetaEnvironment(both));
+  assert.equal(configured.plugins.Wechat.appId, betaId);
+  verifyNativeInputs(configured, registered, undefined, undefined, false, betaId);
+  assert.throws(() => verifyNativeInputs(configured, registered), /WeChat/);
+  assert.throws(() => verifyNativeInputs(selected, registered, undefined, undefined, false, betaId), /WeChat/);
+  assert.throws(() => verifyNativeInputs(configured, plugins, undefined, undefined, false, betaId), /WeChat/);
+  assert.throws(() => verifyNativeInputs(configured, registered, undefined, undefined, false, productionId), /WeChat/);
+  assert.throws(() => config({ BLINKER_WECHAT_APP_ID: 'invalid' }), /BLINKER_WECHAT_APP_ID/);
+  assert.throws(() => config(cloudBetaEnvironment({ BLINKER_BETA_WECHAT_APP_ID: '' })), /BLINKER_BETA_WECHAT_APP_ID/);
   const sealed = config(cloudBetaEnvironment({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1' }));
   verifyNativeInputs(sealed, plugins, undefined, undefined, true);
   assert.throws(() => verifyNativeInputs(sealed, plugins));

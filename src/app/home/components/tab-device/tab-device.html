@@ -61,21 +61,32 @@
     @if (inventoryNotice; as notice) {
     <div class="inventory-notice" role="status">
       <span>{{ notice }}</span>
+      @if (!inventoryBlocked) {
       <button type="button" (click)="retryInventory()" [disabled]="retrying">重新加载</button>
+      }
     </div>
     }
-    @if (showImports) {
-    <app-legacy-import-cards></app-legacy-import-cards>
-    }
-    @if (deviceNum > 0) {
+    @let emptyInventory = !deviceNum && !inventoryNotice;
+    @if (deviceNum || includeImports) {
     <div class="device-zone">
       <deviceblock-zone
         [roomid]="roomid"
         (roomidChange)="onRoomidChange($event)"
         [editing]="cardEditor.editing() && cardEditor.active()"
-      ></deviceblock-zone>
+        [hasDirectory]="deviceNum > 0"
+      >
+        @if (includeImports) {
+          <app-legacy-import-cards #imports></app-legacy-import-cards>
+          @if (emptyInventory && imports.empty()) {
+            <ng-container [ngTemplateOutlet]="emptyDevices" />
+          }
+        }
+      </deviceblock-zone>
     </div>
-    } @else if (!inventoryNotice) {
+    } @else if (emptyInventory) {
+      <ng-container [ngTemplateOutlet]="emptyDevices" />
+    }
+    <ng-template #emptyDevices>
     <div class="empty-devices">
       <div class="empty-icon" aria-hidden="true"><i class="fa-light fa-house-signal"></i></div>
       <h2>{{ 'TAB_DEVICE.EMPTY_TITLE' | translate }}</h2>
@@ -85,7 +96,7 @@
         {{ 'HOME.ADD_DEVICE' | translate }}
       </button>
     </div>
-    }
+    </ng-template>
   </div>
 </ion-content>
 

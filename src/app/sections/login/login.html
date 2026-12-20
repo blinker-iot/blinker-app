@@ -63,6 +63,11 @@
     </div>
     } @else {
     <form class="form-box" (ngSubmit)="login()" #formBox="ngForm">
+      @if (canRestoreSession && !wechatNeedsBinding) {
+        <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
+          {{ 'ACCOUNT.RETRY_SESSION' | translate }}
+        </button>
+      }
       <div class="input-box">
         @if (method === 'phone') {
         <div class="item-img">
@@ -72,7 +77,7 @@
           type="tel"
           name="phone"
           [ngModel]="phone"
-          (ngModelChange)="phone = $event; code = ''"
+          (ngModelChange)="phone = $event"
           inputmode="numeric"
           autocomplete="tel-national"
           maxlength="11"
@@ -88,7 +93,8 @@
         </div>
         <input
           type="email"
-          [(ngModel)]="email"
+          [ngModel]="email"
+          (ngModelChange)="changeEmail($event)"
           name="email"
           autocomplete="email"
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
@@ -119,7 +125,7 @@
         <button
           type="button"
           class="send-code-btn"
-          [disabled]="countdown > 0 || socialPending"
+          [disabled]="countdown > 0 || preparingCode || socialPending"
           (click)="sendCode($event)"
         >
           @if (countdown === 0) {
@@ -129,6 +135,17 @@
           }
         </button>
       </div>
+      @if (preparingCode || sendingCode) {
+        <div class="code-progress">
+          <span role="status">{{ (preparingCode ? 'ACCOUNT.CODE_PREPARING' : 'ACCOUNT.CODE_SENDING') | translate }}</span>
+          @if (preparingCode) {
+            <button type="button" (click)="cancelCodePreparation()">{{ 'ACCOUNT.CODE_CANCEL' | translate }}</button>
+          }
+        </div>
+      }
+      @if (loginStatus) {
+        <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
+      }
       <button type="submit" class="login-btn" [disabled]="codeBusy">
         {{(wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL_AND_LOGIN' : 'ACCOUNT.LOGIN') | translate}}
       </button>

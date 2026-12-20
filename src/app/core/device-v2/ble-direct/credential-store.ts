@@ -1,7 +1,7 @@
 import { LegacySource, legacySource } from '../../model/legacy-import.model';
 import { Capacitor } from '@capacitor/core';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
-import { Subject } from 'rxjs';
+import { merge, Subject } from 'rxjs';
 
 import { logicalDevicePeerId } from '../../protocol/device-v2';
 import { isLogicalDeviceReferenceId } from '../../protocol/device-v2/logical-device-reference';
@@ -27,12 +27,29 @@ export type BleControllerCredentialSource = 'enrollment' | 'wifiprov' | 'access-
 export interface BleControllerCredentialChange extends DeviceV2AccountScope {
   logicalDeviceId: string;
   reason?: 'root_invalidated' | 'registration_deleted';
+  /** Only a successful nearby-key write can prompt a fresh directory read. */
+  presence?: 'changing' | 'committed';
 }
 
 // In-memory invalidation only, shared by all store instances. No credential,
 // key, epoch or receipt is retained or replayed to a later subscriber.
 const credentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 export const bleControllerCredentialChanges = credentialChanges.asObservable();
+// A standalone key replacement has a single storage write. Hide its old card
+// link immediately, but leave live proximity observers alone until it succeeds.
+const pendingStandalonePresence = new Subject<Readonly<BleControllerCredentialChange>>();
+export const bleDirectoryCredentialChanges = merge(bleControllerCredentialChanges, pendingStandalonePresence);
+// A new inventory can replace the entire directory observer mid-write. Retain
+// only the account prefix while its serialized native write is outstanding.
+const presenceWrites = new Set<string>();
+export function directoryPresenceWritePending(scope: DeviceV2AccountScope): boolean {
+  return presenceWrites.has(scopedPrefix(scope));
+}
+function notifyPresence(scope: DeviceV2AccountScope, ids: string[], presence: 'changing' | 'committed') {
+  if (presence === 'changing') presenceWrites.add(scopedPrefix(scope));
+  else presenceWrites.delete(scopedPrefix(scope));
+  for (const logicalDeviceId of ids) credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId, presence }));
+}
 const credentialRevisions = new Map<string, number>();
 const taskCredentialChanges = new Subject<Readonly<BleControllerCredentialChange>>();
 function changed(scope: DeviceV2AccountScope, logicalDeviceId: string, reason?: BleControllerCredentialChange['reason']) {
@@ -77,6 +94,7 @@ export interface BleControllerCredential {
   // WiFiProv recovery metadata only; the DeviceKey is re-revealed by the owner.
   cloudContext?: { credentialVersion: number; locator: string };
   keyRotation?: WiFiProvKeyRotation;
+  originalAdmin?: 'prepared' | 'registered' | 'dispatched';
   intentId: Uint8Array;
   commitId: Uint8Array;
   receipt: Uint8Array;
@@ -98,11 +116,12 @@ export interface BleControllerCredentialStore {
   remove(logicalDeviceId: string): Promise<void>;
 }
 
-interface StoredCredential extends SerializedRootCredential {
+interface StoredCredential {
   legacySource?: LegacySource;
   method2Confirmed?: boolean;
   previousEnrollment?: StoredCredential;
-  version: 5 | 6;
+  // v7 is the existing shared-root reference envelope, not a standalone credential.
+  version: 5 | 6 | 8;
   authority: string;
   accountId: string;
   source?: BleControllerCredentialSource;
@@ -116,6 +135,7 @@ interface StoredCredential extends SerializedRootCredential {
   permissions: number;
   cloudContext?: { credentialVersion: number; locator: string };
   keyRotation?: WiFiProvKeyRotation;
+  originalAdmin?: BleControllerCredential['originalAdmin'];
   presenceKeys?: Array<{
     state: 'current' | 'previous';
     accessEpoch: number;
@@ -134,7 +154,12 @@ interface StoredCredential extends SerializedRootCredential {
 const credentialWrites = new Map<string, Promise<unknown>>();
 async function mutateCredentialScope<T>(scope: DeviceV2AccountScope, work: () => Promise<T>): Promise<T> {
   const id = scopedPrefix(scope), previous = credentialWrites.get(id) ?? Promise.resolve();
-  const next = previous.catch(() => undefined).then(work);
+  const next = previous.catch(() => undefined).then(work).catch(error => {
+    // A failed write has no committed notification. Do not refresh the old
+    // view, but allow a future explicit refresh after this write settles.
+    presenceWrites.delete(id);
+    throw error;
+  });
   credentialWrites.set(id, next);
   try { return await next; }
   finally { if (credentialWrites.get(id) === next) credentialWrites.delete(id); }
@@ -164,6 +189,50 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
     const scope = this.currentScope();
     await this.saveForScope(scope, credential);
+  }
+
+  /** Only this path can advance an original-card Bootstrap. No phase is replayable. */
+  async saveOriginalAdmin(next: BleControllerCredential, expected: BleControllerCredential['originalAdmin']): Promise<void> {
+    if (!Capacitor.isNativePlatform()) throw Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
+    const scope = this.currentScope(), stage = next.originalAdmin;
+    if (!(expected === undefined && stage === 'prepared'
+      || expected === 'prepared' && stage === 'registered'
+      || expected === 'registered' && stage === 'dispatched'
+      || expected === 'dispatched' && stage === undefined)) originalConflict();
+    assertOriginalAdmin(next);
+    // Snapshot the caller's bytes and context before queuing behind another writer.
+    const stored = this.storedForScope(scope, { ...next, originalAdmin: undefined });
+    const logicalDeviceId = stored.logicalDeviceId, storedKey = key(scope, logicalDeviceId);
+    const encoded = JSON.stringify(stage === undefined ? stored : { ...stored, version: 8, originalAdmin: stage });
+    const secret = Uint8Array.from(next.controllerSecret), instance = Uint8Array.from(next.deviceInstanceId);
+    try {
+      await mutateCredentialScope(scope, async () => {
+        this.assertScope(scope);
+        const current = await SecureStorage.getItem(storedKey);
+        this.assertScope(scope);
+        if (expected === undefined) {
+          if (current !== null) originalConflict();
+        } else {
+          if (current === null) originalConflict();
+          const prior = parseStoredCredential(current, scope, logicalDeviceId);
+          if (prior.version !== 8 || prior.originalAdmin !== expected
+            || prior.deviceInstanceId !== stored.deviceInstanceId || prior.controllerId !== stored.controllerId
+            || prior.cloudContext?.credentialVersion !== stored.cloudContext!.credentialVersion
+            || prior.cloudContext.locator !== stored.cloudContext!.locator) originalConflict();
+          const credential = decodeStoredCredential(prior);
+          try { if (!sameBytes(credential.controllerSecret, secret)) originalConflict(); }
+          finally { clearBleControllerCredentialSecrets(credential); }
+        }
+        const other = await this.inspectForProvisioning(instance, logicalDeviceId);
+        this.assertScope(scope);
+        if (other.hasAny) originalConflict();
+        await SecureStorage.setItem(storedKey, encoded);
+        this.assertScope(scope);
+        if (await SecureStorage.getItem(storedKey) !== encoded) originalConflict();
+        this.assertScope(scope);
+        credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId }));
+      });
+    } finally { secret.fill(0); }
   }
 
   async load(logicalDeviceId: string): Promise<BleControllerCredential | undefined> {
@@ -219,7 +288,7 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
   }
 
   /** Existence is not card selection: inspect every same-instance reference. */
-  async inspectForProvisioning(deviceInstanceId: Uint8Array): Promise<{ hasAny: boolean; hasUnconfirmed: boolean }> {
+  async inspectForProvisioning(deviceInstanceId: Uint8Array, exceptOriginalId?: string): Promise<{ hasAny: boolean; hasUnconfirmed: boolean }> {
     if (!Capacitor.isNativePlatform()) throw Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
     if (!exactNonZero(deviceInstanceId, 16)) throw Error('BLE_DIRECT_DEVICE_ID_INVALID');
     const scope = this.currentScope(), prefix = scopedPrefix(scope), instance = deviceInstanceId.slice();
@@ -231,6 +300,8 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
       try {
         this.assertScope(scope);
         if (!credential || !sameBytes(credential.deviceInstanceId, instance)) continue;
+        if (credential.logicalDeviceId === exceptOriginalId && credential.state === 'pending'
+          && credential.originalAdmin !== undefined) continue;
         hasAny = true;
         hasUnconfirmed ||= credential.state !== 'active' || credential.keyRotation !== undefined;
       } finally { if (credential) clearBleControllerCredentialSecrets(credential); }
@@ -312,24 +383,52 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
   async replacePresenceKeys(
     logicalDeviceId: string,
     presenceKeys: readonly BlePresenceCredential[],
+    assertCurrent?: () => void,
   ): Promise<void> {
     if (!Capacitor.isNativePlatform()) throw new Error('BLE_DIRECT_SECURE_STORAGE_REQUIRED');
-    const scope = this.currentScope();
-    const credential = await this.loadForScope(scope, logicalDeviceId);
-    if (!credential || credential.state !== 'active') {
-      if (credential) clearBleControllerCredentialSecrets(credential);
-      throw new Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
-    }
+    const scope = this.currentScope(), storedKey = key(scope, logicalDeviceId);
+    const unchanged = this.captureScope(logicalDeviceId);
+    assertCurrent?.();
+    if (!Array.isArray(presenceKeys) || !presenceKeys.every(value => exactNonZero(value?.key, 16)))
+      throw Error('BLE_DIRECT_CREDENTIAL_INVALID');
     const replacement = presenceKeys.map(value => ({
       state: value.state,
       accessEpoch: value.accessEpoch,
       version: value.version,
-      key: value.key.slice(),
+      key: Uint8Array.from(value.key),
     }));
     try {
-      await this.saveForScope(scope, { ...credential, presenceKeys: replacement });
+      // Read under the same account lock as removal and replacement. Never
+      // enqueue a complete Admin snapshot obtained before a competing write.
+      await mutateCredentialScope(scope, async () => {
+        this.assertScope(scope); assertCurrent?.();
+        const encoded = await SecureStorage.getItem(storedKey);
+        this.assertScope(scope); assertCurrent?.();
+        if (encoded === null) throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+        if (this.references(scope).isReference(encoded)) throw Error('ACCESS_REGISTRATION_SHARED_ROOT_OPERATION_REQUIRED');
+        const credential = decodeStoredCredential(parseStoredCredential(encoded, scope, logicalDeviceId));
+        try {
+          if (credential.state !== 'active') throw Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
+          if (credential.rootCredentialRef !== undefined || credential.registrationContext || credential.presenceBinding)
+            throw Error('BLE_DIRECT_ROOT_REFERENCE_CORRUPT');
+          if (!validPresenceKeys(replacement, credential.accessEpoch)) throw Error('BLE_DIRECT_CREDENTIAL_INVALID');
+          // Background sync often returns the exact confirmed keys. A write
+          // would retire an authenticated task/maintenance session for nothing.
+          const previous = credential.presenceKeys;
+          if (previous?.length === replacement.length && replacement.every(next => previous.some(prior =>
+            prior.state === next.state && prior.accessEpoch === next.accessEpoch && prior.version === next.version
+            && sameBytes(prior.key, next.key)))) return;
+          unchanged();
+          const stored = this.storedForScope(scope, { ...credential, presenceKeys: replacement });
+          presenceWrites.add(scopedPrefix(scope));
+          changed(scope, logicalDeviceId);
+          pendingStandalonePresence.next(Object.freeze({ ...scope, logicalDeviceId, presence: 'changing' as const }));
+          await SecureStorage.setItem(storedKey, JSON.stringify(stored));
+          this.assertScope(scope);
+          notifyPresence(scope, [logicalDeviceId], 'committed');
+        } finally { clearBleControllerCredentialSecrets(credential); }
+      });
     } finally {
-      clearBleControllerCredentialSecrets(credential);
       for (const value of replacement) value.key.fill(0);
     }
   }
@@ -344,7 +443,10 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
       const encoded = await SecureStorage.getItem(storedKey), references = this.references(scope);
       this.assertScope(scope);
       if (encoded !== null && references.isReference(encoded)) await references.remove(logicalDeviceId, encoded);
-      else await SecureStorage.removeItem(storedKey);
+      else {
+        if (encoded !== null && parseStoredCredential(encoded, scope, logicalDeviceId).originalAdmin !== undefined) originalConflict();
+        await SecureStorage.removeItem(storedKey);
+      }
       this.assertScope(scope);
       credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId }));
     });
@@ -503,10 +605,11 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
       this.assertScope(scope);
       const encoded = await SecureStorage.getItem(key(scope, binding.logicalDeviceId)); this.assertScope(scope);
       if (encoded === null || !this.references(scope).isReference(encoded)) throw Error('ACCESS_REGISTRATION_PRESENCE_CONTEXT_REQUIRED');
-      const notify = (ids: string[]) => { this.assertScope(scope); for (const logicalDeviceId of ids)
-        credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId })); };
-      const ids = await this.references(scope).applyPresence(binding.logicalDeviceId, encoded, binding, notify);
-      notify(ids); return ids;
+      const ids = await this.references(scope).applyPresence(binding.logicalDeviceId, encoded, binding, changing => {
+        this.assertScope(scope); notifyPresence(scope, changing, 'changing');
+      });
+      this.assertScope(scope); notifyPresence(scope, ids, 'committed');
+      return ids;
     });
   }
 
@@ -532,9 +635,10 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
           const stored = copied.map(value => ({ ...value, key: base64UrlEncode(value.key) }));
           if (pending) await references.savePresenceCandidate(id, encoded, stored[0]);
           else {
-            const notify = (ids: string[]) => { this.assertScope(scope); for (const logicalDeviceId of ids)
-              credentialChanges.next(Object.freeze({ ...scope, logicalDeviceId })); };
-            const ids = await references.replacePresence(id, encoded, stored, notify); notify(ids);
+            const ids = await references.replacePresence(id, encoded, stored, changing => {
+              this.assertScope(scope); notifyPresence(scope, changing, 'changing');
+            });
+            this.assertScope(scope); notifyPresence(scope, ids, 'committed');
           }
         } finally { clearBleControllerCredentialSecrets(credential); }
       });
@@ -632,6 +736,7 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
       this.assertScope(scope);
       if (encoded !== null && references.isReference(encoded)) await references.save(stored.logicalDeviceId, encoded, stored);
       else {
+        if (encoded !== null && parseStoredCredential(encoded, scope, stored.logicalDeviceId).originalAdmin !== undefined) originalConflict();
         if (stored.rootCredentialRef !== undefined) throw Error('BLE_DIRECT_ROOT_REFERENCE_CORRUPT');
         await SecureStorage.setItem(key(scope, stored.logicalDeviceId), JSON.stringify(stored));
       }
@@ -640,11 +745,12 @@ export class CapacitorBleControllerCredentialStore implements BleControllerCrede
     });
   }
 
-  private storedForScope(scope: DeviceV2AccountScope, credential: BleControllerCredential): StoredCredential {
+  private storedForScope(scope: DeviceV2AccountScope, credential: BleControllerCredential): StoredCredential & SerializedRootCredential {
+    if (credential.originalAdmin !== undefined) originalConflict();
     validateCredential(credential);
     const source = credential.source ?? 'enrollment';
     const rotation = credential.keyRotation;
-    const stored: StoredCredential = {
+    const stored: StoredCredential & SerializedRootCredential = {
       previousEnrollment: credential.previousEnrollment && this.storedForScope(scope, credential.previousEnrollment),
       legacySource: credential.legacySource && legacySource(credential.legacySource),
       method2Confirmed: credential.method2Confirmed,
@@ -713,17 +819,32 @@ function parseStoredCredential(
     throw new Error('BLE_DIRECT_CREDENTIAL_CORRUPT');
   }
   const stored = parsed as StoredCredential;
+  // v8 has exactly one writer. Require its JSON encoding so duplicate phase
+  // or version fields cannot silently select a different recovery action.
+  if (stored.version === 8 && JSON.stringify(stored) !== encoded) originalConflict();
   validateStoredScope(stored, scope, logicalDeviceId);
   return stored;
 }
 
 function validateStoredScope(stored: StoredCredential, scope: DeviceV2AccountScope, logicalDeviceId: string): void {
-  if ((stored.version !== 5 && stored.version !== 6)
+  if ((stored.version !== 5 && stored.version !== 6 && stored.version !== 8)
+    || (stored.version === 8) !== (stored.originalAdmin !== undefined)
     || (stored.version === 6) !== (stored.keyRotation !== undefined)
     || stored.authority !== scope.authority
     || stored.accountId !== scope.accountId
     || stored.logicalDeviceId !== logicalDeviceId) {
     throw new Error('BLE_DIRECT_CREDENTIAL_CORRUPT');
+  }
+  if (stored.version === 8) {
+    // WiFiProv decoding normally normalizes evidence to empty byte arrays.
+    // Check the serialized evidence first so mixed enrollment data cannot disappear.
+    const fields = ['accessEpoch', 'accountId', 'authority', 'cloudContext', 'commitId', 'controllerId',
+      'controllerSecret', 'credentialVersion', 'deviceInstanceId', 'intentId', 'logicalDeviceId', 'originalAdmin',
+      'permissions', 'receipt', 'source', 'state', 'version'];
+    if (Object.keys(stored).length !== fields.length || !fields.every(k => Object.prototype.hasOwnProperty.call(stored, k))
+      || stored.intentId !== '' || stored.commitId !== '' || stored.receipt !== ''
+      || stored.state !== 'pending' || stored.source !== 'wifiprov' || stored.accessEpoch !== 1
+      || !['prepared', 'registered', 'dispatched'].includes(stored.originalAdmin!)) originalConflict();
   }
   storedCredentialSource(stored);
   if (stored.legacySource !== undefined) legacySource(stored.legacySource);
@@ -762,6 +883,7 @@ function decodeStoredCredential(stored: StoredCredential): BleControllerCredenti
     permissions: stored.permissions,
     cloudContext: stored.cloudContext,
     keyRotation: stored.keyRotation,
+    originalAdmin: stored.originalAdmin,
     presenceKeys: stored.presenceKeys?.map(value => ({
       state: value.state,
       accessEpoch: value.accessEpoch,
@@ -792,7 +914,38 @@ function decodeStoredCredential(stored: StoredCredential): BleControllerCredenti
   }
 }
 
+// A paired Cloud card retains its WiFiProv material and may refer to a shared
+// root. The registration created from it is a separate grant, never a source.
+export function isOriginalWiFiProvTaskAdmin(c: Partial<BleControllerCredential>, id: string): boolean {
+  if (c.logicalDeviceId !== id || !id.startsWith('device_') || c.source !== 'wifiprov'
+    || c.state !== 'active' || c.keyRotation || !c.cloudContext || c.registrationContext !== undefined
+    || (c.presenceBinding && c.presenceBinding.materialOwnerLogicalDeviceId !== id)) return false;
+  try {
+    // Reuse persistence checks including the independent Cloud key version,
+    // locator, admin version, permissions and root reference consistency.
+    validateCredential(c as BleControllerCredential);
+    return logicalDevicePeerId(id).some(Boolean);
+  } catch { return false; }
+}
+
+function originalConflict(): never {
+  throw Error('WIFIPROV_CHECKPOINT_CONFLICT');
+}
+
+function assertOriginalAdmin(c: BleControllerCredential): void {
+  if (c.source !== 'wifiprov' || c.accessEpoch !== 1 || !c.logicalDeviceId.startsWith('device_')
+    || !logicalDevicePeerId(c.logicalDeviceId).some(Boolean)
+    || (c.originalAdmin === undefined ? c.state !== 'active'
+      : c.state !== 'pending' || !['prepared', 'registered', 'dispatched'].includes(c.originalAdmin))
+    || !c.cloudContext || Object.keys(c.cloudContext).sort().join() !== 'credentialVersion,locator'
+    || c.keyRotation !== undefined || c.legacySource !== undefined || c.method2Confirmed !== undefined
+    || c.previousEnrollment !== undefined || c.rootCredentialRef !== undefined || c.registrationContext !== undefined
+    || c.presenceKeys !== undefined || c.presenceBinding !== undefined || c.presenceWriteCandidate !== undefined
+    || ![c.intentId, c.commitId, c.receipt].every(v => v instanceof Uint8Array && v.length === 0)) originalConflict();
+}
+
 function validateCredential(credential: BleControllerCredential): void {
+  if (credential.originalAdmin !== undefined) assertOriginalAdmin(credential);
   try {
     logicalDevicePeerId(credential.logicalDeviceId);
   } catch {

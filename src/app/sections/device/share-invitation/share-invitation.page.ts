@@ -1,4 +1,4 @@
-import { Component } from '@angular/core';
+import { Component, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
 
@@ -14,6 +14,7 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import type { DeviceV2ShareMutation } from 'src/app/core/model/response.model';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 
@@ -35,9 +36,18 @@ import { UserService } from 'src/app/core/services/user.service';
 })
 
 export class ShareInvitationPage {
-  opening = false;
-  openError = '';
+  private readonly entry = signal<{ result: DeviceV2ShareMutation; error?: string } | null>(null);
   private leavingForLogin = false;
+
+  get opening(): boolean {
+    const entry = this.entry();
+    return !!entry && !entry.error && entry.result === this.invitation.state().result;
+  }
+
+  get openError(): string {
+    const entry = this.entry();
+    return entry && entry.result === this.invitation.state().result ? entry.error ?? '' : '';
+  }
 
   constructor(public readonly invitation: DeviceV2ShareInvitationService,
     private readonly users: UserService, private readonly data: DataService, private readonly nav: NavController,
@@ -53,6 +63,7 @@ export class ShareInvitationPage {
   }
 
   ionViewDidLeave(): void {
+    this.entry.set(null);
     // An outgoing Ionic page must not clear a new invitation opened during its transition.
     if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
@@ -69,9 +80,14 @@ export class ShareInvitationPage {
   }
 
   async accept(): Promise<void> {
+    const { preview } = this.invitation.state();
+    const epoch = this.data.sessionEpoch;
     await this.invitation.accept();
 
-    if (this.invitation.state().result?.share.state === 'active') await this.openDevice();
+    const view = this.invitation.state();
+    if (epoch === this.data.sessionEpoch && view.preview === preview && view.result?.share.state === 'active') {
+      await this.openDevice();
+    }
   }
 
   async openDevice(): Promise<void> {
@@ -79,24 +95,40 @@ export class ShareInvitationPage {
 
     if (this.opening || result?.share.state !== 'active') return;
 
-    this.opening = true; this.openError = '';
-
+    const entry = { result };
+    this.entry.set(entry);
     const epoch = this.data.sessionEpoch;
+    const current = () => this.entry() === entry && epoch === this.data.sessionEpoch &&
+      this.invitation.state().result === result;
+    let error = '';
 
     try {
       const loaded = await this.users.getAllInfo();
 
-      if (epoch !== this.data.sessionEpoch || this.invitation.state().result !== result) return;
+      if (!current()) return;
 
-      if (!loaded || !this.data.getDevice(result.logicalDeviceId)) {
-        this.openError = '分享已领取，设备列表暂未刷新，请重试进入'; return;
+      // A successful profile refresh can leave an older device catalog in memory.
+      if (!loaded || this.data.deviceLoadError.value) {
+        error = '分享已领取，设备列表暂未刷新，请重试进入';
+        return;
       }
 
-      await this.nav.navigateForward(['/device', result.logicalDeviceId]);
+      const { logicalDeviceId, share } = result;
+      const card = this.data.getDevice(logicalDeviceId);
+      const grant = this.data.share.received.find(item => item.logicalDeviceId === logicalDeviceId)?.share;
+      if (!card?.config?.isShared || card.data?.shareId !== share.shareId || grant?.state !== 'active' ||
+          grant.shareId !== share.shareId || !Number.isSafeInteger(grant.version) || grant.version < share.version) {
+        error = '暂未确认这次分享的权限，请重试或到“分享给我”查看';
+        return;
+      }
 
-      if (this.invitation.state().result === result) this.invitation.clear();
+      const entered = await this.nav.navigateForward(['/device', logicalDeviceId]);
+      if (!entered) error = '分享已领取，暂时无法进入设备，请重试';
+      else if (current()) this.invitation.clear();
     } catch {
-      if (epoch === this.data.sessionEpoch) this.openError = '分享已领取，暂时无法进入设备，请重试';
-    } finally { this.opening = false; }
+      error = '分享已领取，暂时无法进入设备，请重试';
+    } finally {
+      if (this.entry() === entry) this.entry.set(current() && error ? { result, error } : null);
+    }
   }
 }

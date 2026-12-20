@@ -1,0 +1,147 @@
+<section class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
+  [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
+  [class.is-editing]="editing" (keydown.escape)="menuOpen = false; infoOpen = false; finishBackground()">
+  @if (devicePage) {
+    @if (skin.background.img) {
+      <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
+        <img [src]="skin.background.img" alt="" />
+      </div>
+    }
+    @if (editing) { <span #editStart class="edit-start" aria-hidden="true"></span> }
+    <header class="original-header" [class.edit-header]="editing" [attr.inert]="form || choosingSkin ? '' : null">
+      @if (editing) {
+        <div class="left-actions">
+          <button type="button" class="cancel-layout" aria-label="取消编辑" (click)="cancel()"><i class="fal fa-xmark"></i></button>
+          @if (!studio && !choosingSkin) {
+            <button type="button" class="toggle-keys" aria-label="显示组件键名" [attr.aria-pressed]="showKeys"
+              (click)="showKeys = !showKeys"><i [class]="showKeys ? 'original-icons icon-eye-open' : 'original-icons icon-eye-close'"></i></button>
+          }
+        </div>
+      } @else {
+        <ng-content select="[originalBack]" />
+      }
+      <div class="original-title">
+        <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
+        @if (editing) {
+          <span class="mode-label">{{ studio ? '（预览）' : '（编辑）' }}</span>
+        } @else {
+          <ng-content select="[originalState]" />
+        }
+      </div>
+      @if (editing) {
+        <div class="right-actions">
+          @if (canGenerate && !studio) {
+            <button type="button" class="generate-layout" aria-label="按设备能力生成" (click)="openStudio()">
+              <i class="fal fa-wand-magic-sparkles"></i>
+            </button>
+          }
+          @if (!studio && !choosingSkin) {
+            <button type="button" class="edit-background" aria-label="背景设置" (click)="openBackground()">
+              <i class="original-icons icon-pic"></i>
+            </button>
+          }
+          <button type="button" class="save-layout" aria-label="保存布局" [disabled]="!!form || !!studio || !!choosingSkin"
+            (click)="save()"><i class="original-icons icon-lock"></i></button>
+        </div>
+      } @else {
+        <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
+          (click)="menuOpen = !menuOpen"><span></span></button>
+      }
+    </header>
+    @if (menuOpen && !editing) {
+      <button class="menu-dismiss" type="button" aria-label="关闭设备菜单" (click)="menuOpen = false"></button>
+      <div class="original-menu">
+        @if (allowReconnect && !connected && !record.previewOnly) {
+          <button type="button" class="original-reconnect" (click)="menuOpen = false; reconnect.emit()">重新连接</button>
+        }
+        @if (original && editable && !record.previewOnly) {
+          <button type="button" class="edit-layout" (click)="edit()">编辑界面</button>
+        }
+        <ng-content select="[originalActions]" />
+        <button type="button" (click)="infoOpen = true; menuOpen = false">设备资料</button>
+      </div>
+    }
+    <div class="device-info" [hidden]="!infoOpen">
+      <button type="button" class="close-info" (click)="infoOpen = false">返回界面</button>
+      <ng-content select="[originalInfo]" />
+    </div>
+  }
+  <div #boardBox class="device-box" [hidden]="devicePage && infoOpen" [attr.inert]="form ? '' : null">
+  @if (original) {
+    @if (!devicePage) {
+    <div class="bar">
+      @if (editing) {
+        <button class="cancel-layout" (click)="cancel()">取消</button>
+        <strong>编辑旧界面</strong>
+        <button class="save-layout primary" [disabled]="!!form || !!studio" (click)="save()">保存</button>
+      } @else {
+        <strong>旧版界面</strong>
+        @if (customized) { <span class="muted">本机布局</span> }
+        @if (editable && !record.previewOnly) {
+          <button class="edit-layout" aria-label="编辑旧版布局" (click)="edit()">
+            <i class="fa-light fa-pen-to-square" aria-hidden="true"></i> 编辑
+          </button>
+        }
+      }
+    </div>
+    }
+    @if (studio; as request) {
+      <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
+        [scopeKey]="request.scopeKey" [offerApply]="true" [skin]="skin" [offline]="devicePage && !connected"
+        (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
+    } @else {
+      @if (cells.length) {
+        <app-original-board [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+          [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
+          [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
+          (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
+      } @else {
+        <p class="hint">这里还没有组件。</p>
+        @if (!editing && canGenerate) {
+          <button class="generate-layout empty-generate" type="button" (click)="openStudio()">
+            <i class="fal fa-wand-magic-sparkles"></i> 按设备能力生成
+          </button>
+        }
+      }
+      @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
+      @if (editing && !form && !choosingSkin) {
+        <nav appHorizontalDragScroll aria-label="添加旧版组件">
+          @for (item of palette; track item.type) {
+            <button type="button" (click)="add(item.type)">
+              <span class="block"><i [class]="item.icon" aria-hidden="true"></i></span>{{ item.name }}
+            </button>
+          }
+          <button type="button" class="restore" (click)="restore()">
+            <span class="block"><i class="original-icons icon-trash" aria-hidden="true"></i></span>
+            {{ allowBlank ? '清空画布' : '恢复原版' }}
+          </button>
+        </nav>
+      } @else if (!editing) {
+        @for (msg of controlErrors(); track msg) { <p class="hint" role="status">{{ msg }}</p> }
+        @if (devicePage) {
+          <ng-content select="[originalFooter]" />
+        } @else if (record.previewOnly) { <p class="hint">仅供查看，未连接设备。</p> }
+        @else if (!record.logicalDeviceId) { <p class="hint">可直接编辑界面，接入设备后再使用控制功能。</p> }
+        @else if (!controlEnabled) { <p class="hint">当前仅预览旧界面。</p> }
+        @else if (hasUnlinked()) { <p class="hint">未关联的组件仍保留原样。编辑组件时可选择设备功能。</p> }
+      }
+    }
+  } @else {
+    <p class="hint">这份资料没有可显示的旧版布局，仍可查看设备资料。</p>
+    @if (devicePage) { <button type="button" (click)="infoOpen = true">查看设备资料</button> }
+  }
+  </div>
+  @if (form; as w) {
+    <div class="properties" role="dialog" aria-label="组件编辑" aria-modal="true">
+      @let endpoint = field(w);
+      <app-original-widget-editor [boardBox]="boardBox" [widget]="w" [endpoints]="editorEndpoints" [editing]="!!selected"
+        [value]="endpoint?.readable ? endpoint?.value : undefined" [error]="status"
+        [canRelocate]="relocationFor === w" (relocated)="apply(true)"
+        (confirmed)="apply()" (cancelled)="closeForm()" (removed)="remove()" />
+    </div>
+  }
+  @if (choosingSkin; as initialSkin) {
+    <app-original-background-picker [skin]="initialSkin" (preview)="skin = $event"
+      (confirmed)="finishBackground($event)" (cancelled)="finishBackground()" />
+  }
+</section>

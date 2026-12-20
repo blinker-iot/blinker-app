@@ -1,0 +1,402 @@
+@use '../layouter2/widgets/parentDynamic.component';
+@use '../layouter2/widgets/widget-color/widget-color';
+@use './original-icons';
+
+// Use these glyphs even when the icon is drawn inside a child widget.
+:host ::ng-deep {
+  @include original-icons.original-icon-glyphs;
+  i.r45 { transform: rotate(45deg); }
+  i.r135 { transform: rotate(135deg); }
+  i.r225 { transform: rotate(225deg); }
+}
+
+:host { color-scheme: light; }
+
+fieldset {
+  position: relative;
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: #333;
+  font-weight: 400;
+  line-height: normal;
+  background: transparent;
+  border-radius: inherit;
+}
+fieldset:disabled, .visual { pointer-events: none; opacity: 1; }
+fieldset:focus-within {
+  outline: 2px solid var(--ion-color-primary);
+  outline-offset: -2px;
+}
+.face, .slider-controls {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  opacity: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+// Keep the hit areas coincident with the master layouter's shrinking side buttons.
+.slider-controls {
+  input { width: 100%; flex: 0 1 100%; min-width: 0; margin: 0; padding: 0; cursor: pointer; }
+  .adjust { display: flex; flex-direction: column; }
+  button { width: 100%; min-width: 0; flex: 1 1 auto; padding: 0; }
+  > button, .adjust { width: 50px; flex: 0 1 50px; min-width: 0; }
+}
+
+// Port the legacy skins locally. Ordinary DeviceV2 panels still use their own theme.
+:host fieldset ::ng-deep widget-button.visual {
+  .btnbox {
+    position: relative;
+    padding: .2rem;
+    gap: 0;
+    color: #959595;
+    i { font-size: 2.1rem; line-height: 1; }
+    i.bigger { font-size: 5rem !important; }
+    .content {
+      position: absolute;
+      bottom: .25rem;
+      left: 0;
+      width: 100%;
+      line-height: normal;
+      font-size: .7rem;
+      text-align: center;
+    }
+  }
+  .toggle-box {
+    box-sizing: border-box;
+    width: 45px;
+    height: 25px;
+    border: 1px solid #959595;
+    border-radius: 13.5px;
+    background-color: #e0e0e0;
+    .toggle-inner { width: 21px; height: 21px; background: #fff; box-shadow: none; }
+    .toggle-inner.off { right: calc(100% - 22px); }
+  }
+}
+:host fieldset:enabled:active ::ng-deep widget-button.visual .action {
+  transform: scale(.95);
+}
+:host fieldset ::ng-deep widget-range.visual {
+  .jj-box { width: 50px; flex: 0 1 50px; min-width: 0; }
+  .jj-box .jj-btn, .jj-box .jj-btn:disabled {
+    color: #666;
+    -webkit-text-fill-color: #666;
+    opacity: 1;
+    background: transparent;
+  }
+  .rangebox {
+    flex: 0 1 100%;
+    .textbox { color: #959595; font-size: .7rem; font-weight: 400; }
+    .textbox > * { font-size: inherit; font-weight: 400; }
+    .slider .bar, .slider .activebar { border-radius: 4px; }
+    .slider .activebar {
+      width: var(--range-percent) !important;
+      background-color: var(--range-color) !important;
+    }
+    &:not(.full) .textbox { left: 5%; width: 90%; }
+    &:not(.full) .textbox.top { display: none; }
+    &:not(.full) .slider { padding: 0 10px; min-height: 20px; }
+    &:not(.full) .slider .bar { background: #d8d8d8 !important; height: 8px; }
+    // Derive both fill and knob from the live bounds, even when a style
+    // preview was measured at zero width while the dialog was opening.
+    &:not(.full) .slider .knob {
+      left: calc((100% - 20px) * var(--range-fraction)) !important;
+      border: 0;
+      background: #fff;
+      box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
+      transition: none !important;
+    }
+    &.full {
+      container-type: inline-size;
+      .textbox { box-sizing: border-box; color: #333; padding: 0 15px; }
+      .textbox.top { color: #eee; }
+      .slider { height: 100%; min-height: 0; min-width: 0; padding: 0; }
+      .slider .bar { background: transparent !important; height: 100%; }
+      @supports (width: 1cqw) {
+        .textbox.top { width: 100cqw !important; }
+      }
+    }
+  }
+}
+.color-box {
+  img { width: calc(70% - 5px); height: 70%; object-fit: contain; }
+  img.full { width: calc(100% - 10px); height: 100%; }
+  .content { max-width: 100%; overflow: hidden; white-space: nowrap; color: #898989; }
+  .brightness { color: #a3a3a3; }
+  .track {
+    position: relative;
+    width: calc(80% - 20px);
+    height: 8px;
+    border-radius: 4px;
+    margin: 0 15px;
+    background: linear-gradient(to right, #333, var(--rgb));
+    span {
+      position: absolute;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      width: 20px; height: 20px;
+      border-radius: 50%;
+      background: #fff;
+      box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
+    }
+  }
+}
+:host fieldset ::ng-deep widget-number {
+  .numbox {
+    justify-content: flex-start;
+    padding: .5rem;
+    gap: 0;
+    > i { font-size: 1.5rem; }
+    .valuebox {
+      align-items: flex-end;
+      gap: 0;
+      margin-top: .25rem;
+      line-height: 1.3rem;
+      .value { font-size: 1.3rem; font-weight: bold; color: #3c3c3c; }
+      .unit { color: #898989; font-size: .7rem; line-height: .9rem; }
+    }
+    .content { position: absolute; left: .5rem; bottom: .25rem; width: calc(100% - 1rem); font-size: .7rem; }
+  }
+  .content { color: #959595; }
+  .numbox1 {
+    .right-box { gap: 0; padding-right: 0; }
+    .valuebox { align-items: flex-end; }
+  }
+  .gauge-box .label, .gauge-box .label2 { color: #999; }
+  .gauge-box span.value { color: #3c3c3c; }
+  .gauge-box .label2 { font-size: 1rem; }
+}
+.gauge {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  fill: none;
+  stroke-width: 5px;
+  .dial { stroke: #dcdcdc; }
+}
+.gauge-value {
+  position: absolute; inset: 50% 0 auto;
+  transform: translateY(-50%); text-align: center;
+  color: #3c3c3c;
+  font-size: 1.5rem;
+  font-variant-numeric: tabular-nums;
+}
+// A 64-bit counter can occupy 20 digits. Keep the icon and name together,
+// giving the reading its own row instead of clipping its least significant digits.
+.long-reading {
+  container-type: inline-size;
+  .gauge-value, ::ng-deep widget-number .gauge-box span.value {
+    left: 15%;
+    width: 70%;
+    font-size: 10px;
+    font-size: clamp(10px, 107cqw / var(--reading-length), 16px);
+    overflow-wrap: anywhere;
+    word-break: break-all;
+    text-wrap: balance;
+    line-height: 1.05;
+    font-variant-numeric: tabular-nums;
+    .unit { font-size: 10px; }
+  }
+}
+:host fieldset.long-reading ::ng-deep widget-number {
+  // Keep the two rows of digits clear of the ends of the semicircle.
+  .numbox10, .numbox11 {
+    .gauge-box span.value {
+      inset-inline: 0;
+      width: 12ch;
+      max-width: 56%;
+      margin-inline: auto;
+      font-size: 10px;
+      font-size: clamp(10px, 7cqw, 15px);
+      .unit { font-size: .9em; }
+    }
+  }
+  .numbox10 .gauge-box span.value { bottom: 22% !important; }
+  .numbox11 .gauge-box span.value { top: 22% !important; }
+  .numbox, .numbox1 {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-rows: auto auto;
+    align-content: center;
+    gap: 3px;
+    padding: 3px;
+    .right-box { display: contents; }
+    .left-box { width: auto; }
+    > i, .left-box i { font-size: 14px; }
+    .content { position: static; width: 100%; grid-area: 1 / 2; font-size: 11px; }
+    .valuebox {
+      transform: none !important;
+      grid-area: 2 / 1 / 3 / 3;
+      flex-direction: column;
+      align-items: flex-start;
+      margin: 0;
+      white-space: normal;
+      color: #3c3c3c;
+      .value {
+        max-width: 100%;
+        overflow-wrap: anywhere;
+        word-break: break-all;
+        text-wrap: balance;
+        font-size: 10px;
+        font-size: clamp(10px, (100cqw - 6px) * 1.55 / var(--reading-length), 18px);
+        line-height: 1.1;
+      }
+      .unit { font-size: 10px; margin: 0; line-height: 1.1; }
+    }
+  }
+}
+.textbox {
+  box-sizing: border-box;
+  display: flex;
+  height: 100%;
+  padding-left: 2vw;
+  color: #000;
+  align-items: center;
+  gap: 2vw;
+  i { font-size: 15px; }
+  &[data-style='2'] {
+    flex-direction: column; justify-content: space-between; align-items: flex-start;
+    padding-top: 2vw;
+    i { font-size: 1.5rem; }
+    .contentbox { flex: 0 1 auto; width: 100%; }
+  }
+  &[data-style='3'], &[data-style='6'] { i { font-size: 2.5rem; } }
+  &[data-style='4'] { padding: 0; justify-content: center; i { font-size: 4rem; } }
+  .contentbox { min-width: 0; flex: 1; max-height: 100%; overflow: hidden; container-type: inline-size; }
+  .subtitle { color: #898989; font-size: 3vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+:host fieldset .textbox ::ng-deep widget-text .text-widget[widget] {
+  padding: 0;
+  color: inherit;
+  .title {
+    line-height: normal;
+    letter-spacing: normal;
+    // Pre-container-query WebViews use the original 90vw grid and 5px gutters.
+    font-size: var(--caption-size) !important;
+    font-size: clamp(8px, (11.25vw * var(--caption-cols) - 2vw - 5px) / var(--caption-units), var(--caption-size)) !important;
+    @supports (width: 1cqw) {
+      font-size: clamp(8px, (100cqw - 1px) / var(--caption-units), var(--caption-size)) !important;
+    }
+  }
+}
+:host fieldset ::ng-deep widget-input {
+  .inputbox { padding: 0; }
+  .send-box { justify-content: center; }
+  .send {
+    width: 95%; height: 3rem; padding: 0;
+    margin: 6px 0 5px;
+    background: rgba(255, 255, 255, .5);
+    border: 1px solid #e6e6e6;
+    border-radius: 1.5rem;
+    box-shadow: 0 2px 4px 1px rgba(0, 0, 0, .3);
+  }
+  .input {
+    height: 90%; margin-left: 16px; font-size: 1.2rem;
+    color: inherit;
+    &::placeholder { color: #959595; }
+  }
+  .btn, .btn:disabled {
+    flex: 0 0 2.6rem; height: 2.6rem; margin-right: 2px;
+    opacity: 1; padding: 0;
+    font-size: 1.5rem; border: 1px solid rgba(0, 0, 0, .5);
+    background: transparent; color: rgba(0, 0, 0, .5);
+  }
+}
+// iOS dims native disabled controls unless both opacity and fill are set.
+// Preview is isolated by fieldset and inert, independent of its appearance.
+:host fieldset:disabled ::ng-deep widget-input input,
+:host fieldset:disabled .number-stepper input,
+:host fieldset:disabled .number-stepper button {
+  -webkit-text-fill-color: currentColor;
+  opacity: 1;
+}
+.number-stepper {
+  display: grid;
+  grid-template-columns: min(25%, 42px) minmax(0, 1fr) min(25%, 42px);
+  height: 100%;
+  button { background: transparent; border: 0; color: #666; font-size: 17px; }
+  .number-content {
+    display: flex; gap: 4px; align-items: center; justify-content: space-between;
+    color: #333; font-size: 12px;
+  }
+  span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  input {
+    width: 62px; height: 100%; min-width: 0; padding: 0 4px; border: 0;
+    text-align: center; color: inherit; background: transparent; appearance: textfield;
+  }
+  input::-webkit-inner-spin-button, input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+}
+.monitor {
+  display: flex; flex-direction: column; height: 100%;
+  .header {
+    display: flex; align-items: center; flex-shrink: 0;
+    color: white; background: #959595; font-size: 12px; height: 30px; padding: 3px 8px;
+    span { margin-right: auto; }
+    i { margin-left: 32px; font-size: 16px; }
+  }
+  .display { flex: 1; overflow: hidden; padding: 5px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+}
+.history {
+  height: 100%; display: flex; flex-direction: column;
+  .series { display: flex; gap: 3vw; padding: 10px; font-size: 13px; color: #666; }
+  span {
+    width: 16vw; text-align: center;
+    border: 1px solid #ccc; border-radius: 4px; line-height: 20px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .selected { background: var(--series-color); border-color: transparent; color: #fff; }
+  .period { margin-left: auto; flex: 0 0 min(100px, 30%); i { margin-left: 6px; } }
+  small { flex: 1; display: grid; place-items: center; color: #666; font-size: 13px; }
+}
+.timer {
+  display: flex; align-items: center; justify-content: center; height: 100%; color: #959595;
+  i { font-size: 2.6rem; }
+  .has-task { color: #389bee; }
+  span { width: 50%; font-size: 12px; text-align: center; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+.tabsbox {
+  --widget-direction: row;
+  .tab {
+    width: 18vw; min-width: 0;
+    display: flex; align-items: center; flex-direction: column;
+    i { color: #ddd; font-size: 42px; }
+    .content {
+      margin-top: 5px; color: #999; font-size: .8rem;
+      max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+  }
+}
+.joystick-box {
+  height: 100%; position: relative; display: grid; place-items: center;
+  .joyout { position: absolute; width: 85%; height: 85%; }
+  img { width: 100%; height: 100%; object-fit: contain; }
+  .stick {
+    position: absolute; width: 70px; height: 70px;
+    background: rgba(56, 156, 238, .8); border-radius: 50%;
+  }
+}
+.bundled-image { width: 100%; height: 100%; object-fit: contain; }
+.placeholder {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 100%;
+  padding: 4px;
+  font-size: 0.8rem;
+  text-align: center;
+  i { color: var(--blinker-text-secondary); font-size: 1.35rem; margin-bottom: 4px; }
+  small { color: var(--blinker-text-secondary); }
+  strong, small { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}

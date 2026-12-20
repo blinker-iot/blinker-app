@@ -119,11 +119,52 @@ describe('Online trends page lifecycle and save confirmation', () => {
     expect(f.instance.state().notice).toContain('不会自动重发'); expect(f.history.save).toHaveBeenCalledTimes(1);
     await f.instance.save(); expect(f.history.save.mock.calls[1][1].expectedRevision).toBe(2); f.instance.ngOnDestroy();
   });
+  it.each(['timeout', 'conflict'])('keeps the %s recovery prompt while paging through saved samples', async reason => {
+    const f = setup();
+    try {
+      f.history.read.mockImplementationOnce(async (_id, query) => page(query, [row(query)], 'YWJj'));
+      f.instance.ionViewWillEnter(); await settled(f.instance); draft(f);
+      f.history.save.mockRejectedValueOnce(reason === 'conflict'
+        ? new GatewayHttpError({ httpStatus: 409, code: 'PERIODIC_HISTORY_REVISION_CONFLICT', message: 'revision' })
+        : Error('timeout'));
+      await f.instance.save();
+      const prompt = f.instance.state().error;
+      expect(prompt).toContain('只读刷新');
+      f.history.read.mockImplementationOnce(async (_id, query) => page(query, [row(query, 99)]));
+      await f.instance.loadMore();
+      expect(f.history.read.mock.calls[1][1].before).toBe('YWJj');
+      expect(f.instance.state().rows.map(item => item.id)).toEqual(['100', '99']);
+      expect(f.instance.state().error).toBe(prompt);
+      expect(f.instance.canSave).toBe(false); await f.instance.save();
+      expect(f.history.detail).toHaveBeenCalledTimes(1);
+      await f.instance.refresh();
+      expect(f.instance.state()).toMatchObject({ error: '', writeBlocked: false, draftKeys: [] });
+      expect(f.instance.state().notice).toContain('不会自动重发');
+      expect(f.history.save).toHaveBeenCalledTimes(1);
+    } finally { f.instance.ngOnDestroy(); }
+  });
+  it('blocks stale policy edits immediately on a failed next page until a complete read succeeds', async () => {
+    const f = setup();
+    try {
+      f.history.read.mockImplementationOnce(async (_id, query) => page(query, [row(query)], 'YWJj'));
+      f.instance.ionViewWillEnter(); await settled(f.instance); draft(f);
+      expect(f.instance.canSave).toBe(true);
+      f.history.read.mockRejectedValueOnce(Error('network')); await f.instance.loadMore();
+      expect(f.instance.state()).toMatchObject({ ready: false, rows: [], nextCursor: null, writeBlocked: true });
+      expect(f.instance.canSave).toBe(false); f.instance.setEnabled(false); await f.instance.save();
+      expect(f.history.save).not.toHaveBeenCalled();
+      await f.instance.refresh();
+      expect(f.history.read.mock.calls[2][1].before).toBeUndefined();
+      expect(f.instance.state()).toMatchObject({ draftEnabled: true, draftKeys: ['reading'], error: '' });
+      expect(f.instance.canSave).toBe(true);
+    } finally { f.instance.ngOnDestroy(); }
+  });
   it('never withdraws accepted save confirmation when later history refresh fails', async () => {
     const f = await opened(); draft(f); await f.instance.save();
     f.history.read.mockRejectedValueOnce(Error('network')); await f.instance.refresh();
     expect(f.instance.state().notice).toContain('服务器已确认'); expect(f.instance.state().ready).toBe(false);
     expect(f.instance.state().rows).toEqual([]); expect(f.instance.state().writeBlocked).toBe(true);
+    expect(f.instance.deviceName).toBe('客厅环境');
     expect(f.instance.canSave).toBe(false); f.instance.ngOnDestroy();
   });
   it('blocks writes through retained old detail after a failed fresh refresh until a complete read succeeds', async () => {
@@ -152,6 +193,10 @@ describe('Online trends page lifecycle and save confirmation', () => {
     f.history.save.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'DENIED', message: 'denied' }));
     await f.instance.save(); expect(f.instance.state().detail).toBeNull(); expect(f.instance.state().rows).toEqual([]);
     expect(f.instance.state().error).toContain('权限'); await f.instance.save(); expect(f.history.save).toHaveBeenCalledTimes(1);
+    expect(f.instance.deviceName).toBe('设备');
+    f.history.detail.mockRejectedValueOnce(Error('offline')); await f.instance.refresh();
+    expect(f.instance.deviceName).toBe('设备');
+    await f.instance.refresh(); expect(f.instance.deviceName).toBe('客厅环境');
     f.instance.ngOnDestroy();
   });
   it('keeps shares read-only even if cached ownership or the server hint disagrees', async () => {
@@ -272,6 +317,60 @@ describe('Online trends page lifecycle and save confirmation', () => {
     const f = await opened(); f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'DENIED', message: 'denied' }));
     await f.instance.refresh(); expect(f.instance.state().detail).toBeNull(); expect(f.instance.state().rows).toEqual([]);
     expect(f.instance.canConfigure).toBe(false); expect(f.instance.state().error).toContain('权限'); f.instance.ngOnDestroy();
+  });
+  it.each(['policy', 'history'] as const)('honours a late %s denial after the parallel read failed transiently', async source => {
+    const f = await opened(), delayed = deferred<void>();
+    try {
+      f.instance.changeKey('reading'); await settled(f.instance); draft(f);
+      f.instance.editEnd('2023-09-17T00:00');
+      const denied = delayed.promise.then(() => {
+        throw new GatewayHttpError({ httpStatus: source === 'policy' ? 403 : 404, code: 'ACCESS_CHANGED', message: 'private' });
+      });
+      const transient = new GatewayHttpError({ httpStatus: 503, code: 'SOURCE_UNAVAILABLE', message: 'private' });
+      if (source === 'policy') {
+        f.history.read.mockRejectedValueOnce(transient); f.history.detail.mockReturnValueOnce(denied);
+      } else {
+        f.history.detail.mockRejectedValueOnce(transient); f.history.read.mockReturnValueOnce(denied);
+      }
+      const pending = f.instance.refresh();
+      await Promise.resolve(); await Promise.resolve();
+      delayed.resolve(); await pending;
+      expect(f.instance.state()).toMatchObject({ ready: false, rows: [], detail: null, key: '', from: 0, to: 0,
+        endInput: '', draftKeys: [], busy: false });
+      expect(f.instance.state().error).toContain('权限');
+      expect(f.instance.deviceName).toBe('设备');
+      expect(f.instance.canSave).toBe(false);
+      expect(f.history.save).not.toHaveBeenCalled();
+    } finally { delayed.resolve(); f.instance.ngOnDestroy(); }
+  });
+  it.each(['account', 'retired', 'page-denied'] as const)('clears the applied range and pending end on %s', async reason => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const f = await opened();
+    try {
+      f.instance.changeRange(3600000); await settled(f.instance);
+      f.instance.shiftWindow(-1); await settled(f.instance);
+      f.history.read.mockImplementationOnce(async (_id, q) => page(q, [row(q)], 'YWJj'));
+      f.instance.changeKey('reading'); await settled(f.instance);
+      f.instance.editEnd('2023-09-17T00:00');
+      expect(f.instance.state()).toMatchObject({ key: 'reading', to: now - 3600000, nextCursor: 'YWJj' });
+      if (reason === 'account') {
+        f.data.sessionEpoch++; f.data.authDataChanged.next();
+      } else if (reason === 'retired') {
+        f.device.config.disabled = true; f.data.deviceDataLoader.next(true);
+      } else {
+        f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: 'denied' }));
+        await f.instance.loadMore();
+      }
+      expect(f.instance.state()).toMatchObject({ key: '', from: 0, to: 0, endInput: '', rangeMs: 86400000,
+        ready: false, rows: [], nextCursor: null, detail: null });
+      expect(f.instance.keyOptions).toEqual([]);
+      expect(f.instance.canLoadMore).toBe(false);
+      expect(f.instance.windowPending).toBe(false);
+      const calls = f.history.read.mock.calls.length;
+      f.visibility.active.next(false); f.visibility.active.next(true); await settled(f.instance);
+      expect(f.history.read).toHaveBeenCalledTimes(calls);
+      expect(f.history.save).not.toHaveBeenCalled();
+    } finally { f.instance.ngOnDestroy(); }
   });
 });
 

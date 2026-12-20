@@ -1,6 +1,6 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
-import { NavigationEnd, Router } from '@angular/router';
+import { NavigationEnd, NavigationStart, Router } from '@angular/router';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
@@ -24,6 +24,7 @@ class CardStub {
   @Output() wideChange = new EventEmitter<boolean>();
   ngOnChanges() { this.wideChange.emit(this.wide === true); }
   @Input() controlsEnabled = false; @Input() controlStates: any;
+  @Input() linkedArtwork?: import('./legacy-card-index').LinkedArtwork;
   @Output() configure = new EventEmitter<string | undefined>();
   @Output() capacityChange = new EventEmitter<number>();
   @Output() rangeCapacityChange = new EventEmitter<boolean>();
@@ -58,6 +59,7 @@ describe('device list edit interactions (production list template and editor; So
     const device = (id: string) => ({ deviceName: id, config: { card: { layout: 'standard' } } });
     data = { auth: { uuid: 'owner' }, sessionEpoch: 1, device: { list: ['a', 'b'], dict: { a: device('a'), b: device('b') } },
       room: { list: [], dict: {} }, authDataChanged: new Subject<void>(), userDataLoader: new BehaviorSubject(true),
+      authTokensRenewed: new Subject<void>(), deviceLoadError: new BehaviorSubject(null),
       deviceDataLoader: new BehaviorSubject(true) };
     active = new BehaviorSubject(true); events = new Subject(); navigate = vi.fn(async () => true); online = new Set();
     send = vi.fn(async () => undefined);
@@ -72,6 +74,44 @@ describe('device list edit interactions (production list template and editor; So
     fixture = TestBed.createComponent(DeviceblockListComponent); fixture.detectChanges();
   });
   afterEach(() => { fixture.destroy(); vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  it('keeps the current room watched after initial reads and retires it before navigating', async () => {
+    const reads = vi.mocked(TestBed.inject(DeviceUiPort).refreshCardStates);
+    const latest = () => reads.mock.calls.at(-1)!;
+    const initial = latest()[1];
+    await Promise.resolve(); await Promise.resolve();
+    expect(initial.aborted).toBe(false);
+    data.room.dict.Lab = ['a'];
+    fixture.componentInstance.roomName = 'Lab';
+    expect(initial.aborted).toBe(true);
+    expect(latest()[0]).toEqual(['a']);
+    const room = latest()[1];
+    data.userDataLoader.next(true);
+    expect(latest()[1]).toBe(room);
+    data.room.dict.Lab = ['b'];
+    data.userDataLoader.next(true);
+    expect(room.aborted).toBe(true);
+    expect(latest()[0]).toEqual(['b']);
+    const before = reads.mock.calls.length;
+    events.next(new NavigationStart(12, '/message'));
+    expect(latest()[1].aborted).toBe(true);
+    data.room.dict.Lab = ['a'];
+    data.userDataLoader.next(true);
+    expect(reads).toHaveBeenCalledTimes(before);
+  });
+
+  it('drops settled card subscriptions on background, then on destroy', async () => {
+    const reads = vi.mocked(TestBed.inject(DeviceUiPort).refreshCardStates);
+    const initial = reads.mock.calls.at(-1)![1];
+    await Promise.resolve(); await Promise.resolve();
+    active.next(false);
+    expect(initial.aborted).toBe(true);
+    active.next(true);
+    const restored = reads.mock.calls.at(-1)![1];
+    expect(restored.aborted).toBe(false);
+    fixture.destroy();
+    expect(restored.aborted).toBe(true);
+  });
 
   it('reserves long press for editing and never navigates or saves on the trailing click', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });

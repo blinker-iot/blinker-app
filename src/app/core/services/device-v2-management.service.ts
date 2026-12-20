@@ -69,7 +69,7 @@ export class DeviceV2ManagementService {
   async getDisplayMetadataV2(logicalDeviceId: string): Promise<DeviceDisplayMetadata> {
     const id = this.deviceId(logicalDeviceId);
     const response = await firstValueFrom(this.http.get<{ status: number; data: DeviceDisplayMetadata }>(
-      API.DEVICE_V2.DISPLAY_METADATA(id), { observe: 'response' }));
+      API.DEVICE_V2.DISPLAY_METADATA(id), { observe: 'response' }).pipe(timeout(15000)));
     if (response.status !== 200) throw Error('DEVICE_V2_DISPLAY_RESPONSE_INVALID');
     this.noStore(response.headers.get('Cache-Control'));
     return parseDeviceDisplayMetadata(this.body(response.body, response.status).data, id);
@@ -81,7 +81,7 @@ export class DeviceV2ManagementService {
     const response = await firstValueFrom(this.http.put<{ status: number; data: DeviceDisplayMetadata }>(
       API.DEVICE_V2.DISPLAY_METADATA(value.logicalDeviceId),
       { expectedRevision: value.revision, name: value.name, capabilities: value.capabilities },
-      { observe: 'response' }));
+      { observe: 'response' }).pipe(timeout(15000)));
     if (response.status !== 200) throw Error('DEVICE_V2_DISPLAY_RESPONSE_INVALID');
     this.noStore(response.headers.get('Cache-Control'));
     const result = parseDeviceDisplayMetadata(this.body(response.body, response.status).data, value.logicalDeviceId);
@@ -100,6 +100,39 @@ export class DeviceV2ManagementService {
     if (response.status !== 200) throw new Error('DIRECT_ADMIN_RESPONSE_INVALID');
     if (record !== null) this.directAdmin(record, id);
     return record;
+  }
+
+  /** Guarded first registration for an existing cloud card. No generic PUT
+   * fallback and no auth-interceptor replay on the state-changing request. */
+  async originalAdminV2(expected: DeviceKeyContext, instance: Uint8Array,
+    registration?: { controllerId: Uint8Array; fingerprint: Uint8Array }): Promise<void> {
+    if (typeof expected?.logicalDeviceId !== 'string' || typeof expected.locator !== 'string') throw Error('DIRECT_ADMIN_INVALID');
+    const context = allocationContext(expected);
+    const id = this.deviceId(context.logicalDeviceId);
+    this.deviceInstanceId(instance);
+    if (!id.startsWith('device_')) throw Error('DIRECT_ADMIN_INVALID');
+    const match = { deviceInstanceId: base64UrlEncode(instance), cloudCredentialVersion: context.credentialVersion,
+      locator: context.locator };
+    if (registration !== undefined && (!registration || typeof registration !== 'object'
+      || !(registration.controllerId instanceof Uint8Array) || registration.controllerId.length !== 16
+      || !registration.controllerId.some(Boolean) || !(registration.fingerprint instanceof Uint8Array)
+      || registration.fingerprint.length !== 32 || !registration.fingerprint.some(Boolean))) throw Error('DIRECT_ADMIN_INVALID');
+    const input = registration
+      ? { ...match, action: 'register', controllerId: base64UrlEncode(registration.controllerId),
+        credentialVersion: 1, fingerprint: base64UrlEncode(registration.fingerprint) }
+      : { ...match, action: 'check' };
+    const response = await firstValueFrom(this.http.post<{status: number; data: Record<string, unknown>}>(
+      API.DEVICE_V2.ORIGINAL_ADMIN(id), input, { observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
+    ).pipe(timeout(15000)));
+    this.noStore(response.headers.get('Cache-Control'));
+    const data = this.body(response.body, response.status).data;
+    if (data['logicalDeviceId'] !== id || ('controllerId' in input
+      ? response.status !== 201 || data['replayed'] !== false || data['controllerId'] !== input.controllerId
+        || data['accessEpoch'] !== 1 || data['credentialVersion'] !== 1
+      : response.status !== 200 || data['eligible'] !== true || data['deviceInstanceId'] !== match.deviceInstanceId
+        || data['cloudCredentialVersion'] !== match.cloudCredentialVersion || data['locator'] !== match.locator)) {
+      throw Error('DIRECT_ADMIN_RESPONSE_INVALID');
+    }
   }
 
   async registerDirectAdminV2(
@@ -162,16 +195,25 @@ export class DeviceV2ManagementService {
     idempotencyKey: string,
     deviceType = 'diy',
     source?: LegacySource,
+    wifiProvInstance?: Uint8Array,
   ): Promise<DeviceKeyCreateResponse> {
     const normalizedName = name.trim();
     const normalizedType = deviceType.trim();
     const normalizedKey = this.idempotencyKey(idempotencyKey);
     if (!normalizedName || !normalizedType) throw new Error('设备名称和类型不能为空');
+    if (wifiProvInstance !== undefined) {
+      this.deviceInstanceId(wifiProvInstance);
+      if (normalizedType !== 'diy' || source !== undefined || !/^wifiprov-[a-f0-9]{32}$/.test(normalizedKey)) {
+        throw Error('WIFIPROV_ALLOCATION_REQUEST_INVALID');
+      }
+    }
 
     const response = await firstValueFrom(this.http.post<DeviceKeyCreateResponse>(
       API.DEVICE_V2.CREATE,
-      { name: normalizedName, deviceType: normalizedType, ...(source ? { legacySource: legacySource(source) } : {}) },
-      { headers: { 'Idempotency-Key': normalizedKey }, observe: 'response' },
+      { name: normalizedName, deviceType: normalizedType, ...(source ? { legacySource: legacySource(source) } : {}),
+        ...(wifiProvInstance ? { deviceInstanceId: base64UrlEncode(wifiProvInstance) } : {}) },
+      { headers: { 'Idempotency-Key': normalizedKey }, observe: 'response',
+        ...(wifiProvInstance ? { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) } : {}) },
     ));
     return this.body(response.body, response.status);
   }

@@ -1,0 +1,86 @@
+:host {
+  display: block;
+  color: var(--blinker-text-primary);
+  --studio-ink: var(--blinker-text-primary);
+  --studio-muted: var(--blinker-text-secondary);
+  --studio-accent: var(--ion-color-primary);
+  --edge: var(--blinker-border, #8883);
+}
+section { padding: 0 0 18px; }
+.heading, .actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.heading { min-height: 44px; }
+strong, label { font-size: 15px; font-weight: 600; }
+p { margin: 4px 0 10px; font-size: 13px; line-height: 1.55; color: var(--studio-muted); }
+.canvas {
+  position: relative;
+  color-scheme: light;
+  color: #333;
+  font-size: 14px;
+}
+.canvas.standalone {
+  box-sizing: border-box;
+  // Undo the V2 settings page gutters only around the board. The prompt
+  // and actions retain their own spacing.
+  margin-left: calc(-1 * max(var(--section-main-padding-inline, 0px), var(--ion-safe-area-left, 0px)));
+  margin-right: calc(-1 * max(var(--section-main-padding-inline, 0px), var(--ion-safe-area-right, 0px)));
+  max-width: 760px;
+  background: #f5f5f5;
+  padding: 0 max(18px, var(--ion-safe-area-right, 0px)) 18px max(18px, var(--ion-safe-area-left, 0px));
+}
+.preview-heading {
+  height: 42px;
+  margin-bottom: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  color: #555;
+  line-height: 1.2;
+  font-size: 11px;
+  strong { font-weight: 500; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
+@media (max-width: 340px) {
+  .canvas.standalone { padding-inline: 5vw; }
+  .preview-heading { margin-bottom: 4px; }
+}
+.prompt { padding: 14px; border: 1px solid var(--edge); border-radius: 16px; background: var(--blinker-surface); }
+textarea {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  padding: 10px;
+  margin-top: 10px;
+  border: 1px solid var(--edge);
+  border-radius: 10px;
+  background: var(--blinker-bg);
+  color: inherit;
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.55;
+}
+button {
+  padding: 0 8px;
+  min-height: 44px;
+  border: 0;
+  border-radius: 11px;
+  color: var(--studio-accent);
+  font: inherit;
+  font-size: 14px;
+  background: transparent;
+}
+button:disabled { opacity: .5; }
+button:focus-visible, textarea:focus-visible { outline: 2px solid var(--studio-accent); }
+.ai, .primary { background: var(--studio-accent); color: var(--ion-color-primary-contrast); font-weight: 600; }
+.ai { width: 100%; margin: 4px 0; }
+.prompt p { margin-bottom: 0; font-size: 12px; text-align: center; }
+.actions { margin-top: 12px; }
+.actions button { flex: 1 1 auto; }
+.copy { border: 1px solid var(--edge); background: var(--blinker-surface); }
+.notice { margin-top: 10px; color: var(--studio-ink); }

@@ -7,7 +7,7 @@ import { Subject } from 'rxjs';
 import { AutomationService } from './automation.service';
 import { AutomationPage } from './automation.page';
 import { routes } from '../../../app.routes';
-import { automationCapabilityGuidance, automationChoices, automationChoiceValue, automationConditionText, automationDeviceName, automationErrorText, automationExecutionText, automationRuleStatus } from './automation.models';
+import { automationCapabilityGuidance, automationChoices, automationChoiceValue, automationConditionText, automationDeviceName, automationErrorText, automationExecutionText, automationRangeError, automationRuleStatus } from './automation.models';
 import { AutomationDetail, AutomationIntent, AutomationRule, automationIntent } from '../../../core/device-v2/automation/contract';
 import { AutomationApi, AutomationClient } from '../../../core/device-v2/automation/client';
 import { GatewayHttpError } from '../../../core/model/response.model';
@@ -390,6 +390,36 @@ describe('minimal automation view lifecycle', () => {
       expect(automationIntent(JSON.parse(JSON.stringify(intent)))).toEqual(intent);
     }
     expect(f.client.submit).toHaveBeenCalledTimes(2); f.service.ngOnDestroy();
+  });
+  it('describes exact float32 triggers and rearming in history labels without rounding the rule', () => {
+    const above = { kind: 'numeric-threshold', direction: 'above', threshold: 24, hysteresis: 0.3 } as const;
+    const below = { ...above, direction: 'below', threshold: 22.7 } as const;
+    expect(Math.fround(23.7)).toBeGreaterThan(above.threshold - above.hysteresis);
+    expect(automationConditionText(above, undefined, 'float32')).toContain('历史读数低于 23.7');
+    expect(automationConditionText(below, undefined, 'float32')).toContain('历史读数低于 22.7');
+    expect(automationConditionText({ ...below, threshold: Math.fround(22.7) }, undefined, 'float32')).toContain('历史读数不高于 22.7；');
+    expect(automationConditionText({ ...above, threshold: 22.3 }, undefined, 'float32')).toContain('历史读数高于 22.3');
+    expect(automationConditionText({ ...above, threshold: 22.7 }, undefined, 'float32')).toContain('历史读数不低于 22.7');
+    expect(automationConditionText(below, undefined, 'float64')).toContain('降至 22.7 或以下');
+    expect(automationConditionText({ ...below, threshold: 22.5 }, undefined, 'float32')).toContain('降至 22.5 或以下');
+  });
+  it('uses only matching source limits and respects signed integer steps, binary32 extrema and subnormals', () => {
+    const source = { ...endpoint, key: 'temp', valueType: 'int32' as const };
+    const choice = { id: 'source:2', label: 'temp', endpoint: source, source: true, target: false, minimum: -5, maximum: 6, step: 4 };
+    const above = { kind: 'numeric-threshold', direction: 'above', threshold: 4, hysteresis: 1 } as const;
+    // -5, -1, 3 are the only on-grid samples.
+    expect(automationRangeError(source, above, [choice])).toContain('触发阈值');
+    expect(automationRangeError(source, { ...above, threshold: 3, hysteresis: 8 }, [choice])).toBe('');
+    expect(automationRangeError({ ...source, fingerprint: 'cd'.repeat(32) }, above, [choice])).toBe('');
+    expect(automationRangeError({ ...source, valueType: 'uint32' }, { ...above, threshold: 0 }, [])).toContain('恢复边界');
+    const fp = { ...source, valueType: 'float32' as const };
+    const capped = { ...choice, endpoint: fp, minimum: 0, maximum: 22.7, step: 0.1 };
+    expect(automationRangeError(fp, { ...above, threshold: 22.7 }, [capped])).toContain('触发阈值');
+    expect(automationRangeError(fp, { ...above, threshold: 22.6 }, [capped])).toBe('');
+    expect(automationRangeError(fp, { ...above, threshold: 0 }, [{ ...capped, minimum: -1, maximum: 0 }])).toBe('');
+    expect(automationRangeError(fp, { ...above, threshold: 0 }, [{ ...capped, minimum: -1, maximum: -Number.MIN_VALUE }])).toContain('触发阈值');
+    expect(automationRangeError(fp, { ...above, threshold: 1e39, hysteresis: 1e38 }, [])).toContain('触发阈值');
+    expect(automationRangeError(fp, { ...above, threshold: 1e38, hysteresis: 2e38 }, [])).toBe('');
   });
   it('denies invalid threshold/hysteresis and incompatible condition before new write', async () => {
     const f = setup(); await f.service.open(); f.page.source = 'source:4'; f.page.sourceChanged(); f.page.target = 'target:1';

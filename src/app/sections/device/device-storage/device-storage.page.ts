@@ -15,7 +15,7 @@ import { Subscription } from 'rxjs';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { capabilityBooleanLabel, capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
 import { historyLocalText } from '../../../core/device-v2/history-window';
-import { StateHistoryItem, StateHistoryQuery, STATE_HISTORY_PAGE_LIMIT, STATE_HISTORY_RECORDED_TYPES,
+import { historyReading, StateHistoryItem, StateHistoryQuery, STATE_HISTORY_PAGE_LIMIT, STATE_HISTORY_RECORDED_TYPES,
   STATE_HISTORY_VIEW_LIMIT } from '../../../core/device-v2/state-history';
 import { API } from '../../../configs/api.config';
 import { DataService } from '../../../core/services/data.service';
@@ -26,6 +26,7 @@ import { GatewayHttpError } from '../../../core/model/response.model';
 import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 24 * 60 * 60 * 1000;
+const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0 };
 const TYPE_LABELS = ['开关', '整数', '非负整数', '数值', '数值', '文字'];
 
 @Component({
@@ -50,7 +51,7 @@ export class DeviceStoragePage implements OnDestroy {
     { value: 7 * DAY, label: '最近 7 天' }];
   readonly viewLimit = STATE_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, error: '', rows: [] as StateHistoryItem[],
-    rangeMs: DAY, key: '', from: 0, to: 0, nextCursor: null as string | null, policyConfirmed: false });
+    ...DEFAULT_QUERY, nextCursor: null as string | null, policyConfirmed: false });
   private readonly subscriptions = new Subscription();
   private visible = false;
   private destroyed = false;
@@ -59,6 +60,9 @@ export class DeviceStoragePage implements OnDestroy {
   private controller?: AbortController;
   private account?: DeviceV2AccountContext;
   private bootstrap?: AbortController;
+  // A stale catalog can outlive a denied history read. Recheck access before
+  // projecting local names or loading cached fields again.
+  private metadataDenied = false;
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
     private readonly history: DeviceV2HistoryService, private readonly manifests: DeviceV2ManifestCache,
@@ -76,12 +80,14 @@ export class DeviceStoragePage implements OnDestroy {
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
       if (this.visible && this.account && !this.available) {
-        this.cancelAndClear(); this.state.update(s => ({ ...s, error: '设备不可用或权限已变化，请刷新设备列表。' }));
+        this.metadataDenied = true;
+        this.cancelAndClear(); this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '设备不可用或权限已变化，请刷新设备列表。' }));
       }
     }));
   }
   get defaultBackHref(): string { return `/device-manager/${this.id}`; }
-  get deviceName(): string { return this.accountCurrent() ? deviceDisplayName(this.data.device?.dict?.[this.id]) : '设备'; }
+  get deviceName(): string { return this.showMetadata ? deviceDisplayName(this.data.device?.dict?.[this.id]) : '设备'; }
+  private get showMetadata(): boolean { return !this.metadataDenied && this.accountCurrent() && this.available; }
   get available(): boolean {
     const device = this.data.device?.dict?.[this.id];
     return !!device && device.config.mode === 'bbp2' && !device.config.isPreview && !device.config.disabled;
@@ -92,7 +98,7 @@ export class DeviceStoragePage implements OnDestroy {
     && !!this.state().nextCursor && this.state().rows.length < this.viewLimit; }
   get bounded(): boolean { return this.state().ready && this.state().rows.length >= this.viewLimit && !!this.state().nextCursor; }
   get keyOptions(): { key: string; label: string }[] {
-    if (!this.accountCurrent()) return [];
+    if (!this.showMetadata) return [];
     const fields = new Map<string, { key: string; kind: number; type: number }>();
     for (const field of this.manifests.load(this.id)?.fields ?? []) {
       if (field.kind === 0 && STATE_HISTORY_RECORDED_TYPES.includes(field.type as any)) fields.set(field.key, field);
@@ -109,7 +115,7 @@ export class DeviceStoragePage implements OnDestroy {
   valueLabel(row: StateHistoryItem): string {
     return row.type === 0 && typeof row.state.value === 'boolean'
       ? capabilityBooleanLabel(this.data.device?.dict?.[this.id], row, row.state.value)
-      : String(row.state.value);
+      : historyReading(row.type, row.state.value);
   }
   typeLabel(row: StateHistoryItem): string { return TYPE_LABELS[row.type]; }
   utcDate(at: number): string { return new Date(at).toISOString(); }
@@ -129,7 +135,7 @@ export class DeviceStoragePage implements OnDestroy {
       if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('STATE_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-      if (!this.available) throw Error('STATE_HISTORY_DEVICE_UNAVAILABLE');
+      if (!this.available) { this.metadataDenied = true; throw Error('STATE_HISTORY_DEVICE_UNAVAILABLE'); }
       if (this.visibility.active.value) void this.refresh();
     } catch (error) {
       if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
@@ -141,7 +147,9 @@ export class DeviceStoragePage implements OnDestroy {
   close(): void {
     this.bootstrap?.abort(); this.bootstrap = undefined;
     this.visible = false; this.account = undefined; this.cancelAndClear();
-    this.state.update(s => ({ ...s, error: '' }));
+    // Ionic can reuse a cached page. A historical key belongs to this visit
+    // only. Backgrounding the same visit still keeps the exact filter.
+    this.state.update(s => ({ ...s, ...DEFAULT_QUERY, error: '' }));
   }
   private cancelAndClear(): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
@@ -177,9 +185,13 @@ export class DeviceStoragePage implements OnDestroy {
         || (append && page.items.length && BigInt(page.items[0].id) >= BigInt(baseline.rows.at(-1)!.id))) {
         throw Error('STATE_HISTORY_RESPONSE_INVALID');
       }
+      this.metadataDenied = false;
       this.state.update(s => ({ ...s, rows, nextCursor: page.nextCursor, ready: true, policyConfirmed: true }));
     } catch (error) {
-      if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, ready: false,
+      if (!this.current(id, generation, controller)) return;
+      const denied = this.accessDenied(error);
+      if (denied) this.metadataDenied = true;
+      this.state.update(s => ({ ...s, ready: false, ...(denied ? DEFAULT_QUERY : {}),
         rows: [], nextCursor: null, policyConfirmed: false, error: this.errorText(error) }));
     } finally { if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, busy: false })); }
   }
@@ -196,8 +208,11 @@ export class DeviceStoragePage implements OnDestroy {
   private current(id: string, generation: number, controller: AbortController): boolean {
     try { this.assertCurrent(id, generation, controller); return true; } catch { return false; }
   }
+  private accessDenied(error: unknown): boolean {
+    return error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
+  }
   private errorText(error: unknown): string {
-    if (error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus)) return '设备不存在或查询权限已变化，请刷新设备列表。';
+    if (this.accessDenied(error)) return '设备不存在或查询权限已变化，请刷新设备列表。';
     if (error instanceof Error && error.message === 'STATE_HISTORY_ACCOUNT_CHANGED') return '请先登录当前账号，再重新进入设备页面。';
     if (error instanceof Error && error.message === 'STATE_HISTORY_DEVICE_UNAVAILABLE') return '当前设备无法查询状态历史。';
     return '尚未取得有效的状态历史，请手动刷新重试；不会使用演示数据代替。';

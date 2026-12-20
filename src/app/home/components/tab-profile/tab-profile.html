@@ -2,6 +2,14 @@
   <ion-toolbar>
     <ion-title>{{ 'PROFILE.TITLE' | translate }}</ion-title>
     <ion-buttons slot="end">
+      @let feedbackLabel = 'PROFILE.FEEDBACK' | translate;
+      <ion-button class="feedback-shortcut" [attr.aria-label]="feedbackLabel" [title]="feedbackLabel" (click)="goto('/feedback')">
+        @if (feedbackLabel.length <= 3) {
+          <span>{{ feedbackLabel }}</span>
+        } @else {
+          <i class="fa-light fa-pen-to-square" aria-hidden="true"></i>
+        }
+      </ion-button>
       @if (messagesAvailable) {
       <ion-button
         class="header-action"

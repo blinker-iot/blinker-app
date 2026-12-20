@@ -4,9 +4,10 @@ import {API} from '../../../configs/api.config';
 import {GATEWAY_NO_AUTH_REPLAY} from '../../injectable/server.interceptor';
 import {DigestPeer,snapshotDigestPeer,digestBytes} from './admin-task-digest-contract';
 import {TaskOperationDeadline,assertTaskOperation} from '../tasks/task-carrier-context';
+import {adminTaskEndpointUnavailable} from './admin-task-http-error';
 export const BOOTSTRAP_STATUS_CONTRACT='admin-ble-bootstrap-status/1';
 export interface BootstrapStatusRequest {readonly contract:typeof BOOTSTRAP_STATUS_CONTRACT;readonly requestId:string;readonly peer:Readonly<DigestPeer>;}
-export interface BootstrapStatus {readonly scopeStatus:'ABSENT'|'ACTIVE'|'UNKNOWN';readonly proofStatus:'CURRENT_SESSION'|'MATCHED_ANCHOR'|'METADATA_REQUIRED'|'UNKNOWN';}
+export interface BootstrapStatus {readonly scopeStatus:'ABSENT'|'ACTIVE'|'NEEDS_REBIND'|'UNKNOWN';readonly proofStatus:'CURRENT_SESSION'|'MATCHED_ANCHOR'|'METADATA_REQUIRED'|'UNKNOWN';}
 export interface BootstrapStatusPort {request(id:string,body:BootstrapStatusRequest,signal:AbortSignal,deadline:TaskOperationDeadline):Promise<Readonly<BootstrapStatus>>;}
 function need(v:unknown):asserts v{if(!v)throw Error('TASK_BOOTSTRAP_STATUS_INVALID');}
 function exact(v:any,keys:string[]):any{need(v&&Object.getPrototypeOf(v)===Object.prototype);const d=Object.getOwnPropertyDescriptors(v);
@@ -17,7 +18,9 @@ export function parseBootstrapStatus(value:unknown,id:string,input:BootstrapStat
  const e=exact(value,['status','data']);need(e.status===200);const v=exact(e.data,['contract','logicalDeviceId','requestId','peer','scopeStatus','proofStatus']);
  need(v.contract===BOOTSTRAP_STATUS_CONTRACT&&v.logicalDeviceId===id&&v.requestId===input.requestId);
  need(JSON.stringify(snapshotDigestPeer(v.peer))===JSON.stringify(input.peer));
- need(['ABSENT/CURRENT_SESSION','ACTIVE/CURRENT_SESSION','ACTIVE/MATCHED_ANCHOR','ACTIVE/METADATA_REQUIRED','UNKNOWN/UNKNOWN'].includes(v.scopeStatus+'/'+v.proofStatus));
+ // A single-element array would stringify to a valid tag but bypass strict status checks.
+ need(typeof v.scopeStatus==='string'&&typeof v.proofStatus==='string');
+ need(['ABSENT/CURRENT_SESSION','NEEDS_REBIND/CURRENT_SESSION','ACTIVE/CURRENT_SESSION','ACTIVE/MATCHED_ANCHOR','ACTIVE/METADATA_REQUIRED','UNKNOWN/UNKNOWN'].includes(v.scopeStatus+'/'+v.proofStatus));
  return Object.freeze({scopeStatus:v.scopeStatus,proofStatus:v.proofStatus});
 }
 export class HttpAdminTaskBootstrapStatus implements BootstrapStatusPort{
@@ -28,6 +31,10 @@ export class HttpAdminTaskBootstrapStatus implements BootstrapStatusPort{
    const reply=await firstValueFrom(this.http.post<unknown>(API.DEVICE_V2.TASK_BOOTSTRAP_STATUS(id),owned,{observe:'response',context:new HttpContext().set(GATEWAY_NO_AUTH_REPLAY,true)})
     .pipe(timeout(ms),takeUntil(fromEvent(signal,'abort'))));assertTaskOperation(deadline,signal);
    need(reply.status===200&&/(?:^|,)\s*no-store\s*(?:,|$)/i.test(reply.headers.get('Cache-Control')??''));return parseBootstrapStatus(reply.body,id,owned);
-  }catch(error){assertTaskOperation(deadline,signal);throw Error(error instanceof Error&&error.message==='TASK_BOOTSTRAP_STATUS_INVALID'?error.message:'TASK_BOOTSTRAP_STATUS_UNAVAILABLE');}
+  }catch(error){
+   assertTaskOperation(deadline,signal);
+   if(adminTaskEndpointUnavailable(error))throw Error('TASK_BLE_AUTH_SERVICE_UNAVAILABLE');
+   throw Error(error instanceof Error&&error.message==='TASK_BOOTSTRAP_STATUS_INVALID'?error.message:'TASK_BOOTSTRAP_STATUS_UNAVAILABLE');
+  }
  }
 }

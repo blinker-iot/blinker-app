@@ -120,6 +120,90 @@ describe('BLE presence local credential and observation lifetime', () => {
     return link;
   }
 
+  const bundle = (logicalDeviceId: string, confirmed = true, version = 1) => ({
+    logicalDeviceId, replayed: false, previous: null,
+    current: { accessEpoch: 1, version, deviceConfirmed: confirmed,
+      key: new Uint8Array(16).fill(version + 3), keyDigest: new Uint8Array(32).fill(7) },
+  });
+
+  it('preserves the original WiFiProv card session across repeated confirmed background syncs', async () => {
+    const h = await harness(), internal = h.service as any;
+    await h.store.save({ ...credential(otherId), source: 'wifiprov',
+      cloudContext: { credentialVersion: 2, locator: 'AQEBAQEBAQEBAQEBAQEBAQ' },
+      intentId: new Uint8Array(), commitId: new Uint8Array(), receipt: new Uint8Array() });
+    const current = h.store.captureScope(otherId), close = vi.fn(), detach = h.store.subscribeChanges(otherId, close);
+    const sync = vi.spyOn(internal.presenceApi, 'sync').mockImplementation(async () => bundle(otherId));
+    const confirm = vi.spyOn(internal.presenceApi, 'confirm');
+    vi.mocked(SecureStorage.setItem).mockClear();
+    try {
+      await Promise.all([h.service.syncPresenceCredential(otherId), h.service.syncPresenceCredential(otherId)]);
+      await h.service.syncPresenceCredential(otherId);
+      expect(sync).toHaveBeenCalledTimes(2);
+      expect(current).not.toThrow();
+      expect(close).not.toHaveBeenCalled();
+      expect(confirm).not.toHaveBeenCalled();
+      expect(h.driver.run).not.toHaveBeenCalled();
+      expect(SecureStorage.setItem).not.toHaveBeenCalled();
+    } finally { detach(); }
+  });
+
+  it('keeps nearby evidence and the observer alive when material is unchanged', async () => {
+    const h = await harness();
+    await h.verifyNearby();
+    const scan = h.start(); await turn();
+    vi.spyOn((h.service as any).presenceApi, 'sync').mockResolvedValue(bundle(id));
+    await h.service.syncPresenceCredential(id);
+    expect(h.service.nearbySnapshot(id)).toBe(true);
+    expect(h.driver.signal()?.aborted).toBe(false);
+    h.driver.finish(); await scan;
+  });
+
+  it.each(['sync', 'rotate', 'confirm'])('discards a delayed %s response after a same-epoch Admin change', async step => {
+    const h = await harness(), internal = h.service as any;
+    const late = bundle(id, true, 2);
+    const api = internal.presenceApi;
+    vi.spyOn(api, 'sync').mockResolvedValue(bundle(id, step !== 'confirm'));
+    if (step === 'confirm') {
+      Object.assign(activeLink(h.service).session, { state: 'ready', replacePresenceKey: vi.fn(async () => ({
+        encoded: new Uint8Array(1), keyDigest: new Uint8Array(32), proof: new Uint8Array(32),
+      })) });
+    }
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const request = vi.spyOn(api, step).mockImplementationOnce(async () => { await wait; return late; });
+    const action = step === 'rotate' ? h.service.rotatePresenceCredential(id, 'qa-only-rotation') : h.service.syncPresenceCredential(id);
+    const failed = expect(action).rejects.toThrow('BLE_DIRECT_CREDENTIAL_SCOPE_CHANGED');
+    try {
+      await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      await h.store.save({ ...credential(), controllerId: new Uint8Array(16).fill(9) });
+    } finally { release(); }
+    await failed;
+    const saved = await h.store.load(id);
+    expect(saved?.controllerId).toEqual(new Uint8Array(16).fill(9));
+    expect(saved?.presenceKeys).toEqual(credential().presenceKeys);
+    expect(late.current.key.some(Boolean)).toBe(false);
+    expect(late.current.keyDigest.some(Boolean)).toBe(false);
+    expect(h.driver.run).not.toHaveBeenCalled();
+  });
+
+  it('advances its own revision after a real rotation, then confirms once and drops the previous key', async () => {
+    const h = await harness(), api = (h.service as any).presenceApi;
+    const pending = { ...bundle(id, false, 2), previous: bundle(id).current };
+    const sync = vi.spyOn(api, 'sync').mockResolvedValueOnce(pending).mockResolvedValueOnce(bundle(id, true, 2));
+    const confirm = vi.spyOn(api, 'confirm').mockResolvedValue(bundle(id, true, 2));
+    const replace = vi.fn(async () => ({ encoded: Uint8Array.of(1), keyDigest: new Uint8Array(32), proof: new Uint8Array(32) }));
+    Object.assign(activeLink(h.service).session, { state: 'ready', replacePresenceKey: replace });
+    const previous = h.store.captureScope(id);
+    vi.mocked(SecureStorage.setItem).mockClear();
+    await h.service.syncPresenceCredential(id);
+    expect(previous).toThrow('SCOPE_CHANGED');
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(replace).toHaveBeenCalledOnce();
+    expect(SecureStorage.setItem).toHaveBeenCalledTimes(2);
+    expect((await h.store.load(id))?.presenceKeys?.map(key => key.version)).toEqual([2]);
+  });
+
   it('waits for a dispatched command and rechecks a successor before retiring the ordinary link', async () => {
     const h = await harness(), link = activeLink(h.service);
     vi.spyOn(h.service, 'ensureReady').mockResolvedValue();

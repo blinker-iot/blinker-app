@@ -2,6 +2,7 @@ import { AutomationCondition, AutomationEndpoint, AutomationExecution, Automatio
   AutomationStatus, automationErrorCode, automationTargetValue } from '../../../core/device-v2/automation/contract';
 import { DeviceV2Manifest } from '../../../core/protocol/device-v2/types';
 import { capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
+import { historyReading } from '../../../core/device-v2/state-history';
 export interface AutomationChoice { id: string; label: string; endpoint: AutomationEndpoint; source: boolean; target: boolean;
   minimum?: number; maximum?: number; step?: number; }
 export interface AutomationCapabilityGuidance {
@@ -37,8 +38,8 @@ export function automationChoices(devices: Record<string, any>, manifest: (id: s
       if (source || target) choices.push({ id: `${deviceId}:${field.id}`,
         label: `${automationDeviceName(devices, deviceId)} · ${capabilityDisplayName(device, field)}`,
         endpoint: { deviceId, key: field.key, fingerprint: m.fingerprint, valueType }, source, target,
-        ...(valueType === 'uint32' ? { minimum: field.constraints?.minimum, maximum: field.constraints?.maximum,
-          step: field.constraints?.step } : {}) });
+        ...(valueType !== 'boolean' && field.constraints ? { minimum: field.constraints.minimum, maximum: field.constraints.maximum,
+          step: field.constraints.step } : {}) });
     }
   }
   return choices; // Cached selection only. Gateway rechecks live permissions and capabilities.
@@ -69,17 +70,76 @@ export function automationChoiceValue(choice: Pick<AutomationChoice, 'endpoint' 
     || (choice.step !== undefined && (value - (choice.minimum ?? 0)) % choice.step !== 0))) throw new Error('AUTOMATION_INVALID_INPUT');
   return value;
 }
-export function automationConditionText(condition: AutomationRule['condition'] | AutomationCondition, labels = { on: '开', off: '关' }): string {
+// First binary32 sample inside the manifest limit. The nearest sample may be
+// outside it, including when a tiny negative limit rounds to negative zero.
+function float32Limit(limit: number, lower: boolean): number {
+  const value = new Float32Array([limit]);
+  if (lower ? value[0] < limit : value[0] > limit) {
+    const bits = new Uint32Array(value.buffer);
+    bits[0] += (limit > 0) === lower ? 1 : -1;
+  }
+  return value[0];
+}
+
+export function automationRangeError(source: AutomationEndpoint, condition: AutomationRule['condition'],
+  choices: readonly AutomationChoice[]): string {
+  if (condition === 'rising-boolean' || condition.kind !== 'numeric-threshold') return '';
+  const type = source.valueType;
+  const choice = choices.find(c => c.source && c.endpoint.deviceId === source.deviceId && c.endpoint.key === source.key
+    && c.endpoint.fingerprint === source.fingerprint && c.endpoint.valueType === type);
+  let low = choice?.minimum ?? -Number.MAX_VALUE, high = choice?.maximum ?? Number.MAX_VALUE;
+  if (type === 'int32' || type === 'uint32') {
+    low = Math.max(Math.ceil(low), type === 'uint32' ? 0 : -2147483648);
+    high = Math.min(Math.floor(high), type === 'uint32' ? 4294967295 : 2147483647);
+    const base = choice?.minimum ?? 0, step = choice?.step ?? 1;
+    if (Number.isSafeInteger(step) && step > 0 && Number.isSafeInteger(base)
+        && Number.isSafeInteger(low - base) && Number.isSafeInteger(high - base)) {
+      const remainder = (n: number) => { const r = n % step; return r < 0 ? r + step : r; };
+      low += remainder(base - low);
+      high -= remainder(high - base);
+    }
+  } else if (type === 'float32') {
+    low = float32Limit(low, true);
+    high = float32Limit(high, false);
+  }
+  // Keep the original binary64 comparisons. A floating-point step is checked
+  // on the actual report by the broker, never used as a decimal display grid.
+  const above = condition.direction === 'above', threshold = condition.threshold;
+  if (low > high || (above ? high < threshold : low > threshold)) return '源属性无法达到触发阈值，请调整阈值。';
+  if (above ? low > threshold - condition.hysteresis : high < threshold + condition.hysteresis)
+    return '源属性无法回到恢复边界，请减小回差或调整阈值。';
+  return '';
+}
+
+function boundaryText(limit: number, rising: boolean, type?: AutomationScalarType): string {
+  // Match the history page's round-trippable label. Only the wording changes:
+  // e.g. 23.7f is above 23.7 and cannot rearm a rule that requires <= 23.7.
+  if (type === 'float32') {
+    const nearest = Math.fround(limit);
+    if (Number.isFinite(nearest)) {
+      const label = historyReading(3, nearest);
+      if (nearest !== limit || label !== String(limit)) {
+        const inclusive = rising ? nearest >= limit : nearest <= limit;
+        const comparison = rising ? (inclusive ? '不低于' : '高于') : (inclusive ? '不高于' : '低于');
+        return `历史读数${comparison} ${label}`;
+      }
+    }
+  }
+  return rising ? `升至 ${limit} 或以上` : `降至 ${limit} 或以下`;
+}
+export function automationConditionText(condition: AutomationRule['condition'] | AutomationCondition,
+  labels = { on: '开', off: '关' }, type?: AutomationScalarType): string {
   if (condition === 'rising-boolean') return `从${labels.off}变为${labels.on}`;
   if (condition.kind === 'boolean-edge') return condition.direction === 'rising'
     ? `从${labels.off}变为${labels.on}` : `从${labels.on}变为${labels.off}`;
-  return condition.direction === 'above'
-    ? `升至 ${condition.threshold} 或以上；降至 ${condition.threshold - condition.hysteresis} 后可再次触发`
-    : `降至 ${condition.threshold} 或以下；升至 ${condition.threshold + condition.hysteresis} 后可再次触发`;
+  const above = condition.direction === 'above';
+  const reset = above ? condition.threshold - condition.hysteresis : condition.threshold + condition.hysteresis;
+  return `${boundaryText(condition.threshold, above, type)}；${boundaryText(reset, !above, type)} 后可再次触发`;
 }
-export function automationTriggerText(condition: AutomationRule['condition'] | AutomationCondition, labels = { on: '开', off: '关' }): string {
+export function automationTriggerText(condition: AutomationRule['condition'] | AutomationCondition,
+  labels = { on: '开', off: '关' }, type?: AutomationScalarType): string {
   if (condition === 'rising-boolean' || condition.kind === 'boolean-edge') return automationConditionText(condition, labels);
-  return condition.direction === 'above' ? `升至 ${condition.threshold} 或以上` : `降至 ${condition.threshold} 或以下`;
+  return boundaryText(condition.threshold, condition.direction === 'above', type);
 }
 // Enabled is configuration, not evidence of device presence or recent execution.
 export function automationRuleStatus(rule: AutomationRule): string {

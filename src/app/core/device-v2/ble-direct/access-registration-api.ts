@@ -1,7 +1,8 @@
-import { HttpClient, HttpContext } from '@angular/common/http';
+import { HttpClient, HttpContext, HttpErrorResponse } from '@angular/common/http';
 import { firstValueFrom, fromEvent, takeUntil, timeout } from 'rxjs';
 import { API } from '../../../configs/api.config';
-import { GATEWAY_NO_AUTH_REPLAY } from '../../injectable/server.interceptor';
+import { GATEWAY_NO_AUTH_REPLAY, GATEWAY_PRESERVE_CONFLICT } from '../../injectable/server.interceptor';
+import { GatewayHttpError } from '../../model/response.model';
 import { AccessRegistrationIntent, AccessRegistrationRootContext,
   accessRegistrationRootJson, accessRegistrationRootTuple,
   validateAccessRegistrationIntent, validateAccessRegistrationRoot } from './access-registration-contract';
@@ -57,9 +58,16 @@ export class HttpAccessRegistrationApi implements AccessRegistrationApi {
   }
   private async request(method: 'GET' | 'POST', url: string, body: unknown, signal: AbortSignal): Promise<AccessRegistrationIntent> {
     check(signal);
+    const prepare = method === 'POST' && url === API.DEVICE_V2.ACCESS_REGISTRATION_INTENTS;
+    const context = new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true);
+    if (prepare) context.set(GATEWAY_PRESERVE_CONFLICT, true);
     const response = await firstValueFrom(this.http.request<{ status: number; data: AccessRegistrationIntent }>(method, url, {
-      body, observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true),
-    }).pipe(timeout(15000), takeUntil(fromEvent(signal, 'abort'))));
+      body, observe: 'response', context,
+    }).pipe(timeout(15000), takeUntil(fromEvent(signal, 'abort')))).catch((error: unknown) => {
+      if (!prepare) throw error;
+      check(signal);
+      throw prepareFailure(error, url);
+    });
     check(signal);
     if (![200, 201].includes(response.status) || response.body?.status !== response.status
       || !response.headers.get('Cache-Control')?.toLowerCase().split(',').some(value => value.trim() === 'no-store'))
@@ -67,6 +75,24 @@ export class HttpAccessRegistrationApi implements AccessRegistrationApi {
     validateAccessRegistrationIntent(response.body.data);
     return response.body.data;
   }
+}
+
+// Node and Rust both return these four fields. The common error normalizer
+// accepts aliases and stringifies arrays, which could wrongly retire a request.
+function prepareFailure(error: unknown, url: string): unknown {
+  const invalid = () => Error('ACCESS_REGISTRATION_RESPONSE_INVALID');
+  if (error instanceof GatewayHttpError && error.httpStatus === 409) return invalid();
+  if (!(error instanceof HttpErrorResponse) || error.status !== 409) return error;
+  const body: unknown = error.error;
+  if (error.redirected || (error.url !== null && error.url !== url)
+    || !error.headers.get('Cache-Control')?.toLowerCase().split(',').some(item => item.trim() === 'no-store')
+    || !body || typeof body !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(body))
+    || Reflect.ownKeys(body).length !== 4) return invalid();
+  const field = (name: string) => Object.getOwnPropertyDescriptor(body, name)?.value;
+  const code: unknown = field('errorCode'), message: unknown = field('errorMessage');
+  if (field('status') !== 409 || field('data') !== null || typeof code !== 'string' || typeof message !== 'string')
+    return invalid();
+  return new GatewayHttpError({ httpStatus: 409, code, message, data: null });
 }
 
 export function sameIntent(expected: AccessRegistrationIntent, actual: AccessRegistrationIntent): boolean {

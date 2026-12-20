@@ -70,6 +70,54 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
+  it.each(['saved', 'restored', 'forgotten', 'failed-opt-out'])(
+    'never sends the %s network password to a different target or replaces stored Wi-Fi', async source => {
+      const { page } = setup();
+      if (source === 'saved') page.toggleRemember();
+      else {
+        vi.spyOn(localStorage, 'getItem').mockReturnValue(JSON.stringify({
+          remember: true, ssid: 'previous-network', password: 'previous-password',
+        }));
+        (page as any).restoreNetwork();
+      }
+      if (source === 'failed-opt-out') removeItemSpy.mockImplementationOnce(() => { throw Error('private detail'); });
+      if (source === 'forgotten' || source === 'failed-opt-out') page.toggleRemember();
+      setItemSpy.mockClear(); removeItemSpy.mockClear();
+      page.selectNetwork({ ...network, security: 0 });
+      expect(page.rememberNetwork).toBe(false);
+      expect(page.networkClearPending).toBe(source !== 'forgotten');
+      if (source === 'failed-opt-out') expect(page.networkStorageNotice).toContain('未能清除');
+      vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+        (page as any).confirmedIdentityContext = {
+          logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111', credentialVersion: 1,
+          locator: 'AgICAgICAgICAgICAgICAg',
+        };
+        (page as any).allocation = { deviceInstanceId: new Uint8Array(16).fill(1) };
+      });
+      await page.provision();
+      expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({ ssid: network.ssid, password: undefined });
+      expect(setItemSpy).not.toHaveBeenCalled();
+      expect(removeItemSpy).not.toHaveBeenCalled();
+    });
+
+  it('requires an explicit choice to replace an existing Wi-Fi record with the new pair', () => {
+    const { page } = setup();
+    page.toggleRemember();
+    setItemSpy.mockClear();
+    page.selectNetwork(network);
+    page.password = 'new-password';
+    page.selectNetwork(network);
+    expect(page.password).toBe('new-password');
+    expect(setItemSpy).not.toHaveBeenCalled();
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(true);
+    expect(page.networkClearPending).toBe(false);
+    expect(page.networkStorageNotice).toBe('');
+    expect(setItemSpy).toHaveBeenCalledExactlyOnceWith('wifiProvNetwork', JSON.stringify({
+      ssid: network.ssid, password: 'new-password', remember: true,
+    }));
+  });
+
   it('blocks empty or whitespace-only SSID before identity work or native sending', async () => {
     const { page } = setup();
     const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
@@ -80,6 +128,26 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     }
     expect(identity).not.toHaveBeenCalled();
     expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it('keeps invalid SoftAP targets out of identity work, saved Wi-Fi and native dispatch', async () => {
+    const { page } = setup();
+    page.selectedDevice = { ...page.selectedDevice!, transport: 'softap' };
+    page.rememberNetwork = true;
+    const identity = vi.spyOn(page as any, 'installBlinkerIdentity');
+    for (const [ssid, password] of [
+      ['ssid\0', ''], ['\x01 ', ''], ['fixture', 'invalid\0'], ['名'.repeat(11), ''], ['fixture', '文'.repeat(22)],
+    ]) {
+      page.ssid = ssid; page.password = password;
+      expect(page.canProvision).toBe(false);
+      await page.provision();
+    }
+    expect(identity).not.toHaveBeenCalled();
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    expect(page.wifiReceiptUnknown).toBe(false);
+    page.ssid = 'open-network'; page.password = '';
+    expect(page.canProvision).toBe(true);
   });
 
   it('passes a selected SSID with significant edge spaces and the exact password to the original native port', async () => {
@@ -125,5 +193,85 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
       ssid: network.ssid, password: 'fixture-password-draft', remember: true,
     }));
     expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+});
+
+describe('Wi-Fi preferences are optional even when WebView storage is unavailable', () => {
+  it('keeps initialization usable when reading and clearing storage both throw', async () => {
+    const { page } = setup();
+    vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new DOMException('private', 'SecurityError'); });
+    removeItemSpy.mockImplementation(() => { throw new DOMException('private', 'SecurityError'); });
+    const prepare = vi.spyOn(page as any, 'preparePage').mockResolvedValue(undefined);
+    (page as any).dataService.authDataChanged = new BehaviorSubject(null);
+    await page.ngOnInit();
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(page.canProvision).toBe(true);
+    expect(page.networkStorageNotice).toContain('手动输入');
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['{', 'null', '{"remember":1,"ssid":"fixture","password":"private"}',
+    '{"remember":true,"ssid":{},"password":"private"}',
+    '{"remember":true,"ssid":"fixture","password":[1]}'])('ignores invalid saved input %# without breaking the form', raw => {
+    const { page } = setup();
+    vi.spyOn(localStorage, 'getItem').mockReturnValue(raw);
+    (page as any).restoreNetwork();
+    expect(page.canProvision).toBe(true);
+    expect(page.rememberNetwork).toBe(false);
+    expect(page.ssid).toBe('previous-fixture-network');
+    expect(page.password).toBe('fixture-password-draft');
+    expect(page.networkStorageNotice).toContain('手动输入');
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it('keeps the password draft and makes no network call when a save fails', () => {
+    const { page } = setup();
+    setItemSpy.mockImplementation(() => { throw new DOMException('sensitive detail', 'QuotaExceededError'); });
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(false);
+    expect(page.password).toBe('fixture-password-draft');
+    expect(page.networkStorageNotice).toContain('未能保存');
+    expect(page.operationBusy).toBe(false);
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it('never writes the password again after a failed opt-out, and permits a separate clear retry', () => {
+    const { page } = setup();
+    page.rememberNetwork = true;
+    removeItemSpy.mockImplementationOnce(() => { throw new DOMException('private', 'SecurityError'); });
+    page.toggleRemember();
+    expect(page.rememberNetwork).toBe(false);
+    expect(page.networkStorageNotice).toContain('未能清除');
+    expect(page.networkClearPending).toBe(true);
+    page.retryForgetNetwork();
+    expect(removeItemSpy).toHaveBeenCalledTimes(2);
+    expect(page.networkStorageNotice).toBe('');
+    expect(page.networkClearPending).toBe(false);
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('an explicit send still finishes once when storage throws (remember=%s)', async remember => {
+    const { page } = setup();
+    page.rememberNetwork = remember;
+    const fail = () => { throw new DOMException('private', 'QuotaExceededError'); };
+    setItemSpy.mockImplementation(fail); removeItemSpy.mockImplementation(fail);
+    const identity = vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+      (page as any).confirmedIdentityContext = {
+        logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111', credentialVersion: 1,
+        locator: 'AgICAgICAgICAgICAgICAg',
+      };
+      (page as any).allocation = { deviceInstanceId: new Uint8Array(16).fill(1) };
+    });
+    await Promise.all([page.provision(), page.provision()]);
+    expect(identity).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({
+      ssid: 'previous-fixture-network', password: 'fixture-password-draft',
+    });
+    expect(page.isProvisioning).toBe(false);
+    expect(page.operationBusy).toBe(false);
+    expect(page.rememberNetwork).toBe(false);
+    if (remember) expect(page.networkStorageNotice).toContain('未能保存');
   });
 });

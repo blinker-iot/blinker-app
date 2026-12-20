@@ -25,6 +25,28 @@ function setup(routeId = 'task-7') {
 }
 
 describe('V2 task pages', () => {
+  it.each(['unknown', 'cancel', 'replaced', 'account', 'confirmed'])(
+    'ends only the exact unissued authorization after explicit review: %s', async outcome => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const original = { pending: { operation: 'initialize', requestId: 'original' }, held: true };
+      const timer = Object.assign(f.timer, { journal: original, canCheckAuthority: true,
+        checkAuthority: vi.fn(async () => outcome !== 'unknown'), releaseAuthority: vi.fn(async () => undefined) });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (outcome === 'replaced') timer.journal = structuredClone(original);
+        if (outcome === 'account') timer.generation++;
+        return { role: outcome === 'cancel' ? 'cancel' : 'confirm' };
+      });
+      await status.checkAuthority();
+      expect(timer.checkAuthority).toHaveBeenCalledExactlyOnceWith(original);
+      expect(f.alerts.create).toHaveBeenCalledTimes(outcome === 'unknown' ? 0 : 1);
+      if (outcome === 'confirmed') expect(timer.releaseAuthority).toHaveBeenCalledExactlyOnceWith(original, true);
+      else expect(timer.releaseAuthority).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.forget).not.toHaveBeenCalled();
+    });
+
   it('keeps the exact confirmed feedback visible through editor navigation without waiting for list reads', async () => {
     for (const notice of ['设备已确认本次管理操作；不代表到期动作或物理输出已完成。', '原请求已有历史确认；仍需新鲜查询核对当前任务。']) {
       const f = setup('new'); await f.editor.ionViewWillEnter(); f.timer.notice = notice;
@@ -39,6 +61,85 @@ describe('V2 task pages', () => {
     await unknown.editor.save(); expect(unknown.notices.showToast).not.toHaveBeenCalled(); expect(unknown.nav.navigateBack).not.toHaveBeenCalled();
     const confirmed = setup('new'); await confirmed.editor.ionViewWillEnter(); confirmed.notices.showToast.mockRejectedValueOnce(new Error('presentation'));
     await confirmed.editor.save(); expect(confirmed.nav.navigateBack).toHaveBeenCalledOnce(); expect(confirmed.timer.write).toHaveBeenCalledOnce();
+  });
+  it.each(['new', 'task-7'])('drops a corrected form error before an offline write in %s', async route => {
+    const f = setup(route);
+    const timer = Object.assign(f.timer, { error: '' });
+    await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0;
+    await f.editor.save();
+    const invalid = taskErrorText(new Error('TASK_CONTRACT_INVALID'));
+    expect(f.editor.error).toBe(invalid);
+    f.editor.seconds = 3;
+    timer.canWrite = false;
+    await f.editor.save();
+    expect(f.editor.error).toBe(invalid);
+    expect(timer.write).not.toHaveBeenCalled();
+    timer.canWrite = true;
+    const offline = taskErrorText(new Error('TASK_DEVICE_OFFLINE'));
+    let errorDuringWrite: string | undefined;
+    timer.write.mockImplementationOnce(async () => {
+      errorDuringWrite = f.editor.error;
+      timer.ready = false;
+      timer.error = offline;
+      return false;
+    });
+    await f.editor.save();
+    expect(errorDuringWrite).toBe('');
+    expect(f.editor.error).toBe('');
+    expect(timer.error).toBe(offline);
+    expect(timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+  it('shows a new save rejection after correcting the form', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0; await f.editor.save();
+    f.editor.seconds = 3;
+    const changed = new Error('TASK_TABLE_CHANGED');
+    f.timer.write.mockRejectedValueOnce(changed);
+    await f.editor.save();
+    expect(f.editor.error).toBe(taskErrorText(changed));
+    expect(f.timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it('keeps a form error on delete cancellation but clears it before confirmed removal', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.editor.seconds = 0; await f.editor.save();
+    f.dismissal.mockResolvedValueOnce({ role: 'cancel' });
+    await f.editor.deleteTask();
+    expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
+    expect(f.timer.write).not.toHaveBeenCalled();
+    f.timer.write.mockResolvedValueOnce(false);
+    await f.editor.deleteTask();
+    expect(f.editor.error).toBe('');
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith(
+      { operation: 'remove', expectedRevision: 2, taskId: 7 }, false);
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it.each(['cancelled', 'rejected'])('keeps a confirmed write distinct from a %s return to the list', async failure => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    if (failure === 'cancelled') f.nav.navigateBack.mockResolvedValueOnce(false);
+    else f.nav.navigateBack.mockRejectedValueOnce(new Error('navigation'));
+    await f.editor.save();
+    expect(f.editor.error).toContain('手动返回');
+    expect(f.editor.error).not.toContain('未能确认');
+    expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(f.timer.notice, 3000);
+    expect(f.timer.write).toHaveBeenCalledOnce();
+    expect(f.nav.navigateBack).toHaveBeenCalledOnce();
+  });
+  it('does not let a late navigation failure replace the next editor error', async () => {
+    const f = setup(); await f.editor.ionViewWillEnter();
+    f.nav.navigateBack.mockImplementationOnce(async () => {
+      f.editor.ionViewWillLeave();
+      await f.editor.ionViewWillEnter();
+      f.editor.seconds = 0;
+      await f.editor.save();
+      throw new Error('late navigation');
+    });
+    await f.editor.save();
+    expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
+    expect(f.timer.write).toHaveBeenCalledOnce();
   });
   it('explains that countdown starts at device acceptance and persistence rather than the phone click', async () => {
     const f = setup(); await f.list.change(record, 'start');
@@ -57,6 +158,36 @@ describe('V2 task pages', () => {
     edit.timer.targets = []; expect(edit.editor.canSave).toBe(false);
     await edit.editor.deleteTask();
     expect(edit.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'remove', expectedRevision: 2, taskId: 7 }, false);
+  });
+
+  it.each(['view', 'revision', 'read-only'])('rejects editor deletion when the confirmation outlives the %s', async change => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.dismissal.mockImplementationOnce(async () => {
+      if (change === 'view') f.timer.generation++;
+      if (change === 'revision') f.timer.revision++;
+      if (change === 'read-only') f.timer.canWrite = false;
+      return { role: 'confirm' };
+    });
+    await f.editor.deleteTask();
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    if (change === 'revision') expect(f.editor.error).toContain('重新载入');
+  });
+
+  it('explains a changed table before opening a stale delete dialog', async () => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.timer.revision++;
+    await f.editor.deleteTask();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toContain('重新载入');
+    f.editor.loadForm();
+    expect(f.editor.error).toBe('');
+    await f.editor.deleteTask();
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'remove', taskId: 7, expectedRevision: 3 }, false);
   });
 
   it('distinguishes cloud link readiness from device policy and does not promise rollback', () => {
@@ -231,6 +362,21 @@ describe('V2 task pages', () => {
     f.dismissal.mockImplementationOnce(async () => { f.timer.generation++; return { role: 'confirm' }; });
     await status.initialize(); expect(f.timer.write).not.toHaveBeenCalled();
   });
+  it.each(['timer', 'device', 'grant', 'eligibility'])('rejects an Init confirmation after a same-generation change of %s', async change => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const timer = Object.assign(f.timer, { canInitialize: true, editScope: {} });
+    status.timer = timer as any;
+    f.dismissal.mockImplementationOnce(async () => {
+      if (change === 'timer') status.timer = { ...timer } as any;
+      if (change === 'device') timer.id = 'device_b';
+      if (change === 'grant') timer.editScope = {};
+      if (change === 'eligibility') timer.canInitialize = false;
+      return { role: 'confirm' };
+    });
+    await status.initialize();
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    expect(timer.write).not.toHaveBeenCalled();
+  });
   it('pending panel requires review and confirmation and keeps intent unchanged on cancelled retry', async () => {
     const f = setup(), status = new TaskStatusComponent(f.alerts as any); status.timer = f.timer as any;
     f.timer.pending = { operation: 'start', requestId: 'original' };
@@ -243,6 +389,77 @@ describe('V2 task pages', () => {
     }));
     expect(taskErrorText({ code: 'TASK_OUTCOME_UNKNOWN' })).toContain('不是只读查询');
     await status.forget(); expect(f.timer.forget).toHaveBeenCalledWith(f.timer.journal);
+  });
+  it.each(['timer', 'device', 'grant', 'view', 'eligibility', 'unchanged'])(
+    'keeps retry bound to the device and grant that opened its confirmation: %s', async change => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const journal = { held: false, pending: { operation: 'start', requestId: 'reviewed' } };
+      const timer = Object.assign(f.timer, { id: 'device_a', canRetry: true, editScope: {}, journal });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (change === 'timer') status.timer = { ...timer } as any;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'view') timer.generation++;
+        if (change === 'eligibility') timer.canRetry = false;
+        return { role: 'confirm' };
+      });
+      await status.retry();
+      if (change === 'unchanged') expect(timer.retry).toHaveBeenCalledExactlyOnceWith(journal);
+      else expect(timer.retry).not.toHaveBeenCalled();
+    });
+  it('passes the reviewed payload to the service even if the live journal is mutated during confirmation', async () => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const journal = { held: false, pending: { operation: 'start', requestId: 'reviewed' } };
+    status.timer = Object.assign(f.timer, { canRetry: true, journal }) as any;
+    f.dismissal.mockImplementationOnce(async () => {
+      journal.pending.requestId = 'other';
+      return { role: 'confirm' };
+    });
+    await status.retry();
+    expect(f.timer.retry).toHaveBeenCalledExactlyOnceWith({ held: false, pending: { operation: 'start', requestId: 'reviewed' } });
+  });
+  it.each(['timer', 'device', 'view', 'grant', 'revision', 'journal', 'request', 'sync', 'held', 'eligibility', 'cancel'])(
+    'does not stop tracking after the reviewed task changes or confirmation is cancelled: %s', async change => {
+      const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+      const pending = { operation: 'start', requestId: 'original' };
+      const journal = { pending, held: true, authority: { operation: 'initialize', requestId: 'sync' } };
+      const timer = Object.assign(f.timer, { canReviewPending: true, editScope: {}, pending, journal });
+      status.timer = timer as any;
+      f.dismissal.mockImplementationOnce(async () => {
+        if (change === 'timer') status.timer = { ...timer } as any;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'view') timer.generation++;
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'revision') timer.revision++;
+        if (change === 'journal') timer.journal = structuredClone(journal);
+        if (change === 'request') journal.pending.requestId = 'replacement';
+        if (change === 'sync') journal.authority.requestId = 'replacement';
+        if (change === 'held') journal.held = false;
+        if (change === 'eligibility') timer.canReviewPending = false;
+        return { role: change === 'cancel' ? 'cancel' : 'confirm' };
+      });
+      await status.forget();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(timer.forget).not.toHaveBeenCalled();
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+    });
+  it.each(['current', 'device', 'journal'])('scopes an uncertain stop-tracking result to the reviewed request: %s', async change => {
+    const f = setup(), status = new TaskStatusComponent(f.alerts as any);
+    const pending = { operation: 'start', requestId: 'original' }, journal = { pending, held: false };
+    const timer = Object.assign(f.timer, { canReviewPending: true, pending, journal });
+    status.timer = timer as any;
+    timer.forget.mockImplementationOnce(async () => {
+      if (change === 'device') timer.id = 'device_b';
+      if (change === 'journal') timer.journal = { held: false };
+      throw new Error('TASK_READBACK_TIMEOUT');
+    });
+    await status.forget();
+    expect(timer.forget).toHaveBeenCalledExactlyOnceWith(journal);
+    expect(status.error).toBe(change === 'current' ? '停止追踪的结果尚未确认，请刷新核对。' : '');
+    timer.journal = { held: false };
+    expect(status.error).toBe('');
   });
   it('Manifest hints cannot introduce any extra scheduling target; progress is not physical output proof', () => {
     const manifest = { revision: 1, fingerprint: 'a'.repeat(64), fields: [

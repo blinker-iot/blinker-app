@@ -1,0 +1,147 @@
+import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
+import { legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { legacyDeviceImage } from '../model/legacy-device-image';
+import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
+
+const MAX_LENGTH = 256 * 1024;
+const MAX_RECORDS = 12;
+const CARD_SUFFIX = 'cards:1';
+const MAX_CARD_LENGTH = 16 * 1024;
+const visual = ['type', 'key', 'x', 'y', 'cols', 'rows', 'layerIndex', 'lstyle', 't0', 't1', 't2', 't3', 't4',
+  'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'bg', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
+  'step', 'mode', 'inputMode', 'tex', 'tex1', 'text', 'icon', 'col', 'color', 'unit'] as const;
+
+export function previewKey(auth: { uuid?: string } | null, authority: string): string | undefined {
+  const scope = deviceV2AccountCacheScope({ auth }, authority);
+  return scope ? deviceV2AccountStoragePrefix('blinker:legacy-preview:1:', scope) : undefined;
+}
+
+export function sameSource(a: LegacySource, b: LegacySource): boolean {
+  return a.sourceCollection === b.sourceCollection && a.sourceId === b.sourceId;
+}
+
+function cardSummary(snapshot: LegacyImportRecord['snapshot']) {
+  return {
+    displayName: snapshot.displayName.slice(0, 160), disabled: true,
+    display: { image: legacyDeviceImage(snapshot) },
+    ...(snapshot.mode === 'ble' ? { mode: 'ble' } : {}),
+  };
+}
+
+// Never persist the raw import, command values, URLs, enrollment parameters,
+// account metadata or telemetry. Rebuild through the same allowlist on read.
+function project(record: LegacyImportRecord): LegacyImportRecord | undefined {
+  const snapshot = record.snapshot;
+  const id = record.logicalDeviceId ?? null;
+  if ((id !== null && (typeof id !== 'string' || !id.length || id.length > 256))
+    || typeof snapshot?.displayName !== 'string') return undefined;
+  const doc = readOriginalDocument(snapshot.layout);
+  if (!doc) return undefined;
+  const dashboard = doc.dashboard.map(widget => {
+    const out: Record<string, string | number> = {};
+    for (const name of visual) {
+      const v = widget[name];
+      if (typeof v === 'number' && Number.isFinite(v)) out[name] = v;
+      else if (typeof v === 'string' && v.length <= 256 && !/(?:\/\/|(?:^|\s)(?:data|blob|file|javascript):)/i.test(v)) out[name] = v;
+    }
+    return out;
+  });
+  return { ...legacySource(record), logicalDeviceId: id, previewOnly: true, snapshot: {
+    ...cardSummary(snapshot),
+    layout: { format: 'dashboard', data: { config: originalSkin(doc), dashboard } },
+  } };
+}
+
+export function previews(key?: string): LegacyImportRecord[] {
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw || raw.length > MAX_LENGTH) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length > MAX_RECORDS) return [];
+    return parsed.map(project).filter((row): row is LegacyImportRecord => !!row);
+  } catch { return []; }
+}
+
+function write(key: string, items: LegacyImportRecord[], limit = MAX_LENGTH): void {
+  try {
+    while (items.length) {
+      const raw = JSON.stringify(items);
+      if (raw.length <= limit) { localStorage.setItem(key, raw); return; }
+      items.pop();
+    }
+    localStorage.removeItem(key);
+  } catch {
+    // A failed replacement must not leave a previous binding as the fallback.
+    try { localStorage.removeItem(key); } catch { /* Storage unavailable. */ }
+  }
+}
+
+// Directory entries can supply a home tile, never a detail layout or a grant.
+// Project both server input and local storage through the same display allowlist.
+function homeCard(row: LegacyImportRecord): LegacyImportRecord {
+  const summary = cardSummary(row.snapshot);
+  if (!summary.displayName.trim() || /\/\/|(?:^|\s)(?:data|blob|file|javascript):/i.test(summary.displayName)) {
+    summary.displayName = '旧设备';
+  }
+  return { ...legacySource(row), logicalDeviceId: null, previewOnly: true,
+    snapshot: { ...summary, layout: { format: 'none' } } };
+}
+
+export function directoryCards(key?: string): LegacyImportRecord[] {
+  if (!key) return [];
+  try {
+    const raw = localStorage.getItem(key + CARD_SUFFIX);
+    if (!raw || raw.length > MAX_CARD_LENGTH) return [];
+    const rows = JSON.parse(raw);
+    if (!Array.isArray(rows) || rows.length > MAX_RECORDS) return [];
+    return rows.filter(row => row?.previewOnly === true && row.logicalDeviceId === null
+      && row.snapshot?.disabled === true && typeof row.snapshot.displayName === 'string').map(homeCard);
+  } catch { return []; }
+}
+
+export function saveDirectoryCards(key: string | undefined, inventory: LegacyImportRecord[]): void {
+  if (!key) return;
+  const cards: LegacyImportRecord[] = [];
+  for (const row of inventory) {
+    if (row.logicalDeviceId != null || row.previewOnly || row.snapshot.disabled) continue;
+    cards.push(homeCard(row));
+    if (cards.length === MAX_RECORDS) break;
+  }
+  write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);
+}
+
+export function forgetDirectoryCards(key: string | undefined, sources?: LegacySource[]): void {
+  if (!key) return;
+  const kept = sources ? directoryCards(key).filter(row => !sources.some(source => sameSource(source, row))) : [];
+  write(key + CARD_SUFFIX, kept, MAX_CARD_LENGTH);
+}
+
+export function rememberPreview(key: string | undefined, source: LegacySource, detail?: LegacyImportRecord): void {
+  if (!key) return;
+  const items = previews(key).filter(row => !sameSource(row, source));
+  const item = detail && !detail.snapshot.disabled ? project(detail) : undefined;
+  if (item && JSON.stringify(item).length + 2 <= MAX_LENGTH) items.unshift(item);
+  write(key, items.slice(0, MAX_RECORDS));
+}
+
+export function keepListedPreviews(key: string | undefined, inventory: LegacyImportRecord[]): void {
+  if (!key) return;
+  const known = previews(key);
+  const kept: LegacyImportRecord[] = [];
+  let changed = false;
+  for (const row of known) {
+    const listed = inventory.find(entry => sameSource(row, entry)
+      && (row.logicalDeviceId ?? null) === (entry.logicalDeviceId ?? null));
+    const snapshot = listed?.snapshot;
+    if (!snapshot?.layout || snapshot.layout.format === 'none' || snapshot.disabled ||
+      typeof snapshot.displayName !== 'string') continue;
+    // The directory owns the card summary. Only a detail read can replace the layout.
+    const next = cardSummary(snapshot);
+    const old = row.snapshot;
+    if (next.displayName !== old.displayName || next.mode !== old.mode ||
+      next.display.image !== old.display?.['image']) changed = true;
+    kept.push({ ...row, snapshot: { ...next, layout: old.layout } });
+  }
+  if (changed || kept.length !== known.length) write(key, kept);
+}

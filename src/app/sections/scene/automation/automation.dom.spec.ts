@@ -27,6 +27,7 @@ class CapabilityControlStub {}
 describe('automation rendered form management flow (local API/cache/storage doubles)', () => {
   let fixture: ComponentFixture<AutomationPage>;
   let service: AutomationService;
+  let client: AutomationClient;
   let replies: Map<string, AutomationDetail>;
   let api: ReturnType<typeof createApi>;
   let alerts: { create: ReturnType<typeof vi.fn> };
@@ -77,7 +78,7 @@ describe('automation rendered form management flow (local API/cache/storage doub
     cachedManifests = { source: manifest, target: manifest };
     const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), device: { dict: devices } };
     const values = new Map<string, string>();
-    const client = new AutomationClient(api, {
+    client = new AutomationClient(api, {
       getItem: key => values.get(key) ?? null,
       setItem: (key, value) => { values.set(key, value); },
       removeItem: key => { values.delete(key); },
@@ -379,6 +380,52 @@ describe('automation rendered form management flow (local API/cache/storage doub
       expect(api.write).toHaveBeenCalledTimes(3);
     });
 
+  it('explains float32 boundaries in the editor, list and detail while submitting unmodified decimals', async () => {
+    await click('新建自动化'); await input('ion-input', '名称', '低温关闭');
+    await input('ion-select', '源属性', 'source:2'); await input('ion-select', '目标属性', 'target:1');
+    await input('ion-input', '触发阈值', '24'); await input('ion-input', '恢复幅度（回差）', '0.3');
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 23.7');
+    await input('ion-select', '触发条件', 'below'); await input('ion-input', '触发阈值', '22.7');
+    await input('ion-select', '目标值', false); await click('保存自动化');
+    expect(api.write.mock.calls[0][0]).toMatchObject({ body: { condition: { direction: 'below', threshold: 22.7, hysteresis: 0.3 } } });
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 22.7');
+    await click('返回');
+    expect(fixture.nativeElement.textContent).toContain('历史读数低于 22.7');
+  });
+  it('blocks unreachable trigger and reset values when creating or editing, without changing the opposite boundary', async () => {
+    await click('新建自动化'); await input('ion-input', '名称', '档位联动');
+    await input('ion-select', '源属性', 'source:3'); await input('ion-select', '目标属性', 'target:1');
+    await input('ion-input', '触发阈值', '0'); await input('ion-input', '恢复幅度（回差）', '1');
+    expect(button('保存自动化').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await input('ion-input', '触发阈值', '11');
+    expect(button('保存自动化').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法达到触发阈值');
+    expect(api.write).not.toHaveBeenCalled();
+    await input('ion-input', '触发阈值', '10'); await click('保存自动化'); await click('编辑');
+    await input('ion-select', '触发条件', 'below');
+    expect(button('保存修改').disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await input('ion-input', '触发阈值', '0'); await click('保存修改');
+    expect(api.write).toHaveBeenCalledTimes(2);
+    expect(api.write.mock.calls[1][0]).toMatchObject({ body: { expectedRevision: 1, condition: { direction: 'below', threshold: 0, hysteresis: 1 } } });
+  });
+  it('still lets the owner stop and retire a previously enabled, unreachable rule', async () => {
+    const ruleId = 'existing';
+    replies.set(ruleId, automationDetail({ rule: { ruleId, definitionRevision: 1, enabled: true, name: '旧档位',
+      source: { deviceId: 'source', key: 'level', valueType: 'uint32', fingerprint: manifest.fingerprint },
+      target: { deviceId: 'target', key: 'power', valueType: 'boolean', fingerprint: manifest.fingerprint, value: true },
+      condition: { kind: 'numeric-threshold', direction: 'above', threshold: 0, hysteresis: 1 }, policyVersion: 2,
+      status: 'waiting-baseline', targetOutcomeUnknown: false, retiredAtMs: null, updatedAtMs: 100 }, recentExecutions: [] }, ruleId));
+    await service.refresh(); await settled();
+    expect(fixture.nativeElement.textContent).toContain('无法回到恢复边界');
+    await click('详情与结果'); await click('停用');
+    expect(button('启用').disabled).toBe(true);
+    await click('删除');
+    expect(api.write).toHaveBeenCalledTimes(2);
+    expect(api.write.mock.calls[0][0]).toMatchObject({ ruleId, body: { enabled: false, expectedRevision: 1 } });
+    expect(api.write.mock.calls[1][0]).toMatchObject({ ruleId, operation: 'retire', body: { expectedRevision: 2 } });
+  });
   it('DOM numeric clearing and source reselection cannot save invalid or stale conditions', async () => {
     await click('新建自动化'); await input('ion-input', '名称', '阈值联动');
     await input('ion-select', '源属性', 'source:2');
@@ -486,6 +533,65 @@ describe('automation rendered form management flow (local API/cache/storage doub
     for (const label of ['启用', '停用', '编辑', '删除']) expect([...fixture.nativeElement.querySelectorAll('ion-button')]
       .some((element: HTMLElement) => element.textContent?.trim() === label)).toBe(false);
     expect(replies.get(created.ruleId)?.rule.definitionRevision).toBe(2);
+  });
+  async function fillCreate(): Promise<void> {
+    await click('新建自动化'); await input('ion-input', '名称', '温控');
+    await input('ion-select', '源属性', 'source:1'); await input('ion-select', '目标属性', 'target:1');
+  }
+  it.each(['list', 'journal'])('DOM leaves the create editor after a confirmed GET even if the %s read fails', async failed => {
+    await fillCreate();
+    api.write.mockImplementationOnce(async (intent, signal) => {
+      await createApi().write(intent, signal); // Committed, but the response never reached the client.
+      throw new Error('lost response');
+    });
+    await click('保存自动化');
+    const [intent] = service.state().pending;
+    expect(button('保存自动化').disabled).toBe(true);
+    if (failed === 'list') api.list.mockRejectedValueOnce(new Error('offline'));
+    else vi.spyOn(client, 'pending').mockRejectedValueOnce(new Error('storage unavailable'));
+    await click('查询原请求');
+    expect(fixture.componentInstance.view).toBe('detail');
+    expect(fixture.nativeElement.querySelector('ion-input')).toBeNull();
+    expect(service.state()).toMatchObject({ ready: false, detail: replies.get(intent.ruleId), pending: [], error: '' });
+    expect(fixture.nativeElement.textContent).toContain('已核对原请求');
+    expect(button('启用').disabled).toBe(true);
+    await click('重新读取列表');
+    expect(service.state()).toMatchObject({ ready: true, refreshError: '', rules: [replies.get(intent.ruleId)!.rule] });
+    expect(api.get).toHaveBeenCalledTimes(1); expect(api.write).toHaveBeenCalledTimes(1);
+    expect(await client.pending()).toEqual([]);
+  });
+  it('DOM retains the exact retried toggle and blocks the stale list until a read-only refresh succeeds', async () => {
+    await fillCreate(); await click('保存自动化'); await click('返回');
+    api.write.mockRejectedValueOnce(new Error('offline')); await click('启用');
+    const [intent] = service.state().pending;
+    api.list.mockRejectedValueOnce(new Error('offline')); await click('恢复同一请求');
+    expect(api.write.mock.calls[2][0]).toEqual(intent);
+    expect(service.state()).toMatchObject({ ready: false, rules: [], pending: [], error: '',
+      detail: { rule: { enabled: true, definitionRevision: 2 } } });
+    expect(button('停用').disabled).toBe(true);
+    await click('返回'); expect(fixture.nativeElement.querySelector('.rule-card')).toBeNull();
+    await click('重新读取列表'); expect(button('停用').disabled).toBe(false);
+    expect(api.write).toHaveBeenCalledTimes(3); expect(api.get).toHaveBeenCalledTimes(1);
+  });
+  it('DOM shows a concurrent edit for explicit review despite a failed list, without overwriting or dropping the intent', async () => {
+    await fillCreate(); await click('保存自动化'); await click('编辑');
+    await input('ion-input', '名称', '本机修改');
+    api.write.mockRejectedValueOnce(new Error('lost response')); await click('保存修改');
+    const [intent] = service.state().pending;
+    const newer = structuredClone(replies.get(intent.ruleId)!);
+    newer.rule.definitionRevision++; newer.rule.name = '其他终端修改'; replies.set(intent.ruleId, newer);
+    api.list.mockRejectedValueOnce(new Error('offline')); await click('恢复同一请求');
+    expect(fixture.componentInstance.view).toBe('detail');
+    expect(service.state()).toMatchObject({ detail: newer, reviewed: intent, pending: [intent], ready: false, error: '' });
+    expect(fixture.nativeElement.textContent).toContain('规则已存在较新配置');
+    expect(await client.pending()).toEqual([intent]);
+    await click('重新读取列表'); expect(button('编辑').disabled).toBe(true);
+    const latest = structuredClone(newer);
+    latest.rule.definitionRevision++; latest.rule.name = '再次更新'; replies.set(intent.ruleId, latest);
+    await click('已核对，停止本机跟踪');
+    expect(await client.pending()).toEqual([]); expect(button('编辑').disabled).toBe(false);
+    expect(service.state()).toMatchObject({ detail: latest, rules: [latest.rule], reviewed: undefined });
+    expect(api.write).toHaveBeenCalledTimes(2);
   });
   it('DOM unknown create keeps exact original named request, not the subsequently changed form', async () => {
     await click('新建自动化'); await input('ion-input', '名称', '原名称');

@@ -10,6 +10,8 @@ import {createAdminTaskPrivateHolder} from './admin-task-private-holder';
 import {inspectAdminTaskIntent} from './admin-task-typed-grant';
 import {snapshotNonceBudget,readTaskCarrierProfile} from '../tasks/task-carrier-context';
 import {DeviceTaskClient} from '../tasks/client';
+import {taskRequest} from '../tasks/contract';
+import {newTaskCarrierJournal} from '../tasks/task-carrier-journal';
 import {API} from '../../../configs/api.config';
 import {base64UrlEncode} from '../base64url';
 import {TypedBleTaskApi} from '../tasks/typed-ble-task-api';
@@ -146,6 +148,46 @@ describe('actual private holder nonce reservation',()=>{
   const profile={contract:'admin-ble-tasks/3',sealed:true,bindings:[{...binding,snapshotBudget:{maxTargets:7,maxRecords:9}}]};
   expect(readTaskCarrierProfile({value:profile}).bindings[0].snapshotBudget).toEqual({maxTargets:7,maxRecords:9});
  });
+ it('restricts ATT20 pacing to a sealed, single four-slot BLE binding and rejects ambiguous opt-ins',()=>{
+  const row={authority:'https://test',accountId:'owner',deviceId:'ble_AgICAgICAgICAgICAgICAg',
+   authorityOperation:1,att20Pacing:'esp32-nimble-ack',snapshotBudget:{maxTargets:1,maxRecords:4}};
+  const read=(bindings:unknown[],sealed=true)=>readTaskCarrierProfile({value:{contract:'admin-ble-tasks/3',sealed,bindings}});
+  expect(read([row]).bindings[0].att20Pacing).toBe('esp32-nimble-ack');
+  expect(read([row],false).bindings).toHaveLength(0);
+  expect(read([row,{...row,deviceId:'ble_AQEBAQEBAQEBAQEBAQEBAQ'}]).bindings).toHaveLength(0);
+  for(const change of [{att20Pacing:true},{att20Pacing:'auto'},{authorityOperation:2},{deviceId:'device_plain'},
+    {deviceId:'ble_AAAAAAAAAAAAAAAAAAAAAA'},{deviceId:'ble_BBBBBBBBBBBBBBBBBBBBBB'},
+    {snapshotBudget:{maxTargets:1,maxRecords:5}},{snapshotBudget:{maxTargets:0,maxRecords:4}}]){
+   expect(read([{...row,...change}]).bindings).toHaveLength(0);
+  }
+  const getter=vi.fn(()=>row.att20Pacing);
+  expect(read([Object.defineProperty({...row},'att20Pacing',{get:getter})]).bindings).toHaveLength(0);
+  expect(getter).not.toHaveBeenCalled();
+ });
+ it('does not abandon another owner or release its nonce reservation', async () => {
+  const f = await holderFixture();
+  try {
+   const first = f.holder.capture(), next = f.holder.capture();
+   first.abandonUnused();
+   next.assertCurrent();
+   expect(f.holder.readBudget().idle).toBe(false);
+   next.abandonUnused();
+   next.abandonUnused();
+   expect(() => next.assertCurrent()).toThrow();
+   expect(f.holder.readBudget().idle).toBe(true);
+   const token = f.holder.reserveNonceBudget(1), held = f.holder.capture(token);
+   held.abandonUnused();
+   token.assertCurrent();
+   expect(token.used()).toBe(0);
+   expect(f.holder.readBudget().idle).toBe(false);
+   await f.read(token, 31);
+   held.abandonUnused();
+   expect(token.used()).toBe(1);
+   token.release();
+   expect(f.holder.readBudget()).toEqual({ remainingNonces: 31, idle: true });
+   expect(f.retire).not.toHaveBeenCalled();
+  } finally { f.holder.close(); }
+ });
  it('an unprepared live capture cannot be treated as idle for renewal',async()=>{
   const f=await holderFixture();f.holder.capture();
   expect(f.holder.readBudget().idle).toBe(false);expect(()=>f.holder.reserveNonceBudget(1)).toThrow();
@@ -234,6 +276,74 @@ describe('real Typed API RAM pair prevents renewal after lost complete',()=>{
   // This port deliberately does not create a second native owner or any server archive.
   f.holder.close();
  });
+});
+
+describe('recovery of pending BLE authority before a device operation', () => {
+  it.each(['reserved', 'begin', 'prepared', 'cancel'])('allows a later read when %s fails before Prepare', async failure => {
+    const f = await holderFixture();
+    const id = 'device_01234567-89ab-cdef-0123-456789abcdef';
+    const account = { authority: API.BASE_URL, accountId: 'owner', sessionEpoch: 1 };
+    const encoded = (n: number, seed: number) => base64UrlEncode(bytes(n, seed));
+    const pending = taskRequest({ contract: 'device-tasks/1', operation: 'remove',
+      requestId: encoded(16, 11), expectedRevision: 1, taskId: 3 });
+    const abort = new AbortController();
+    let raw: string | null = JSON.stringify(newTaskCarrierJournal(pending));
+    const storage = {
+      getItem: async () => raw,
+      setItem: vi.fn(), removeItem: vi.fn(),
+      compareAndSet: async (_key: string, expected: string | null, next: string | null) => {
+        if (raw !== expected) return false;
+        const phase = next && JSON.parse(next).checkpoints.authority?.phase;
+        if (phase === failure) return false;
+        raw = next;
+        if (phase === 'reserved' && failure === 'cancel') abort.abort();
+        return true;
+      },
+    };
+    const actions: string[] = [];
+    const issuer = { request: async (_id: string, input: { action: string }) => {
+      actions.push(input.action);
+      if (input.action === 'lookup') throw Error('ORIGINAL_LOOKUP');
+      if (failure === 'begin') throw Error('ISSUER_OFFLINE');
+      return { requestId: encoded(16, 21), attemptId: 'abc00000-01ab-4000-babc-0123456789ab', expiresAt: Date.now() + 5000,
+        authority: { expectedRoot: encoded(32, 0), replacementRoot: encoded(32, 4), taskScope: encoded(16, 3) } };
+    } };
+    const cloud = vi.fn(), capture = vi.fn(() => f.holder.capture());
+    const api = new TypedBleTaskApi({ execute: cloud }, issuer as never, {
+      captureAdminTaskPrivateContext: () => f.holder.context(), captureAdminTaskPrivateLease: capture,
+      prepareAdminTaskConnection: vi.fn(),
+    }, { contract: 'admin-ble-tasks/3', sealed: true, bindings: [
+      { authority: account.authority, accountId: account.accountId, deviceId: id, authorityOperation: 1 },
+    ] }, () => account, () => bytes(16, 20), {
+      request: async () => ({ scopeStatus: 'ABSENT' as const, proofStatus: 'CURRENT_SESSION' as const }),
+    });
+    const client = new DeviceTaskClient(api, storage, () => account, () => bytes(16, 21));
+    try {
+      const result = client.synchronizeAuthority(id, await client.inspect(id), abort.signal);
+      if (failure === 'cancel') await expect(result).rejects.toThrow();
+      else await expect(result).rejects.toThrow(failure === 'begin' ? 'ISSUER_OFFLINE' : 'TASK_JOURNAL_CHANGED');
+      expect(capture).toHaveBeenCalledTimes(1);
+      const saved = await client.inspect(id);
+      expect(saved.pending).toEqual(pending);
+      expect(saved.authority?.requestId).toBe(encoded(16, 21));
+      const beforeLookup = raw;
+      await expect(client.synchronizeAuthority(id, saved)).rejects.toThrow(
+        failure === 'reserved' ? 'TASK_RECOVERY_METADATA_REQUIRED' : 'ORIGINAL_LOOKUP');
+      expect(raw).toBe(beforeLookup);
+      expect(actions).toEqual(failure === 'reserved' ? [] : failure === 'cancel' ? ['lookup'] : ['begin', 'lookup']);
+      expect(cloud).not.toHaveBeenCalled();
+      expect(capture).toHaveBeenCalledTimes(1);
+      expect(f.retire).not.toHaveBeenCalled();
+      expect(f.operations).toEqual([]);
+      expect(f.holder.readBudget()).toEqual({ remainingNonces: 32, idle: true });
+      expect(() => capture.mock.results[0].value.assertCurrent()).toThrow();
+      const token = f.holder.reserveNonceBudget(1);
+      await f.read(token, 23);
+      token.release();
+      expect(f.operations).toEqual([2, 3]);
+      expect(f.holder.readBudget()).toEqual({ remainingNonces: 31, idle: true });
+    } finally { f.holder.close(); }
+  });
 });
 
 describe('original click context across durable wait actual TaskClient and Typed API',()=>{

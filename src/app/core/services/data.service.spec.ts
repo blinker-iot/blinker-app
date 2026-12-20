@@ -43,6 +43,29 @@ describe('DataService', () => {
   const item = { device: { logicalDeviceId: 'ble_one', name: 'Sensor', deviceType: 'ble', cloudEnabled: true },
     state: 'active', shared: true, access: { shareId: 'share-1', role: 'viewer' as const } };
 
+  it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    expect(service.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+    expect(service.takeSessionExpiryNotice()).toBe(true);
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    expect(new DataService().takeSessionExpiryNotice()).toBe(false);
+    service.auth = auth;
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
+  it('cannot carry an old expiry notice into a replacement login or logout', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    await service.setAuthData({ ...auth, uuid: 'other' });
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    await service.removeAuthData('expired');
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
   it('restores directory only after native auth; no fake user, online state, values or credential', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     vi.mocked(SecureStorage.get).mockResolvedValue(auth);
@@ -103,6 +126,129 @@ describe('DataService', () => {
     expect(SecureStorage.set).not.toHaveBeenCalled();
     expect(SecureStorage.remove).not.toHaveBeenCalled();
   });
+
+  it.each(['native', 'web', 'development'] as const)(
+    'keeps stored credentials untouched when reading the logout marker fails (%s)', async platform => {
+      const prior = environment.production;
+      const native = platform === 'native';
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(native);
+      environment.production = platform !== 'development';
+      try {
+        if (native) vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+        else await new DataService().setAuthData(auth);
+        const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+        const saved = sessionStorage.getItem(key);
+        const read = localStorage.getItem.bind(localStorage);
+        const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+          if (k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('marker temporarily unavailable');
+          return read(k);
+        });
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(service.authRestoreCompleted.value).toBe(true);
+        expect(service.takeSessionExpiryNotice()).toBe(false);
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+        expect(await service.retryAuthRestore(() => true)).toBe(false);
+        marker.mockRestore();
+        expect(sessionStorage.getItem(key)).toBe(saved);
+        expect(service.canRetryAuthRestore).toBe(true);
+        expect(await service.retryAuthRestore(() => true)).toBe(true);
+        expect(service.auth?.uuid).toBe('user-a');
+        expect(service.canRetryAuthRestore).toBe(false);
+      } finally { environment.production = prior; }
+    },
+  );
+
+  it.each(['revoked', 'switched', 'after-read'] as const)(
+    'rechecks the logout marker and session before restoring native auth (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let blocked = action !== 'after-read';
+      vi.mocked(SecureStorage.get).mockImplementation(async () => {
+        if (action === 'after-read') blocked = true;
+        return auth;
+      });
+      const read = localStorage.getItem.bind(localStorage);
+      const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+        if (blocked && k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('unavailable');
+        return read(k);
+      });
+      await service.init();
+      expect(service.auth).toBeNull();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      marker.mockRestore();
+      if (action === 'revoked') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'switched') await service.setAuthData({ ...auth, uuid: 'other' });
+      expect(await service.retryAuthRestore(() => true)).toBe(action === 'after-read');
+      expect(service.auth?.uuid).toBe(action === 'switched' ? 'other' : action === 'revoked' ? undefined : 'user-a');
+    },
+  );
+
+  it.each(['bound', 'unscoped', 'other-region', 'revoked'] as const)(
+    'requires a matching scoped native record after the whole storage API was unavailable (%s)', async kind => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.mocked(SecureStorage.get).mockResolvedValue(kind === 'unscoped' ? auth : {
+        ...auth, authority: API.BASE_URL, region: kind === 'other-region' ? 'Global' : 'China',
+      });
+      const storage = localStorage;
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true, get: () => { throw new Error('storage denied'); },
+      });
+      try {
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+      }
+      if (kind === 'revoked') storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      expect(await service.retryAuthRestore(() => true)).toBe(kind === 'bound');
+      expect(service.auth?.uuid).toBe(kind === 'bound' ? 'user-a' : undefined);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows one explicit recovery after a secure read failure, without reauthorizing a logged-out account', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporarily unavailable')).mockResolvedValue(auth);
+    await service.init();
+    expect(service.canRetryAuthRestore).toBe(true);
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    const first = service.retryAuthRestore(() => true);
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(await first).toBe(true);
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(service.canRetryAuthRestore).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    await service.removeAuthData();
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['left', 'invalidated', 'logout', 'different-login', 'wrong-region', 'missing'] as const)(
+    'does not revive cached auth if the retry is stale or untrusted (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let deliver!: (value: any) => void;
+      vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('unavailable'))
+        .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      await service.init();
+      let active = true;
+      const pending = service.retryAuthRestore(() => active);
+      await vi.waitFor(() => expect(deliver).toBeTypeOf('function'));
+      if (action === 'left') active = false;
+      if (action === 'invalidated') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'logout') await service.removeAuthData();
+      if (action === 'different-login') await service.setAuthData({ ...auth, uuid: 'other' });
+      deliver(action === 'missing' ? null : action === 'wrong-region'
+        ? { ...auth, authority: API.BASE_URL, region: 'unrelated' } : auth);
+      expect(await pending).toBe(false);
+      expect(service.auth?.uuid).toBe(action === 'different-login' ? 'other' : undefined);
+      expect(service.canRetryAuthRestore).toBe(action === 'left');
+    },
+  );
 
   it('shares pending native configuration and keeps the successful configuration cached', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
@@ -257,7 +403,9 @@ describe('DataService', () => {
       token: 'access-token',
       authority: API.BASE_URL,
       region: 'China',
+      loginWriteId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
     });
+    expect(service.auth).not.toHaveProperty('loginWriteId');
     expect(service.auth).toMatchObject({
       accessToken: 'access-token',
       refreshToken: 'refresh-token',
@@ -266,7 +414,7 @@ describe('DataService', () => {
     expect(localStorage.getItem('auth')).toBeNull();
   });
 
-  it('persists and restores a development Web session in the current tab', async () => {
+  it('persists and restores only the configured Web session in the current tab', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
 
     await expect(service.setAuthData({
@@ -276,12 +424,17 @@ describe('DataService', () => {
       uuid: 'web-user',
     })).resolves.toBe(true);
 
-    expect(JSON.parse(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY) ?? '')).toEqual({
+    const saved = {
       accessToken: 'web-access',
       refreshToken: 'web-refresh',
       tokenType: 'bearer',
       uuid: 'web-user',
-    });
+    };
+    const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+    expect(JSON.parse(sessionStorage.getItem(key) ?? '')).toEqual(environment.production
+      ? { version: 1, authority: API.BASE_URL, region: 'China', auth: saved } : saved);
+    expect(sessionStorage.getItem(environment.production ? DEV_WEB_AUTH_STORAGE_KEY : WEB_AUTH_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
 
     const restarted = new DataService();
@@ -501,7 +654,10 @@ describe('DataService', () => {
     expect(service.auth).toBeNull();
   });
 
-  it.each(['write', 'remove'] as const)('reconciles a native repair %s that finishes after a newer login', async repair => {
+  it.each([
+    ['write', 'confirmed'], ['remove', 'confirmed'],
+    ['write', 'rejected'], ['remove', 'rejected'],
+  ] as const)('reconciles a late native repair %s after a newer login (ack %s)', async (repair, ack) => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
     let saved: any = null;
     let releaseOld!: () => void;
@@ -513,10 +669,12 @@ describe('DataService', () => {
         await new Promise<void>(resolve => { releaseRepair = resolve; });
       }
       saved = value;
+      if (value.accessToken === 'middle' && middleWrites === 2 && ack === 'rejected') throw Error('late write');
     });
     vi.mocked(SecureStorage.remove).mockImplementation(async () => {
       if (++removals === 2) await new Promise<void>(resolve => { releaseRepair = resolve; });
       saved = null;
+      if (removals === 2 && ack === 'rejected') throw Error('late remove');
       return true;
     });
     vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
@@ -532,6 +690,249 @@ describe('DataService', () => {
     expect(saved.accessToken).toBe('latest');
     const restarted = new DataService(); await restarted.loadAuthData();
     expect(restarted.auth?.accessToken).toBe('latest');
+  });
+
+  it.each(['initial', 'replacing', 'not-written', 'new-login', 'same-pair', 'logout', 'new-pending', 'new-fails'] as const)(
+    'does not restore a rejected native login after a lost write acknowledgement (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let saved: any = null;
+      let releaseFirst!: () => void, releaseNext!: () => void;
+      const previous = { ...auth, uuid: 'previous', accessToken: 'old', refreshToken: 'old-r' };
+      const next = scenario === 'same-pair' ? { ...auth, uuid: 'next' }
+        : { ...auth, uuid: 'next', accessToken: 'next-a', refreshToken: 'next-r' };
+      const keepPrevious = scenario === 'replacing' || scenario === 'not-written';
+      const pending = scenario === 'new-pending' || scenario === 'new-fails';
+      const writes: string[] = [];
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+        writes.push(value.uuid);
+        if (value.uuid === auth.uuid) {
+          await new Promise<void>(resolve => { releaseFirst = resolve; });
+          if (scenario !== 'not-written') saved = value;
+          throw Error('first write rejected');
+        }
+        if (value.uuid === 'next' && pending && !releaseNext) {
+          await new Promise<void>(resolve => { releaseNext = resolve; });
+          if (scenario === 'new-fails') throw Error('next write rejected');
+        }
+        saved = value;
+      });
+      if (keepPrevious) await service.setAuthData(previous);
+      const first = expect(service.setAuthData(auth)).rejects.toThrow('first write rejected');
+      await vi.waitFor(() => expect(releaseFirst).toBeDefined());
+      if (scenario === 'logout') await service.removeAuthData();
+      if (scenario === 'new-login' || scenario === 'same-pair') await service.setAuthData(next);
+      const newer = pending ? service.setAuthData(next) : null;
+      if (pending) await vi.waitFor(() => expect(releaseNext).toBeDefined());
+      releaseFirst();
+      if (newer) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(writes.filter(id => id === 'next')).toHaveLength(1);
+        releaseNext();
+        if (scenario === 'new-fails') await expect(newer).rejects.toThrow('next write rejected');
+        else await expect(newer).resolves.toBe(true);
+      }
+      await first;
+      expect(writes.filter(id => id === auth.uuid)).toHaveLength(1);
+      if (scenario === 'not-written') expect(writes).toEqual(['previous', auth.uuid]);
+      const expected = keepPrevious ? previous :
+        ['new-login', 'same-pair', 'new-pending'].includes(scenario) ? next : null;
+      if (expected) expect(saved).toMatchObject(expected);
+      else expect(saved).toBeNull();
+      const restarted = new DataService();
+      await restarted.init();
+      for (const state of [service.auth, restarted.auth]) {
+        if (expected) expect(state).toMatchObject(expected);
+        else expect(state).toBeNull();
+      }
+    });
+
+  it.each(['unknown', 'timeout', 'unrelated', 'logout', 'same-user-retry', 'second-failure'] as const)(
+    'isolates an unconfirmed native login across restart when readback fails (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      const rejected = { ...auth, accessToken: 'rejected-access', refreshToken: 'rejected-refresh' };
+      const other = { ...rejected, uuid: 'different-owner', authority: API.BASE_URL, region: 'China' };
+      let saved: any = scenario === 'unrelated' ? other : null;
+      let write = 0;
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => {
+        if (++write === 1 && scenario !== 'unrelated') saved = value;
+        if (write === 2 && scenario === 'same-user-retry') { saved = value; return; }
+        throw Error('bridge did not acknowledge');
+      });
+      vi.mocked(SecureStorage.get).mockImplementation(async () => {
+        if (scenario === 'timeout') return new Promise<never>(() => undefined);
+        throw Error('unavailable');
+      });
+      vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+      if (scenario === 'logout') await service.removeAuthData();
+      vi.useFakeTimers();
+      try {
+        const first = expect(service.setAuthData(rejected)).rejects.toThrow('bridge did not acknowledge');
+        await vi.advanceTimersByTimeAsync(1100);
+        await first;
+        expect(service.auth).toBeNull();
+        if (scenario === 'same-user-retry') await expect(service.setAuthData(rejected)).resolves.toBe(true);
+        if (scenario === 'second-failure') {
+          await expect(service.setAuthData({ ...rejected, uuid: 'second' })).rejects.toThrow('bridge did not acknowledge');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      if (scenario === 'logout') expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+      expect(JSON.stringify(localStorage)).not.toMatch(/rejected-access|rejected-refresh|user-a/);
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      const restarted = new DataService();
+      await restarted.init();
+      if (scenario === 'same-user-retry') expect(restarted.auth).toMatchObject(rejected);
+      else expect(restarted.auth?.uuid).not.toBe(rejected.uuid);
+      expect(restarted.auth ?? {}).not.toHaveProperty('loginWriteId');
+      if (scenario === 'unrelated') {
+        expect(saved).toEqual(other);
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+      }
+    });
+
+  it('ignores a late unconfirmed write even after a different login has successfully committed', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null, release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+      if (value.uuid === auth.uuid) {
+        await new Promise<void>(resolve => { release = resolve; });
+        saved = value;
+        throw Error('old write failed');
+      }
+      saved = value;
+    });
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('cannot confirm'))
+      .mockImplementation(async () => saved);
+    const first = expect(service.setAuthData(auth)).rejects.toThrow('old write failed');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const current = { ...auth, uuid: 'later' };
+    await service.setAuthData(current);
+    const committed = saved;
+    release();
+    await first;
+    expect(service.auth).toMatchObject(current);
+    const restart = new DataService();
+    await restart.init();
+    expect(restart.auth?.uuid).not.toBe(auth.uuid);
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+    saved = committed;
+    const restored = new DataService();
+    await restored.init();
+    expect(restored.auth).toMatchObject(current);
+    expect(restored.auth).not.toHaveProperty('loginWriteId');
+  });
+
+  it.each(['readback', 'cleanup'])('never restores a rejected login during native %s', async phase => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null, release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(async (_key, value) => {
+      saved = value;
+      throw Error('lost write acknowledgement');
+    });
+    const pause = () => new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(SecureStorage.get).mockImplementationOnce(async () => {
+      if (phase === 'readback') await pause();
+      return saved;
+    }).mockImplementation(async () => saved);
+    vi.mocked(SecureStorage.remove).mockImplementationOnce(async () => {
+      if (phase === 'cleanup') await pause();
+      saved = null;
+      return true;
+    });
+    const failed = expect(service.setAuthData(auth)).rejects.toThrow('lost write acknowledgement');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const restart = new DataService();
+    await restart.init();
+    release();
+    await failed;
+    expect(restart.auth).toBeNull();
+    expect(SecureStorage.remove).toHaveBeenCalledOnce();
+  });
+
+  it.each(['absent', 'logout', 'other failure'] as const)(
+    'releases only its own missing write marker after a late read (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('rejected'));
+      let release!: () => void;
+      vi.mocked(SecureStorage.get).mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { release = resolve; });
+        return null;
+      });
+      const failed = expect(service.setAuthData(auth)).rejects.toThrow('rejected');
+      await vi.waitFor(() => expect(release).toBeDefined());
+      const held = localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      expect(held).toBeTruthy();
+      const later = scenario === 'absent' ? null : scenario === 'logout' ? '1' : held + ',other-attempt';
+      if (later) localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, later);
+      release();
+      await failed;
+      expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe(later);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+    });
+
+  it.each(['cleared', 'read-only'] as const)(
+    'keeps acknowledged native logins independent of a %s WebView store', async state => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let saved: any;
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => { saved = value; });
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      if (state === 'read-only') vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw Error('denied'); });
+      await expect(service.setAuthData(auth)).resolves.toBe(true);
+      if (state === 'cleared') localStorage.clear();
+      const restarted = new DataService();
+      await restarted.init();
+      expect(restarted.auth).toMatchObject(auth);
+      expect(restarted.auth).not.toHaveProperty('loginWriteId');
+    });
+
+  it('bounds unresolved write IDs without silently reauthorizing an older failed login', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, Array.from({ length: 64 }, (_, i) => 'failed-' + i).join(','));
+    let saved: any = null;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(async (_key, value) => {
+      saved = value;
+      throw Error('lost acknowledgement');
+    }).mockImplementation(async (_key, value) => { saved = value; });
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('read unavailable')).mockImplementation(async () => saved);
+    await expect(service.setAuthData(auth)).rejects.toThrow('lost acknowledgement');
+    const rejected = saved;
+    const blocked = new DataService();
+    await blocked.init();
+    expect(blocked.auth).toBeNull();
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+    await expect(service.setAuthData(auth)).resolves.toBe(true);
+    const allowed = new DataService();
+    await allowed.init();
+    expect(allowed.auth).toMatchObject(auth);
+    saved = rejected;
+    const stale = new DataService();
+    await stale.init();
+    expect(stale.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)!.length).toBeLessThan(64);
+  });
+
+  it('repairs a stale removal of a malformed native record even when the bridge rejects after deleting', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = { malformed: true }, release!: () => void;
+    vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => { saved = value; });
+    vi.mocked(SecureStorage.remove).mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      saved = null;
+      throw Error('lost removal acknowledgement');
+    });
+    const restore = service.init();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await service.setAuthData(auth);
+    release();
+    await restore;
+    expect(service.auth).toMatchObject(auth);
+    const restarted = new DataService();
+    await restarted.init();
+    expect(restarted.auth).toMatchObject(auth);
   });
 
   it('does not let a late refresh replace a newer login', async () => {

@@ -54,7 +54,7 @@ function inbox() {
     },
   });
   const service = new MessageService(client, session as never, {active} as never,
-    { messageIds$, confirmationPending: () => false } as never);
+    { messageIds$, inboxRecovered$: new Subject<() => boolean>(), confirmationPending: () => false } as never);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
   const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
@@ -73,6 +73,35 @@ function inbox() {
 }
 
 describe('MessagePage with MessageService', () => {
+  it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
+    vi.useFakeTimers();
+    const f = inbox();
+    const watched = { ...item('first'), expiresAt: Date.now() + 5000, readAt: 2000, unread: false };
+    f.server.items = [watched, item('second')];
+    const page = f.enter();
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      await page.openMessage(page.messages[0]);
+      expect(page.detailItem?.id).toBe('first');
+      expect(page.unreadTotal).toBe(1);
+      f.calls.length = 0;
+      f.server.items.shift();
+      f.server.override = req => req.url === api.DETAIL('first') ? throwError(() =>
+        new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } })) : undefined;
+      await vi.advanceTimersByTimeAsync(7000);
+      expect(page.detailItem).toBeNull();
+      expect(page.messages.map(m => m.id)).toEqual(['second']);
+      expect(page.unreadTotal).toBe(1);
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('first')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+    } finally {
+      page.ngOnDestroy();
+      f.service.reset();
+      vi.useRealTimers();
+    }
+  });
+
   it('receives new messages on foreground, opens the requested detail, reads once and reopens it', async () => {
     const f = inbox(), page = f.enter();
     await tick();
@@ -233,6 +262,65 @@ describe('MessagePage with MessageService', () => {
     expect(page.detailItem).toMatchObject({id: 'first', unread: false});
   });
 
+  it('opens just the latest notification when Ionic updates a retained route before showing the inbox', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    page.ionViewWillLeave();
+    f.server.items = [item('second'), item('third')];
+    f.routeTo('second');
+    await tick();
+    f.routeTo('third');
+    await tick();
+    expect(f.calls.filter(c => c.url.includes('/second') || c.url.includes('/third'))).toEqual([]);
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.detailItem).toMatchObject({ id: 'third', unread: false });
+    expect(f.calls.filter(c => c.method === 'POST').map(c => c.url)).toEqual([api.READ('third')]);
+    expect(f.calls.some(c => c.url === api.DETAIL('second'))).toBe(false);
+  });
+
+  it.each(['cancel', 'switch'] as const)('discards a retained notification before enter on %s', async reason => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    page.ionViewWillLeave();
+    f.routeTo('other');
+    await tick();
+    if (reason === 'cancel') f.routeTo('');
+    else f.changeAccount();
+    page.ionViewWillEnter();
+    await tick();
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.some(c => c.url.includes('/other') || c.method !== 'GET')).toBe(false);
+  });
+
+  it('retires the unread badge if another phone already read the notification', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    expect(page.unreadTotal).toBe(1);
+    f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem?.readAt).toBe(123);
+    page.closeDetail();
+    await tick();
+    expect(page.messages[0].unread).toBe(false);
+    expect(page.unreadTotal).toBe(0);
+    expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+  });
+
+  it('does not post a second receipt when a refreshed list confirms the read before an older detail returns', async () => {
+    const f = inbox(), page = f.enter(), detail = new Subject<HttpEvent<unknown>>();
+    await tick();
+    f.server.override = req => req.url === api.DETAIL('first') ? detail : undefined;
+    const opening = page.openMessage(page.messages[0]);
+    f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+    await f.service.refresh();
+    detail.next(response(item('first')));
+    await opening;
+    expect(page.detailItem).toMatchObject({ id: 'first', unread: false, readAt: 123 });
+    expect(page.unreadTotal).toBe(0);
+    expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+  });
+
   it('ties the snapshot and mark-all request to the same account even across microtasks', async () => {
     const f = inbox(), page = f.enter();
     await tick();
@@ -243,6 +331,181 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(c => c.url === api.MARK_ALL_READ)).toEqual([]);
     expect(page.actionError).toBe('');
     expect(page.unreadTotal).toBe(0);
+  });
+
+  it.each([false, true])('retries the failed page without losing rows or reading a previous link (link=%s)', async linked => {
+    const f = inbox();
+    const cursors: Array<string | null> = [];
+    f.server.items = [item('first'), item('second'), item('third'), item('remote')];
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (!f.server.online) return;
+      const index = cursor === 'next-2' ? 1 : cursor === 'next-3' ? 2 : 0;
+      return of(response({ items: [f.server.items[index]], nextCursor: index === 2 ? null : 'next-' + (index + 2) }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    f.server.online = false;
+    if (linked) {
+      f.routeTo('remote');
+      await tick();
+      expect(page.detailError).toContain('网络');
+    }
+    await page.loadMoreMessages();
+    expect(page.pageError).toContain('网络');
+    expect(page.messages.map(row => row.id)).toEqual(['first', 'second']);
+    f.server.online = true;
+    const beforeRetry = f.calls.length;
+    await page.loadFirst(); // Both inbox Retry buttons use this handler.
+    expect(f.calls.slice(beforeRetry).map(call => [call.method, call.url])).toEqual([['GET', api.COLLECTION]]);
+    expect(cursors).toEqual([null, 'next-2', 'next-3', 'next-3']);
+    expect(page.messages.map(row => row.id)).toEqual(['first', 'second', 'third']);
+    expect(page.detailItem).toBeNull();
+    expect(page.unreadTotal).toBe(4);
+    expect(page.pageError).toBe('');
+    expect(f.service.hasMore).toBe(false);
+  });
+
+  it.each([false, true])('ignores repeat retries while paging with a failed count, but allows pull refresh (%s)', async pull => {
+    const f = inbox(), third = new Subject<HttpEvent<unknown>>();
+    const cursors: Array<string | null> = [];
+    let failed = false;
+    f.server.override = req => {
+      if (req.url === api.UNREAD_SUMMARY) return throwError(() => new HttpErrorResponse({ status: 503 }));
+      if (req.url !== api.COLLECTION) return;
+      const cursor = req.params.get('cursor');
+      cursors.push(cursor);
+      if (!cursor) return of(response({ items: [item(failed ? 'fresh' : 'first')], nextCursor: 'p2' }));
+      if (cursor === 'p2') return of(response({ items: [item('second')], nextCursor: 'p3' }));
+      if (failed) return third;
+      failed = true;
+      return throwError(() => new HttpErrorResponse({ status: 0 }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    await page.loadMoreMessages();
+    expect(f.service.unreadUnavailable).toBe(true);
+    expect(page.pageError).toContain('网络');
+    const retry = page.loadFirst();
+    expect(f.service.loadingMore).toBe(true);
+    await page.loadFirst();
+    expect(cursors).toEqual([null, 'p2', 'p3', 'p3']);
+    if (pull) {
+      const complete = vi.fn();
+      await page.refreshMessages({ target: { complete } } as never);
+      expect(complete).toHaveBeenCalledOnce();
+      expect(cursors).toEqual([null, 'p2', 'p3', 'p3', null]);
+    }
+    third.next(response({ items: [item('third')], nextCursor: null }));
+    await retry;
+    expect(page.messages.map(row => row.id)).toEqual(pull ? ['fresh'] : ['first', 'second', 'third']);
+    expect(f.service.nextCursor).toBe(pull ? 'p2' : null);
+  });
+
+  it.each(['network', 'missing', 'read'] as const)('keeps the latest failed link retry when an earlier detail settles late (%s)', async outcome => {
+    const f = inbox(), old = new Subject<HttpEvent<unknown>>();
+    const page = f.enter();
+    await tick();
+    f.server.override = req => req.url === api.DETAIL('old') ? old : undefined;
+    f.routeTo('old');
+    await tick();
+    f.server.online = false;
+    f.routeTo('new');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    f.server.online = true;
+    if (outcome === 'read') old.next(response({ ...item('old'), unread: false, readAt: 123 }));
+    else old.error(outcome === 'missing'
+      ? new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } })
+      : new HttpErrorResponse({ status: 503 }));
+    await tick();
+    expect(page.pageError).toContain('网络');
+    expect(f.service.retryTarget).toEqual({ detailId: 'new' });
+    f.server.items.push(item('new'));
+    const before = f.calls.length;
+    await page.loadFirst();
+    expect(f.calls.slice(before).map(call => call.url)).toEqual([api.DETAIL('new'), api.READ('new'), api.UNREAD_SUMMARY]);
+    expect(page.detailItem).toMatchObject({ id: 'new', unread: false });
+  });
+
+  it.each(['read-ack', 'read-error', 'counter-error'] as const)('keeps the current retry through an older %s', async outcome => {
+    const f = inbox(), old = new Subject<HttpEvent<unknown>>();
+    const page = f.enter();
+    await tick();
+    const read = { ...item('first'), unread: false, readAt: 123 };
+    const endpoint = outcome === 'counter-error' ? api.UNREAD_SUMMARY : api.READ('first');
+    if (outcome === 'counter-error') f.server.items = [read];
+    f.server.override = req => req.url === endpoint ? old : undefined;
+    f.routeTo('first');
+    await tick();
+    expect(f.calls.at(-1)?.url).toBe(endpoint);
+    f.server.online = false;
+    f.routeTo('new');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    f.server.online = true;
+    if (outcome === 'read-ack') {
+      f.server.items = [read];
+      old.next(response({ id: 'first', readAt: 123 }));
+    } else old.error(new HttpErrorResponse({ status: 503 }));
+    await tick();
+    expect(page.messages[0].unread).toBe(outcome === 'read-error');
+    expect(page.pageError).toContain('网络');
+    expect(f.service.retryTarget).toEqual({ detailId: 'new' });
+    expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(outcome === 'counter-error' ? 0 : 1);
+  });
+
+  it.each(['', '  ', 'repeat'])('stops on an unusable next cursor without losing valid rows (%j)', async cursor => {
+    const f = inbox();
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      const second = req.params.has('cursor');
+      return of(response({ items: [item(second ? 'second' : 'first')], nextCursor: cursor }));
+    };
+    const page = f.enter();
+    await tick();
+    await page.loadMoreMessages();
+    await page.loadMoreMessages();
+    expect(f.service.hasMore).toBe(false);
+    expect(page.pageError).toContain('刷新');
+    expect(page.messages.map(row => row.id)).toEqual(cursor === 'repeat' ? ['first', 'second'] : ['first']);
+    expect(f.calls.filter(call => call.url === api.COLLECTION)).toHaveLength(cursor === 'repeat' ? 2 : 1);
+    f.server.override = () => undefined;
+    await page.loadFirst();
+    expect(page.pageError).toBe('');
+  });
+
+  it.each(['refresh', 'switch'] as const)('retires old pagination and link retries after a %s', async reason => {
+    const f = inbox();
+    const cursors: Array<string | null> = [];
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      cursors.push(req.params.get('cursor'));
+      if (f.server.online) return of(response({ items: [f.server.items[0]], nextCursor: 'again' }));
+    };
+    const page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.routeTo('remote');
+    await tick();
+    await page.loadMoreMessages();
+    if (reason === 'switch') f.changeAccount();
+    f.server.online = true;
+    await f.service.refresh();
+    f.server.online = false;
+    await expect(f.service.refresh()).rejects.toBeDefined();
+    f.server.online = true;
+    f.server.items.push(item('remote'));
+    const beforeRetry = f.calls.length;
+    await page.loadFirst();
+    expect(f.calls.slice(beforeRetry).map(call => call.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+    expect(cursors).toEqual([null, 'again', null, null, null]);
+    expect(page.detailItem).toBeNull();
+    expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
   });
 
   it('retries a linked message missing from the loaded page after an offline detail failure', async () => {

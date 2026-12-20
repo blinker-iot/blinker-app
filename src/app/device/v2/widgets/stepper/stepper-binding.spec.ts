@@ -3,10 +3,10 @@ import { StepperWidgetComponent } from './stepper-widget';
 import type { PanelCard } from '../widget-kit';
 
 describe('QA5 stepper draft binding', () => {
-  function create(role: 'action' | 'property' = 'action') {
+  function create(role: 'action' | 'property' = 'action', rows = 2) {
     let model: PanelCard = {
       widget: { widgetId: 'stepper-original', endpointKey: 'value-a', type: 'slider', variant: 'stepper',
-        title: '数值动作', grid: { x: 0, y: 0, width: 4, height: 2 } },
+        title: '数值动作', grid: { x: 0, y: 0, width: 4, height: rows } },
       field: { id: 1, key: 'value-a', role, valueType: 'integer', readable: true, writable: true, notifies: true,
         minimum: 0, maximum: 100, step: 1 },
       value: 40, display: '40', draft: '', error: '', disabled: false,
@@ -74,11 +74,49 @@ describe('QA5 stepper draft binding', () => {
     expect(t.fixture.nativeElement.querySelectorAll('button:disabled')).toHaveLength(3);
   });
 
+  it.each(['device', 'endpoint', 'offline', 'pending'] as const)('ignores a delayed send click after %s changes', change => {
+    const t = create();
+    const input: HTMLInputElement = t.fixture.nativeElement.querySelector('input');
+    input.focus(); input.value = '68'; input.dispatchEvent(new Event('input')); t.fixture.detectChanges();
+    const oldSend: HTMLButtonElement = t.fixture.nativeElement.querySelector('button.ns-go');
+    const press = new Event('pointerdown', { bubbles: true, cancelable: true });
+    oldSend.dispatchEvent(press);
+    expect(press.defaultPrevented).toBe(true);
+    if (change === 'device') t.update({ ...t.model, controlScope: 'another-device' });
+    else if (change === 'endpoint') t.update(rebound(t.model));
+    else {
+      t.update({ ...t.model, disabled: true, controlAvailable: change === 'pending' });
+      t.update({ ...t.model, disabled: false, controlAvailable: true });
+    }
+    oldSend.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(t.action).not.toHaveBeenCalled();
+    expect(t.component.sent()).toBe(false);
+    t.send();
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 40 });
+  });
+
   it('preserves an unsent draft across same-binding title and display refresh', () => {
     const t = create(); t.nudge();
+    const send: HTMLButtonElement = t.fixture.nativeElement.querySelector('button.ns-go');
     t.update({ ...t.model, display: '四十', widget: { ...t.model.widget, title: '新标题' } });
+    expect(t.fixture.nativeElement.querySelector('button.ns-go')).toBe(send);
     expect(t.component.value).toBe(41); expect(t.action).not.toHaveBeenCalled();
     t.send(); expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 41 });
+  });
+
+  it.each([1, 2])('accepts a fresh assistive click and keyboard Enter after reconnect (%i rows)', rows => {
+    const t = create('action', rows);
+    t.update({ ...t.model, controlAvailable: false });
+    t.update({ ...t.model, controlAvailable: true });
+    const send: HTMLButtonElement = t.fixture.nativeElement.querySelector('button.ns-go');
+    send.focus();
+    send.dispatchEvent(new MouseEvent('click', { detail: 0, bubbles: true }));
+    expect(t.action).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 40 });
+    const input: HTMLInputElement = t.fixture.nativeElement.querySelector('input');
+    input.focus(); input.value = '73'; input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    expect(t.action).toHaveBeenCalledTimes(2);
+    expect(t.action).toHaveBeenLastCalledWith({ kind: 'range', value: 73 });
   });
 
   it('discards the old repeat and late release on rebinding without writing the new target', () => {

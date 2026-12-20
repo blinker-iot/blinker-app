@@ -20,9 +20,9 @@ import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
 import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
 import { SessionLayoutPreviews } from './session-layout-previews';
-import { installConsole } from '../../core/services/device-console.service';
+import { installConsole, installedConsoleRevision } from '../../core/services/device-console.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
-import { DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
+import { DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -205,6 +205,70 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
+    const context = previewContext();
+    const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    try {
+      page.legacyRecord = record;
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      page.creatingOriginal = true;
+      expect(page.showOriginal).toBe(true);
+      const scope = page.originalGenerationScope;
+      expect(scope).toContain(logicalDeviceId);
+      appActive.next(false);
+      expect(page.originalGenerationActive).toBe(false);
+      appActive.next(true);
+      page.legacyRecord = { ...record, logicalDeviceId: 'other' };
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+      page.legacyRecord = { ...record, previewOnly: true };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = { ...record, snapshot: { displayName: 'lamp', issues: [{ path: 'config.layout', code: 'bad' }] } };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = record;
+      page.device.config.isPreview = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isPreview = false;
+      page.device.config.disabled = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.disabled = false;
+      page.device.config.canEditConsole = false;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.canEditConsole = true;
+      page.device.config.isShared = true;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.isShared = false;
+      state.next({ ...snapshot(), manifestAccepted: false });
+      expect(page.originalGenerationScope).toBe('');
+      expect(page.canOpenBlankOriginal).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      state.next({ ...snapshot(), manifestFingerprint: 'ff'.repeat(32) });
+      expect(page.originalGenerationScope).not.toBe(scope);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      state.next({ ...snapshot(), accessInvalidated: true });
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('distinguishes a lost reply in diagnostics without exposing wire details on a control', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    port.sendCommand.mockRejectedValueOnce(new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2));
+    await page.send(state.value.endpoints[0], true);
+    expect(clientTimings.read('control').records.at(-1)).toMatchObject({
+      outcome: 'failure', evidence: 'none', physicalExecution: 'unobserved',
+      diagnostic: { code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', commandStage: 'reply-timeout', publishAttempts: 2 },
+    });
+    expect(page.timingText).toContain('等待指令回执超时');
+    expect(page.fieldError(state.value.endpoints[0])).not.toMatch(/DEVICE_V2|reply-timeout/);
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
   it.each([
     [{ code: 'DEVICE_V2_TARGET_UNREACHABLE' }, 'DEVICE_V2_TARGET_UNREACHABLE', undefined],
     [{ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' }, 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', undefined],
@@ -668,6 +732,210 @@ describe('DeviceV2Page UI port lifecycle', () => {
     if (reason !== 'destroyed') page.ngOnDestroy();
   });
 
+  describe('fresh State after a command with an unknown result', () => {
+    const unknown = { code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' };
+    const matched = '当前读数已符合目标，指令回执未确认，勿重复操作';
+    function level(value: number, stateRevision: number, overrides: Partial<DeviceUiSnapshot> = {}) {
+      const next = snapshot();
+      next.endpoints[1].value = value;
+      return { ...next, stateRevision, ...overrides };
+    }
+
+    it('handles a stale interval on the same cloud connection without converting State to ACK or releasing the queue', async () => {
+      const { page, port, state, connectivity } = harness(level(73, 10));
+      try {
+        connectivity.next({ ...connectivity.value, activeTransport: 'cloud', cloudSessionState: 'ready' });
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        const id = clientTimings.read().records.at(-1)?.id ?? 0;
+        let reject!: (reason: unknown) => void;
+        port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+        const write = page.send(field, 100, undefined, 'keypad');
+        await page.send(field, 42);
+        state.next(level(73, 10, { stateFresh: false }));
+        reject(unknown);
+        await write;
+        expect(page.pending.size).toBe(0);
+        expect(page.fieldError(field)).toContain('请先检查设备状态');
+        state.next(level(100, 11));
+        expect(page.fieldError(field)).toBe(matched);
+        page.layout = { ...generateDefaultPageLayout(state.value), widgets: [
+          { widgetId: 'slider', type: 'slider', endpointKey: 'level', grid: { x: 0, y: 0, width: 2, height: 3 } },
+          { widgetId: 'keypad', type: 'input', endpointKey: 'level', grid: { x: 2, y: 0, width: 4, height: 2 } },
+        ] };
+        expect(page.panelCards.map(c => c.error)).toEqual(['', matched]);
+        page.layout.widgets.pop();
+        expect(page.panelCards.map(c => c.error)).toEqual([matched]);
+        state.next(level(99, 12));
+        expect(page.fieldError(field)).toContain('请先检查设备状态');
+        expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 100);
+        const records = clientTimings.read('control').records.filter(r => r.id > id);
+        expect(records.map(r => r.outcome)).toEqual(['failure', 'cancelled']);
+        expect(records[0]).toMatchObject({ evidence: 'none', physicalExecution: 'unobserved',
+          diagnostic: { code: unknown.code, stateFresh: false } });
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it('also accepts the new reading before timeout and drops it for a new draft or an explicit rejection', async () => {
+      const { page, port, state } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        port.sendCommand.mockImplementationOnce(async () => { state.next(level(100, 8)); throw unknown; });
+        page.onPanelAction({ kind: 'draft', field, value: '100' });
+        await page.commit(field);
+        expect(page.fieldError(field)).toBe(matched);
+        page.onPanelAction({ kind: 'draft', field, value: '73' });
+        expect(page.fieldError(field)).toBe('');
+        port.sendCommand.mockRejectedValueOnce(new DeviceV2RouteError(Bbp2ErrorCode.CommandRejected));
+        await page.commit(field);
+        state.next(level(73, 9));
+        expect(page.fieldError(field)).toContain('设备拒绝');
+        expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it('never takes a draft, event, stale, cached, unrelated or non-advancing revision as evidence', async () => {
+      const { page, port, state, events } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        page.onPanelAction({ kind: 'draft', field, value: '73' });
+        port.sendCommand.mockRejectedValueOnce(unknown);
+        await page.commit(field);
+        events.next({ logicalDeviceId, values: { level: 73 } });
+        for (const next of [level(73, 7), level(73, 6), level(12, 8), level(73, 9, { stateFresh: false }),
+          level(73, 10, { fromCache: true })]) {
+          state.next(next);
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+        }
+        expect(port.sendCommand).toHaveBeenCalledOnce();
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it.each(['same-value', 'unknown-initial', 'write-only', 'action', 'free-text'] as const)(
+      'does not infer a matching state for %s', async kind => {
+        const initial = snapshot();
+        const field = initial.endpoints[kind === 'free-text' ? 2 : 0];
+        if (kind === 'unknown-initial') field.value = undefined;
+        if (kind === 'write-only') field.readable = false;
+        if (kind === 'action') field.role = 'action';
+        const value = kind === 'free-text' ? 'private-example' : kind !== 'same-value';
+        const { page, port, state } = harness(initial);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          port.sendCommand.mockRejectedValueOnce(unknown);
+          await page.send(field, value);
+          state.next({ ...initial, stateRevision: 8, endpoints: initial.endpoints.map(f =>
+            f === field ? { ...f, value } : f) });
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+          expect(page.timingJson).not.toContain('private-example');
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['carrier', 'account', 'manifest', 'resume', 'replacement', 'hidden', 'permission', 'endpoint'] as const)(
+      'does not use a matching value from another %s scope', async boundary => {
+        const context = previewContext();
+        const { page, port, state, connectivity, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[0];
+          port.sendCommand.mockRejectedValueOnce(unknown);
+          await page.send(field, true);
+          const next = { ...snapshot(true), stateRevision: 8 };
+          if (boundary === 'carrier') {
+            connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+            connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+          }
+          if (boundary === 'account') context.host.sessionVersion++;
+          if (boundary === 'manifest') state.next({ ...snapshot(), manifestFingerprint: '01'.repeat(32) });
+          if (boundary === 'resume') { appActive.next(false); appActive.next(true); }
+          if (boundary === 'replacement') { port.connectionState.next('retrying'); port.connectionState.next('ready'); }
+          if (boundary === 'hidden') { page.viewActive = false; page.viewActive = true; }
+          if (boundary === 'permission') next.endpoints[0].writable = false;
+          if (boundary === 'endpoint') next.endpoints[0].id = 9;
+          state.next(next);
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          expect(page.fieldError(field)).not.toBe(matched);
+          expect(port.sendCommand).toHaveBeenCalledOnce();
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['stopped', 'handoff', 'reconnected'] as const)(
+      'retains a generic warning if a %s notification beats a lost BLE reply', async boundary => {
+        const { page, port, state, connectivity } = harness();
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const id = clientTimings.read().records.at(-1)?.id ?? 0;
+          const write = page.send(field, 75);
+          await page.send(field, 42);
+          if (boundary !== 'handoff') port.connectionState.next('stopped');
+          if (boundary !== 'stopped') connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+          if (boundary === 'reconnected') {
+            port.connectionState.next('ready');
+            await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          }
+          reject(new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2));
+          await write;
+          expect(page.fieldError(field)).toContain('勿重复操作');
+          if (boundary === 'stopped') port.connectionState.next('ready');
+          state.next(level(75, 8));
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+          expect(port.sendCommand).toHaveBeenCalledOnce();
+          const records = clientTimings.read('control').records.filter(r => r.id > id);
+          expect(records[1].outcome).toBe('cancelled');
+          if (boundary !== 'reconnected') expect(records[0]).toMatchObject({ outcome: 'failure',
+            diagnostic: { carrier: 'ble', commandStage: 'reply-timeout' } });
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['new-command', 'account', 'manifest'] as const)(
+      'ignores an old lost reply after a connection replacement and %s', async boundary => {
+        const context = previewContext();
+        const { page, port, state } = harness(snapshot(), undefined, undefined, true, undefined, context);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const write = page.send(field, 75);
+          port.connectionState.next('stopped');
+          port.connectionState.next('ready');
+          await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          if (boundary === 'new-command') await page.send(field, 25);
+          if (boundary === 'account') context.host.sessionVersion++;
+          if (boundary === 'manifest') state.next({ ...snapshot(), manifestFingerprint: '01'.repeat(32) });
+          reject(unknown);
+          await write;
+          expect(page.fieldError(field)).toBe('');
+          expect(port.sendCommand).toHaveBeenCalledTimes(boundary === 'new-command' ? 2 : 1);
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it('does not use a late failure to overwrite a new validation error', async () => {
+      const { page, port, state } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        let reject!: (reason: unknown) => void;
+        port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+        const write = page.send(field, 75);
+        page.onPanelAction({ kind: 'draft', field, value: '1.5' });
+        await page.commit(field);
+        reject(unknown);
+        await write;
+        state.next(level(75, 8));
+        expect(page.fieldError(field)).toBe('请输入有效数值');
+        expect(port.sendCommand).toHaveBeenCalledOnce();
+        expect(page.pending.size).toBe(0);
+      } finally { page.ngOnDestroy(); }
+    });
+  });
+
   it('shows an unknown execution result and does not retry when the connection recovers', async () => {
     const { page, port } = harness();
     await vi.waitFor(() => expect(page.canControl).toBe(true));
@@ -775,6 +1043,46 @@ describe('DeviceV2Page UI port lifecycle', () => {
         [logicalDeviceId, 'level', 0], [logicalDeviceId, 'level', 42],
       ]);
       expect(page.fieldError(field)).toBe('请输入有效数值');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('checks numeric drafts against the live range and step before dispatch', async () => {
+    const { page, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'level')!;
+      field.step = 2;
+      for (const value of ['101', '-1', '3', '0x10', '2.5', '0', '42']) {
+        page.onPanelAction({ kind: 'draft', field, value });
+        await page.commit(field);
+      }
+      expect(port.sendCommand.mock.calls).toEqual([
+        [logicalDeviceId, 'level', 0], [logicalDeviceId, 'level', 42],
+      ]);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('sends only current enum strings and refuses stale, offline or revoked choices', async () => {
+    const { page, port, state } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'label')!;
+      field.choices = ['0', '10'];
+      const stale = { ...field, choices: ['0', '10', 'old'] };
+      page.onPanelAction({ kind: 'select', field: stale, value: 'old' });
+      page.onPanelAction({ kind: 'draft', field: stale, value: 'old' });
+      await page.commit(stale);
+      page.onPanelAction({ kind: 'select', field, value: 10 });
+      field.writable = false;
+      page.onPanelAction({ kind: 'select', field: stale, value: '10' });
+      field.writable = true;
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      page.onPanelAction({ kind: 'select', field, value: '10' });
+      expect(port.sendCommand.mock.calls).toEqual([[logicalDeviceId, 'label', '10']]);
+      state.next({ ...state.value, stateFresh: false });
+      expect(page.canControl).toBe(false);
+      page.onPanelAction({ kind: 'select', field, value: '0' });
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
     } finally { page.ngOnDestroy(); }
   });
 
@@ -1423,6 +1731,38 @@ describe('DeviceV2Page UI port lifecycle', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['page', 'renewed inventory'] as const)(
+    'keeps an editor save when an earlier poll arrives late on the %s', async wrapper => {
+      vi.useFakeTimers();
+      let finish!: (value: unknown) => void;
+      const normal = { logicalDeviceId, revision: 1, layout: null, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+      const latest = { ...normal, revision: 3, uiConfig: { panelMode: 'custom', hiddenEndpointKeys: ['power'] } };
+      const get = vi.fn().mockResolvedValueOnce(normal)
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(latest);
+      const { page, port } = harness(snapshot(), undefined, undefined, true, { get });
+      try {
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(2);
+        // Inventory refresh keeps the config object shared with the active panel.
+        const editor = wrapper === 'page' ? page.device : { ...page.device, data: { ...page.device.data } };
+        page.viewActive = false;
+        installConsole(editor, latest as never);
+        page.viewActive = true;
+        finish({ ...normal, revision: 2 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(page.customMode).toBe(true);
+        expect(page.device.config.hiddenEndpointKeys).toEqual(['power']);
+        expect(installedConsoleRevision(page.device)).toBe(3);
+        expect(page.error).toBe('');
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(3);
+        expect(page.customMode).toBe(true);
+        expect(port.sendCommand).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+    },
+  );
 
   it('owns console polling only while a cloud console is visible in the foreground', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });

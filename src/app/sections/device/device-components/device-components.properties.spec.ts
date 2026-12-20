@@ -75,14 +75,28 @@ describe('UI4 existing component settings persistence boundary', () => {
     const candidate = { logicalDeviceId: 'test-device', revision: 3, name: '设备', capabilities: [{ key: 'temperature', kind: 0, type: 2, displayName: '室温' }] };
     const save = vi.fn().mockRejectedValue(new Error('conflict'));
     const update = vi.fn();
-    Object.assign(page, { management: { saveDisplayMetadataV2: save }, data: { auth: { uuid: 'test-account' }, sessionEpoch: 1, updateDeviceV2DisplayMetadata: update } });
-    page.aliases = structuredClone(candidate);
+    Object.assign(page, {
+      management: { getDisplayMetadataV2: async () => structuredClone(candidate), saveDisplayMetadataV2: save },
+      data: { auth: { uuid: 'test-account' }, sessionEpoch: 1, getDevice: () => page.device, updateDeviceV2DisplayMetadata: update },
+    });
+    page.loading = false;
+    page.snapshot!.manifestFingerprint = 'ab'.repeat(32);
+    await page.loadAliases();
+    update.mockClear();
     await page.saveAliases();
     expect(save).toHaveBeenCalledWith(candidate);
     expect(update).not.toHaveBeenCalled();
     expect(page.aliases?.revision).toBe(3);
     save.mockResolvedValue({ ...candidate, revision: 4 });
+    // A lost receipt must not turn the same draft into a second PUT.
     await page.saveAliases();
+    expect(save).toHaveBeenCalledTimes(1);
+    expect(page.aliasNeedsReload).toBe(true);
+    await page.loadAliases();
+    expect(page.aliasNeedsReload).toBe(false);
+    update.mockClear();
+    await page.saveAliases();
+    expect(save).toHaveBeenCalledTimes(2);
     expect(update).toHaveBeenCalledWith({ ...candidate, revision: 4 });
     expect(page.aliases?.revision).toBe(4);
   });

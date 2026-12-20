@@ -6,8 +6,10 @@ import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
 import { HttpErrorResponse } from '@angular/common/http';
-import { Subject } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, Subject } from 'rxjs';
+import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { LegacyDeviceMigrationPage } from './legacy-device-migration.page';
+import { takeLegacyKeyRequest } from './legacy-key-request';
 
 const item = { sourceCollection: 'devices', sourceId: 'a'.repeat(24), snapshot: { deviceName: 'old', displayName: 'Lamp' } };
 const previewPage = (nextPage: number | null) => ({
@@ -15,17 +17,34 @@ const previewPage = (nextPage: number | null) => ({
   previewComplete: nextPage === null, total: 1, expiresAt: Date.now() + 60000,
 });
 function harness() {
-  const imports = { preview: vi.fn(), sync: vi.fn() };
+  const imports = { preview: vi.fn(), sync: vi.fn(), records: new BehaviorSubject<LegacyImportRecord[]>([]) };
   const router = { lastSuccessfulNavigation: vi.fn() };
-  const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+  const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+  const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
   const page = new LegacyDeviceMigrationPage(imports as any, data as any,
-    { snapshot: { paramMap: new Map() } } as any, { navigateRoot: vi.fn() } as any, router as any);
+    { snapshot: { paramMap: new Map() } } as any, nav as any, router as any);
   page.phone = '13800000000';
   page.password = 'not-a-real-password';
-  return { page, imports, data, router };
+  return { page, imports, data, router, nav };
 }
 describe('legacy device automatic import', () => {
-  it('shows only progress between the account form and the result, including when all records need review', async () => {
+  it('explains when only a card exists, then retries the detail without granting access from the card', async () => {
+    const { data, nav, router } = harness();
+    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status: 0 }))
+      .mockResolvedValueOnce(item);
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage({ detail } as any, data as any, route as any, nav as any, router as any);
+    await page.ionViewWillEnter();
+    expect(page.error).toContain('本机还没有可预览的设备界面');
+    expect(page.selected).toBeUndefined();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.refresh();
+    expect(page.error).toBe('');
+    expect(page.selected).toBe(item);
+    expect(detail).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows only progress between the account form and the result, including when all records need review', { timeout: 20000 }, async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     let finish!: (value: unknown) => void;
     const imports = {
@@ -54,16 +73,58 @@ describe('legacy device automatic import', () => {
       summary: { total: 1, saved: 1, processed: 1, failed: 0, incomplete: 1, complete: false } });
     await task;
     fixture.detectChanges();
-    expect(root.querySelector('.primary')?.textContent).toBe('选择设备接入');
-    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有资料待核对');
+    expect(root.querySelector('.primary')?.textContent).toBe('查看设备和旧界面');
+    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有同步说明');
     expect(root.textContent).not.toContain('继续同步');
+    fixture.destroy();
+  });
+
+  it('renders a cold-start preview without editing, source actions or sensitive details, then retries live', async () => {
+    const data = { auth: { uuid: 'tester', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const layout = { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'my-lamp', t0: '客厅灯' }] } };
+    const live = { ...item, snapshot: { ...item.snapshot, layout } };
+    const imports = { detail: vi.fn().mockResolvedValueOnce({ ...live, previewOnly: true }).mockResolvedValueOnce(live) };
+    const nav = { navigateForward: vi.fn() };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    expect(root.querySelector('app-imported-layout [data-key="my-lamp"]')).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.more')?.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.actions,.layout-source,.edit-layout,.get-key')).toBeNull();
+    await page.getAuthorizationCode();
+    await page.connect('key');
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.refresh();
+    fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeNull();
+    expect(root.querySelector('.get-key')?.textContent).toContain('获取此设备授权码');
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeTruthy();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
     fixture.destroy();
   });
 
   it('renders the saved source and passes only its identifier to the cloud guide', async () => {
     const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: {
-      ...item.snapshot, layout: { format: 'layouter', data: { version: '2.0.0' } },
+      ...item.snapshot, issues: [
+        { path: 'layout.dashboard.0.extra', code: 'UNKNOWN_FIELDS_OMITTED' },
+        { path: 'layout.dashboard.1.extra', code: 'UNSUPPORTED_WIDGET' },
+      ], layout: { format: 'layouter', data: { version: '2.0.0', dashboard: [
+        { type: 'num', key: 'old-humidity', t0: '湿度', x: 0, y: 0, cols: 4, rows: 2 },
+      ] } },
     } }) };
     const nav = { navigateForward: vi.fn() };
     await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
@@ -78,12 +139,142 @@ describe('legacy device automatic import', () => {
     await fixture.componentInstance.ionViewWillEnter();
     fixture.detectChanges();
     const root: HTMLElement = fixture.nativeElement;
-    expect(root.querySelector('details')?.textContent).toContain('2.0.0');
-    root.querySelector<HTMLButtonElement>('.actions button')!.click();
+    expect(root.querySelector('.layout-source')?.textContent).toContain('2.0.0');
+    expect(root.querySelector('app-imported-layout [data-key="old-humidity"]')).toBeTruthy();
+    const notes = root.querySelector<HTMLDetailsElement>('.sync-notes')!;
+    expect(notes.open).toBe(false);
+    expect(notes.querySelector('summary')?.textContent).toContain('同步说明（2）');
+    expect(notes.textContent).toContain('第 1 个组件');
+    expect(notes.textContent).not.toContain('layout.dashboard.0.extra');
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    const saved = fixture.componentInstance.selected!;
+    saved.snapshot.issues!.push({ path: 'config', code: 'CONFIG_REFERENCE_INVALID' });
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('暂时无法接入');
+    expect(notes.open).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('.get-key:not(:disabled)')).toBeNull();
+    saved.snapshot.issues!.pop();
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    const button = root.querySelector<HTMLButtonElement>('.get-key')!;
+    expect(button.textContent).toContain('获取此设备授权码');
+    expect(root.querySelectorAll('.get-key')).toHaveLength(1);
+    button.click();
+    button.click();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
     expect(nav.navigateForward).toHaveBeenCalledWith('/guide/key', {
       queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+      info: {},
     });
     fixture.destroy();
+  });
+
+  it('releases a cancelled key request, then reads the actual association on return without creating again', async () => {
+    const data = { auth: { uuid: 'account', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const imports = { detail: vi.fn().mockResolvedValueOnce(item)
+      .mockResolvedValueOnce({ ...item, logicalDeviceId: 'device_linked' }) };
+    const nav = { navigateForward: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true) };
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);
+    await page.ionViewWillEnter();
+    await page.getAuthorizationCode();
+    expect(takeLegacyKeyRequest(nav.navigateForward.mock.calls[0][1].info)).toBeUndefined();
+    expect(page.error).toContain('重试');
+    expect(page.openingAuthorizationCode).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(page.error).toBe('');
+    const info = nav.navigateForward.mock.calls[1][1].info;
+    expect(JSON.stringify(info)).toBe('{}');
+    page.ionViewWillLeave();
+    expect(takeLegacyKeyRequest(info)?.(data as any, item as any)).toBe(true);
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    await page.ionViewWillEnter();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    expect(page.selected?.logicalDeviceId).toBe('device_linked');
+    expect(page.canGetAuthorizationCode(page.selected!)).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    await page.connect('key');
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/guide/key', {
+      queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+    });
+    page.ngOnDestroy();
+  });
+
+  it('separates missing preferences from a blocked enrollment without surfacing internal codes', () => {
+    const { page } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const, snapshot: {
+      ...item.snapshot, issues: [{ path: 'layout.dashboard', code: 'UNKNOWN_FIELDS_OMITTED' }],
+    } };
+    expect(page.reviewText(saved)).toContain('资料已保存');
+    expect(page.issueText({ code: 'NEW_BACKEND_DIAGNOSTIC' })).not.toContain('NEW_BACKEND_DIAGNOSTIC');
+    saved.snapshot.issues.push({ path: 'device.deviceName', code: 'UNSAFE_OR_INVALID_FIELD' });
+    expect(page.reviewText(saved)).toContain('接入前需核对');
+    expect(page.reviewText({ ...saved, snapshot: { ...saved.snapshot, disabled: true } })).toContain('已禁用');
+    page.ngOnDestroy();
+  });
+
+  it('opens the saved layout immediately for a single import, leaving the receipt available on Back', async () => {
+    const { page, imports, nav } = harness();
+    const record = { ...item, snapshot: { ...item.snapshot, layout: { format: 'layouter' },
+      issues: [{ path: 'config.customName', code: 'UNKNOWN_FIELDS_OMITTED' }] } };
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record, incomplete: true }], nextOffset: null,
+      summary: { saved: 1, failed: 0, total: 1, processed: 1, incomplete: 1 } });
+    nav.navigateForward.mockImplementation(async () => { page.ionViewWillLeave(); return true; });
+    await page.sync();
+    expect(nav.navigateForward).toHaveBeenCalledWith('/legacy-device-migration/devices/' + item.sourceId);
+    expect(page.step).toBe(3);
+    expect(page.preview).toBeUndefined();
+    expect(page.syncResult?.results[0].record).toEqual(record);
+    await page.ionViewWillEnter();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('reopens the picker using current same-source associations and retains the original sync receipt', async () => {
+    const { page, imports, data } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const };
+    const other = { ...saved, sourceCollection: 'diy_devices' as const };
+    const failed = { ...saved, sourceId: 'b'.repeat(24) };
+    const unrelated = { ...saved, sourceId: 'c'.repeat(24) };
+    const results = [{ record: saved, incomplete: true }, { record: other },
+      { record: failed, code: 'LEGACY_SAVE_UNAVAILABLE' }];
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 3 });
+    imports.sync.mockResolvedValue({ results, nextOffset: null,
+      summary: { total: 3, saved: 2, processed: 3, failed: 1, incomplete: 1, complete: false } });
+    imports.records.next([unrelated, other, failed, saved]);
+    await page.sync();
+    page.sheet = '选择设备接入';
+    expect((await firstValueFrom(page.pickerCards)).all).toEqual([saved, other]);
+
+    page.ionViewWillLeave();
+    const linked = { ...saved, logicalDeviceId: 'device-a' };
+    imports.records.next([other, failed, linked, unrelated]);
+    await page.ionViewWillEnter();
+    page.sheet = '待核对资料';
+    const updates = vi.fn();
+    const sub = page.pickerCards.subscribe(updates);
+    expect(updates).toHaveBeenLastCalledWith({ all: [linked, other], review: [linked] });
+    imports.records.next([{ ...linked, previewOnly: true }, other]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [other], review: [] });
+    imports.records.next([]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    expect(page.syncResult?.results).toEqual(results);
+    expect(page.syncResult?.results[0].record?.logicalDeviceId).toBeUndefined();
+    expect(page.syncResult?.summary.failed).toBe(1);
+
+    data.auth.uuid = 'other';
+    imports.records.next([linked]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    data.authDataChanged.next();
+    expect(page.sheet).toBeUndefined();
+    expect(page.syncResult).toBeUndefined();
+    expect(imports.sync).toHaveBeenCalledOnce();
+    sub.unsubscribe();
+    page.ngOnDestroy();
   });
 
   it('reads all pages before automatically saving and does not retain the password', async () => {

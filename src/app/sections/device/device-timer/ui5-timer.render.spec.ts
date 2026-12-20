@@ -17,6 +17,7 @@ function state() {
     error: '', notice: '', statusText: '', timingText: '', pending: undefined as any, journal: { held: false } as any,
     clientTimingText: '', timingJson: '{"version":1,"capacity":64,"records":[]}',
     canInitialize: false, canRetry: false, canReviewPending: false,
+    get canRefresh() { return !this.busy; },
     get canWrite() { return this.ready && !this.busy && !this.pending; },
     get canCreate() { return this.canWrite && this.records.length < this.capacity; },
     get capacityText() { return `已用 ${this.records.length} / ${this.capacity} 条`; },

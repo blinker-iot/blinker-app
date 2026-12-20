@@ -16,9 +16,9 @@
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
-
-        [attr.aria-label]="unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
-        [disabled]="markingAllRead || unreadTotal === 0"
+        [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
+          unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
+        [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
       >
         @if (markingAllRead) {
@@ -54,10 +54,48 @@
 <ion-content fullscreen="true">
   <main class="message-content">
 
-    @if (!detailItem && messageService.notificationPending) {
+    @if (!detailItem && messageService.notificationPermissionRequired) {
+    <div class="status-banner" role="status">
+      <i class="fa-light fa-bell-slash" aria-hidden="true"></i>
+        @if (androidAlerts) {
+          <span>系统通知未开启，仍可查看站内消息。请在系统设置中开启点灯通知，并检查“blinker 消息提醒（默认）”。</span>
+          <button type="button" [disabled]="openingSettings" (click)="openNotificationSettings()">打开通知设置</button>
+          @if (notificationSettingsFailed) {
+            <span class="notification-hint">无法打开设置，请从手机的应用管理进入点灯通知设置。</span>
+          }
+        } @else {
+          <span>系统通知未开启，仍可查看站内消息。如需提醒，请在系统设置中允许点灯发送通知。</span>
+        }
+    </div>
+    } @else if (!detailItem && messageService.notificationPending) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>通知订阅状态待确认，仍可查看站内消息。</span>
+      @if (notificationRecovery?.confirmation; as review) {
+      <div class="notification-review">
+        <strong>{{ review.label }}</strong>
+        @if (review.renewOnly) {
+        <span>通知服务未接受当前订阅的凭据。续订会用新凭据重新连接，保留原来的接收进度。</span>
+        } @else if (review.cleanupOnly) {
+        <span>仅撤销此账号的旧通知订阅，不会删除站内消息。撤销后，请再点“启用通知”。</span>
+        } @else {
+        <span>为此账号启用通知会替换本机已停用的订阅，不会导入历史通知。</span>
+        }
+        <div>
+          <button type="button" class="cancel-review" (click)="cancelNotificationReview()">取消</button>
+          <button type="button" (click)="reviewNotifications(review)">
+            {{ review.renewOnly ? '确认续订' : review.cleanupOnly ? '确认撤销旧订阅' : '确认启用' }}
+          </button>
+        </div>
+      </div>
+      } @else {
+      <button type="button" [disabled]="notificationRecovery?.busy" (click)="reviewNotifications()">
+        {{ notificationRecovery?.busy ? '请稍候…' : '启用通知' }}
+      </button>
+      @if (notificationRecovery?.hint; as hint) {
+      <span class="notification-hint">{{ hint }}</span>
+      }
+      }
     </div>
     }
 
@@ -121,7 +159,13 @@
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
       <strong>{{ pageError }}</strong>
-      <button type="button" (click)="loadFirst()">重试</button>
+      <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
+    </div>
+    } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {
+    <div class="message-state" role="status" data-testid="message-older">
+      <button type="button" (click)="loadMoreMessages()" [disabled]="messageService.loadingMore">
+        {{ messageService.loadingMore ? '正在加载…' : '查看更早的消息' }}
+      </button>
     </div>
     } @else if (messageService.hasLoaded && messages.length === 0) {
     <div class="message-state" role="status" data-testid="message-empty">
@@ -130,23 +174,24 @@
       <span>新消息将显示在这里</span>
     </div>
     } @else if (messages.length > 0) {
-      @if (messageService.errorMessage) {
+      @if (messageService.errorMessage || messageService.unreadUnavailable) {
       <div class="status-banner status-banner--error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
-        <span>{{ messageService.errorMessage }}</span>
-        <button type="button" (click)="loadFirst()">重试</button>
+        <span>{{ messageService.errorMessage || '未读数暂不可用' }}</span>
+        <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
       </div>
       }
 
     <div class="message-summary" aria-live="polite">
       <span>按服务端时间排序</span>
-      <span class="message-summary-counts">
-        @if (sharingUnreadCount > 0) {
-        <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
-        }
-
-        <strong>{{ unreadTotal }} 条未读</strong>
-      </span>
+      @if (!messageService.unreadUnavailable) {
+        <span class="message-summary-counts">
+          @if (sharingUnreadCount > 0) {
+            <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
+          }
+          <strong>{{ unreadTotal }} 条未读</strong>
+        </span>
+      }
     </div>
     <section class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
@@ -204,7 +249,7 @@
       @if (messageService.loadingMore) {
       <ion-spinner name="dots" aria-hidden="true"></ion-spinner>
       <strong>正在加载更多消息</strong>
-      } @else if (!messageService.hasMore) {
+      } @else if (!messageService.hasMore && !messageService.errorMessage) {
       <strong>以上是全部消息</strong>
       }
 

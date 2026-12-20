@@ -30,6 +30,130 @@ public class WiFiProvDiscoveryTest {
         public void ended(String error) { ended.add(error); }
     }
 
+    // Distinct strings stand in for the original, unmodified ScanResult objects.
+    private static WiFiProvDiscovery.ScanFrames<String> scan() {
+        return new WiFiProvDiscovery.ScanFrames<>("BLINKER_");
+    }
+
+    @Test public void completeAdvertisementSurvivesSparseDuplicatesInOneBatch() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertTrue(frames.enqueue("A", "BLINKER_1", true, "complete"));
+        assertTrue(frames.enqueue("A", "BLINKER_1", false, "same name"));
+        assertTrue(frames.enqueue("A", null, false, "empty record"));
+        assertTrue(frames.enqueue("A", null, true, "anonymous services"));
+        WiFiProvDiscovery.Frames<String> result = frames.take("A");
+        assertEquals("complete", result.named);
+        assertSame(result.named, result.services);
+        assertNull(frames.take("A"));
+        assertFalse(frames.enqueue("A", "BLINKER_1", false, "later sparse"));
+        assertNull(frames.take("A"));
+        assertTrue(frames.enqueue("A", "BLINKER_1", true, "new complete"));
+        assertEquals("new complete", frames.take("A").named);
+    }
+
+    @Test public void serviceOnlyPacketNeedsNameProofFromSameAddress() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertFalse(frames.enqueue("A", null, true, "service A"));
+        assertNull(frames.take("A"));
+        assertTrue(frames.enqueue("B", "BLINKER_1", false, "name B"));
+        assertNull(frames.take("B").services);
+        assertTrue(frames.enqueue("A", "BLINKER_1", false, "name A"));
+        WiFiProvDiscovery.Frames<String> result = frames.take("A");
+        assertEquals("name A", result.named);
+        assertEquals("service A", result.services);
+    }
+
+    @Test public void laterServiceResponseUpgradesNameAcrossBatchesOnlyOnce() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertTrue(frames.enqueue("A", "BLINKER_1", false, "name"));
+        assertNull(frames.take("A").services);
+        assertTrue(frames.enqueue("A", "", true, "service"));
+        WiFiProvDiscovery.Frames<String> result = frames.take("A");
+        assertEquals("name", result.named);
+        assertEquals("service", result.services);
+        assertFalse(frames.enqueue("A", null, true, "another unnamed packet"));
+        assertNull(frames.take("A"));
+    }
+
+    @Test public void changedNameAlsoInvalidatesAnAlreadyDeliveredAddress() {
+        List<String> removed = new ArrayList<>();
+        WiFiProvDiscovery.ScanFrames<String> frames = new WiFiProvDiscovery.ScanFrames<>("BLINKER_", removed::add);
+        frames.enqueue("A", "BLINKER_one", true, "complete");
+        assertNotNull(frames.take("A"));
+        frames.enqueue("A", null, false, "empty");
+        frames.enqueue("B", "other", true, "other");
+        assertTrue(removed.isEmpty());
+        frames.enqueue("A", "other", true, "different");
+        assertEquals(List.of("A"), removed);
+        assertNull(frames.take("A"));
+        frames.enqueue("A", "BLINKER_one", false, "named");
+        assertNull(frames.take("A").services);
+        frames.enqueue("A", "BLINKER_two", true, "new");
+        assertEquals(List.of("A", "A"), removed);
+        frames.close();
+        frames.enqueue("A", "BLINKER_three", true, "late");
+        assertEquals(2, removed.size());
+    }
+
+    @Test public void changedNameRejectsPriorServiceEvenWithSamePrefix() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertTrue(frames.enqueue("A", "BLINKER_1", true, "complete"));
+        assertTrue(frames.enqueue("A", "BLINKER_2", false, "new name"));
+        WiFiProvDiscovery.Frames<String> result = frames.take("A");
+        assertEquals("new name", result.named);
+        assertNull(result.services);
+        assertTrue(frames.enqueue("A", "BLINKER_2", true, "complete 2"));
+        assertFalse(frames.enqueue("A", "OTHER", true, "different product"));
+        assertNull(frames.take("A"));
+        assertFalse(frames.enqueue("A", null, true, "other service"));
+        assertTrue(frames.enqueue("A", "BLINKER_2", false, "back again"));
+        assertNull(frames.take("A").services);
+    }
+
+    @Test public void explicitCompletePacketTakesPriorityOverSplitEvidence() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertTrue(frames.enqueue("A", "BLINKER_1", false, "name"));
+        assertTrue(frames.enqueue("A", null, true, "response"));
+        assertTrue(frames.enqueue("A", "BLINKER_1", true, "complete"));
+        WiFiProvDiscovery.Frames<String> result = frames.take("A");
+        assertEquals("complete", result.named);
+        assertSame(result.named, result.services);
+    }
+
+    @Test public void closingDropsQueuedAndUnmatchedPacketsAndRejectsLaterObservations() {
+        WiFiProvDiscovery.ScanFrames<String> first = scan();
+        first.enqueue("A", null, true, "unmatched");
+        first.enqueue("B", "BLINKER_1", true, "queued");
+        first.close();
+        assertNull(first.take("B"));
+        assertFalse(first.enqueue("A", "BLINKER_1", true, "late"));
+        WiFiProvDiscovery.ScanFrames<String> next = scan();
+        assertTrue(next.enqueue("A", "BLINKER_1", false, "fresh name"));
+        assertNull(next.take("A").services);
+    }
+
+    @Test public void unmatchedPacketsDoNotStarveConfirmedDevicesOrExceedBound() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        assertFalse(frames.enqueue(null, "BLINKER_1", true, "no address"));
+        for (int i = 0; i < 80; i++) assertFalse(frames.enqueue("other" + i, null, true, "unnamed"));
+        for (int i = 0; i < 64; i++) assertTrue(frames.enqueue("device" + i, "BLINKER_1", true, "complete"));
+        assertFalse(frames.enqueue("overflow", "BLINKER_2", true, "overflow"));
+        for (int i = 0; i < 64; i++) assertEquals("complete", frames.take("device" + i).named);
+        assertNull(frames.take("overflow"));
+    }
+
+    @Test public void unidentifiedResponseNeedsExactlyOneServiceAndCanDisplaceNoise() {
+        WiFiProvDiscovery.ScanFrames<String> frames = scan();
+        for (int i = 0; i < 64; i++) assertFalse(frames.enqueue("noise" + i, "OTHER", false, "ignored"));
+        assertFalse(WiFiProvDiscovery.usableService(null, null));
+        assertFalse(WiFiProvDiscovery.usableService("", java.util.Arrays.asList("one", "two")));
+        assertFalse(WiFiProvDiscovery.usableService(null, java.util.Collections.singletonList(null)));
+        assertTrue(WiFiProvDiscovery.usableService(null, java.util.Collections.singletonList("one")));
+        assertFalse(frames.enqueue("A", null, true, "observed service"));
+        assertTrue(frames.enqueue("A", "BLINKER_1", false, "name"));
+        assertEquals("observed service", frames.take("A").services);
+    }
+
     @Test public void ownerRequestedStopIsNormalAndCompletesAfterNativeClose() {
         FakeScanner scanner = new FakeScanner(); WiFiProvDiscovery discovery = new WiFiProvDiscovery(scanner);
         Observer observer = new Observer(); List<String> closed = new ArrayList<>();

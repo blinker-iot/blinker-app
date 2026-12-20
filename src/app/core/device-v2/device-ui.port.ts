@@ -1,6 +1,7 @@
 import { Injectable, NgZone } from '@angular/core';
-import { isGatewayRoutedDevice } from './device-routing';
-import { BehaviorSubject, Observable, Subject } from 'rxjs';
+import { directTaskCard, isGatewayRoutedDevice } from './device-routing';
+import { BehaviorSubject, Observable, Subject, Subscription } from 'rxjs';
+import type { BlinkerDevice } from '../model/device.model';
 
 import {
   DeviceV2EndpointAccess,
@@ -267,16 +268,22 @@ export class DeviceUiPort {
 
   // Page scopes own Cloud interest and the demand for an ordinary Direct link.
   async connect(logicalDeviceId: string, signal?: AbortSignal): Promise<void> {
-    const scope = this.createConnection(logicalDeviceId, false, signal);
+    const scope = this.createConnection(logicalDeviceId, 'once', signal);
 
     try { await scope.ready; } finally { scope.close(); }
   }
 
   openConnection(logicalDeviceId: string, signal?: AbortSignal): DeviceUiConnection {
-    return this.createConnection(logicalDeviceId, true, signal);
+    return this.createConnection(logicalDeviceId, 'page', signal);
   }
 
-  private createConnection(logicalDeviceId: string, persistent: boolean, signal?: AbortSignal): DeviceUiConnectionScope {
+  // Share the ordinary BLE lifetime with an open panel. Its Cloud/LAN
+  // readiness cannot satisfy a Timer acquisition, even on the same card.
+  openTaskDirectConnection(logicalDeviceId: string, signal: AbortSignal): DeviceUiConnection {
+    return this.createConnection(logicalDeviceId, 'task-direct', signal);
+  }
+
+  private createConnection(logicalDeviceId: string, mode: 'once' | 'page' | 'task-direct', signal?: AbortSignal): DeviceUiConnectionScope {
     let group = this.connections.get(logicalDeviceId);
     const accountEpoch = this.data.sessionEpoch;
     let releaseOrdinaryDirect = false;
@@ -292,7 +299,19 @@ export class DeviceUiPort {
 
     if (!group) this.connections.set(logicalDeviceId, group = { scopes: new Set(), releaseOrdinaryDirect });
 
-    const scope = new DeviceUiConnectionScope(current => this.connectTarget(logicalDeviceId, current, group, persistent), signal);
+    const card = mode === 'task-direct' && directTaskCard(this.data.getDevice(logicalDeviceId));
+    const scope = new DeviceUiConnectionScope(async current => {
+      if (mode !== 'task-direct') return this.connectTarget(logicalDeviceId, current, group, mode === 'page');
+      const check = () => {
+        current.signal.throwIfAborted();
+        if (!card || this.data.sessionEpoch !== accountEpoch || this.directHandoffs.has(logicalDeviceId)
+          || directTaskCard(this.data.getDevice(logicalDeviceId)) !== card) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+      };
+      check();
+      group.releaseOrdinaryDirect = true;
+      await this.ble.ensureReady(logicalDeviceId);
+      check();
+    }, signal);
 
     group.scopes.add(scope);
 
@@ -915,26 +934,84 @@ export class DeviceUiPort {
     }
   }
 
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    return this.deviceV2.inventoryCloudPause;
+  }
+
   async refreshCardStates(logicalDeviceIds: readonly string[], signal: AbortSignal): Promise<void> {
     const accountEpoch = this.data.sessionEpoch;
+    const inventory = this.data.device;
+    const current = () => !signal.aborted && this.active && this.data.sessionEpoch === accountEpoch
+      && this.data.device === inventory;
+    const eligible = (row: BlinkerDevice) => row?.config?.mode === 'bbp2' && row.cloudEnabled === true
+      && !row.config.disabled && !row.config.isPreview;
+    if (!current()) return;
 
-    const ids = [...new Set(logicalDeviceIds)].filter(id => {
-      const device = this.data.device?.dict?.[id];
+    // Inventory presence changes update the existing row, not the list loader.
+    // Keep watching those rows until the view aborts, even after initial reads.
+    const listeners = new Subscription();
+    const pending = new Map<string, BlinkerDevice>();
+    const reading = new Map<string, { interrupted: boolean }>();
+    const recovery = new Map<string, BlinkerDevice>();
+    signal.addEventListener('abort', () => {
+      listeners.unsubscribe(); pending.clear(); recovery.clear();
+    }, { once: true });
 
-      return device?.config.mode === 'bbp2' && device.cloudEnabled === true
-        && !device.config.disabled && !device.config.isPreview
-        && device.data?.cloudReachable !== false;
-    });
+    // Initial reads and genuine returns share four slots. Never open a direct
+    // link or acquire StateInterest here. waitUntilReady owns in-flight recovery.
+    const readNext = async (): Promise<void> => {
+      // Each freed slot can start the next card without waiting for a slow peer.
+      while (current() && reading.size < 4) {
+        const retry = !pending.size;
+        if (retry && (!recovery.size || this.deviceV2.state.value !== 'ready')) return;
+        const queue = retry ? recovery : pending;
+        const [id, row] = queue.entries().next().value!;
+        queue.delete(id);
+        if (reading.has(id) || this.data.getDevice(id) !== row || !eligible(row)
+          || row.data?.cloudReachable === false || this.inventoryCloudPause) continue;
+        if (retry && (row.data?.cloudReachable !== true || this.manifestCache?.canDisplay(id) === false
+          || isDeviceV2TargetReady(this.deviceV2.snapshot(id)))) continue;
+        const attempt = { interrupted: false };
+        reading.set(id, attempt);
+        try { await this.deviceV2.waitUntilReady(id, signal); }
+        catch {
+          // A failed first login can leave inventory Presence unchanged. Recover
+          // only interrupted reads, once, even if ready preceded this rejection.
+          if (!retry && attempt.interrupted && current() && this.data.getDevice(id) === row
+            && row.data?.cloudReachable === true) recovery.set(id, row);
+        }
+        finally { reading.delete(id); }
+      }
+    };
 
-    // Read the broker's cached manifest/state with the account's existing grants.
-    // Do not use openConnection: list reads must not initiate BLE or Hub demand.
-    for (let offset = 0; offset < ids.length; offset += 4) {
-      if (signal.aborted || !this.active || this.data.sessionEpoch !== accountEpoch) return;
+    listeners.add(this.deviceV2.state.subscribe(state => {
+      if (state === 'retrying' || state === 'stopped') {
+        if (state === 'stopped') recovery.clear();
+        for (const attempt of reading.values()) attempt.interrupted = state === 'retrying';
+      } else if (state === 'ready' && recovery.size) {
+        const slots = Math.min(4 - reading.size, recovery.size);
+        for (let i = 0; i < slots; i++) void readNext();
+      }
+    }));
 
-      await Promise.allSettled(ids.slice(offset, offset + 4).map(id =>
-        this.deviceV2.waitUntilReady(id, signal),
-      ));
+    for (const id of new Set(logicalDeviceIds)) {
+      const row = this.data.getDevice(id);
+      if (!row || !eligible(row)) continue;
+      let reachable = row.data?.cloudReachable;
+      if (reachable !== false) pending.set(id, row);
+      listeners.add(row.subject?.subscribe(() => {
+        if (!current() || this.data.getDevice(id) !== row) return;
+        const before = reachable;
+        reachable = row.data?.cloudReachable;
+        if (before === reachable) return;
+        recovery.delete(id);
+        if (reachable !== true) { pending.delete(id); return; }
+        if (reading.has(id) || pending.has(id) || this.inventoryCloudPause) return;
+        pending.set(id, row);
+        void readNext();
+      }));
     }
+    await Promise.all(Array.from({ length: Math.min(4, pending.size) }, readNext));
   }
 
   async readStoredSnapshot(logicalDeviceId: string): Promise<DeviceUiSnapshot | undefined> {
@@ -1231,9 +1308,11 @@ export class DeviceUiPort {
 
   private cachedSnapshot(
     logicalDeviceId: string,
-    manifest: DeviceV2Manifest | undefined = this.manifestCache?.load?.(logicalDeviceId),
+    supplied?: DeviceV2Manifest,
   ): DeviceUiSnapshot | undefined {
-
+    // The legacy production transform loses the receiver of a nested optional
+    // call in a parameter initializer. Read the cache in the method body.
+    const manifest = supplied ?? this.manifestCache?.load?.(logicalDeviceId);
     return manifest ? {
       fromCache: true,
       manifestRevision: manifest.revision,

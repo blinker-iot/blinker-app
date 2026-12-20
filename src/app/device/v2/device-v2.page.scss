@@ -32,6 +32,31 @@ ion-content {
     max(#{grid.$page-inset}, var(--ion-safe-area-left, 0px));
 }
 
+.v2-content.original-content {
+  display: block;
+  background: #f5f5f5;
+  max-width: none;
+  padding: 0;
+  &::before { display: none; }
+}
+ion-back-button[originalBack] { display: block; --color: var(--legacy-header); }
+.original-state {
+  font-size: 10px;
+  line-height: 12px;
+  button { padding: 0; font: inherit; background: transparent; color: inherit; text-decoration: underline; }
+}
+.original-links { padding: 12px; }
+.original-action {
+  display: grid;
+  place-items: center;
+  padding: 0 12px;
+  color: #333;
+  background: transparent;
+  font-size: 14px;
+  text-decoration: none;
+  min-height: 44px;
+}
+
 // The document owns its spacing and scrolling. The host only reserves chrome.
 .v2-content.custom-panel-view {
   --section-main-max-width: none;

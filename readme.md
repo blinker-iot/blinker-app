@@ -50,6 +50,10 @@ npm run build
 - Android USB 联调：`npm run build:local-device`，叠加 `environment.local-device.ts`，使用 HTTPS `127.0.0.1:17000`；随后执行原 Capacitor copy 和 Android debug 构建。需要匹配的本机 HTTPS proxy、ADB reverse 和仓外 `BLINKER_DEBUG_NETWORK_CONFIG_DIR` CA 配置，不关闭证书校验。默认仍 `deviceV2LanEnabled=false`。
 - 生产：原 production 配置和 release 签名/信任链，不使用本地 authority 或 debug CA。
 
+**常亮测试手机连接公司服时**，用 `pnpm run sync:cloud-phone-qa` 完成网页构建与 Android 同步，然后在 `android` 目录执行 `.\gradlew.bat assembleBeta`。这一入口复用云端 beta 的账号、网关和包名，闲置 60 秒显示黑底移动文字，轻触只唤醒一次。操作时不显示自动测试浮条。安装后在设备页静置并确认屏保出现，轻触后仍停在原页。
+
+同一工作树共用 `www` 和 Android 资源目录。再次执行 `sync:cloud-beta` 会覆盖测试机屏保。切换到普通内测或正式发布前，请按目标版本重新构建并同步。
+
 云端 beta Android 的正常源码入口（先按上方手册构建相邻插件并安装锁定依赖）：
 
 ```powershell
@@ -68,6 +72,12 @@ cd android
 [C4 执行记录](../blinker-library/docs/DEVICE_V2_C4_REPRODUCIBLE_DEPLOYMENT_PLAN.md)。
 
 authority 同时参与本机凭据隔离；换服务地址不是只改一条 URL，不能复制另一 authority 的授权来绕过隔离。不要提交真实账户 token、DeviceKey、WiFi 密码、地图 key 或签名文件。
+
+## 微信原生登录配置
+
+在 Capacitor 同步前按目标包设置微信开放平台**移动应用**的公开 AppID。普通包读取 `BLINKER_WECHAT_APP_ID`，云端内测包只读取 `BLINKER_BETA_WECHAT_APP_ID`。没有指定时仍可构建，微信登录和需要微信绑定的流程将无法完成。内测同步还会核对 AppID 和 Android 插件注册表。
+
+请核对该移动应用登记的包名、签名及服务端登录配置。内测 Android 包名为 `iot.diandeng.tech.beta`。修改后需要重新同步和打包，单独更新网页资源无法改变原生配置。AppSecret 仅由服务端保管。
 
 ## 协议与服务文档
 

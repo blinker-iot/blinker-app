@@ -5,10 +5,12 @@ import { TaskRecord } from '../../../core/device-v2/tasks/contract';
 import { taskProgressText, taskScheduleText } from './device-timer.models';
 import { TaskStatusComponent } from './task-status.component';
 import { TimerService } from './timer.service';
+import { timerBleRouteProvider } from './timer-ble-route';
 
 @Component({
   selector: 'app-device-timer', templateUrl: './device-timer.page.html', styleUrls: ['./device-timer.page.scss'],
-  imports: [IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, TaskStatusComponent], providers: [TimerService],
+  imports: [IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonTitle, IonToolbar, TaskStatusComponent],
+  providers: [TimerService, timerBleRouteProvider],
 })
 export class DeviceTimerPage implements OnDestroy {
   id = '';

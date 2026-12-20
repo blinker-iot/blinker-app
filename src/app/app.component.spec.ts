@@ -115,6 +115,7 @@ describe('AppComponent read-only child route restoration', () => {
     expect(f.isLogin).not.toHaveBeenCalled(); expect(f.navigateRoot).not.toHaveBeenCalled();
     f.authenticate(); finish(); await work;
     expect(f.isLogin).toHaveBeenCalledOnce(); expect(f.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.getAllInfo).toHaveBeenCalledWith('startup');
     expect(f.navigateRoot).not.toHaveBeenCalled(); expect(window.location.pathname).toBe(child);
   });
 

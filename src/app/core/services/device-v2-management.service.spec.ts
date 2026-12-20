@@ -20,6 +20,23 @@ it('adds just the validated import identity to the usual cloud creation request'
     { headers: { 'Idempotency-Key': 'request-1' }, observe: 'response' });
 });
 
+it('restricts instance-aware creation to ordinary WiFiProv requests before HTTP', async () => {
+  const post = vi.fn();
+  const client = new DeviceV2ManagementService({ post } as any);
+  const instance = new Uint8Array(16).fill(1);
+  const id = 'wifiprov-' + 'f'.repeat(32);
+  const source = { sourceCollection: 'diy_devices' as const, sourceId: 'c'.repeat(24) };
+  await expect(client.createDeviceKeyV2('Lamp', id, 'diy', source, instance)).rejects.toThrow();
+  await expect(client.createDeviceKeyV2('Lamp', id, 'other', undefined, instance)).rejects.toThrow();
+  for (const key of ['request-1', id.toUpperCase(), id.slice(0, -1), id + '0']) {
+    await expect(client.createDeviceKeyV2('Lamp', key, 'diy', undefined, instance)).rejects.toThrow();
+  }
+  for (const invalid of [new Uint8Array(16), instance.slice(1), new Uint8Array(17).fill(1)]) {
+    await expect(client.createDeviceKeyV2('Lamp', id, 'diy', undefined, invalid)).rejects.toThrow();
+  }
+  expect(post).not.toHaveBeenCalled();
+});
+
 describe('Device V2 display metadata CAS', () => {
   const value = { logicalDeviceId: 'device_a', revision: 2, name: '客厅灯',
     capabilities: [{ key: 'power', kind: 0, type: 0, displayName: '电源开关' }] };
@@ -46,6 +63,20 @@ describe('Device V2 display metadata CAS', () => {
       const h = harness(result); await expect(h.client.saveDisplayMetadataV2(value)).rejects.toThrow();
       expect(h.http.put).toHaveBeenCalledTimes(1);
     }
+  });
+  it.each(['read', 'write'])('ends a stalled metadata %s and releases its HTTP subscription once', async operation => {
+    vi.useFakeTimers();
+    const stalled = new Subject<never>();
+    const request = vi.fn(() => stalled);
+    try {
+      const client = new DeviceV2ManagementService({ get: request, put: request } as any);
+      const pending = operation === 'read' ? client.getDisplayMetadataV2(value.logicalDeviceId) : client.saveDisplayMetadataV2(value);
+      const result = pending.catch(error => error.name);
+      await vi.advanceTimersByTimeAsync(15_001);
+      expect(stalled.observed).toBe(false);
+      expect(await result).toBe('TimeoutError');
+      expect(request).toHaveBeenCalledOnce();
+    } finally { stalled.complete(); vi.useRealTimers(); }
   });
 });
 

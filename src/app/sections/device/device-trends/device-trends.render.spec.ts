@@ -3,6 +3,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceTrendsPage } from './device-trends.page';
+import { GatewayHttpError } from '../../../core/model/response.model';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -46,6 +47,101 @@ async function editRecordingDraft(f: Awaited<ReturnType<typeof render>>): Promis
 }
 describe('Online trends production template', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
+  it('uses the recorded float32 precision in the range and table, leaving samples untouched', async () => {
+    const f = await render();
+    const value = Math.fround(22.7);
+    const original = f.page.state().rows[0];
+    // The current catalog declares type 2. Only the recorded type governs the reading.
+    const sample = { ...original, type: 3, state: { type: 3, cbor: '-kG1mZo', value } };
+    f.page.state.update(s => ({ ...s, rows: [sample] }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.history-main span')!.textContent).toBe('22.7');
+    expect(f.element.textContent).toContain('22.7 ～ 22.7');
+    expect(f.element.textContent).not.toContain(String(value));
+    expect(f.page.state().rows[0].state.value).toBe(value);
+    expect(f.page.curves[0].max).toBe(value);
+  });
+  it.each(['history', 'policy', 'save'] as const)('removes the selected field and local window after %s access loss', async source => {
+    const f = await render();
+    f.page.changeRange(3600000); await f.fixture.whenStable();
+    f.page.changeKey('reading'); await f.fixture.whenStable();
+    f.page.editEnd('2023-09-17T00:00'); await f.fixture.whenStable();
+    const field = f.element.querySelector<HTMLSelectElement>('.query-form select:not(.window-width)')!;
+    const end = f.element.querySelector<HTMLInputElement>('.window-end')!;
+    expect(field.value).toBe('reading');
+    expect(end.value).toContain('2023-09-17');
+    const denied = new GatewayHttpError({ httpStatus: source === 'history' ? 404 : 403,
+      code: 'ACCESS_CHANGED', message: 'denied' });
+    if (source === 'save') {
+      f.history.save.mockRejectedValueOnce(denied);
+      await f.page.save();
+    } else {
+      if (source === 'history') f.history.read.mockRejectedValueOnce(denied);
+      else f.history.detail.mockRejectedValueOnce(denied);
+      await f.page.refresh();
+    }
+    await f.fixture.whenStable();
+    expect(f.page.state().error).toContain('权限');
+    expect(field.options).toHaveLength(1);
+    expect(field.value).toBe('');
+    expect(end.value).toBe('');
+    expect(f.page.state()).toMatchObject({ rangeMs: 86400000, from: 0, to: 0, nextCursor: null });
+    expect(f.page.canSave).toBe(false);
+    await f.page.refresh();
+    const query = f.history.read.mock.calls.at(-1)![1];
+    expect(query.key).toBeUndefined();
+    expect(query.before).toBeUndefined();
+    expect(query.to - query.from).toBe(86400000);
+    expect(f.history.save).toHaveBeenCalledTimes(source === 'save' ? 1 : 0);
+  });
+
+  it('lets the owner replace four obsolete fields in a disabled policy after reviewing them', async () => {
+    const f = await render({ empty: true });
+    const keys = ['old_a', 'old_b', 'old_c', 'old_d'];
+    const policy = { ...f.detail.policy, keys, revision: 7, enabled: false, manifestFingerprint: 'b'.repeat(64) };
+    f.history.detail.mockResolvedValueOnce({ ...f.detail, policy, runtime: { phase: 'disabled', failures: 0 } });
+    await f.page.refresh(); await f.fixture.whenStable();
+    const field = f.element.querySelector<HTMLInputElement>('fieldset input')!;
+    expect(field.disabled).toBe(false);
+    expect(f.page.state().draftKeys).toEqual([]);
+    expect(f.page.state().detail!.policy!.keys).toEqual(keys);
+    for (const key of keys) expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain(key);
+    expect(f.page.canSave).toBe(false);
+    field.click();
+    f.element.querySelector<HTMLInputElement>('.enabled-control input')!.click();
+    await f.fixture.whenStable();
+    expect(f.history.save).not.toHaveBeenCalled();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...f.detail.policy, revision: 8 } });
+    f.element.querySelector<HTMLButtonElement>('.save-recording-action')!.click(); await f.fixture.whenStable();
+    expect(f.history.save).toHaveBeenCalledTimes(1);
+    expect(f.history.save.mock.calls[0][1]).toEqual({ expectedRevision: 7, enabled: true, manifestFingerprint: hash, keys: ['reading'] });
+    expect(f.element.querySelector('.unavailable-fields')).toBeNull();
+  });
+  it('disables the exact previous policy, then re-enables only available fields at the new revision', async () => {
+    const f = await render({ secondField: true, empty: true });
+    const policy = { ...f.detail.policy, revision: 2, keys: ['removed', 'reading'], manifestFingerprint: 'c'.repeat(64) };
+    f.history.detail.mockResolvedValueOnce({ ...f.detail, policy, runtime: { phase: 'manifest-changed', failures: 0 } });
+    await f.page.refresh(); await f.fixture.whenStable();
+    expect(f.page.state().draftKeys).toEqual(['reading']);
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain('removed');
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).not.toContain('reading');
+    const enable = f.element.querySelector<HTMLInputElement>('.enabled-control input')!;
+    const save = f.element.querySelector<HTMLButtonElement>('.save-recording-action')!;
+    enable.click(); await f.fixture.whenStable();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...policy, enabled: false, revision: 3 } });
+    save.click(); await f.fixture.whenStable();
+    expect(f.history.save.mock.calls[0][1]).toEqual({ expectedRevision: 2, enabled: false,
+      manifestFingerprint: policy.manifestFingerprint, keys: ['removed', 'reading'] });
+    expect(f.page.state().draftKeys).toEqual(['reading']);
+    expect(f.element.querySelector('.unavailable-fields')?.textContent).toContain('removed');
+    enable.click();
+    f.element.querySelectorAll<HTMLInputElement>('fieldset input')[1].click(); await f.fixture.whenStable();
+    f.history.save.mockResolvedValueOnce({ ...f.detail, policy: { ...f.detail.policy, keys: ['reading', 'humidity'], revision: 4 } });
+    save.click(); await f.fixture.whenStable();
+    expect(f.history.save).toHaveBeenCalledTimes(2);
+    expect(f.history.save.mock.calls[1][1]).toEqual({ expectedRevision: 3, enabled: true,
+      manifestFingerprint: hash, keys: ['reading', 'humidity'] });
+  });
   it.each(['window', 'filter', 'refresh'] as const)('DS-5 keeps an unsaved settings draft after an unrelated %s query at the same revision', async query => {
     const f = await render({ secondField: true, empty: true });
     await editRecordingDraft(f);
@@ -207,8 +303,24 @@ describe('Online trends production template', () => {
     const f = await render({ fields: false, phase: 'unavailable', empty: true });
     expect(f.element.querySelector('.policy-note')!.textContent).toContain('已启用');
     expect(f.element.querySelector('.runtime-phase')!.textContent).toContain('暂未记录');
-    expect(f.element.querySelector('.policy-card .empty-state')!.textContent).toContain('只读数值实时能力');
+    expect(f.element.querySelector('.policy-card .empty-state')!.textContent).toContain('暂时没有可定时采样的数值');
+    expect(f.element.querySelector('.sampling-help')!.textContent).toContain('onSample()');
+    expect(f.element.querySelector('.history-link')?.getAttribute('href')).toContain('/device-manager/device_a/storage');
+    expect(f.element.querySelector('.enabled-control')).not.toBeNull();
+    expect(f.element.querySelector('fieldset')).toBeNull();
     expect(f.element.querySelectorAll('.chart-card')).toHaveLength(0); expect(f.element.querySelector('.history-row')).toBeNull();
+  });
+  it('offers history instead of unusable recording controls and distinguishes an absent manifest', async () => {
+    const f = await render({ fields: false, phase: 'disabled', empty: true });
+    f.page.state.update(s => ({ ...s, detail: { ...s.detail!, policy: null } }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.enabled-control, .save-recording-action')).toBeNull();
+    expect(f.element.querySelector('.history-link')).not.toBeNull();
+    f.page.state.update(s => ({ ...s, detail: { ...s.detail!, manifestFingerprint: null } }));
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.policy-card .empty-state')?.textContent).toContain('还没收到设备的功能列表');
+    expect(f.element.querySelector('.sampling-help')).toBeNull();
+    expect(f.history.save).not.toHaveBeenCalled();
   });
   it('uses real local input/buttons without moving the applied UTC range until queried', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 9, 20, 12));

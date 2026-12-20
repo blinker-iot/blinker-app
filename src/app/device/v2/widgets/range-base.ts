@@ -43,7 +43,8 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   get level(): number { return ratio(this.displayedValue, this.min, this.max); }
 
   get reading(): { text: string; unit: string } {
-    return present(this.displayedValue, { decimals: decimalsOf(this.step), ...this.options }, this.card.field);
+    const decimals = Math.max(decimalsOf(this.min), decimalsOf(this.step));
+    return present(this.displayedValue, { decimals, ...this.options }, this.card.field);
   }
 
   ngOnChanges(): void {
@@ -59,13 +60,14 @@ export abstract class RangeWidgetBase extends WidgetBase implements OnChanges, O
   }
 
   preview(raw: number): void {
-    if (Number.isFinite(raw)) this.setLocal(quantize(raw, this.min, this.max, this.step));
+    this.setLocal(quantize(raw, this.min, this.max, this.step) ?? null);
   }
 
   commit(raw: number): void {
     if (this.card.disabled || !Number.isFinite(raw)) return;
 
     const value = quantize(raw, this.min, this.max, this.step);
+    if (value === undefined) return;
 
     this.setLocal(value);
 

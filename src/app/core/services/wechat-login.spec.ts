@@ -105,6 +105,31 @@ describe('WeChat native login', () => {
     expect(SecureStorage.set).not.toHaveBeenCalled();
   }
 
+  it.each([true, false])('uses the binding screen guard after leaving email verification (binding active: %s)', async (stillBinding) => {
+    await attemptUnboundLogin();
+    let onEmail = true;
+    const email = service.loginWithEmailCode('person@example.com', '654321', {
+      isCurrent: () => onEmail, onPersistenceError: vi.fn(),
+    });
+    http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 200, data: pendingEmail });
+    await expect(email).resolves.toBe(false);
+    onEmail = false;
+    let onBinding = true;
+    const binding = service.bindWechatForLogin({
+      isCurrent: () => onBinding, onPersistenceError: vi.fn(),
+    });
+    const bind = http.expectOne(API.AUTH.WECHAT_MOBILE_BIND);
+    onBinding = stillBinding;
+    bind.flush({ status: 200, data: tokens });
+    await expect(binding).resolves.toBe(stillBinding ? 'success' : 'failed');
+    if (stillBinding) {
+      expect(data.auth?.accessToken).toBe(tokens.access_token);
+    } else {
+      expect(data.auth).toBeNull();
+      expect(SecureStorage.set).not.toHaveBeenCalled();
+    }
+  });
+
   it('reuses an unbound WeChat authorization after email verification without saving a partial session', async () => {
     await attemptUnboundLogin();
     await verifyEmail();

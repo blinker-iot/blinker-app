@@ -1,0 +1,46 @@
+@use '../../../theme/settings-surface' as settings;
+:host { display: block; min-width: 0; }
+.examples { @include settings.card; padding: 0; overflow: hidden; }
+button {
+  background: transparent; color: var(--ota-accent); font: inherit;
+  cursor: pointer; touch-action: manipulation; min-height: 44px;
+  &:disabled { opacity: .55; cursor: default; }
+  &:focus-visible { outline: 2px solid currentColor; outline-offset: -3px; }
+}
+.disclosure {
+  display: flex; width: 100%; gap: 14px; align-items: center; padding: 16px;
+  text-align: start;
+  > i:first-child { font-size: 1.25rem; }
+  span { flex: 1; min-width: 0; }
+  strong { color: var(--blinker-text-primary); }
+  small { display: block; color: var(--blinker-text-secondary); margin-top: 4px; font-size: .875rem; }
+}
+.body { padding: 0 16px 16px; font-size: .9375rem; line-height: 1.65; overflow-wrap: anywhere; }
+p, ol { margin: 0 0 12px; }
+ol { padding-inline-start: 1.35rem; }
+li + li { margin-top: 6px; }
+.chips {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+  button {
+    padding-inline: 12px; border-radius: 10px; border: 1px solid transparent;
+    background: var(--blinker-surface-muted); color: inherit; font-size: .875rem;
+    &[aria-pressed="true"] { color: var(--ota-accent); border-color: currentColor; font-weight: 600; }
+  }
+}
+.board, .code-actions { color: var(--blinker-text-secondary); font-size: .875rem; }
+.notice {
+  border-inline-start: 3px solid var(--ion-color-warning, #cc8500);
+  padding: 10px 12px; background: var(--blinker-surface-muted);
+  p { margin: 5px 0 0; font-size: .875rem; }
+}
+.code-actions {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; margin-top: 8px;
+  button { padding: 0 6px; font-weight: 600; }
+  i { margin-inline-end: 6px; }
+}
+.message { font-size: .875rem; &:empty { margin: 0; } }
+pre {
+  max-height: 44vh; max-width: 100%; overflow: auto; margin: 0; padding: 14px;
+  font: .8125rem/1.65 ui-monospace, monospace; background: var(--blinker-surface-muted); border-radius: 10px;
+  &, code { user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
+}

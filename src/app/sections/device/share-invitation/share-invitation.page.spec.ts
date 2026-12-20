@@ -1,15 +1,21 @@
 import { signal } from '@angular/core';
+import { of, throwError } from 'rxjs';
+import { API } from 'src/app/configs/api.config';
+import { DataService } from 'src/app/core/services/data.service';
+import { UserService } from 'src/app/core/services/user.service';
 import { ShareInvitationPage } from './share-invitation.page';
 
 describe('ShareInvitationPage opens only current accepted devices', () => {
   function fixture() {
-    const result = { logicalDeviceId: 'device-one', share: { state: 'active' }, realtimeRefreshPending: true };
+    const result = { logicalDeviceId: 'device-one', share: { state: 'active', shareId: 'grant-a', version: 2 }, realtimeRefreshPending: true };
     const flow = { state: signal<any>({ phase: 'preview' }), refresh: vi.fn(), clear: vi.fn(),
       stage: vi.fn().mockReturnValue(true), code: null,
       accept: vi.fn(async () => { flow.state.set({ phase: 'accepted', result }); }) };
-    const data: any = { sessionEpoch: 1, getDevice: vi.fn().mockReturnValue({ id: 'device-one' }) };
+    const data: any = { sessionEpoch: 1, deviceLoadError: { value: null },
+      share: { received: [{ logicalDeviceId: 'device-one', share: { ...result.share } }] },
+      getDevice: vi.fn().mockReturnValue({ id: 'device-one', config: { isShared: true }, data: { shareId: 'grant-a' } }) };
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
-    const nav = { navigateForward: vi.fn(), navigateBack: vi.fn() };
+    const nav = { navigateForward: vi.fn().mockResolvedValue(true), navigateBack: vi.fn() };
     const route = { snapshot: { paramMap: { get: vi.fn().mockReturnValue(null) } } };
     const router = { url: '/home/device' };
     const page = new ShareInvitationPage(flow as any, users as any, data, nav as any, route as any, router as any);
@@ -27,6 +33,74 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     expect(f.page.openError).toContain('已领取');
     await f.page.openDevice(); expect(f.flow.accept).toHaveBeenCalledOnce();
     expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+  });
+  it('does not enter a cached card when the profile loads but the device directory fails', async () => {
+    const f = fixture();
+    const data = new DataService();
+    vi.spyOn(data, 'auth', 'get').mockReturnValue({ uuid: 'receiver', accessToken: 'test' } as any);
+    const http = { get: (url: string) => {
+      if (url === API.AUTH.ME) return of({ data: { id: 'receiver' } });
+      if (url === API.DEVICE_V2.LIST) return throwError(() => new Error('directory unavailable'));
+      return of({ data: { devices: [] } });
+    } };
+    const users = new UserService(http as any, data, { hideLoading: vi.fn() } as any);
+    data.loadGatewayData({ id: 'receiver' } as any, [], f.data.share.received, false);
+    const page = new ShareInvitationPage(f.flow as any, users, data, f.nav as any, f.route as any, f.router as any);
+    await page.accept();
+    expect(data.getDevice('device-one')?.data.shareId).toBe('grant-a');
+    expect(data.deviceLoadError.value).toBeInstanceOf(Error);
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(page.openError).toContain('未刷新');
+    expect(f.flow.clear).not.toHaveBeenCalled();
+  });
+  it.each(['replaced', 'older', 'revoked', 'owner', 'wrong-card'])('refuses invalid grant context (%s) even for the same device', async mode => {
+    const f = fixture();
+    const grant = f.data.share.received[0].share, card = f.data.getDevice();
+    if (mode === 'replaced') card.data.shareId = grant.shareId = 'grant-b';
+    if (mode === 'older') grant.version--;
+    if (mode === 'revoked') grant.state = 'revoked';
+    if (mode === 'owner') card.config.isShared = false;
+    if (mode === 'wrong-card') card.data.shareId = 'older-card';
+    await f.page.accept();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    expect(f.page.openError).toContain('分享');
+  });
+  it('keeps a committed share when navigation is cancelled, then opens a newer version without accepting twice', async () => {
+    const f = fixture();
+    f.nav.navigateForward.mockResolvedValueOnce(false);
+    await f.page.accept();
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    expect(f.page.openError).toContain('重试');
+    f.data.share.received[0].share.version++;
+    await f.page.openDevice();
+    expect(f.flow.accept).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+  });
+  it('does not replace a successor invitation with an older directory error', async () => {
+    const f = fixture();
+    let reject!: (error: Error) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    f.flow.state.set({ phase: 'accepted', result: f.result });
+    const pending = f.page.openDevice();
+    f.flow.state.set({ phase: 'accepted', result: { ...f.result } });
+    expect(f.page.opening).toBe(false);
+    await f.page.openDevice();
+    reject(new Error('old response'));
+    await pending;
+    expect(f.page.openError).toBe('');
+    expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+  });
+  it('does not enter a different invitation that was accepted while a prior acceptance was pending', async () => {
+    const f = fixture();
+    f.flow.state.set({ phase: 'preview', preview: { invitationId: 'first' } });
+    f.flow.accept.mockImplementationOnce(async () => {
+      f.flow.state.set({ phase: 'accepted', result: f.result, preview: { invitationId: 'second' } });
+    });
+    await f.page.accept();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
   });
   it('does not navigate for a revoked result or a late old-account refresh', async () => {
     const f = fixture(); f.result.share.state = 'revoked';

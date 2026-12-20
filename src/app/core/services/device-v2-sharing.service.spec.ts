@@ -1,4 +1,4 @@
-import { firstValueFrom, of } from 'rxjs';
+import { firstValueFrom, of, throwError } from 'rxjs';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { DeviceV2SharingService } from './device-v2-sharing.service';
 
@@ -149,7 +149,7 @@ describe('DeviceV2SharingService', () => {
       API.DEVICE_V2.ACCEPT_SHARE,
       API.DEVICE_V2.SHARE_INVITATION(deviceId, 'invitation-one'),
       API.DEVICE_V2.SHARE(deviceId, 'share-one'),
-      API.DEVICE_V2.RECEIVED_SHARE(deviceId),
+      API.DEVICE_V2.RECEIVED_SHARE(deviceId, grant.shareId),
     ];
 
     expect(urls.every(isGatewayUrl)).toBe(true);
@@ -185,14 +185,55 @@ describe('DeviceV2SharingService', () => {
       .resolves.toMatchObject({ share: { role: 'viewer', version: 2 } });
     await expect(service.revokeShare(deviceId, grant.shareId))
       .resolves.toMatchObject({ share: { state: 'revoked', version: 3 } });
-    await expect(service.leaveShare(deviceId)).resolves.toMatchObject({ share: { state: 'revoked', version: 4 } });
+    await expect(service.leaveShare(deviceId, grant.shareId)).resolves.toMatchObject({ share: { state: 'revoked', version: 4 } });
 
     expect(patch).toHaveBeenCalledWith(
       API.DEVICE_V2.SHARE(deviceId, grant.shareId),
       { role: 'viewer' },
     );
 
-    expect(remove).toHaveBeenCalledWith(API.DEVICE_V2.RECEIVED_SHARE(deviceId));
+    expect(remove).toHaveBeenCalledWith(API.DEVICE_V2.RECEIVED_SHARE(deviceId, grant.shareId));
+  });
+
+  it('only exits the grant shown to the recipient, encoding both path segments', async () => {
+    const shareId = 'legacy_A+B?#';
+    const remove = vi.fn(() => of({ status: 200, data: {
+      logicalDeviceId: deviceId, share: { ...grant, shareId, state: 'revoked', revokedAt: 1300 },
+      replayed: false, realtimeRefreshPending: false,
+    } }));
+    const service = new DeviceV2SharingService({ delete: remove } as any);
+    await service.leaveShare(deviceId, shareId);
+    expect(remove).toHaveBeenCalledExactlyOnceWith(API.DEVICE_V2.RECEIVED_SHARES + '/device%20one/legacy_A%2BB%3F%23');
+  });
+
+  it.each([404, 405, 409])('never falls back to the device-only DELETE on HTTP %s', async status => {
+    const remove = vi.fn(() => throwError(() => ({ status })));
+    const service = new DeviceV2SharingService({ delete: remove } as any);
+    await expect(service.leaveShare(deviceId, grant.shareId)).rejects.toMatchObject({ status });
+    expect(remove).toHaveBeenCalledExactlyOnceWith(API.DEVICE_V2.RECEIVED_SHARES + '/device%20one/share-one');
+  });
+
+  it('refuses empty and unsafe leave paths before sending a DELETE', async () => {
+    const remove = vi.fn();
+    const service = new DeviceV2SharingService({ delete: remove } as any);
+    for (const invalid of ['', '.', '..', 'a/b', 'a\\b', 'a\nb', ' '.repeat(2)]) {
+      await expect(service.leaveShare(deviceId, invalid)).rejects.toThrow();
+      await expect(service.leaveShare(invalid, grant.shareId)).rejects.toThrow();
+    }
+    await expect(service.leaveShare(deviceId, 'a'.repeat(65))).rejects.toThrow();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['replaced', 'active', 'other-device'])('rejects a %s leave response without retry', async mode => {
+    const remove = vi.fn(() => of({ status: 200, data: {
+      logicalDeviceId: mode === 'other-device' ? 'other' : deviceId,
+      share: { ...grant, shareId: mode === 'replaced' ? 'other' : grant.shareId,
+        state: mode === 'active' ? 'active' : 'revoked' },
+      replayed: false, realtimeRefreshPending: false,
+    } }));
+    const service = new DeviceV2SharingService({ delete: remove } as any);
+    await expect(service.leaveShare(deviceId, grant.shareId)).rejects.toThrow();
+    expect(remove).toHaveBeenCalledTimes(1);
   });
 
   it('rejects malformed invitation codes before an HTTP request', async () => {

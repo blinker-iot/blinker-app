@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, Injector, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -19,8 +19,12 @@ import {
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
+import { Capacitor } from '@capacitor/core';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
+import { NtfyService, type NotificationRecovery } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { MessageItem } from './message.model';
 import { MessageService } from './message.service';
@@ -49,38 +53,113 @@ import { MessageService } from './message.service';
     RouterModule,
   ],
 })
-export class MessagePage implements OnInit, OnDestroy {
-  private currentDetail: MessageItem | null = null;
+export class MessagePage implements OnInit, DoCheck, OnDestroy {
+  private readonly currentDetail = signal<MessageItem | null>(null);
   private detailEpoch = -1;
+  private foreground = true;
+  private visibilitySubscription?: Subscription;
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private expiryChecked = false;
+  private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
   private visible = true;
   private refreshOnEnter = false;
   private restoreFailed = false;
-  openingInvitation = false;
+  private readonly inviteRequest = signal<{ request: number; epoch: number } | null>(null);
+  get openingInvitation(): boolean {
+    if (this.expiryCheck()?.item === this.detailItem) return true;
+    const active = this.inviteRequest();
+    return !!active && this.currentRequest(active.request, active.epoch);
+  }
+  readonly androidAlerts = Capacitor.getPlatform() === 'android';
+  openingSettings = false;
+  notificationSettingsFailed = false;
+
+  async openNotificationSettings(): Promise<void> {
+    if (!this.androidAlerts || this.openingSettings || !this.visible || this.destroyed
+        || this.detailItem || !this.messageService.notificationPermissionRequired) return;
+    this.openingSettings = true;
+    this.notificationSettingsFailed = false;
+    try {
+      const {status} = await NativeSettings.openAndroid({ option: AndroidSettings.AppNotification });
+      this.notificationSettingsFailed = !status;
+    } catch {
+      this.notificationSettingsFailed = true;
+    } finally {
+      this.openingSettings = false;
+    }
+  }
   get detailItem(): MessageItem | null {
-    return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail : null;
+    return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail() : null;
   }
   set detailItem(item: MessageItem | null) {
-    this.currentDetail = item;
+    if (item) this.cancelNotificationReview();
+    this.cancelExpiry();
+    this.expiryChecked = false;
+    this.currentDetail.set(item);
     this.detailEpoch = this.messageService.sessionEpoch;
+    this.scheduleExpiry();
   }
   detailLoading = false;
-  detailError = '';
+  private readonly detailIssue = signal('');
+  get detailError(): string { return this.detailIssue(); }
+  set detailError(value: string) { this.detailIssue.set(value); }
   actionError = '';
   markingAllRead = false;
   deletingMessageId: string | null = null;
 
   private detailRequestId = 0;
+  private deferredRead?: { request: number; epoch: number; item: MessageItem };
+  // A dispatched write may have succeeded even when its response was lost.
+  private readonly readAttempts = new Map<string, number>();
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
+  private linkOnEnter?: number;
   private routeSubscription: Subscription | null = null;
+  private notificationReview?: {
+    epoch: number;
+    controller: AbortController;
+    busy: boolean;
+    confirmation?: NotificationRecovery;
+    hint?: string;
+  };
 
   constructor(
     public readonly messageService: MessageService,
     private readonly route: ActivatedRoute,
     private readonly router: Router,
     private readonly invitationFlow: DeviceV2ShareInvitationService,
+    private readonly injector?: Injector,
   ) {}
+
+  get notificationRecovery() {
+    return this.notificationReview?.epoch === this.messageService.sessionEpoch ? this.notificationReview : undefined;
+  }
+
+  cancelNotificationReview(): void {
+    this.notificationReview?.controller.abort();
+    this.notificationReview = undefined;
+  }
+
+  async reviewNotifications(confirmation?: NotificationRecovery): Promise<void> {
+    if (!this.visible || this.destroyed || this.detailItem || !this.messageService.notificationPending
+      || this.notificationRecovery?.busy || confirmation !== this.notificationRecovery?.confirmation) return;
+    this.cancelNotificationReview();
+    const state: NonNullable<MessagePage['notificationReview']> = {
+      epoch: this.messageService.sessionEpoch, controller: new AbortController(), busy: true,
+    };
+    this.notificationReview = state;
+    try {
+      const result = confirmation ? await confirmation.confirm(state.controller.signal)
+        : await this.injector?.get(NtfyService).prepareNotificationRecovery();
+      if (typeof result === 'string') state.hint = result;
+      else state.confirmation = result;
+    } catch {
+      state.hint = '暂时无法确认通知状态，请稍后再试。';
+    } finally {
+      state.busy = false;
+    }
+  }
 
   get messages(): readonly MessageItem[] {
     return this.messageService.items;
@@ -102,18 +181,86 @@ export class MessagePage implements OnInit, OnDestroy {
     return this.messageService.errorMessage || this.actionError;
   }
 
+  get retryBusy(): boolean {
+    return this.messageService.loading || this.messageService.loadingMore
+      || (this.detailLoading && this.detailEpoch === this.messageService.sessionEpoch);
+  }
+
   private get currentLink(): string | null {
     const epoch = this.routeEpoch ?? this.messageService.restoredSessionEpoch;
     return !this.destroyed && this.visible && epoch === this.messageService.sessionEpoch ? this.routeMessageId : null;
   }
 
+  private cancelExpiry(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    this.expiryCheck.set(null);
+  }
+
+  private scheduleExpiry(): void {
+    const item = this.detailItem;
+    const expires = item?.expiresAt;
+    if (!item || typeof expires !== 'number' || !Number.isSafeInteger(expires) || expires <= 0 ||
+        this.expiryChecked || this.expiryTimer !== undefined || this.expiryCheck() ||
+        this.destroyed || !this.foreground || !this.visible || this.detailLoading || this.openingInvitation ||
+        (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    const request = this.detailRequestId, epoch = this.detailEpoch;
+    const due = expires + 1000;
+    const schedule = () => {
+      this.expiryTimer = setTimeout(() => {
+        this.expiryTimer = undefined;
+        if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
+        // Re-arm after a long wait or a clock adjustment. An active user GET
+        // owns the detail until its finally block schedules the next check.
+        if (Date.now() < due) return this.scheduleExpiry();
+        if (!this.detailLoading && !this.openingInvitation) void this.checkExpiry(item, request, epoch);
+      }, Math.min(0x7fffffff, Math.max(0, due - Date.now())));
+    };
+    // A future message deadline must not hold Angular stability open.
+    const zone = this.injector?.get(NgZone);
+    if (zone) zone.runOutsideAngular(schedule);
+    else schedule();
+  }
+
+  private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
+    const check = { item };
+    this.expiryCheck.set(check);
+    // The phone clock is only a hint. Offline or still visible means keep the
+    // detail without polling or issuing another read receipt.
+    const missing = await this.messageService.recheckExpiration(item);
+    if (this.expiryCheck() !== check) return;
+    this.expiryCheck.set(null);
+    if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
+    this.expiryChecked = true;
+    if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    this.closeDetail();
+    this.actionError = '该消息已不可用，列表已更新';
+  }
+
+  ngDoCheck(): void {
+    if (this.currentDetail() && this.detailEpoch !== this.messageService.sessionEpoch) this.detailItem = null;
+  }
+
   ngOnInit(): void {
+    this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
+      this.foreground = active;
+      if (active) {
+        this.scheduleExpiry();
+        const pending = this.deferredRead;
+        if (pending) void this.coordinateDetailRead(pending.item, pending.request, pending.epoch);
+      }
+      else {
+        this.cancelExpiry();
+        this.inviteRequest.set(null);
+      }
+    });
     this.refreshOnEnter = this.messageService.hasLoaded;
     const initialization = this.initialize();
     this.routeSubscription = this.route.queryParamMap.subscribe(params => {
       const messageId = normalizeMessageId(params.get('messageId'));
       if (messageId === this.routeMessageId) return;
 
+      this.cancelExpiry();
       const previousMessageId = this.routeMessageId;
       this.routeEpoch = this.messageService.restoringSession ? null : this.messageService.sessionEpoch;
       this.routeMessageId = messageId;
@@ -123,20 +270,26 @@ export class MessagePage implements OnInit, OnDestroy {
       }
       const request = ++this.detailRequestId;
       void initialization.then(() => {
-        if (!this.restoreFailed && this.detailRequestId === request && this.currentLink === messageId) {
-          return this.openMessageById(messageId);
-        }
+        if (this.destroyed || this.restoreFailed || this.detailRequestId !== request) return;
+        // Ionic updates a retained view's route before its enter transition.
+        // Keep only that navigation, without opening or reading a hidden message.
+        if (!this.visible) this.linkOnEnter = request;
+        else if (this.currentLink === messageId) return this.openMessageById(messageId);
       });
     });
   }
 
   ionViewWillEnter(): void {
     this.visible = true;
+    const link = this.linkOnEnter === this.detailRequestId ? this.currentLink : null;
+    this.linkOnEnter = undefined;
+    if (link) void this.openMessageById(link);
+    else this.scheduleExpiry();
     const refresh = this.refreshOnEnter;
     this.refreshOnEnter = true;
     // Push is optional. Reconcile an existing list on return, without
     // competing with initial load, pagination or notification detail reads.
-    if (refresh && !this.destroyed && !this.routeMessageId && !this.detailItem
+    if (refresh && !this.destroyed && !this.currentLink && !this.detailItem
       && !this.messageService.loading && !this.messageService.loadingMore
       && !this.markingAllRead && !this.deletingMessageId) {
       void this.messageService.refresh().catch(() => undefined);
@@ -145,6 +298,10 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.deferredRead = undefined;
+    this.cancelExpiry();
+    this.notificationSettingsFailed = false;
+    this.cancelNotificationReview();
     // Ionic may retain this component. A pending GET must never turn into an
     // automatic read receipt after its destination has been left.
     if (this.detailLoading || !this.detailItem) {
@@ -157,6 +314,8 @@ export class MessagePage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.visibilitySubscription?.unsubscribe();
+    this.cancelNotificationReview();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
   }
@@ -175,6 +334,9 @@ export class MessagePage implements OnInit, OnDestroy {
   }
 
   async loadFirst(): Promise<void> {
+    // A failed unread counter can keep the Retry button visible while a
+    // page or linked detail is already retrying. Pull-to-refresh is separate.
+    if (this.retryBusy) return;
     this.actionError = '';
     try {
       if (this.restoreFailed) {
@@ -187,10 +349,16 @@ export class MessagePage implements OnInit, OnDestroy {
         }
         if (this.messageService.hasLoaded) return;
       }
-      // A linked item can live outside the loaded page. Retry that detail,
-      // not just the first page, and only after a user-initiated retry.
-      if (this.currentLink && this.detailError && !this.detailItem && !this.detailLoading) {
-        await this.openMessageById(this.currentLink);
+      const retry = this.messageService.retryTarget;
+      if (retry && 'cursor' in retry && retry.cursor === this.messageService.nextCursor) {
+        await this.loadMoreMessages();
+        return;
+      }
+      // A linked item can live outside the loaded page. Only retry it when
+      // the visible failure still belongs to this link and this session.
+      if (retry && 'detailId' in retry && retry.detailId === this.currentLink
+          && this.detailError && !this.detailItem && !this.detailLoading) {
+        await this.openMessageById(retry.detailId);
         return;
       }
       await this.messageService.loadFirst();
@@ -214,22 +382,19 @@ export class MessagePage implements OnInit, OnDestroy {
     }
   }
 
-  async loadMoreMessages(event: InfiniteScrollCustomEvent): Promise<void> {
-    if (!this.messageService.hasMore || this.messageService.loadingMore) {
-      event.target.disabled = !this.messageService.hasMore;
-      await event.target.complete();
-      return;
-    }
-
+  async loadMoreMessages(event?: InfiniteScrollCustomEvent): Promise<void> {
     try {
+      if (!this.messageService.hasMore || this.messageService.loadingMore) return;
       await this.messageService.loadMore();
     } catch {
       if (!this.messageService.errorMessage) {
         this.actionError = '加载更多消息失败，请稍后重试';
       }
     } finally {
-      event.target.disabled = !this.messageService.hasMore;
-      await event.target.complete();
+      if (event) {
+        event.target.disabled = !this.messageService.hasMore;
+        await event.target.complete();
+      }
     }
   }
 
@@ -255,8 +420,12 @@ export class MessagePage implements OnInit, OnDestroy {
     if (this.destroyed || !this.visible) return;
     const epoch = this.messageService.sessionEpoch;
     const requestId = ++this.detailRequestId;
-    this.detailItem = initialItem;
+    this.deferredRead = undefined;
+    for (const [id, owner] of this.readAttempts) {
+      if (owner !== epoch) this.readAttempts.delete(id);
+    }
     this.detailLoading = true;
+    this.detailItem = initialItem;
     this.detailError = '';
     this.actionError = '';
 
@@ -270,21 +439,12 @@ export class MessagePage implements OnInit, OnDestroy {
       }
 
       this.detailItem = detail;
-      if (!detail.unread) return;
-
-      const readResult = await this.messageService.markRead(detail.id);
-      if (!this.currentRequest(requestId, epoch)) return;
-      if (!readResult) {
-        this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+      if (!detail.unread) {
+        this.readAttempts.delete(detail.id);
         return;
       }
 
-      this.detailItem = {
-        ...detail,
-        readAt: readResult.readAt,
-        unread: false,
-      };
+      await this.coordinateDetailRead(detail, requestId, epoch);
     } catch {
       if (this.currentRequest(requestId, epoch)) {
         this.detailError =
@@ -294,6 +454,45 @@ export class MessagePage implements OnInit, OnDestroy {
     } finally {
       if (this.currentRequest(requestId, epoch)) {
         this.detailLoading = false;
+        this.scheduleExpiry();
+      }
+    }
+  }
+
+  private async coordinateDetailRead(item: MessageItem, request: number, epoch: number): Promise<void> {
+    if (!this.currentRequest(request, epoch) || this.detailItem !== item || !item.unread) {
+      if (this.deferredRead?.request === request) this.deferredRead = undefined;
+      return;
+    }
+    if (this.readAttempts.get(item.id) === epoch) {
+      this.detailError = '已读状态待确认，请刷新详情。';
+      return;
+    }
+    if (!this.foreground) {
+      this.deferredRead = { item, request, epoch };
+      return;
+    }
+    this.deferredRead = undefined;
+    this.readAttempts.set(item.id, epoch);
+    this.detailLoading = true;
+    try {
+      const result = await this.messageService.markRead(item.id);
+      if (this.readAttempts.get(item.id) === epoch) this.readAttempts.delete(item.id);
+      if (!this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      if (!result) {
+        this.closeDetail();
+        this.actionError = '该消息已不可用，列表已更新';
+        return;
+      }
+      this.detailItem = { ...item, readAt: result.readAt, unread: false };
+    } catch {
+      if (this.currentRequest(request, epoch) && this.detailItem === item) {
+        this.detailError = this.messageService.errorMessage || '已读状态待确认，请刷新详情。';
+      }
+    } finally {
+      if (this.currentRequest(request, epoch)) {
+        this.detailLoading = false;
+        this.scheduleExpiry();
       }
     }
   }
@@ -304,22 +503,38 @@ export class MessagePage implements OnInit, OnDestroy {
 
   async openInvitation(): Promise<void> {
     const item = this.detailItem;
-    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || this.destroyed) return;
+    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || !this.foreground || this.destroyed) return;
     const request = this.detailRequestId, epoch = this.messageService.sessionEpoch;
-    this.openingInvitation = true;
+    const active = { request, epoch };
+    const started = Date.now();
+    this.inviteRequest.set(active);
     try {
       // Re-read authenticated detail: the invite may have been revoked since it
       // appeared. The shared confirmation flow performs its own preview next.
       const current = await this.messageService.getMessage(item.id);
-      if (!this.currentRequest(request, epoch)) return;
-      if (!current?.action || !this.invitationFlow.stageDirected(current.action.invitationId)) {
+      if (this.inviteRequest() !== active || !this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      const received = Date.now();
+      if ([item.expiresAt, current?.expiresAt].some(time => typeof time === 'number' && started < time && time <= received)) {
+        this.detailError = '核对期间已到邀请有效期，请重试以确认最新状态';
+        return;
+      }
+      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
+          !this.invitationFlow.stageDirected(item.action.invitationId)) {
         this.detailError = '该邀请已不可操作，请到“分享给我的”查看当前状态';
         return;
       }
-      await this.router.navigateByUrl('/share-invitation');
+      const opened = await this.router.navigateByUrl('/share-invitation');
+      if (!opened && this.currentRequest(request, epoch)) {
+        this.detailError = '未能打开设备分享邀请，请重试';
+      }
     } catch {
-      if (this.currentRequest(request, epoch)) this.detailError = '邀请加载失败，请重试';
-    } finally { this.openingInvitation = false; }
+      if (this.inviteRequest() === active && this.currentRequest(request, epoch)) this.detailError = '邀请加载失败，请重试';
+    } finally {
+      if (this.inviteRequest() === active) {
+        this.inviteRequest.set(null);
+        this.scheduleExpiry();
+      }
+    }
   }
 
   private currentRequest(request: number, epoch: number): boolean {
@@ -341,6 +556,7 @@ export class MessagePage implements OnInit, OnDestroy {
   }
 
   private resetDetail(): void {
+    this.deferredRead = undefined;
     this.detailRequestId += 1;
     this.detailItem = null;
     this.detailLoading = false;
@@ -348,7 +564,7 @@ export class MessagePage implements OnInit, OnDestroy {
   }
 
   async markAllRead(): Promise<void> {
-    if (this.destroyed || !this.visible || this.markingAllRead || this.unreadTotal === 0) return;
+    if (this.destroyed || !this.visible || this.markingAllRead || this.messageService.unreadUnavailable || this.unreadTotal === 0) return;
 
     const epoch = this.messageService.sessionEpoch;
     this.markingAllRead = true;

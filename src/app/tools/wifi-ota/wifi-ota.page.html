@@ -9,6 +9,74 @@
 
 <ion-content class="tool-page-content" [fullscreen]="true">
   <main class="tool-page-shell">
+    @if (signed.android) {
+      <div class="mode-selector wifi-protocol" role="group" aria-label="升级方式">
+        <button type="button" [disabled]="isBusy || isScanning" [class.active]="signedMode"
+          [attr.aria-pressed]="signedMode" (click)="selectMode(true)">
+          <i aria-hidden="true" class="fa-light fa-shield-check"></i><span>点灯签名</span>
+        </button>
+        <button type="button" [disabled]="isBusy || isScanning" [class.active]="!signedMode"
+          [attr.aria-pressed]="!signedMode" (click)="selectMode(false)">
+          <i aria-hidden="true" class="fa-light fa-globe"></i><span>HTTP 上传</span>
+        </button>
+      </div>
+    }
+    @if (signedMode) {
+      @if (!signed.supported) {
+        <section class="ota-card">请安装包含签名升级功能的新版 Android 应用。仅更新网页模块无法启用此功能。</section>
+      } @else if (signed.receipt; as receipt) {
+        <section class="ota-card signed-fields">
+          <div class="section-heading">
+            <div><span>等待核对</span><h2>{{ receipt.state === 'STAGED' ? '设备报告已暂存' : '上次发送结果未知' }}</h2></div>
+          </div>
+          <p>先检查设备的运行版本和启动分区。暂存后需要按设备说明重启，确认新版本已正常运行。核对前请勿重复发送。</p>
+          <dl>
+            <dt>Wi-Fi MAC</dt><dd>{{ receipt.mac }}</dd>
+            <dt>固件标识</dt><dd>{{ receipt.marker }}</dd>
+            <dt>版本序号</dt><dd>{{ receipt.sequence }}</dd>
+            <dt>SHA-256</dt><dd>{{ receipt.sha256 }}</dd>
+          </dl>
+          <button type="button" class="secondary-button" [disabled]="isBusy || !signed.checked" (click)="signed.acknowledge()">已核对设备，清除手机记录</button>
+        </section>
+      } @else {
+        <section class="ota-card signed-fields">
+          <div class="section-heading">
+            <div><span>步骤 1</span><h2>核对设备</h2></div>
+            <span class="meta-chip">TCP 3233</span>
+          </div>
+          <p>仅适用于带点灯签名更新功能的固件。请连接同一可信 Wi-Fi，在设备上开启升级窗口。</p>
+          <label class="field-group">
+            <span>设备 IP 地址</span>
+            <span class="input-shell"><input autocomplete="off" inputmode="url" placeholder="192.168.1.100" [(ngModel)]="signed.host" [disabled]="isBusy" maxlength="24" /></span>
+          </label>
+          <label class="field-group">
+            <span>设备 Wi-Fi MAC</span>
+            <span class="input-shell"><input autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="A0:12:34:56:78:90" [(ngModel)]="signed.mac" [disabled]="isBusy" maxlength="24" /></span>
+          </label>
+          <label class="field-group">
+            <span>签名公钥指纹</span>
+            <textarea rows="3" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="128" [disabled]="isBusy"
+              placeholder="粘贴 64 位 SHA-256 指纹" [(ngModel)]="signed.pin"></textarea>
+            <small>从可信发布方单独获取指纹。不要从待升级的文件夹中取指纹，也不要输入私钥。</small>
+          </label>
+        </section>
+        <section class="ota-card signed-fields">
+          <div class="section-heading"><div><span>步骤 2</span><h2>选择签名固件</h2></div></div>
+          <p>长按多选同一批次的 image.bin、manifest.bin 和 signer.spki.der。手机验签后会再请你确认，确认前不会发送。</p>
+          @if (!isBusy && signed.guidance) { <p aria-live="polite">{{ signed.guidance }}</p> }
+          <button type="button" class="primary-button" [disabled]="!signed.ready" (click)="signed.send()">
+            <i aria-hidden="true" class="fa-light fa-folder-open"></i>{{ signed.busy ? '处理中…' : '选择三个文件并验签' }}
+          </button>
+        </section>
+      }
+      @if (signed.message || signed.busy) {
+        <section class="ota-status" role="status" aria-live="polite">{{ signed.busy ? '正在处理，请保持应用打开。' : signed.message }}</section>
+      }
+      @if (signed.supported && !signed.checked && !signed.busy) {
+        <button type="button" class="secondary-button" (click)="signed.refresh()">重新读取手机记录</button>
+      }
+    } @else {
+    <app-ota-examples transport="wifi" [busy]="isBusy" />
     <section class="ota-card">
       <div class="section-heading">
         <div><span>步骤 1</span><h2>选择固件</h2></div>
@@ -130,5 +198,6 @@
       <i aria-hidden="true" class="fa-light fa-triangle-exclamation"></i>
       <span>手机与设备必须连接同一局域网；升级期间请勿切断设备电源。</span>
     </div>
+    }
   </main>
 </ion-content>

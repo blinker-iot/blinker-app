@@ -64,6 +64,22 @@ describe('bounded, payload-free client timings', () => {
       code: 'DEVICE_V2_WIRE_REJECTION', wireError: 3, carrier: 'cloud', synchronized: false,
     });
   });
+  it('only copies bounded channel counts and known stages of unknown commands', () => {
+    const buffer = new ClientTimingBuffer(() => 0, () => undefined);
+    const code = 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN';
+    for (const stage of ['constructor', '__proto__', 'native-private-message', null]) {
+      buffer.begin('control', 'command').finish('failure', {}, 'none', { code, commandStage: stage, publishAttempts: 1 } as any);
+      expect(buffer.read().records.at(-1)?.diagnostic).toEqual({ code });
+    }
+    for (const count of [0, -1, 1.2, 5, Infinity, NaN]) {
+      buffer.begin('control', 'command').finish('failure', {}, 'none',
+        { code, commandStage: 'reply-timeout', publishAttempts: count });
+      expect(buffer.read().records.at(-1)?.diagnostic).toEqual({ code, commandStage: 'reply-timeout' });
+    }
+    buffer.begin('control', 'command').finish('failure', {}, 'none',
+      { code: 'OTHER', commandStage: 'publish-rejected', publishAttempts: 1 });
+    expect(buffer.read().records.at(-1)?.diagnostic).toEqual({ code: 'OTHER' });
+  });
   it('does not attach failure diagnostics to successful or cancelled operations', () => {
     const buffer = new ClientTimingBuffer(() => 0, () => undefined);
     for (const outcome of ['success', 'cancelled'] as const) {

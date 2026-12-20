@@ -2,9 +2,9 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable, OnDestroy, signal } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
-import { oppoLabEnabled } from '../../configs/oppo-lab';
+import { registrationDirectoryEnabled } from '../../configs/android-lab';
 import { deviceV2AccountCacheScope } from '../device-v2/account-scope';
-import { bleControllerCredentialChanges } from '../device-v2/ble-direct/credential-store';
+import { bleDirectoryCredentialChanges, directoryPresenceWritePending } from '../device-v2/ble-direct/credential-store';
 import { isGatewayRoutedDevice } from '../device-v2/device-routing';
 import { HttpRegistrationBindingApi } from '../device-v2/registration-binding-api';
 import { RegistrationDeviceGroups, RegistrationDeviceScope } from '../device-v2/registration-device-groups';
@@ -18,6 +18,15 @@ export interface RegistrationAlternate {
   readonly cloud: string;
   readonly ble: string;
   readonly tenantId: string;
+}
+
+interface DirectoryView {
+  scope: RegistrationDeviceScope;
+  inventory: DataService['device'];
+  signal: AbortSignal;
+  visible?: string[];
+  awaitingRenewal: boolean;
+  awaitingPresence: boolean;
 }
 
 function ownedCard(id: string, d?: BlinkerDevice): boolean {
@@ -37,23 +46,48 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     inventory: DataService['device']; routes: ReadonlyMap<string, RegistrationAlternate>;
   } | undefined>(undefined);
   private pending?: AbortController;
+  private view?: DirectoryView;
   private destroyed = false;
 
   constructor(http: HttpClient, private readonly data: DataService, private readonly visibility: AppVisibilityService) {
     this.api = new HttpRegistrationBindingApi(http);
     this.subscriptions.add(visibility.active.subscribe(active => { if (!active) this.clear(); }));
-    this.subscriptions.add(data.authDataChanged.subscribe(() => this.clear()));
+    this.subscriptions.add(data.authDataChanged.subscribe(() => {
+      // Retire both proofs immediately. Keep only the current foreground read request.
+      const view = this.view;
+      this.clear();
+      if (view && this.sameView(view)) this.view = { ...view, awaitingRenewal: !data.isAuthCommitted };
+    }));
+    this.subscriptions.add(data.authTokensRenewed.subscribe(() => {
+      const view = this.view;
+      if (view?.awaitingRenewal && !view.awaitingPresence && this.sameView(view)) void this.refresh(view.signal, view.visible);
+    }));
     // A fresh inventory can reuse the same IDs, role and tenant after re-binding.
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => this.clear()));
     this.subscriptions.add(data.deviceLoadError.subscribe(error => { if (error) this.clear(); }));
-    this.subscriptions.add(bleControllerCredentialChanges.subscribe(change => {
+    this.subscriptions.add(bleDirectoryCredentialChanges.subscribe(change => {
       const scope = this.scope();
-      if (scope?.authority === change.authority && scope.accountId === change.accountId) this.clear();
+      if (!scope || scope.authority !== change.authority || scope.accountId !== change.accountId) return;
+      const view = this.view;
+      this.clear();
+      // Nearby keys rotate in the background without an inventory reload. Retire
+      // both proofs, but preserve the visible list through this particular write.
+      // Deletion, root invalidation and other credential changes stay retired.
+      if (!change.presence || !view || !this.sameView(view)) return;
+      // Neither a successful token renewal nor a later room snapshot commits
+      // the nearby key. A failed key write leaves this view ungrouped.
+      const request = this.view = { ...view, awaitingRenewal: !data.isAuthCommitted,
+        awaitingPresence: change.presence === 'changing' };
+      if (request.awaitingPresence || request.awaitingRenewal) return;
+      // One shared root can notify several cards in the same turn.
+      queueMicrotask(() => {
+        if (this.view === request && this.sameView(request)) void this.refresh(request.signal, request.visible);
+      });
     }));
   }
 
   private scope(): RegistrationDeviceScope | undefined {
-    if (this.destroyed || !this.visibility.active.value || !oppoLabEnabled('labOppoRegistrationDirectory')
+    if (this.destroyed || !this.visibility.active.value || !registrationDirectoryEnabled()
       || !this.data.auth?.accessToken || this.data.deviceLoadError.value) return;
     const binding = getAuthSessionBinding(this.data.auth);
     const scope = deviceV2AccountCacheScope(this.data, API.BASE_URL);
@@ -83,16 +117,47 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
   }
 
   clear(): void {
+    this.view = undefined;
     this.pending?.abort();
     this.pending = undefined;
     this.groups.invalidate();
     this.presented.set(undefined);
   }
 
+  private sameView({ scope: expected, inventory, signal }: DirectoryView): boolean {
+    const scope = this.scope();
+    return !signal.aborted && inventory === this.data.device
+      && scope?.authority === expected.authority && scope.accountId === expected.accountId
+      && scope.region === expected.region && scope.sessionEpoch === expected.sessionEpoch;
+  }
+
+  /** The room snapshot can arrive after the device inventory. Recheck membership,
+   * not display order, without reviving a retired view or using uncommitted tokens. */
+  reconcileVisible(visible: string[]): void {
+    const view = this.view;
+    if (!view || !this.sameView(view)) return;
+    const previous = new Set(view.visible ?? view.inventory.list);
+    if (previous.size === visible.length && visible.every(id => previous.has(id))) return;
+    if (view.awaitingRenewal || view.awaitingPresence) {
+      view.visible = visible.slice();
+      return;
+    }
+    void this.refresh(view.signal, visible);
+  }
+
   async refresh(signal: AbortSignal, visible?: string[]): Promise<void> {
     this.clear();
     const expected = this.scope(), inventory = this.data.device;
     if (!expected || !inventory?.list?.length || signal.aborted) return;
+    // Retain the foreground scope even when only one member is in the room so
+    // the later region snapshot can supply its counterpart.
+    const request = this.view = {
+      scope: expected, inventory, signal, visible: visible?.slice(), awaitingRenewal: !this.data.isAuthCommitted,
+      awaitingPresence: directoryPresenceWritePending(expected),
+    };
+    // Inventory updates and new room components can arrive during token storage.
+    // Keep only the latest visible list until the committed renewal notification.
+    if (request.awaitingRenewal || request.awaitingPresence) return;
     const view = new Set(visible ?? inventory.list);
     const cards = inventory.list.flatMap(id => {
       if (!view.has(id)) return [];
@@ -100,34 +165,54 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       if (!ownedCard(id, d)) return [];
       return [{ id, tenantId: d.tenantId, cloudEnabled: d.cloudEnabled, config: d.config }];
     });
-    if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length
-      || !cards.some(c => c.cloudEnabled) || !cards.some(c => !c.cloudEnabled)) return;
-    this.groups.syncInventory(cards, expected);
+    if (cards.length > 256 || new Set(cards.map(c => c.id)).size !== cards.length) return;
+    const candidates = cards.filter(card => cards.some(other =>
+      other.tenantId === card.tenantId && other.cloudEnabled !== card.cloudEnabled));
+    if (!candidates.length) return;
+    this.groups.syncInventory(candidates, expected);
+    // A mixed directory may contain hundreds of unrelated Cloud devices.
+    // Start on the smaller side and read only its named, visible counterparts.
+    const cloud = candidates.filter(c => c.cloudEnabled);
+    const ble = candidates.filter(c => !c.cloudEnabled);
+    const queue = candidates.length === 2 ? candidates.slice() : (cloud.length < ble.length ? cloud : ble);
+    const scheduled = new Set(queue.map(c => c.id));
     const controller = this.pending = new AbortController();
     const cancel = () => controller.abort();
     signal.addEventListener('abort', cancel, { once: true });
     const timeout = setTimeout(cancel, 8000);
-    const current = () => {
-      const scope = this.scope();
-      return !controller.signal.aborted && this.pending === controller && inventory === this.data.device
-        && scope?.authority === expected.authority && scope.accountId === expected.accountId
-        && scope.region === expected.region && scope.sessionEpoch === expected.sessionEpoch;
-    };
+    const current = () => !controller.signal.aborted && this.pending === controller && this.sameView(request);
     try {
-      for (let offset = 0; offset < cards.length && current(); offset += 4) {
-        await Promise.all(cards.slice(offset, offset + 4).map(async ({ id }) => {
+      for (let offset = 0; offset < queue.length && current();) {
+        // Probe once before fanning out on older gateways without this route.
+        const batch = queue.slice(offset, offset + (offset === 0 && candidates.length > 2 ? 1 : 4));
+        offset += batch.length;
+        await Promise.all(batch.map(async ({ id, tenantId, cloudEnabled }) => {
           const ticket = this.groups.beginRead(id, expected);
           try {
             const read = await this.api.read(id, controller.signal);
-            if (current()) this.groups.accept(read, ticket, expected);
-          } catch {
-            if (current()) this.groups.rejectRead(ticket, expected);
+            if (!current()) return;
+            this.groups.accept(read, ticket, expected);
+            const binding = read.binding;
+            if (!binding) return;
+            const peer = id === binding.sourceLogicalDeviceId ? binding.targetLogicalDeviceId : binding.sourceLogicalDeviceId;
+            if (scheduled.has(peer)) return;
+            const card = candidates.find(c => c.id === peer && c.tenantId === tenantId && c.cloudEnabled !== cloudEnabled);
+            if (card) {
+              scheduled.add(peer);
+              queue.push(card);
+            }
+          } catch (error) {
+            if (!current()) return;
+            this.groups.rejectRead(ticket, expected);
+            const failure = error as { httpStatus?: number; status?: number } | null;
+            const status = failure?.httpStatus ?? failure?.status;
+            if (status !== 409) controller.abort();
           }
         }));
       }
       if (current()) {
         const routes = new Map<string, RegistrationAlternate>();
-        for (const card of cards) {
+        for (const card of candidates) {
           if (!card.cloudEnabled) continue;
           const [cloud, ble] = this.groups.members(card.id, expected);
           if (ble) routes.set(cloud, Object.freeze({ cloud, ble, tenantId: card.tenantId }));

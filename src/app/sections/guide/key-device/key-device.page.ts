@@ -4,8 +4,9 @@ import {
   Component,
   OnDestroy,
 } from '@angular/core';
-import { ActivatedRoute } from '@angular/router';
-import { LegacySource, legacySource } from '../../../core/model/legacy-import.model';
+import { ActivatedRoute, Router } from '@angular/router';
+import { takeLegacyKeyRequest } from '../../legacy-device-migration/legacy-key-request';
+import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
 
@@ -87,7 +88,7 @@ void loop() {
   phase: KeyDevicePhase = 'idle';
 
   private sourceLoading = false;
-  private source?: LegacySource;
+  private source?: LegacyImportRecord;
   private idempotencyKey = '';
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
@@ -105,6 +106,7 @@ void loop() {
     private cd: ChangeDetectorRef,
     private route: ActivatedRoute,
     private legacyImports: LegacyImportService,
+    private router?: Router,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.authChangeSubscription = this.dataService.authDataChanged.subscribe(
@@ -149,13 +151,20 @@ void loop() {
       void this.navController.navigateRoot('/login');
       return;
     }
-    if (!this.isMigration) return;
+    if (!this.isMigration || this.isBusy) return;
+    const navigation = this.router?.currentNavigation() ?? this.router?.lastSuccessfulNavigation();
+    const requested = takeLegacyKeyRequest(navigation?.extras.info);
     const generation = ++this.operationGeneration;
     this.sourceLoading = true;
     try {
       const record = await this.legacyImports.enrollmentSource(this.route.snapshot.queryParamMap, 'key');
       if (generation !== this.operationGeneration) return;
-      this.source = legacySource(record);
+      if (requested && !requested(this.dataService, record)) {
+        this.phase = 'create-blocked';
+        this.keyError = '设备或账号状态已变化，请返回迁入页面重新确认';
+        return;
+      }
+      this.source = record;
       this.deviceName = record.snapshot.displayName;
     } catch {
       if (generation !== this.operationGeneration) return;
@@ -167,6 +176,7 @@ void loop() {
         this.cd.markForCheck();
       }
     }
+    if (requested && generation === this.operationGeneration && this.source) await this.createKeyDevice();
   }
 
   async createKeyDevice(): Promise<void> {
@@ -200,10 +210,14 @@ void loop() {
         customName,
         this.idempotencyKey,
         'diy',
-        ...(this.source ? [this.source] : []),
+        ...(this.source ? [legacySource(this.source)] : []),
       );
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       const device = response.data.device;
+      if (this.source && device.state === 'active' && device.deviceType === 'diy'
+        && (response.status === 200 || response.status === 201)) {
+        this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
+      }
       this.revealContext = {
         logicalDeviceId: device.logicalDeviceId,
         credentialVersion: device.credentialVersion,
@@ -254,8 +268,11 @@ void loop() {
   }
 
   async finishKeySetup(): Promise<void> {
+    const generation = this.operationGeneration;
+    const epoch = this.dataService.sessionEpoch;
     const logicalDeviceId = this.revealContext?.logicalDeviceId;
     if (logicalDeviceId) await this.userService.getAllInfo().catch(() => false);
+    if (!this.isOperationActive(generation, epoch)) return;
     this.resetProvisioningState();
     await this.navController.navigateRoot(
       logicalDeviceId ? `/device/${encodeURIComponent(logicalDeviceId)}` : '/home/device'

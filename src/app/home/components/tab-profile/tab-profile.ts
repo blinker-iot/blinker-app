@@ -126,10 +126,11 @@ export class TabProfileComponent implements OnInit, OnDestroy {
   }
 
   get showUnreadMessageBadge(): boolean {
-    return this.unreadMessageCount > 0;
+    return !this.messageService.unreadUnavailable && this.unreadMessageCount > 0;
   }
 
   get messageButtonLabel(): string {
+    if (this.messageService.unreadUnavailable) return '消息中心，未读数暂不可用';
     return this.unreadMessageCount > 0
       ? `消息中心，${this.unreadMessageCount}条未读`
       : '消息中心，暂无未读消息';

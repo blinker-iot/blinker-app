@@ -60,6 +60,39 @@ const definition = { schedule: { kind: 'countdown' as const, durationMillis: 300
   key: 'power', valueType: 'boolean' as const, value: false };
 
 describe('V2 task page lifecycle and original intent', () => {
+  it('gates expiry review on the original BLE initialization without a fresh table or a second submission', async () => {
+    const f = fixture(), page = f.page();
+    await page.open(id);
+    const pending = { operation: 'initialize', requestId: 'original' };
+    const journal = { held: true, pending, carrierRecord: {
+      checkpoints: { pending: { phase: 'prepared', operationClass: 1, resultDigest: null } }
+    } } as any;
+    (page as any).journal = journal;
+    (page as any).displayedCarrier.set('ble-typed-v3');
+    (page as any).lastCode = 'TASK_SCOPE_REQUIRED';
+    page.ready = false;
+    f.execute.mockClear();
+    const checked = vi.spyOn(f.client, 'checkExpiredAuthority').mockResolvedValue(true);
+    const released = vi.spyOn(f.client, 'releaseExpiredAuthority').mockResolvedValue({ held: false });
+    const refresh = vi.spyOn(page, 'refresh').mockResolvedValue(undefined);
+    expect(page.canInitialize).toBe(false);
+    expect(page.canReviewPending).toBe(false);
+    expect(page.canCheckAuthority).toBe(true);
+    expect(await page.checkAuthority(journal)).toBe(true);
+    expect(checked.mock.calls[0][1]).toBe(journal);
+    await expect(page.releaseAuthority({ ...journal }, true)).rejects.toThrow('TASK_JOURNAL_CHANGED');
+    expect(released).not.toHaveBeenCalled();
+    journal.carrierRecord.checkpoints.pending.phase = 'issued';
+    expect(page.canCheckAuthority).toBe(false);
+    journal.carrierRecord.checkpoints.pending.phase = 'prepared';
+    await page.releaseAuthority(journal, true);
+    expect(released.mock.calls[0][1]).toBe(journal);
+    expect(page.pending).toBeUndefined();
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(f.execute).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
   function populate(f: ReturnType<typeof fixture>, count: number) {
     f.setRevision(count + 3);
     for (let i = 0; i < count; i++) f.records.push({ taskId: i + 1, definitionRevision: 1,
@@ -370,14 +403,19 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute.mock.calls.filter(([, r]) => r.operation === 'create')).toHaveLength(1);
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
-  it('feedback: a device rejection never displays submission success and preserves its exact intent', async () => {
+  it('feedback: a rejected submission neither runs nor reports a readback, and keeps the exact intent', async () => {
     const f = fixture(), page = f.page(); await page.open(id);
     try {
+      f.execute.mockClear();
       f.execute.mockImplementationOnce(async (_, request) => ({ contract: 'device-tasks/1', logicalDeviceId: id,
         requestId: request.requestId, state: 'rejected', evidence: 'fresh', result: {
           kind: 'rejection', tableRevision: 0, count: 0, reason: 'write-budget' } }) as unknown as TaskResponse);
       expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
-      expect(page.notice).toBe(''); expect(page.error).toContain('回读失败'); expect(page.pending?.operation).toBe('create');
+      expect(page.notice).toBe(''); expect(page.error).not.toMatch(/回读|TASK_|下发成功/);
+      expect(page.error).toContain('本次提交被拒'); expect(page.error).toContain('写入额度不足');
+      expect(page.readbackCode).toBe(''); expect(page.readbackBusy).toBe(false);
+      expect(f.execute).toHaveBeenCalledTimes(1); expect(page.pending).toEqual(f.execute.mock.calls[0][1]);
+      expect(page.canWrite).toBe(false); expect(page.canRefresh).toBe(true);
     } finally { page.ngOnDestroy(); }
   });
   it('feedback: an editor hands accepted feedback to the same list scope and its readback failure', async () => {
@@ -446,6 +484,149 @@ describe('V2 task page lifecycle and original intent', () => {
     expect(page.error).not.toBe(taskEntryState(f.data.device.dict[id]).description);
     expect(page.capacity).toBeNull(); expect(page.canWrite).toBe(false); page.ngOnDestroy();
   });
+  it.each([
+    { config: { mode: 'bbp2', isShared: true } },
+    { config: { mode: 'bbp2', disabled: true } },
+    { config: { mode: 'bbp2' }, deviceType: 'ble' },
+  ])('checks a denied timer entry again on manual refresh: %j', async device => {
+    const f = fixture(), page = f.page();
+    const inspect = vi.spyOn(f.client, 'inspect');
+    Object.assign(f.data.device.dict[id], device);
+    try {
+      await page.open(id);
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(inspect).not.toHaveBeenCalled();
+      expect(page.error).toBe(taskEntryState(device).description);
+      expect(page.ready).toBe(false); expect(page.canWrite).toBe(false);
+      Object.assign(f.data.device.dict[id], { config: { mode: 'bbp2' }, deviceType: 'wifi' });
+      await page.refresh();
+      expect(page.ready).toBe(true); expect(page.canWrite).toBe(true);
+      expect(page.sourceText).toContain('设备云端连接');
+    } finally { page.ngOnDestroy(); }
+  });
+  it('re-enters from an initially missing account but never adopts a replacement on refresh', async () => {
+    const f = fixture(), page = f.page();
+    f.data.auth.uuid = '';
+    try {
+      await page.open(id);
+      expect(page.error).toContain('账号会话');
+      expect(f.execute).not.toHaveBeenCalled();
+      f.data.auth.uuid = 'owner'; f.data.sessionEpoch++;
+      await page.refresh();
+      expect(page.ready).toBe(true);
+      expect(page.sourceText).toContain('设备云端连接');
+      f.execute.mockClear();
+      f.data.auth.uuid = 'other'; f.data.sessionEpoch++;
+      expect(page.canWrite).toBe(false);
+      await page.refresh();
+      f.data.authDataChanged.next();
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(page.error).toContain('账号会话');
+      expect(page.ready).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each(['foreground', 'hidden'])('never reopens the previous device after account change while %s', async state => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id); f.execute.mockClear();
+      if (state === 'hidden') f.visibility.active.next(false);
+      f.data.sessionEpoch++;
+      f.data.authDataChanged.next();
+      f.visibility.active.next(true);
+      await page.refresh();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      expect(f.execute).not.toHaveBeenCalled(); expect(page.canWrite).toBe(false);
+      expect(page.error).toContain('账号会话');
+      expect(page.canRefresh).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('pins the first restored account even if the owner changes before its inventory is ready', async () => {
+    const f = fixture(), boot = { authRestoreCompleted: new BehaviorSubject(false), initCompleted: new BehaviorSubject(false) };
+    Object.assign(f.data, boot, { auth: null });
+    const page = f.page();
+    try {
+      const opening = page.open(id);
+      f.data.auth = { uuid: 'first' }; f.data.sessionEpoch++; f.data.authDataChanged.next();
+      boot.authRestoreCompleted.next(true);
+      f.data.auth = { uuid: 'second' }; f.data.sessionEpoch++; f.data.authDataChanged.next();
+      boot.initCompleted.next(true);
+      await opening; await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(page.error).toContain('账号会话'); expect(page.canRefresh).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('never reads a replacement account journal after an old submission fails', async () => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id);
+      const inspect = vi.spyOn(f.client, 'inspect');
+      f.execute.mockImplementationOnce(async () => {
+        f.data.auth.uuid = 'other'; f.data.sessionEpoch++;
+        throw new Error('TASK_OUTCOME_UNKNOWN');
+      });
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
+      expect(inspect).not.toHaveBeenCalled();
+      expect(page.pending).toBeUndefined(); expect(page.notice).toBe('');
+      expect(page.error).toContain('账号会话'); expect(page.canRetry).toBe(false);
+      expect(f.storage.size).toBe(1);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each(['table', 'create'] as const)('blocks stale writes and manual reads on owner loss in the %s view', async view => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id, view);
+      expect(page.canCreate).toBe(true); f.execute.mockClear();
+      Object.assign(f.data.device.dict[id].config, { isShared: true });
+      expect(page.canWrite).toBe(false); expect(page.canCreate).toBe(false);
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled(); expect(f.storage.size).toBe(0);
+      expect(page.error).toBe(taskEntryState(f.data.device.dict[id]).description);
+      expect(page.ready).toBe(false); expect(page.records).toEqual([]);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('drops a successful catalog response when the device was disabled in flight', async () => {
+    const f = fixture(), page = f.page(), execute = f.execute.getMockImplementation()!;
+    f.execute.mockImplementationOnce(async (...args) => {
+      const response = await execute(...args);
+      Object.assign(f.data.device.dict[id].config, { disabled: true });
+      return response;
+    });
+    try {
+      await page.open(id);
+      expect(page.ready).toBe(false); expect(page.capacity).toBeNull();
+      expect(page.error).toBe(taskEntryState(f.data.device.dict[id]).description);
+      expect(f.execute).toHaveBeenCalledTimes(1);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('keeps the UNKNOWN journal intact and blocks retry, forget and initialization when access is lost', async () => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id);
+      f.execute.mockRejectedValueOnce(new Error('TASK_OUTCOME_UNKNOWN'));
+      await page.write({ operation: 'create', expectedRevision: 0, definition }, false);
+      await page.refresh();
+      const original = [...f.storage], expected = page.journal;
+      expect(expected.pending?.operation).toBe('create');
+      expect(page.canReviewPending).toBe(true); expect(page.canRetry).toBe(true);
+      f.execute.mockClear();
+      Object.assign(f.data.device.dict[id].config, { isShared: true });
+      expect(page.canReviewPending).toBe(false); expect(page.canRetry).toBe(false);
+      expect(await page.retry()).toBe(false);
+      await expect(page.forget(expected)).rejects.toThrow('TASK_TABLE_UNAVAILABLE');
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      Object.assign(f.data.device.dict[id].config, { isShared: false });
+      f.execute.mockRejectedValueOnce(new Error('TASK_AUTHORITY_REQUIRED')); await page.refresh();
+      expect(page.canInitialize).toBe(true); f.execute.mockClear();
+      Object.assign(f.data.device.dict[id].config, { disabled: true });
+      expect(page.canInitialize).toBe(false);
+      expect(await page.write({ operation: 'initialize' })).toBe(false);
+      expect([...f.storage]).toEqual(original); expect(f.execute).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
   it('DS-4 renders the actual denied reason through the original status template without granting actions', async () => {
     const f = fixture(); Object.assign(f.data.device.dict[id].config, { disabled: true });
     const timer = f.page(); await timer.open(id);
@@ -461,6 +642,11 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(view.nativeElement.querySelector('[role="alert"]').textContent.trim()).toBe('设备已停用，暂不能管理定时任务。');
       expect(view.nativeElement.textContent).toContain('容量尚未确认');
       expect(view.nativeElement.textContent).not.toContain('启用/同步本机任务授权');
+      expect(view.nativeElement.textContent).toContain('重新查询');
+      f.data.sessionEpoch++; f.data.authDataChanged.next();
+      view.detectChanges();
+      expect(view.nativeElement.textContent).toContain('账号会话已变化');
+      expect(view.nativeElement.textContent).not.toContain('重新查询');
       expect(f.execute).not.toHaveBeenCalled(); expect(f.storage.size).toBe(0);
     } finally { view.destroy(); timer.ngOnDestroy(); TestBed.resetTestingModule(); }
   });
@@ -785,21 +971,33 @@ describe('V2 task page lifecycle and original intent', () => {
     }
     page.ngOnDestroy();
   });
-  it('shows a verified attempt restriction without clearing intent, reporting success or retrying', async () => {
+  it('distinguishes a rejected manual retry from the earlier unknown outcome and only queries on refresh', async () => {
     for (const reason of ['write-budget', 'start-cooldown']) {
       const f = fixture(), page = f.page(); await page.open(id);
       await page.write({ operation: 'create', expectedRevision: 0, definition });
       await vi.waitFor(() => expect(page.ready).toBe(true)); f.execute.mockClear();
+      f.execute.mockRejectedValueOnce(new Error('TASK_OUTCOME_UNKNOWN'));
+      expect(await page.write({ operation: 'start', expectedRevision: 1, taskId: 7 })).toBe(false);
+      expect(page.error).not.toMatch(/被拒|回读|TASK_/); expect(page.error).toContain('查询当前任务');
+      expect(page.canRetry).toBe(true); expect(f.execute).toHaveBeenCalledTimes(1);
+      const original = page.journal, stored = [...f.storage];
       f.execute.mockImplementationOnce(async (_, request) => ({ contract: 'device-tasks/1', logicalDeviceId: id,
         requestId: request.requestId, state: 'rejected', evidence: 'fresh', result: {
           kind: 'rejection', tableRevision: 1, count: 1, reason } }) as unknown as TaskResponse);
-      expect(await page.write({ operation: 'start', expectedRevision: 1, taskId: 7 })).toBe(false);
+      expect(await page.retry(original)).toBe(false);
       expect(page.error).toContain(reason === 'write-budget' ? '写入额度不足' : '冷却期');
-      expect(page.error).toContain('此前是否执行仍需核对'); expect(page.notice).toBe('');
-      expect(page.pending?.operation).toBe('start'); expect(page.canWrite).toBe(false);
-      expect(f.execute).toHaveBeenCalledTimes(1);
-      const pending = page.pending; await page.refresh(); expect(page.pending).toEqual(pending);
-      expect(page.canWrite).toBe(false); page.ngOnDestroy();
+      expect(page.error).toContain('本次提交被拒'); expect(page.error).toContain('原请求已保留');
+      expect(page.error).toContain('不会自动重发'); expect(page.error).toContain('查询当前任务');
+      expect(page.error).toContain('之前是否生效'); expect(page.error).not.toMatch(/回读|TASK_/);
+      expect(page.notice).toBe(''); expect(page.readbackCode).toBe(''); expect(page.readbackBusy).toBe(false);
+      expect(page.journal).toEqual(original); expect(page.canWrite).toBe(false);
+      expect(f.execute).toHaveBeenCalledTimes(2); expect(f.execute.mock.calls[1][1]).toEqual(original.pending);
+      expect(page.canRefresh).toBe(true); expect(page.canReviewPending).toBe(false);
+      await page.refresh();
+      expect(page.canReviewPending).toBe(true); expect(page.canRetry).toBe(true);
+      expect(page.canWrite).toBe(false); expect(page.journal).toEqual(original); expect([...f.storage]).toEqual(stored);
+      expect(f.execute.mock.calls.slice(2).every(([, r]) => ['catalog', 'read'].includes(r.operation))).toBe(true);
+      page.ngOnDestroy();
     }
   });
   it('renders async state in parent and unchanged-reference child without manual change detection', async () => {

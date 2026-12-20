@@ -96,15 +96,23 @@ export function consoleLayout(record: DeviceConsole): DeviceV2PageLayoutRecord |
     : null;
 }
 
-// A settings/editor write can supersede a previously rendered layout even
-// when the control page has closed. Never put the revision in persisted config.
-const installedRevisions = new WeakMap<BlinkerDevice, number>();
+// Inventory refresh replaces the device wrapper while keeping its live config.
+// Track the object that a late poll could mutate, never the persisted device ID alone.
+const installedRevisions = new WeakMap<BlinkerDevice['config'], { id: string; revision: number }>();
 export function installedConsoleRevision(device: BlinkerDevice): number | undefined {
-  return installedRevisions.get(device);
+  const current = installedRevisions.get(device.config);
+  return current && current.id === (device.id || device.deviceName) ? current.revision : undefined;
 }
 
 export function installConsole(device: BlinkerDevice, record: DeviceConsole): void {
   if ((device.id || device.deviceName) !== record.logicalDeviceId) throw new Error('控制台设备不匹配');
+
+  // A new permission check can legitimately carry the same layout revision.
+  // Reject an older layout before touching config, permissions or the editor's base.
+  const installed = installedConsoleRevision(device);
+  if (installed !== undefined && record.revision < installed) {
+    throw Object.assign(new Error('界面已在其他位置更新，请重新读取后确认。'), { code: 'DEVICE_CONSOLE_CONFLICT' });
+  }
 
   Object.assign(device.config, record.uiConfig, { canEditConsole: record.capabilities.canEditConsole });
 
@@ -114,7 +122,7 @@ export function installConsole(device: BlinkerDevice, record: DeviceConsole): vo
   device.config.hiddenEndpointKeys = record.uiConfig.hiddenEndpointKeys ?? [];
   device.data.canCommand = record.capabilities.canCommand;
   device.data.commandEndpointKeys = record.capabilities.commandEndpointKeys;
-  installedRevisions.set(device, record.revision);
+  installedRevisions.set(device.config, { id: record.logicalDeviceId, revision: record.revision });
 }
 
 @Injectable({ providedIn: 'root' })

@@ -303,6 +303,21 @@ describe('GIS owner location and accepted state', () => {
     http.expectNone(() => true);
   });
 
+  it('does not plot a GNSS result that expired in transit or expose it to navigation', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { readBrokerSnapshot, watchState } = mount();
+    await roster();
+    page.selectSource('device');
+    await roster({ logicalDeviceId: north });
+    await vi.advanceTimersByTimeAsync(3000);
+    reportedPosition(north, DEVICE_LOCATION_FRESH_MS - 2000);
+    await settle();
+    expect(page.phase).toBe('ready'); expect(page.markers).toEqual([]);
+    page.selectMarker(north); expect(page.selectedDevice).toBeUndefined();
+    expect(page.heatmapDataset).toBeNull(); expect(readBrokerSnapshot).not.toHaveBeenCalled();
+    expect(watchState).not.toHaveBeenCalled(); http.expectNone(() => true);
+  });
+
   it('retires GNSS positions at each monotonic expiry with no refresh or lease', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
     const { states } = mount();

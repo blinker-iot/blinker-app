@@ -1,5 +1,5 @@
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
-import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
+import { DeviceConsole, DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision } from '../../../core/services/device-console.service';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, EventEmitter, HostBinding, Input, OnChanges, OnDestroy, OnInit, Output, SimpleChanges, ViewChild } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
@@ -24,7 +24,7 @@ import {
 import { Subscription } from 'rxjs';
 import { DeviceUiConnection, DeviceUiConnectionState, DeviceUiPort, DeviceUiEndpoint, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { legacyCommand, legacyField, readLegacyPanel, LegacyBinding } from '../../../core/device-v2/legacy-panel';
-import { generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayoutWidget, parsePageWidgets, variantsFor } from '../../../core/device-v2/page-layout';
+import { generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayout, PageLayoutWidget, parsePageWidgets, variantsFor } from '../../../core/device-v2/page-layout';
 import { PanelDocument, placeWidget } from '../../../core/device-v2/panel-document';
 import { UI_THEMES, UiTheme } from '../../../core/device-v2/ui-theme';
 import { WIDGET_PRESETS, WidgetPreset, WidgetPresetId, presetMatchesField } from '../../../core/device-v2/widget-presets';
@@ -37,7 +37,7 @@ import { NoticeService } from '../../../core/services/notice.service';
 import { ViewService } from '../../../core/services/view.service';
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageWidgetComponent } from '../../../device/v2/panel/page-widget';
-import { PanelCard, WidgetAct } from '../../../device/v2/widgets/widget-kit';
+import { numericDraft, PanelCard, WidgetAct } from '../../../device/v2/widgets/widget-kit';
 import { VARIANT_LABELS } from '../widget-inspector/widget-labels';
 import { PanelWidgetEditorContext, PanelWidgetEditorContextService } from './panel-widget-editor-context.service';
 
@@ -53,6 +53,15 @@ type EditorMode = 'edit' | 'layout' | 'preview';
 function accessRevoked(error: unknown): boolean {
   const status = (error as { httpStatus?: number })?.httpStatus;
   return status === 401 || status === 403 || status === 404 || status === 410;
+}
+
+// JSON objects may come back from storage in a different key order. Array order
+// (in particular the order of widgets and extra fields) is part of the draft.
+function panelSnapshot(layout: PageLayout, config: DeviceConsole['uiConfig']): string {
+  const { panelMode, hiddenEndpointKeys = [], customPanel } = config;
+  return JSON.stringify({ layout, panelMode, hiddenEndpointKeys, customPanel }, (_, value) =>
+    value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]])) : value);
 }
 
 @Component({
@@ -256,15 +265,20 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     return this.endpoints.filter(field => !hidden.includes(field.key));
   }
 
-  get catalogue(): { id: WidgetPresetId; preset: WidgetPreset; card: PanelCard }[] {
+  get catalogue(): { id: WidgetPresetId; preset: WidgetPreset; card: PanelCard; label: string }[] {
     return (Object.entries(WIDGET_PRESETS) as [WidgetPresetId, WidgetPreset][]).flatMap(([id, preset]) => {
       const field = this.libraryField(preset);
 
       if (!field) return [];
 
       const widget = this.presetWidget(id, preset, field.key);
+      const control = this.isV2 && preset.type === 'input' && field.valueType !== 'text' ? '数值键盘输入'
+        : this.isV2 && preset.options.style === 'dropdown' ? '下拉菜单' : undefined;
+      // Give the picker a visible name, not a new on-wire variant. The saved
+      // widget still uses the device's field name and the supported options.
+      if (control) widget.title = control;
 
-      return [{ id, preset, card: this.cardFor(widget, field) }];
+      return [{ id, preset, card: this.cardFor(widget, field), label: control ?? this.variantLabels[preset.variant] }];
     });
   }
 
@@ -451,9 +465,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         if (source && !source.capabilities.canEditConsole) return this.invalidatePanel();
         if (source) {
           assertDeviceV2AccountContext(this.data, context!);
+          installConsole(device, source);
           this.editContext = context;
           this.consoleRevision = source.revision;
-          installConsole(device, source);
         }
         const record = source ? consoleLayout(source) : await Promise.race([this.layouts.get(device.deviceName), deadline]);
 
@@ -674,6 +688,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   previewAction(card: PanelCard, action: WidgetAct): void {
     if (this.embedded || this.mode !== 'preview' || !card.field.writable) return;
+    if (this.isV2 && ['draft', 'commit', 'select'].includes(action.kind)
+      && (card.disabled || card.controlAvailable === false || !this.canControl)) return;
 
     if (action.kind === 'draft') {
       this.drafts.set(card.field.key, String(action.value ?? ''));
@@ -690,15 +706,15 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     }
 
     const field = this.endpoints.find(endpoint => endpoint.key === card.field.key);
-    if (!field?.writable) return;
+    if (!field?.writable || field.id !== card.field.id || field.valueType !== card.field.valueType
+      || field.role !== card.field.role) return;
     let value: unknown;
 
     if (action.kind === 'invoke') value = field.valueType === 'null' ? null : true;
     else if (action.kind === 'commit') {
-      value = field.valueType === 'text' ? String(input ?? '') : Number(input);
+      value = field.valueType === 'text' ? String(input ?? '') : numericDraft(field, String(input ?? ''));
 
-      if (field.valueType !== 'text' && (!Number.isFinite(value)
-        || (field.valueType === 'integer' && !Number.isSafeInteger(value)))) {
+      if (value === undefined) {
         this.fieldErrors.set(field.key, '请输入有效数值');
         this.refreshCards();
         return;
@@ -708,6 +724,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     else if (action.kind === 'select' && typeof input === 'string') value = input;
     else return;
 
+    if (action.kind === 'select' && !field.choices?.length) return;
+    if (field.choices?.length && (typeof value !== 'string' || !field.choices.includes(value))) return;
     void this.sendPreview(field, value);
   }
 
@@ -804,6 +822,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.changed.emit();
     this.error = '';
     let layoutSaved = false;
+    let matchedReadback = false;
     let consoleRevision: number | undefined;
 
     try {
@@ -819,15 +838,44 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         if (cloudConsole(this.device)) {
           this.assertEditContext();
           const epoch = this.data.sessionEpoch;
-          const source = await this.consoles.save(this.device.deviceName,
-            { layout: candidate, uiConfig: { panelMode: 'normal' } }, this.consoleRevision!);
+          const device = this.device, id = device.deviceName, session = this.embeddedSession;
+          const base = this.consoleRevision!;
+          const expected = session && panelSnapshot({ ...candidate, revision: revision + 1 }, { ...device.config, panelMode: 'normal' });
+          let source: DeviceConsole;
+          try {
+            source = await this.consoles.save(id, { layout: candidate, uiConfig: { panelMode: 'normal' } }, base);
+          } catch (writeError) {
+            if (!session || !panelWriteUnconfirmed(writeError) || consoleWriteConflict(writeError)) throw writeError;
+            // The host's periodic GET may already have observed the next layout.
+            // Never replay the PUT or replace a newer host revision with an older read.
+            const current = () => {
+              if (retired() || this.accessLost || !this.editingActive || !this.appActive || this.embeddedSession !== session
+                || this.device !== device || device.deviceName !== id || !cloudConsole(device) || epoch !== this.data.sessionEpoch
+                || !this.document || !this.snapshot?.manifestAccepted || this.snapshot.manifestFingerprint !== candidate.manifestFingerprint
+                || readDevicePanelMode(device) !== 'normal'
+                || (this.hostRevision !== undefined && this.hostRevision !== revision && this.hostRevision !== revision + 1)) return false;
+              try { this.assertEditContext(); } catch { return false; }
+              return panelSnapshot({ ...this.document, revision: revision + 1, manifestFingerprint: this.loadedFingerprint },
+                { ...device.config, panelMode: 'normal' }) === expected;
+            };
+            if (!current()) throw writeError;
+            try { source = await this.consoles.get(id); }
+            catch (readError) {
+              if (current() && (accessRevoked(readError) || consoleWriteConflict(readError))) throw readError;
+              throw writeError;
+            }
+            if (!current() || source?.logicalDeviceId !== id || !source.capabilities?.canRead || !source.capabilities.canEditConsole
+              || !Number.isSafeInteger(source.revision) || source.revision <= base || source.revision < (installedConsoleRevision(device) ?? base)
+              || source.defaultMode !== 'normal' || !source.layout || panelSnapshot(source.layout, source.uiConfig) !== expected) throw writeError;
+            matchedReadback = true;
+          }
           if (retired()) return false;
           if (epoch !== this.data.sessionEpoch) throw new Error('账号已切换');
           this.assertEditContext();
+          installConsole(this.device, source);
           this.record = consoleLayout(source);
           consoleRevision = source.revision;
           this.consoleRevision = source.revision;
-          installConsole(this.device, source);
         } else {
           const record = await this.layouts.saveCandidate(this.device.deviceName, candidate, this.snapshot!.endpoints, revision);
           if (retired()) return false;
@@ -860,7 +908,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
       this.dirty = false;
       this.savedState = this.serialize();
 
-      await this.notice.showToast('组件面板已保存');
+      await this.notice.showToast(matchedReadback ? '已核对，云端布局与当前草稿一致' : '组件面板已保存');
       if (retired()) return false;
 
       this.saving = false;
@@ -1033,6 +1081,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
     const field = this.availableFields.find(endpoint => endpoint.key === this.fieldKey);
 
+    // Numeric input has one keyboard, even when the text catalogue also
+    // offers a multiline composer. Keep saved multiline documents readable.
+    if (this.isV2 && field && field.valueType !== 'text' && preset.type === 'input' && preset.options.multiline) return;
     return field && presetMatchesField(preset, field) ? field : undefined;
   }
 

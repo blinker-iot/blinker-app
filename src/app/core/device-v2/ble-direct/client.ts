@@ -12,6 +12,7 @@ import {
   BleControllerCredential,
   BleControllerCredentialStore,
   clearBleControllerCredentialSecrets,
+  isOriginalWiFiProvTaskAdmin,
 } from './credential-store';
 import {
   BleDirectCrypto,
@@ -527,6 +528,7 @@ export class BleDirectClient {
     target: BleDirectTarget,
     options: BleDirectEnrollmentOptions,
     observer?: BleDirectEnrollmentObserver,
+    checkInstance?: (instance: Uint8Array) => Promise<void>,
   ): Promise<BleDirectEnrollmentResult> {
     if (target.profile.mode !== BleApplicationMode.Provisioning) {
       throw new Error('BLE_DIRECT_PROVISIONING_MODE_REQUIRED');
@@ -563,6 +565,9 @@ export class BleDirectClient {
         || hello.securityProfile !== 1) {
         throw new Error('BLE_DIRECT_SETUP_CONTEXT_MISMATCH');
       }
+      // Only the decoded hello has the instance. Never use a scan address or
+      // display name, and do not cancel a recoverable BLE grant on conflict.
+      if (checkInstance) await checkInstance(hello.deviceInstanceId.slice());
       if (options.replacePendingLogicalDeviceId && options.legacySource) {
         previousEnrollment = await this.prepareReplacement(
           options.replacePendingLogicalDeviceId, options.legacySource, hello.deviceInstanceId, hello.accessEpoch,
@@ -578,6 +583,8 @@ export class BleDirectClient {
       const secretDigest = await this.crypto.sha256(controllerSecret);
       const adminFingerprint = await this.crypto.adminFingerprint(controllerId, controllerSecret);
       const transcriptHash = noise.transcriptHash();
+      // Pending-grant cleanup may have awaited a server round trip.
+      if (checkInstance) await checkInstance(hello.deviceInstanceId.slice());
       const intent = await this.api.issue({
         ...(options.legacySource ? { legacySource: options.legacySource } : {}),
         requestId: intentId,
@@ -785,7 +792,8 @@ export class BleDirectClient {
     const ordinary = credential as Partial<BleControllerCredential>;
     const requestTyped = !registration && this.typedAdminTasksEnabled === true && !!checkTransport && !!checkScope
       && ordinary.state === 'active' && ordinary.permissions === 15 && !ordinary.keyRotation
-      && !ordinary.cloudContext && (ordinary.source ?? 'enrollment') === 'enrollment';
+      && ((!ordinary.cloudContext && (ordinary.source ?? 'enrollment') === 'enrollment')
+        || isOriginalWiFiProvTaskAdmin(ordinary, logicalDeviceId));
     const requestMode = !registration && this.maintenanceEnabled && !!checkScope && !!checkTransport &&
       !!this.link.captureRetirementOwner && eligibleAdmin(ordinary) && ordinary.logicalDeviceId === logicalDeviceId;
     const check = () => { registration?.check(); if (requestTyped || requestMode) { checkTransport!(); checkScope!(); this.checkAccount?.(); } };
@@ -904,7 +912,10 @@ export class BleDirectClient {
     const channelLink: BleDirectRecordLink = retirementOwner ? {
       connect: target => this.link.connect(target),
       waitForMode: (mode, timeout, matcher) => this.link.waitForMode(mode, timeout, matcher),
-      sendRecord: (record, timeout) => { retirementOwner.assertOwned(); return this.link.sendRecord(record, timeout); },
+      sendRecord: (record, timeout, assertAdminTaskCurrent) => {
+        retirementOwner.assertOwned();
+        return this.link.sendRecord(record, timeout, assertAdminTaskCurrent);
+      },
       receiveRecord: timeout => { retirementOwner.assertOwned(); return this.link.receiveRecord(timeout); },
       disconnect: () => retirementOwner.close(),
       ...(this.link.maxPacketSize ? {maxPacketSize: () => this.link.maxPacketSize!()} : {}),
@@ -1124,7 +1135,10 @@ export class BleDirectClient {
     const scope = this.typedAdminTasksEnabled || this.maintenanceEnabled ? this.store.captureScope?.(logicalDeviceId) : undefined;
     const credential = await this.store.load(logicalDeviceId);
     if (!credential) throw new Error('BLE_DIRECT_CREDENTIAL_NOT_FOUND');
-    try { scope?.(); } catch (error) { clearBleControllerCredentialSecrets(credential); throw error; }
+    try {
+      scope?.();
+      if (credential.logicalDeviceId !== logicalDeviceId) throw Error('BLE_DIRECT_TARGET_MISMATCH');
+    } catch (error) { clearBleControllerCredentialSecrets(credential); throw error; }
     if (scope) this.credentialScopes.set(credential, scope);
     return credential;
   }

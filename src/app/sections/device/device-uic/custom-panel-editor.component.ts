@@ -38,6 +38,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
   @Input() record?: DevicePanelRecord | null;
   @Input() consoleRevision?: number;
   @Output() busy = new EventEmitter<boolean>();
+  @Output() generatingChange = new EventEmitter<boolean>();
 
   readonly themes = UI_THEMES;
   readonly suggestions = ['把常用开关放在最上面', '以监测数据为主，布局紧凑', '大按钮，方便家人使用'];
@@ -177,11 +178,13 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
 
   generate(): void {
     this.checkSession();
-    if (this.generating || this.saving || !this.generationReady || !canEditConsole(this.device)) return;
+    if (this.generating || this.saving || !this.generationReady || this.device.config.isShared) return;
 
     if (this.device.config.isPreview) { this.error = '请登录并选择自己的设备后使用 AI 生成。'; return; }
+    if (!this.host.authenticated) { this.error = '请先登录后使用 AI 生成。'; return; }
 
     this.generating = true;
+    this.generatingChange.emit(true);
     this.error = '';
     this.message = '';
 
@@ -366,6 +369,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
     this.generation = undefined;
     this.generationEpoch++;
     generation?.unsubscribe();
+    this.generatingChange.emit(false);
 
     this.busy.emit(false);
     if (!this.destroyed) this.cd.markForCheck();

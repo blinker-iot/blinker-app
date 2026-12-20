@@ -1,9 +1,11 @@
 import { Component, Input } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
+import { Capacitor } from '@capacitor/core';
 import { AlertController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService } from '@ngx-translate/core';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { API } from '../../../configs/api.config';
 import { BDeviceImgComponent } from '../../../core/components/b-device-img/b-device-img.component';
 import { TASK_BLE_CARRIER_PROFILE } from '../../../core/device-v2/tasks/task-carrier-context';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
@@ -32,10 +34,10 @@ class CardStub {}
 const deployment = environment.deployment;
 const id = 'device_11111111-1111-4111-8111-111111111111';
 type Availability = 'available' | 'pending' | 'connectable' | 'unavailable';
-async function render(initial: Availability = 'available', shared = false) {
+async function render(initial: Availability = 'available', shared = false, deviceType = 'wifi') {
   environment.deployment = localCapabilities;
   const device = {
-    logicalDeviceId: id, id, deviceName: id, deviceType: 'wifi', state: 'active', cloudEnabled: true,
+    logicalDeviceId: id, id, deviceName: id, deviceType, state: 'active', cloudEnabled: true,
     locator: 'AQEBAQEBAQEBAQEBAQEBAQ', credentialVersion: 3,
     config: { customName: '测试灯', mode: 'bbp2', isShared: shared, disabled: false }, data: {}, storage: {},
   };
@@ -51,6 +53,7 @@ async function render(initial: Availability = 'available', shared = false) {
   const route = new BehaviorSubject(convertToParamMap({ id }));
   const data = {
     auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), room: { list: [], dict: {} },
+    device: { dict: { [id]: device } },
     deviceDataLoader: new BehaviorSubject(true), getDevice: (name: string) => name === id ? device : undefined,
   };
   await TestBed.configureTestingModule({ imports: [DeviceSettingsPage], providers: [
@@ -86,6 +89,94 @@ async function render(initial: Availability = 'available', shared = false) {
   for (let frame = 0; frame < 3; frame++) await new Promise(requestAnimationFrame);
   return { device, active, state, data, watch, connect, request, query, nav, alert, route, fixture, button, text, click, settle };
 }
+
+describe('first Bluetooth administration on an existing QA card', () => {
+  const label = '核对原设备';
+  const previous = Object.getOwnPropertyDescriptor(environment, 'cloudPhoneBleTaskCarrier');
+  const profile = (override: object = {}) => Object.defineProperty(environment, 'cloudPhoneBleTaskCarrier', {
+    configurable: true, enumerable: true, value: {
+      contract: 'admin-ble-tasks/3', sealed: true, bindings: [{
+        authority: API.BASE_URL, accountId: 'owner', deviceId: id, authorityOperation: 1,
+        snapshotBudget: { maxTargets: 4, maxRecords: 4 }, ...override,
+      }],
+    },
+  });
+  beforeEach(() => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    profile();
+  });
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    vi.restoreAllMocks();
+    environment.deployment = deployment;
+    if (previous) Object.defineProperty(environment, 'cloudPhoneBleTaskCarrier', previous);
+    else Reflect.deleteProperty(environment, 'cloudPhoneBleTaskCarrier');
+  });
+
+  it('opens only the original card check, without a reset dialog, switch, or duplicate navigation', async () => {
+    const f = await render('unavailable', false, 'diy');
+    const action = f.button(label)!;
+    const card = action.closest('section')!;
+    expect(card.querySelector('h2')?.textContent).toBe('首次开通蓝牙管理');
+    expect(card.textContent).toContain('双路固件');
+    expect(card.textContent).toContain('保留原设备卡和授权码');
+    expect(card.textContent).toContain('设备确认后再发送所选 Wi-Fi 配置');
+    expect(f.button('开始')).toBeDefined();
+    expect(f.nav).not.toHaveBeenCalled();
+    action.click(); action.click(); await f.settle();
+    expect(f.nav).toHaveBeenCalledExactlyOnceWith('/tools/esp32-provision', {
+      queryParams: { mode: 'original-admin', logicalDeviceId: id },
+    });
+    expect(f.alert).not.toHaveBeenCalled();
+    expect(f.connect).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
+  it.each(['ordinary', 'other account', 'other card', 'rebind', 'web', 'shared'])('hides and denies entry for %s', async kind => {
+    if (kind === 'ordinary') Reflect.deleteProperty(environment, 'cloudPhoneBleTaskCarrier');
+    if (kind === 'other account') profile({ accountId: 'other' });
+    if (kind === 'other card') profile({ deviceId: 'device_22222222-2222-4222-8222-222222222222' });
+    if (kind === 'rebind') profile({ authorityOperation: 2 });
+    if (kind === 'web') vi.mocked(Capacitor.isNativePlatform).mockReturnValue(false);
+    const f = await render('unavailable', kind === 'shared', 'diy');
+    expect(f.button(label)).toBeUndefined();
+    await f.fixture.componentInstance.startOriginalAdmin();
+    expect(f.nav).not.toHaveBeenCalled();
+  });
+
+  it('blocks a selected or pending provisioning switch and a busy Key operation', async () => {
+    const f = await render('available', false, 'diy');
+    const page = f.fixture.componentInstance;
+    page.keyOperation = 'rotate';
+    await page.startOriginalAdmin();
+    page.keyOperation = '';
+    f.click('切换到蓝牙配网');
+    expect(f.button(label)?.disabled).toBe(true);
+    await page.startOriginalAdmin();
+    f.click('取消');
+    f.state.next('pending'); await f.settle();
+    expect(f.button(label)?.disabled).toBe(true);
+    await page.startOriginalAdmin();
+    expect(f.nav).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.query).not.toHaveBeenCalled();
+  });
+
+  it.each(['leave', 'pause', 'credential', 'revoked', 'missing key', 'epoch'])('rechecks stale clicks after %s', async change => {
+    const f = await render('unavailable', false, 'diy');
+    const action = f.button(label)!;
+    if (change === 'leave') f.fixture.componentInstance.ionViewWillLeave();
+    if (change === 'pause') f.active.next(false);
+    if (change === 'credential') f.device.credentialVersion++;
+    if (change === 'revoked') f.device.config.isShared = true;
+    if (change === 'missing key') f.device.locator = '';
+    if (change === 'epoch') f.data.sessionEpoch++;
+    action.click(); await f.settle();
+    expect(f.nav).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+  });
+});
 
 describe('authorized network mode in device settings', () => {
   afterEach(() => { TestBed.resetTestingModule(); environment.deployment = deployment; });

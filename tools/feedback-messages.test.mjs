@@ -39,7 +39,7 @@ test('feedback retains existing draft events and length limits, with semantic gr
 
 test('feedback success and retry retain the original state contract and primary pressed contrast',()=>{
  const html=read(feedback+'.html'),css=compile(feedback+'.scss');
- assert.match(html,/@if \(isDone\)/);
+  assert.match(html,/@if \(!isCurrentSession\(\)\) \{[\s\S]*?登录状态已变化[\s\S]*?} @else if \(isDone\)/);
  assert.match(html,/@if \(errorMessage\)/);
  assert.match(html,/role="alert"/);
  assert.match(html,/\(click\)="returnToProfile\(\)"/);
@@ -70,5 +70,5 @@ test('message presentation retains every existing action, retry and deployment g
  // Opening a real unread detail has side effects. UI fixtures may not pretend
  // this existing write is a safe read-only native acceptance path.
  assert.match(read(messages+'.ts'),/await this\.messageService\.markRead\(detail\.id\)/);
- assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return this\.toResult\('partial', data\)/);
+ assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

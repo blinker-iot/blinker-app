@@ -36,6 +36,13 @@ const response = (kind: 'online' | 'unconfirmed' | 'unavailable' = 'online') => 
     issuedAt: kind === 'online' ? now + 100 : null, stateUpdatedAt: kind === 'online' ? now + 500 : null },
 });
 
+function expectNoCompletionTimings(page: Esp32ProvisionPage) {
+  expect(page.provisioningDiagnosticsEnabled).toBe(false);
+  expect(page.completionDiagnostics).toEqual([]);
+  expect(page.completionTimingSummary).toBe('');
+  expect(JSON.parse(page.completionTimingsJson)).toEqual({ version: 1, events: [] });
+}
+
 describe('safe completion stage timings', () => {
   it('records a failed Cloud read and explicit recheck without repeating the WiFi write', async () => {
     const f = setup();
@@ -43,14 +50,21 @@ describe('safe completion stage timings', () => {
       { code: 'private-fixture-token', status: 0 }));
     await f.page.provision();
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', cloud: 'unavailable', reason: 'read-error' });
-    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 1, phase: 'read', outcome: 'failure', code: 'OTHER', status: 0 });
-    expect(f.page.completionTimingSummary).toContain('网络错误');
-    const first = JSON.parse(f.page.completionTimingsJson);
-    expect(first.version).toBe(1); expect(first.events).toHaveLength(6);
+    if (environment.production) expectNoCompletionTimings(f.page);
+    else {
+      expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 1, phase: 'read', outcome: 'failure', code: 'OTHER', status: 0 });
+      expect(f.page.completionTimingSummary).toContain('网络错误');
+      const first = JSON.parse(f.page.completionTimingsJson);
+      expect(first.version).toBe(1); expect(first.events).toHaveLength(6);
+    }
     expect(f.page.completionTimingsJson).not.toMatch(/private-fixture|fixture-target|completion-owner|device_1111/);
     await f.page.checkCompletionCloud();
-    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 2, phase: 'read', outcome: 'success', result: 'online' });
-    expect(f.page.completionDiagnostics.some(event => event.run === 1 && event.outcome === 'failure')).toBe(true);
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
+    if (environment.production) expectNoCompletionTimings(f.page);
+    else {
+      expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ run: 2, phase: 'read', outcome: 'success', result: 'online' });
+      expect(f.page.completionDiagnostics.some(event => event.run === 1 && event.outcome === 'failure')).toBe(true);
+    }
     expect(WiFiProv.provision).toHaveBeenCalledOnce();
     expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(2);
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled();
@@ -60,7 +74,9 @@ describe('safe completion stage timings', () => {
     const f = setup(), read = deferred<ReturnType<typeof response>>();
     f.management.readProvisioningCloudV2.mockReturnValueOnce(read.promise);
     const work = tracked(f.page.provision()); await turn();
-    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'read', outcome: 'enter' });
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    if (environment.production) expectNoCompletionTimings(f.page);
+    else expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'read', outcome: 'enter' });
     f.page.ionViewWillLeave(); const saved = f.page.completionTimingsJson;
     read.resolve(response()); await work;
     expect(f.page.completionTimingsJson).toBe(saved);
@@ -81,11 +97,19 @@ describe('SoftAP WebView network return', () => {
     const f = softAp(), close = deferred<void>();
     vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
     const work = tracked(f.page.provision()); await turn();
-    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
-    expect(f.page.completionDiagnostics.at(-1)?.phase).toBe('closeLocal');
-    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
-    close.resolve(); await turn();
-    expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'assertCloud', outcome: 'enter' });
+    try {
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+      expect(WiFiProv.getProvisioningNetworkState).not.toHaveBeenCalled();
+      if (environment.production) expectNoCompletionTimings(f.page);
+      else expect(f.page.completionDiagnostics.at(-1)?.phase).toBe('closeLocal');
+      expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    } finally {
+      // Always release the simulated native owner, even on assertion failure.
+      close.resolve(); await turn();
+    }
+    expect(WiFiProv.getProvisioningNetworkState).toHaveBeenCalledOnce();
+    if (environment.production) expectNoCompletionTimings(f.page);
+    else expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'assertCloud', outcome: 'enter' });
     window.dispatchEvent(new Event('online')); await turn();
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
     f.online(); await work;

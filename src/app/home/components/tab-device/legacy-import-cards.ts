@@ -1,8 +1,9 @@
 import { CommonModule } from '@angular/common';
-import { ChangeDetectionStrategy, Component, DestroyRef, OnInit } from '@angular/core';
-import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
+import { ChangeDetectionStrategy, Component, computed, DestroyRef, OnInit, signal } from '@angular/core';
+import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, RouterModule } from '@angular/router';
-import { filter } from 'rxjs';
+import { combineLatest, filter, map, startWith } from 'rxjs';
+import { LegacyDeviceCard, LegacyDeviceGrid } from '../../../core/components/legacy-device-card/legacy-device-card.component';
 import { legacyImportPath } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
@@ -11,28 +12,53 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
   selector: 'app-legacy-import-cards',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
-  imports: [CommonModule, RouterModule],
+  imports: [CommonModule, RouterModule, LegacyDeviceCard, LegacyDeviceGrid],
   template: `
-    @if (error) { <p role="alert">{{ error }} <button type="button" (click)="refresh()">重试</button></p> }
-    @for (record of imports.records | async; track path(record)) {
-      @if (!record.logicalDeviceId) {
-        <a class="source" [routerLink]="path(record)">
-          <strong>{{ record.snapshot.displayName || record.snapshot.deviceName }}</strong>
-          <span>已同步，待接入{{ record.snapshot.disabled ? ' · 已禁用' : '' }}</span>
-          @if (record.snapshot.issues?.length) { <span>资料有未完成项，点击核对</span> }
-        </a>
-      }
+    @if (state() === 'loading' && !cards().length) {
+      <p class="import-notice" role="status">正在读取旧设备资料…</p>
+    } @else if (state() === 'retry' || state() === 'denied') {
+      <div class="import-notice" role="status">
+        <span>{{ state() === 'denied' ? '暂时无法验证旧设备的访问权限，请检查当前账号。'
+          : '暂时无法更新旧设备资料。' }}</span>
+        <button type="button" (click)="refresh()">重试</button>
+      </div>
+    }
+    @if (cards().length) {
+      <app-legacy-device-grid>
+        @for (record of cards(); track path(record)) {
+          <a class="source" [legacyDeviceCard]="record" [routerLink]="path(record)"></a>
+        }
+      </app-legacy-device-grid>
     }
   `,
   styles: [`
     :host { display: block; }
-    .source { display: block; margin-bottom: 12px; padding: 16px; overflow-wrap: anywhere; color: var(--blinker-text-primary);
-      border: 1px solid var(--blinker-border); border-radius: var(--blinker-radius-card); background: var(--blinker-surface); text-decoration: none; }
-    .source span { display: block; margin-top: 6px; color: var(--ion-color-medium); font-size: 13px; }
+    app-legacy-device-grid { margin: 0 -7px 12px; padding-top: 10px; }
+    .import-notice button { color: var(--ion-color-primary); }
+    .import-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      margin: 0 0 12px; min-height: 44px; color: var(--blinker-text-secondary); font-size: 14px; }
+    .import-notice button { flex: none; min-width: 44px; min-height: 44px; background: transparent; }
   `],
 })
 export class LegacyImportCards implements OnInit {
-  error = '';
+  readonly state = signal<'loading' | 'ready' | 'retry' | 'denied'>('loading');
+  readonly cards = toSignal(combineLatest([
+    this.imports.records, this.data.deviceDataLoader.pipe(startWith(false)),
+  ]).pipe(map(([records]) => {
+    // A successful registration can precede the ordinary directory by a
+    // refresh (or an offline interval). Keep the source route until its exact
+    // target is represented. Names, artwork and device types are not IDs.
+    const represented = new Set(this.data.device?.list ?? []);
+    return records.filter(record => {
+      const id = record.logicalDeviceId;
+      if (!id) return true;
+      if (represented.has(id)) return false;
+      represented.add(id);
+      return true;
+    });
+  })), { requireSync: true });
+  readonly empty = computed(() => this.state() === 'ready' && !this.cards().length);
+  private loading?: { epoch: number; account?: string };
   readonly path = legacyImportPath;
   constructor(
     readonly imports: LegacyImportService,
@@ -50,14 +76,30 @@ export class LegacyImportCards implements OnInit {
       .subscribe(() => void this.refresh());
   }
   async refresh(): Promise<void> {
-    this.error = '';
-    if (!this.data.auth?.accessToken) return;
+    if (!this.data.auth?.accessToken) {
+      this.loading = undefined;
+      this.state.set('ready');
+      return;
+    }
     const epoch = this.data.sessionEpoch;
-    try { await this.imports.load(); }
-    catch {
-      if (epoch === this.data.sessionEpoch && this.imports.records.value.some(record => !record.logicalDeviceId)) {
-        this.error = '旧设备资料更新失败，请重试';
-      }
+    const account = this.data.auth.uuid;
+    if (this.loading?.epoch === epoch && this.loading.account === account) return;
+    const attempt = this.loading = { epoch, account };
+    const current = () => !this.destroyRef.destroyed && this.loading === attempt && this.data.sessionEpoch === epoch
+      && this.data.auth?.uuid === account;
+    this.state.set('loading');
+    try {
+      await this.imports.load();
+      if (current()) this.state.set('ready');
+    } catch (error) {
+      if (!current()) return;
+      const response = error as { httpStatus?: number; status?: number } | null;
+      const status = response?.httpStatus ?? response?.status;
+      // A gateway without migration support can still serve the normal device list.
+      if (status === 404 && !this.imports.records.value.length) this.state.set('ready');
+      else this.state.set(status === 401 || status === 403 ? 'denied' : 'retry');
+    } finally {
+      if (this.loading === attempt) this.loading = undefined;
     }
   }
 }

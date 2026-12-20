@@ -1,10 +1,12 @@
 import { BehaviorSubject, Subject } from 'rxjs';
+import type { DeviceDisplayMetadata } from '../../../core/device-v2/display-metadata';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import type { PageLayout } from '../../../core/device-v2/page-layout';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceConsole } from '../../../core/services/device-console.service';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
 import { DeviceComponentsPage } from './device-components.page';
+import { GatewayHttpError } from '../../../core/model/response.model';
 
 // Production methods and real layout validation; network, account, radio and
 // persistence are local doubles. No account, device or saved layout is loaded.
@@ -74,6 +76,213 @@ describe('component settings Console/legacy routing', () => {
     return { id, page, device, data, port, close, state, layout, record, devices, layouts, consoles,
       source, replace, toggle, oldApisUnused };
   }
+
+  async function aliasSetup(booleanVoltage = false) {
+    const f = setup(), { page, device, state, data } = f;
+    state.next({ ...state.value, endpoints: state.value.endpoints.map(field => ({
+      ...field, manifestKind: 0, manifestType: booleanVoltage && field.key === 'voltage' ? 0 : 2,
+    })) });
+    const metadata: DeviceDisplayMetadata = { logicalDeviceId: f.id, revision: 4, name: '测试设备',
+      capabilities: [
+        { key: 'temperature', kind: 0, type: 2, displayName: '客厅温度' },
+        { key: 'voltage', kind: 0, type: 0, displayName: '旧开关', trueLabel: '通', falseLabel: '断' },
+        { key: 'absent', kind: 1, type: 0, trueLabel: '开始', falseLabel: '停止' },
+      ] };
+    device.displayMetadata = structuredClone(metadata);
+    const read = vi.fn(async () => structuredClone(metadata));
+    const save = vi.fn(async (value: DeviceDisplayMetadata) => structuredClone({ ...value, revision: value.revision + 1 }));
+    const authChanged = new Subject<void>();
+    const publish = vi.fn((saved: DeviceDisplayMetadata) => {
+      device.displayMetadata = structuredClone(saved);
+      data.deviceDataLoader.next(true);
+    });
+    Object.assign(page, { management: { getDisplayMetadataV2: read, saveDisplayMetadataV2: save } });
+    Object.assign(data, { updateDeviceV2DisplayMetadata: publish, authDataChanged: authChanged });
+    await page.load();
+    page.ngOnInit();
+    await page.loadAliases();
+    publish.mockClear();
+    const row = (key: string) => page.rows.find(item => item.key === key)!.alias!;
+    return { ...f, metadata, read, save, publish, row, authChanged };
+  }
+
+  it('saves the name and both boolean labels together, with independent clearing and no layout write', async () => {
+    const f = await aliasSetup(true);
+    Object.assign(f.row('voltage'), { displayName: ' 水泵 ', trueLabel: ' 浇水中 ', falseLabel: ' ' });
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledTimes(1);
+    expect(f.save.mock.calls[0][0]).toEqual({ ...f.metadata, capabilities: [
+      f.metadata.capabilities[0], { key: 'voltage', kind: 0, type: 0, displayName: '水泵', trueLabel: '浇水中' },
+      f.metadata.capabilities[2],
+    ] });
+    expect(f.row('voltage').falseLabel).toBeUndefined();
+    f.page.aliasSaved = false;
+    Object.assign(f.row('voltage'), { displayName: '', trueLabel: '', falseLabel: '待机' });
+    await f.page.saveAliases();
+    expect(f.row('voltage')).toEqual({ key: 'voltage', kind: 0, type: 0, falseLabel: '待机' });
+    expect(f.layouts.saveCandidate).not.toHaveBeenCalled();
+  });
+
+  it('allows correcting invalid text locally but blocks a malformed receipt after dispatch', async () => {
+    const f = await aliasSetup(true);
+    f.row('voltage').trueLabel = 'a'.repeat(81);
+    await f.page.saveAliases();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.page.aliasNeedsReload).toBe(false);
+    f.row('voltage').trueLabel = '运行';
+    f.save.mockRejectedValueOnce(Error('DEVICE_V2_DISPLAY_INVALID'));
+    await f.page.saveAliases();
+    expect(f.page.aliasNeedsReload).toBe(true);
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+  });
+
+  it.each([409, 503])('holds the draft after an unconfirmed or stale write (%i) until a fresh GET', async status => {
+    const f = await aliasSetup(true);
+    f.row('voltage').trueLabel = '运行';
+    f.save.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'FAILED', message: 'busy' }));
+    await f.page.saveAliases();
+    expect(f.page.aliasError).toContain('重新读取');
+    expect(f.row('voltage').trueLabel).toBe('运行');
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+    expect(f.publish).not.toHaveBeenCalled();
+    await f.page.loadAliases();
+    expect(f.row('voltage').trueLabel).toBe('通');
+  });
+
+  it.each(['read', 'write'])('retires the private alias form on a denied %s', async action => {
+    const f = await aliasSetup(true);
+    const denial = new GatewayHttpError({ httpStatus: 403, code: 'DENIED', message: 'private' });
+    if (action === 'read') { f.read.mockRejectedValueOnce(denial); await f.page.loadAliases(); }
+    else { f.save.mockRejectedValueOnce(denial); await f.page.saveAliases(); }
+    expect(f.page.aliases).toBeUndefined();
+    expect(f.page.aliasError).toContain('权限');
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledTimes(action === 'read' ? 0 : 1);
+  });
+
+  it('edits the current field when a key changes type without borrowing or erasing the old labels', async () => {
+    const f = await aliasSetup();
+    expect(f.row('voltage')).toEqual({ key: 'voltage', kind: 0, type: 2 });
+    expect(f.page.otherAliases(f.page.rows).map(a => a.key)).toEqual(['absent']);
+    f.row('temperature').displayName = '  ';
+    await f.page.saveAliases();
+    const first = f.save.mock.calls[0][0];
+    expect(first.capabilities).toEqual(f.metadata.capabilities.slice(1));
+    expect(f.row('temperature')).toEqual({ key: 'temperature', kind: 0, type: 2 });
+    expect(f.page.aliasSaved).toBe(true);
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+    f.row('voltage').displayName = '  电池电压  ';
+    f.page.aliasSaved = false;
+    await f.page.saveAliases();
+    const second = f.save.mock.calls[1][0];
+    expect(second.revision).toBe(5);
+    expect(second.capabilities).toEqual([
+      { key: 'voltage', kind: 0, type: 2, displayName: '电池电压' }, f.metadata.capabilities[2],
+    ]);
+    expect(f.row('voltage').displayName).toBe('电池电压');
+    expect(f.page.layout).toEqual(f.layout);
+    expect(f.consoles.save).not.toHaveBeenCalled();
+  });
+
+  it('cancels an unsaved rename without touching the device, including labels on unlisted keys', async () => {
+    const f = await aliasSetup();
+    f.row('temperature').displayName = '书房';
+    f.page.otherAliases(f.page.rows).find(a => a.key === 'absent')!.displayName = '热水器';
+    f.page.cancelAliases();
+    await f.page.saveAliases();
+    expect(f.save).not.toHaveBeenCalled();
+    expect(f.device.displayMetadata).toEqual(f.metadata);
+    expect(f.page.aliases).toBeUndefined();
+    await f.page.loadAliases();
+    expect(f.row('temperature').displayName).toBe('客厅温度');
+    expect(f.page.otherAliases(f.page.rows)).toEqual([f.metadata.capabilities[2]]);
+  });
+
+  it.each(['epoch', 'device', 'manifest', 'leave'] as const)(
+    'rejects a stale name draft before dispatch after %s changes', async change => {
+      const f = await aliasSetup();
+      f.row('temperature').displayName = '过时草稿';
+      if (change === 'epoch') f.data.sessionEpoch++;
+      if (change === 'device') f.data.getDevice.mockReturnValue({ ...f.device, config: { ...f.device.config } });
+      if (change === 'manifest') f.state.next({ ...f.state.value, manifestFingerprint: 'cd'.repeat(32) });
+      if (change === 'leave') f.page.ionViewDidLeave();
+      await f.page.saveAliases();
+      expect(f.save).not.toHaveBeenCalled();
+      expect(f.publish).not.toHaveBeenCalled();
+      expect(f.page.aliases).toBeUndefined();
+    });
+
+  it('keeps local edits through a same-device catalog refresh but discards them on logout', async () => {
+    const f = await aliasSetup();
+    f.row('temperature').displayName = '未保存';
+    f.data.getDevice.mockReturnValue({ ...f.device });
+    f.data.deviceDataLoader.next(true);
+    f.authChanged.next();
+    expect(f.row('temperature').displayName).toBe('未保存');
+    f.data.sessionEpoch++;
+    f.authChanged.next();
+    expect(f.page.aliases).toBeUndefined();
+    await f.page.saveAliases();
+    expect(f.save).not.toHaveBeenCalled();
+  });
+
+  it('never submits a draft captured in another region', async () => {
+    const initial = localStorage.getItem('service-region');
+    try {
+      localStorage.setItem('service-region', 'China');
+      const f = await aliasSetup();
+      f.row('temperature').displayName = '旧区域';
+      localStorage.setItem('service-region', 'Global');
+      await f.page.saveAliases();
+      expect(f.save).not.toHaveBeenCalled();
+      expect(f.page.aliases).toBeUndefined();
+    } finally {
+      if (initial === null) localStorage.removeItem('service-region');
+      else localStorage.setItem('service-region', initial);
+    }
+  });
+
+  it('does not publish a late save or clear a second read while a different visit is active', async () => {
+    const f = await aliasSetup();
+    const write = deferred<DeviceDisplayMetadata>(), read = deferred<DeviceDisplayMetadata>();
+    f.save.mockReturnValueOnce(write.promise);
+    f.row('temperature').displayName = '上一次';
+    const saving = f.page.saveAliases();
+    f.page.ionViewDidLeave();
+    f.page.ionViewWillEnter();
+    await vi.waitFor(() => expect(f.page.loading).toBe(false));
+    f.read.mockReturnValueOnce(read.promise);
+    const reading = f.page.loadAliases();
+    write.resolve({ ...f.save.mock.calls[0][0], revision: 5 });
+    await saving;
+    expect(f.publish).not.toHaveBeenCalled();
+    expect(f.page.aliasBusy).toBe(true);
+    read.resolve({ ...f.metadata, revision: 6 });
+    await reading;
+    expect(f.page.aliases?.revision).toBe(6);
+    expect(f.row('temperature').displayName).toBe('客厅温度');
+    expect(f.page.aliasBusy).toBe(false);
+  });
+
+  it('refuses a stale read or a superseded write receipt after another view saves a newer revision', async () => {
+    const f = await aliasSetup(), write = deferred<DeviceDisplayMetadata>();
+    f.save.mockReturnValueOnce(write.promise);
+    f.row('temperature').displayName = '本地草稿';
+    const saving = f.page.saveAliases();
+    f.device.displayMetadata = { ...f.metadata, revision: 9 };
+    write.resolve({ ...f.save.mock.calls[0][0], revision: 5 });
+    await saving;
+    expect(f.publish).not.toHaveBeenCalled();
+    expect(f.row('temperature').displayName).toBe('本地草稿');
+    await f.page.saveAliases();
+    expect(f.save).toHaveBeenCalledOnce();
+    await f.page.loadAliases();
+    expect(f.row('temperature').displayName).toBe('本地草稿');
+    expect(f.page.aliasError).toContain('重新读取');
+  });
 
   it('loads cloud owner config and layout together through Console without either old API', async () => {
     const f = setup(), before = f.source(); before.uiConfig.hiddenEndpointKeys = ['temperature']; f.replace(before);

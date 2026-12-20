@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { AlertController, NavController, ToastController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
+import { environment } from '../../../environments/environment';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
 import { wiFiProvCompletionResult, WiFiProvOfficialReceipt, WiFiProvCompletionResult } from '../../core/device-v2/provisioning/wifiprov-completion';
 import { DataService } from '../../core/services/data.service';
@@ -55,9 +56,15 @@ describe('onboarding completion real production template', () => {
     const f = await render('confirmed', 'online');
     f.page.localDiagnostics = [{ run: 2, phase: 'connect', outcome: 'failure', elapsedMs: 413, code: 'OTHER' }];
     f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
-    const timing = f.element.querySelector<HTMLElement>('[data-provisioning-local-timings]')!;
-    expect(timing.textContent).toContain('连接配网设备 · 失败 · 413 ms');
-    expect(JSON.parse(timing.dataset['provisioningLocalTimings']!).events).toHaveLength(1);
+    const timing = f.element.querySelector<HTMLElement>('[data-provisioning-local-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.element.textContent).not.toContain('413 ms');
+    } else {
+      expect(timing?.textContent).toContain('连接配网设备 · 失败 · 413 ms');
+      expect(JSON.parse(timing!.dataset['provisioningLocalTimings']!).events).toHaveLength(1);
+    }
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备已上线');
   });
 
   it('renders scan cooldown and safe phase timings beside a disabled scan command', async () => {
@@ -71,19 +78,29 @@ describe('onboarding completion real production template', () => {
     const button = f.element.querySelector<HTMLButtonElement>('.scan-options .primary-button')!;
     expect(button.disabled).toBe(true); button.click(); expect(scan).not.toHaveBeenCalled();
     expect(f.element.querySelector('[data-ble-scan-retry-seconds]')?.textContent).toContain('30 秒');
-    const timing = f.element.querySelector<HTMLElement>('[data-ble-scan-timings]')!;
-    expect(timing.textContent).toContain('原生扫描启动');
-    expect(JSON.parse(timing.dataset['bleScanTimings']!).events.at(-1)).toMatchObject({ code: 'BLE_SCAN_THROTTLED' });
+    const timing = f.element.querySelector<HTMLElement>('[data-ble-scan-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.element.textContent).not.toContain('原生扫描启动');
+    } else {
+      expect(timing?.textContent).toContain('原生扫描启动');
+      expect(JSON.parse(timing!.dataset['bleScanTimings']!).events.at(-1)).toMatchObject({ code: 'BLE_SCAN_THROTTLED' });
+    }
   });
 
   it('exposes compact safe timing data without adding an action or changing the result', async () => {
     const f = await render('confirmed', 'unavailable', 'read-error');
     f.page.completionDiagnostics = [{ run: 1, phase: 'read', outcome: 'failure', elapsedMs: 37, code: 'OTHER', status: 0 }];
     f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
-    const timing = f.card.querySelector<HTMLElement>('[data-provisioning-timings]')!;
-    expect(timing.textContent).toContain('37 ms');
-    expect(timing.textContent).toContain('网络错误');
-    expect(JSON.parse(timing.dataset['provisioningTimings']!)).toMatchObject({ version: 1, events: [{ phase: 'read', status: 0 }] });
+    const timing = f.card.querySelector<HTMLElement>('[data-provisioning-timings]');
+    if (environment.production) {
+      expect(timing).toBeNull();
+      expect(f.card.textContent).not.toContain('37 ms');
+    } else {
+      expect(timing?.textContent).toContain('37 ms');
+      expect(timing?.textContent).toContain('网络错误');
+      expect(JSON.parse(timing!.dataset['provisioningTimings']!)).toMatchObject({ version: 1, events: [{ phase: 'read', status: 0 }] });
+    }
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('云端尚未就绪');
     expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
   });
@@ -186,6 +203,19 @@ describe('onboarding completion real production template', () => {
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
   });
 
+  it.each(['confirmed', 'rejected'] as const)('keeps the %s receipt and suggests restarting the app for a persistent process binding', async receipt => {
+    const f = await render(receipt, receipt === 'confirmed' ? 'blocked' : 'unconfirmed');
+    Object.assign(f.page, { closeFailed: true, softApCloudLease: {}, softApIsolatedOwner: {},
+      softApNetworkUnconfirmed: true, nativeWiFiFailureReason: 'AUTH_FAILED' });
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.card.textContent).toContain('重新打开 App');
+    expect(f.card.textContent).toContain(receipt === 'confirmed' ? '设备已确认连接' : '密码或认证失败');
+    expect(f.card.textContent).not.toContain('再次检查状态');
+    expect(f.card.querySelector('[data-action="check-close"]')).toBeNull();
+    expect(f.card.querySelector<HTMLButtonElement>('[data-action="return-to-devices"]')?.disabled).toBe(false);
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
+  });
+
   it('gives an explicit device rejection a visible return path without a Cloud or write action', async () => {
     const f = await render('rejected', 'unconfirmed');
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备未能连接 Wi-Fi');
@@ -197,6 +227,23 @@ describe('onboarding completion real production template', () => {
     expect(f.card.textContent).toContain('设备明确拒绝');
     expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled(); expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+  });
+
+  it('offers separate close verification only for a recoverable local release, never configuration replay', async () => {
+    const f = await render('confirmed', 'blocked', 'context-changed');
+    expect(f.card.querySelector('[data-action="check-close"]')).toBeNull();
+    vi.spyOn(f.page, 'canRetryCompletionClose', 'get').mockReturnValue(true);
+    const close = vi.spyOn(f.page, 'retryCompletionClose').mockResolvedValue(undefined);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const action = f.card.querySelector<HTMLButtonElement>('[data-action="check-close"]')!;
+    expect(action.textContent).toContain('核对热点关闭状态');
+    expect(f.card.textContent).not.toContain('再次检查状态');
+    action.click(); expect(close).toHaveBeenCalledOnce();
+    f.page.retryingCompletionClose = true;
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(action.disabled).toBe(true);
+    action.click(); expect(close).toHaveBeenCalledOnce();
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
   });
 
   it('keeps reset guidance folded and separates restart, network reset and identity erasure', async () => {

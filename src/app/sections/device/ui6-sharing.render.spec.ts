@@ -31,6 +31,7 @@ const modalViews: { destroy(): void }[] = [];
 async function render(kind: 'manager' | 'device' | 'invitation', authenticated = true) {
   const device: any = { cloudEnabled: true, config: { mode: 'bbp2', customName: '客厅设备与长名称', isShared: false } };
   const data: any = { auth: authenticated ? { uuid: 'ui6-account', accessToken: 'fixture' } : null, sessionEpoch: 1,
+    hasLeftShare: () => false,
     authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
     device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
   const sharing = { listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
@@ -146,6 +147,16 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelector('.public-card')).toBeNull(); expect(f.element.querySelector('.invite-actions')).toBeNull();
     expect(f.element.querySelector('.sharing-heading h1')?.textContent).toBe(f.device.config.customName);
   });
+  it('removes cached member names and grant controls when an owner device becomes shared', async () => {
+    const f = await render('device');
+    f.data.share.byDevice[ID] = { shares: [{ shareId: 's', memberRef: '旧成员', state: 'active', role: 'operator' }],
+      invitations: [{ invitationId: 'i', role: 'viewer', expiresAt: Date.now() + 1000 }] };
+    await update(f);
+    expect(f.element.querySelectorAll('.member-row')).toHaveLength(2);
+    f.device.config.isShared = true; f.data.deviceDataLoader.next(true); await update(f);
+    expect(f.element.querySelector('.member-row')).toBeNull();
+    expect(f.element.textContent).not.toContain('旧成员');
+  });
 
   it('retains full public links and disables unavailable reads without hiding public-access risk', async () => {
     const f = await render('device'); f.page.publicAccessEnabled = true;
@@ -216,10 +227,16 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelectorAll('.invitation-actions ion-button')).toHaveLength(0);
   });
 
-  it('keeps accepted state and sync feedback when opening fails, retrying only the original directory-read path', async () => {
-    const f = await render('invitation'); f.users.getAllInfo.mockResolvedValue(false);
+  it('keeps accepted state and shows a retry without another tap after a delayed inventory failure', async () => {
+    const f = await render('invitation');
+    let finish!: (loaded: boolean) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
     f.invitation.state.set({ phase: 'accepted', result: { logicalDeviceId: ID, share: { state: 'active' }, realtimeRefreshPending: true } });
-    await f.page.openDevice(); await f.fixture.whenStable();
+    const opening = f.page.openDevice();
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('ion-button')?.textContent).toBe('正在进入…');
+    finish(false);
+    await opening; await f.fixture.whenStable();
     expect(f.element.querySelector('.status-panel h1')?.textContent).toBe('已接受分享');
     expect(f.element.querySelector('.sync-notice')?.textContent).toBe('设备权限同步中');
     expect(f.element.querySelector('.open-error')?.textContent).toContain('分享已领取');

@@ -1,3 +1,27 @@
 @use '../ota/ota-surface' as ota;
 
 @include ota.page;
+
+.wifi-protocol {
+  margin-top: 0;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  button { justify-content: center; padding-inline: 8px; gap: 6px; }
+  .active { color: var(--ota-accent); }
+}
+.signed-fields {
+  p { margin: 0 0 16px; color: var(--blinker-text-secondary); overflow-wrap: anywhere; }
+  dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; }
+  dt { color: var(--blinker-text-secondary); }
+  dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+  textarea {
+    border: 1px solid transparent;
+    border-radius: 12px;
+    background: var(--blinker-surface-muted);
+    padding: 12px;
+    font: inherit;
+    color: inherit;
+    resize: vertical;
+    overflow-wrap: anywhere;
+    &:focus { outline: 2px solid var(--ota-accent); }
+  }
+}

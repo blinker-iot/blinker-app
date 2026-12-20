@@ -139,6 +139,7 @@ export class WidgetInspectorComponent {
   // Common options with dedicated controls are left out of the generic list.
   get specific(): PageWidgetOptionKey[] {
     if (this.variant === 'mode' && this.options.style === 'dropdown') return ['style'];
+    if (this.variant === 'text' && this.numericField) return ['placeholder', 'actionText'];
     return [...VARIANT_WIDGET_OPTIONS[this.variant]];
   }
   get currentOptions(): PageWidgetOptionKey[] { return this.specific.filter(key => !ADVANCED_OPTIONS.has(key)); }
@@ -160,7 +161,12 @@ export class WidgetInspectorComponent {
   }
 
   get json(): string { return JSON.stringify(this.widget, null, 2); }
-  variantLabel(variant: string): string { return VARIANT_LABELS[variant as PageWidgetVariant] ?? variant; }
+  private get numericField(): boolean { return this.field?.valueType === 'integer' || this.field?.valueType === 'number'; }
+  variantLabel(variant: string): string {
+    if (variant === 'text' && this.numericField) return '数值键盘输入';
+    if (variant === 'mode' && this.options.style === 'dropdown') return '下拉菜单';
+    return VARIANT_LABELS[variant as PageWidgetVariant] ?? variant;
+  }
   valueLabel(value: string): string { return VALUE_LABELS[value] ?? value; }
 
   rule(key: PageWidgetOptionKey): OptionRule { return PAGE_WIDGET_OPTION_RULES[key]; }

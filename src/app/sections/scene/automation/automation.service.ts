@@ -49,18 +49,17 @@ export class AutomationService implements OnDestroy {
       reviewed: undefined, nextAfter: null, error: '', notice: '' });
   }
   ngOnDestroy(): void { this.close(); this.subscription.unsubscribe(); }
-  private async run(work: (signal: AbortSignal) => Promise<void>, refreshConfirmed = false): Promise<void> {
+  private async run(work: (signal: AbortSignal) => Promise<void | 'refresh-list'>): Promise<void> {
     const c = this.controller; if (!c || this.state().busy) return;
     this.patch({ busy: true, error: '', notice: '' });
-    let completed = false;
-    try { await work(c.signal); completed = true; }
+    let refreshList = false;
+    try { refreshList = await work(c.signal) === 'refresh-list'; }
     catch (error) { if (this.current(c.signal)) this.patch({ error: automationErrorText(error) }); }
     finally {
       if (this.current(c.signal)) {
-        if (completed && refreshConfirmed) {
-          // The client has already verified the write and settled its durable
-          // intent. Neither list I/O nor a redundant journal read holds up its
-          // confirmation; this read retains the same page/account owner.
+        if (refreshList) {
+          // A verified detail (including a conflicting newer revision) is
+          // independent of the subsequent list and journal reads.
           void this.refreshConfirmedList(c.signal);
         } else {
           try {
@@ -95,14 +94,14 @@ export class AutomationService implements OnDestroy {
     try { await this.list(signal, this.state().retired); }
     catch {
       if (this.current(signal)) this.patch({ ready: false,
-        refreshError: '列表尚未更新；已确认的配置保持，不会重复提交。请重新读取列表。' });
+        refreshError: '列表尚未更新。已保留核对结果，请重新读取列表，不会重复提交。' });
     }
     // Preserve all other unresolved intents, even if the list read failed.
     if (!this.current(signal)) return;
     try { const pending = await this.client.pending(); if (this.current(signal)) this.patch({ pending }); }
     catch {
       if (this.current(signal)) this.patch({ ready: false,
-        refreshError: '本地请求记录尚未读取；已确认的配置保持，未确认请求不会被清除。请重新读取列表。' });
+        refreshError: '本地请求记录尚未读取。已保留核对结果和待确认请求，请重新读取列表。' });
     } finally {
       if (this.current(signal)) this.patch({ busy: false, refreshing: false });
     }
@@ -174,6 +173,12 @@ export class AutomationService implements OnDestroy {
     if (!this.state().ready || rule.retiredAtMs !== null) return;
     await this.submit({ ruleId: rule.ruleId, operation: 'retire', body: { expectedRevision: rule.definitionRevision } });
   }
+  // Only after the client has persisted removal of this exact request.
+  private settled(intent: AutomationIntent, detail: AutomationDetail, notice: string): 'refresh-list' {
+    this.patch({ detail, reviewed: undefined, notice,
+      pending: this.state().pending.filter(pending => pending.ruleId !== intent.ruleId) });
+    return 'refresh-list';
+  }
   private async submit(intent: AutomationIntent): Promise<boolean> {
     const c = this.controller;
     let confirmed = false;
@@ -181,25 +186,30 @@ export class AutomationService implements OnDestroy {
       const detail = await this.client.submit(intent, signal);
       if (!this.current(signal)) return;
       confirmed = true;
-      this.patch({ detail, reviewed: undefined, notice: '配置已保存。',
-        pending: this.state().pending.filter(pending => pending.ruleId !== intent.ruleId) });
-    }, true);
+      return this.settled(intent, detail, '配置已保存。');
+    });
     return confirmed && !!c && this.current(c.signal);
   }
   async recover(intent: AutomationIntent, retry = false): Promise<void> {
     await this.run(async signal => {
       const result = await this.client.recover(intent.ruleId, retry, signal);
       if (!this.current(signal)) return;
-      this.patch({ detail: result.detail, reviewed: result.outcome === 'changed' ? intent : undefined,
-        notice: result.outcome === 'confirmed' ? '已核对原请求，显示当前配置。' : result.outcome === 'changed'
-          ? '规则已存在较新配置，请核对详情。不会自动覆盖或重发原操作。' : '尚未确认原写入；可稍后查询，或明确恢复同一请求。' });
-      await this.list(signal, this.state().retired);
+      if (result.outcome === 'confirmed' && result.detail)
+        return this.settled(intent, result.detail, '已核对原请求，显示当前配置。');
+      if (result.outcome === 'changed' && result.detail) {
+        this.patch({ detail: result.detail, reviewed: intent,
+          notice: '规则已存在较新配置，请核对详情。不会自动覆盖或重发原操作。' });
+        return 'refresh-list' as const;
+      }
+      this.patch({ detail: result.detail, reviewed: undefined, notice: '尚未确认原写入；可稍后查询，或明确恢复同一请求。' });
+      return this.list(signal, this.state().retired);
     });
   }
   async acceptChanged(intent: AutomationIntent): Promise<void> {
     await this.run(async signal => {
       const detail = await this.client.acceptChanged(intent, signal);
-      if (this.current(signal)) this.patch({ detail, reviewed: undefined, notice: '仅停止本机请求跟踪；云端规则与执行没有被取消。' });
+      if (!this.current(signal)) return;
+      return this.settled(intent, detail, '仅停止本机请求跟踪；云端规则与执行没有被取消。');
     });
   }
 }

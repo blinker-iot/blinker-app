@@ -64,7 +64,15 @@ async function renderFeedback(draft: ReturnType<typeof exactDraft> | null = exac
   ] }).compileComponents();
   const fixture = TestBed.createComponent(FeedbackPage);
   fixture.autoDetectChanges(); await fixture.whenStable();
+  await vi.waitFor(() => expect(fixture.componentInstance.diagnosticsLoading).toBe(false));
+  expect(fixture.componentInstance.diagnosticsSnapshot?.schema).toBe('app-feedback-diagnostics/2');
   return { fixture, page: fixture.componentInstance, element: fixture.nativeElement as HTMLElement, feedback, navigation };
+}
+
+function expectEditableDraft(page: FeedbackPage, fields = exactDraft()) {
+  expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual({
+    ...fields, includeDiagnostics: true, diagnosticsSnapshot: page.diagnosticsSnapshot, submissionRecorded: false,
+  });
 }
 
 function message(overrides: Partial<MessageItem> = {}): MessageItem {
@@ -77,7 +85,7 @@ function message(overrides: Partial<MessageItem> = {}): MessageItem {
 function messageService() {
   return { sessionEpoch: 1, items: [] as MessageItem[],
     summary: { total: 0, categories: {} as Record<string, number>, beforeCursor: null },
-    unreadTotal: 0, hasMore: false, hasLoaded: true, loading: false, loadingMore: false,
+    unreadTotal: 0, unreadUnavailable: false, hasMore: false, hasLoaded: true, loading: false, loadingMore: false,
     errorMessage: null as string | null,
     init: vi.fn(async () => undefined), loadFirst: vi.fn(async () => undefined),
     refresh: vi.fn(async () => undefined), loadMore: vi.fn(async () => undefined),
@@ -120,10 +128,11 @@ describe('UI36 feedback production template preserves local draft and submission
     expect(f.element.querySelector<HTMLInputElement>('#feedback-title')?.value).toBe(draft.title);
     expect(f.element.querySelector<HTMLTextAreaElement>('#feedback-content')?.value).toBe(draft.content);
     // Native email inputs sanitize surrounding whitespace on display; loading
-    // the existing draft must not rewrite the backing model or stored bytes.
+    // the existing draft must preserve its original fields alongside the preview.
     expect(f.element.querySelector<HTMLInputElement>('#feedback-email')?.value).toBe(draft.email.trim());
     expect(f.page.email).toBe(draft.email);
-    expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual(draft);
+    expectEditableDraft(f.page, draft);
+    await vi.waitFor(() => expect(f.element.querySelector('.diagnostics-preview')?.textContent).toBe(f.page.diagnosticsPreview));
     expect(f.element.querySelector('#feedback-title-count')?.textContent).toContain(`${draft.title.length}/80`);
     expect(f.element.querySelector('#feedback-content-count')?.textContent).toContain(`${draft.content.length}/2000`);
     for (const id of ['feedback-type-heading', 'feedback-content-heading']) {
@@ -142,7 +151,7 @@ describe('UI36 feedback production template preserves local draft and submission
     await type(f.fixture, f.element.querySelector<HTMLTextAreaElement>('#feedback-content')!, content);
     await type(f.fixture, f.element.querySelector<HTMLInputElement>('#feedback-email')!, email);
     f.element.querySelectorAll<HTMLButtonElement>('.type-option')[1].click(); await f.fixture.whenStable();
-    expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual({ feedbackType: 'account', title, content, email: email.trim() });
+    expectEditableDraft(f.page, { feedbackType: 'account', title, content, email: email.trim() });
     expect(f.element.querySelector('.type-option[aria-checked="true"]')?.textContent).toContain('账户问题');
     expect(f.feedback.newFeedback).not.toHaveBeenCalled();
   });
@@ -166,9 +175,9 @@ describe('UI36 feedback production template preserves local draft and submission
     f.feedback.newFeedback.mockResolvedValue(null);
     await submitAndRender(f);
     await vi.waitFor(() => expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('提交失败'));
-    expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual(exactDraft());
+    expectEditableDraft(f.page);
     expect(f.element.querySelector<HTMLInputElement>('#feedback-title')?.value).toBe(exactDraft().title);
-    f.feedback.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 36 });
+    f.feedback.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 36, diagnosticsStatus: 'CONFIRMED' });
     await submitAndRender(f);
     await vi.waitFor(() => expect(f.element.querySelector('.success-card')).not.toBeNull());
     expect(f.feedback.newFeedback).toHaveBeenCalledTimes(2);
@@ -182,7 +191,7 @@ describe('UI36 feedback production template preserves local draft and submission
     await submitAndRender(f);
     await vi.waitFor(() => expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('网络连接异常'));
     expect(f.element.querySelector<HTMLTextAreaElement>('#feedback-content')?.value).toBe(exactDraft().content);
-    expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual(exactDraft());
+    expectEditableDraft(f.page);
     expect(f.element.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(false);
   });
 
@@ -206,10 +215,27 @@ describe('UI36 feedback production template preserves local draft and submission
   });
 
   for (const status of ['complete', 'partial'] as const) {
-    it(`treats ${status} as accepted, clears only this draft and offers the existing return action`, async () => {
+    it(`keeps ${status} from a legacy gateway without a log receipt and prevents duplicate submission`, async () => {
       const f = await renderFeedback();
       localStorage.setItem(unrelatedKey, 'LOCAL_FIXTURE_keep');
       f.feedback.newFeedback.mockResolvedValue({ status, feedbackId: 36 });
+      await submitAndRender(f);
+      expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('请勿重复提交');
+      expect(f.element.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+      expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual({
+        ...exactDraft(), includeDiagnostics: true, diagnosticsSnapshot: f.page.diagnosticsSnapshot,
+        submissionRecorded: true, submissionStatus: status, diagnosticsReceipt: 'UNCONFIRMED',
+      });
+      await submitAndRender(f);
+      expect(f.feedback.newFeedback).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem(unrelatedKey)).toBe('LOCAL_FIXTURE_keep');
+    });
+  }
+
+  it('clears only this draft after complete delivery with a log receipt and offers the return action', async () => {
+      const f = await renderFeedback();
+      localStorage.setItem(unrelatedKey, 'LOCAL_FIXTURE_keep');
+      f.feedback.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 36, diagnosticsStatus: 'CONFIRMED' });
       await submitAndRender(f);
       await vi.waitFor(() => expect(f.element.querySelector('.success-card')).not.toBeNull());
       expect(f.element.querySelector('.feedback-form')).toBeNull();
@@ -220,11 +246,28 @@ describe('UI36 feedback production template preserves local draft and submission
       expect(f.navigation.navigateBack).toHaveBeenCalledWith('/home/profile');
       f.fixture.destroy();
       expect(localStorage.getItem(draftKey)).toBeNull();
-    });
-  }
+  });
 });
 
 describe('UI36 message production template preserves list, detail and session boundaries', () => {
+  it('keeps messages available without claiming a stale unread count or offering a bulk action', async () => {
+    const f = await renderMessages(service => {
+      service.items = [message()];
+      service.unreadUnavailable = true;
+      service.unreadTotal = 8;
+      service.summary.categories = { device_sharing: 8 };
+    });
+    expect(f.element.querySelector('.message-open')).toBeTruthy();
+    expect(f.element.textContent).toContain('未读数暂不可用');
+    expect(f.element.textContent).not.toContain('8 条未读');
+    expect(f.element.textContent).not.toContain('分享 8');
+    expect((f.element.querySelector('.header-action') as any).disabled).toBe(true);
+    await f.page.markAllRead();
+    expect(f.service.markAllRead).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.status-banner button')!.click();
+    expect(f.service.loadFirst).toHaveBeenCalledTimes(1);
+  });
+
   afterEach(() => TestBed.resetTestingModule());
 
   it('shows the existing loading state without exposing an empty state or making write calls', async () => {

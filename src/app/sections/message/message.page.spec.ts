@@ -1,4 +1,6 @@
 import 'zone.js';
+import { Capacitor } from '@capacitor/core';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -19,17 +21,28 @@ import { BehaviorSubject, EMPTY } from 'rxjs';
 import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
 import { MessageService } from './message.service';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
+import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { TabProfileComponent } from '../../home/components/tab-profile/tab-profile';
+
+vi.mock('capacitor-native-settings', () => ({
+  AndroidSettings: { AppNotification: 'app_notification' },
+  NativeSettings: { openAndroid: vi.fn() },
+}));
 
 describe('MessagePage', () => {
   let fixture: ComponentFixture<MessagePage>;
   let page: MessagePage;
   let service: ReturnType<typeof createMessageService>;
   let queryParamMap: BehaviorSubject<ParamMap>;
+  let prepareRecovery: ReturnType<typeof vi.fn>;
+  let active: BehaviorSubject<boolean>;
 
   beforeEach(async () => {
     service = createMessageService();
+    prepareRecovery = vi.fn();
+    active = new BehaviorSubject(true);
     queryParamMap = new BehaviorSubject(convertToParamMap({}));
 
     await TestBed.configureTestingModule({
@@ -43,6 +56,8 @@ describe('MessagePage', () => {
           useValue: { queryParamMap },
         },
         { provide: MessageService, useValue: service },
+        { provide: AppVisibilityService, useValue: { active } },
+        { provide: NtfyService, useValue: { prepareNotificationRecovery: prepareRecovery } },
         { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
       ],
     }).compileComponents();
@@ -65,6 +80,155 @@ describe('MessagePage', () => {
     service.notificationPending = false;
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent).not.toContain('通知订阅状态待确认');
+  });
+
+  it('explains disabled system alerts without offering to replace a working subscription', () => {
+    service.notificationPermissionRequired = true;
+    service.items = [message()];
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(banner?.textContent).toContain('系统设置');
+    expect(banner?.textContent).toContain('站内消息');
+    expect(banner.querySelector('button')).toBeNull();
+    expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
+    expect(prepareRecovery).not.toHaveBeenCalled();
+    service.notificationPermissionRequired = false;
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toContain('系统设置');
+  });
+
+  it('only opens Android settings on request and keeps the inbox available if settings cannot open', async () => {
+    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const open = vi.mocked(NativeSettings.openAndroid).mockRejectedValueOnce(new Error('unavailable'));
+    try {
+      service.notificationPermissionRequired = true;
+      service.items = [message()];
+      createFixture();
+      const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+      expect(banner.textContent).toContain('消息提醒（默认）');
+      expect(open).not.toHaveBeenCalled();
+      const button = banner.querySelector('button')!;
+      button.click(); button.click();
+      await vi.waitFor(() => expect(page.notificationSettingsFailed).toBe(true));
+      fixture.detectChanges();
+      expect(open).toHaveBeenCalledTimes(1);
+      expect(open).toHaveBeenCalledWith({ option: AndroidSettings.AppNotification });
+      expect(banner.textContent).toContain('应用管理');
+      expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
+      expect(prepareRecovery).not.toHaveBeenCalled();
+      service.notificationPermissionRequired = false;
+      await page.openNotificationSettings();
+      expect(open).toHaveBeenCalledTimes(1);
+    } finally {
+      platform.mockRestore();
+      open.mockReset();
+    }
+  });
+
+  it('offers an account review before a single explicit notification request', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', confirm});
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(prepareRecovery).not.toHaveBeenCalled();
+    banner.querySelector('button')!.click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain('账号尾号 1234');
+    expect(confirm).not.toHaveBeenCalled();
+    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
+    fixture.detectChanges();
+    expect(banner.textContent).not.toContain('账号尾号');
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    expect(button.textContent?.trim()).toBe('确认启用');
+    button.click();
+    button.click();
+    expect(confirm).toHaveBeenCalledOnce();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain('正在等待连接');
+  });
+
+  it('explains renewal of the current subscription without offering a replacement or revocation', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', renewOnly: true, confirm});
+    createFixture();
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    expect(banner.textContent).toContain('当前订阅');
+    expect(banner.textContent).not.toContain('替换');
+    expect(banner.textContent).not.toContain('撤销');
+    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    expect(button.textContent?.trim()).toBe('确认续订');
+    expect(confirm).not.toHaveBeenCalled();
+    button.click(); button.click();
+    expect(confirm).toHaveBeenCalledOnce();
+    await Promise.resolve();
+  });
+
+  it('reviews old subscription removal separately and waits for a fresh enable request', async () => {
+    service.notificationPending = true;
+    const label = '账号尾号 1234 · 中国区';
+    const revoke = vi.fn().mockResolvedValue('已撤销旧通知订阅。');
+    const enable = vi.fn();
+    prepareRecovery.mockResolvedValue({label, cleanupOnly: true, confirm: revoke});
+    createFixture();
+    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
+    const confirmButton = () => banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    expect(banner.textContent).toContain(label);
+    expect(banner.textContent).toContain('仅撤销此账号的旧通知订阅');
+    expect(banner.textContent).toContain('不会删除站内消息');
+    expect(banner.textContent).toContain('请再点“启用通知”');
+    expect(confirmButton().textContent?.trim()).toBe('确认撤销旧订阅');
+    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
+    fixture.detectChanges();
+    expect(banner.querySelector('.notification-review')).toBeNull();
+    expect(revoke).not.toHaveBeenCalled();
+
+    await page.reviewNotifications();
+    fixture.detectChanges();
+    prepareRecovery.mockResolvedValue({label, cleanupOnly: false, confirm: enable});
+    confirmButton().click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(revoke).toHaveBeenCalledOnce();
+    expect(prepareRecovery).toHaveBeenCalledTimes(2);
+    expect(banner.textContent).toContain('已撤销旧通知订阅');
+    const retry = banner.querySelector('button')!;
+    expect(retry.textContent?.trim()).toBe('启用通知');
+    retry.click();
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(confirmButton().textContent?.trim()).toBe('确认启用');
+    expect(banner.textContent).toContain('不会导入历史通知');
+    expect(banner.textContent).not.toContain('撤销');
+    expect(enable).not.toHaveBeenCalled();
+  });
+
+  it('retires confirmation on session change and cancels in-flight work when leaving', async () => {
+    service.notificationPending = true;
+    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
+    const review = {label: '账号尾号 1234', confirm};
+    prepareRecovery.mockResolvedValue(review);
+    createFixture();
+    await page.reviewNotifications();
+    service.sessionEpoch++;
+    await page.reviewNotifications(review);
+    expect(confirm).not.toHaveBeenCalled();
+    expect(page.notificationRecovery).toBeUndefined();
+    await page.reviewNotifications();
+    const action = page.reviewNotifications(review);
+    page.ionViewWillLeave();
+    expect(confirm.mock.calls[0][0].aborted).toBe(true);
+    await action;
+    expect(page.notificationRecovery).toBeUndefined();
   });
 
   it('loads the first page after initializing an empty state', async () => {
@@ -185,6 +349,80 @@ describe('MessagePage', () => {
     });
   });
 
+  it('defers an unread receipt returned in background until the same detail resumes once', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    service.markRead.mockResolvedValue({ id: item.id, readAt: 123 });
+    createFixture();
+    const opening = page.openMessage(item);
+    active.next(false); finish(item); await opening;
+    expect(service.markRead).not.toHaveBeenCalled();
+    active.next(true);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledTimes(1));
+    active.next(false); active.next(true);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['close', 'leave', 'account'] as const)('retires a background deferred receipt on %s', async reason => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    createFixture(); const opening = page.openMessage(item);
+    active.next(false); finish(item); await opening;
+    if (reason === 'close') page.closeDetail();
+    if (reason === 'leave') page.ionViewWillLeave();
+    if (reason === 'account') service.sessionEpoch++;
+    active.next(true);
+    await Promise.resolve(); await Promise.resolve();
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('only coordinates the newer detail when two unread details complete in background', async () => {
+    const first = message({ id: 'first', unread: true, readAt: null });
+    const second = message({ id: 'second', unread: true, readAt: null });
+    service.items = [first, second];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    service.markRead.mockResolvedValue({ id: second.id, readAt: 123 });
+    createFixture(); active.next(false);
+    await page.openMessage(first); await page.openMessage(second);
+    expect(service.markRead).not.toHaveBeenCalled();
+    active.next(true);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(second.id));
+  });
+
+  it('does not resend a still pending read on foreground transitions', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    let finish!: (value: { id: string; readAt: number }) => void;
+    service.getMessage.mockResolvedValue(item);
+    service.markRead.mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    createFixture(); const opening = page.openMessage(item);
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledTimes(1));
+    active.next(false); active.next(true); active.next(false); active.next(true);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+    finish({ id: item.id, readAt: 123 }); await opening;
+  });
+
+  it('does not resend an unknown read after foreground transitions or detail retry', async () => {
+    const item = message({ unread: true, readAt: null });
+    service.items = [item];
+    service.getMessage.mockResolvedValue(item);
+    service.markRead.mockRejectedValue(new Error('unknown transport outcome'));
+    createFixture(); await page.openMessage(item);
+    active.next(false); active.next(true);
+    await page.openMessage(item);
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+    expect(page.detailItem?.unread).toBe(true);
+    service.getMessage.mockResolvedValue({ ...item, unread: false, readAt: 123 });
+    await page.openMessage(item);
+    expect(page.detailItem?.unread).toBe(false);
+    expect(page.detailError).toBe('');
+    expect(service.markRead).toHaveBeenCalledTimes(1);
+  });
+
   it('opens the pushed business message id without requiring it in the list', async () => {
     const item = message({ id: 'pushed-message', unread: false, readAt: 100 });
     service.getMessage.mockResolvedValue(item);
@@ -237,6 +475,56 @@ describe('MessagePage', () => {
     expect(page.detailError).toContain('已不可操作');
   });
 
+  it('keeps the invitation retryable when the router cancels without throwing', async () => {
+    const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) }, unread: false });
+    createFixture(() => { page.detailItem = item; });
+    service.getMessage.mockResolvedValue(item);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    await page.openInvitation();
+    expect(page.detailError).toContain('未能打开');
+    expect(page.openingInvitation).toBe(false);
+    await page.openMessage(item);
+    await page.openInvitation();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    expect(TestBed.inject(DeviceV2ShareInvitationService).accept).not.toHaveBeenCalled();
+  });
+
+  it('does not substitute a different invitation when rechecking a message', async () => {
+    const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    createFixture(() => { page.detailItem = item; });
+    service.getMessage.mockResolvedValue(message({ ...item, action: {
+      type: 'share_invitation', invitationId: 'B'.repeat(22),
+    } }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    await page.openInvitation();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(page.detailError).toContain('已不可操作');
+  });
+
+  it('can check a second invite while the closed detail has an outstanding request', async () => {
+    const first = message({ id: 'old', action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    const second = message({ id: 'new', action: { type: 'share_invitation', invitationId: 'B'.repeat(22) } });
+    createFixture(() => { page.detailItem = first; });
+    let finishFirst!: (item: MessageItem) => void;
+    let finishSecond!: (item: MessageItem) => void;
+    service.getMessage.mockReturnValueOnce(new Promise(done => { finishFirst = done; }))
+      .mockReturnValueOnce(new Promise(done => { finishSecond = done; }));
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    const old = page.openInvitation();
+    page.closeDetail();
+    page.detailItem = second;
+    const current = page.openInvitation();
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    finishFirst(first);
+    await old;
+    expect(page.openingInvitation).toBe(true);
+    finishSecond(second);
+    await current;
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
   it('ignores duplicate clicks and a late action response after account change', async () => {
     const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
     createFixture(() => { page.detailItem = item; });
@@ -256,6 +544,138 @@ describe('MessagePage', () => {
     createFixture(); const pending = page.openMessageById('later');
     fixture.destroy(); resolve(message({ id: 'later' })); await pending;
     expect(page.detailItem).toBeNull(); expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  describe('message expiry', () => {
+    beforeEach(async () => {
+      createFixture();
+      await fixture.whenStable();
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    });
+    afterEach(() => vi.useRealTimers());
+
+    it('waits for the current detail GET, checks once without marking and keeps a server-visible item', async () => {
+      const item = message({ expiresAt: Date.now() + 100, unread: false });
+      service.items = [item];
+      let finish!: (value: MessageItem) => void;
+      service.getMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const detail = page.openMessage(item);
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      finish(item);
+      await detail;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);
+      expect(page.detailItem).toBe(item);
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('closes a server-confirmed missing detail outside the list only after the grace period', async () => {
+      const item = message({ expiresAt: Date.now() + 100 });
+      page.detailItem = item;
+      service.recheckExpiration.mockResolvedValue(true);
+      await vi.advanceTimersByTimeAsync(1099);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(page.detailItem).toBeNull();
+      expect(page.actionError).toContain('已不可用');
+      expect(service.markRead).not.toHaveBeenCalled();
+      expect(service.deleteMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not close a newer retained link when an old expiry check settles', async () => {
+      const navigate = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+      const next = message({ id: 'new-message', unread: false });
+      let finish!: (missing: boolean) => void;
+      service.recheckExpiration.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      page.detailItem = message({ expiresAt: Date.now() });
+      await vi.advanceTimersByTimeAsync(1000);
+      page.ionViewWillLeave();
+      service.getMessage.mockResolvedValueOnce(next);
+      queryParamMap.next(convertToParamMap({ messageId: next.id }));
+      await vi.advanceTimersByTimeAsync(0);
+      page.ionViewWillEnter();
+      await vi.advanceTimersByTimeAsync(0);
+      finish(true);
+      await Promise.resolve();
+      expect(page.detailItem).toBe(next);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+      expect(navigate).not.toHaveBeenCalled();
+    });
+
+    it('suspends long deadlines in background and drops work after a session change or destruction', async () => {
+      const deadline = Date.now() + 0x80000000;
+      page.detailItem = message({ expiresAt: deadline });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      active.next(false);
+      vi.setSystemTime(deadline);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      active.next(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+      page.detailItem = message({ expiresAt: Date.now() });
+      service.sessionEpoch++;
+      fixture.detectChanges();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(page.detailItem).toBeNull();
+      page.detailItem = message({ expiresAt: Date.now() });
+      fixture.destroy();
+      active.next(false);
+      active.next(true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(service.recheckExpiration).toHaveBeenCalledOnce();
+    });
+
+    it('requires another explicit confirmation when the invitation GET crosses its deadline', async () => {
+      const item = message({ expiresAt: Date.now() + 100, unread: false,
+        action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+      const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+      page.detailItem = item;
+      let finish!: (value: MessageItem) => void;
+      service.getMessage.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const pending = page.openInvitation();
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(service.recheckExpiration).not.toHaveBeenCalled();
+      finish(item);
+      await pending;
+      expect(page.detailError).toContain('重试');
+      expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+      expect(navigate).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);
+    });
+  });
+
+  it('fetches the next page without an Ionic event when all currently loaded rows expired', async () => {
+    createFixture();
+    service.hasMore = true;
+    service.loadMore.mockImplementationOnce(async () => {
+      service.items = [message({ id: 'earlier' })];
+      service.hasMore = false;
+    });
+    await page.loadMoreMessages();
+    expect(page.messages[0].id).toBe('earlier');
+    await page.loadMoreMessages();
+    expect(service.loadMore).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('disables the inbox retry while the next page is loading (empty=%s)', empty => {
+    service.items = empty ? [] : [message()];
+    service.hasMore = true;
+    service.loadingMore = true;
+    if (empty) service.errorMessage = '网络连接失败';
+    else Object.assign(service, { unreadUnavailable: true });
+    createFixture();
+    const button: HTMLButtonElement = fixture.nativeElement.querySelector('[role="alert"] button');
+    expect(button.disabled).toBe(true);
+    button.click();
+    expect(service.loadFirst).not.toHaveBeenCalled();
+    service.loadingMore = false;
+    fixture.detectChanges();
+    expect(button.disabled).toBe(false);
   });
 
   it('completes refresh and disables infinite scroll at the final cursor', async () => {
@@ -384,6 +804,7 @@ function createMessageService() {
     hasMore: false,
     hasLoaded: true,
     notificationPending: false,
+    notificationPermissionRequired: false,
     loading: false,
     loadingMore: false,
     errorMessage: null as string | null,
@@ -392,6 +813,7 @@ function createMessageService() {
     loadMore: vi.fn().mockResolvedValue(undefined),
     refresh: vi.fn().mockResolvedValue(undefined),
     getMessage: vi.fn().mockResolvedValue(null),
+    recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
     markAllRead: vi.fn().mockResolvedValue(null),
     deleteMessage: vi.fn().mockResolvedValue(null),

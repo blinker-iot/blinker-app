@@ -182,7 +182,7 @@ export class AppComponent implements OnInit, AfterViewInit {
 
   checkLoginStatus(publicConsole = false) {
     if (this.authService.isLogin()) {
-      this.userService.getAllInfo();
+      void this.userService.getAllInfo('startup');
     } else {
       if (!publicConsole) this.navCtrl.navigateRoot('/login');
     }

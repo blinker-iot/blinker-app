@@ -10,6 +10,11 @@ import { interfaceGenerationError as fail } from './interface-generation-error';
 
 export type InterfaceGenerationResult = ReturnType<typeof validateProposal> & { warning?: string };
 
+/** The simple component route accepts only anonymous presentation fields. */
+export function componentRequest(prompt: string, tiles: InterfaceTile[], style: UiTheme) {
+  return { mode: 'component', prompt, style, widgets: tiles.map(({ id, title, type }) => ({ id, title, type })) };
+}
+
 export interface InterfaceGenerationOptions {
   signal?: AbortSignal;
   snapshot?: DeviceUiSnapshot;
@@ -106,13 +111,14 @@ export class InterfaceGenerationService {
       };
 
       // HttpClient retains the normal Bearer authentication and token-refresh chain.
-      subscription.add(this.http.post(options.base ? API.INTERFACE_REFINE : options.snapshot ? API.INTERFACE_WORKFLOW : API.INTERFACE_GENERATE, {
+      const body = options.snapshot ? {
         mode: 'component', prompt, style,
         ...(options.base ? { baseProposal: draftProposal(options.base.tiles, options.base.summary) } : {}),
         // Device identifiers, live values, credentials and bindings remain local.
-        ...(options.snapshot ? { manifest, defaults: workflowDefaults(tiles, options.snapshot) }
-          : { widgets: tiles.map(({ id, title, type }) => ({ id, title, type })) }),
-      }, { headers: { Accept: 'application/x-ndjson' }, observe: 'events', responseType: 'text', reportProgress: true }).subscribe({
+        manifest, defaults: workflowDefaults(tiles, options.snapshot),
+      } : componentRequest(prompt, tiles, style);
+      subscription.add(this.http.post(options.base ? API.INTERFACE_REFINE : options.snapshot ? API.INTERFACE_WORKFLOW : API.INTERFACE_GENERATE, body,
+        { headers: { Accept: 'application/x-ndjson' }, observe: 'events', responseType: 'text', reportProgress: true }).subscribe({
         next: event => {
           try {
             if (event.type === HttpEventType.ResponseHeader) ignoreProgress = event.status >= 400;

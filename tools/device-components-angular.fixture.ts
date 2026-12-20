@@ -12,8 +12,12 @@ import { LegacyPanelSizingDirective } from '../src/app/core/directives/legacy-pa
 
 const id = 'fixture-device', fingerprint = 'ab'.repeat(32);
 const keys = ['temperature', 'voltage', 'temperature_abcdefghijklmnopqrstuvwxyz_01234567890123456789'];
-const endpoints = keys.map((key, i) => ({ id: i + 1, key, role: 'property', valueType: 'number',
-  manifestKind: 0, manifestType: 2, readable: true, writable: false, notifies: true, value: 21 + i }));
+const endpoints = [
+  ...keys.map((key, i) => ({ id: i + 1, key, role: 'property', valueType: 'number',
+    manifestKind: 0, manifestType: 2, readable: true, writable: false, notifies: true, value: 21 + i })),
+  { id: 4, key: 'pump', role: 'property', valueType: 'boolean',
+    manifestKind: 0, manifestType: 0, readable: true, writable: true, notifies: true, value: true },
+];
 const metadata = { logicalDeviceId: id, name: '测试设备', revision: 3,
   capabilities: keys.map((key, i) => ({ key, kind: 0, type: 2,
     displayName: ['卧室温度', '备用电压', '客厅传感器名称LongUnbrokenField012345678901234567890123456789'][i] })) };
@@ -24,7 +28,7 @@ const data = { auth: { uuid: 'fixture' }, sessionEpoch: 1, deviceDataLoader: new
   getDevice: () => device, updateDeviceV2DisplayMetadata: saved => device.displayMetadata = saved };
 const port = { watchState: () => new BehaviorSubject(snapshot), openConnection: () => ({ ready: Promise.resolve(), close() {} }) };
 const manager = { getDisplayMetadataV2: async () => structuredClone(device.displayMetadata),
-  saveDisplayMetadataV2: async candidate => structuredClone(candidate) };
+  saveDisplayMetadataV2: async candidate => structuredClone({ ...candidate, revision: candidate.revision + 1 }) };
 const layouts = { get: async () => null };
 const config = { loadDeviceConfig: async () => ({ hiddenEndpointKeys: [] }) };
 
@@ -55,9 +59,27 @@ class Root {
   readonly cards = signal<PanelCard[] | undefined>(undefined);
   readonly events: Pick<PanelAction, 'kind' | 'value' | 'widgetId'>[] = [];
   constructor() { (window as any).panelFixture = this; }
-  capture({ kind, value, widgetId }: PanelAction) { this.events.push({ kind, value, widgetId }); }
+  capture({ kind, value, widgetId }: PanelAction) {
+    this.events.push({ kind, value, widgetId });
+    if (kind === 'draft' && typeof value === 'string') {
+      this.cards.update(cards => cards?.map(card =>
+        card.widget.widgetId === widgetId ? { ...card, draft: value } : card));
+    }
+  }
 
-  show(rows: number, showTitle: boolean, columns: number, value: number, widgetId: string) {
+  showNumberInput() {
+    this.events.length = 0;
+    this.cards.set([{
+      draft: '', error: '', disabled: false, value: 0.5, display: '0.5',
+      widget: { widgetId: 'number-input', endpointKey: 'level', type: 'input', variant: 'text',
+        title: '目标值', grid: { x: 0, y: 0, width: 4, height: 2 }, options: {} },
+      field: { id: 1, key: 'level', role: 'property', valueType: 'number', readable: true,
+        writable: true, notifies: true, minimum: 0.5, maximum: 9.5, step: 1 },
+    }]);
+  }
+
+  show(rows: number, showTitle: boolean, columns: number, value: number, widgetId: string,
+       range = { minimum: 0, maximum: Math.max(100, value), step: 1 }) {
     this.events.length = 0;
     const base = { draft: '', error: '', disabled: false };
     const access = { readable: true, writable: true, notifies: true };
@@ -66,7 +88,7 @@ class Root {
       widget: { widgetId, endpointKey: 'level', type: 'slider', variant: 'stepper', title: '调节数值',
         grid: { x: 0, y: 0, width: columns, height: rows }, options: { showTitle } },
       field: { ...access, id: 1, key: 'level', role: 'action', valueType: 'number',
-        minimum: 0, maximum: Math.max(100, value), step: 1, unit: '%' },
+        ...range, unit: '%' },
     }, {
       ...base, value: '自动', display: '自动',
       widget: { widgetId: 'mode', endpointKey: 'mode', type: 'select', variant: 'mode', title: '模式选择',

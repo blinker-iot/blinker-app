@@ -20,21 +20,27 @@ export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterV
   dropdownKeys: { id: string }[] = [];
   private wasBlocked = false;
   private generation = 0;
-  get inputBlocked(): boolean { return this.card.disabled || this.readOnly || this.card.controlAvailable === false; }
+  get inputBlocked(): boolean {
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || field.role !== 'property' || field.valueType !== 'text' || !field.choices?.length;
+  }
 
   ngOnChanges(): void {
     // Retire the native picker when the device changes or access returns.
     // A delayed platform change event then has no listener on its old node.
     if (this.wasBlocked && !this.inputBlocked) this.generation++;
     this.wasBlocked = this.inputBlocked;
-    const key = this.generation + '/' + this.controlBinding;
+    // Native pickers may return an index. Adding/removing the leading
+    // placeholder shifts every index, even if the enum itself is unchanged.
+    const key = JSON.stringify([this.generation, this.controlBinding, !this.dropdownValue, this.card.field.choices]);
     if (this.dropdownKeys[0]?.id !== key) this.dropdownKeys = [{ id: key }];
   }
 
   get style(): string { return this.options.style ?? 'tiles'; }
   get current(): string { return typeof this.card.value === 'string' ? this.card.value : ''; }
   get showIcons(): boolean { return this.options.showIcons !== false; }
-  get dropdownValue(): string { return this.choices.some(choice => choice.label === this.current) ? this.current : ''; }
+  get dropdownValue(): string { return this.card.field.choices?.includes(this.current) ? this.current : ''; }
   get dropdownPlaceholder(): string { return !this.choices.length ? '暂无选项' : this.current ? `当前：${this.current}` : '请选择'; }
 
   ngAfterViewChecked(): void {

@@ -5,6 +5,32 @@ describe('lab-only OLED screen protection', () => {
   beforeEach(() => { vi.useFakeTimers(); localStorage.removeItem('blinker.burnin-guard'); });
   afterEach(() => { guard?.dispose(); guard = undefined; vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.innerHTML = ''; });
   const install = () => guard = installLabScreenGuard(document, window);
+
+  it('protects a manually operated cloud phone after idle without an automation badge', async () => {
+    const control = document.createElement('button');
+    const clicked = vi.fn();
+    control.onclick = clicked;
+    document.body.append(control);
+    guard = installLabScreenGuard(document, window, { showTestBadge: false });
+    expect(document.getElementById('blinker-lab-test-badge')).toBeNull();
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(guard!.state()).toMatchObject({ active: false, shifts: 0 });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(guard!.state().active).toBe(true);
+    await vi.advanceTimersByTimeAsync(20000);
+    const shifts = guard!.state().shifts;
+    expect(shifts).toBeGreaterThan(0);
+    control.click();
+    expect(clicked).not.toHaveBeenCalled();
+    expect(guard!.state().active).toBe(false);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(guard!.state().shifts).toBe(shifts);
+    control.click();
+    expect(clicked).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(guard!.state().active).toBe(true);
+    expect(document.querySelectorAll('#blinker-lab-screen-guard')).toHaveLength(1);
+  });
   it('starts hidden, then replaces static content with a black idle surface', async () => {
     install(); expect(guard!.state().active).toBe(false);
     await vi.advanceTimersByTimeAsync(60000);
@@ -111,6 +137,32 @@ describe('lab-only OLED screen protection', () => {
     const transform = (document.querySelector('#blinker-lab-screen-guard > div') as HTMLElement).style.transform;
     const [x, y] = transform.match(/[\d.]+(?=px)/g)!.map(Number);
     expect(x).toBeLessThanOrEqual(28); expect(y).toBeLessThanOrEqual(147);
+  });
+  it('keeps guarding a visible embedded panel when focus moves into and out of its frame', async () => {
+    const frame = document.createElement('iframe');
+    frame.setAttribute('sandbox', 'allow-scripts');
+    document.body.append(frame);
+    guard = installLabScreenGuard(document, window, { showTestBadge: false });
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(55000);
+    frame.focus();
+    window.dispatchEvent(new Event('blur'));
+    await vi.advanceTimersByTimeAsync(59999);
+    expect(guard!.state().active).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    window.dispatchEvent(new Event('focus'));
+    expect(guard!.state().active).toBe(true);
+    expect(document.activeElement?.id).toBe('blinker-lab-screen-guard');
+    document.activeElement?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(guard!.state().active).toBe(false);
+    expect(document.activeElement).toBe(frame);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(guard!.state().active).toBe(true);
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(guard!.state().active).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
   });
   it('suspends on blur, resumes on focus, and never creates duplicate motion timers', async () => {
     install(); window.dispatchEvent(new Event('blur')); expect(vi.getTimerCount()).toBe(0);

@@ -91,7 +91,16 @@ export class BleDirectSecureChannel implements DirectDeviceFrameChannel {
         taskPermit?.(frame.sequence, true, frame.body);
         if (installation || handoff || network) this.checkInitialCloudWrite!(kind);
         if (maintenance) this.checkMaintenance!();
-        await this.link.sendRecord(record);
+        if (taskPermit) {
+          // Revalidate the exact same encrypted dispatch before each native
+          // fragment. The original grant deadline may expire during an ACK.
+          await this.link.sendRecord(record, undefined, () => {
+            this.assertOpen();
+            taskPermit(frame.sequence, true, frame.body);
+          });
+        } else {
+          await this.link.sendRecord(record);
+        }
       } catch (error) {
         return this.fail(error);
       }

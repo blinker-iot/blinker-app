@@ -25,12 +25,13 @@ import { ActivatedRoute } from '@angular/router';
 import { API } from 'src/app/configs/api.config';
 import { queryOnProvisioningTransport } from 'src/app/core/device-v2/provisioning/wifiprov-switch-query';
 import { getServiceRegion } from 'src/app/configs/service-region.config';
-import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
+import { androidLabEnabled } from 'src/app/configs/android-lab';
 import { OppoBleDiagnostics } from './oppo-ble-diagnostics';
 import { environment } from '../../../environments/environment';
 import { bleScanner } from 'src/app/core/bluetooth/scan';
 import { BleScanFeedback, bleScanFailureCode } from './ble-scan-feedback';
-import { NearbySoftAp, nearbySoftApFailureText, readNearbySoftAp, supportsNearbySoftAp } from './nearby-softap';
+import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
+import { NearbySoftAp, nearbySoftApFailureText, nearbySoftApSettingsTarget, readNearbySoftAp, supportsNearbySoftAp } from './nearby-softap';
 import { observeWiFiProvLocal, WiFiProvLocalDiagnostic, WiFiProvLocalPhase }
   from 'src/app/core/device-v2/provisioning/wifiprov-local-diagnostic';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext,
@@ -65,6 +66,7 @@ import { invalidateKnownCredentialRoot } from 'src/app/core/device-v2/ble-direct
 import { supportsFirstInstall, WiFiProvFirstInstallPort }
   from 'src/app/core/device-v2/provisioning/wifiprov-first-install';
 import { readWiFiProvPoP } from 'src/app/core/device-v2/provisioning/wifiprov-pop';
+import { canOfferOriginalAdmin, installOriginalAdmin } from 'src/app/core/device-v2/provisioning/wifiprov-original-admin';
 import { explicitWiFiRejectionReason, WiFiProvWiFiFailureReason }
   from 'src/app/core/device-v2/provisioning/wifiprov-wifi-failure';
 import { supportsWifiReconfigure, WiFiProvWifiReconfigurePort }
@@ -96,7 +98,8 @@ import { DeviceV2ManagementService } from 'src/app/core/services/device-v2-manag
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 import { AppVisibilityService, AppVisibilityTransition } from 'src/app/core/services/app-visibility.service';
-import { DeviceKeyContext, GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceKeyContext, GatewayHttpError, type WiFiProvCreateMode } from 'src/app/core/model/response.model';
+import { wiFiProvAllocationConflict, wiFiProvPendingMessage } from 'src/app/core/device-v2/provisioning/wifiprov-allocation-conflict';
 import {
   BleDevice,
   ConnectOptions,
@@ -178,6 +181,15 @@ interface CompletionAttempt extends WiFiProvUnknownWiFiReceipt {
   readonly rekey?: true;
 }
 
+interface CompletionClose {
+  readonly attempt: CompletionAttempt;
+  readonly owner: ReturnType<typeof isolatedWiFiProvOwner>;
+  readonly lease: WiFiProvCloudLease;
+  readonly finish: () => void;
+  cleared: boolean;
+  blocked?: WiFiProvCompletionResult;
+}
+
 @Component({
   selector: 'app-esp32-provision',
   templateUrl: './esp32-provision.page.html',
@@ -203,7 +215,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   nearbySoftAp: NearbySoftAp[] = [];
   nearbySoftApScanning = false;
   nearbySoftApMessage = '';
+  nearbySettings?: 'permission' | 'location';
+  openingNearbySettings = false;
   softApPassword = '';
+  softApNameError = '';
+  softApPasswordError = '';
   provisioningPoP = '';
   provisioningPoPVisible = false;
   provisioningPoPError = '';
@@ -215,7 +231,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   password = '';
   passwordVisible = false;
   rememberNetwork = false;
+  private rememberedTarget?: string;
+  networkStorageNotice = '';
+  networkClearPending = false;
   scanningNetworks = false;
+  networkScanMessage = '';
   blinkerDeviceName = 'ESP32 WiFiBLE';
 
   phase: ProvisionPhase = 'idle';
@@ -223,9 +243,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   progress = 0;
   result?: ProvisionResult;
   capabilities?: PlatformCapabilities;
+  private capabilityRead?: 'pending' | 'failed';
   readonly nativeSupported = Capacitor.isNativePlatform();
   readonly provisioningDiagnosticsEnabled = !environment.production;
-  readonly oppoBle = oppoLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
+  readonly oppoBle = androidLabEnabled('labOppoBleAttemptDiagnostics') ? new OppoBleDiagnostics() : undefined;
   handoffWaiting?: 'cloud' | 'local';
   acquisitionWaiting = false;
   wifiCloudState: 'idle' | 'checking' | WiFiProvCloudCheck | 'error' = 'idle';
@@ -293,7 +314,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       discovery: '发现设备', 'native-stop': '停止扫描' }[last.phase];
     const outcome = { enter: '进行中', ok: '已完成', 'first-result': '首个结果', completed: '已结束',
       stopped: '已停止', cancelled: '已取消', failure: '失败' }[last.outcome];
-    return `${phase} · ${outcome} · ${last.elapsedMs} ms${last.code ? ` · ${last.code}` : ''}`;
+    return `${phase} · ${outcome} · ${last.elapsedMs} ms`;
   }
   get scanFailureHint(): string {
     const last = this.scanFeedback.events[this.scanFeedback.events.length - 1];
@@ -313,6 +334,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private accountContext?: ProvisionAccountContext;
   private reconfigureContext?: DeviceKeyContext;
   private readonly reconfigureTarget: string | null;
+  readonly originalAdmin: boolean;
   verifySwitch: boolean;
   private verifiedSwitchSession?: { selected: ProvisioningDevice; generation: number };
   switchCheckMessage = '';
@@ -347,6 +369,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private completionNavigationAbort?: AbortController;
   private completionAttempt?: CompletionAttempt;
   private completionOpening = false;
+  private pendingCompletionClose?: CompletionClose;
+  retryingCompletionClose = false;
   private nativeWiFiFailureReason?: WiFiProvWiFiFailureReason;
   private unknownHintsAbort?: AbortController;
   private unknownHintsAccount?: DeviceV2AccountContext;
@@ -364,9 +388,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private cancelPermissionWait?: () => void;
   private manualPreparation?: object;
   private pluginRelease?: Promise<void>;
+  // An idle page also has to drain native state on exit. Its close has no
+  // discovery/SoftAP lease, yet it can still stop another page's discovery.
+  private static idleClose?: symbol;
+  private readonly pageOwner = Symbol('provision-page');
   private discoveryLease?: Promise<() => void>;
   private discoveryStarting?: Promise<void>;
+  private discoveryScanId?: string;
   private scanRequestPending = false;
+  private interruptedBleConnect = false;
   private discoveryStopping?: Promise<boolean>;
   private readonly rawProvisioningTransport = new CapacitorEsp32ProvisioningTransport();
   private readonly provisioningTransport: Esp32ProvisioningTransport = {
@@ -395,9 +425,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     private alertController: AlertController,
     private visibility: AppVisibilityService,
   ) {
-    this.reconfigureTarget = this.route.snapshot.queryParamMap.get('mode') === 'reconfigure'
+    const mode = this.route.snapshot.queryParamMap.get('mode');
+    this.originalAdmin = mode === 'original-admin';
+    this.reconfigureTarget = this.originalAdmin || mode === 'reconfigure'
       ? this.route.snapshot.queryParamMap.get('logicalDeviceId') ?? '' : null;
-    this.verifySwitch = !!this.reconfigureTarget && this.route.snapshot.queryParamMap.get('verifySwitch') === '1';
+    this.verifySwitch = !this.originalAdmin && !!this.reconfigureTarget && this.route.snapshot.queryParamMap.get('verifySwitch') === '1';
     this.controllerCredentials = new CapacitorBleControllerCredentialStore(
       () => captureDeviceV2AccountContext(this.dataService, API.BASE_URL),
     );
@@ -430,24 +462,53 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     return !!this.selectedDevice?.connected;
   }
 
-  get nativeRestartRequired(): boolean { return this.nativeSessionQuarantined; }
+  get nativeRestartRequired(): boolean {
+    // Retrying worker close cannot supply a missing owner or clear an older
+    // main-process network binding. A failed marker read alone remains retryable.
+    return this.nativeSessionQuarantined || (this.closeFailed && !!this.softApCloudLease
+      && (!this.softApIsolatedOwner || this.softApNetworkUnconfirmed));
+  }
 
   get canOperate(): boolean {
     return !this.nativeRestartRequired && !this.completion && !this.unknownWiFi
       && this.current(this.generation) && !this.pluginRelease && !this.closeFailed
       && this.softApStages?.state !== 'failed' && this.softApStages?.state !== 'cancelled'
       && (!this.usesRekeyPilot || this.rekeyPilotReady)
+      && (!this.originalAdmin || this.transport === 'ble' && canOfferOriginalAdmin(this.dataService, this.reconfigureTarget!))
       && (this.reconfigureTarget === null || this.reconfigureReady);
   }
 
   get operationBusy(): boolean {
     return !!this.switchChecking || this.unknownRecoveryLoading || this.recoveryBusy || this.manualPreparing || !!this.localAcquisition || !!this.discoveryStopping
       || this.phase === 'context' || this.isConnecting || this.isProvisioning || this.scanningNetworks
-      || this.completionChecking || this.completionOpening || this.nearbySoftApScanning;
+      || this.completionChecking || this.completionOpening || this.nearbySoftApScanning || this.openingNearbySettings;
   }
 
   get offersNearbySoftAp(): boolean {
     return this.nativeSupported && supportsNearbySoftAp(this.capabilities);
+  }
+
+  get automaticSoftApUnavailable(): boolean {
+    return (Capacitor.getPlatform() === 'android' && this.capabilityRead !== undefined)
+      || (this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false);
+  }
+
+  get offersManualSoftAp(): boolean {
+    return this.canUseSystemConnectedReadOnly || this.canUseFirstInstall || this.canUseWifiReconfigure;
+  }
+
+  // A missing or late capability reply must keep the recovery path available.
+  // Discovery alone can list SSIDs but cannot use a password or a PoP.
+  get noHotspotConnection(): boolean {
+    return this.transport === 'softap' && this.nativeSupported && this.capabilityRead === undefined
+      && this.capabilities?.platform === 'android' && this.capabilities.softApProvisioning === false
+      && !this.offersManualSoftAp;
+  }
+
+  get automaticSoftApNotice(): string {
+    if (this.capabilityRead === 'pending') return '正在检查热点连接能力，请稍候。';
+    if (this.capabilityRead === 'failed') return '无法确认热点连接能力，请重新开始或改用蓝牙配网。';
+    return '当前手机不支持自动连接热点，请改用蓝牙配网或支持此功能的手机。';
   }
 
   get canDiscoverNearbySoftAp(): boolean {
@@ -462,13 +523,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get canProvision(): boolean {
     return !this.verifySwitch && !this.unknownWiFi && !this.readOnlySoftAp && this.canOperate && this.sessionReady
       && !this.operationBusy && !this.isScanning
-      && !!this.ssid.trim()
+      && !!this.ssid && !this.targetSsidError && !this.targetPasswordError
       && (!this.usesRekeyPilot || (this.rekeyPilotReady && this.selectedDevice?.transport === 'ble'))
       && !!this.blinkerDeviceName.trim();
   }
 
   get usesRekeyPilot(): boolean {
-    return this.reconfigureTarget !== null && environment.wifiProvRekeyPilotOperation !== undefined;
+    return !this.originalAdmin && this.reconfigureTarget !== null && environment.wifiProvRekeyPilotOperation !== undefined;
   }
 
   get rekeyPilotReady(): boolean {
@@ -480,7 +541,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       && Capacitor.getPlatform() === 'android' && getServiceRegion() === 'Development';
   }
 
-  get requiresBlePoP(): boolean { return this.usesRekeyPilot || (this.sealedFirstInstallReady && this.transport === 'ble'); }
+  get requiresBlePoP(): boolean { return this.originalAdmin || this.usesRekeyPilot || (this.sealedFirstInstallReady && this.transport === 'ble'); }
 
   get firstInstallSoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && this.firstInstallRequested; }
   get wifiReconfigureSoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && this.wifiReconfigureRequested; }
@@ -500,11 +561,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.isProvisioning || this.closeFailed || this.recoveryBlocked || wiFiProvCloudBoundary.blocked
       || this.completionOpening || !!this.checkpointSaving) return false;
     if (!this.completionAccountCurrent()) return false;
-    return this.completion.officialReceipt === 'unknown' ? this.canCheckWiFiCloud : !!this.completionAttempt;
+    return this.completion.officialReceipt === 'unknown'
+      ? this.wifiCloudState === 'online' && this.canCheckWiFiCloud : !!this.completionAttempt;
   }
   get canReturnToDeviceList(): boolean {
     return !!this.completion && this.completion.outcome !== 'ready' && this.current(this.generation)
-      && !this.completionChecking && !this.isProvisioning && !this.completionOpening && !this.checkpointSaving;
+      && !this.completionChecking && !this.isProvisioning && !this.completionOpening && !this.checkpointSaving
+      && !this.retryingCompletionClose;
   }
   get completionFailureMessage(): string {
     return this.nativeWiFiFailureReason === 'AUTH_FAILED' ? 'Wi-Fi 密码或认证失败，请核对路由器设置。'
@@ -531,7 +594,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get readOnlySoftAp(): boolean { return this.selectedSoftApMode === 'system-connected' && !this.manualWritableSoftAp; }
   get canUseFirstInstall(): boolean { return !this.reconfiguring && supportsFirstInstall(this.capabilities); }
   get canUseWifiReconfigure(): boolean {
-    return !this.verifySwitch && !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
+    return !this.originalAdmin && !this.verifySwitch && !this.usesRekeyPilot && this.reconfigureContextCurrent() && supportsWifiReconfigure(this.capabilities);
   }
   get canBeginWifiReconfigure(): boolean {
     return !this.nativeRestartRequired && this.canUseWifiReconfigure && this.current(this.generation) && !this.completion && !this.unknownWiFi
@@ -584,6 +647,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private async preparePage(): Promise<void> {
     const generation = this.generation;
+    if (this.nativeSupported && this.reconfigureTarget === null) this.capabilityRead = 'pending';
     if (this.reconfigureTarget === null) {
       await this.loadUnknownRecoveries();
       if (this.current(generation)) await this.loadSealedRecoveries();
@@ -597,13 +661,29 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.current(generation)) return;
     if (!this.nativeSupported) return;
 
+    this.capabilities = undefined;
+    this.capabilityRead = 'pending';
     await this.bindPluginEvents();
     if (!this.current(generation)) return;
     try {
       const capabilities = await WiFiProv.getCapabilities();
-      if (this.current(generation)) this.capabilities = capabilities;
+      if (!this.current(generation)) return;
+      if (Capacitor.getPlatform() === 'android'
+        && (capabilities?.platform !== 'android' || typeof capabilities.softApProvisioning !== 'boolean')) {
+        throw new ProvisioningNotice('手机返回的配网信息不完整，请重新开始。');
+      }
+      this.capabilities = capabilities;
+      this.capabilityRead = undefined;
+      this.cdr.detectChanges();
     } catch (error) {
-      if (this.current(generation)) this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+      if (this.current(generation)) {
+        this.capabilityRead = 'failed';
+        // A late capability result must not unlock transport switching or
+        // replace the state of a permission prompt, scan or active session.
+        if (this.phase === 'idle' && !this.operationBusy && !this.sessionReady) {
+          this.setError(this.errorMessage(error, '无法读取配网插件能力'));
+        } else this.cdr.detectChanges();
+      }
     }
   }
 
@@ -677,6 +757,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearNearbySoftAp();
     this.selectedDevice = undefined;
     this.devices = []; this.networks = []; this.scanningNetworks = false; this.result = undefined;
+    this.networkScanMessage = '';
     if (this.suspendedHandoff) {
       if (this.allocation) this.allocation.deviceKey = '';
       this.allocation = undefined; // Durable intent/CAS and UNKNOWN are not cleared.
@@ -690,11 +771,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   setTransport(transport: WiFiProvTransport): void {
-    if (this.usesRekeyPilot && transport !== 'ble') return;
+    if (transport === this.transport) return;
+    if ((this.originalAdmin || this.usesRekeyPilot) && transport !== 'ble') return;
     const localOnly = !this.canOperate;
     if ((localOnly && !(transport === 'softap' && this.canBeginWifiReconfigure))
       || this.isScanning || this.operationBusy || this.sessionReady) return;
-    if (transport !== this.transport) this.retireSoftApDraft(false);
+    this.retireSoftApDraft(false);
     this.transport = transport;
     this.clearNearbySoftAp();
     this.clearProvisioningPoP();
@@ -703,6 +785,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     // local reads only. Keep the paused/error card and its explicit restart
     // until a fresh owner read can re-enable BLE and managed SoftAP.
     if (localOnly) return;
+    if (transport === 'softap' && this.capabilityRead === 'failed' && this.automaticSoftApUnavailable) {
+      this.setError(this.automaticSoftApNotice);
+      return;
+    }
     this.phase = 'idle';
     this.statusMessage =
       transport === 'ble'
@@ -722,6 +808,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.canDiscoverNearbySoftAp) return;
     const generation = this.generation;
     this.nearbySoftAp = [];
+    this.nearbySettings = undefined;
     this.nearbySoftApMessage = '正在扫描附近的 ESP32 热点…';
     this.nearbySoftApScanning = true;
     try {
@@ -731,10 +818,41 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.nearbySoftApMessage = hotspots.length ? '选择仅填写热点名，不会自动连接。'
         : '未发现支持的 ESP32 热点。请确认设备已开启配网热点，或手动填写热点名。';
     } catch (error) {
-      if (this.current(generation)) this.nearbySoftApMessage = nearbySoftApFailureText(error);
+      if (this.current(generation)) {
+        this.nearbySoftApMessage = nearbySoftApFailureText(error);
+        this.nearbySettings = nearbySoftApSettingsTarget(error);
+      }
     } finally {
       if (this.current(generation)) {
         this.nearbySoftApScanning = false;
+        this.cdr.detectChanges();
+      }
+    }
+  }
+
+  async openNearbySettings(): Promise<void> {
+    if (!this.canDiscoverNearbySoftAp || !this.nearbySettings) return;
+    const generation = this.generation;
+    const permission = this.nearbySettings === 'permission';
+    this.openingNearbySettings = true;
+    let timer: number | undefined;
+    try {
+      // Opening Settings is not a permission grant. Never scan or connect on resume.
+      const result = await Promise.race([
+        NativeSettings.openAndroid({ option: permission ? AndroidSettings.ApplicationDetails : AndroidSettings.Location }),
+        new Promise<undefined>(resolve => { timer = window.setTimeout(() => resolve(undefined), 5000); }),
+      ]);
+      if (!this.current(generation)) return;
+      if (!result?.status) throw Error('Settings unavailable');
+      this.nearbySoftApMessage = '返回后请手动重新扫描，或直接填写热点名。';
+    } catch {
+      if (this.current(generation)) this.nearbySoftApMessage = permission
+        ? '请从手机设置打开点灯的应用权限，允许精确位置，或直接填写热点名。'
+        : '请从手机设置打开系统定位，或直接填写热点名。';
+    } finally {
+      window.clearTimeout(timer);
+      if (this.current(generation)) {
+        this.openingNearbySettings = false;
         this.cdr.detectChanges();
       }
     }
@@ -762,6 +880,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private retireSoftApDraft(keepNamedPassword: boolean): void {
     this.softApNameAtFocus = undefined;
+    this.softApNameError = this.softApPasswordError = '';
     // Returning from Android settings can continue a named draft. An unbound
     // password must never follow the next device across editing sessions.
     if (!keepNamedPassword || !this.hasSoftApName(this.deviceName)) this.softApPassword = '';
@@ -769,15 +888,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private replaceSoftApName(ssid: string, previousName: string): void {
     this.deviceName = ssid;
+    this.softApNameError = '';
     if (!this.hasSoftApName(previousName) || previousName.trim() === ssid.trim()) return;
     if (this.softApPassword || this.provisioningPoP) {
       this.nearbySoftApMessage = '已更换热点名，已清除上一台设备的热点密码和配网码。请核对后再连接。';
     }
     this.softApPassword = '';
+    this.softApPasswordError = '';
     this.clearProvisioningPoP();
   }
 
   private clearNearbySoftAp(): void {
+    this.nearbySettings = undefined;
+    this.openingNearbySettings = false;
     this.nearbySoftAp = [];
     this.nearbySoftApMessage = '';
     this.nearbySoftApScanning = false;
@@ -806,48 +929,57 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.devices = [];
       this.phase = 'scanning';
       this.statusMessage = '正在扫描附近的 ESP32 配网设备…';
+      // Freeze the event contract before native start, including callbacks that
+      // arrive before its promise. Older APKs do not echo a scan identifier.
+      const tagged = (this.capabilities as (PlatformCapabilities & { bleScanId?: boolean }) | undefined)?.bleScanId === true;
+      this.discoveryScanId = tagged ? crypto.randomUUID() : undefined;
       nativeStart = true;
       const starting = this.discoveryStarting = WiFiProv.startBleScan({
         prefix: this.devicePrefix.trim() || undefined,
         security: this.security,
+        ...(this.discoveryScanId ? { scanId: this.discoveryScanId } : {}),
       }).then(() => undefined);
       await starting;
       if (!this.current(generation) || this.discoveryStarting !== starting
         || this.discoveryStopping || this.phase !== 'scanning') return;
       this.scanFeedback.advance('discovery');
       this.clearScanTimer();
-      this.scanTimer = setTimeout(() => void this.stopBleScan(), 12000);
+      this.scanTimer = setTimeout(() => void this.stopBleScan('未发现设备，请确认 ESP32 已进入配网模式'), 12000);
     } catch (error) {
       if (!this.current(generation)) return;
       // The bridge may report one cancellation through both its event and
       // rejected start. Selection still owns the separate stop confirmation.
       if (nativeStart && bleScanFailureCode(error) === 'BLE_SCAN_CANCELLED') {
-        this.finishDiscovery('stopped', '扫描已停止');
+        if (!this.discoveryStopping) this.finishDiscovery('stopped', '扫描已停止');
       } else this.scanFailed(error, 'BLE 扫描启动失败');
     } finally {
       this.scanRequestPending = false;
     }
   }
 
-  stopBleScan(): Promise<boolean> {
+  stopBleScan(emptyMessage = '扫描已停止'): Promise<boolean> {
     this.clearScanTimer();
     if (!this.nativeSupported) return Promise.resolve(true);
     if (this.discoveryStopping) return this.discoveryStopping;
     const generation = this.generation;
-    const stopping = this.stopDiscovery(this.discoveryStarting, generation).finally(() => {
+    const stopping = this.stopDiscovery(this.discoveryStarting, generation, emptyMessage).finally(() => {
       if (this.discoveryStopping === stopping) this.discoveryStopping = undefined;
     });
     this.discoveryStopping = stopping;
     return stopping;
   }
 
-  private async stopDiscovery(starting: Promise<void> | undefined, generation: number): Promise<boolean> {
+  private async stopDiscovery(starting: Promise<void> | undefined, generation: number, emptyMessage: string): Promise<boolean> {
     this.scanFeedback.advance('native-stop');
     try {
       // An observed device can arrive before the start bridge promise. Drain
       // that exact acquisition before stopping it or admitting selection.
       await starting?.catch(() => undefined);
       if (!this.current(generation)) return false; // Page cleanup owns the close.
+      if (this.provisioningOwnedElsewhere) {
+        this.scanFailed(Error('BLE_SCAN_BUSY'), '扫描器被占用，请稍后重试。');
+        return false;
+      }
       this.clearScanTimer();
       await WiFiProv.stopBleScan();
     } catch {
@@ -859,7 +991,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       return false;
     }
     if (!this.current(generation)) return false;
-    if (this.isScanning) this.finishDiscovery('stopped', '未发现设备，请确认 ESP32 已进入配网模式');
+    if (this.isScanning) this.finishDiscovery('stopped', emptyMessage);
     else this.scanFeedback.end('stopped'); // Selection keeps its own phase and message.
     return true;
   }
@@ -875,9 +1007,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   async selectBleDevice(device: BleDevice): Promise<void> {
-    if (!this.canOperate || this.operationBusy || this.sessionReady) return;
+    if (!this.canOperate || this.operationBusy || this.sessionReady || !this.ownsScanEvent(device)) return;
     if (this.usesRekeyPilot && !this.rekeyPilotReady) return;
-    this.validateProvisioningPoP(this.usesRekeyPilot);
+    this.validateProvisioningPoP(this.requiresBlePoP);
     if (this.provisioningPoPError) { document.getElementById('provisioning-pop')?.focus(); return; }
     const pop = readWiFiProvPoP(this.provisioningPoP, this.requiresBlePoP);
     this.provisioningPoPVisible = false;
@@ -889,7 +1021,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (!await this.stopBleScan() || !this.current(generation) || this.phase !== 'selecting') return;
       this.selectionStarting = this.localDiagnosticStep('select', () => WiFiProv.selectDevice({
         id: device.id,
-        security: this.usesRekeyPilot ? 1 : this.security,
+        ...(this.discoveryScanId ? { expectedName: device.name } : {}),
+        security: this.originalAdmin || this.usesRekeyPilot ? 1 : this.security,
         ...(pop === undefined ? {} : { pop }),
       }));
       const selected = await this.selectionStarting;
@@ -898,8 +1031,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.connectSession(undefined, pop);
     } catch (error) {
       if (this.current(generation)) {
-        if ((error as { code?: unknown } | null)?.code === 'WIFIPROV_SCOPE_QUARANTINED') {
-          this.nativeSessionQuarantined = true;
+        const code = (error as { code?: unknown } | null)?.code;
+        // Android's BLE connection deadline always calls failConnect(..., true).
+        // Permission and service failures before SDK dispatch can be retried.
+        if (code === 'WIFIPROV_SCOPE_QUARANTINED' || (code === 'WIFIPROV_CONNECT_TIMEOUT'
+          && this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android')) {
+          this.quarantineBleSession();
         }
         this.setError(this.errorMessage(error, '选择配网设备失败'));
       }
@@ -920,19 +1057,54 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       : '配网码须为 1～64 字节且不含空字符；未配置的设备可留空。'; }
   }
 
+  // Check the exact target pair before allocation or bootstrap. The native
+  // request is bounded in UTF-8 bytes and accepts significant edge spaces.
+  get targetSsidError(): string {
+    return this.ssid ? this.wifiNameError(this.ssid, 'Wi-Fi 名称') : '';
+  }
+
+  get targetPasswordError(): string {
+    return this.wifiPasswordError(this.password, 'Wi-Fi 密码');
+  }
+
+  private wifiNameError(name: string, label: string): string {
+    if (!name.trim() || !Array.from(name).some(c => c.charCodeAt(0) > 0x20)) return `请输入${label}。`;
+    if (name.includes('\0')) return `${label}含有无效字符，请重新输入。`;
+    return name.length > 32 || new TextEncoder().encode(name).length > 32
+      ? `${label}最多 32 字节，一个汉字通常占 3 字节。` : '';
+  }
+
+  private wifiPasswordError(password: string | undefined, label: string): string {
+    if (!password) return '';
+    if (password.includes('\0')) return `${label}含有无效字符，请重新输入。`;
+    return password.length > 64 || new TextEncoder().encode(password).length > 64
+      ? `${label}最多 64 字节，请核对密码。` : '';
+  }
+
+  // Match the Android worker's createDevice arguments before asking for
+  // permissions or suspending Cloud. A rejected create has no owner to retire.
+  private validHotspotInputs(name: string, password?: string): boolean {
+    this.softApNameError = this.wifiNameError(name, 'ESP32 临时热点名称');
+    this.softApPasswordError = this.wifiPasswordError(password, '热点密码');
+    if (!this.softApNameError && !this.softApPasswordError) return true;
+    document.getElementById(this.softApNameError ? 'device-name' : 'softap-password')?.focus();
+    return false;
+  }
+
   async connectSoftAp(mode: SoftApConnectionMode = 'sdk-managed', purpose?: SoftApPurpose): Promise<void> {
     if (this.verifySwitch && (mode !== 'sdk-managed' || purpose)) return;
-    if (this.usesRekeyPilot) return;
+    if (this.originalAdmin || this.usesRekeyPilot) return;
     const wifiReconfigure = purpose === 'blinker-wifi-reconfigure';
     if ((!this.canOperate && !(wifiReconfigure && this.canBeginWifiReconfigure))
       || this.operationBusy || this.isScanning || this.sessionReady) return;
-    if (!this.deviceName.trim()) {
-      await this.showToast('请输入 ESP32 临时热点名称');
-      return;
-    }
     if (mode !== 'sdk-managed' && mode !== 'system-connected') return;
     if (purpose !== undefined && (mode !== 'system-connected'
       || (purpose !== 'blinker-first-install' && purpose !== 'blinker-wifi-reconfigure'))) return;
+    const manual = mode === 'system-connected';
+    if (!manual && this.automaticSoftApUnavailable) return;
+    const name = manual ? this.deviceName : this.deviceName.trim();
+    const softApPassword = manual ? undefined : this.softApPassword || undefined;
+    if (!this.validHotspotInputs(name, softApPassword)) return;
     const firstInstall = purpose === 'blinker-first-install';
     const manualWrite = firstInstall || wifiReconfigure;
     let pop: string | undefined;
@@ -951,15 +1123,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (this.provisioningPoPError) { document.getElementById('provisioning-pop')?.focus(); return; }
       pop = readWiFiProvPoP(this.provisioningPoP);
     }
-    const manual = mode === 'system-connected';
     if (manual) {
       if ((this.reconfiguring && !wifiReconfigure) || (this.phase !== 'idle' && !wifiReconfigure)) return;
       try { assertSystemConnectedReadOnly(this.capabilities); }
       catch (error) { this.setError(this.errorMessage(error, '手动只读连接不可用')); return; }
     }
     let generation = this.generation;
-    const name = manual ? this.deviceName : this.deviceName.trim();
-    const softApPassword = manual ? undefined : this.softApPassword || undefined;
     const preparation = {};
     this.manualPreparation = preparation;
     this.manualPreparing = manual;
@@ -975,19 +1144,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         generation = this.generation;
         if (generation !== previous + 1 || !this.canOperate || this.phase !== 'idle') return;
         assertDeviceV2AccountContext(this.dataService, requestedAccount!);
-        if (requestedAccount!.authority !== API.BASE_URL) throw new Error('配网服务已变化，请手动重新开始');
+        if (requestedAccount!.authority !== API.BASE_URL) throw new ProvisioningNotice('配网服务已变化，请手动重新开始');
       }
       this.selectedSoftApMode = mode;
       this.firstInstallRequested = firstInstall;
       this.wifiReconfigureRequested = wifiReconfigure;
       // startOver refreshes native capabilities; a stale UI offer is not permission to create.
-      if (firstInstall && !this.canUseFirstInstall) throw new Error('需要支持首次接入的匹配 Android App');
-      if (wifiReconfigure && !this.canUseWifiReconfigure) throw new Error('需要支持保留身份重配的匹配 Android App');
+      if (firstInstall && !this.canUseFirstInstall) throw new ProvisioningNotice('需要支持首次接入的匹配 Android App');
+      if (wifiReconfigure && !this.canUseWifiReconfigure) throw new ProvisioningNotice('需要支持保留身份重配的匹配 Android App');
       if (this.readOnlySoftAp) assertSystemConnectedReadOnly(this.capabilities);
       const expected = this.currentAccount();
       await this.ensurePermissions('softap', mode);
       if (!this.current(generation)) return;
       this.checkAccount(expected);
+      // Capabilities may arrive while Android's permission dialog is visible.
+      if (!manual && this.automaticSoftApUnavailable) throw new ProvisioningNotice(this.automaticSoftApNotice);
       this.phase = 'selecting';
       this.statusMessage = '正在创建 SoftAP 配网设备…';
       const spec = {
@@ -1012,7 +1183,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     } catch (error) {
       if (this.current(generation)) {
         this.setError(this.errorMessage(error, 'SoftAP 连接失败'));
-        if (manualWrite) this.suspendPage(this.statusMessage);
+        if (manualWrite || (this.softApCloudLease && !this.softApIsolatedOwner)) this.suspendPage(this.statusMessage);
         else this.clearProvisioningPoP();
       }
     } finally {
@@ -1022,26 +1193,45 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
+  private quarantineBleSession(): void {
+    this.nativeSessionQuarantined = true;
+    this.selectedDevice = undefined;
+    this.networks = [];
+    this.clearProvisioningPoP();
+  }
+
+  private reportNetworkScan(message: string): void {
+    this.networkScanMessage = message;
+    // A refresh may follow an identity failure. Keep that separate recovery
+    // message until the original flow resolves it.
+    if (this.phase === 'ready') this.statusMessage = message;
+  }
+
   async scanWifiNetworks(): Promise<void> {
     if (this.verifySwitch) return;
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
     this.scanningNetworks = true;
-    this.statusMessage = '正在让 ESP32 扫描附近 Wi-Fi…';
+    // Retire old choices, not the SSID and password the user has entered.
+    this.networks = [];
+    this.reportNetworkScan('正在让 ESP32 扫描附近 Wi-Fi…');
+    this.cdr.detectChanges();
     try {
       const response = await this.localStep(() => this.localDiagnosticStep('wifi-scan', () => WiFiProv.scanWifiNetworks()));
       if (!this.current(generation)) return;
       this.networks = [...response.networks].sort((a, b) => b.rssi - a.rssi);
-      this.statusMessage = this.networks.length
+      this.reportNetworkScan(this.networks.length
         ? `ESP32 发现 ${this.networks.length} 个 Wi-Fi 网络`
-        : this.readOnlySoftAp ? 'ESP32 未返回 Wi-Fi 扫描结果' : 'ESP32 未返回 Wi-Fi 列表，也可以手动输入 SSID';
+        : this.readOnlySoftAp ? 'ESP32 未返回 Wi-Fi 扫描结果' : 'ESP32 未返回 Wi-Fi 列表，也可以手动输入 SSID');
     } catch (error) {
       if (!this.current(generation)) return;
+      this.networkScanMessage = '';
       if (this.readOnlySoftAp) {
         this.suspendPage(this.errorMessage(error, '只读扫描未完成，请检查热点连接后手动重新开始'));
         return;
       }
       if (this.softApStages?.state === 'failed' || this.softApStages?.state === 'cancelled') {
+        this.retireFailedSoftAp();
         this.setError(this.errorMessage(error, '配网会话无法确认，请手动重新开始；不会自动重试。'));
         return;
       }
@@ -1050,28 +1240,51 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         || code === 'WIFIPROV_SCOPE_QUARANTINED' || code === 'PROVISIONING_RESULT_UNKNOWN') {
         // A rejected bridge promise is not proof that the native scan stopped.
         this.closeFailed = true;
+        // Android failRpc(uncertain) quarantines the BLE process and clears
+        // connected. A page restart cannot recover it. Isolated AP owners differ.
+        // A malformed read result also enters failUnknown in completeRpc.
+        if (this.selectedDevice?.transport === 'ble' && Capacitor.getPlatform() === 'android') {
+          this.quarantineBleSession();
+        }
         this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
         return;
       }
-      this.statusMessage = 'Wi-Fi 列表读取失败，可重试或手动输入 SSID';
-      await this.showToast(this.errorMessage(error, this.statusMessage));
+      this.reportNetworkScan('Wi-Fi 列表读取失败，可重试或手动输入 SSID');
+      await this.showToast(this.errorMessage(error, this.networkScanMessage));
     } finally {
       if (this.current(generation)) { this.scanningNetworks = false; this.cdr.detectChanges(); }
     }
   }
 
   selectNetwork(network: WifiNetwork): void {
+    this.editTargetSsid(network.ssid);
+  }
+
+  editTargetSsid(ssid: string): void {
     if (this.readOnlySoftAp || !this.canOperate || this.operationBusy) return;
-    this.ssid = network.ssid;
+    this.ssid = ssid;
+    // A saved password belongs to one exact SSID, including spaces. A
+    // never-saved draft remains editable before the first network choice.
+    if (this.rememberedTarget === undefined || this.rememberedTarget === ssid) return;
+    this.rememberedTarget = undefined;
+    this.password = '';
+    this.passwordVisible = false;
+    if (this.rememberNetwork) {
+      this.rememberNetwork = false;
+      this.networkClearPending = true;
+      this.networkStorageNotice = '已更换 Wi-Fi，未带入原密码。手机仍保存原记录，勾选“记住此 Wi-Fi”可替换。';
+    }
   }
 
   async provision(): Promise<void> {
     if (!this.canProvision) return;
+    this.networkScanMessage = '';
     if (this.usesRekeyPilot) { await this.provisionRekeyPilot(); return; }
+    // Keep the pair the user submitted across both manual network handoffs.
+    const options = { ssid: this.ssid, password: this.password || undefined };
     const generation = this.generation;
     this.provisioningGeneration = generation;
     this.provisionTransport = this.selectedDevice?.transport;
-    this.persistNetwork();
     this.phase = 'provisioning';
     this.progress = 10;
     this.result = undefined;
@@ -1082,6 +1295,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     let acceptedReceipt: WiFiProvOfficialReceipt | undefined;
 
     try {
+      // Remembering Wi-Fi is optional. A blocked WebView store must not strand
+      // the active generation, bypass identity checks or enqueue another send.
+      if (this.rememberNetwork) this.persistNetwork();
       await this.installBlinkerIdentity();
       if (!this.current(generation)) return;
       const sealed = this.sealedInstall;
@@ -1089,7 +1305,6 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.progress = 28;
       this.statusMessage = '设备身份已核对，正在发送 Wi-Fi 凭据…';
       const result = await this.accountStep(() => this.localStep<ProvisionResult>(() => {
-        const options = { ssid: this.ssid, password: this.password || undefined };
         const identity = this.confirmedIdentityContext ?? this.reconfigureContext;
         if (!this.allocation || !identity) throw Error('WIFIPROV_COMPLETION_CONTEXT_REQUIRED');
         const { authority, accountId, sessionEpoch } = this.currentAccount();
@@ -1146,13 +1361,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         } else {
           if (this.pendingWiFi === wifiAttempt) this.pendingWiFi = undefined;
           this.completionAttempt = undefined;
-          if (this.sealedInstallingGeneration === generation) {
-            this.setError('设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
+          if (this.originalAdmin) {
+            // The one-use PoP expires with this attempt. Retire the native session
+            // and its event listeners, leaving the enrollment journal untouched.
+            const notice = this.errorMessage(error, '蓝牙管理开通未完成，请核对原设备和账号。');
+            this.reconfigureReady = false;
+            this.selectedDevice = undefined;
+            this.devices = [];
+            this.networks = [];
+            this.clearProvisioningPoP();
+            this.setError(notice);
+            try { await this.releasePlugin(); }
+            catch {
+              if (this.current(generation)) {
+                this.closeFailed = true;
+                this.setError(notice + ' 蓝牙连接关闭尚未确认，请点“重新开始”重试关闭。');
+              }
+            }
+          } else if (this.sealedInstallingGeneration === generation) {
+            this.setError(wiFiProvAllocationConflict(error) ?? '设备接入结果尚未确认。可核对原请求；不会重发 Key 或 Wi-Fi。');
             try { await this.releasePlugin(); if (this.current(generation)) this.selectedDevice = undefined; }
             catch { this.closeFailed = true; }
             if (this.current(generation)) await this.loadSealedRecoveries();
-          } else this.setError(this.errorMessage(error, 'Wi-Fi 配置未完成'));
-          if (this.manualWritableSoftAp) {
+          } else this.setError(wiFiProvAllocationConflict(error) ?? this.errorMessage(error, 'Wi-Fi 配置未完成'));
+          if (this.softApStages?.state === 'failed' && this.softApCloudLease) {
+            this.retireFailedSoftAp();
+          } else if (this.manualWritableSoftAp) {
             this.manualWritePort?.retire(); this.clearProvisioningPoP();
             void this.releasePlugin().catch(() => { this.closeFailed = true; });
           }
@@ -1288,9 +1522,53 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
+  private matchesCompletionClose(pending: CompletionClose): boolean {
+    const context = this.confirmedIdentityContext ?? this.reconfigureContext;
+    return this.completionAttempt === pending.attempt && this.completionAccountCurrent()
+      && !!context && sameAllocationContext(context, pending.attempt.identity);
+  }
+
+  get canRetryCompletionClose(): boolean {
+    const pending = this.pendingCompletionClose;
+    if (!pending || !this.completion || this.completion.outcome === 'ready' || this.operationBusy
+      || this.retryingCompletionClose || !this.closeFailed || this.nativeRestartRequired || this.softApNetworkUnconfirmed
+      || this.recoveryBlocked || this.checkpointSaving || !this.current(this.generation)
+      || this.softApCloudLease !== pending.lease || this.softApIsolatedOwner !== pending.owner
+      || this.provisioningOwnedElsewhere) return false;
+    return this.matchesCompletionClose(pending);
+  }
+
+  /** Explicitly finish the original owner's cleanup. This never resumes a write or starts a Cloud read. */
+  async retryCompletionClose(): Promise<void> {
+    const pending = this.pendingCompletionClose;
+    if (!pending || !this.canRetryCompletionClose) return;
+    const generation = this.generation;
+    this.retryingCompletionClose = true;
+    this.completionActionMessage = '';
+    // Lifecycle cleanup must join this same operation, including its failure.
+    this.pluginRelease = this.retireSoftApLocal(pending).then(pending.finish);
+    try {
+      await this.pluginRelease;
+      this.pendingCompletionClose = undefined;
+      this.closeFailed = false;
+      if (!this.matchesCompletionClose(pending)) return;
+      if (this.completion && this.completion === pending.blocked) {
+        this.completion = wiFiProvCompletionResult(this.completion.officialReceipt, 'unconfirmed');
+      }
+      if (this.current(generation)) this.completionActionMessage = '热点连接已关闭，未重发配置。';
+    } catch (error) {
+      if (!this.retryableCloseError(pending, error)) this.pendingCompletionClose = undefined;
+      if (this.current(generation)) this.completionActionMessage = '仍无法确认热点连接已关闭，未重发配置。';
+    } finally {
+      this.retryingCompletionClose = false;
+      if (this.current(generation)) this.cdr.detectChanges();
+    }
+  }
+
   /** Only a read may be repeated explicitly; the result page has no WiFi write continuation. */
   async checkCompletionCloud(): Promise<void> {
     if (!this.canCheckCompletion) return;
+    this.completionActionMessage = '';
     if (this.unknownWiFi) { await this.checkUnknownWiFiCloud(); return; }
     await this.confirmCompletion(this.completion!.officialReceipt, this.generation);
   }
@@ -1340,12 +1618,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       if (!context || !sameAllocationContext(context, attempt.identity)) throw Error('WIFIPROV_KEY_CONTEXT_CHANGED');
       if (closeConfirmed && wiFiProvCloudBoundary.blocked) throw Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
     };
-    let observer: WiFiProvCloudObservation | undefined;
+    let observer: WiFiProvCloudObservation | undefined, failedClose: CompletionClose | undefined;
     try {
       if (officialReceipt === 'rejected') {
         // Preserve a precise device rejection even if local cleanup is uncertain.
         this.completion = wiFiProvCompletionResult(officialReceipt, 'unconfirmed');
-        void this.releasePlugin().catch(() => { this.closeFailed = true; });
+        void this.releasePlugin().catch(() => {
+          this.closeFailed = true;
+          if (this.current(generation)) this.cdr.detectChanges();
+        });
       } else {
         const result = await confirmWiFiProvCompletion(officialReceipt, {
           signal: controller.signal, assertCurrent: check,
@@ -1353,7 +1634,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             diagnostic,
             closeLocal: async () => {
               try { await this.releasePlugin(); }
-              catch { this.closeFailed = true; throw unconfirmedCompletionClose(); }
+              catch {
+                this.closeFailed = true;
+                failedClose = this.pendingCompletionClose;
+                throw unconfirmedCompletionClose();
+              }
               if (this.softApCloudLease || wiFiProvCloudBoundary.blocked) throw unconfirmedCompletionClose();
               closeConfirmed = true;
             },
@@ -1362,7 +1647,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           }),
         });
         check(); this.completion = result;
-        if (result.cloud === 'blocked') this.recoveryBlocked = true;
+        if (result.cloud === 'blocked') {
+          // Never clear a general context/CAS fence when a local close later succeeds.
+          if (failedClose?.attempt === attempt) failedClose.blocked = result;
+          else this.recoveryBlocked = true;
+        }
         if (officialReceipt === 'unknown') this.wifiCloudState = result.cloud === 'blocked' ? 'error' : result.cloud;
       }
       check();
@@ -1389,8 +1678,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private cancelCompletion(): void {
     this.completionAbort?.abort(); this.completionAbort = undefined;
-    if (this.completionChecking) {
+    // An UNKNOWN receipt can only open the device on a live Cloud observation.
+    // Suspend clears that observation. Offer a manual recheck on return instead
+    // of keeping a ready card whose only button can no longer navigate.
+    if (this.completionChecking || (this.completion?.officialReceipt === 'unknown' && this.completion.outcome === 'ready')) {
       this.completion = wiFiProvCompletionResult(this.completion!.officialReceipt, 'unconfirmed', 'cancelled');
+      this.completionActionMessage = '';
     }
   }
 
@@ -1419,7 +1712,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try {
       // Reentry may drain a close, but only an active explicit restart may retry it.
       if (this.pluginRelease) await this.pluginRelease.catch(error => {
-        if (source === 'reentry' || !this.current(generation)) throw error;
+        if (source === 'reentry' || !this.current(generation) || this.nativeRestartRequired) throw error;
         this.pluginRelease = undefined;
         this.stageClosing = undefined; // Explicit retry still requires native close proof.
       });
@@ -1447,6 +1740,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.clearNearbySoftAp();
     this.devices = [];
     this.networks = [];
+    this.networkScanMessage = '';
     this.result = undefined;
     this.progress = 0;
     this.phase = 'idle';
@@ -1496,11 +1790,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.manualWritableSoftAp && !owner) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
     this.phase = 'connecting';
     this.statusMessage = '正在建立安全配网会话…';
+    this.interruptedBleConnect = false;
     const expected = owner ? account ?? this.currentAccount() : undefined;
     const connect = (operationId?: string) => this.localDiagnosticStep('connect', () => WiFiProv.connect({
       ...(operationId ? { operationId } : {}),
       softApPassword: transport === 'softap' && this.selectedSoftApMode !== 'system-connected'
-        ? (this.softApSpec?.softApPassword ?? this.softApPassword) || undefined : undefined,
+        ? this.softApSpec?.softApPassword : undefined,
       ...(this.selectedSoftApMode === 'system-connected' ? { softApConnectionMode: 'system-connected' as const } : {}),
       ...(transport === 'softap' && this.softApSpec?.pop !== undefined ? { pop: this.softApSpec.pop } : {}),
       ...(transport === 'ble' && blePoP !== undefined ? { pop: blePoP } : {}),
@@ -1508,6 +1803,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     const connected = owner ? await this.acquireSoftApConnection(owner, expected!, connect)
       : transport === 'ble' && this.oppoBle ? await this.oppoBle.observe(connect) : await connect();
     if (!this.current(generation)) return;
+    if (transport === 'ble' && this.interruptedBleConnect) {
+      this.suspendPage('蓝牙连接已中断，请核对原设备后手动重新开始。');
+      return;
+    }
     if (owner) {
       if (isolatedWiFiProvOwner(connected).session !== owner.session) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
       this.checkAccount(expected!);
@@ -1521,6 +1820,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       try {
         const info = await readSystemConnectedConfigInfo(WiFiProv, this.capabilities, connected,
           () => this.checkAccount(expected!));
+        // A leave or disconnect can retire the session between the decoder's
+        // final native check and this continuation. Never publish that result.
+        this.checkAccount(expected!);
         if (this.suspendedHandoff) {
           this.assertHandoffContext();
           assertWiFiProvSoftApHandoff(this.suspendedHandoff.checkpoint, owner, info);
@@ -1572,20 +1874,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || this.readOnlySoftAp || this.manualWritableSoftAp || (selected.transport === 'softap' && !this.softApStages)) return;
     const generation = this.generation, controller = this.cloudNetworkAbort, stages = this.softApStages;
     const ticket = this.switchChecking = {};
+    const ownsQuery = () => this.current(generation) && this.switchChecking === ticket
+      && this.selectedDevice === selected && this.softApStages === stages;
     const fallback = '还没确认切换结果。请核对原设备和连接方式，不要重复发送切换请求。';
     this.switchCheckMessage = '正在核对上次切换…';
     try {
       const account = this.currentAccount();
       const check = () => {
         this.checkAccount(account);
-        if (this.switchChecking !== ticket || !this.current(generation) || !this.canOperate
-          || this.selectedDevice !== selected || !selected.connected || this.reconfigureContext !== expected
-          || !this.reconfigureContextCurrent() || stages !== this.softApStages || (stages && stages.state !== 'local'))
+        if (!ownsQuery() || !this.canOperate || !selected.connected || this.reconfigureContext !== expected
+          || !this.reconfigureContextCurrent() || (stages && stages.state !== 'local'))
           throw Error('WIFIPROV_DEVICE_CONTEXT_CHANGED');
       };
       const outcome = await queryOnProvisioningTransport(account, expected, selected.transport, this.controllerCredentials,
         controller.signal, check, () => {
-          if (this.current(generation) && this.selectedDevice === selected && !controller.signal.aborted)
+          if (ownsQuery() && !controller.signal.aborted)
             this.suspendPage('核对超时。请重新连接原设备，切换请求不会重发。');
         }, async () => decodeBlinkerConfigInfo(await this.provisioningTransport.request(
           BLINKER_CONFIG_ENDPOINT, encodeBlinkerConfigInfoRequest()), true),
@@ -1593,13 +1896,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           check();
           return this.rawProvisioningTransport.request('blinker-maint-v1', body);
         }, true));
-      if (!this.current(generation) || this.switchChecking !== ticket) return;
+      if (!ownsQuery()) return;
       check();
       if (outcome === 'ready') this.verifiedSwitchSession = {selected, generation};
       this.switchCheckMessage = outcome === 'ready' ? '已确认原设备进入配网模式，可以继续选择 Wi-Fi。'
         : outcome === 'rejected' ? '设备未接受切换。请返回原设备设置核对权限。' : fallback;
     } catch {
-      if (this.current(generation)) this.switchCheckMessage = fallback;
+      if (!ownsQuery()) return;
+      // A rejected local GetInfo can leave the journal pending before its
+      // timeout fires. A failed stage cannot be reused, even for another read.
+      if (selected.transport === 'softap' && stages?.state === 'failed') {
+        this.suspendPage('热点核对未完成。请点“重新开始”连接原设备，只核对原切换请求，不会重发。');
+      } else this.switchCheckMessage = fallback;
     } finally {
       if (this.switchChecking === ticket) this.switchChecking = undefined;
       if (this.current(generation)) this.cdr.markForCheck();
@@ -1686,6 +1994,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     return this.softApStages ? this.softApStages.local(work, write) : work();
   }
 
+  // An unusable local stage must not hold the phone on the device hotspot
+  // until the page is dismissed. Only the shared close can release Cloud.
+  private retireFailedSoftAp(): void {
+    if (this.softApStages?.state !== 'failed' || !this.softApCloudLease) return;
+    const generation = this.generation;
+    this.manualWritePort?.retire();
+    this.clearProvisioningPoP();
+    this.selectedDevice = undefined;
+    this.networks = [];
+    void this.releasePlugin().catch(() => {
+      this.closeFailed = true;
+      if (this.current(generation)) this.setError('热点连接关闭尚未确认，请点“重新开始”重试关闭。');
+    });
+  }
+
   private closeStage(): Promise<void> {
     if (!this.stageClosing) {
       this.firstInstallPort?.retire();
@@ -1706,6 +2029,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!this.softApSpec) throw new Error('WIFIPROV_ISOLATED_OWNER_REQUIRED');
     await this.ensurePermissions('softap', this.selectedSoftApMode);
     this.checkAccount(expected);
+    if (this.selectedSoftApMode === 'sdk-managed' && this.automaticSoftApUnavailable) {
+      throw new ProvisioningNotice(this.automaticSoftApNotice);
+    }
     // The previous close was proven. New work needs its own close on cancellation.
     this.stageClosing = undefined;
     const lease = this.enterSoftApLocal();
@@ -1737,9 +2063,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private currentAccount(): ProvisionAccountContext {
-    if (!this.current(this.generation)) throw new Error('配网页面已关闭');
+    if (!this.current(this.generation)) throw new ProvisioningNotice('配网页面已关闭');
     if (this.accountContext) {
-      if (this.accountContext.authority !== API.BASE_URL) throw new Error('配网服务已变化，请重新进入页面');
+      if (this.accountContext.authority !== API.BASE_URL) throw new ProvisioningNotice('配网服务已变化，请重新进入页面');
       assertDeviceV2AccountContext(this.dataService, this.accountContext);
     }
     if (!this.accountContext || this.accountContext.generation !== this.generation) {
@@ -1750,13 +2076,13 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private checkAccount(expected: ProvisionAccountContext): void {
-    if (!this.visibility.active.value) throw new Error('配网事务已进入后台');
+    if (!this.visibility.active.value) throw new ProvisioningNotice('配网事务已进入后台');
     this.checkAccountContext(expected);
   }
 
   private checkAccountContext(expected: ProvisionAccountContext): void {
     if (this.destroyed || !this.viewActive || this.generation !== expected.generation
-      || this.accountContext !== expected || expected.authority !== API.BASE_URL) throw new Error('配网事务已结束');
+      || this.accountContext !== expected || expected.authority !== API.BASE_URL) throw new ProvisioningNotice('配网事务已结束');
     assertDeviceV2AccountContext(this.dataService, expected);
   }
 
@@ -1799,7 +2125,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private enterSoftApLocal(): WiFiProvCloudLease {
-    if (this.softApCloudLease) throw new Error('WIFIPROV_OPERATION_BUSY');
+    if (this.softApCloudLease || this.provisioningOwnedElsewhere) throw new Error('WIFIPROV_OPERATION_BUSY');
     this.softApIsolatedOwner = undefined;
     return this.softApCloudLease = wiFiProvCloudBoundary.enter();
   }
@@ -1811,21 +2137,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     catch { this.softApNetworkUnconfirmed = true; }
   }
 
-  private async retireSoftApLocal(): Promise<void> {
+  private retryableCloseError(pending: CompletionClose, error: unknown): boolean {
+    const code = (error as { code?: unknown } | null)?.code;
+    return code === (pending.cleared ? 'WIFIPROV_NETWORK_STATE_UNCONFIRMED' : 'WIFIPROV_CLOSE_UNCONFIRMED');
+  }
+
+  private async retireSoftApLocal(pending?: CompletionClose): Promise<void> {
     const lease = this.softApCloudLease;
     if (!lease) {
-      if (wiFiProvCloudBoundary.blocked) throw new Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
+      if (pending || this.provisioningOwnedElsewhere) throw new Error('WIFIPROV_CLOUD_BOUNDARY_BUSY');
       await WiFiProv.clearState(); return;
     }
     const owner = this.softApIsolatedOwner;
+    const assertOwner = () => {
+      if (!owner || this.softApCloudLease !== lease || this.softApIsolatedOwner !== owner
+        || (pending && (pending.owner !== owner || pending.lease !== lease))) throw new Error('WIFIPROV_CLOSE_UNCONFIRMED');
+    };
     await lease.retire(async () => {
-      await WiFiProv.clearState();
-      if (!owner || this.softApCloudLease !== lease || this.softApIsolatedOwner?.session !== owner.session) {
-        throw new Error('WIFIPROV_CLOSE_UNCONFIRMED');
-      }
+      if (pending) assertOwner();
+      // Once native has confirmed death, only re-read the sticky process marker.
+      if (!pending?.cleared) await WiFiProv.clearState();
+      assertOwner();
+      if (pending) pending.cleared = true;
       // An isolated worker's death cannot erase an older main-process hazard.
       // Cleanup uses its own bounded read; a cancelled UI signal is not proof.
       const attempted = await readWiFiProvSoftApAttempt(WiFiProv, new AbortController().signal);
+      assertOwner();
       this.softApNetworkUnconfirmed = this.softApNetworkUnconfirmed || attempted;
       if (this.softApNetworkUnconfirmed) assertWiFiProvCloudTransport('softap');
     });
@@ -1859,6 +2196,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (signal.aborted) abort();
     try {
       await this.assertCloudNetworkAfterClose(controller.signal, check, 'softap');
+    } catch (error) {
+      if (controller.signal.aborted && !signal.aborted) {
+        check();
+        throw new ProvisioningNotice('等待手机网络恢复超时，请切回可上网的网络后手动重新开始，不会自动重发配置。');
+      }
+      throw error;
     } finally {
       clearTimeout(deadline);
       signal.removeEventListener('abort', abort);
@@ -1900,7 +2243,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.usesRekeyPilot) throw Error('WIFIPROV_REKEY_REQUIRES_PROTECTED_FLOW');
     assertProvisioningWritable(this.readOnlySoftAp);
     if (this.reconfigureTarget !== null && !this.reconfigureReady) {
-      throw new Error('请先读取原设备的重新配网上下文');
+      throw new ProvisioningNotice('请先读取原设备的重新配网上下文');
     }
     const transport = this.selectedDevice?.transport;
     const management = this.managementPort(transport);
@@ -1916,6 +2259,27 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         throw Error('WIFIPROV_SEALED_INSTALLATION_PENDING');
       }
     }
+    if (this.originalAdmin) {
+      const selected = this.selectedDevice, account = this.currentAccount(), expected = this.reconfigureContext;
+      if (!expected) throw Error('ORIGINAL_ADMIN_MISMATCH');
+      const current = () => {
+        this.checkAccount(account);
+        if (this.reconfigureContext !== expected || this.reconfigureTarget !== expected.logicalDeviceId
+          || !this.canOperate || !selected?.connected || selected !== this.selectedDevice
+          || selected.transport !== 'ble' || selected.security !== 1 || this.softApNetworkUnconfirmed) {
+          throw Error('ORIGINAL_ADMIN_MISMATCH');
+        }
+      };
+      current();
+      readWiFiProvPoP(this.provisioningPoP, true);
+      this.statusMessage = '正在核对原设备和蓝牙管理权限…';
+      await installOriginalAdmin(expected, info, { service: this.deviceManagement, store: this.controllerCredentials,
+        allocations: this.allocationStore, transport: this.provisioningTransport, current,
+        network: () => this.assertProvisioningCloudNetwork() });
+      current();
+      this.rememberIdentity({ ...expected, accessEpoch: 1 }, info);
+      return;
+    }
     if (this.sealedFirstInstallReady && transport === 'ble' && !this.allocation) {
       await this.installSealedIdentity(info, management);
       return;
@@ -1923,7 +2287,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (info.hasAccessState && !info.hasDeviceKey) throw this.cloudRegistrationCapabilityRequired();
     let allocation = this.allocation;
     if (allocation && !sameBytes(allocation.deviceInstanceId, info.deviceInstanceId)) {
-      throw new Error('当前配网事务属于另一台设备，请重新开始');
+      throw new ProvisioningNotice('当前配网事务属于另一台设备，请重新开始');
     }
     const isolatedSoftApReconfiguration = transport === 'softap' && !!this.softApStages
       && (this.selectedSoftApMode === 'sdk-managed' || this.wifiReconfigureSoftAp);
@@ -1937,7 +2301,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       else await this.accountStep(() => this.assertProvisioningCloudNetwork());
       const resolved = (await this.accountStep(() => management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud'))).data.device;
       if (!resolved || !sameAllocationContext(expected, allocationContext(resolved))) {
-        throw new Error('扫描到的设备不是当前重新配网的原设备');
+        throw new ProvisioningNotice('扫描到的设备不是当前重新配网的原设备');
       }
       const identity = await this.adminCoordinator(management).inspectExistingNetwork(expected, info);
       this.rememberIdentity(identity, info);
@@ -1948,7 +2312,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (allocation?.deviceKey === '') {
       if (!info.hasDeviceKey || (allocation.preserveAccess
         && (!info.hasAccessState || allocation.accessEpoch !== info.accessEpoch))) {
-        throw new Error('设备接入根已变化，请停止当前配网事务');
+        throw new ProvisioningNotice('设备接入根已变化，请停止当前配网事务');
       }
       return; // Confirmed identity: retry WiFi only, never Bootstrap again.
     }
@@ -2007,7 +2371,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         // A complete installed root may use the coordinator's unique native checkpoint;
         // lookup failures, ambiguous records and root/context mismatches still fail closed.
         if (!resolved && !info.hasDeviceKey) {
-          throw new Error('设备已有接入身份，但当前账号没有对应记录；请恢复原账号或重置设备');
+          throw new ProvisioningNotice('设备已有接入身份，但当前账号没有对应记录；请恢复原账号或重置设备');
         }
         if (resolved && pendingId && resolved.logicalDeviceId !== pendingId) throw new Error('WIFIPROV_ALLOCATION_CONFLICT');
         checkpointId = resolved?.logicalDeviceId ?? pendingId;
@@ -2019,7 +2383,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         return;
       }
       if (info.hasAccessState && !checkpointId) {
-        throw new Error('设备已有接入身份，但当前账号没有对应记录；请恢复原账号或重置设备');
+        throw new ProvisioningNotice('设备已有接入身份，但当前账号没有对应记录；请恢复原账号或重置设备');
       }
     }
     if (!allocation && this.reconfiguring && info.hasDeviceKey) {
@@ -2029,29 +2393,40 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (!allocation) {
       if (info.hasAccessState) {
         if (this.reconfiguring) {
-          throw new Error(
+          throw new ProvisioningNotice(
             '设备接入权限仍存在但 DeviceKey 已清除；请完成接入重置后重试',
           );
         }
         throw this.cloudRegistrationCapabilityRequired();
       } else if (info.hasDeviceKey) {
-        throw new Error(this.reconfiguring
+        throw new ProvisioningNotice(this.reconfiguring
           ? '设备身份状态与重新配网上下文不一致，请返回设备页面重试'
           : '设备已有身份，请从原设备页面发起重新配网');
       } else {
+        let createMode: WiFiProvCreateMode | undefined;
         if (!this.reconfigureContext) {
-          const resolved = (await this.accountStep(() => management.resolveDeviceInstanceV2(
+          const cloud = await this.accountStep(() => management.resolveDeviceInstanceV2(
             info.deviceInstanceId, 'cloud',
-          ))).data.device;
+          ));
+          const resolved = cloud.data.device;
+          if (cloud.status === 200 && resolved === null && cloud.data.wifiProvCreate === 'instance-v1') {
+            createMode = 'instance-v1';
+            // Avoid recording a new attempt on a second phone. The original
+            // phone can still reconcile its exact, persisted CREATE request.
+            const warning = wiFiProvPendingMessage(cloud.data.wifiProvPending);
+            if (warning && !await this.accountStep(() => this.allocationStore.load(info.deviceInstanceId))) {
+              throw new ProvisioningNotice(warning);
+            }
+          }
           if (!resolved && (await this.accountStep(() => management.resolveDeviceInstanceV2(
             info.deviceInstanceId, 'ble_direct',
           ))).data.device) throw this.cloudRegistrationCapabilityRequired();
           if (isolatedAccess && resolved) throw new Error('WIFIPROV_DEVICE_CONTEXT_CHANGED');
           if (resolved) {
             const confirmed = await this.accountStep(() => this.confirmExistingDevice(resolved.name));
-            if (!confirmed) throw new Error('已取消覆盖原设备的重新配网');
+            if (!confirmed) throw new ProvisioningNotice('已取消覆盖原设备的重新配网');
             if (!resolved.credentialVersion || !resolved.locator) {
-              throw new Error('原设备尚无云凭据，请先通过原设备的 BLE 接入记录恢复');
+              throw new ProvisioningNotice('原设备尚无云凭据，请先通过原设备的 BLE 接入记录恢复');
             }
             this.reconfigureContext = {
               logicalDeviceId: resolved.logicalDeviceId,
@@ -2070,7 +2445,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.reconfigureContext!,
               this.rotationRequestId(),
             ))).data
-          : await this.createDeviceIdentity(info.deviceInstanceId, management, isolatedAccess);
+          : await this.createDeviceIdentity(info.deviceInstanceId, management, isolatedAccess, createMode);
         this.confirmedIdentityContext = { logicalDeviceId: identity.logicalDeviceId,
           credentialVersion: identity.credentialVersion, locator: identity.locator };
         if (this.reconfigureContext) {
@@ -2131,16 +2506,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     assertCurrent();
     readWiFiProvPoP(this.provisioningPoP, true);
     if (info.hasAccessState || info.hasDeviceKey || info.accessEpoch !== 0 || !info.supportsAccessBootstrap) {
-      throw Error('设备已有身份或不支持首次接入，请从原设备页面继续。');
+      throw new ProvisioningNotice('设备已有身份或不支持首次接入，请从原设备页面继续。');
     }
-    if (!this.allocationStore.sealedInstallationsAvailable) throw Error('当前 App 不支持安全首装记录，未发送配置。');
+    if (!this.allocationStore.sealedInstallationsAvailable) throw new ProvisioningNotice('当前 App 不支持安全首装记录，未发送配置。');
     await this.assertProvisioningCloudNetwork();
     assertCurrent();
-    if (await this.allocationStore.load(info.deviceInstanceId)) throw Error('存在旧配网记录，请先核对原设备。');
+    if (await this.allocationStore.load(info.deviceInstanceId)) throw new ProvisioningNotice('存在旧配网记录，请先核对原设备。');
     assertCurrent();
-    const cloud = (await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud')).data.device;
+    const resolution = await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'cloud');
+    const cloud = resolution.data.device;
+    if (resolution.status === 200 && cloud === null && resolution.data.wifiProvCreate === 'instance-v1') {
+      const warning = wiFiProvPendingMessage(resolution.data.wifiProvPending);
+      if (warning) throw new ProvisioningNotice(warning);
+    }
     if (cloud || (await management.resolveDeviceInstanceV2(info.deviceInstanceId, 'ble_direct')).data.device) {
-      throw Error('设备已有接入记录，请从原设备页面继续。');
+      throw new ProvisioningNotice('设备已有接入记录，请从原设备页面继续。');
     }
     this.sealedInstallingGeneration = this.generation;
     const material = await createFreshSealed(info.deviceInstanceId, this.blinkerDeviceName, this.allocationStore, {
@@ -2181,21 +2561,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       || resolved.logicalDeviceId !== expected.logicalDeviceId
       || resolved.credentialVersion !== expected.credentialVersion
       || resolved.locator !== expected.locator) {
-      throw new Error('扫描到的设备不是当前重新配网的原设备');
+      throw new ProvisioningNotice('扫描到的设备不是当前重新配网的原设备');
     }
 
     if (info.hasAccessState) {
       const account = this.currentAccount();
       const credential = await this.controllerCredentials.load(expected.logicalDeviceId);
       if (!credential) {
-        throw new Error('本机缺少该设备的 BLE 控制凭据；请先恢复控制权或执行接入重置');
+        throw new ProvisioningNotice('本机缺少该设备的 BLE 控制凭据；请先恢复控制权或执行接入重置');
       }
       try {
         this.checkAccount(account);
         if (credential.state !== 'active'
           || !sameBytes(credential.deviceInstanceId, info.deviceInstanceId)
           || credential.accessEpoch !== info.accessEpoch) {
-          throw new Error('本机 BLE 控制凭据与设备身份不一致；请先恢复控制权或执行接入重置');
+          throw new ProvisioningNotice('本机 BLE 控制凭据与设备身份不一致；请先恢复控制权或执行接入重置');
         }
       } finally {
         clearBleControllerCredentialSecrets(credential);
@@ -2216,14 +2596,15 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private cloudRegistrationCapabilityRequired(): Error {
-    return Object.assign(Error('新增 Wi-Fi 产品需要独立注册及任务存储校验，当前尚未支持；不会改写原 BLE 设备。'),
+    return Object.assign(new ProvisioningNotice('新增 Wi-Fi 产品需要独立注册及任务存储校验，当前尚未支持；不会改写原 BLE 设备。'),
       { code: 'ACCESS_REGISTRATION_CAPABILITY_REQUIRED' });
   }
 
-  private async createDeviceIdentity(instance: Uint8Array, management: WiFiProvManagement, freshOnly = false): Promise<DeviceKeyContext & { deviceKey: string }> {
+  private async createDeviceIdentity(instance: Uint8Array, management: WiFiProvManagement,
+    freshOnly = false, mode?: WiFiProvCreateMode): Promise<DeviceKeyContext & { deviceKey: string }> {
     const expected = this.currentAccount();
     const allocation = new WiFiProvAllocation(this.allocationStore, management, () => this.checkAccount(expected));
-    return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName) : allocation.create(instance, this.blinkerDeviceName);
+    return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName, mode) : allocation.create(instance, this.blinkerDeviceName, mode);
   }
 
   private rotationRequestId(): string {
@@ -2334,8 +2715,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     // User navigation only: no Direct handoff, journal completion or provisioning retry.
     this.completionOpening = true;
     this.completionActionMessage = '';
-    try { await this.navController.navigateRoot(`/device/${encodeURIComponent(receipt.identity.logicalDeviceId)}`); }
-    catch { if (this.current(this.generation)) this.completionActionMessage = '设备已上线，暂无法打开设备页面，请稍后从设备列表进入。'; }
+    const generation = this.generation;
+    try {
+      if (await this.navController.navigateRoot(`/device/${encodeURIComponent(receipt.identity.logicalDeviceId)}`) === false) {
+        throw Error('WIFIPROV_DEVICE_NAVIGATION_FAILED');
+      }
+    } catch {
+      if (this.current(generation) && this.unknownWiFi === receipt) {
+        this.completionActionMessage = '设备已上线，暂无法打开设备页面，请稍后从设备列表进入。';
+      }
+    }
     finally { this.completionOpening = false; if (this.current(this.generation)) this.cdr.detectChanges(); }
   }
 
@@ -2560,36 +2949,45 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       await this.assertProvisioningCloudNetwork(controller.signal);
       logicalDevicePeerId(this.reconfigureTarget);
       const restored = await waitForWiFiProvAccount(this.dataService, authority, controller.signal);
-      if (controller.signal.aborted) throw new Error('配网读取已取消');
-      if (!this.current(generation) || authority !== API.BASE_URL) throw new Error('配网读取已失效');
+      if (controller.signal.aborted) throw new ProvisioningNotice('配网读取已取消');
+      if (!this.current(generation) || authority !== API.BASE_URL) throw new ProvisioningNotice('配网读取已失效');
       assertDeviceV2AccountContext(this.dataService, restored);
       const account = this.currentAccount();
       await this.assertProvisioningCloudNetwork(controller.signal);
       this.checkAccount(account);
-      if (controller.signal.aborted) throw new Error('配网读取已取消');
+      if (this.originalAdmin && !canOfferOriginalAdmin(this.dataService, this.reconfigureTarget)) {
+        throw new ProvisioningNotice('请从当前账号已开通试点的原设备卡进入。');
+      }
+      if (controller.signal.aborted) throw new ProvisioningNotice('配网读取已取消');
       const context = await this.deviceManagement.readDeviceContextV2(this.reconfigureTarget, controller.signal)
         .catch((error: unknown) => {
           const status = error instanceof GatewayHttpError ? error.httpStatus : (error as { status?: number } | null)?.status;
-          throw new Error(status === 0
+          throw new ProvisioningNotice(status === 0
             ? '暂时无法连接服务。请先恢复网络，再点“重新开始”核对原设备。'
             : '暂时无法核对原设备。请确认账号和设备权限，再从原设备卡重新进入。');
         });
-      if (controller.signal.aborted) throw new Error('配网读取已取消');
+      if (controller.signal.aborted) throw new ProvisioningNotice('配网读取已取消');
       this.checkAccount(account);
       await this.assertProvisioningCloudNetwork(controller.signal);
       this.checkAccount(account);
       // Never replace an in-flight rotation's original CAS or UNKNOWN identity.
       if (this.reconfigureContext && !sameAllocationContext(this.reconfigureContext, context)) {
-        throw new Error('原设备凭据上下文已变化，请返回原设备核对；不会重发未确认请求');
+        throw new ProvisioningNotice('原设备凭据上下文已变化，请返回原设备核对；不会重发未确认请求');
       }
       // A navigation hint can only preselect the initial tab after the original
       // device is verified. It never authorizes a connection, scan or write.
-      if (!this.reconfigureContext && !this.usesRekeyPilot && context.logicalDeviceId === this.reconfigureTarget) {
+      if (this.originalAdmin) {
+        if (context.logicalDeviceId !== this.reconfigureTarget || !canOfferOriginalAdmin(this.dataService, context.logicalDeviceId)) {
+          throw new ProvisioningNotice('原设备已变化，请返回设备设置核对。');
+        }
+        this.transport = 'ble';
+      } else if (!this.reconfigureContext && !this.usesRekeyPilot && context.logicalDeviceId === this.reconfigureTarget) {
         const hint = this.route.snapshot.queryParamMap.get('preferredTransport');
         if (hint === 'softap' || hint === 'ble') this.transport = hint;
       }
       this.reconfigureContext ??= context;
       this.reconfigureReady = true;
+      if (this.nativeSupported) this.capabilityRead = 'pending';
       this.phase = 'idle';
       this.statusMessage = this.transport === 'softap'
         ? '请确认原设备已进入热点配网模式，再选择或填写设备热点。'
@@ -2703,7 +3101,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private async ensurePermissions(transport: WiFiProvTransport, mode: SoftApConnectionMode = 'sdk-managed'): Promise<void> {
-    if (this.permissionRequest) throw new Error('上一次权限确认尚未结束，请先处理手机的权限提示，再手动重试。');
+    if (this.permissionRequest) throw new ProvisioningNotice('上一次权限确认尚未结束，请先处理手机的权限提示，再手动重试。');
     this.phase = 'permissions';
     this.statusMessage = transport === 'ble' ? '正在确认蓝牙配网所需权限…' : '正在确认热点配网所需权限…';
     // Keep the operation snapshot even before a native device has been selected.
@@ -2720,28 +3118,32 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.permissionRequest = request;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const wait = new Promise<never>((_, reject) => {
-      this.cancelPermissionWait = () => reject(new Error('权限确认已暂停，请手动重试。'));
-      timer = setTimeout(() => reject(new Error('权限确认超时，请检查手机的权限提示后手动重试。')), 15_000);
+      this.cancelPermissionWait = () => reject(new ProvisioningNotice('权限确认已暂停，请手动重试。'));
+      timer = setTimeout(() => reject(new ProvisioningNotice('权限确认超时，请检查手机的权限提示后手动重试。')), 15_000);
     });
     const permissions = await Promise.race([request, wait]).finally(() => {
       if (timer !== undefined) clearTimeout(timer);
       this.cancelPermissionWait = undefined;
     });
     if (!(['bluetooth', 'location', 'nearbyWifi'] as const).every(key => permissions?.[key] === 'granted')) {
-      throw new Error('配网所需权限尚未完整授权，请在系统设置中确认后手动重试');
+      throw new ProvisioningNotice('配网所需权限尚未完整授权，请在系统设置中确认后手动重试');
     }
+  }
+
+  private ownsScanEvent(event: object): boolean {
+    return (event as { scanId?: unknown }).scanId === this.discoveryScanId;
   }
 
   private async bindPluginEvents(): Promise<void> {
     const generation = this.generation;
     const update = (work: () => void) => {
-      if (this.current(generation) && !this.pluginRelease) this.zone.run(work);
+      if (this.current(generation) && !this.pluginRelease && !this.provisioningOwnedElsewhere) this.zone.run(work);
     };
     try {
       this.listeners.push(
         await WiFiProv.addListener('bleScanResult', (device) => {
           update(() => {
-            if (!this.isScanning || this.discoveryStopping) return;
+            if (!this.isScanning || this.discoveryStopping || !this.ownsScanEvent(device)) return;
             this.scanFeedback.firstResult();
             this.upsertDevice(device);
           });
@@ -2750,14 +3152,18 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.listeners.push(
         await WiFiProv.addListener('bleScanState', (event) => {
           update(() => {
+            if (!this.ownsScanEvent(event)) return;
             if (event.state !== 'started' && this.phase === 'scanning') {
               const cancelled = this.isScanCancellation(event.message);
               if (event.state === 'failed' && !cancelled) {
                 this.scanFailed(event.message, 'BLE 扫描失败');
                 return;
               }
+              // Android can emit completed and stopped before the explicit
+              // stop settles. Only its promise can confirm this handoff.
+              if (this.discoveryStopping) return;
               this.finishDiscovery(cancelled || event.state === 'stopped' ? 'stopped' : 'completed',
-                cancelled ? '扫描已停止' : event.message || '扫描已结束，未发现设备');
+                cancelled ? '扫描已停止' : '扫描已结束，未发现设备');
             }
           });
         })
@@ -2767,9 +3173,57 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           update(() => {
             if (this.completion) return;
             if (this.localAcquisition || (this.softApStages && this.isProvisioning)) return; // Awaited owner results govern phase handoff.
-            if (event.device) this.selectedDevice = event.device;
+            // An isolated hotspot reports a bare disconnect. Only discard
+            // events explicitly attributed to a different transport.
+            if (this.softApCloudLease && event.device?.transport === 'ble') return;
+            // A retry can still hold the previous, unconnected selection. No
+            // connection event belongs to the new device until select resolves.
+            if (this.phase === 'selecting' && this.transport === 'ble') return;
+            // No connection attempt belongs to a permission prompt or discovery.
+            // Late failures and disconnects must not unlock the transport switch.
+            if ((event.state === 'disconnected' || event.state === 'failed')
+              && (this.isScanning || this.phase === 'permissions')) return;
+            const selected = this.selectedDevice;
+            if (event.state === 'disconnected' && !selected) return;
+            if (selected?.transport === 'ble' && (event.device?.transport === 'softap' ||
+                (selected.id && event.device?.id && selected.id !== event.device.id))) return;
+            if (this.phase === 'connecting' && selected?.transport === 'ble') {
+              // Keep the attempt exclusive until connect settles. Its rejection
+              // carries Android quarantine details, but a late success cannot
+              // reopen a link already reported lost by the selected device.
+              if (event.state === 'disconnected' || event.state === 'failed') this.interruptedBleConnect = true;
+              return;
+            }
+            // Android may broadcast a generic failure after rejecting connect
+            // with the specific reason. The unconnected selection can outlive that call.
+            if (event.state === 'failed' && selected?.transport === 'ble' && !selected.connected) return;
+            if (event.state === 'disconnected' && selected?.transport === 'ble' && selected.connected) {
+              // Retire in-flight GetInfo and scans before another transport can
+              // own the bridge. A disconnect after dispatch is normal on reboot:
+              // keep the original result handler and the rekey journal in charge.
+              if (this.completionAttempt || this.pendingWiFi || this.unknownWiFi) return;
+              if (!(this.isProvisioning && this.usesRekeyPilot) && this.phase !== 'success') {
+                this.suspendPage('蓝牙连接已断开，请核对原设备后手动重新开始。');
+                return;
+              }
+            }
+            // After acquisition the manual fixed read still uses 'connecting'.
+            // A disconnect here must retire the generation before its reply.
+            const readingHotspotInfo = this.phase === 'connecting' && this.readOnlySoftAp
+              && selected?.transport === 'softap' && !!this.softApIsolatedOwner;
+            // A failed identity check can leave the hotspot connected and
+            // permits a fresh Wi-Fi scan. Retire that scan on link loss too.
+            if (event.state === 'disconnected' && this.softApCloudLease
+                && (readingHotspotInfo || this.phase === 'ready' || (this.phase === 'error' && selected?.transport === 'softap'
+                  && selected.connected && !this.completionAttempt))
+                && !this.isProvisioning && !this.pendingWiFi && !this.unknownWiFi) {
+              this.suspendPage('与设备热点的连接已断开，请确认热点后手动重新开始。');
+              return;
+            }
+            // Only the awaited select/connect calls own the selected device.
+            // A broadcast queued by a retired session can reach a new listener.
             if (event.state === 'failed')
-              this.setError(event.message || '配网会话连接失败');
+              this.setError(this.errorMessage(event, '设备连接失败，请检查设备是否处于配网模式。'));
             if (
               event.state === 'disconnected' &&
               this.phase !== 'success' &&
@@ -2785,7 +3239,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.listeners.push(
         await WiFiProv.addListener('provisioningProgress', (event) => {
           update(() => {
-            if (this.completion) return;
+            // Progress has no attempt ID. Keep the handoff prompt until dispatch
+            // and wait for the exact native result before claiming a connection.
+            if (this.completion || !this.isProvisioning || (!this.pendingWiFi && !this.usesRekeyPilot)) return;
             const states: Record<
               typeof event.step,
               { progress: number; message: string }
@@ -2800,11 +3256,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
                 progress: 86,
                 message: '正在检查 ESP32 联网状态',
               },
-              success: { progress: 90, message: 'Wi-Fi 已连接，正在确认设备可用' },
+              success: { progress: 90, message: '正在确认设备报告的连接结果' },
               failed: { progress: 90, message: '正在确认设备报告的连接结果' },
             };
+            if (!Object.prototype.hasOwnProperty.call(states, event.step) || states[event.step].progress < this.progress) return;
             this.progress = states[event.step].progress;
-            this.statusMessage = event.message || states[event.step].message;
+            this.statusMessage = states[event.step].message;
           });
         })
       );
@@ -2814,13 +3271,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               this.isScanCancellation(event.message, event.code)) return;
           if (event.operation === 'startBleScan') {
             update(() => {
-              if (this.isScanning || this.scanFeedback.active) this.scanFailed(event, 'BLE 扫描失败');
+                if (!this.ownsScanEvent(event)) return;
+                // Timing starts before permissions. Only native scanning or its
+                // pending stop can own an error from the scanner.
+                if (this.isScanning || (this.discoveryStopping && this.scanFeedback.active)) this.scanFailed(event, 'BLE 扫描失败');
             });
             return;
           }
-          update(() =>
-            this.setError(event.message || `${event.operation} 操作失败`)
-          );
+          update(() => {
+            // A generic error can precede the exact select/connect rejection.
+            if ((this.phase === 'selecting' && this.transport === 'ble') ||
+                (this.phase === 'connecting' && this.selectedDevice?.transport === 'ble')) return;
+            this.setError(this.errorMessage(event, '配网操作未完成，请核对设备连接状态。'));
+          });
         })
       );
     } catch (error) {
@@ -2844,36 +3307,62 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private setError(message: string): void {
     this.phase = 'error';
-    this.statusMessage = this.nativeRestartRequired
+    this.statusMessage = this.nativeSessionQuarantined
       ? '当前蓝牙配网会话无法在本次运行中恢复。请完全退出并重新打开 App，不要清除数据。'
-      : message;
+      : this.nativeRestartRequired
+        ? '热点配网连接关闭尚未确认。请完全退出并重新打开 App，不要清除数据。'
+        : message;
     if (this.current(this.generation)) this.cdr.detectChanges();
   }
 
+  retryForgetNetwork(): void {
+    if (!this.networkClearPending || this.rememberNetwork || this.readOnlySoftAp
+      || !this.canOperate || this.operationBusy) return;
+    this.persistNetwork();
+  }
+
   private persistNetwork(): void {
-    if (!this.rememberNetwork) {
-      localStorage.removeItem('wifiProvNetwork');
-      return;
+    const save = this.rememberNetwork;
+    try {
+      if (save) {
+        const data: SavedNetwork = { ssid: this.ssid, password: this.password, remember: true };
+        localStorage.setItem('wifiProvNetwork', JSON.stringify(data));
+        this.rememberedTarget = this.ssid;
+      } else {
+        // Forgetting the record keeps the current form filled. Its password
+        // still belongs to that network until the user changes the SSID.
+        localStorage.removeItem('wifiProvNetwork');
+      }
+      this.networkClearPending = false;
+      this.networkStorageNotice = '';
+    } catch {
+      this.rememberNetwork = false;
+      this.networkClearPending = true;
+      this.networkStorageNotice = save
+        ? '本次 Wi-Fi 未能保存到手机，仍可配网。之前保存的记录可能还在。'
+        : '未能清除手机上的旧 Wi-Fi 记录。请检查手机存储后重试。';
     }
-    const data: SavedNetwork = {
-      ssid: this.ssid,
-      password: this.password,
-      remember: true,
-    };
-    localStorage.setItem('wifiProvNetwork', JSON.stringify(data));
   }
 
   private restoreNetwork(): void {
     try {
       const raw = localStorage.getItem('wifiProvNetwork');
-      if (!raw) return;
-      const data = JSON.parse(raw) as SavedNetwork;
-      if (!data.remember) return;
-      this.ssid = data.ssid || '';
-      this.password = data.password || '';
+      if (raw === null) return;
+      const data: Partial<SavedNetwork> | null = JSON.parse(raw);
+      if (data?.remember === false) return;
+      if (data?.remember !== true || typeof data.ssid !== 'string' || typeof data.password !== 'string') {
+        this.networkStorageNotice = '保存的 Wi-Fi 记录不完整，请手动输入。';
+        this.networkClearPending = true;
+        return;
+      }
+      this.ssid = data.ssid;
+      this.rememberedTarget = data.ssid;
+      this.password = data.password;
       this.rememberNetwork = true;
     } catch {
-      localStorage.removeItem('wifiProvNetwork');
+      // Even looking up localStorage may throw in a restricted WebView.
+      this.networkStorageNotice = '无法读取保存的 Wi-Fi，请手动输入。';
+      this.networkClearPending = true;
     }
   }
 
@@ -2887,8 +3376,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.scanFeedback.fail(error);
     if (bleScanFailureCode(error) === 'BLE_SCAN_CLOSE_FAILED') this.closeFailed = true;
     this.refreshScanRetry();
-    const message = (error as { message?: unknown } | null)?.message;
-    this.setError(typeof message === 'string' && message ? message : this.errorMessage(error, fallback));
+    this.setError(this.errorMessage(error, fallback));
   }
 
   private refreshScanRetry(): void {
@@ -2907,12 +3395,20 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     return this.pluginRelease;
   }
 
+  private get provisioningOwnedElsewhere(): boolean {
+    const closing = Esp32ProvisionPage.idleClose;
+    return (closing !== undefined && closing !== this.pageOwner)
+      || (!this.discoveryLease && bleScanner.hasExclusiveOwner)
+      || (!this.softApCloudLease && wiFiProvCloudBoundary.blocked);
+  }
+
   private async acquireDiscovery(): Promise<void> {
-    if (!this.canOperate) throw new Error('配网页面已关闭');
+    if (this.provisioningOwnedElsewhere || wiFiProvCloudBoundary.blocked) throw new Error('BLE_SCAN_BUSY');
+    if (!this.canOperate) throw new ProvisioningNotice('配网页面已关闭');
     const lease = this.discoveryLease ??= bleScanner.acquireExclusive();
     try { await lease; }
     catch (error) { if (this.discoveryLease === lease) this.discoveryLease = undefined; throw error; }
-    if (!this.canOperate) throw new Error('配网页面已关闭');
+    if (!this.canOperate) throw new ProvisioningNotice('配网页面已关闭');
   }
 
   private async releasePluginNow(): Promise<void> {
@@ -2921,14 +3417,36 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     await this.discoveryStarting?.catch(() => undefined);
     await this.discoveryStopping?.catch(() => undefined);
     await this.selectionStarting?.catch(() => undefined);
-    const results = await Promise.allSettled([WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal(),
-      ...this.listeners.map(listener => listener.remove())]);
     const release = await this.discoveryLease?.catch(() => undefined);
-    // An uncertain native close must not let Presence/Direct start over it.
-    if (results.some(result => result.status === 'rejected')) throw new Error('BLE_SCAN_CLOSE_FAILED');
-    this.listeners = [];
-    release?.();
-    this.discoveryLease = undefined;
+    // Ionic can overlap two pages. A rejected contender owns its listeners,
+    // never the other page's process-wide scan or native provisioning state.
+    const foreign = this.provisioningOwnedElsewhere || (!release && bleScanner.hasExclusiveOwner);
+    if (!foreign && !release && !this.softApCloudLease) Esp32ProvisionPage.idleClose = this.pageOwner;
+    try {
+      const finish = () => {
+        this.listeners = [];
+        release?.();
+        this.discoveryLease = undefined;
+      };
+      const pending: CompletionClose | undefined = !foreign && !this.stageClosing && this.completion && this.completionAttempt
+        && this.provisionTransport === 'softap' && this.softApCloudLease && this.softApIsolatedOwner
+        ? { attempt: this.completionAttempt, lease: this.softApCloudLease, owner: this.softApIsolatedOwner, cleared: false, finish }
+        : undefined;
+      const close = foreign ? [] : [WiFiProv.stopBleScan(), this.stageClosing ?? this.retireSoftApLocal(pending)];
+      const results = await Promise.allSettled([...close, ...this.listeners.map(listener => listener.remove())]);
+      // Only a known isolated session with all other cleanup already confirmed
+      // may finish its missing step. Never infer release from a timeout or a new page.
+      if (pending && results[1]?.status === 'rejected' && this.retryableCloseError(pending, results[1].reason)
+        && results.every((result, index) => index === 1 || result.status === 'fulfilled')) {
+        this.pendingCompletionClose = pending;
+      }
+      if ((foreign && (release || this.softApCloudLease)) || results.some(result => result.status === 'rejected')) {
+        throw new Error('BLE_SCAN_CLOSE_FAILED');
+      }
+      finish();
+    } finally {
+      if (Esp32ProvisionPage.idleClose === this.pageOwner) Esp32ProvisionPage.idleClose = undefined;
+    }
   }
 
   private isScanCancellation(message?: string, code?: string): boolean {
@@ -2936,17 +3454,49 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private errorMessage(error: unknown, fallback: string): string {
-    if ((error as { code?: unknown } | null)?.code === 'PROVISIONING_RESULT_UNKNOWN') {
-      return '配网回执未知，请核对原设备；不会自动重发配置。';
+    if (error instanceof ProvisioningNotice) return error.message;
+    const value = error as { code?: unknown; error?: { errorCode?: unknown }; message?: unknown } | null;
+    const code = value?.code ?? value?.error?.errorCode ?? (typeof error === 'string' ? error : value?.message);
+    if (this.originalAdmin) {
+      if (code === 'ORIGINAL_ADMIN_UNKNOWN') return '蓝牙授权结果待核对。已保留原记录，请勿重复开通或清除设备。';
+      if (code === 'DEVICE_KEY_RECENT_AUTH_REQUIRED') return '请重新登录后从原设备卡进入，确认账号后再开通。';
+      if (code === 'WIFIPROV_CHECKPOINT_CONFLICT' || code === 'WIFIPROV_IDENTITY_UNCONFIRMED')
+        return '本机已有待核对的开通记录，请先核对原设备，不要重复开通。';
+      if (code === 'FIRST_ADMIN_FORBIDDEN') return '服务端尚未为这台设备开通蓝牙管理试点。请核对原设备和服务版本。';
+      if (code === 'ORIGINAL_ADMIN_MISMATCH' || code === 'FIRST_ADMIN_CONFLICT' || code === 'WIFIPROV_DEVICE_CONTEXT_CHANGED')
+        return '原设备、云端凭据或已有授权不一致。请返回原设备设置核对，不要重置设备。';
     }
+    if (code === 'PROVISIONING_RESULT_UNKNOWN') return '配网回执未知，请核对原设备，不会自动重发配置。';
     const systemMessage = this.readOnlySoftAp ? systemConnectedErrorMessage(error) : undefined;
     if (systemMessage) return systemMessage;
-    if ((error as { code?: unknown } | null)?.code === 'WIFIPROV_SOFTAP_ACQUISITION_TIMEOUT') {
-      return '热点连接等待已结束，请手动重新开始；不会自动重试。';
+    switch (code) {
+      case 'BLE_SCAN_BUSY': return '扫描器仍被占用，请结束当前扫描后再试。';
+      case 'BLE_SCAN_THROTTLED': return '蓝牙扫描过于频繁，请稍后再试。';
+      case 'BLE_SCAN_PERMISSION': return '请在手机设置中允许蓝牙和附近设备权限，再重新扫描。';
+      case 'Bluetooth disabled':
+      case 'BLE_SCAN_DISABLED': return '请打开手机蓝牙后重新扫描。';
+      case 'BLE_SCAN_CLOSE_FAILED': return '扫描关闭未确认，请手动重新开始。';
+      case 'WIFIPROV_PERMISSION_REQUIRED': return '请在手机设置中允许配网所需的权限后重试。';
+      case 'WIFIPROV_SOFTAP_ACQUISITION_TIMEOUT': return '热点连接等待已结束，请手动重新开始。不会自动重试。';
+      case 'WIFIPROV_NETWORK_STATE_UNCONFIRMED':
+      case 'SOFTAP_CLOUD_NETWORK_REQUIRED': return '暂时无法确认手机能否连接云端。请恢复网络后手动重新开始，不会自动重试。';
+      case 'WIFIPROV_OPERATION_BUSY':
+      case 'WIFIPROV_CLOUD_BOUNDARY_BUSY': return '另一个配网操作尚未结束，请稍后重试。';
+      case 'WIFIPROV_CLOSE_UNCONFIRMED': return '配网连接关闭尚未确认，请手动重新开始。';
+      case 'WIFIPROV_IDENTITY_UNCONFIRMED': return '设备身份尚未确认，请核对原设备。不会自动重发配置。';
+      case 'WIFIPROV_DEVICE_CONTEXT_CHANGED':
+      case 'WIFIPROV_KEY_CONTEXT_CHANGED': return '设备身份已变化，请从原设备卡片重新进入。';
+      case 'WIFIPROV_CONNECT_FAILED':
+      case 'WIFIPROV_CONNECT_LOST':
+      case 'WIFIPROV_CONNECT_TIMEOUT':
+      case 'WIFIPROV_NOT_CONNECTED': return '无法连接设备，请确认配网模式并检查手机连接。';
+      case 'WIFIPROV_WIFI_AUTH_FAILED': return '设备无法连接 Wi-Fi，请检查密码。';
+      case 'WIFIPROV_WIFI_NETWORK_NOT_FOUND': return '设备找不到该 Wi-Fi，请检查网络名称和信号。';
+      case 'WIFIPROV_RPC_TIMEOUT':
+      case 'WIFIPROV_RPC_UNKNOWN':
+      case 'WIFIPROV_RESPONSE_UNCONFIRMED': return '设备回应尚未确认，请核对原设备。不会自动重发配置。';
+      default: return fallback;
     }
-    if (error instanceof Error && error.message) return error.message;
-    if (typeof error === 'string' && error) return error;
-    return fallback;
   }
 
   private async showToast(message: string): Promise<void> {
@@ -2958,6 +3508,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     await toast.present();
   }
 }
+
+// Only copy written by the page may pass through unchanged. Native and
+// network errors can contain SSIDs, private identifiers or debug details.
+class ProvisioningNotice extends Error {}
 
 function unconfirmedCompletionClose() {
   const code = 'WIFIPROV_CLOSE_UNCONFIRMED';

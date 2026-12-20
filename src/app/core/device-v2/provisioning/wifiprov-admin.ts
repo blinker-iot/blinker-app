@@ -95,6 +95,7 @@ export class WiFiProvAdmin {
       ? this.store.load(expectedId) : this.store.findWiFiProv(info.deviceInstanceId, !info.hasAccessState), this.clearCredential);
     if (!credential) return undefined;
     try {
+      if (credential.originalAdmin !== undefined) throw new Error('WIFIPROV_CHECKPOINT_CONFLICT');
       if (credential.source !== 'wifiprov' || !credential.cloudContext) return undefined;
       if (expectedId && credential.logicalDeviceId !== expectedId) throw new Error('WIFIPROV_CHECKPOINT_DEVICE_MISMATCH');
       this.match(credential, info);
@@ -154,7 +155,7 @@ export class WiFiProvAdmin {
     let credential = await this.step(() => this.store.load(context.logicalDeviceId), this.clearCredential);
     try {
       if (credential) {
-        if (credential.source !== 'wifiprov' || credential.state !== 'pending' || credential.keyRotation
+        if (credential.originalAdmin !== undefined || credential.source !== 'wifiprov' || credential.state !== 'pending' || credential.keyRotation
           || credential.cloudContext?.credentialVersion !== context.credentialVersion
           || credential.cloudContext?.locator !== context.locator) throw new Error('WIFIPROV_CHECKPOINT_CONFLICT');
       } else {

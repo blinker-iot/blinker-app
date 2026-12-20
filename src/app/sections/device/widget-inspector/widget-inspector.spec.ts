@@ -14,6 +14,18 @@ describe('Widget inspector size contract', () => {
     expect(component.widths.map(width => component.widthLabel(width))).toEqual(['2 栏', '4 栏 · 窄屏整行', '8 栏 · 窄屏整行']);
   });
 
+  it('labels numeric entry and hides text-only settings without rewriting saved options', () => {
+    const component = inspector();
+    component.field = { id: 2, key: 'level', role: 'property', valueType: 'number',
+      readable: true, writable: true, notifies: true };
+    component.widget = { widgetId: 'saved', endpointKey: 'level', variant: 'text', type: 'input',
+      grid: { x: 0, y: 0, width: 4, height: 2 }, options: { showCounter: true, multiline: true } };
+    const original = structuredClone(component.widget);
+    expect(component.variantLabel(component.variant)).toBe('数值键盘输入');
+    expect(component.specific).toEqual(['placeholder', 'actionText']);
+    expect(component.widget).toEqual(original);
+  });
+
   it('does not rewrite a saved legacy grid while opening or reading choices', () => {
     const component = inspector({ x: 1, y: 6, width: 3, height: 5 });
     const original = structuredClone(component.widget);

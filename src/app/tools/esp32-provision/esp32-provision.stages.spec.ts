@@ -10,7 +10,7 @@ import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
   requestPermissions: vi.fn(), createDevice: vi.fn(), connect: vi.fn(), scanWifiNetworks: vi.fn(),
-  provision: vi.fn(), stopBleScan: vi.fn(), clearState: vi.fn(), disconnect: vi.fn(),
+  provision: vi.fn(), stopBleScan: vi.fn(), clearState: vi.fn(), disconnect: vi.fn(), addListener: vi.fn(),
   getProvisioningNetworkState: vi.fn(), getInternetState: vi.fn(),
 } }));
 
@@ -203,6 +203,47 @@ describe('AR-4l isolated access identity preflight, not a manual write capabilit
 });
 
 describe('AR-3f real Page and original allocation chain with explicit SoftAP stages', () => {
+  it('sends only the SSID and password confirmed before the Cloud and SoftAP handoffs', async () => {
+    const f = setup(); await f.connect();
+    f.page.ssid = ' original network '; f.page.password = ' original password ';
+    const pending = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud'); f.page.ssid = 'unconfirmed network';
+    f.page.continueHandoff(); await turn();
+    expect(f.state()).toBe('await-local'); f.page.password = '';
+    f.page.continueHandoff(); await pending;
+    expect(WiFiProv.provision).toHaveBeenCalledExactlyOnceWith({
+      ssid: ' original network ', password: ' original password ',
+    });
+  });
+
+  it('ignores progress during handoff and never treats out-of-order broadcasts as a Wi-Fi receipt', async () => {
+    const f = setup(), terminal = deferred<{ success: boolean }>();
+    let progress!: (event: { step: string }) => void;
+    vi.mocked(WiFiProv.addListener).mockImplementation(async (name: any, callback: any) => {
+      if (name === 'provisioningProgress') progress = callback;
+      return { remove: vi.fn(async () => undefined) };
+    });
+    await f.page['bindPluginEvents'](); await f.connect();
+    vi.mocked(WiFiProv.provision).mockReturnValueOnce(terminal.promise);
+    const pending = tracked(f.page.provision()); await turn();
+    try {
+      expect(f.state()).toBe('await-cloud');
+      const prompt = f.page.statusMessage;
+      progress({ step: 'success' });
+      expect.soft(f.page.statusMessage).toBe(prompt); expect(WiFiProv.provision).not.toHaveBeenCalled();
+      f.page.continueHandoff(); await turn(); f.page.continueHandoff(); await turn();
+      expect(WiFiProv.provision).toHaveBeenCalledOnce();
+      progress({ step: 'config-applied' }); expect(f.page.progress).toBe(68);
+      progress({ step: 'config-sent' }); expect.soft(f.page.progress).toBe(68);
+      progress({ step: 'success' });
+      expect.soft(f.page.statusMessage).not.toContain('已连接'); expect(f.page.result).toBeUndefined();
+      terminal.resolve({ success: false }); await pending;
+      expect(f.page.completion?.officialReceipt).toBe('rejected');
+      const final = f.page.statusMessage;
+      progress({ step: 'success' }); expect(f.page.statusMessage).toBe(final);
+    } finally { terminal.resolve({ success: false }); }
+  });
+
   it('preserves manual SSID entry after an explicit device scan failure without repeating the scan', async () => {
     const f = setup();
     vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(Object.assign(Error('fixture-explicit-scan-failure'), { code: 'WIFIPROV_SCAN_FAILED' }));
@@ -213,6 +254,9 @@ describe('AR-3f real Page and original allocation chain with explicit SoftAP sta
     expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
     expect(WiFiProv.provision).not.toHaveBeenCalled();
+    expect(wiFiProvCloudBoundary.blocked).toBe(true);
+    await f.page.scanWifiNetworks(); expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.clearState).not.toHaveBeenCalled();
   });
 
   it('does not advertise manual sending when a scan leaves the native owner uncertain', async () => {
@@ -266,6 +310,61 @@ describe('AR-3f real Page and original allocation chain with explicit SoftAP sta
     expect(WiFiProv.provision).not.toHaveBeenCalled(); expect(f.credentials.save).not.toHaveBeenCalled();
     expect(f.record()).toMatchObject({ requestId: f.pending.requestId, context });
     expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce(); expect(f.store.complete).not.toHaveBeenCalled();
+    await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(2); // Both local owners, before leaving this page.
+    expect(wiFiProvCloudBoundary.blocked).toBe(false);
+    expect(f.page.sessionReady).toBe(false);
+  });
+
+  it('releases a dead-end scan only after its own worker and network check settle', async () => {
+    const f = setup();
+    const stopped = deferred<void>(), network = deferred<{ softApAttempted: boolean }>();
+    vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(
+      Object.assign(Error('scan interrupted'), { code: 'WIFIPROV_RPC_TIMEOUT' }));
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(stopped.promise);
+    native.getProvisioningNetworkState.mockReturnValueOnce(network.promise);
+    const connecting = tracked(f.connect());
+    try {
+      await turn();
+      expect(f.state()).toBe('failed');
+      expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+      expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      expect(f.page.canProvision).toBe(false);
+      stopped.resolve(); await turn();
+      expect(wiFiProvCloudBoundary.blocked).toBe(true);
+      expect(native.getProvisioningNetworkState).toHaveBeenCalledOnce();
+    } finally {
+      stopped.resolve(); network.resolve({ softApAttempted: false }); await connecting; await turn();
+    }
+    expect(wiFiProvCloudBoundary.blocked).toBe(false);
+    expect(f.page.phase).toBe('error'); expect(f.page.sessionReady).toBe(false);
+    expect(f.page.canOperate).toBe(false); expect(f.page.ssid).toBe('fixture-target');
+    await f.page.provision(); await f.page.scanWifiNetworks();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce();
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    f.page.ionViewWillLeave(); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+  });
+
+  it('keeps an uncertain scan close fenced until explicit cleanup succeeds', async () => {
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementation(() => boundary.enter());
+    const f = setup();
+    vi.mocked(WiFiProv.scanWifiNetworks).mockRejectedValueOnce(
+      Object.assign(Error('scan interrupted'), { code: 'WIFIPROV_RPC_TIMEOUT' }));
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce({ code: 'WIFIPROV_CLOSE_UNCONFIRMED' });
+    await f.connect(); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
+    expect(boundary.blocked).toBe(true);
+    expect(f.page.statusMessage).toContain('关闭尚未确认');
+    expect(f.page.canOperate).toBe(false); expect(f.page.nativeRestartRequired).toBe(false);
+    vi.spyOn(f.page as any, 'preparePage').mockResolvedValue(undefined);
+    await f.page.startOver(); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(2);
+    expect(boundary.blocked).toBe(false);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
   it('a legacy owner never acquires a staged Cloud permit from a ready or clear native snapshot', async () => {
@@ -290,6 +389,10 @@ describe('AR-3f real Page and original allocation chain with explicit SoftAP sta
     expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled(); expect(f.store.prepare).not.toHaveBeenCalled();
     expect((f.page as any).softApNetworkUnconfirmed).toBe(true); expect(WiFiProv.provision).not.toHaveBeenCalled();
     expect(boundary.blocked).toBe(true);
+    expect(f.page.nativeRestartRequired).toBe(true);
+    expect(f.page.statusMessage).toContain('重新打开 App');
+    await f.page.startOver();
+    expect(WiFiProv.clearState).toHaveBeenCalledOnce();
   });
 
   it('leaving while close is pending prevents a late close and continue from issuing Cloud or writes', async () => {
@@ -312,6 +415,135 @@ describe('AR-3f real Page and original allocation chain with explicit SoftAP sta
     expect(f.operations()).toEqual([BlinkerConfigOperation.GetInfo, BlinkerConfigOperation.Install]);
     expect(WiFiProv.provision).toHaveBeenCalledOnce(); expect(WiFiProv.createDevice).not.toHaveBeenCalled();
     expect(WiFiProv.connect).not.toHaveBeenCalled(); expect(native.getInternetState).not.toHaveBeenCalled();
+  });
+});
+
+describe('isolated result cleanup after one local Wi-Fi invocation', () => {
+  const timedOut = () => Object.assign(Error('fixture close timeout'), { code: 'WIFIPROV_CLOSE_UNCONFIRMED' });
+  async function terminal(failure: 'worker' | 'state', receipt: 'confirmed' | 'unknown' | 'rejected' = 'confirmed') {
+    // Keep a permanently blocked case from poisoning later tests. The lease,
+    // close implementation and page calls still run on the real boundary.
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementation(() => boundary.enter());
+    vi.spyOn(wiFiProvCloudBoundary, 'blocked', 'get').mockImplementation(() => boundary.blocked);
+    const f = setup(); await f.connect();
+    const pending = tracked(f.page.provision()); await turn();
+    expect(f.state()).toBe('await-cloud'); f.page.continueHandoff(); await turn();
+    expect(f.state()).toBe('await-local'); expect(boundary.blocked).toBe(false);
+    const clears = vi.mocked(WiFiProv.clearState).mock.calls.length;
+    const reads = native.getProvisioningNetworkState.mock.calls.length;
+    if (failure === 'worker') vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(timedOut());
+    else native.getProvisioningNetworkState.mockRejectedValueOnce(Error('temporary state bridge failure'));
+    if (receipt === 'unknown') vi.mocked(WiFiProv.provision).mockRejectedValueOnce(Error('PROVISIONING_RESULT_UNKNOWN'));
+    if (receipt === 'rejected') vi.mocked(WiFiProv.provision).mockResolvedValueOnce({ success: false });
+    f.page.continueHandoff(); await pending; await turn();
+    expect(f.page.completion?.officialReceipt).toBe(receipt);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(clears + 1);
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(reads + (failure === 'state' ? 1 : 0));
+    expect(boundary.blocked).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false);
+    expect(f.page.canOperate).toBe(false);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    return { ...f, boundary, clears, reads };
+  }
+
+  it.each(['worker', 'state'] as const)('can finish only the failed %s step without replaying Wi-Fi or starting Cloud', async failure => {
+    const f = await terminal(failure), page = f.page;
+    await page.checkCompletionCloud(); await page.startOver(); await page.provision();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 1);
+    expect(f.boundary.blocked).toBe(true);
+    expect(page.canRetryCompletionClose).toBe(true);
+    await page.retryCompletionClose();
+    expect(f.boundary.blocked).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + (failure === 'state' ? 1 : 2));
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads + (failure === 'state' ? 2 : 1));
+    expect(WiFiProv.stopBleScan).toHaveBeenCalledOnce();
+    expect(page.completion?.officialReceipt).toBe('confirmed');
+    expect(page.canOperate).toBe(false);
+    expect(page.canCheckCompletion).toBe(true);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    await page.checkCompletionCloud();
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.createDevice).toHaveBeenCalledTimes(2);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['unknown', 'rejected'] as const)('keeps a %s receipt across cleanup and does not promote it', async receipt => {
+    const f = await terminal('worker', receipt);
+    expect(f.page.canRetryCompletionClose).toBe(true);
+    await f.page.retryCompletionClose(); await f.page.retryCompletionClose();
+    expect(f.boundary.blocked).toBe(false);
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 2);
+    expect(f.page.completion).toMatchObject({ officialReceipt: receipt, cloud: 'unconfirmed' });
+    expect(f.page.canRetryCompletionClose).toBe(false);
+    expect(f.page.canCheckCompletion).toBe(receipt === 'unknown');
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    await f.page.checkCompletionCloud(); await f.page.provision(); await f.page.startOver();
+    expect(f.page.completion?.officialReceipt).toBe(receipt);
+    expect(f.management.readProvisioningCloudV2).toHaveBeenCalledTimes(receipt === 'unknown' ? 1 : 0);
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+  });
+
+  it('joins a double click and lifecycle cleanup while the original worker closes', async () => {
+    const f = await terminal('worker'), death = deferred<void>();
+    vi.mocked(WiFiProv.clearState).mockReturnValueOnce(death.promise);
+    const retry = tracked(f.page.retryCompletionClose());
+    try {
+      await turn(); expect(f.page.retryingCompletionClose).toBe(true);
+      expect(f.page.canReturnToDeviceList).toBe(false);
+      await f.page.retryCompletionClose(); await f.page.returnToDeviceList();
+      await f.page.checkCompletionCloud(); f.page.ionViewWillLeave(); await turn();
+      expect(f.boundary.blocked).toBe(true);
+      expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 2);
+      expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads);
+    } finally { death.resolve(); await retry; }
+    expect(f.page.canCheckCompletion).toBe(false);
+    expect(f.boundary.blocked).toBe(false);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+
+  it('retains the lease on a second timeout and performs only the missing state read after death', async () => {
+    const f = await terminal('worker');
+    vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(timedOut());
+    await f.page.retryCompletionClose();
+    expect(f.page.canRetryCompletionClose).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false); expect(f.boundary.blocked).toBe(true);
+    const delayed = deferred<{ softApAttempted: boolean }>();
+    native.getProvisioningNetworkState.mockReturnValueOnce(delayed.promise);
+    const retry = tracked(f.page.retryCompletionClose());
+    await turn(); await vi.advanceTimersByTimeAsync(3001); await retry;
+    delayed.resolve({ softApAttempted: false }); await turn();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 3);
+    expect(f.page.canRetryCompletionClose).toBe(true); expect(f.boundary.blocked).toBe(true);
+    expect(f.page.canCheckCompletion).toBe(false);
+    await f.page.retryCompletionClose();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + 3);
+    expect(native.getProvisioningNetworkState).toHaveBeenCalledTimes(f.reads + 2);
+    expect(f.boundary.blocked).toBe(false); expect(f.page.canCheckCompletion).toBe(true);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+  });
+
+  it.each(['account', 'identity', 'owner', 'process marker', 'scan close'] as const)('does not bypass a changed %s', async change => {
+    if (change === 'scan close') vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(Error('scan close failed'));
+    const f = await terminal('worker'), page = f.page;
+    if (change === 'account') f.data.sessionEpoch++;
+    if (change === 'identity') (page as any).confirmedIdentityContext = { ...context, credentialVersion: 2 };
+    if (change === 'owner') (page as any).softApIsolatedOwner = { ...f.model.device.localOwner, session: sessions[0] };
+    if (change === 'process marker') native.getProvisioningNetworkState.mockResolvedValueOnce({ softApAttempted: true });
+    await page.retryCompletionClose(); await page.retryCompletionClose(); await page.checkCompletionCloud();
+    expect(WiFiProv.clearState).toHaveBeenCalledTimes(f.clears + (change === 'process marker' ? 2 : 1));
+    expect(f.boundary.blocked).toBe(true);
+    expect(page.canRetryCompletionClose).toBe(false);
+    expect(page.canCheckCompletion).toBe(false);
+    if (change === 'process marker') expect(page.nativeRestartRequired).toBe(true);
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
   });
 });
 

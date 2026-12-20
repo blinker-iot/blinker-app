@@ -11,6 +11,7 @@ import {CborReader,encodeCanonicalArray as a,encodeCanonicalUnsigned as u,encode
 import {Bbp2MessageKind as Kind,Bbp2FrameFlag} from '../../protocol/device-v2/types';
 import {DIRECT_ADMIN_TASK_FEATURES} from '../../protocol/device-v2/direct-hello';
 import {decodeAdminTaskChallenge} from './admin-task-result';
+import {correlatedAdminTaskResultDigest,decodeUnverifiedAdminTaskDeviceProof,matchUnverifiedAdminTaskDeviceProof} from './admin-task-device-proof';
 import type {AdminTaskPrivateLease} from './admin-task-private-holder';
 import type {AdminTaskIntent} from './admin-task-typed-grant';
 import {CapacitorBleControllerCredentialStore} from './credential-store';
@@ -28,8 +29,10 @@ function nonce(prefix:Uint8Array,seq:number){const out=bytes(12,0);out.set(prefi
 // Real production Client + Method2 HMAC + actual DirectSecureInitiator AES-GCM +
 // SecureChannel demux + holder. Only manifest synchronization and native record
 // transport are controlled; no native plugin, private storage, HTTP or hardware.
-async function fixture(options:{enabled?:boolean;features?:number;badMac?:boolean;wrongSeq?:boolean;tamper?:boolean;proofFirst?:boolean}={}) {
+async function fixture(options:{enabled?:boolean;features?:number;badMac?:boolean;badDigest?:boolean;wrongSeq?:boolean;tamper?:boolean;proofFirst?:boolean}={}) {
  const crypto=new BleDirectCrypto(webcrypto as unknown as Crypto);
+ const deviceHash=crypto.sha256.bind(crypto);
+ let deviceResult:Uint8Array|undefined;
  vi.spyOn(crypto,'random').mockImplementation(n=>bytes(n,1));
  vi.spyOn(BleDirectSession.prototype,'synchronize').mockResolvedValue(undefined);
  const credential={state:'active' as const,source:'enrollment' as const,logicalDeviceId:'device_11111111-1111-4111-8111-111111111111',deviceInstanceId:authority.deviceInstanceId,
@@ -83,7 +86,9 @@ async function fixture(options:{enabled?:boolean;features?:number;badMac?:boolea
     const fields=a([u(1),u(2),u(2),b(c.requestId),u(1),u(0),Uint8Array.of(0xf6)]);
     const mac=await crypto.hmac(secret,a([t('blinker.task-result.v1'),challenge!,fields]));if(options.badMac)mac[0]^=1;
     const result=a([u(1),u(2),u(2),b(c.requestId),u(1),u(0),Uint8Array.of(0xf6),b(mac)]);
-    const side=a([u(1),b(c.requestId),b(c.nonce),b(await crypto.sha256(result)),b(bytes(16,11)),b(binding),b(bytes(32,12))]);
+    deviceResult=result.slice();
+    const digest=await deviceHash(result);if(options.badDigest)digest[0]^=1;
+    const side=a([u(1),b(c.requestId),b(c.nonce),b(digest),b(bytes(16,11)),b(binding),b(bytes(32,12))]);
     const responseSequence=options.wrongSeq?f.sequence+1:f.sequence;
     if(options.proofFirst)await sendServer(Kind.AdminBleTaskDeviceProof,responseSequence,side);
     await sendServer(Kind.TaskManagement,responseSequence,carrier(5,result));
@@ -99,10 +104,55 @@ async function fixture(options:{enabled?:boolean;features?:number;badMac?:boolea
  function localIntent(n:number):AdminTaskIntent{return {operation:2,authority,prepare:a([u(1),b(bytes(16,n)),u(0),u(0xffffffff)])};}
  async function prepare(lease:AdminTaskPrivateLease,n=30){return lease.prepare(localIntent(n),new AbortController().signal,{wall:Date.now()+2000,monotonic:performance.now()+2000});}
  function grant(c:Uint8Array){const v=decodeAdminTaskChallenge(c);return a([u(2),b(v.deviceInstanceId),b(v.taskScope),b(v.nonce),b(v.requestId),b(v.operationDigest),u(8),u(0),u(1),u(1),b(bytes(64,13))]);}
- return {client,session,link,crypto,taskSends,prepare,grant,credential,store,localIntent,retireGeneration:()=>{generation++;},retireScope:()=>{scope=false;},retireAccount:()=>{account=false;}};
+ return {client,session,link,crypto,taskSends,prepare,grant,credential,store,localIntent,
+  isResult:(parts:Uint8Array[])=>!!deviceResult&&parts.length===1&&parts[0].length===deviceResult.length&&parts[0].every((v,i)=>v===deviceResult![i]),
+  retireGeneration:()=>{generation++;},retireScope:()=>{scope=false;},retireAccount:()=>{account=false;}};
 }
 afterEach(()=>vi.restoreAllMocks());
 describe('private typed BLE task production chain',()=>{
+ it('hashes the exact result once on the client and keeps the public correlation API void',async()=>{
+  const f=await fixture();try{
+   const lease=f.client.captureAdminTaskPrivateLease(f.session)!;
+   const challenge=await f.prepare(lease);
+   const sha=vi.spyOn(f.crypto,'sha256');
+   const pair=await lease.commit(f.grant(challenge),new AbortController().signal);
+   expect(sha.mock.calls.filter(f.isResult)).toHaveLength(1);
+   expect(f.isResult([pair.exactResult])).toBe(true);
+   const proof=decodeUnverifiedAdminTaskDeviceProof(pair.exactDeviceProof);
+   expect(pair.resultSha256).toEqual(proof.resultSha256);
+   const expected={challenge,role2Result:pair.exactResult,committedSessionBinding:proof.committedBinding};
+   const matched:Promise<void>=matchUnverifiedAdminTaskDeviceProof(pair.exactDeviceProof,expected,f.crypto);
+   await expect(matched).resolves.toBeUndefined();
+   // Input views and crypto output remain caller-owned. Neither can alias the returned digest.
+   const input=pair.exactDeviceProof.slice(),role2Result=pair.exactResult.slice(),providerOutput=pair.resultSha256.slice();
+   const pending=correlatedAdminTaskResultDigest(input,{...expected,role2Result},{
+    sha256:async result=>{await Promise.resolve();expect(result).toEqual(pair.exactResult);return providerOutput;},
+   });
+   input.fill(0);role2Result.fill(0);
+   const correlated=await pending;
+   providerOutput.fill(0);
+   expect(correlated).toEqual(pair.resultSha256);
+   await expect(matchUnverifiedAdminTaskDeviceProof(pair.exactDeviceProof,expected,{
+    sha256:async()=>bytes(31),
+   })).rejects.toThrow('ADMIN_TASK_DEVICE_PROOF_INVALID');
+  }finally{await f.session.close();}
+ });
+ it('retires if the scope changes before the correlated result digest settles',async()=>{
+  const f=await fixture();try{
+   const lease=f.client.captureAdminTaskPrivateLease(f.session)!,challenge=await f.prepare(lease);
+   const hash=f.crypto.sha256.bind(f.crypto);
+   let calls=0;
+   vi.spyOn(f.crypto,'sha256').mockImplementation(async(...parts)=>{
+    const digest=await hash(...parts);
+    if(f.isResult(parts)){calls++;f.retireScope();}
+    return digest;
+   });
+   await expect(lease.commit(f.grant(challenge),new AbortController().signal)).rejects.toThrow('ADMIN_TASK_PRIVATE_RETIRED');
+   expect(calls).toBe(1);
+   expect(f.taskSends.map(s=>s.op)).toEqual([2,3]);
+   await vi.waitFor(()=>expect(f.session.state).toBe('closed'));
+  }finally{await f.session.close();}
+ });
  it.each([false,true])('serial fresh captures and commits share the same authenticated session (proofFirst=%s)',async proofFirst=>{
   const f=await fixture({proofFirst});try{
    const first=f.client.captureAdminTaskPrivateLease(f.session)!;const c=await f.prepare(first);
@@ -133,7 +183,7 @@ describe('private typed BLE task production chain',()=>{
    await vi.waitFor(()=>expect(f.session.state).toBe('closed'));expect(f.client.captureAdminTaskPrivateLease(f.session)).toBeUndefined();
   }finally{await f.session.close();}
  });
- for(const opt of [{badMac:true},{wrongSeq:true},{tamper:true}])it(`rejects real chain invalid evidence ${JSON.stringify(opt)}`,async()=>{
+ for(const opt of [{badMac:true},{badDigest:true},{wrongSeq:true},{tamper:true}])it(`rejects real chain invalid evidence ${JSON.stringify(opt)}`,async()=>{
   const f=await fixture(opt);try{const lease=f.client.captureAdminTaskPrivateLease(f.session)!;const c=await f.prepare(lease);
    await expect(lease.commit(f.grant(c),new AbortController().signal)).rejects.toThrow();expect(f.taskSends.filter(s=>s.op===3)).toHaveLength(1);
    expect(f.client.captureAdminTaskPrivateLease(f.session)).toBeUndefined();

@@ -25,6 +25,8 @@ export interface LegacyDeviceSnapshot {
 export interface LegacyImportRecord extends LegacySource {
   snapshot: LegacyDeviceSnapshot;
   logicalDeviceId?: string | null;
+  /** Local display projection only. Never use for control or enrollment. */
+  previewOnly?: true;
 }
 
 export interface LegacyImportPreview {
@@ -63,13 +65,17 @@ export function legacyImportPath(source: LegacySource): string {
 }
 
 export function canUseLegacySource(record: LegacyImportRecord, method: 'key' | 'ble'): boolean {
+  if (record.previewOnly) return false;
   if (record.logicalDeviceId?.startsWith('ble_')) return method === 'ble'; // Confirm an existing receipt only.
   if (record.logicalDeviceId && method !== 'key') return false;
-  return !record.snapshot.disabled && !record.snapshot.issues?.some(issue =>
-    ['config', 'device.deviceName', 'device.deviceType', 'config.disabled'].includes(issue.path ?? ''));
+  const issues = record.snapshot.issues;
+  return !record.snapshot.disabled && (issues === undefined || (Array.isArray(issues) && issues.every(issue =>
+    !!issue && typeof issue.code === 'string' && (issue.path === undefined || (typeof issue.path === 'string'
+      && !['config', 'device.deviceName', 'device.deviceType', 'config.disabled'].includes(issue.path))))));
 }
 
 export function hasLegacyLayout(record: LegacyImportRecord): boolean {
   return (!!record.snapshot.layout && record.snapshot.layout.format !== 'none')
-    || !!record.snapshot.issues?.some(issue => /layout|dashboard|elements|config/i.test(issue.path ?? ''));
+    || (Array.isArray(record.snapshot.issues) && record.snapshot.issues.some(issue =>
+      typeof issue?.path === 'string' && /^(?:config\.)?(?:layout|layouter|dashboard|elements)(?:\.|\[|$)/i.test(issue.path)));
 }

@@ -1,0 +1,473 @@
+import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
+import { DataService } from '../../core/services/data.service';
+import { NativeService } from '../../core/services/native.service';
+import { InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
+import { LayouterService } from '../layouter.service';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { ImportedLayoutComponent } from './imported-layout';
+import { acceptsOriginalCommand, originalField } from './original-binding';
+import { originalDraftKey } from './original-draft';
+import { originalRange } from './original-range';
+import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
+import { OriginalAiStudioComponent } from './original-ai-studio.component';
+
+function fixture() {
+  const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
+  TestBed.configureTestingModule({ providers: [{ provide: DataService, useValue: data }] });
+  const record = {
+    sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24), logicalDeviceId: 'lamp',
+    snapshot: { displayName: 'lamp', layout: { format: 'layouter', data: {
+      version: '2.0.0', config: { display: 'original', background: { img: 'private-url' } },
+      actions: [{ cmd: 'old-command' }], dashboard: [
+        { type: 'btn', key: 'power', mode: 1, x: 0, y: 0, cols: 2, rows: 2, t0: '电源' },
+        { type: 'tex', key: 'power', x: 2, y: 0, cols: 4, rows: 1, t0: '状态' },
+        { type: 'num', key: 'not-in-manifest', x: 2, y: 1, cols: 2, rows: 1, t0: '湿度' },
+      ],
+    } } },
+  };
+  const create = () => {
+    const page = TestBed.runInInjectionContext(() => new ImportedLayoutComponent());
+    page.record = record;
+    page.ngOnChanges({ record: {} as any });
+    return page;
+  };
+  return { data, record, create, page: create() };
+}
+
+const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueType: 'boolean', value: false,
+  readable: true, writable: true, notifies: true,
+  manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Boolean };
+
+describe('original Blinker document editing and safe endpoint binding', () => {
+  afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+
+  it.each([{ min: null, max: null }, { min: undefined, max: null }, { min: null, max: undefined }])(
+    'saves the previewed read-only gauge scale when clearing inherited bounds %o', bounds => {
+      const { page, create } = fixture();
+      page.endpoints = [{ ...power, key: 'temperature', valueType: 'number', writable: false,
+        manifestType: DeviceV2ValueType.Float64, minimum: -50, maximum: -10, value: -20 }];
+      page.edit();
+      page.add('num');
+      Object.assign(page.form!, { key: 'temperature', lstyle: 4, ...bounds });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: -50, max: -10 });
+      page.save();
+      expect(create().cells.at(-1)!.widget).toMatchObject({ min: -50, max: -10 });
+    });
+
+  it('keeps a backwards dial scale in the editor instead of applying a fabricated default', () => {
+    const { page } = fixture();
+    page.edit();
+    page.add('num');
+    const before = page.cells;
+    Object.assign(page.form!, { lstyle: 2, min: 20, max: 0 });
+    page.apply();
+    expect(page.cells).toBe(before);
+    expect(page.form).toMatchObject({ min: 20, max: 0 });
+    expect(page.status).toContain('表盘最大值应大于最小值');
+  });
+
+  for (const type of ['ran', 'inp']) {
+    const endpoint: DeviceUiEndpoint = { ...power, key: 'offset', valueType: 'number',
+      manifestType: DeviceV2ValueType.Float64, minimum: -50, maximum: 50, step: 0.25, value: -15 };
+
+    it.each([50, -10])(type + ' retains the preview range after clearing bounds and reopening (max %i)', maximum => {
+      const { page, create } = fixture();
+      const field = { ...endpoint, maximum };
+      page.endpoints = [field];
+      page.edit();
+      page.add(type);
+      Object.assign(page.form!, { inputMode: 'number', key: field.key, min: null, max: maximum, step: null });
+      const preview = originalRange(page.form!, field);
+      expect(preview).toEqual({ min: -50, max: maximum, step: 0.25 });
+      page.apply();
+      expect(page.form).toBeUndefined();
+      expect(page.cells.at(-1)!.widget).toMatchObject(preview!);
+      page.save();
+      const reopened = create();
+      const widget = reopened.cells.at(-1)!.widget;
+      expect(widget).toMatchObject({ key: field.key, ...preview });
+      expect(originalRange(widget, field)).toEqual(preview);
+    });
+
+    it(type + ' rejects an empty range intersection but permits valid custom limits and standalone edits', () => {
+      const { page } = fixture();
+      page.endpoints = [endpoint];
+      page.edit();
+      page.add(type);
+      Object.assign(page.form!, { inputMode: 'number', key: endpoint.key, min: 51, max: 100, step: null });
+      page.apply();
+      expect(page.status).toContain('设备量程');
+      expect(page.cells).toHaveLength(3);
+      expect(page.form!['step']).toBeNull();
+      Object.assign(page.form!, { min: -20, max: -12, step: 0.5 });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: -20, max: -12, step: 0.5 });
+      page.select(page.cells.at(-1)!);
+      page.hiddenKeys = [endpoint.key];
+      Object.assign(page.form!, { min: null, max: null, step: null });
+      page.apply();
+      expect(page.cells.at(-1)!.widget).toMatchObject({ min: 0, max: 100, step: 1 });
+    });
+  }
+
+  it('offers a free slot for an enlarged button without moving neighbours or silently saving', () => {
+    const { page, create } = fixture();
+    page.edit();
+    const neighbours = page.cells.slice(1).map(item => ({ ...item.grid }));
+    page.select(page.cells[0]);
+    page.setStyle(page.form!, 2);
+    page.apply();
+    expect(page.form).toBeDefined();
+    expect(page.relocationFor).toBe(page.form);
+    expect(page.cells[0].grid).toMatchObject({ x: 0, y: 0, cols: 2, rows: 2 });
+    page.apply(true);
+    expect(page.form).toBeUndefined();
+    expect(page.cells[0].grid).toMatchObject({ x: 4, y: 1, cols: 4, rows: 4 });
+    expect(page.cells.slice(1).map(item => item.grid)).toEqual(neighbours);
+    expect(create().customized).toBe(false);
+    page.save();
+    expect(create().cells[0].grid).toMatchObject({ x: 4, y: 1, cols: 4, rows: 4 });
+  });
+
+  it('rechecks the current dimensions before moving and refuses to overwrite a full layer', () => {
+    const { page } = fixture();
+    page.edit();
+    page.select(page.cells[0]);
+    Object.assign(page.form!, { cols: 8, rows: 2 });
+    page.apply();
+    expect(page.relocationFor).toBe(page.form);
+    page.form!.rows = 200;
+    page.apply(true);
+    expect(page.status).toContain('没有足够的空位');
+    expect(page.form!.rows).toBe(200);
+    expect(page.cells[0].widget).toMatchObject({ cols: 2, rows: 2 });
+    page.form!['layerIndex'] = 2;
+    page.apply();
+    expect(page.cells[0].grid).toMatchObject({ layerIndex: 2, cols: 8, rows: 200 });
+  });
+
+  it('retains explicit defaults, background and layer after reopening an edited document', () => {
+    const { page, create } = fixture();
+    page.edit();
+    page.openBackground();
+    const chosen = { ...page.skin, background: { img: 'assets/img/bg/f2.jpg', isFull: true } };
+    page.finishBackground(chosen);
+    page.select(page.cells[2]);
+    Object.assign(page.form!, { min: null, max: null, step: null, layerIndex: 2 });
+    page.apply();
+    page.save();
+    const reopened = create();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.cells[2].widget).toMatchObject({ min: 0, max: 100, step: 1, layerIndex: 2 });
+    expect(reopened.cells[2].grid.layerIndex).toBe(2);
+    reopened.edit();
+    reopened.openBackground();
+    reopened.skin = { ...chosen, background: { img: '', isFull: false } };
+    reopened.finishBackground();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.showKeys).toBe(false);
+  });
+
+  it('retires a pressed switch when the route changes even if both routes are ready', async () => {
+    const record = { sourceCollection: 'devices', sourceId: 'd'.repeat(24), logicalDeviceId: 'lamp',
+      snapshot: { displayName: 'lamp', layout: { format: 'layouter', data: { dashboard: [
+        { type: 'btn', key: 'power', mode: 1, x: 0, y: 0, cols: 2, rows: 2, t0: '灯' },
+      ] } } } };
+    const send = vi.fn();
+    await TestBed.configureTestingModule({
+      imports: [ImportedLayoutComponent],
+      providers: [
+        { provide: DataService, useValue: { auth: { uuid: 'owner' }, sessionEpoch: 1 } },
+        { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: LayouterService, useValue: { send: vi.fn() } },
+        { provide: NativeService, useValue: { vibrate: vi.fn() } },
+      ],
+    }).compileComponents();
+    const view = TestBed.createComponent(ImportedLayoutComponent);
+    view.componentInstance.control.subscribe(send);
+    for (const [name, value] of Object.entries({
+      record, devicePage: true, connected: true, controlEnabled: true, controlScope: 'cloud', endpoints: [power],
+    })) view.componentRef.setInput(name, value);
+    view.detectChanges();
+    const face = () => view.nativeElement.querySelector('button.face') as HTMLButtonElement;
+    const old = face();
+    expect(old.disabled).toBe(false);
+    view.componentRef.setInput('endpoints', [{ ...power, value: true }]);
+    view.detectChanges();
+    expect(face()).toBe(old);
+    view.componentRef.setInput('controlScope', 'ble');
+    view.detectChanges();
+    old.click();
+    expect(send).not.toHaveBeenCalled();
+    expect(face()).not.toBe(old);
+    face().click();
+    expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ scope: 'ble', value: false }));
+    view.destroy();
+  });
+
+  it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
+    const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
+    const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    const send = vi.fn(), generate = vi.fn();
+    await TestBed.configureTestingModule({
+      imports: [ImportedLayoutComponent],
+      providers: [
+        { provide: DataService, useValue: data },
+        { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: InterfaceGenerationService, useValue: { generate } },
+        { provide: LayouterService, useValue: { send } },
+        { provide: NativeService, useValue: { vibrate: vi.fn() } },
+      ],
+    }).compileComponents();
+    const view = TestBed.createComponent(ImportedLayoutComponent);
+    const page = view.componentInstance;
+    page.control.subscribe(send);
+    for (const [name, value] of Object.entries({
+      record, devicePage: true, generationActive: true, generationScope: 'lamp-v1', allowBlank: true,
+      endpoints: [power, { ...power, id: 8, key: 'private' }], hiddenKeys: ['private'],
+    })) view.componentRef.setInput(name, value);
+    view.detectChanges();
+    view.nativeElement.querySelector('.generate-layout').click();
+    view.detectChanges();
+    const studio: OriginalAiStudioComponent = view.debugElement.query(By.directive(OriginalAiStudioComponent)).componentInstance;
+    expect(studio.endpoints).toEqual([power]);
+    expect(view.nativeElement.querySelector('.save-layout').disabled).toBe(true);
+    const before = studio.entries;
+    view.componentRef.setInput('endpoints', [{ ...power, value: true }, { ...power, id: 8, key: 'private' }]);
+    view.detectChanges();
+    expect(studio.entries).toBe(before);
+    expect(studio.values.get('power')).toBe(true);
+    expect(studio.values.has('private')).toBe(false);
+    studio.adopt();
+    expect(page.studio).toBeUndefined();
+    expect(page.editing).toBe(true);
+    expect(page.cells.map(c => c.widget.key)).toEqual(['power']);
+    const baseKey = originalDraftKey(record, data.auth)!;
+    expect(localStorage.getItem(baseKey + ':blank:lamp')).toBeNull();
+    expect(generate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    page.save();
+    expect(page.customized).toBe(true);
+    expect(localStorage.getItem(baseKey)).toBeNull();
+    expect(record.snapshot.layout).toEqual({ format: 'none' });
+    const reopened = TestBed.runInInjectionContext(() => new ImportedLayoutComponent());
+    Object.assign(reopened, { record, devicePage: true, allowBlank: true });
+    reopened.ngOnChanges({ record: {} as any });
+    expect(reopened.cells[0].widget).toMatchObject({ key: 'power', type: 'btn', mode: 1 });
+    expect(reopened.canGenerate).toBe(false);
+    reopened.record = { ...record, logicalDeviceId: 'replacement' };
+    reopened.ngOnChanges({ record: {} as any });
+    expect(reopened.cells).toEqual([]);
+    page.record = { ...record, snapshot: { displayName: 'broken', layout: { format: 'layouter', data: 'bad' } } };
+    page.ngOnChanges({ record: {} as any });
+    expect(page.original).toBeUndefined();
+    expect(page.canGenerate).toBe(false);
+  });
+
+  it('keeps manual edits on studio close, ignores late adoption and restores the saved layout on editor cancel', () => {
+    const { page, record, data, create } = fixture();
+    const raw = JSON.stringify(record);
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    page.cells[0].widget['t0'] = '手动修改';
+    page.openStudio();
+    const previous = page.studio!;
+    page.save();
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+    page.closeStudio(previous);
+    expect(page.cells[0].widget['t0']).toBe('手动修改');
+    page.openStudio();
+    page.applyGenerated(previous, entries);
+    expect(page.cells.length).toBe(3);
+    expect(page.studio).toBeDefined();
+    page.endpoints = [{ ...power, value: true }];
+    page.ngOnChanges({ endpoints: {} as any });
+    expect(page.studio?.endpoints[0].value).toBe(true);
+    page.applyGenerated(page.studio!, entries);
+    expect(page.cells.length).toBe(1);
+    page.cancel();
+    expect(page.cells.length).toBe(3);
+    expect(page.cells[0].widget['t0']).toBe('电源');
+    page.edit();
+    page.openStudio();
+    page.applyGenerated(page.studio!, entries);
+    page.save();
+    expect(create().cells.map(c => [c.index, c.widget.key])).toEqual([[-1, 'power']]);
+    expect(JSON.stringify(record)).toBe(raw);
+  });
+
+  it('retires requests on backgrounding, permission, account and device changes, including already adopted edits', () => {
+    const { page, data, record } = fixture();
+    const entries = originalAiArrangement([power], originalAiTiles([power]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [power] });
+    page.edit();
+    for (const change of [{ generationActive: false }, { generationScope: 'lamp-v2' }, { hiddenKeys: ['power'] },
+      { endpoints: [{ ...power, writable: false }] }]) {
+      page.openStudio();
+      const request = page.studio!;
+      expect(request).toBeDefined();
+      Object.assign(page, change);
+      page.ngOnChanges({ [Object.keys(change)[0]]: {} as any });
+      expect(page.studio).toBeUndefined();
+      Object.assign(page, { generationActive: true, generationScope: 'lamp-v1', endpoints: [power], hiddenKeys: [] });
+      page.applyGenerated(request, entries);
+      expect(page.cells.length).toBe(3);
+    }
+    page.openStudio();
+    page.applyGenerated(page.studio!, entries);
+    page.editable = false;
+    page.ngOnChanges({ editable: {} as any });
+    expect(page.editing).toBe(false);
+    expect(page.cells.length).toBe(3);
+    page.editable = true;
+    page.edit();
+    page.openStudio();
+    const request = page.studio!;
+    data.sessionEpoch++;
+    page.applyGenerated(request, entries);
+    page.save();
+    expect(page.cells.length).toBe(3);
+    expect(localStorage.getItem(originalDraftKey(record, data.auth)!)).toBeNull();
+  });
+
+  it('edits duplicate keys and missing fields without overwriting the source or retaining parameters', () => {
+    const { page, record, create, data } = fixture();
+    const raw = JSON.stringify(record);
+    expect(page.cells.map(c => c.widget.key)).toEqual(['power','power','not-in-manifest']);
+    page.edit();
+    page.cells[1].grid.x = 4;
+    page.select(page.cells[2]);
+    page.form!['t0'] = '温度';
+    page.apply();
+    page.save();
+    const reopened = create();
+    expect(reopened.cells[2].widget['t0']).toBe('温度');
+    expect(reopened.cells[1].grid.x).toBe(4);
+    expect(JSON.stringify(record)).toBe(raw);
+    const saved = localStorage.getItem(originalDraftKey(record, data.auth)!)!;
+    expect(saved).not.toMatch(/private-url|old-command/);
+    data.auth.uuid = 'other-owner';
+    expect(create().cells[2].widget['t0']).toBe('湿度');
+    data.auth.uuid = 'layout-owner';
+    record.snapshot.layout.data.dashboard[2].key = 'changed';
+    expect(create().cells[2].widget.key).toBe('changed');
+  });
+
+  it('keeps a moved caption without masking a newly synced switch, title or background on later saves', () => {
+    const { record, create } = fixture();
+    const source = record.snapshot.layout.data;
+    Object.assign(source.dashboard[0], { mode: 0, t0: '旧按钮' });
+    const page = create();
+    page.edit();
+    page.cells[1].grid.x = 4;
+    page.save();
+
+    Object.assign(source.dashboard[0], { mode: 1, t0: '电源' });
+    source.config.background.img = 'assets/img/bg/f3.jpg';
+    const synced = create();
+    synced.endpoints = [power];
+    expect(synced.cells[1].grid.x).toBe(4);
+    expect(synced.cells[0].widget).toMatchObject({ mode: 1, t0: '电源' });
+    expect(synced.field(synced.cells[0].widget)).toBe(power);
+    expect(synced.skin.background.img).toBe(source.config.background.img);
+
+    synced.edit();
+    synced.select(synced.cells[2]);
+    synced.form!['t0'] = '本机湿度';
+    synced.apply();
+    synced.save();
+    source.dashboard[0].t0 = '新电源';
+    source.dashboard[2].t0 = '新湿度';
+    const reopened = create();
+    expect(reopened.cells[0].widget['t0']).toBe('新电源');
+    expect(reopened.cells[1].grid.x).toBe(4);
+    expect(reopened.cells[2].widget['t0']).toBe('本机湿度');
+  });
+
+  it('keeps the draft open on storage errors and rejects a stale owner', () => {
+    const { page, data } = fixture();
+    page.edit();
+    const save = vi.fn(() => { throw new Error('quota'); });
+    vi.stubGlobal('localStorage', { setItem: save });
+    try {
+      page.save();
+      expect(page.status).toContain('未能保存');
+      expect(page.editing).toBe(true);
+      data.sessionEpoch++;
+      page.save();
+      expect(save).toHaveBeenCalledTimes(1);
+      expect(page.status).toContain('账号');
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it('adds, styles, cancels, removes and restores with no device manifest', () => {
+    const { page, create } = fixture();
+    page.edit();
+    page.add('btn');
+    page.setStyle(page.form!, 3);
+    expect(page.form).toMatchObject({ cols: 2, rows: 1 });
+    page.apply();
+    expect(page.cells.length).toBe(4);
+    page.cancel();
+    expect(page.cells.length).toBe(3);
+    page.edit();
+    page.select(page.cells[0]); page.remove(); page.save();
+    expect(create().cells.length).toBe(2);
+    page.edit(); page.restore(); page.save();
+    expect(create().cells.length).toBe(3);
+  });
+
+  it('ignores the synthetic click following drag, while a fresh tap opens the editor', () => {
+    const { page } = fixture();
+    page.edit();
+    page.beginPress({clientX: 8, clientY: 10} as PointerEvent);
+    page.select(page.cells[0], new MouseEvent('click', { detail: 1, clientX: 108, clientY: 10 }));
+    expect(page.form).toBeUndefined();
+    page.beginPress({clientX: 108, clientY: 10} as PointerEvent);
+    page.select(page.cells[0], new MouseEvent('click', { detail: 1, clientX: 109, clientY: 10 }));
+    expect(page.form!.key).toBe('power');
+  });
+
+  it('allows only exact current compatible endpoints and never emits while editing or offline', () => {
+    const { page } = fixture();
+    page.controlScope = 'session';
+    const send = vi.fn();
+    page.control.subscribe(send);
+    page.endpoints = [power];
+    const old = page.cells[0];
+    page.emit(old, true);
+    page.controlEnabled = true;
+    page.emit(page.cells[1], true);
+    page.emit(old, 'on');
+    page.pending = new Set(['power']);
+    page.emit(old, true);
+    page.pending = new Set();
+    page.hiddenKeys = ['power'];
+    page.emit(old, true);
+    page.hiddenKeys = [];
+    expect(send).not.toHaveBeenCalled();
+    page.emit(old, true);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ field: power, value: true, scope: 'session' }));
+    page.edit(); page.emit(page.cells[0], true);
+    page.cancel(); page.emit(old, true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(originalField(old.widget, [power, power])).toBeUndefined();
+    expect(originalField(old.widget, [{ ...power, key: 'Power' }])).toBeUndefined();
+  });
+
+  it('checks numerical legacy input against current integer type, bounds and step', () => {
+    const { page } = fixture();
+    const numeric = { ...page.cells[0].widget, type: 'inp', inputMode: 'number' };
+    const field: DeviceUiEndpoint = { ...power, valueType: 'integer', manifestType: DeviceV2ValueType.SignedInteger,
+      minimum: 0, maximum: 40, step: 2, value: 2 };
+    expect(acceptsOriginalCommand(numeric, field, 4)).toBe(true);
+    for (const value of [3, -1, 42, '4', NaN]) expect(acceptsOriginalCommand(numeric, field, value)).toBe(false);
+    expect(acceptsOriginalCommand(numeric, { ...field, writable: false }, 4)).toBe(false);
+  });
+});

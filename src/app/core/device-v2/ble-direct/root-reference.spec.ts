@@ -7,7 +7,7 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({ SecureStorage: {
   removeItem: vi.fn(async (key: string) => { values.delete(key); }),
 } }));
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
-import { CapacitorBleControllerCredentialStore, BleControllerCredential, bleControllerCredentialChanges } from './credential-store';
+import { CapacitorBleControllerCredentialStore, BleControllerCredential, bleControllerCredentialChanges, isOriginalWiFiProvTaskAdmin } from './credential-store';
 import { BleDirectCrypto } from './crypto';
 import { base64UrlEncode } from './wire';
 
@@ -42,7 +42,10 @@ describe('explicit shared physical root references', () => {
     expect(target?.state).toBe('pending'); expect(target?.source).toBe('access-registration');
     expect(target?.controllerSecret).toEqual(bytes(32, 3)); expect(target?.receipt).toHaveLength(0);
     expect(target?.presenceKeys).toBeUndefined();
-    expect((await store.load(sourceId))?.presenceKeys?.[0]?.key).toEqual(bytes(16, 5));
+    const owner = (await store.load(sourceId))!;
+    expect(owner.presenceKeys?.[0]?.key).toEqual(bytes(16, 5));
+    expect(isOriginalWiFiProvTaskAdmin(owner, sourceId)).toBe(true);
+    expect(isOriginalWiFiProvTaskAdmin(target!, targetId)).toBe(false);
     await expect(store.findForProvisioning(bytes(16, 1))).rejects.toThrow('AMBIGUOUS');
   });
   it('keeps a pending or active target usable after removing the source card, and clears only final unused root', async () => {
@@ -53,6 +56,7 @@ describe('explicit shared physical root references', () => {
     expect((await store.load(targetId))?.controllerSecret).toEqual(bytes(32, 3));
     await (store as any).confirmAccessRegistrationReference(targetId, prepared.intentId);
     expect((await store.load(targetId))?.state).toBe('active');
+    expect(isOriginalWiFiProvTaskAdmin((await store.load(targetId))!, targetId)).toBe(false);
     await store.remove(targetId); expect(values.size).toBe(0);
   });
   it('rejects a different existing target or root context without overwriting either credential', async () => {

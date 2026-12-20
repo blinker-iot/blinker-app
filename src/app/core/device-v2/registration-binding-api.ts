@@ -14,7 +14,8 @@ export class HttpRegistrationBindingApi {
     const response = await firstValueFrom(this.http.get<{ status: number; data: unknown }>(url,
       { observe: 'response', context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
       .pipe(timeout(4000), takeUntil(fromEvent(signal, 'abort'))));
-    if (signal.aborted || response.status !== 200 || response.body?.status !== 200
+    if (signal.aborted || response.redirected || (response.url !== null && response.url !== url)
+      || response.status !== 200 || response.body?.status !== 200
       || !response.headers.get('Cache-Control')?.toLowerCase().split(',').some(value => value.trim() === 'no-store'))
       throw Error('REGISTRATION_BINDING_READ_INVALID');
     return parseRegistrationBindingRead(response.body.data, id);

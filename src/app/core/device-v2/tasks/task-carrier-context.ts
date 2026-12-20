@@ -1,4 +1,5 @@
 import { InjectionToken } from '@angular/core';
+import {isLogicalDeviceId} from '../../protocol/device-v2/codec';
 import type { DeviceV2AccountContext } from '../account-scope';
 import type { TaskApi, TaskTimingObserver } from './client';
 import type { TaskRequest, TaskResponse, TaskCatalog, TaskRecord } from './contract';
@@ -10,11 +11,19 @@ import type {AdminTaskNonceReservation} from '../ble-direct/admin-task-private-h
 export interface TaskCarrierProfile {
   readonly contract: 'admin-ble-tasks/3'; readonly sealed: boolean;
   readonly bindings: ReadonlyArray<Readonly<{authority:string;accountId:string;deviceId:string;authorityOperation:1|2;offlineAnchor?:'warm';
+    att20Pacing?:'esp32-nimble-ack';
     snapshotBudget?:Readonly<{maxTargets:number;maxRecords:number}>}>>;
 }
 export const TASK_BLE_CARRIER_PROFILE = new InjectionToken<TaskCarrierProfile>('normal Timer BLE carrier', {
-  providedIn:'root',factory:()=>readTaskCarrierProfile(Object.getOwnPropertyDescriptor(environment,'typedBleTaskCarrier')),
+  providedIn:'root',factory:()=>environmentTaskCarrierProfile(environment),
 });
+export function environmentTaskCarrierProfile(source:object):TaskCarrierProfile {
+  const local=Object.getOwnPropertyDescriptor(source,'typedBleTaskCarrier');
+  const company=Object.getOwnPropertyDescriptor(source,'cloudPhoneBleTaskCarrier');
+  const profile=readTaskCarrierProfile(company??local);
+  if(company&&(local||!profile.sealed||profile.bindings.length!==1))throw Error('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+  return profile;
+}
 export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):TaskCarrierProfile {
  const off=()=>Object.freeze({contract:'admin-ble-tasks/3' as const,sealed:false,bindings:Object.freeze([])});
  try{if(!descriptor||!Object.prototype.hasOwnProperty.call(descriptor,'value'))return off();const v=descriptor.value;
@@ -27,7 +36,9 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    if(!rows[i]||!Object.prototype.hasOwnProperty.call(rows[i],'value'))return off();const row=rows[i].value;
    if(!row||Object.getPrototypeOf(row)!==Object.prototype)return off();const r=Object.getOwnPropertyDescriptors(row);
    const required=['authority','accountId','deviceId','authorityOperation'],hasWarm=Object.prototype.hasOwnProperty.call(r,'offlineAnchor'),hasBudget=Object.prototype.hasOwnProperty.call(r,'snapshotBudget');
-   if(Reflect.ownKeys(r).length!==4+Number(hasWarm)+Number(hasBudget)||!required.every(k=>r[k]?.enumerable&&Object.prototype.hasOwnProperty.call(r[k],'value'))
+   const hasPacing=Object.prototype.hasOwnProperty.call(r,'att20Pacing');
+   if(Reflect.ownKeys(r).length!==4+Number(hasWarm)+Number(hasBudget)+Number(hasPacing)||!required.every(k=>r[k]?.enumerable&&Object.prototype.hasOwnProperty.call(r[k],'value'))
+    ||hasPacing&&(!r['att20Pacing']?.enumerable||!Object.prototype.hasOwnProperty.call(r['att20Pacing'],'value')||r['att20Pacing'].value!=='esp32-nimble-ack')
     ||hasWarm&&(!r['offlineAnchor']?.enumerable||!Object.prototype.hasOwnProperty.call(r['offlineAnchor'],'value')||r['offlineAnchor'].value!=='warm'))return off();
    const x=Object.fromEntries(Object.entries(r).map(([k,d])=>[k,d.value]));
    if(hasBudget){
@@ -41,6 +52,11 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    if(typeof x['authority']!=='string'||x['authority'].length>512||!/^https?:\/\//.test(x['authority'])||x['authority'].includes('\0')
     ||typeof x['accountId']!=='string'||!x['accountId']||x['accountId'].length>128||x['accountId'].includes('\0')
     ||typeof x['deviceId']!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x['deviceId'])||![1,2].includes(x['authorityOperation']))return off();
+   // The faster ATT20 path is a reviewed single-board opt-in. Never infer
+   // queue behavior from advertisements, the radio address or the BLE UUID.
+   if(hasPacing&&(!d['sealed'].value||d['bindings'].value.length!==1||x['authorityOperation']!==1
+     ||!x['deviceId'].startsWith('ble_')||!isLogicalDeviceId(x['deviceId'])||!hasBudget||x['snapshotBudget'].maxRecords!==4
+     ||x['snapshotBudget'].maxTargets<1||x['snapshotBudget'].maxTargets+x['snapshotBudget'].maxRecords+3+Number(hasWarm)>32))return off();
    const key=JSON.stringify([x['authority'],x['accountId'],x['deviceId']]);if(keys.has(key))return off();keys.add(key);bindings.push(Object.freeze(x) as any);
   }
   return Object.freeze({contract:'admin-ble-tasks/3',sealed:d['sealed'].value,bindings:Object.freeze(bindings)});
@@ -50,8 +66,15 @@ export function taskCarrierBinding(profile:TaskCarrierProfile,account:DeviceV2Ac
  return profile.contract==='admin-ble-tasks/3'?profile.bindings.find(b=>b.authority===account.authority&&b.accountId===account.accountId&&b.deviceId===id):undefined;
 }
 export interface TaskOperationDeadline { readonly wall:number; readonly monotonic:number; }
-export function taskOperationDeadline(): TaskOperationDeadline {
-  return Object.freeze({wall:Date.now()+15000,monotonic:performance.now()+15000});
+// A page can shorten, never extend, the carrier's own budget. Keep the exact
+// monotonic cutoff even when the corresponding wall clock is millisecond-only.
+export function taskOperationDeadline(limitMonotonic?: number): TaskOperationDeadline {
+  if (limitMonotonic === undefined) return Object.freeze({wall:Date.now()+15000,monotonic:performance.now()+15000});
+  const now = performance.now();
+  return Object.freeze({
+    wall: Date.now() + Math.min(15000, Math.ceil(limitMonotonic - now)),
+    monotonic: Math.min(now + 15000, limitMonotonic),
+  });
 }
 export function assertTaskOperation(deadline:TaskOperationDeadline,signal:AbortSignal) {
   signal.throwIfAborted();
@@ -88,6 +111,8 @@ export interface TaskCarrierApi extends TaskApi {
     checkpoint?:TaskCarrierCheckpoint,authorityRecovery?:boolean):Promise<TaskResponse>;
   snapshotCarrier(choice:TaskCarrierChoice,signal:AbortSignal,onTiming?:TaskTimingObserver):Promise<{catalog:TaskCatalog;table:{revision:number;records:TaskRecord[]}}>;
   recoverCarrier(choice:TaskCarrierChoice,record:TaskCarrierJournalRecord,signal:AbortSignal,authorityRecovery?:boolean):Promise<TaskResponse>;
+  expiredAuthorityAttempt?(id:string,account:DeviceV2AccountContext,record:TaskCarrierJournalRecord,
+    signal:AbortSignal,deadline:TaskOperationDeadline):Promise<string|null>;
 }
 export function carrierApi(api:TaskApi):TaskCarrierApi|undefined {
   return typeof (api as TaskCarrierApi).captureCarrier==='function'?api as TaskCarrierApi:undefined;

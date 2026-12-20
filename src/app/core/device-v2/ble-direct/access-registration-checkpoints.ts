@@ -7,11 +7,19 @@ import { base64UrlDecode } from './wire';
 const MAX_ACCOUNT_CHECKPOINTS = 32;
 const checkpointWrites = new Map<string, Promise<void>>();
 
+type PrepareRejectionCode =
+  | 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING'
+  | 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT';
+
+export function isPrepareRejectionCode(code: unknown): code is PrepareRejectionCode {
+  return code === 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' || code === 'ACCESS_REGISTRATION_CLOUD_INSTANCE_CONFLICT';
+}
+
 export interface AccessRegistrationCheckpoint {
   request: AccessRegistrationRequest;
   commitId: string;
   phase: 'preparing' | 'prepared' | 'confirming' | 'unknown' | 'committed' | 'closed' | 'rejected';
-  prepareRejection?: { httpStatus: 409; code: 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING' };
+  prepareRejection?: { httpStatus: 409; code: PrepareRejectionCode };
   unknownOperation?: 'prepare' | 'commit' | 'cancel';
   intent?: AccessRegistrationIntent;
   confirmationDigest?: string;
@@ -105,13 +113,13 @@ export function snapshotCheckpoint(value: AccessRegistrationCheckpoint): AccessR
     || (value.unknownOperation !== undefined && !['prepare', 'commit', 'cancel'].includes(value.unknownOperation))
     || (value.localReferencePending !== undefined && typeof value.localReferencePending !== 'boolean'))
     throw Error('ACCESS_REGISTRATION_CHECKPOINT_CORRUPT');
-  // This is one known prepare rejection, before a server intent/reservation
-  // exists. It cannot be attached to or used to erase an uncertain operation.
+  // Only explicit pre-allocation errors can be terminal. Never attach them
+  // to a reservation, an unknown operation or a confirmed registration.
   const rejection = value.prepareRejection;
   if (value.phase === 'rejected' ? !rejection || typeof rejection !== 'object' || Array.isArray(rejection)
     || Object.keys(rejection).length !== 2 || !Object.hasOwn(rejection, 'httpStatus') || !Object.hasOwn(rejection, 'code')
     || rejection.httpStatus !== 409
-    || rejection.code !== 'ACCESS_REGISTRATION_ROOT_OPERATION_PENDING'
+    || !isPrepareRejectionCode(rejection.code)
     || value.localReferencePending !== false || value.intent !== undefined
     || value.confirmationDigest !== undefined || value.unknownOperation !== undefined
     : rejection !== undefined) throw Error('ACCESS_REGISTRATION_CHECKPOINT_CORRUPT');

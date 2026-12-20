@@ -79,10 +79,18 @@ try {
   await shot('narrow-main');
   const name = pageMain.locator('ion-toggle').first();
   assert.equal((await name.textContent()).trim(), '卧室温度');
+  const compactRow = pageMain.locator('.component-item .row').first();
+  const rowBox = await compactRow.boundingBox();
+  console.log('narrow-row', rowBox);
+  assert.ok(rowBox.height <= 52, 'a short name fits one compact row at 150%');
+  for (const selector of ['ion-toggle', '.style']) {
+    const target = await compactRow.locator(selector).boundingBox();
+    assert.ok(target.height >= 48 && target.width >= 48, selector + ' keeps its touch area');
+  }
   await pageMain.locator('.edit-names').click();
   const alias = pageMain.locator('.component-item .alias input');
   await alias.first().waitFor();
-  assert.equal(await alias.count(), 3);
+  assert.equal(await alias.count(), 4);
   assert.equal(await alias.first().inputValue(), '卧室温度');
   await alias.first().fill('客厅温度');
   assert.equal((await name.textContent()).trim(), '卧室温度');
@@ -90,10 +98,39 @@ try {
   await resize(568,320,1.5);
   assert.equal(await alias.first().inputValue(), '客厅温度');
   await resize(320,568,1.5);
+  const labels = pageMain.locator('details.state-names');
+  assert.equal(await labels.count(), 1);
+  assert.equal(await labels.getAttribute('open'), null);
+  await alias.last().fill('水泵');
+  await labels.locator('summary').click();
+  const stateText = labels.locator('input');
+  await stateText.first().fill('浇水中');
+  await stateText.last().fill('待机');
+  assert.deepEqual(await labels.locator('.state-sample').allTextContents(), ['浇水中', '待机']);
+  for (const [width,height,scale] of [[320,685,1],[320,389,1.5],[320,568,2],[568,320,1.5]]) {
+    await resize(width,height,scale);
+    await labels.evaluate(e=>e.scrollIntoView({block:'center'}));
+    await page.waitForTimeout(140);
+    const boxes = await labels.evaluate(e=>[e.querySelector('summary'),...e.querySelectorAll('input')].map(control=>{
+      const box=control.getBoundingClientRect();
+      return [box.left, box.right, box.width, box.height];
+    }));
+    assert.ok(boxes.every(([left,right,w,h])=>left>=0 && right<=width+1 && w>=44 && h>=44),JSON.stringify(boxes));
+    if (scale === 1) await shot('state-names');
+  }
+  await resize(320,568,1.5);
   await pageMain.locator('.save-names').scrollIntoViewIfNeeded();
   await shot('names-bottom');
   await pageMain.locator('.save-names').click();
   await page.waitForFunction(() => document.querySelector('ion-toggle').textContent.trim() === '客厅温度');
+  const storedPump = await page.evaluate(() => window.componentPage.device.displayMetadata.capabilities.find(x=>x.key==='pump'));
+  assert.deepEqual(storedPump,{ key:'pump', kind:0, type:0, displayName:'水泵', trueLabel:'浇水中', falseLabel:'待机' });
+  await pageMain.locator('.cancel-names').click();
+  await pageMain.locator('.edit-names').click();
+  await labels.locator('summary').click();
+  assert.equal(await stateText.first().inputValue(),'浇水中');
+  assert.equal(await stateText.last().inputValue(),'待机');
+  await pageMain.locator('.cancel-names').click();
   await pageMain.locator('.style').first().click();
   const title = page.locator('app-widget-inspector input[data-title]');
   await title.waitFor();
@@ -170,10 +207,45 @@ try {
       return document.elementFromPoint(r.x + r.width/2, r.y + r.height/2) === el;
     }), label + ' focus can receive touches');
   }
+  // The Honor WebView shrinks from 685px to 389px with the keyboard.
+  // Compact cards can span three rows even when only two columns wide.
+  async function previewShape(level) {
+    await page.evaluate(level => {
+      const component = window.componentPage;
+      if (level) window.originalFixtureWidget = component.editing.widget;
+      const original = window.originalFixtureWidget;
+      component.updateStyleWidget(level ? {
+        ...original, type: 'slider', variant: 'level',
+        grid: { ...original.grid, width: 2, height: 3 },
+      } : original);
+      component.cd.markForCheck();
+    }, level);
+    await page.locator(level ? '.editor-preview app-level-widget' : '.editor-preview .hd-t').waitFor();
+  }
+  await previewShape(true);
+  for (const [h, overlay] of [[389, 0], [685, 389]]) {
+    await resize(320, h, 1);
+    await keyboardViewport(overlay);
+    await title.focus();
+    await visibleEditorInput('portrait-level', 0, 389);
+    const info = await geometry();
+    assert.ok(info.inert && info.card[3] > 100, 'usable inert three-row card');
+    assert.ok(info.regions[0][3] <= info.regions[0][2] + 1, 'three-row card clipped with keyboard');
+    assert.ok(info.card[1] + info.card[3] <= info.fields[1], 'bottom of card in preview');
+  }
+  await keyboardViewport(0);
+  await previewShape(false);
+  await resize(320,568,1.5);
+  await title.focus();
   await keyboardViewport(290);
   await visibleEditorInput('keyboard-overlay', 0, 290);
   await keyboardViewport(290, 68);
   await visibleEditorInput('keyboard-pan', 68, 290);
+  await keyboardViewport(260);
+  await visibleEditorInput('short-visual-viewport', 0, 260);
+  const compactPreview = await geometry();
+  assert.ok(compactPreview.regions[0][3] <= compactPreview.regions[0][2] + 1,
+    'short visual viewport fits the small card and safety note without scrolling');
   await keyboardViewport(240);
   await visibleEditorInput('keyboard-small', 0, 240);
   const advanced = editor.locator('.advanced-group > summary');
@@ -215,6 +287,15 @@ try {
   assert.ok(previewTop > 0 && await preview.evaluate(el => el.scrollTop > 0));
   assert.equal(await editor.evaluate(el => el.scrollTop), fieldsTop);
   assert.equal(await title.inputValue(), '已更改');
+  for (const scale of [1.5, 2]) {
+    await resize(320,480,scale);
+    const widePreview = await geometry();
+    console.log('short-wide-preview', scale, widePreview.regions);
+    assert.ok(widePreview.regions[0][3] <= widePreview.regions[0][2] + 1,
+      'full-width two-row card and safety note both fit a short portrait screen');
+    assert.ok(widePreview.inert && widePreview.fields[3] >= 160, 'properties stay usable below the read-only preview');
+    assert.equal(await title.inputValue(), '已更改');
+  }
   for (const [theme, color] of [['dark','rgb(12, 13, 15)'], ['electronic','rgb(7, 8, 9)']]) {
     await page.evaluate(style => {
       const component = window.componentPage;
@@ -276,6 +357,61 @@ try {
 
   for (const rows of [1,2]) await controls(rows,true,4,123456);
   for (const showTitle of [false,true]) await controls(2,showTitle,2);
+// Drive actual input/blur/send handlers. A fractional lower limit is part
+// of the step grid even when the increment itself is a whole number.
+const results = [];
+for (const [minimum, maximum, step, entry, expected] of [
+  [0.5, 9.5, 1, '1.5', 1.5],
+  [-1.25, 4, 0.5, '-0.75', -0.75],
+  [0, 1, 0.00001, '0.00001', 0.00001],
+  [0, 100, 15, '100', 90],
+  [0, 0.3, 0.1, '0.3', 0.3],
+]) {
+  const widgetId = 'range-' + results.length;
+  await page.evaluate(args => window.panelFixture.show(...args),
+    [2, true, 4, minimum, widgetId, { minimum, maximum, step }]);
+  const panel = page.locator('.interactive');
+  const input = panel.locator('.ns-input');
+  await page.waitForFunction(([min,max,increment]) => {
+    const el = document.querySelector('.ns-input');
+    return el?.min === String(min) && el.max === String(max) && el.step === String(increment);
+  }, [minimum, maximum, step]);
+  await input.click();
+  await input.fill(entry);
+  assert.deepEqual(await page.evaluate(() => window.panelFixture.events), [], 'draft never sends on its own');
+  await panel.locator('.ns-go').click();
+  const events = await page.evaluate(() => window.panelFixture.events);
+  await page.waitForFunction(value => Number(document.querySelector('.ns-digits > span')?.textContent) === value,
+    events[0]?.value, {timeout: 2500});
+  const digits = panel.locator('.ns-digits');
+  const visible = await digits.evaluate(el => {
+    const label = el.getBoundingClientRect(), card = el.closest('app-stepper-widget').getBoundingClientRect();
+    const button = el.closest('app-stepper-widget').querySelector('.ns-go').getBoundingClientRect();
+    return label.left >= card.left && label.right <= card.right &&
+      (label.right <= button.left || label.left >= button.right || label.bottom <= button.top || label.top >= button.bottom);
+  });
+  results.push({ entry, expected, events, input: await input.inputValue(), visible });
+}
+console.log('panel step grids', JSON.stringify(results));
+for (const [index, {entry, expected, events, input, visible}] of results.entries()) {
+  assert.deepEqual(events, [{kind:'range', value:expected, widgetId:'range-' + index}], entry + ' stepper command');
+  assert.equal(Number(input), expected, entry + ' displayed input');
+  assert.ok(visible, entry + ' digits fit inside the card without hitting Send');
+}
+await page.evaluate(() => window.panelFixture.showNumberInput());
+const keyboard = page.locator('.interactive .tx-in');
+const post = page.locator('.interactive .tx-send');
+await keyboard.waitFor();
+assert.equal(await keyboard.getAttribute('inputmode'), 'decimal');
+await keyboard.fill('1.2');
+await page.locator('.interactive .tx-in[aria-invalid="true"]').waitFor();
+await keyboard.press('Enter');
+assert.ok(await post.isDisabled());
+assert.equal(await page.evaluate(() => window.panelFixture.events.some(e => e.kind === 'commit')), false);
+await keyboard.fill('1.5');
+await post.click();
+assert.deepEqual(await page.evaluate(() => window.panelFixture.events.map(e => [e.kind, e.value ?? null])),
+  [['draft', '1.2'], ['draft', '1.5'], ['commit', null]], 'keyboard sends only an exact step, once');
   assert.deepEqual(failures, []);
   console.log('PASS: editor and panel interactions');
 } finally { await browser.close(); }

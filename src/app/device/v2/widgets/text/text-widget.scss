@@ -3,7 +3,7 @@
 
 @include c.base;
 
-.hd .tx-last {
+.hd .tx-last, .hd .tx-hint {
   flex: 0 1 auto;
   max-width: 55%;
   overflow: hidden;
@@ -11,6 +11,13 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+
+// An invalid draft doesn't replace the device's last reading.
+.hd .tx-hint {
+  max-width: 44%;
+  color: var(--ui-alert);
+}
+.hd .tx-hint + .tx-last { max-width: 30%; margin-left: 0; }
 
 // One box holds the field, the counter and the send key. A single line keeps
 // them in a row; several lines put the counter and key under the text.

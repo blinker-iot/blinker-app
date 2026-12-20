@@ -33,6 +33,9 @@ class TestLocationMapComponent {
   @Input() name = '';
   @Input() editable = false;
   @Input() active = true;
+  @Input() installationPreview: LocationMapComponent['installationPreview'] = null;
+  @Input() reportedPreview: LocationMapComponent['reportedPreview'] = null;
+  previewingCoordinates = false;
   @Input() followPoint = true;
   @Output() readonly pointChange = new EventEmitter<Wgs84MapPoint>();
 }
@@ -210,6 +213,16 @@ describe('Device location server-authoritative manual production template', () =
     expect(f.element.querySelector('.device-heading h1')!.textContent).toBe('位置测试设备');
     expect(f.element.querySelector('input, .coordinate-entry')).toBeNull(); f.http.expectNone(() => true);
   });
+  it('removes an invalid draft from the live map and restores the original only on cancel', async () => {
+    const f = await render({ record: recorded });
+    await f.type('longitude', '181');
+    expect(f.map()?.point).toBeNull(); expect(f.page.canSave).toBe(false);
+    await f.type('longitude', '0'); expect(f.map()?.point).toMatchObject({ longitude: 0, latitude: 30 });
+    await f.type('latitude', ''); expect(f.map()?.point).toBeNull();
+    f.page.cancelEditing(); await f.settle();
+    expect(f.map()?.point).toEqual(recorded.location); f.http.expectNone(() => true);
+  });
+
   it('clears through one explicit CAS PUT with null and never uses DELETE or a full inventory refresh', async () => {
     const f = await render({ record: recorded });
     f.element.querySelector<HTMLButtonElement>('.edit')!.click(); await f.settle();
@@ -342,6 +355,7 @@ describe('Device location server-authoritative manual production template', () =
     f.element.querySelector<HTMLButtonElement>('.setup')!.click(); await f.settle();
     expect(f.page.editing).toBe(true); expect(f.page.locating).toBe(false); expect(f.map()?.editable).toBe(true);
     expect(f.map()?.point).toBeNull(); expect(f.map()?.active).toBe(true); expect(f.getCurrentPosition).not.toHaveBeenCalled();
+    expect(f.map()?.installationPreview).toBe('empty');
     f.element.querySelector<HTMLButtonElement>('.locate')!.click(); await f.settle();
     expect(f.getCurrentPosition).toHaveBeenCalledOnce(); expect(f.getCurrentPosition.mock.calls[0][0]).toBeInstanceOf(AbortSignal);
     f.http.expectNone(() => true); expect(f.page.record).toEqual(empty);
@@ -349,6 +363,7 @@ describe('Device location server-authoritative manual production template', () =
     expect(f.page.longitude).toBe('0.000000'); expect(f.page.latitude).toBe('0.000000');
     expect(f.page.canSave).toBe(true); expect(f.page.record).toEqual(empty); expect(f.page.notice).toBe('');
     expect(f.map()?.point).toMatchObject({ longitude: 0, latitude: 0 }); f.http.expectNone(() => true);
+    expect(f.map()?.installationPreview).toBe('draft');
   });
   it('cancels an empty preview without native calls, writes or changes to unrelated drafts', async () => {
     const f = await render(); const storage = vi.spyOn(Storage.prototype, 'setItem');
@@ -540,6 +555,8 @@ describe('Device location server-authoritative manual production template', () =
     f.http.expectNone(API.DEVICE_V2.LOCATION_LATEST(id));
     await showReported(f, reportedDetail());
     expect(f.page.record).toEqual(recorded); expect(f.map()!.point).toEqual({ latitude: 0, longitude: 0 });
+    expect(f.map()?.installationPreview).toBeNull();
+    expect(f.map()?.reportedPreview).toBe('recent');
     expect(f.map()!.editable).toBe(false); expect(f.map()!.followPoint).toBe(false);
     expect(f.page.canMutate).toBe(false); await f.page.clearLocation(); await f.page.save();
     expect(f.element.querySelector('form, .coordinate-entry, .setup, .remove')).toBeNull();
@@ -572,6 +589,7 @@ describe('Device location server-authoritative manual production template', () =
     detail.fresh = false; detail.sample!.horizontalAccuracyCm = 0;
     await showReported(f, detail);
     expect(f.page.reportedTitle).toBe('上次位置'); expect(f.page.reportedAccuracy).toBe('0 米');
+    expect(f.map()?.reportedPreview).toBe('previous');
     expect(f.map()!.point).toEqual({ latitude: 0, longitude: 0 });
     expect(f.page.record).toEqual(recorded); await closeReported(f);
   });
@@ -605,6 +623,48 @@ describe('Device location server-authoritative manual production template', () =
       intervalMs: 5000, expiresAt: Date.now() + 30000, leaseMs: 30000 } }, { headers: { 'Cache-Control': 'no-store' } });
     await f.settle(); expect(f.map()!.active).toBe(true); expect(f.getCurrentPosition).not.toHaveBeenCalled();
     await closeReported(f);
+  });
+
+  it('keeps access invalidation live when the display preferences cannot be read', async () => {
+    vi.spyOn(HomeCardPreferencesStore.prototype, 'load').mockImplementation(() => { throw Error('Unavailable'); });
+    const f = await render({ record: recorded });
+    f.stateSnapshot.next({ ...f.stateSnapshot.value, accessInvalidated: true }); await f.settle();
+    expect(f.page.state).toBe('unavailable'); expect(f.page.record).toBeNull();
+    expect(f.map()).toBeUndefined(); expect(f.stateSnapshot.observers).toHaveLength(0);
+    f.http.expectNone(() => true);
+  });
+
+  it('does not start a watch or a read when access expires while the network reference is open', async () => {
+    const f = await render({ record: recorded }); await chooseNetwork(f);
+    f.stateSnapshot.next({ ...f.stateSnapshot.value, accessInvalidated: true });
+    f.page.selectSource('device'); await f.settle();
+    expect(f.page.state).toBe('unavailable'); expect(f.page.record).toBeNull();
+    expect(f.map()).toBeUndefined(); expect(f.stateSnapshot.observers).toHaveLength(0);
+    f.http.expectNone(() => true);
+  });
+
+  it('retires precise position and lease on access invalidation before inventory catches up', async () => {
+    const f = await render({ record: recorded }); await showReported(f, reportedDetail());
+    f.stateSnapshot.next({ ...f.stateSnapshot.value, accessInvalidated: true }); await f.settle();
+    expect(f.page.state).toBe('unavailable'); expect(f.page.record).toBeNull();
+    expect(f.page.reportedMapPoint).toBeNull(); expect(f.map()).toBeUndefined();
+    expect(f.stateSnapshot.observers).toHaveLength(0);
+    f.page.refreshReported(); f.data.deviceDataLoader.next(true); await f.settle();
+    expect(f.page.canQuery).toBe(false); f.http.expectNone(() => true);
+  });
+
+  it('retires a draft and pending fix when its owner scope is invalidated', async () => {
+    const f = await render({ record: recorded });
+    await f.type('latitude', '1');
+    let resolve!: (value: unknown) => void;
+    f.getCurrentPosition.mockImplementation(() => new Promise(done => { resolve = done; }));
+    const locating = f.page.locate();
+    f.stateSnapshot.next({ ...f.stateSnapshot.value, accessInvalidated: true });
+    resolve({ longitude: 99, latitude: 88, coordinateSystem: 'WGS84' }); await locating; await f.settle();
+    expect(f.page.canSave).toBe(false); expect(f.page.record).toBeNull();
+    expect(f.page.draftPoint).toBeNull(); expect(f.map()).toBeUndefined();
+    expect(f.getCurrentPosition.mock.calls[0][0].aborted).toBe(true);
+    f.http.expectNone(() => true);
   });
 
   it('clears private data on owner revocation without borrowing the new permission to close', async () => {

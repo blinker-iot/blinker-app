@@ -22,6 +22,33 @@ ion-title { font-size: 16px; font-weight: 600; }
 
 .studio--editing { --section-main-max-width: 760px; }
 
+.component-format {
+  display: flex;
+  padding: 4px;
+  margin-bottom: 16px;
+  background: var(--studio-line);
+  border-radius: 14px;
+  button {
+    flex: 1;
+    min-height: 44px;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--studio-muted);
+    font-size: 14px;
+  }
+  button[aria-pressed=true] {
+    background: var(--blinker-surface);
+    color: var(--studio-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 4px #0001;
+  }
+}
+.refresh-original {
+  color: var(--studio-accent);
+  background: transparent;
+  min-height: 44px;
+}
+
 .header-spacer {
   height: var(--transparent-page-content-top);
 

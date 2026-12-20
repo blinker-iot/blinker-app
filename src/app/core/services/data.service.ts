@@ -10,7 +10,7 @@ import { DeviceDisplayMetadata, parseDeviceDisplayMetadata } from '../device-v2/
 import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from '../device-v2/device-catalog-cache';
 import { createGuestDevicePreview } from '../data/guest-device-preview.data';
 import { AuthData, OrderData, ShareDate, UserData } from '../model/data.model';
-import { BlinkerDevice } from '../model/device.model';
+import { BlinkerDevice, DEFAULT_INVENTORY_IMAGE } from '../model/device.model';
 import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 
 import {
@@ -38,6 +38,8 @@ export class DataService {
   readonly authCheck = new Subject<boolean>();
   readonly authDataExpire = new Subject<boolean>();
   readonly authDataChanged = new Subject<void>();
+  /** Successful in-session renewal only. authDataChanged also fires before storage and on rollback. */
+  readonly authTokensRenewed = new Subject<void>();
   readonly userLoadError = new BehaviorSubject<unknown>(null);
   readonly deviceLoadError = new BehaviorSubject<unknown>(null);
   readonly configLoadError = new BehaviorSubject<unknown>(null);
@@ -46,7 +48,11 @@ export class DataService {
   private _auth: AuthData | null = null;
   private authScope: AuthSessionScope | null = null;
   private readonly committedAuth = new WeakSet<AuthData>();
+  private readonly pendingAuth = new WeakMap<AuthData, Promise<void>>();
   private _sessionEpoch = 0;
+  private expiryNoticeEpoch: number | undefined;
+  private failedRestore?: { epoch: number; scope?: AuthSessionScope; native: boolean };
+  private restoring = false;
   private secureStorageReady: Promise<void> | null = null;
   user: UserData = this.emptyUser();
   /** Only a complete owned-device response, never the merged/shared or cached catalog. */
@@ -58,6 +64,7 @@ export class DataService {
   auto: OrderData = this.emptyOrder();
   block: OrderData = this.emptyOrder();
   share: ShareDate = this.emptyShare();
+  private readonly leftShares = new Map<string, string>();
   brokers: OrderData = this.emptyOrder();
   tempImgFile: unknown;
 
@@ -81,6 +88,11 @@ export class DataService {
 
   get auth(): AuthData | null {
     return this._auth;
+  }
+
+  /** A replacement session can be visible in memory while storage is still pending. */
+  get isAuthCommitted(): boolean {
+    return !!this._auth && this.committedAuth.has(this._auth);
   }
 
   get sessionEpoch(): number {
@@ -124,6 +136,7 @@ export class DataService {
     this.resetBlinkerMemory();
 
     const next = { ...auth, token: auth.token || auth.accessToken };
+    const settled = this.trackPendingAuth(next);
 
     this._auth = next;
     this.authScope = scope;
@@ -132,8 +145,10 @@ export class DataService {
     this.authDataLoader.next(true);
     this.authDataChanged.next();
 
+    let loginWriteId: string | undefined;
     try {
-      await this.persistAuthData(next, scope);
+      if (Capacitor.isNativePlatform()) loginWriteId = this.createInstallationId();
+      await this.persistAuthData(next, scope, undefined, loginWriteId);
 
       if (this._sessionEpoch !== epoch || !this.authMatches(next)
         || !isAuthSessionScopeCurrent(scope) || (binding && !binding.isCurrent())) {
@@ -153,9 +168,14 @@ export class DataService {
 
       try {
         this.getLocalStorage()?.removeItem(FEEDBACK_DRAFT_STORAGE_KEY);
-        this.getLocalStorage()?.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        const storage = this.getLocalStorage();
+        const marker = storage?.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+        if (marker === '1') storage?.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        else if (loginWriteId && marker?.startsWith('only:')) {
+          storage?.setItem(AUTH_INVALIDATED_STORAGE_KEY, 'only:' + loginWriteId);
+        }
       } catch {
-        // Authentication still succeeds when local storage is unavailable.
+        // Draft cleanup remains best-effort.
       }
 
       if (this._auth) this.committedAuth.add(this._auth);
@@ -169,7 +189,23 @@ export class DataService {
         this.authDataChanged.next();
       }
 
+      // A rejected first login must stay rejected even if the bridge wrote
+      // its record. Roll back memory first so repair cannot await itself or
+      // promote this attempt. Never overwrite an unrelated stored session.
+      if (loginWriteId && this.secureStorageReady) {
+        // A restart during readback must not restore the rejected write.
+        const unmarkAbsentWrite = this.rejectNativeLogin(loginWriteId);
+        const written = await this.authRecordStored({ ...next, ...scope, loginWriteId });
+        try {
+          if (written === false) unmarkAbsentWrite?.();
+          if (written === true) await this.persistCurrentAuth();
+        } catch {
+          this.authStorageCleanupError.next(new Error('Could not reconcile the native session.'));
+        }
+      }
       throw error;
+    } finally {
+      settled();
     }
   }
 
@@ -192,6 +228,7 @@ export class DataService {
       ...(previous?.uuid ? { uuid: previous.uuid } : {}),
       token: auth.token || auth.accessToken,
     };
+    const settled = this.trackPendingAuth(next);
 
     this._auth = next;
     bindAuthSessionScope(next, scope, () => true);
@@ -200,7 +237,7 @@ export class DataService {
     this.authDataChanged.next();
 
     try {
-      await this.persistAuthData(next, scope);
+      await this.persistAuthData(next, scope, epoch);
 
       if (this._sessionEpoch !== epoch || !this.authMatches(next) || !isAuthSessionScopeCurrent(scope)) {
         if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -214,6 +251,7 @@ export class DataService {
       }
 
       if (this._auth) this.committedAuth.add(this._auth);
+      if (previous?.uuid && previous.uuid === this._auth?.uuid) this.authTokensRenewed.next();
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -224,16 +262,17 @@ export class DataService {
       }
 
       throw error;
+    } finally {
+      settled();
     }
   }
 
   async loadAuthData(): Promise<void> {
     const isNative = Capacitor.isNativePlatform();
-    const scope = captureAuthSessionScope();
-
     const epoch = this._sessionEpoch;
-
-    if (this.authIsInvalidated()) {
+    const invalidated = this.authIsInvalidated();
+    if (invalidated === true) {
+      this.failedRestore = undefined;
       const cleanupError = await this.clearPersistedAuthData();
 
       if (this._sessionEpoch !== epoch) { await this.persistCurrentAuth(); return; }
@@ -249,35 +288,102 @@ export class DataService {
       return;
     }
 
-    if (!isNative) {
-      this.loadWebAuthData();
-
+    // A blocked read is neither permission to restore nor proof of logout.
+    // Leave secure and tab storage untouched until the user requests a retry.
+    const scope = this.restoreScope();
+    if (invalidated === undefined || !scope) {
+      if (!this._auth) this.failedRestore = { epoch, scope, native: isNative };
       return;
     }
 
+    if (!isNative) {
+      this.failedRestore = undefined;
+      this.loadWebAuthData(scope);
+      return;
+    }
+
+    await this.readNativeAuth(epoch, scope);
+  }
+
+  get canRetryAuthRestore(): boolean {
+    const failed = this.failedRestore;
+    if (!failed || this._auth || this._sessionEpoch !== failed.epoch ||
+        failed.native !== Capacitor.isNativePlatform()) return false;
+    const scope = this.restoreScope();
+    return !!scope && this.authIsInvalidated() === false &&
+      (failed.scope ? failed.scope.authority === scope.authority && failed.scope.region === scope.region
+        : failed.native || environment.production);
+  }
+
+  // A storage exception is not a server rejection. Re-read only on an
+  // explicit request from the same login page, in the original region.
+  async retryAuthRestore(current: () => boolean): Promise<boolean> {
+    const failed = this.failedRestore;
+    if (!failed || this.restoring || !current() || !this.canRetryAuthRestore) return false;
+    const scope = failed.scope ?? this.restoreScope();
+    if (!scope) return false;
+    this.restoring = true;
+    try {
+      if (failed.native) {
+        await this.readNativeAuth(failed.epoch, scope, current, !failed.scope);
+      } else {
+        this.failedRestore = undefined;
+        this.loadWebAuthData(scope);
+      }
+      return this._sessionEpoch === failed.epoch + 1 && this.authScope === scope && !!this._auth;
+    } finally {
+      this.restoring = false;
+    }
+  }
+
+  private restoreScope(): AuthSessionScope | undefined {
+    try { return captureAuthSessionScope(); } catch { return undefined; }
+  }
+
+  private async readNativeAuth(epoch: number, scope: AuthSessionScope, current = () => true, requireBound = false): Promise<void> {
+    const retry = { epoch, scope: requireBound ? undefined : scope, native: true };
+    const eligible = (loginWriteId?: unknown) => {
+      if (this._sessionEpoch !== epoch || !current()) return false;
+      const invalidated = this.authIsInvalidated(loginWriteId);
+      if (invalidated === true) {
+        this.failedRestore = undefined;
+        return false;
+      }
+      const active = this.restoreScope();
+      if (invalidated === undefined || !active) {
+        if (!this._auth) this.failedRestore = retry;
+        return false;
+      }
+      return scope.authority === active.authority && scope.region === active.region;
+    };
+    let reading = true;
     try {
       await this.configureSecureStorage();
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
-
+      if (!eligible()) return;
       const saved = await SecureStorage.get(AUTH_STORAGE_KEY);
-
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible(this.isRecord(saved) ? saved['loginWriteId'] : undefined)) return;
+      reading = false;
+      this.failedRestore = undefined;
 
       if (this.isValidAuth(saved)) {
         const stored = saved as unknown as Record<string, unknown>;
-        if ((stored['authority'] !== undefined || stored['region'] !== undefined)
+        // Without a known starting region we can retry only a scoped record.
+        if ((requireBound || stored['authority'] !== undefined || stored['region'] !== undefined)
           && (stored['authority'] !== scope.authority || stored['region'] !== scope.region)) return;
         this.restoreAuthData(saved, scope);
       } else if (saved !== null) {
-        await SecureStorage.remove(AUTH_STORAGE_KEY);
-
-        if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
+        try {
+          await SecureStorage.remove(AUTH_STORAGE_KEY);
+        } finally {
+          // A failed acknowledgement does not prove the removal was skipped.
+          if (this._sessionEpoch !== epoch) await this.persistCurrentAuth();
+        }
       }
     } catch {
-      if (this._sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return;
+      if (!eligible()) return;
 
       this._sessionEpoch += 1;
+      this.failedRestore = reading ? { ...retry, epoch: this._sessionEpoch } : undefined;
       this._auth = null;
       this.authScope = null;
 
@@ -287,12 +393,21 @@ export class DataService {
     }
   }
 
-  async removeAuthData(): Promise<void> {
+  takeSessionExpiryNotice(): boolean {
+    // The durable invalidation marker is shared with explicit logout. It does
+    // not tell us why a previous session ended and must never drive this hint.
+    const show = !this._auth && this.expiryNoticeEpoch === this._sessionEpoch;
+    this.expiryNoticeEpoch = undefined;
+    return show;
+  }
+
+  async removeAuthData(reason: 'logout' | 'expired' = 'logout'): Promise<void> {
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
     if (scope) removeDeviceCatalog(scope);
 
     this._sessionEpoch += 1;
+    this.expiryNoticeEpoch = reason === 'expired' && this._auth ? this._sessionEpoch : undefined;
     this._auth = null;
     this.authScope = null;
 
@@ -327,6 +442,7 @@ export class DataService {
   }
 
   private resetBlinkerMemory(): void {
+    this.leftShares.clear();
     this.user = this.emptyUser();
     this.ownedDeviceCount = null;
     this.device = this.emptyOrder();
@@ -358,6 +474,36 @@ export class DataService {
     return generated;
   }
 
+  // Old inventory reads can settle after a successful leave. A new
+  // invitation for the same device has a different grant ID.
+  hasLeftShare(deviceId: string, shareId: string): boolean {
+    return !!shareId && this.leftShares.get(deviceId) === shareId;
+  }
+
+  forgetReceivedShare(deviceId: string, shareId: string): void {
+    if (!deviceId || !shareId) return;
+    this.leftShares.set(deviceId, shareId);
+    this.share = { ...this.share, received: this.share.received.filter(item =>
+      item.logicalDeviceId !== deviceId || item.share?.shareId !== shareId) };
+
+    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    if (scope) {
+      const saved = loadDeviceCatalog(scope);
+      if (saved) {
+        const kept = saved.filter(item => !item.shared || item.device.logicalDeviceId !== deviceId ||
+          item.access?.shareId !== shareId);
+        if (kept.length !== saved.length) saveDeviceCatalog(scope, kept);
+      }
+    }
+
+    const card = this.device.dict[deviceId];
+    if (!card?.config?.isShared || card.data?.shareId !== shareId) return;
+    const dict = Object.assign(Object.create(null), this.device.dict);
+    delete dict[deviceId];
+    this.device = { dict, list: this.device.list.filter(id => id !== deviceId) };
+    this.deviceDataLoader.next(true);
+  }
+
   loadGatewayData(
     currentUser: CurrentUser,
     devices: DeviceKeyLogicalDevice[],
@@ -365,6 +511,7 @@ export class DataService {
     complete = true,
   ): void {
     this.loadGatewayUser(currentUser);
+    received = received.filter(item => !this.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
 
     this.ownedDeviceCount = new Set(devices
       .filter(device => device.state !== 'deleted')
@@ -472,7 +619,7 @@ export class DataService {
       // it during inventory refresh would fork the device's current panel mode.
       const config = Object.assign(previousConfig, {
         customName,
-        image: this.nonEmptyString(previousConfig['image']) || 'diyarduino.png',
+        image: this.nonEmptyString(previousConfig['image']) || DEFAULT_INVENTORY_IMAGE,
         broker: 'blinker',
         mode: 'bbp2',
         disabled: item.state !== 'active',
@@ -633,7 +780,8 @@ export class DataService {
     this.user.avatar = this.user.avatar.split('?')[0] + '?date=' + Date.now();
   }
 
-  private async persistAuthData(auth: AuthData, scope = this.authScope): Promise<void> {
+  private async persistAuthData(auth: AuthData, scope = this.authScope, rotationEpoch?: number,
+    loginWriteId?: string): Promise<void> {
     if (!scope || !isAuthSessionScopeCurrent(scope)) return;
     this.removeLegacyAuthData();
 
@@ -646,10 +794,64 @@ export class DataService {
     await this.configureSecureStorage();
     if (!isAuthSessionScopeCurrent(scope)) return;
 
-    await SecureStorage.set(
-      AUTH_STORAGE_KEY,
-      { ...auth, authority: scope.authority, region: scope.region },
-    );
+    const save = async (pair: AuthData) => {
+      const record = { ...pair, authority: scope.authority, region: scope.region,
+        ...(loginWriteId ? { loginWriteId } : {}) };
+      try {
+        await SecureStorage.set(AUTH_STORAGE_KEY, record);
+      } catch (error) {
+        if (rotationEpoch === undefined) throw error;
+        // A rejected bridge call can still have committed. Never restore a
+        // session from this read. Confirm only the exact grant we just wrote.
+        if (this._sessionEpoch === rotationEpoch && await this.authRecordStored(record)) return;
+        // A late native write may have overwritten a logout or another login,
+        // even if the bridge also failed to return a readable result.
+        if (this._sessionEpoch !== rotationEpoch) await this.persistCurrentAuth();
+        throw error;
+      }
+    };
+    try {
+      await save(auth);
+    } catch (error) {
+      // The server may already have retired the old refresh token. Retry
+      // only this local write, never the grant exchange or a new login.
+      const current = () => rotationEpoch !== undefined && this._sessionEpoch === rotationEpoch &&
+        this.authScope === scope && isAuthSessionScopeCurrent(scope) && this.authMatches(auth);
+      if (!current()) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+      if (!current() || !this._auth) throw error;
+      await save(this._auth);
+    }
+  }
+
+  private async authRecordStored(expected: AuthData & AuthSessionScope & { loginWriteId?: string }): Promise<boolean | undefined> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const saved: unknown = await Promise.race([
+        SecureStorage.get(AUTH_STORAGE_KEY),
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), 1_000); }),
+      ]);
+      if (saved === undefined) return undefined;
+      return this.isRecord(saved) && saved['invalidated'] === undefined &&
+        saved['loginWriteId'] === expected.loginWriteId &&
+        saved['authority'] === expected.authority && saved['region'] === expected.region &&
+        saved['uuid'] === expected.uuid && saved['accessToken'] === expected.accessToken &&
+        saved['refreshToken'] === expected.refreshToken && saved['tokenType'] === expected.tokenType &&
+        saved['token'] === expected.token;
+    } catch {
+      return undefined;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
+  private trackPendingAuth(auth: AuthData): () => void {
+    let settle!: () => void;
+    this.pendingAuth.set(auth, new Promise<void>(resolve => { settle = resolve; }));
+    return () => {
+      this.pendingAuth.delete(auth);
+      settle();
+    };
   }
 
   private async persistCurrentAuth(): Promise<void> {
@@ -659,17 +861,29 @@ export class DataService {
       const current = this._auth;
       const scope = this.authScope;
       const epoch = this._sessionEpoch;
-      if (!Capacitor.isNativePlatform()) {
-        if (current && scope) this.persistWebAuthData(current, scope);
-        else this.clearWebAuthData();
-      } else if (current) {
-        await this.persistAuthData(current, scope);
-      } else {
-        await this.configureSecureStorage();
-        if (this._sessionEpoch !== epoch || this._auth !== current) continue;
-        await SecureStorage.remove(AUTH_STORAGE_KEY);
+      // Never write a provisional login on behalf of an older operation.
+      const pending = current && this.pendingAuth.get(current);
+      if (pending) {
+        await pending;
+        continue;
       }
-      if (this._sessionEpoch === epoch && this._auth === current && this.authScope === scope) return;
+      const unchanged = () => this._sessionEpoch === epoch && this._auth === current && this.authScope === scope;
+      try {
+        if (!Capacitor.isNativePlatform()) {
+          if (current && scope) this.persistWebAuthData(current, scope);
+          else this.clearWebAuthData();
+        } else if (current) {
+          await this.persistAuthData(current, scope);
+        } else {
+          await this.configureSecureStorage();
+          if (!unchanged()) continue;
+          await SecureStorage.remove(AUTH_STORAGE_KEY);
+        }
+      } catch (error) {
+        if (unchanged()) throw error;
+        continue;
+      }
+      if (unchanged()) return;
     }
   }
 
@@ -709,11 +923,48 @@ export class DataService {
     }
   }
 
-  private authIsInvalidated(): boolean {
+  private authIsInvalidated(loginWriteId?: unknown): boolean | undefined {
     try {
-      return this.getLocalStorage()?.getItem(AUTH_INVALIDATED_STORAGE_KEY) === '1';
+      const storage = this.getLocalStorage();
+      if (!storage) return undefined;
+      const marker = storage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      // Legacy records and ordinary rotations do not have a write ID.
+      if (marker === '1') return true;
+      if (!marker || typeof loginWriteId !== 'string') return false;
+      if (marker.startsWith('only:')) return marker !== 'only:' + loginWriteId;
+      return marker.split(',').includes(loginWriteId);
     } catch {
-      return true;
+      return undefined;
+    }
+  }
+
+  // If a rejected write may still be on disk, quarantine just the opaque
+  // login write ID. Never store credentials or discard an unrelated record.
+  private rejectNativeLogin(id: string): (() => void) | undefined {
+    try {
+      const storage = this.getLocalStorage();
+      if (!storage) throw new Error();
+      const marker = storage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      if (marker === '1' || marker?.startsWith('only:')) return;
+      const ids = marker ? marker.split(',') : [];
+      // At saturation, require the next acknowledged login for tagged
+      // records instead of dropping an unresolved ID or growing forever.
+      if (ids.length >= 64) {
+        storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, 'only:');
+        return;
+      }
+      const held = [...ids, id].join(',');
+      storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, held);
+      // A read that rules this write out may release its own marker, never
+      // a newer failure or an explicit logout from another operation.
+      return () => {
+        if (storage.getItem(AUTH_INVALIDATED_STORAGE_KEY) !== held) return;
+        if (marker === null) storage.removeItem(AUTH_INVALIDATED_STORAGE_KEY);
+        else storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, marker);
+      };
+    } catch {
+      this.authStorageCleanupError.next(new Error('The native login marker is unavailable.'));
+      return undefined;
     }
   }
 
@@ -757,8 +1008,7 @@ export class DataService {
     return environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
   }
 
-  private loadWebAuthData(): void {
-    const scope = captureAuthSessionScope();
+  private loadWebAuthData(scope: AuthSessionScope): void {
     const storage = this.getSessionStorage();
 
     if (!storage) return;

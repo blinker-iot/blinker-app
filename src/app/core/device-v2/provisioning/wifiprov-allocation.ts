@@ -1,4 +1,4 @@
-import type { DeviceKeyContext, DeviceKeyRevealData } from '../../model/response.model';
+import type { DeviceKeyContext, DeviceKeyRevealData, WiFiProvCreateMode } from '../../model/response.model';
 import type { DeviceV2ManagementService } from '../../services/device-v2-management.service';
 import { logicalDevicePeerId } from '../../protocol/device-v2';
 import { isLogicalDeviceReferenceId } from '../../protocol/device-v2/logical-device-reference';
@@ -9,15 +9,17 @@ import type { WiFiProvUnknownCheckpoint } from './wifiprov-unknown-checkpoint';
 export interface WiFiProvAllocationRecord {
   requestId: string;
   name: string;
+  /** Missing on pre-instance requests. The wire body must stay unchanged on replay. */
+  wifiProvCreate?: WiFiProvCreateMode;
   context?: DeviceKeyContext;
   wifiUnknown?: WiFiProvUnknownCheckpoint;
 }
 
 export interface WiFiProvAllocationStore {
   load(instance: Uint8Array): Promise<WiFiProvAllocationRecord | undefined>;
-  prepare(instance: Uint8Array, name: string): Promise<WiFiProvAllocationRecord>;
+  prepare(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<WiFiProvAllocationRecord>;
   /** Atomic fresh-only preparation; older stores must not silently resume. */
-  prepareNew?(instance: Uint8Array, name: string): Promise<WiFiProvAllocationRecord>;
+  prepareNew?(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<WiFiProvAllocationRecord>;
   bind(instance: Uint8Array, requestId: string, context: DeviceKeyContext): Promise<void>;
   complete(instance: Uint8Array, logicalDeviceId: string): Promise<void>;
 }
@@ -31,20 +33,27 @@ export class WiFiProvAllocation {
     private readonly assertCurrent: () => void,
   ) {}
 
-  async create(instance: Uint8Array, name: string): Promise<DeviceKeyRevealData> {
-    return this.allocate(instance, () => this.store.prepare(instance, name));
+  async create(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
+    return this.allocate(instance, name, false, mode);
   }
 
-  async createNew(instance: Uint8Array, name: string): Promise<DeviceKeyRevealData> {
+  async createNew(instance: Uint8Array, name: string, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
     if (!this.store.prepareNew) throw Error('WIFIPROV_FRESH_ALLOCATION_UNSUPPORTED');
-    return this.allocate(instance, () => this.store.prepareNew!(instance, name));
+    return this.allocate(instance, name, true, mode);
   }
 
-  private async allocate(instance: Uint8Array, prepare: () => Promise<WiFiProvAllocationRecord>): Promise<DeviceKeyRevealData> {
-    const record = await this.step(prepare);
+  private async allocate(input: Uint8Array, name: string, freshOnly: boolean, mode?: WiFiProvCreateMode): Promise<DeviceKeyRevealData> {
+    if (!(input instanceof Uint8Array) || input.length !== 16 || !input.some(Boolean)) throw Error('WIFIPROV_ALLOCATION_INSTANCE_INVALID');
+    const instance = Uint8Array.from(input);
+    const record = await this.step(() => freshOnly
+      ? this.store.prepareNew!(instance.slice(), name, mode) : this.store.prepare(instance.slice(), name, mode));
     let context = record.context;
     if (!context) {
-      const response = await this.step(() => this.management.createDeviceKeyV2(record.name, record.requestId, 'diy'));
+      // Only the persisted record selects the request body. A gateway upgrade
+      // or rollback since a lost CREATE must not change an in-flight request.
+      const response = await this.step(() => record.wifiProvCreate === 'instance-v1'
+        ? this.management.createDeviceKeyV2(record.name, record.requestId, 'diy', undefined, instance.slice())
+        : this.management.createDeviceKeyV2(record.name, record.requestId, 'diy'));
       const device = response.data?.device;
       if (![200, 201].includes(response.status) || device?.state !== 'active' || device.deviceType !== 'diy') {
         throw Error('WIFIPROV_ALLOCATION_RESPONSE_INVALID');

@@ -1,3 +1,5 @@
+import { isNativeConnectFailure } from './native-phase-adapter';
+
 /** RAM-only diagnostics. Callers retain operation/generation ownership. */
 export const BLE_PHASES = ['scan-start', 'scan-stop', 'connect', 'service-discovery', 'mtu', 'subscribe', 'handshake', 'wifi-scan', 'disconnect'] as const;
 export type BlePhase = typeof BLE_PHASES[number];
@@ -34,8 +36,12 @@ export class BlePhaseDiagnostics {
     let code: string | undefined;
     try {
       const d = error && typeof error === 'object' ? Object.getOwnPropertyDescriptor(error, 'code') : undefined;
-      if (d && Object.hasOwn(d, 'value') && typeof d.value === 'string') code = (CODES as readonly string[]).includes(d.value) ? d.value : 'OTHER';
-      else if (error !== undefined) code = 'OTHER';
+      if (d && Object.hasOwn(d, 'value') && typeof d.value === 'string') {
+        // connect() can reject with a bridge code even if no native timing event arrived.
+        const known = (CODES as readonly string[]).includes(d.value)
+          || (phase === 'connect' && outcome === 'failure' && isNativeConnectFailure(d.value));
+        code = known ? d.value : 'OTHER';
+      } else if (error !== undefined) code = 'OTHER';
     } catch { code = 'OTHER'; }
     const elapsedMs = a.started !== undefined && n !== undefined ? Math.round(n - a.started) : null;
     this.rows = [...this.rows.slice(-63), { attemptId: a.id, phase, outcome, elapsedMs, ...(code ? { code } : {}) }];

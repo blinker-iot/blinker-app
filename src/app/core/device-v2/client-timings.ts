@@ -1,4 +1,5 @@
 import { signal } from '@angular/core';
+import type { CommandFailureStage } from '../protocol/device-v2/command-outcome';
 
 export type TimingPage = 'control' | 'timer';
 export type TimingOperation = 'command' | 'open' | 'refresh' | 'initialize' | 'create' | 'replace' | 'remove' | 'start' | 'enable' | 'retry';
@@ -9,6 +10,8 @@ export type ClientTimingFailureCode = 'DEVICE_V2_TARGET_UNREACHABLE' | 'DEVICE_V
   | 'DEVICE_UI_COMMAND_PENDING' | 'DEVICE_UI_COMMAND_CAPACITY' | 'DEVICE_V2_WIRE_REJECTION' | 'OTHER';
 export interface ClientTimingDiagnostic {
   code: ClientTimingFailureCode;
+  commandStage?: CommandFailureStage;
+  publishAttempts?: number;
   wireError?: number;
   carrier?: 'cloud' | 'ble' | 'lan';
   viewReady?: boolean; cloudAccountReady?: boolean; connectionOpen?: boolean; synchronized?: boolean;
@@ -39,8 +42,20 @@ const failureCodes: ClientTimingFailureCode[] = ['DEVICE_V2_TARGET_UNREACHABLE',
 export function clientTimingFailureCode(value: unknown): ClientTimingFailureCode {
   return failureCodes.includes(value as ClientTimingFailureCode) ? value as ClientTimingFailureCode : 'OTHER';
 }
+const commandStageNames: Record<CommandFailureStage, string> = {
+  'publish-timeout': '等待发送完成超时', 'publish-rejected': '发送通道报错', 'publish-capacity': '发送队列已满',
+  'reply-timeout': '等待指令回执超时', 'reply-invalid': '回执校验失败', 'route-internal': '路由内部错误',
+  'session-ended': '会话结束', 'target-lost': '设备连接中断',
+};
 function diagnosticCopy(value: ClientTimingDiagnostic): ClientTimingDiagnostic {
   const result: ClientTimingDiagnostic = { code: clientTimingFailureCode(value.code) };
+  if (result.code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' && typeof value.commandStage === 'string'
+    && Object.prototype.hasOwnProperty.call(commandStageNames, value.commandStage)) {
+    result.commandStage = value.commandStage;
+    // One original send plus at most three retries of the same protocol frame.
+    const count = value.publishAttempts;
+    if (typeof count === 'number' && Number.isInteger(count) && count >= 1 && count <= 4) result.publishAttempts = count;
+  }
   if (result.code === 'DEVICE_V2_WIRE_REJECTION' && Number.isInteger(value.wireError)
     && value.wireError! >= 1 && value.wireError! <= 12) result.wireError = value.wireError;
   if (value.carrier === 'cloud' || value.carrier === 'ble' || value.carrier === 'lan') result.carrier = value.carrier;
@@ -125,7 +140,10 @@ export function clientTimingSummary(page: TimingPage): string {
   if (phases.commandMs !== null) parts.push(`命令调用 ${Math.round(phases.commandMs)} ms`);
   if (phases.submissionMs !== null) parts.push(`提交 ${Math.round(phases.submissionMs)} ms`);
   if (phases.refreshMs !== null) parts.push(`列表读取 ${Math.round(phases.refreshMs)} ms`);
-  if (record.diagnostic) parts.push(`原因 ${record.diagnostic.code}`);
+  if (record.diagnostic?.commandStage) {
+    parts.push(commandStageNames[record.diagnostic.commandStage]);
+    if (record.diagnostic.publishAttempts) parts.push(`调用发送通道 ${record.diagnostic.publishAttempts} 次`);
+  } else if (record.diagnostic) parts.push(`原因 ${record.diagnostic.code}`);
   parts.push('物理执行未观测');
   return parts.join('；');
 }

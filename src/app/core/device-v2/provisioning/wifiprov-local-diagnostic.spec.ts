@@ -7,7 +7,7 @@ const codes = ['BLE_SCAN_BUSY', 'BLE_SCAN_PERMISSION', 'BLE_SCAN_THROTTLED', 'BL
   'WIFIPROV_LOCAL_OWNER_MISMATCH', 'WIFIPROV_SESSION_FAILED', 'WIFIPROV_CONNECT_TIMEOUT',
   'WIFIPROV_CONNECT_FAILED', 'WIFIPROV_PERMISSION_REQUIRED', 'WIFIPROV_SERVICE_REQUIRED',
   'WIFIPROV_SCOPE_QUARANTINED', 'WIFIPROV_CONNECT_LOST',
-  'WIFIPROV_SCAN_FAILED', 'WIFIPROV_RPC_UNKNOWN', 'PROVISIONING_RESULT_UNKNOWN'] as const;
+  'WIFIPROV_SCAN_FAILED', 'WIFIPROV_RPC_TIMEOUT', 'WIFIPROV_RPC_UNKNOWN', 'PROVISIONING_RESULT_UNKNOWN'] as const;
 
 function deferred<T>() {
   let resolve!: (value: T) => void, reject!: (reason: unknown) => void;
@@ -15,6 +15,16 @@ function deferred<T>() {
 }
 
 describe('opt-in safe local WiFi provisioning diagnostics', () => {
+  it('distinguishes a scan RPC timeout without repeating the scan or recording private details', async () => {
+    const events: WiFiProvLocalDiagnostic[] = [];
+    const timeout = Object.assign(Error('private scan details'), { code: 'WIFIPROV_RPC_TIMEOUT' });
+    const scan = vi.fn(() => Promise.reject(timeout));
+    await expect(observeWiFiProvLocal('wifi-scan', scan, e => events.push(e), () => 0)).rejects.toBe(timeout);
+    expect(scan).toHaveBeenCalledOnce();
+    expect(events).toEqual([{ phase: 'wifi-scan', outcome: 'enter', elapsedMs: 0 },
+      { phase: 'wifi-scan', outcome: 'failure', elapsedMs: 0, code: 'WIFIPROV_RPC_TIMEOUT' }]);
+  });
+
   it.each(phases)('observes %s once, in order, preserving the result and exact rounded timing', async phase => {
     const events: WiFiProvLocalDiagnostic[] = [], order: string[] = [], result = { connected: true };
     const sink = vi.fn((event: WiFiProvLocalDiagnostic) => { events.push(event); order.push(event.outcome); });

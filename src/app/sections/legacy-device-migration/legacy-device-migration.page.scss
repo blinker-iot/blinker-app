@@ -2,6 +2,69 @@
 ion-content { --background: var(--blinker-bg); }
 ion-title { font-size: 18px; }
 ion-content.detail::part(scroll) { top: var(--transparent-page-content-top); }
+ion-content.original-page {
+  --background: #f5f5f5;
+  --padding-top: 0;
+  &::part(scroll) { top: 0; padding: 0; }
+}
+main.original-content {
+  --section-main-padding-top: 0px;
+  --section-main-padding-bottom: 0px;
+  --section-main-padding-inline: 0px;
+  padding: 0;
+  background: #f5f5f5;
+  display: block;
+  max-width: none;
+}
+ion-back-button[originalBack] {
+  display: block;
+  position: relative;
+  width: 44px;
+  height: 44px;
+  color: inherit;
+  --color: var(--legacy-header);
+  --icon-font-size: 0px;
+  --padding-start: 0;
+  --padding-end: 8px;
+  --background: transparent;
+  &::after {
+    content: '';
+    pointer-events: none;
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    left: 13px;
+    top: 14px;
+    border-left: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(45deg);
+  }
+}
+.original-state {
+  a.header-action { display: inline-block; vertical-align: top; }
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 12px;
+  min-height: 12px;
+  .header-action {
+    position: relative;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    font-size: 11px;
+    text-shadow: inherit;
+    text-decoration: none;
+    border-radius: 10px;
+    background-color: rgba(110,110,110,.24);
+    border: 1px solid currentColor;
+    min-height: 0;
+    padding: 2px 10px;
+    margin-top: 2px;
+    overflow: visible;
+    &::after { content: ''; position: absolute; inset: -20px -5px -8px; }
+  }
+}
+.detail-error { position: fixed; z-index: 22; top: calc(50px + var(--ion-safe-area-top, 0px)); left: 16px; right: 16px; }
 main:not(.wizard)::before { display: none !important; }
 main { max-width: 760px; margin: auto; padding: 20px 16px calc(36px + var(--ion-safe-area-bottom, 0px)); overflow-wrap: anywhere; }
 h1 { font-size: 22px; } h2 { margin-top: 0; font-size: 17px; }
@@ -11,11 +74,11 @@ button { min-height: 44px; padding: 12px 16px; border-radius: 10px; color: var(-
 button:disabled { opacity: .5; }
 .notice { padding: 12px; background: var(--blinker-bg); border-radius: 10px; overflow-wrap: anywhere; }
 .actions { display: flex; flex-wrap: wrap; gap: 12px; }
-.source { display: block; padding: 14px 0; border-bottom: 1px solid var(--blinker-divider); color: var(--blinker-text-primary); text-decoration: none; }
-.source span { display: block; font-size: 13px; margin-top: 6px; color: var(--blinker-text-secondary); }
 dd { margin: 4px 0 14px; overflow-wrap: anywhere; } dt { color: var(--ion-color-medium); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow: auto; }
-details { margin: 16px 0; } p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
+details { margin: 4px 0; overflow-wrap: anywhere; }
+summary { cursor: pointer; min-height: 44px; padding: 12px 0; color: var(--ion-color-primary); }
+p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
 
 .wizard {
   --content-offset-gap: 0px;
@@ -143,7 +206,8 @@ ion-modal {
   overflow-y: auto;
   overflow-wrap: anywhere;
   max-height: 78vh;
-  header { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
+  app-legacy-device-grid { margin: 6px -7px 12px; }
+  header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
   h2 { margin: 16px 0; }
 }
 @media (max-height: 740px) {

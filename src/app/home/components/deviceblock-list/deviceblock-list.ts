@@ -15,15 +15,18 @@ import {
 } from '@angular/core';
 
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
-import { NavigationEnd, NavigationStart, Router } from '@angular/router';
+import {
+  NavigationCancel, NavigationCancellationCode, NavigationEnd, NavigationError, NavigationSkipped, NavigationStart, Router,
+} from '@angular/router';
 import Sortable from 'sortablejs';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceRegistrationDirectoryService, type RegistrationAlternate } from 'src/app/core/services/device-registration-directory.service';
-import { oppoLabEnabled } from 'src/app/configs/oppo-lab';
+import { registrationDirectoryEnabled } from 'src/app/configs/android-lab';
 import { DeviceUiPort } from 'src/app/core/device-v2/device-ui.port';
 import { API } from 'src/app/configs/api.config';
 import { DeviceCardEditor } from '../../device-card-editor.service';
 import { Deviceblock } from '../deviceblock/deviceblock';
+import { LegacyCardIndex } from './legacy-card-index';
 import { getDeviceRoute } from './device-navigation';
 import { DeviceCardControl } from '../../device-card-control.service';
 import { HomeCardControlIntent } from '../../device-card-control.models';
@@ -39,6 +42,8 @@ import { HomeCardControlIntent } from '../../device-card-control.models';
 })
 
 export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
+  @Input() sourceCount = 0;
+  readonly legacyCards = inject(LegacyCardIndex, { optional: true });
   @Output() swipeEnabled = new EventEmitter<boolean>();
   @Output() refresherEnabled = new EventEmitter<boolean>();
   private currentRoom?: string;
@@ -47,14 +52,17 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     if (value !== this.currentRoom) {
       this.cancelPress();
       if (this.cardEditor.isEditingView(this.currentRoom)) this.cardEditor.cancel('区域已变化，请重新编辑卡片。');
+      this.currentRoom = value;
+      if (this.viewInitialized) this.reconcileRoom();
     }
-    this.currentRoom = value;
   }
   get roomName(): string | undefined { return this.currentRoom; }
   @ViewChild('sortbox') sortbox: ElementRef<HTMLElement>;
 
   private cardRead?: AbortController;
-  private readonly directory = oppoLabEnabled('labOppoRegistrationDirectory')
+  private stateRead?: { controller: AbortController; members: Set<string>; sessionEpoch: number };
+  private navigation?: { id: number; sessionEpoch: number; fromDevices: boolean; replacing?: boolean };
+  private readonly directory = registrationDirectoryEnabled()
     ? inject(DeviceRegistrationDirectoryService) : undefined;
   private appActive = true;
   private viewInitialized = false;
@@ -176,6 +184,7 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(() => {
         this.cd.markForCheck();
+        if (this.viewInitialized && this.roomName !== undefined) this.reconcileRoom();
       });
 
     this.dataService.deviceDataLoader
@@ -197,11 +206,38 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
       .pipe(takeUntilDestroyed(destroyRef))
       .subscribe(event => {
         if (event instanceof NavigationStart) {
-          this.cardRead?.abort();
+          this.navigation = {
+            id: event.id, sessionEpoch: this.dataService.sessionEpoch,
+            fromDevices: this.router.url.split(/[?#]/, 1)[0] === '/home/device',
+          };
+          this.stopCardReads();
           this.directory?.clear();
           this.cancelPress();
+        } else if (event instanceof NavigationEnd) {
+          if (this.navigation && this.navigation.id !== event.id) return;
+          this.navigation = undefined;
+          this.refreshCardStates();
+        } else if (event instanceof NavigationSkipped) {
+          // Re-selecting the current tab during an exit can supersede it without
+          // emitting another Start/End. A normal reselect has no reads to restore.
+          const pending = this.navigation;
+          if (!pending?.replacing || event.id <= pending.id) return;
+          this.navigation = undefined;
+          if (pending.sessionEpoch === this.dataService.sessionEpoch) this.refreshCardStates();
+        } else if (event instanceof NavigationCancel || event instanceof NavigationError) {
+          const pending = this.navigation;
+          if (!pending || pending.id !== event.id) return;
+          this.navigation = undefined;
+          // A rejected leave guard (e.g. "继续编辑") keeps the same view alive.
+          // Read both members afresh, never restore the pre-navigation proof.
+          if (!pending.fromDevices || pending.sessionEpoch !== this.dataService.sessionEpoch) return;
+          if (event instanceof NavigationCancel && (event.code === NavigationCancellationCode.Redirect
+            || event.code === NavigationCancellationCode.SupersededByNewNavigation)) {
+            this.navigation = { ...pending, replacing: true };
+            return;
+          }
+          this.refreshCardStates();
         }
-        if (event instanceof NavigationEnd) this.refreshCardStates();
       });
   }
 
@@ -214,8 +250,10 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   }
 
   ngOnDestroy() {
+    this.viewInitialized = false;
+    this.navigation = undefined;
     this.cancelPress();
-    this.cardRead?.abort();
+    this.stopCardReads();
     this.directory?.clear();
     this.sortableGeneration++;
     this.sortable?.destroy();
@@ -365,10 +403,32 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
     this.refresherEnabled.emit(enabled);
   }
 
-  private refreshCardStates(): void {
+  private stopCardReads(): void {
     this.cardRead?.abort();
+    this.stateRead?.controller.abort();
+    this.stateRead = undefined;
+  }
 
-    if (!this.viewInitialized || !this.appActive
+  private reconcileRoom(): void {
+    const ids = this.unprojectedList;
+    this.directory?.reconcileVisible(ids);
+    const previous = this.stateRead;
+    if (!previous || previous.sessionEpoch !== this.dataService.sessionEpoch
+      || previous.members.size === ids.length && ids.every(id => previous.members.has(id))) return;
+    previous.controller.abort();
+    this.watchCardStates(ids);
+  }
+
+  private watchCardStates(ids: string[]): void {
+    const controller = new AbortController();
+    this.stateRead = { controller, members: new Set(ids), sessionEpoch: this.dataService.sessionEpoch };
+    void this.deviceUi.refreshCardStates(ids, controller.signal);
+  }
+
+  private refreshCardStates(): void {
+    this.stopCardReads();
+
+    if (!this.viewInitialized || !this.appActive || this.navigation
       || this.router.url.split(/[?#]/, 1)[0] !== '/home/device') return;
 
     const controller = new AbortController();
@@ -377,12 +437,8 @@ export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
 
     // Read both real cards independently. A room can fold only its own visible members.
     const ids = this.unprojectedList;
-    const states = this.deviceUi.refreshCardStates(ids, controller.signal);
-    const directory = this.directory?.refresh(controller.signal, ids);
-    void (directory ? Promise.allSettled([states, directory]) : states)
-      .finally(() => {
-        if (this.cardRead === controller) this.cardRead = undefined;
-      });
+    this.watchCardStates(ids);
+    void this.directory?.refresh(controller.signal, ids);
   }
 
   // The parent tab owns cancellable BLE discovery for the whole inventory.
