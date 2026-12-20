@@ -101,6 +101,9 @@ try {
   const labels = pageMain.locator('details.state-names');
   assert.equal(await labels.count(), 1);
   assert.equal(await labels.getAttribute('open'), null);
+  const originalNames = await Promise.all([alias.nth(1).inputValue(), alias.nth(2).inputValue()]);
+  await alias.nth(1).fill('传感器');
+  await alias.nth(2).fill('传感器');
   await alias.last().fill('水泵');
   await labels.locator('summary').click();
   const stateText = labels.locator('input');
@@ -126,10 +129,69 @@ try {
   const storedPump = await page.evaluate(() => window.componentPage.device.displayMetadata.capabilities.find(x=>x.key==='pump'));
   assert.deepEqual(storedPump,{ key:'pump', kind:0, type:0, displayName:'水泵', trueLabel:'浇水中', falseLabel:'待机' });
   await pageMain.locator('.cancel-names').click();
+
+  // Validate painted line boxes, not just textContent: Ionic labels can
+  // ellipsize even when the accessibility tree contains the entire name.
+  async function checkFieldText(control, description) {
+    await control.evaluate(el => el.scrollIntoView({ block:'center' }));
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    const metrics = await control.evaluate(el => {
+      const label = el.shadowRoot?.querySelector('[part~="label"]') ?? el;
+      const region = label.getBoundingClientRect();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const lines = [...range.getClientRects()].filter(r => r.width > 0 && r.height > 0);
+      return { lines:lines.length, fits:lines.every(r => r.left >= Math.max(0, region.left)-1
+        && r.right <= Math.min(innerWidth, region.right)+1 && r.top >= region.top-1 && r.bottom <= region.bottom+1),
+        clipped:label.scrollWidth > label.clientWidth+1 || label.scrollHeight > label.clientHeight+1 };
+    });
+    console.log(description, metrics);
+    assert.ok(metrics.lines && metrics.fits && !metrics.clipped, description+' is clipped');
+  }
+  const fieldKeys = await page.evaluate(() => window.componentPage.snapshot.endpoints.slice(1,3).map(field => field.key));
+  assert.equal(fieldKeys[1].length, 64);
+  const qualified = fieldKeys.map(key => '传感器（'+key+'）');
+  const toggles = pageMain.locator('ion-toggle');
+  assert.deepEqual((await toggles.allTextContents()).map(t=>t.trim()), ['客厅温度', '传感器', '传感器', '水泵']);
+  const keyLines = pageMain.locator('.field-key');
+  assert.deepEqual(await keyLines.allTextContents(), fieldKeys);
+  for (const caption of qualified) {
+    assert.equal(await pageMain.getByRole('switch', { name:caption, exact:true }).count(), 1);
+    assert.equal(await pageMain.getByRole('button', { name:'修改'+caption+'的面板标题与组件样式', exact:true }).count(), 1);
+  }
+  for (const scale of [1, 1.5, 2]) {
+    await resize(320,568,scale);
+    await checkFieldText(toggles.nth(2), 'same-name switch '+scale);
+    await checkFieldText(keyLines.last(), 'same-name key '+scale);
+    const row = await pageMain.locator('.component-item').nth(2).boundingBox();
+    assert.ok(row.height < 568 / 2, 'the 64-byte binding should not consume half the screen');
+    if (scale === 1.5) await shot('same-name-switch');
+  }
+  await resize(320,568,1.5);
+  await pageMain.locator('.style').first().click();
+  const extra = caption => page.locator('app-widget-inspector .current-group').getByRole('button', { name:caption, exact:true });
+  for (const caption of qualified) await extra(caption).waitFor();
+  await checkFieldText(extra(qualified[1]), 'same-name extra reading');
+  await shot('same-name-extras');
+  await extra(qualified[1]).click();
+  assert.equal(await extra(qualified[0]).getAttribute('aria-pressed'), 'false');
+  assert.equal(await extra(qualified[1]).getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(await page.evaluate(() => window.componentPage.editing.widget.extraKeys), [fieldKeys[1]]);
+  await page.locator('ion-modal ion-buttons[slot="start"] ion-button').click();
+  await page.locator('.editor').waitFor({ state:'hidden' });
   await pageMain.locator('.edit-names').click();
+  await alias.first().waitFor();
+  assert.deepEqual(await Promise.all([alias.nth(1).inputValue(), alias.nth(2).inputValue()]), ['传感器', '传感器']);
   await labels.locator('summary').click();
   assert.equal(await stateText.first().inputValue(),'浇水中');
   assert.equal(await stateText.last().inputValue(),'待机');
+  await alias.nth(1).fill(originalNames[0]);
+  await alias.nth(2).fill(originalNames[1]);
+  await pageMain.locator('.save-names').click();
+  await page.waitForFunction(text => document.querySelectorAll('ion-toggle')[1].textContent.trim() === text, originalNames[0]);
+  assert.deepEqual((await toggles.allTextContents()).map(t=>t.trim()), ['客厅温度', ...originalNames, '水泵']);
+  assert.equal(await keyLines.count(), 0);
+  assert.equal(await pageMain.getByRole('switch', {name:originalNames[0], exact:true}).count(), 1);
   await pageMain.locator('.cancel-names').click();
   // Empty saved layouts and missing cards both have rows. The former must
   // open an automatic card, the latter must explain the action in view.
@@ -142,6 +204,7 @@ try {
   });
   await pageMain.locator('.style').first().click();
   await page.locator('app-widget-inspector input[data-title]').waitFor();
+  for (const caption of originalNames) await extra(caption).waitFor();
   const automatic = await page.evaluate(() => {
     const { widget, layout, revision } = window.componentPage.editing;
     return { key: widget.endpointKey, revision, cards:layout.widgets.length,

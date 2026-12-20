@@ -58,6 +58,39 @@ describe('UI4 existing component settings persistence boundary', () => {
     expect(saveCandidate).not.toHaveBeenCalled();
   });
 
+  it('distinguishes power and switch only in the settings list, keeping unique titles unchanged', () => {
+    const { page, layout } = setup();
+    page.snapshot = { manifestAccepted: true, manifestFingerprint: layout.manifestFingerprint,
+      endpoints: ['power', 'switch', 'temperature'].map((key, i) => ({ id: i + 1, key, role: 'property',
+        valueType: i < 2 ? 'boolean' : 'number', manifestKind: 0, manifestType: i < 2 ? 0 : 2,
+        readable: true, writable: i < 2 })) } as unknown as DeviceUiSnapshot;
+    expect(page.rows.map(row => row.title)).toEqual(['电源开关（power）', '电源开关（switch）', '温度']);
+    expect(page.extraCandidates.map(row => row.label)).toEqual(['电源开关', '电源开关', '温度']);
+  });
+
+  it('resolves duplicate saved names again after a panel title changes without editing the preview or aliases', () => {
+    const { page, layout, saveCandidate } = setup();
+    const metadata = { logicalDeviceId: 'test-device', revision: 4, name: '设备',
+      capabilities: ['voltage', 'temperature'].map(key => ({ key, kind: 0, type: 2, displayName: '传感器' })) };
+    page.snapshot = { manifestAccepted: true, manifestFingerprint: layout.manifestFingerprint,
+      endpoints: metadata.capabilities.map(({ key }, i) => ({ id: i + 1, key, role: 'property',
+        valueType: 'number', manifestKind: 0, manifestType: 2, readable: true, writable: false })) } as unknown as DeviceUiSnapshot;
+    Object.assign(page.device!, { displayMetadata: metadata });
+    page.aliases = structuredClone(metadata);
+    for (const widget of layout.widgets) delete widget.title;
+    delete page.editing!.widget.title;
+    const before = structuredClone(layout);
+    const rows = page.rows;
+    expect(rows.map(row => row.title)).toEqual(['传感器（voltage）', '传感器（temperature）']);
+    expect(rows[0].alias).toBe(page.aliases.capabilities[0]);
+    expect(page.previewCards[0].widget.title).toBe('传感器');
+    expect(layout).toEqual(before);
+    expect(page.aliases).toEqual(metadata);
+    layout.widgets[0].title = '配电箱电压';
+    expect(page.rows.map(row => row.title)).toEqual(['配电箱电压', '传感器']);
+    expect(saveCandidate).not.toHaveBeenCalled();
+  });
+
   it('preserves the name draft and rejects writes after owner access is lost', async () => {
     const { page } = setup();
     const save = vi.fn();

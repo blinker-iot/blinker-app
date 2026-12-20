@@ -114,6 +114,16 @@ main {
   padding-inline-end: 8px;
 }
 
+// Let a long key use the full row instead of competing with the switch and button.
+.field-key {
+  display: block;
+  padding: 0 10px 8px;
+  overflow-wrap: anywhere;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--blinker-text-secondary);
+}
+
 .style {
   @include settings.button;
   flex: 0 0 auto;

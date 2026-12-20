@@ -11,7 +11,8 @@ import { PageLayoutPanelComponent, type PanelCard, type PanelAction } from '../s
 import { LegacyPanelSizingDirective } from '../src/app/core/directives/legacy-panel-sizing.directive';
 
 const id = 'fixture-device', fingerprint = 'ab'.repeat(32);
-const keys = ['temperature', 'voltage', 'temperature_abcdefghijklmnopqrstuvwxyz_01234567890123456789'];
+// An unbroken 64-byte key must remain visible when two fields share a name.
+const keys = ['temperature', 'voltage', 'temperature_' + 'x'.repeat(52)];
 const endpoints = [
   ...keys.map((key, i) => ({ id: i + 1, key, role: 'property', valueType: 'number',
     manifestKind: 0, manifestType: 2, readable: true, writable: false, notifies: true, value: 21 + i })),

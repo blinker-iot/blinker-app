@@ -8,6 +8,27 @@ describe('Widget inspector size contract', () => {
     return component;
   }
 
+  it('distinguishes only eligible extra readings with repeated names and emits the original key', () => {
+    const component = inspector();
+    component.widget = { ...component.widget, type: 'value', variant: 'number' };
+    const key = 'b'.repeat(64);
+    component.extraCandidates = [
+      { key: 'level', role: 'property', valueType: 'number', label: '亮度' },
+      { key: 'other', role: 'property', valueType: 'number', label: '亮度' },
+      { key: 'capacity', role: 'property', valueType: 'integer', label: '容量' },
+      { key, role: 'property', valueType: 'text', label: '容量' },
+    ];
+    const input = structuredClone(component.extraCandidates);
+    const emitted: PageLayoutWidget[] = [];
+    component.widgetChange.subscribe(widget => emitted.push(widget));
+    expect(component.candidates.map(item => item.label)).toEqual(['亮度', '容量（capacity）', '容量（' + key + '）']);
+    component.toggleExtra(key);
+    expect(emitted.map(widget => widget.extraKeys)).toEqual([[key]]);
+    component.widget = { ...component.widget, variant: 'memory' };
+    expect(component.candidates.map(item => item.label)).toEqual(['亮度', '容量']);
+    expect(component.extraCandidates).toEqual(input);
+  });
+
   it('shows distinct grid columns, including both full-row compact alternatives', () => {
     const component = inspector();
     expect(component.widths).toEqual([2, 4, 8]);

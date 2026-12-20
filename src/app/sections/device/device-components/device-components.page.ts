@@ -38,6 +38,7 @@ import { DeviceV2PageLayoutRecord, DeviceV2PageLayoutService } from '../../../co
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageLayoutPanelComponent, PanelCard } from '../../../device/v2/panel/page-layout-panel';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
+import { distinguishFieldLabels } from '../widget-inspector/widget-labels';
 
 interface AliasSession {
   device: BlinkerDevice;
@@ -260,12 +261,12 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       type: field.manifestType, valueType: field.valueType }, title === field.key ? undefined : title);
   }
 
-  get rows(): { key: string; title: string; visible: boolean; alias?: CapabilityDisplayMetadata }[] {
+  get rows(): { key: string; title: string; baseLabel?: string; visible: boolean; alias?: CapabilityDisplayMetadata }[] {
     const snapshot = this.snapshot;
     if (!snapshot?.manifestAccepted || !snapshot.manifestFingerprint || snapshot.accessInvalidated) return [];
     const fields = new Map(snapshot.endpoints.map(item => [item.key, item]));
     const aliases = new Map(this.aliases?.capabilities.map(item => [item.key, item]));
-    return generateDefaultPageLayout(snapshot).widgets.map(widget => {
+    const rows = generateDefaultPageLayout(snapshot).widgets.map(widget => {
       const key = widget.endpointKey;
       const field = fields.get(key)!;
       const alias = aliases.get(key);
@@ -276,6 +277,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         alias: alias && alias.kind === field.manifestKind && alias.type === field.manifestType ? alias : undefined,
       };
     });
+    return distinguishFieldLabels(rows, 'title');
   }
 
   // Keep metadata fields without a matching widget editable in their own

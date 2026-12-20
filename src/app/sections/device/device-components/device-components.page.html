@@ -43,11 +43,15 @@
           <div class="component-item">
             <div class="row">
               <ion-toggle justify="space-between" [checked]="row.visible" [disabled]="saving || !configReady || !writable"
-                (ionChange)="setVisible(row.key, $event)">{{ row.title }}</ion-toggle>
+                [attr.aria-label]="row.baseLabel ? row.title : null"
+                (ionChange)="setVisible(row.key, $event)">{{ row.baseLabel ?? row.title }}</ion-toggle>
               <button type="button" class="style" [disabled]="saving || !configReady || !writable || !row.visible"
                 [attr.aria-label]="'修改' + row.title + '的面板标题与组件样式'"
                 (click)="openStyle(row.key)">改样式</button>
             </div>
+            @if (row.baseLabel) {
+              <bdi class="field-key" aria-hidden="true">{{ row.key }}</bdi>
+            }
             @if (styleHint?.key === row.key) {
             <p #styleMessage class="hint style-message" role="status">{{ styleHint?.message }}</p>
           }
