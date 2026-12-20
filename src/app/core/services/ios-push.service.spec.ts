@@ -12,7 +12,9 @@ import { NtfyService as IosPush } from './ios-push.service';
 import type { NtfyService as AndroidPush } from './ntfy.service';
 import { ViewService } from './view.service';
 
+const getInfo = vi.hoisted(() => vi.fn());
 vi.mock('@capacitor/app', () => ({ App: {
+  getInfo,
   addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
   getLaunchUrl: vi.fn(async () => undefined),
 } }));
@@ -84,6 +86,7 @@ describe('iOS-only message delivery', () => {
   let h: ReturnType<typeof fixture>;
   beforeEach(() => {
     vi.resetAllMocks();
+    getInfo.mockResolvedValue({ id: 'tech.diandeng.iot' });
     Object.assign(environment, { deployment: iosQA.deployment, iosPushQA: iosQA.iosPushQA });
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('ios');
     setServiceRegion('China');
@@ -247,6 +250,7 @@ describe('iOS-only message delivery', () => {
   it('does not activate the iOS adapter for other notification-enabled builds', async () => {
     Reflect.deleteProperty(environment, 'iosPushQA');
     await h.service.init();
+    expect(getInfo).not.toHaveBeenCalled();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(storage.get).not.toHaveBeenCalled();
   });
@@ -347,6 +351,7 @@ describe('iOS-only message delivery', () => {
     vi.mocked(Capacitor.getPlatform).mockReturnValue(platform);
     await h.service.init();
     expect(h.service.confirmationPending()).toBe(false);
+    expect(getInfo).not.toHaveBeenCalled();
     expect(storage.get).not.toHaveBeenCalled();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
@@ -357,6 +362,7 @@ describe('iOS-only message delivery', () => {
     native.checkPermissions.mockResolvedValueOnce({ receive: 'prompt' });
     await h.service.init();
     const review = await h.review();
+    expect(getInfo).not.toHaveBeenCalled();
     expect(native.requestPermissions).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
     const signal = new AbortController().signal;
@@ -366,7 +372,8 @@ describe('iOS-only message delivery', () => {
     expect(h.post).toHaveBeenCalledOnce();
     const [url, body, options] = h.post.mock.calls[0];
     expect(url).toBe(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
-    expect(body).toEqual({ installationId: expect.any(String), platform: 'ios', deviceToken: first });
+    expect(body).toStrictEqual({ installationId: expect.any(String), platform: 'ios', deviceToken: first,
+      bundleId: 'tech.diandeng.iot' });
     expect(options.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
     const key = options.headers['Idempotency-Key'];
     expect(key).not.toBe(body.installationId);
@@ -379,7 +386,86 @@ describe('iOS-only message delivery', () => {
     expect(persisted).not.toContain(first);
     expect(persisted).not.toContain(second);
     expect(persisted).not.toContain('synthetic');
+    expect(persisted).not.toContain('bundleid');
+    expect(persisted).not.toContain('tech.diandeng.iot');
     expect(h.service.confirmationPending()).toBe(false);
+  });
+
+  it('omits bundleId entirely for a restored legacy package and its rotated token', async () => {
+    getInfo.mockResolvedValue({ id: 'iot.diandeng.tech' });
+    storage.get.mockResolvedValue({ ...saved });
+    await h.service.init();
+    emit('registration', { value: second });
+    await h.service['tail'];
+    expect(h.post.mock.calls.map(([, body]) => body)).toStrictEqual([first, second].map(deviceToken => ({
+      installationId: installed, platform: 'ios', deviceToken,
+    })));
+  });
+
+  it.each(['tech.diandeng.iot.beta', 'tech.diandeng.iot ', 'IOT.DIANDENG.TECH', '', undefined])(
+    'rejects an unrecognized native identifier %s before permissions or enrollment', async id => {
+      getInfo.mockResolvedValue({ id });
+      await h.service.init();
+      expect(await h.confirm()).toContain('安装包');
+      expect(native.checkPermissions).not.toHaveBeenCalled();
+      expect(native.register).not.toHaveBeenCalled();
+      expect(storage.set).not.toHaveBeenCalled();
+      expect(h.post).not.toHaveBeenCalled();
+    });
+
+  it('does not default to the legacy contract if getInfo fails during confirmation or unsolicited rotation', async () => {
+    getInfo.mockRejectedValueOnce(new Error('private native error'));
+    await h.service.init();
+    const hint = await h.confirm();
+    expect(hint).toContain('读取应用标识');
+    expect(hint).not.toContain('private native error');
+    expect(h.post).not.toHaveBeenCalled();
+    expect(await h.confirm()).toContain('已启用');
+    getInfo.mockImplementationOnce(() => { throw new Error('bridge unavailable'); });
+    emit('registration', { value: second });
+    await h.service['tail'];
+    expect(h.post).toHaveBeenCalledOnce();
+    expect((await h.review()).label).toContain('读取应用标识');
+  });
+
+  it('times out an unresolved getInfo, discards its late result and rechecks on explicit retry', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    getInfo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ id: 'iot.diandeng.tech' }); }));
+    await h.service.init();
+    const review = await h.review();
+    const done = vi.fn();
+    const attempt = review.confirm(new AbortController().signal).then(done);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(getInfo).toHaveBeenCalledOnce();
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await attempt;
+    expect(done).toHaveBeenCalledWith(expect.stringContaining('读取应用标识'));
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(native.register).not.toHaveBeenCalled();
+    expect(h.post).not.toHaveBeenCalled();
+    expect(await h.confirm()).toContain('已启用');
+    expect(h.post.mock.calls[0][1].bundleId).toBe('tech.diandeng.iot');
+  });
+
+  it('releases a stalled bundle lookup on logout and still revokes the existing installation', async () => {
+    storage.get.mockResolvedValue({ ...saved });
+    let finish!: () => void;
+    getInfo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ id: 'tech.diandeng.iot' }); }));
+    const opening = h.service.init();
+    await vi.waitFor(() => expect(getInfo).toHaveBeenCalledOnce());
+    expect(await h.service.revokeForLogout()).toBe(true);
+    expect(h.del.mock.calls[0][0]).toBe(API.NOTIFICATION_INSTALLATIONS.DETAIL(server));
+    expect(native.unregister).toHaveBeenCalledOnce();
+    expect(storage.remove).toHaveBeenCalledOnce();
+    finish();
+    await opening;
+    emit('registration', { value: first });
+    await h.service['tail'];
+    expect(native.register).not.toHaveBeenCalled();
+    expect(h.post).not.toHaveBeenCalled();
   });
 
   it('does not enroll after denial or replay the denied prompt on resume', async () => {
@@ -419,7 +505,8 @@ describe('iOS-only message delivery', () => {
     reply.next(receipt(id));
     await firstWrite;
     await vi.waitFor(() => expect(h.post).toHaveBeenCalledTimes(2));
-    expect(h.post.mock.calls[1][1]).toEqual({ platform: 'ios', deviceToken: second, installationId: id });
+    expect(h.post.mock.calls[1][1]).toStrictEqual({ platform: 'ios', deviceToken: second, installationId: id,
+      bundleId: 'tech.diandeng.iot' });
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
   });
 
@@ -522,6 +609,22 @@ describe('iOS-only message delivery', () => {
     expect(h.post).toHaveBeenCalledTimes(2);
     expect(h.post.mock.calls[0][1]).toEqual(h.post.mock.calls[1][1]);
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
+  });
+
+  it('explains a mismatched gateway topic without retrying as a legacy package or retiring the installation', async () => {
+    storage.get.mockResolvedValue({ ...saved });
+    h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({
+      status: 503, error: { errorCode: 'NOTIFICATION_APNS_APP_MISMATCH' },
+    })));
+    await h.service.init();
+    await h.resume();
+    expect(h.post).toHaveBeenCalledOnce();
+    expect((await h.review()).label).toContain('应用版本不匹配');
+    expect(storage.set).not.toHaveBeenCalled();
+    expect(await h.confirm()).toContain('已启用');
+    expect(h.post.mock.calls[1][1]).toStrictEqual(h.post.mock.calls[0][1]);
+    expect(h.post.mock.calls[1][1].bundleId).toBe('tech.diandeng.iot');
+    expect(h.post.mock.calls[1][2].headers['Idempotency-Key']).toBe(other);
   });
 
   it('renews a long-lived installation on the first foreground after 24h, with no prompt or repeated POST', async () => {

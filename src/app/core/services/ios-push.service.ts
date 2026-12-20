@@ -1,10 +1,11 @@
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable, OnDestroy, signal } from '@angular/core';
 import { KeychainAccess, SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { App } from '@capacitor/app';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import CryptoJS from 'crypto-js';
-import { EMPTY, filter, firstValueFrom, from, type Observable, skip, Subject, Subscription, timeout } from 'rxjs';
+import { EMPTY, filter, firstValueFrom, from, fromEvent, type Observable, skip, Subject, Subscription, takeUntil, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -37,10 +38,14 @@ interface RecordEnvelope {
   data: { installation: { platform: string; state: string; id: string; installationId: string } };
 }
 const STORAGE_KEY = 'ios-apns-installation-v1';
+const IOS_BUNDLE = 'tech.diandeng.iot';
+const LEGACY_BUNDLE = 'iot.diandeng.tech';
+type PushBundle = typeof IOS_BUNDLE | typeof LEGACY_BUNDLE;
 const ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const DEVICE_TOKEN = /^(?:[0-9a-f]{2}){16,256}$/i;
 const RETRY = '暂时无法连接通知服务，请稍后再试。站内消息仍可查看。';
 const DISABLED = '此服务器暂未开放 iOS 通知，仍可查看站内消息。';
+const BUNDLE_MISMATCH = '通知服务与当前应用版本不匹配，请联系管理员。站内消息仍可查看。';
 const CHANGED = '账号或页面已变化，请重新确认。';
 const DENIED = '请在系统设置中允许点灯发送通知，再回来确认。';
 const REPLACED = '当前通知安装已失效，如需继续接收，请重新确认启用。';
@@ -78,6 +83,7 @@ export class NtfyService implements OnDestroy {
   readonly notificationPermissionRequired = this.denied.asReadonly();
   private readonly incoming = new Subject<string>();
   private readonly actions = new Subject<string>();
+  private readonly sessionEnded = new Subject<void>();
   readonly messageIds$ = this.incoming.asObservable();
   // APNs has no app-owned stream. Foreground and push events already refresh the inbox.
   readonly inboxRecovered$: Observable<() => boolean> = EMPTY;
@@ -193,6 +199,7 @@ export class NtfyService implements OnDestroy {
   }
 
   private forget(): void {
+    this.sessionEnded.next();
     this.waiting?.();
     this.session = undefined;
     this.installation = undefined;
@@ -306,11 +313,28 @@ export class NtfyService implements OnDestroy {
     return hint;
   }
 
+  // The same web bundle can run in either native app. Never infer the APNs
+  // topic from the web build, and don't hold up logout if the bridge stalls.
+  private async pushBundle(signal?: AbortSignal): Promise<{ id: PushBundle } | { error: string }> {
+    try {
+      const { id } = await firstValueFrom(from(App.getInfo()).pipe(
+        timeout(IO_MS), takeUntil(this.sessionEnded), takeUntil(signal ? fromEvent(signal, 'abort') : EMPTY),
+      ));
+      if (id === IOS_BUNDLE || id === LEGACY_BUNDLE) return { id };
+      return { error: '此安装包不支持 iOS 通知，请核对点灯版本。站内消息仍可查看。' };
+    } catch {
+      return { error: '暂时无法读取应用标识，请稍后重试。站内消息仍可查看。' };
+    }
+  }
+
   private async enable(session: Session, confirmation?: AbortSignal): Promise<string> {
     const valid = () => this.current(session) && !confirmation?.aborted && this.visibility.active.value;
     if (!valid() || !this.data.userDataLoader.value || (confirmation && !this.pending())) return CHANGED;
     this.busy = true;
     try {
+      const bundle = await this.pushBundle(confirmation);
+      if (!valid()) return CHANGED;
+      if ('error' in bundle) return this.fail(bundle.error);
       let permission = await bounded(PushNotifications.checkPermissions());
       if (!valid()) return CHANGED;
       if (permission.receive === 'prompt' && confirmation) {
@@ -340,7 +364,7 @@ export class NtfyService implements OnDestroy {
       const token = await this.requestToken();
       if (!valid() || record !== this.installation) return CHANGED;
       if (!token) return this.fail(RETRY);
-      return await this.bind(session, record, token, confirmation);
+      return await this.bind(session, record, token, bundle.id, confirmation);
     } catch {
       return this.current(session) ? this.fail(RETRY) : CHANGED;
     } finally {
@@ -377,9 +401,12 @@ export class NtfyService implements OnDestroy {
       if (!this.current(session) || this.installation !== record || record.retired || record.tokenInUse
         || !record.serverId || !this.visibility.active.value) return;
       try {
+        const bundle = await this.pushBundle();
+        if (!this.current(session) || this.installation !== record || !this.visibility.active.value) return;
+        if ('error' in bundle) { this.fail(bundle.error); return; }
         const permission = await bounded(PushNotifications.checkPermissions());
         if (!this.current(session)) return;
-        if (permission.receive === 'granted') await this.bind(session, record, token);
+        if (permission.receive === 'granted') await this.bind(session, record, token, bundle.id);
         else { this.denied.set(permission.receive === 'denied'); this.fail(DENIED); }
       } catch { if (this.current(session)) this.fail(RETRY); }
     });
@@ -396,7 +423,7 @@ export class NtfyService implements OnDestroy {
     return row.id;
   }
 
-  private async bind(session: Session, record: Installation, token: string, signal?: AbortSignal): Promise<string> {
+  private async bind(session: Session, record: Installation, token: string, bundleId: PushBundle, signal?: AbortSignal): Promise<string> {
     const valid = () => this.current(session) && this.installation === record && !record.retired;
     // Capacitor origins may not expose SubtleCrypto. The fingerprint lives
     // only for this JS session and is never used as an access credential.
@@ -412,7 +439,8 @@ export class NtfyService implements OnDestroy {
       try {
         const response = await firstValueFrom(this.http.post<RecordEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.COLLECTION,
-          { installationId: record.installationId, platform: 'ios', deviceToken: token },
+          { installationId: record.installationId, platform: 'ios', deviceToken: token,
+            ...(bundleId === IOS_BUNDLE ? { bundleId } : {}) },
           { observe: 'response', headers: { 'Idempotency-Key': record.key },
             context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
         ).pipe(timeout(IO_MS)));
@@ -429,9 +457,9 @@ export class NtfyService implements OnDestroy {
         if (!valid()) return CHANGED;
         const status = error instanceof GatewayHttpError ? error.httpStatus
           : error instanceof HttpErrorResponse ? error.status : 0;
+        const code = error instanceof GatewayHttpError ? error.code
+          : error instanceof HttpErrorResponse ? error.error?.errorCode ?? error.error?.code : undefined;
         if (status === 409) {
-          const code = error instanceof GatewayHttpError ? error.code
-            : error instanceof HttpErrorResponse ? error.error?.errorCode ?? error.error?.code : undefined;
           // A different live owner must revoke its own installation. Never
           // adopt an ID from an error or reissue our key to compete with it.
           const inUse = code === 'NOTIFICATION_APNS_TOKEN_IN_USE';
@@ -446,6 +474,7 @@ export class NtfyService implements OnDestroy {
           return this.current(session) ? (inUse ? IN_USE : REPLACED) : CHANGED;
         }
         this.failedPost = { digest, at: Date.now() };
+        if (status === 503 && code === 'NOTIFICATION_APNS_APP_MISMATCH') return this.fail(BUNDLE_MISMATCH);
         return this.fail(status === 503 ? DISABLED : RETRY);
       }
     }

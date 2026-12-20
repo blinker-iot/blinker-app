@@ -1,14 +1,29 @@
 # iOS 公司测试服消息通知
 
-仅供 iOS 开发签名测试。当前只支持 Apple sandbox 和 `iot.diandeng.tech`。应用标识、签名和服务端主题必须一致。使用专用测试机，安装包与同标识的现有 App 不能并存。
+仅供 iOS 开发签名、Apple sandbox 测试。使用与普通版相同的 Bundle ID `tech.diandeng.iot`，不加 `.beta`。请使用专用测试机，同标识的普通版和测试版不能并存。
+
+## 先核对服务端主题
+
+联调前确认网关和投递进程均已支持新版安装请求，采用 `APNS_ENVIRONMENT=sandbox`，且安装与投递均已开启。每套服务只配置一个 `APNS_TOPIC`，投递请求头 `apns-topic` 必须一致。Rust 网关 `4818c6d3` 的 `src/bin/gateway/messages/apns.rs` 只接受、发送旧主题。该版本仅改环境变量会导致 APNs 初始化失败。
+
+客户端在首次启用、恢复和令牌更新时通过 `App.getInfo()` 核对原生应用标识，再注册通知。即使两款原生包使用相同的网页资源，`POST /api/v2/notification-installations` 仍按实际安装包区分。
+
+| 原生应用标识 | 注册请求 | 网关所需主题 |
+|---|---|---|
+| `tech.diandeng.iot` | 附加 `"bundleId": "tech.diandeng.iot"` | `tech.diandeng.iot` |
+| `iot.diandeng.tech` | 旧版兼容，省略 `bundleId` | `iot.diandeng.tech` |
+
+其他应用标识、读取异常或 10 秒内未读到标识时，客户端停止本次注册并提示原因。收到 HTTP 503 `NOTIFICATION_APNS_APP_MISMATCH` 时，请核对安装包和网关主题。客户端保留原安装编号与幂等键，待配置一致后再确认启用。站内消息仍可查看。
+
+更换 Bundle ID 后使用新包重新登录、启用通知并注册安装。网关按团队、环境和主题区分安装记录，旧包的成功回执不能用于新包验收。
 
 ## 构建和签名
 
 1. 在独立的 macOS 测试工作区准备 App 及仓库原有的相邻插件依赖。使用默认原生配置，保持 `BLINKER_APP_PROFILE`、本地明文开关和 OTA 发布变量未设置。确认 WebView 的原生日志关闭。
-2. 在 App 根目录执行 `node node_modules/@angular/cli/bin/ng.js build app --configuration production,cloud-ios-qa`。此专用构建将页面资源写到该工作区的 `www`，仅替换环境和通知服务模块。普通包、Android 内测和本地配置继续使用原来的通知路径。
+2. 在 App 根目录执行 `pnpm run prebuild` 准备设备模板和自定义面板，再执行 `node node_modules/@angular/cli/bin/ng.js build app --configuration production,cloud-ios-qa`。此专用构建将页面资源写到该工作区的 `www`，仅替换环境和通知服务模块。普通包、Android 内测和本地配置继续使用原来的通知路径。
 3. 在同一工作区执行 `node node_modules/@capacitor/cli/bin/capacitor sync ios`。核对 `ios/App/App/public` 与本次构建相符，确认官方 `PushNotifications` 插件和安全存储插件已注册。不要使用 Android 的同步脚本。
-4. 在 Xcode 为 App 目标单独复制一份测试构建配置及对应运行方案，保留原配置。仅为这份测试配置选择 `ios/App/PushQA.xcconfig`。如复制时带入目标级的同名覆盖值，将该测试配置的 `SWIFT_ACTIVE_COMPILATION_CONDITIONS` 和 `CODE_SIGN_ENTITLEMENTS` 设为继承。核对生效值分别含 `BLINKER_IOS_PUSH_QA` 和 `App/PushQA.entitlements`。不把这些值加到全局配置或其他目标。
-5. 使用已为该 App ID 开通推送的开发描述文件和开发签名。安装前检查签名产物的应用标识及 `aps-environment=development`。服务器端须配置对应的 APNs 开发通道，开启安装和投递能力。签名私钥、设备令牌与账号凭据不进入本仓库。
+4. 在 Xcode 单独复制一份测试构建配置及对应运行方案。仅为 App 目标的这份测试配置选择 `ios/App/PushQA.xcconfig`。复制时会带入目标级覆盖值，须将该配置的 `SWIFT_ACTIVE_COMPILATION_CONDITIONS` 和 `CODE_SIGN_ENTITLEMENTS` 设为继承。核对最终生效的编译条件含 `BLINKER_IOS_PUSH_QA`，权限文件为 `App/PushQA.entitlements`。普通 Debug 和 Release 保留 `App/App.entitlements`，仅包含关联域。
+5. 使用与新 App ID 匹配、支持 Push Notifications 和 Associated Domains 的开发描述文件及开发签名。安装前检查签名产物，确认 `application-identifier` 为实际 App ID 前缀加 `.tech.diandeng.iot`、`aps-environment` 为 `development`，且 `com.apple.developer.associated-domains` 包含 `applinks:iot.yiyu.pro`。按 [iOS 微信登录配置](../readme.md#ios-微信登录配置) 核对关联域文件和微信回调路径。签名私钥、设备令牌与账号凭据不进入本仓库。
 
 ## 消息流程
 
@@ -22,4 +37,4 @@
 
 在测试机核对首次启用、拒绝后恢复、前台列表和未读数、后台横幅、系统锁屏、点击打开详情和冷启动点击。以同一站内消息编号的服务器回执与手机实际显示核对。分别检查换账号、退出、权限变化和服务端停用后的行为。手动启动后刷新列表不能证明系统通知已经到达。
 
-本地可在隔离输出目录运行 Angular 构建与 `ios-push.service.spec.ts`、`ntfy.service.spec.ts`、消息中心用例和环境配置测试。网页编译和模拟原生回调不能证明 Xcode 签名、苹果实际投递或手机系统展示。
+在 App 根目录执行 `node --test tools/ios-push-qa.test.mjs` 离线检查普通版和测试版权限、应用标识及配置隔离。本地还可在隔离输出目录运行 Angular 构建与 `ios-push.service.spec.ts`、`ntfy.service.spec.ts`、消息中心用例和环境配置测试。上述检查不能证明 Xcode 签名、苹果实际投递或手机系统展示。
