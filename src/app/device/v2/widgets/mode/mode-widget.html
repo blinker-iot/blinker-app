@@ -5,33 +5,33 @@
   </div>
 }
 
-@if (style === 'dropdown') {
-  <div class="mode-dropdown">
-    @for (key of dropdownKeys; track key.id) {
+@for (key of inputKeys; track key.id) {
+  @if (style === 'dropdown') {
+    <div class="mode-dropdown">
       <select #dropdown [attr.aria-label]="title" [disabled]="inputBlocked || !choices.length" (change)="select(dropdown)">
         @if (!dropdownValue) { <option value="" disabled selected>{{ dropdownPlaceholder }}</option> }
         @for (choice of choices; track choice.label) {
           <option [value]="choice.label" [selected]="choice.label === current">{{ choice.label }}</option>
         }
       </select>
-    }
-  </div>
-} @else {
-<div class="modes" [class]="style" role="radiogroup" [attr.aria-label]="title"
-  [style.grid-template-columns]="style === 'tiles' ? 'repeat(' + (choices.length || 1) + ', minmax(48px, 1fr))' : null">
-  @for (choice of choices; track choice.label) {
-    <button type="button" class="mode" role="radio" [class.on]="choice.label === current" [class.toned]="choice.tone"
-      [style.--c]="choice.tone ? 'var(--ui-' + choice.tone + ')' : null"
-      [attr.aria-checked]="choice.label === current" [title]="choice.label" [disabled]="inputBlocked" (click)="pick(choice.label)">
-      @if (showIcons && choice.icon) {
-        @if (style === 'tiles') {
-          <span class="mode-ico"><app-ui-icon [name]="choice.icon" /></span>
-        } @else {
-          <app-ui-icon class="mi" [name]="choice.icon" />
-        }
+    </div>
+  } @else {
+    <div class="modes" [class]="style" role="radiogroup" [attr.aria-label]="title"
+      [style.grid-template-columns]="style === 'tiles' ? 'repeat(' + (choices.length || 1) + ', minmax(48px, 1fr))' : null">
+      @for (choice of choices; track choice.label) {
+        <button type="button" class="mode" role="radio" [class.on]="choice.label === current" [class.toned]="choice.tone"
+          [style.--c]="choice.tone ? 'var(--ui-' + choice.tone + ')' : null"
+          [attr.aria-checked]="choice.label === current" [title]="choice.label" [disabled]="inputBlocked" (click)="pick(choice.label)">
+          @if (showIcons && choice.icon) {
+            @if (style === 'tiles') {
+              <span class="mode-ico"><app-ui-icon [name]="choice.icon" /></span>
+            } @else {
+              <app-ui-icon class="mi" [name]="choice.icon" />
+            }
+          }
+          <span>{{ choice.label }}</span>
+        </button>
       }
-      <span>{{ choice.label }}</span>
-    </button>
+    </div>
   }
-</div>
 }

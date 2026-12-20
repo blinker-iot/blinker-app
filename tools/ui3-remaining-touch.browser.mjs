@@ -13,7 +13,19 @@ const require = createRequire(import.meta.url);
 const sass = createRequire(require.resolve('@angular/build/package.json'))('sass');
 const driver = process.env.WIDGET_BROWSER_DRIVER;
 if (driver) assert.ok(isAbsolute(driver), 'WIDGET_BROWSER_DRIVER must be absolute');
-const { chromium } = require(driver || 'playwright');
+// --picker80 uses the same pinned runtime and driver as the packaged startup test.
+const picker80 = process.argv.includes('--picker80');
+const { WEBVIEW80_RUNTIME_CHECK, WEBVIEW80_DRIVER } = process.env;
+if (picker80) {
+  assert.ok(WEBVIEW80_RUNTIME_CHECK && WEBVIEW80_DRIVER && isAbsolute(WEBVIEW80_RUNTIME_CHECK) && isAbsolute(WEBVIEW80_DRIVER));
+  assert.ok(!process.env.UI3_TOUCH_SCREENSHOT_DIR, 'Use the modern browser for the full gallery');
+}
+const chromium = picker80 ? require(WEBVIEW80_DRIVER) : require(driver || 'playwright').chromium;
+const ts = picker80 && require('typescript');
+const measure = picker80 && ts.transpileModule(
+  read('src/compat/legacy-panel-measurement.ts').replace('export function', 'function'),
+  { compilerOptions: { target: ts.ScriptTarget.ES2019 } },
+).outputText;
 const compile = path => sass.compile(fileURLToPath(new URL(path, app)), {
   logger: sass.Logger.silent, loadPaths: [fileURLToPath(new URL('node_modules/', app))],
 }).css;
@@ -113,13 +125,19 @@ cases.push(
   // Keep each family's existing narrow specification, not unsupported sizes.
   ...names.map(name => ({ name, span: name === 'levels' ? 2 : 4, rows: name === 'keys' || name === 'levels' ? 1 : name === 'picker' ? 2 : 3, style: 'segment', mode: 'both', showButtons: true, label: `${name}/old-narrow` })),
 );
-for (const item of cases) item.html = fixture(item);
+const testCases = picker80 ? cases.filter(item => item.name === 'picker') : cases;
+assert.ok(testCases.length);
+for (const item of testCases) item.html = fixture(item);
 
-const browser = await chromium.launch({ headless: true, ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}) });
+const browser = picker80 ? await chromium.launch({
+  executablePath: require(WEBVIEW80_RUNTIME_CHECK).assertRuntime().executable, headless: true,
+  args: ['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'],
+}) : await chromium.launch({ headless: true, ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}) });
 const failures = [];
 let checked = 0;
 async function renderCases(page, cases, theme, width, scale = 1) {
-    await page.setViewportSize({ width, height: 900 });
+    if (picker80) await page.setViewport({ width, height: 900 });
+  else await page.setViewportSize({ width, height: 900 });
     await page.setContent(`<html data-ui-theme="${theme}"><style>${themes}${fonts}*{box-sizing:border-box}body{margin:0;background:var(--ui-bg);color:var(--ui-ink);font-family:var(--ui-font)}probe-panel{display:block}</style><main id="fixtures"></main></html>`);
     await page.evaluate(({ cases, grid, styles, wrapper, iconCss }) => {
       for (const [index, item] of cases.entries()) {
@@ -129,7 +147,13 @@ async function renderCases(page, cases, theme, width, scale = 1) {
         panel.shadowRoot.querySelector('probe-widget').attachShadow({ mode: 'open' }).innerHTML = `<style>${styles[item.name]}${iconCss}</style>${item.html}`;
       }
     }, { cases, grid, styles, wrapper, iconCss });
-    await page.evaluate(() => document.fonts.ready);
+    if (picker80) {
+    // The normal app installs this observer for browsers without container units.
+    await page.evaluate(`(() => { ${measure}
+      for (const host of document.querySelectorAll('probe-panel')) measureLegacyPanel(host.shadowRoot.querySelector('.panel'));
+    })()`);
+  }
+  await page.evaluate(() => document.fonts.ready);
     if (scale !== 1) await page.evaluate(scale => {
       for (const panel of document.querySelectorAll('probe-panel')) {
         const root = panel.shadowRoot.querySelector('probe-widget').shadowRoot;
@@ -145,11 +169,16 @@ async function renderCases(page, cases, theme, width, scale = 1) {
     }, scale);
 }
 try {
-  const page = await browser.newPage({ reducedMotion: 'reduce' });
-  await page.route('**/*', route => route.abort());
+  if (picker80) assert.match(await browser.version(), /^HeadlessChrome\/80\./);
+  const page = picker80 ? await browser.newPage() : await browser.newPage({ reducedMotion: 'reduce' });
+  if (picker80) {
+    await page.setRequestInterception(true);
+    page.on('request', request => request.url().startsWith('data:') ? request.continue() : request.abort());
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+  } else await page.route('**/*', route => route.abort());
   for (const theme of ['natural', 'dark', 'electronic']) for (const width of [320, 375, 593, 844]) for (const scale of [1, 1.5]) {
-    await renderCases(page, cases, theme, width, scale);
-    for (const [index, item] of cases.entries()) {
+    await renderCases(page, testCases, theme, width, scale);
+    for (const [index, item] of testCases.entries()) {
       const result = await page.evaluate(({ index, item }) => {
         const panel = document.querySelectorAll('probe-panel')[index];
         const host = panel.shadowRoot.querySelector('probe-widget');
@@ -190,6 +219,10 @@ try {
           }
           if (item.name === 'picker' && item.mode !== 'swatches') {
             const wheel = rect(root.querySelector('.cw-box'));
+            check(rect(root.querySelector('.cw')).height >= 47.9, 'ring collapsed');
+            if (!CSS.supports('width: 1cqmin')) {
+              check(getComputedStyle(root.querySelector('.cw-knob'), '::before').width === '26px', 'legacy knob missing');
+            }
             check(Math.abs(wheel.width - wheel.height) < 0.5, 'hue wheel no longer square');
             check(getComputedStyle(root.querySelector('.cw')).pointerEvents === 'none', 'decorative ring intercepts pointer');
           }

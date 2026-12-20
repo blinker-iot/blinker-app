@@ -17,7 +17,7 @@
   @case ('levels') { <app-levels-widget [card]="card" (act)="emit($event)" /> }
   @case ('stepper') { <app-stepper-widget [card]="card" [readOnly]="!interactive" (act)="emit($event)" /> }
   @case ('timer') { <app-timer-widget [card]="card" (act)="emit($event)" /> }
-  @case ('picker') { <app-picker-widget [card]="card" (act)="emit($event)" /> }
+  @case ('picker') { <app-picker-widget [card]="card" [readOnly]="!interactive" (act)="emit($event)" /> }
   @case ('text') { <app-text-widget [card]="card" [readOnly]="!interactive" (act)="emit($event)" /> }
   @case ('trend') { <app-trend-widget [card]="card" /> }
   @case ('ring') { <app-ring-widget [card]="card" /> }
