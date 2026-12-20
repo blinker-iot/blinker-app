@@ -131,6 +131,46 @@ try {
   assert.equal(await stateText.first().inputValue(),'浇水中');
   assert.equal(await stateText.last().inputValue(),'待机');
   await pageMain.locator('.cancel-names').click();
+  // Empty saved layouts and missing cards both have rows. The former must
+  // open an automatic card, the latter must explain the action in view.
+  await page.evaluate(() => {
+    window.componentLayout = {
+      revision: 7, logicalDeviceId: 'fixture-device', manifestFingerprint: 'ab'.repeat(32),
+      createdAt: 1, updatedAt: 1, layout: { schemaVersion: 1, columns: 8, revision: 7,
+        manifestFingerprint: 'ab'.repeat(32), style: 'natural', widgets: [] },
+    };
+  });
+  await pageMain.locator('.style').first().click();
+  await page.locator('app-widget-inspector input[data-title]').waitFor();
+  const automatic = await page.evaluate(() => {
+    const { widget, layout, revision } = window.componentPage.editing;
+    return { key: widget.endpointKey, revision, cards:layout.widgets.length,
+      original:window.componentLayout.layout.widgets.length };
+  });
+  assert.deepEqual(automatic, { key:'temperature', revision:7, cards:4, original:0 });
+  await page.locator('ion-modal ion-buttons[slot="start"] ion-button').click();
+  await page.locator('.editor').waitFor({ state:'hidden' });
+  await page.evaluate(() => {
+    window.componentLayout.layout.widgets = [{
+      widgetId: 'thermometer', endpointKey: 'temperature', type: 'value', variant: 'number',
+      title: '卧室温度', grid: { x: 0, y: 0, width: 2, height: 2 }, options: {},
+    }];
+  });
+  await resize(568,320,1.5);
+  await pageMain.locator('.edit-names').click();
+  await alias.first().waitFor();
+  const missing = pageMain.locator('.component-item').last();
+  await missing.locator('.style').click();
+  const hint = pageMain.getByText(/当前面板没有该字段的独立组件/);
+  await hint.waitFor();
+  await page.waitForTimeout(180);
+  const hintBox = await hint.boundingBox();
+  console.log('missing style hint', hintBox);
+  assert.ok(hintBox.y >= 0 && hintBox.y + hintBox.height <= 321, 'a missing card is explained in view');
+  assert.equal(await missing.getByText(/当前面板没有该字段的独立组件/).count(), 1);
+  await pageMain.locator('.cancel-names').click();
+  await page.evaluate(() => { delete window.componentLayout; });
+  await resize(320,568,1.5);
   await pageMain.locator('.style').first().click();
   const title = page.locator('app-widget-inspector input[data-title]');
   await title.waitFor();

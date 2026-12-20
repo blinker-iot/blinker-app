@@ -13,6 +13,7 @@ import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page
 import type { DeviceDisplayMetadata } from '../../../core/device-v2/display-metadata';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import type { PageLayout } from '../../../core/device-v2/page-layout';
+import { generateAutomaticPageLayout } from '../../../core/device-v2/automatic-page-layout';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceConsole } from '../../../core/services/device-console.service';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
@@ -226,6 +227,35 @@ describe('component settings Console/legacy routing', () => {
       expect(f.page.aliases).toBeUndefined();
     });
 
+  it.each(['same', 'subject', 'config', 'shared', 'epoch'] as const)(
+    'completes a pending alias read only for the same active owner after catalog refresh (%s)', async change => {
+      const f = await aliasSetup();
+      f.page.cancelAliases();
+      const read = deferred<DeviceDisplayMetadata>();
+      f.read.mockReturnValueOnce(read.promise);
+      const loading = f.page.loadAliases();
+      const next = { ...f.device };
+      if (change === 'subject') next.subject = new Subject() as typeof next.subject;
+      if (change === 'config') next.config = { ...next.config };
+      if (change === 'shared') next.config.isShared = true;
+      if (change === 'epoch') f.data.sessionEpoch++;
+      f.data.getDevice.mockReturnValue(next);
+      f.data.deviceDataLoader.next(true);
+      read.resolve({ ...f.metadata, revision: 5 });
+      await loading;
+      expect(f.page.aliasBusy).toBe(false);
+      if (change === 'same') {
+        expect(f.page.aliases?.revision).toBe(5);
+        expect(f.row('temperature').displayName).toBe('客厅温度');
+        expect(f.publish).toHaveBeenCalledOnce();
+      } else {
+        expect(f.page.aliases).toBeUndefined();
+        expect(f.publish).not.toHaveBeenCalled();
+      }
+      expect(f.save).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps local edits through a same-device catalog refresh but discards them on logout', async () => {
     const f = await aliasSetup();
     f.row('temperature').displayName = '未保存';
@@ -318,6 +348,63 @@ describe('component settings Console/legacy routing', () => {
     expect(f.page.editing?.revision).toBe(0);
     expect(f.page.editing?.widget.endpointKey).toBe('temperature');
     f.oldApisUnused();
+  });
+
+  it('edits an empty stored panel as displayed without losing its revision or restoring hidden cards', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [];
+    source.uiConfig.hiddenEndpointKeys = ['voltage'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.openStyle('temperature');
+    const displayed = generateAutomaticPageLayout(f.state.value, 'dark', ['voltage']);
+    expect(f.page.editing?.layout).toEqual({ ...displayed, revision: 7 });
+    expect(f.page.editing?.revision).toBe(7);
+    expect(f.consoles.save).not.toHaveBeenCalled();
+    f.page.updateStyleWidget({ ...f.page.editing!.widget, title: '卧室温度' });
+    await f.page.saveStyle();
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, {
+      layout: { ...displayed, revision: 7, widgets: [{ ...displayed.widgets[0], title: '卧室温度' }] },
+    }, 101);
+    await f.page.openStyle('temperature');
+    expect(f.page.editing?.widget.title).toBe('卧室温度');
+    f.oldApisUnused();
+  });
+
+  it('unhides a field without replacing an automatic panel with a single widget', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [];
+    source.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.setVisible('temperature', f.toggle(true));
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, { uiConfig: { hiddenEndpointKeys: [] } }, 101);
+    expect(f.source().layout?.widgets).toEqual([]);
+  });
+
+  it.each([true, false])('explains why a field has no independent style without creating a widget (extra=%s)', async extra => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [{ ...f.layout.widgets[0], ...(extra ? { extraKeys: ['temperature'] } : {}) }];
+    f.replace(source);
+    await f.page.load();
+    await f.page.openStyle('temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.error).toBe('');
+    expect(f.page.styleHint?.key).toBe('temperature');
+    expect(f.page.styleHint?.message).toContain(extra ? '附属读数' : '面板');
+    expect(f.consoles.save).not.toHaveBeenCalled();
+    expect(f.source().layout).toEqual(source.layout);
+  });
+
+  it('restores an extra reading without duplicating it as a separate card', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [{ ...f.layout.widgets[0], extraKeys: ['temperature'] }];
+    source.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.setVisible('temperature', f.toggle(true));
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, { uiConfig: { hiddenEndpointKeys: [] } }, 101);
+    expect(f.source().layout).toEqual(source.layout);
   });
 
   it('opens and saves cloud style with layout revision 7, preserving other positions, options and order', async () => {

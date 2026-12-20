@@ -1,4 +1,4 @@
-import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NgTemplateOutlet } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
@@ -23,6 +23,7 @@ import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { DeviceUiConnection, DeviceUiEndpoint, DeviceUiPort, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { generateAutomaticPageLayout } from '../../../core/device-v2/automatic-page-layout';
 import {
   generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayout, PageLayoutWidget, parsePageLayout,
 } from '../../../core/device-v2/page-layout';
@@ -87,6 +88,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   aliasNeedsReload = false;
   private aliasGeneration = 0;
   private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
+  private pendingAliasRead?: AliasSession;
   private pageActive = true;
 
   get canEditAliases(): boolean {
@@ -112,6 +114,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.aliasError = '';
     this.aliases = undefined;
     this.aliasEditor = undefined;
+    this.pendingAliasRead = undefined;
   }
 
   cancelAliases(): void {
@@ -168,6 +171,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     try {
       const session = { device: this.device!, manifest: this.snapshot!.manifestFingerprint!,
         account: captureDeviceV2AccountContext(this.data, API.BASE_URL), scope: captureAuthSessionScope() };
+      this.pendingAliasRead = session;
       const result = await this.management.getDisplayMetadataV2(this.id);
       if (generation !== this.aliasGeneration) return;
       if (!this.aliasCurrent(session)) return this.resetAliases();
@@ -175,7 +179,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     } catch (error) {
       if (generation === this.aliasGeneration) this.aliasFailure(error, false);
     } finally {
-      if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
+      if (generation === this.aliasGeneration) {
+        this.pendingAliasRead = undefined;
+        this.aliasBusy = false;
+        this.cd.markForCheck();
+      }
     }
   }
 
@@ -215,6 +223,13 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
   editing?: StyleDraft;
+  styleHint?: { key: string; message: string };
+
+  @ViewChild('styleMessage')
+  set styleMessage(message: ElementRef<HTMLElement> | undefined) {
+    // An alias form can put the first row several screens above this field.
+    message?.nativeElement.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
 
   private connection?: DeviceUiConnection;
   private stateSubscription?: Subscription;
@@ -340,6 +355,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           && current.subject === this.device.subject) {
           this.device = current;
           if (this.aliasEditor) this.aliasEditor.session.device = current;
+          if (this.pendingAliasRead) this.pendingAliasRead.device = current;
         }
         if (!loaded || !this.canEditAliases || (this.aliasEditor && !this.aliasCurrent(this.aliasEditor.session))) {
           this.resetAliases();
@@ -355,6 +371,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async load(): Promise<void> {
+    this.styleHint = undefined;
     const device = this.data.getDevice(this.id) as BlinkerDevice | undefined;
     if (!device || device.config.mode !== 'bbp2' || device.config.isShared) {
       this.error = '仅设备所有者可以配置组件。';
@@ -375,7 +392,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
           const changed = this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint;
           this.snapshot = snapshot;
-          if (changed || !this.writable) this.resetAliases();
+          if (changed || !this.writable) {
+            this.styleHint = undefined;
+            this.resetAliases();
+          }
           if (snapshot.accessInvalidated) {
             this.editing = undefined;
             this.layout = undefined;
@@ -428,6 +448,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     const previouslyVisible = !hidden.has(key);
     const consoleRevision = this.consoleRevision;
     if (visible === previouslyVisible) return;
+    this.styleHint = undefined;
 
     this.saving = true;
     this.error = '';
@@ -445,12 +466,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           : await this.readLayout();
         assertDeviceV2AccountContext(this.data, context);
         if (this.destroyed) return;
-        const layout = record
-          ? record.manifestFingerprint === this.snapshot.manifestFingerprint
+        // Empty layouts render automatically. Persisting just the unhidden
+        // field would replace every other automatically displayed card.
+        const layout = !record?.layout.widgets.length ? undefined
+          : record.manifestFingerprint === this.snapshot.manifestFingerprint
             ? { ...record.layout, widgets: [...record.layout.widgets] }
-            : migratePageLayout(record.layout, this.snapshot)
-          : generateDefaultPageLayout(this.snapshot);
-        if (record && !layout.widgets.some(widget => widget.endpointKey === key)) {
+            : migratePageLayout(record.layout, this.snapshot);
+        if (record && layout && !layout.widgets.some(widget =>
+          widget.endpointKey === key || widget.extraKeys?.includes(key))) {
           const widget = generateDefaultPageLayout(this.snapshot).widgets.find(item => item.endpointKey === key);
           if (widget) {
             let widgetId = widget.widgetId;
@@ -530,15 +553,24 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   async openStyle(key: string): Promise<void> {
     if (this.editing || this.saving || !this.writable || !this.pageActive || this.destroyed) return;
+    this.styleHint = undefined;
     this.error = '';
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       const { layout, revision } = await this.editableLayout();
       assertDeviceV2AccountContext(this.data, context);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.destroyed && this.pageActive && !this.editing && this.writable && widget) {
-        this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
+      if (this.destroyed || !this.pageActive || this.editing || !this.writable) return;
+      if (!widget) {
+        this.styleHint = {
+          key,
+          message: layout.widgets.some(item => item.extraKeys?.includes(key))
+            ? '该字段是附属读数，请在显示它的主组件中修改样式。'
+            : '当前面板没有该字段的独立组件，请先在面板编辑中添加展示。',
+        };
+        return;
       }
+      this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
     } catch {
       if (!this.destroyed) this.error = '读取组件布局失败，请重试。';
     } finally {
@@ -663,7 +695,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   private async editableLayout(): Promise<{ layout: PageLayout; revision: number }> {
     const snapshot = this.snapshot!;
     const record = await this.readLayout();
-    if (!record) return { layout: generateDefaultPageLayout(snapshot), revision: 0 };
+    if (!record?.layout.widgets.length) {
+      const layout = generateAutomaticPageLayout(snapshot, record?.layout.style ?? 'natural', this.device?.config.hiddenEndpointKeys);
+      return { layout: { ...layout, revision: record?.revision ?? 1 }, revision: record?.revision ?? 0 };
+    }
     const layout = record.manifestFingerprint === snapshot.manifestFingerprint
       ? record.layout
       : migratePageLayout(record.layout, snapshot);

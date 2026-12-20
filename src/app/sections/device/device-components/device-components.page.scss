@@ -98,6 +98,7 @@ main {
   input { @include settings.field; }
 }
 .component-item + .component-item { border-top: 1px solid var(--blinker-divider); }
+.style-message { padding: 0 12px 8px; scroll-margin-block: 8px; }
 
 .components {
   @include settings.card;

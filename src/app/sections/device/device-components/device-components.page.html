@@ -48,7 +48,10 @@
                 [attr.aria-label]="'修改' + row.title + '的面板标题与组件样式'"
                 (click)="openStyle(row.key)">改样式</button>
             </div>
-            @if (row.alias; as alias) {
+            @if (styleHint?.key === row.key) {
+            <p #styleMessage class="hint style-message" role="status">{{ styleHint?.message }}</p>
+          }
+          @if (row.alias; as alias) {
               <ng-container *ngTemplateOutlet="aliasFields; context: { $implicit: alias }" />
             }
           </div>
