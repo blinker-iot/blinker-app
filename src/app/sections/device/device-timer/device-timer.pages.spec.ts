@@ -1,5 +1,7 @@
 import '@angular/compiler';
+import { Subject } from 'rxjs';
 import { DeviceTimerPage } from './device-timer.page';
+import { TimerService } from './timer.service';
 import { TimingEditPage } from './timing-edit/timing-edit';
 import { TaskStatusComponent } from './task-status.component';
 import { taskErrorText, taskProgressText, taskScheduleText, taskTargets, taskValue } from './device-timer.models';
@@ -188,6 +190,73 @@ describe('V2 task pages', () => {
     expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
     expect(f.timer.write).toHaveBeenCalledOnce();
   });
+  it.each([['save', 'confirmed'], ['delete', 'confirmed'], ['save', 'rejected'], ['delete', 'rejected']])(
+    'ignores a delayed %s result after the real timer service has %s the write for another device', async (action, outcome) => {
+      const f = setup();
+      const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+        device: { dict: { device_a: { config: { mode: 'bbp2' } }, device_b: { config: { mode: 'bbp2' } } } } };
+      const client = {
+        carrierFor: () => 'cloud-v1',
+        inspect: async () => ({ held: false }),
+        snapshot: async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+          table: { revision: 2, records: structuredClone([record]) } }),
+        submit: vi.fn(async () => ({ evidence: 'fresh' })),
+      };
+      const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+      const editor = new TimingEditPage(timer, f.route as any, f.nav as any, f.alerts as any, f.notices as any);
+      try {
+        await editor.ionViewWillEnter();
+        const write = timer.write.bind(timer);
+        let settled: unknown;
+        // Delay delivery to the editor only after the service has decided the result.
+        const call = vi.spyOn(timer, 'write').mockImplementationOnce(async (...args) => {
+          if (outcome === 'rejected') timer.revision++;
+          try {
+            const confirmed = await write(...args);
+            settled = confirmed;
+            return confirmed;
+          } catch (error) {
+            settled = error;
+            throw error;
+          } finally {
+            editor.ionViewWillLeave();
+            f.route.snapshot.paramMap.get = name => name === 'id' ? 'device_b' : 'task-7';
+            await editor.ionViewWillEnter();
+            timer.notice = 'device B notice';
+            editor.error = 'device B error';
+          }
+        });
+        if (action === 'save') await editor.save(); else await editor.deleteTask();
+        expect(call).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          operation: action === 'save' ? 'replace' : 'remove', taskId: 7, expectedRevision: 2,
+        }), false);
+        expect(settled).toEqual(outcome === 'confirmed' ? true : new Error('TASK_TABLE_CHANGED'));
+        expect(client.submit).toHaveBeenCalledTimes(outcome === 'confirmed' ? 1 : 0);
+        expect(editor.id).toBe('device_b');
+        expect(editor.canSave).toBe(true);
+        expect(editor.error).toBe('device B error');
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+        expect(f.nav.navigateBack).not.toHaveBeenCalled();
+      } finally { timer.ngOnDestroy(); }
+    });
+  it.each(['reentry', 'service', 'device', 'grant', 'revision'])(
+    'keeps confirmed writes bound to the submitting view, independent of table changes: %s', async change => {
+      const f = setup('new'), timer = Object.assign(f.timer, { editScope: {} });
+      await f.editor.ionViewWillEnter();
+      timer.write.mockImplementationOnce(async () => {
+        if (change === 'reentry') { f.editor.ionViewWillLeave(); await f.editor.ionViewWillEnter(); }
+        if (change === 'service') timer.generation++;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'revision') { timer.revision++; timer.ready = false; timer.canWrite = false; }
+        return true;
+      });
+      await f.editor.save();
+      expect(timer.write).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).toHaveBeenCalledTimes(change === 'revision' ? 1 : 0);
+      expect(f.nav.navigateBack).toHaveBeenCalledTimes(change === 'revision' ? 1 : 0);
+      expect(f.editor.error).toBe('');
+    });
   it('explains that countdown starts at device acceptance and persistence rather than the phone click', async () => {
     const f = setup(); await f.list.change(record, 'start');
     expect(f.alerts.create.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('设备接受并持久化开始请求后才起算') });
@@ -221,6 +290,53 @@ describe('V2 task pages', () => {
     expect(f.timer.write).not.toHaveBeenCalled();
     expect(f.nav.navigateBack).not.toHaveBeenCalled();
     if (change === 'revision') expect(f.editor.error).toContain('重新载入');
+  });
+
+  it.each(['create', 'present', 'shown'])('retires an editor delete dialog at %s and refuses a second tap', async phase => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    let resume!: () => void, started!: () => void;
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const waitAt = async (step: string) => {
+      if (step === phase) { started(); await pending; }
+    };
+    const dialog = {
+      present: vi.fn(async () => waitAt('present')),
+      onDidDismiss: vi.fn(async () => { await waitAt('shown'); return { role: 'confirm' }; }),
+      remove: vi.fn(), dismiss: vi.fn(async () => true),
+    };
+    f.alerts.create.mockImplementation(async () => { await waitAt('create'); return dialog; });
+    const first = f.editor.deleteTask();
+    await ready;
+    const second = f.editor.deleteTask();
+    f.editor.ionViewWillLeave();
+    await f.editor.ionViewWillEnter();
+    const closedOnLeave = dialog.dismiss.mock.calls.length;
+    resume();
+    await Promise.all([first, second]);
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    if (phase === 'create') {
+      expect(dialog.present).not.toHaveBeenCalled();
+      expect(dialog.remove).toHaveBeenCalledOnce();
+    } else {
+      if (phase === 'shown') expect(closedOnLeave).toBe(1);
+      expect(dialog.dismiss).toHaveBeenCalledExactlyOnceWith(undefined, 'cancel');
+    }
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+
+  it('releases the delete prompt after a presentation failure without dispatching the operation', async () => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.alerts.create.mockRejectedValueOnce(new Error('presentation failed'));
+    await f.editor.deleteTask();
+    expect(f.editor.error).toContain('删除确认');
+    expect(f.timer.write).not.toHaveBeenCalled();
+    await f.editor.deleteTask();
+    expect(f.timer.write).toHaveBeenCalledOnce();
   });
 
   it('explains a changed table before opening a stale delete dialog', async () => {

@@ -49,6 +49,7 @@ export class TimingEditPage implements OnDestroy {
   key = ''; value: string | boolean = ''; enabled = true; revision = 0; error = '';
   readonly days = ['一', '二', '三', '四', '五', '六', '日'];
   private generation = 0;
+  private deleteConfirmation?: { shown?: HTMLIonAlertElement };
   private record?: TaskRecord;
   private loadedOnce?: { local: string; utcMillis: number };
   private loaded = false;
@@ -67,6 +68,7 @@ export class TimingEditPage implements OnDestroy {
   }
   async ionViewWillEnter(): Promise<void> {
     const generation = ++this.generation;
+    this.cancelDeleteConfirmation();
     this.id = this.route.snapshot.paramMap.get('id') || '';
     const routeId = this.route.snapshot.paramMap.get('taskid') || '';
     const match = /^task-([1-9]\d*)$/.exec(routeId);
@@ -82,7 +84,25 @@ export class TimingEditPage implements OnDestroy {
     if (generation !== this.generation || !this.timer.ready) return;
     this.loadForm();
   }
-  ionViewWillLeave(): void { ++this.generation; this.loaded = false; this.timer.close(); }
+  ionViewWillLeave(): void {
+    ++this.generation;
+    this.cancelDeleteConfirmation();
+    this.loaded = false;
+    this.timer.close();
+  }
+
+  private cancelDeleteConfirmation(): void {
+    const alert = this.deleteConfirmation?.shown;
+    this.deleteConfirmation = undefined;
+    if (alert) void this.dismissDeleteAlert(alert);
+  }
+
+  private async dismissDeleteAlert(alert: HTMLIonAlertElement): Promise<void> {
+    try {
+      if (await alert.dismiss(undefined, 'cancel')) return;
+    } catch { /* Still remove the old view's overlay. */ }
+    alert.remove();
+  }
   ngOnDestroy(): void { this.ionViewWillLeave(); }
   private resetForm(): void {
     this.loadedOnce = undefined;
@@ -137,52 +157,76 @@ export class TimingEditPage implements OnDestroy {
     }
     return taskDefinition({ schedule, key: target.key, valueType: target.valueType, value: taskValue(target, this.value), enabled: this.enabled });
   }
+  private captureView(): () => boolean {
+    const { generation, id, taskId, timer } = this;
+    const { generation: view, id: device, editScope } = timer;
+    // A confirmed write may clear or advance the table. Only the original
+    // editor and its grant can present the result, regardless of revision.
+    return () => generation === this.generation && id === this.id && taskId === this.taskId
+      && timer === this.timer && view === timer.generation && device === timer.id && editScope === timer.editScope;
+  }
   async save(): Promise<void> {
     if (!this.canSave) return;
+    const current = this.captureView();
     try {
       const definition = this.definition();
       this.error = '';
       const confirmed = await this.timer.write(this.taskId === undefined
         ? { operation: 'create', expectedRevision: this.revision, definition }
         : { operation: 'replace', expectedRevision: this.revision, taskId: this.taskId, definition }, false);
-      if (confirmed) await this.returnConfirmed();
-    } catch (error) { this.error = taskErrorText(error); }
+      if (confirmed) await this.returnConfirmed(current);
+    } catch (error) { if (current()) this.error = taskErrorText(error); }
   }
   async deleteTask(): Promise<void> {
     if (!this.timer.canWrite || !this.formLoaded || this.taskNotFound || !this.record) return;
     const changed = '任务表已变化，请从当前查询重新载入后再操作。';
     if (this.revision !== this.timer.revision) { this.error = changed; return; }
-    const generation = this.generation, view = this.timer.generation;
+    const current = this.captureView();
     const taskId = this.record.taskId, revision = this.revision;
     let confirmedAt: number | undefined;
-    const alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
-      buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm',
-        handler: () => { confirmedAt ??= performance.now(); } }] });
-    await alert.present();
-    if ((await alert.onDidDismiss()).role !== 'confirm' || generation !== this.generation
-      || view !== this.timer.generation || !this.timer.canWrite || !this.formLoaded
-      || this.taskNotFound || taskId !== this.record?.taskId) return;
+    if (this.deleteConfirmation) return;
+    const request: { shown?: HTMLIonAlertElement } = {};
+    this.deleteConfirmation = request;
+    let alert: HTMLIonAlertElement | undefined;
+    try {
+      alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
+        buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm',
+          handler: () => { confirmedAt ??= performance.now(); } }] });
+      if (!current()) { alert.remove(); return; }
+      await alert.present();
+      if (!current()) { await this.dismissDeleteAlert(alert); return; }
+      request.shown = alert;
+      if ((await alert.onDidDismiss()).role !== 'confirm' || !current() || !this.timer.canWrite || !this.formLoaded
+        || this.taskNotFound || taskId !== this.record?.taskId) return;
+    } catch {
+      alert?.remove();
+      if (current()) this.error = '无法完成删除确认，请重试。';
+      return;
+    } finally {
+      if (this.deleteConfirmation === request) this.deleteConfirmation = undefined;
+    }
     if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
       this.error = '';
       const intent = { operation: 'remove' as const, expectedRevision: revision, taskId };
       const confirmed = confirmedAt === undefined ? await this.timer.write(intent, false)
         : await this.timer.write(intent, false, confirmedAt);
-      if (confirmed) await this.returnConfirmed();
-    } catch (error) { this.error = taskErrorText(error); }
+      if (confirmed) await this.returnConfirmed(current);
+    } catch (error) { if (current()) this.error = taskErrorText(error); }
   }
-  private async returnConfirmed(): Promise<void> {
+  private async returnConfirmed(current: () => boolean): Promise<void> {
+    if (!current()) return;
     // The editor leaves immediately after a verified response. Keep its exact
     // fresh/historical feedback visible while the list performs its own read.
     if (this.timer.notice) {
       try { void this.notices?.showToast(this.timer.notice, 3000).catch(() => undefined); }
       catch { /* Presentation failure cannot turn a confirmed write into unknown. */ }
     }
-    const generation = this.generation, view = this.timer.generation;
+    if (!current()) return;
     try {
       if (await this.nav.navigateBack(this.defaultBackHref)) return;
     } catch { /* The write is already confirmed, even if navigation fails. */ }
-    if (generation === this.generation && view === this.timer.generation && !this.error) {
+    if (current() && !this.error) {
       this.error = '定时操作已确认，请手动返回任务列表核对。';
     }
   }
