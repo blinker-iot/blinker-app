@@ -18,6 +18,7 @@ import { TypedBleTaskApi } from '../../../core/device-v2/tasks/typed-ble-task-ap
 import { TASK_BLE_CARRIER_PROFILE, readTaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 import { ADMITTED_ADMIN_BLE_TYPED_TASKS, admittedTypedBleTasksFactory, DeviceV2BleService } from '../../../core/services/device-v2-ble.service';
 import { TimerService } from './timer.service';
+import { clientTimings } from '../../../core/device-v2/client-timings';
 import { TaskStatusComponent } from './task-status.component';
 import { TIMER_BLE_ROUTE, timerBleRouteProvider } from './timer-ble-route';
 import { DeviceTimerPage } from './device-timer.page';
@@ -208,6 +209,7 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
         f.advance(elapsed);
         return true;
       });
+      const after = clientTimings.read('timer').records.at(-1)!.id;
       const read = f.timer.refresh();
       await entered.promise;
       await f.timer.refresh();
@@ -217,9 +219,45 @@ describe('Timer route BLE deadline before delayed timer delivery', () => {
       expect(f.route.hasCredential).toHaveBeenCalledTimes(2);
       expect(f.radio.ensureReady).toHaveBeenCalledOnce();
       expect(f.bootstrap).toHaveBeenCalledTimes(elapsed === 3000 ? 1 : 2);
-      if (elapsed === 500) expect(f.timer.timings.refreshMs).toBe(500);
+      expect(f.timer.timings.refreshMs).toBe(elapsed);
+      const traces = clientTimings.read('timer').records.filter(r => r.id > after);
+      expect(traces).toHaveLength(1);
+      expect(traces[0]).toMatchObject({
+        operation: 'refresh', outcome: 'failure', elapsedMs: elapsed, phases: { refreshMs: elapsed },
+      });
       expect(f.prepareTask).not.toHaveBeenCalled();
       expect(f.stored()).toBeNull();
+    } finally { gate.resolve(); f.close(); }
+  });
+
+  it('settles a pending local recheck once on close and ignores its late result after reopening', async () => {
+    const f = deadlineRoute(), gate = deferred(), entered = deferred(), returned = deferred();
+    try {
+      f.bootstrap.mockRejectedValue(Error('TASK_BOOTSTRAP_STATUS_UNAVAILABLE'));
+      await f.timer.open(id);
+      f.route.hasCredential.mockImplementationOnce(async () => {
+        entered.resolve(); await gate.promise; returned.resolve(); return true;
+      });
+      const after = clientTimings.read('timer').records.at(-1)!.id;
+      const traces = () => clientTimings.read('timer').records.filter(r => r.id > after);
+      const read = f.timer.refresh();
+      await entered.promise;
+      expect(traces()).toMatchObject([{ operation: 'refresh', outcome: 'running' }]);
+      expect(f.timer.timings.refreshMs).toBeNull();
+      f.advance(125);
+      f.timer.close();
+      await read;
+      expect(traces()).toMatchObject([{
+        operation: 'refresh', outcome: 'cancelled', elapsedMs: 125, phases: { refreshMs: 125 },
+      }]);
+      await f.timer.open(id);
+      const reopened = traces();
+      expect(reopened).toHaveLength(3);
+      f.advance(100);
+      gate.resolve(); await returned.promise;
+      await Promise.resolve();
+      expect(traces()).toEqual(reopened);
+      expect(f.bootstrap).toHaveBeenCalledTimes(2);
     } finally { gate.resolve(); f.close(); }
   });
 

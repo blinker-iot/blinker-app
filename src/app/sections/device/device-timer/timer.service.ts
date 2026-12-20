@@ -378,7 +378,7 @@ export class TimerService implements OnDestroy {
     if (!this.foreground) { this.resumeId = id; return; }
     const generation = this.viewGeneration;
     let deadline = performance.now() + OPERATION_BUDGET_MS;
-    const started = performance.now(), timing = clientTimings.begin('timer', 'open');
+    const started = performance.now(), timing = clientTimings.begin('timer', 'open', started);
     let bootstrapStarted: number | undefined, bootstrapMs: number | null = 0;
     let journalStarted: number | undefined, journalMs: number | null = null;
     let inherited = false;
@@ -437,7 +437,7 @@ export class TimerService implements OnDestroy {
       // open measures preparation only; the existing refresh owns list I/O.
       timing.finish('success', preparation()); this.activeTimings.delete(timing);
       if (inherited && handoff) this.notice = handoff.notice;
-      await this.readTable(inherited, deadline, performance.now(), this.direct ? started : undefined);
+      await this.readTable(inherited, deadline, performance.now(), { openingStarted: this.direct ? started : undefined });
     } catch (error) {
       timing.finish(generation === this.viewGeneration ? 'failure' : 'cancelled', preparation());
       if (generation === this.viewGeneration) {
@@ -499,8 +499,21 @@ export class TimerService implements OnDestroy {
       if (this.id) await this.open(this.id, this.view);
       return;
     }
+    await this.readTable(false, deadline, started, { recheck });
+  }
+  private markReadbackFailure(error: unknown): void {
+    this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
+    this.error = `回读失败：${this.error}`; this.notice = '';
+  }
+  private async readTable(readback: boolean, deadline: number, started = performance.now(),
+    { openingStarted, recheck }: { openingStarted?: number; recheck?: boolean } = {}): Promise<void> {
+    if (!this.canRefresh || !this.controller) return;
+    const controller = this.controller, operation = ++this.operation;
+    // The manual retry and its local BLE checks share one budget and trace.
+    const timing = clientTimings.begin('timer', 'refresh', started);
+    this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
+    this.timings = { ...this.timings, refreshMs: null, openingReadMs: undefined };
     if (recheck) {
-      const controller = this.controller;
       this.busy = true; this.phase = 'refreshing';
       try {
         const route = this.bleRoute;
@@ -516,28 +529,23 @@ export class TimerService implements OnDestroy {
         if (this.reconnectRequired || !this.directReady()) throw Error('TASK_BLE_CONNECTION_REQUIRED');
         this.journal = journal;
       } catch (error) {
-        if (this.controller === controller) this.retireDirect(taskErrorCode(error));
+        if (this.controller === controller) {
+          // Record the failed read before retiring the link cancels outstanding work.
+          const refreshMs = Math.max(0, performance.now() - started);
+          this.timings = { ...this.timings, refreshMs, openingReadMs: undefined };
+          timing.finish('failure', { refreshMs });
+          this.activeTimings.delete(timing);
+          this.retireDirect(taskErrorCode(error));
+        }
         return;
       } finally {
         if (this.controller === controller) { this.busy = false; this.phase = 'idle'; }
       }
     }
-    await this.readTable(false, deadline, started);
-  }
-  private markReadbackFailure(error: unknown): void {
-    this.state.update(s => ({ ...s, readbackCode: taskErrorCode(error) }));
-    this.error = `回读失败：${this.error}`; this.notice = '';
-  }
-  private async readTable(readback: boolean, deadline: number, started = performance.now(), openingStarted?: number): Promise<void> {
-    if (!this.canRefresh || !this.controller) return;
-    const controller = this.controller, operation = ++this.operation;
-    const timing = clientTimings.begin('timer', 'refresh');
     if (this.direct) this.direct.lostDuringRead = false;
-    this.activeTimings.set(timing, () => timing.finish('cancelled', { refreshMs: performance.now() - started }));
     let read = false, fullTable = false;
     this.state.update(s => ({ ...s, readbackBusy: readback, readbackCode: '' }));
     this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
-    this.timings = { ...this.timings, refreshMs: null, openingReadMs: undefined };
     try {
       this.assertCurrent(controller);
       let assertSession: (() => void) | undefined;
@@ -738,7 +746,7 @@ export class TimerService implements OnDestroy {
     const operation = ++this.operation;
     const deadline = started + OPERATION_BUDGET_MS;
     let dispatched: number | undefined, confirmed = false, finished = false;
-    const timing = clientTimings.begin('timer', operationKind);
+    const timing = clientTimings.begin('timer', operationKind, started);
     this.activeTimings.set(timing, () => timing.finish('cancelled', {
       submissionMs: performance.now() - started,
       dispatchWaitMs: dispatched === undefined ? null : dispatched - started,

@@ -5,6 +5,7 @@ import { DeviceTimerPage } from './device-timer.page';
 import { TimingEditPage } from './timing-edit/timing-edit';
 import { TaskStatusComponent } from './task-status.component';
 import { TimerService } from './timer.service';
+import { clientTimings } from '../../../core/device-v2/client-timings';
 import type { TaskRecord } from '../../../core/device-v2/tasks/contract';
 
 type StatusAction = 'initialize' | 'synchronize' | 'retry';
@@ -200,6 +201,9 @@ describe('Timer final confirmation owns the BLE submission budget', () => {
         expect(f.submissions[0].at).toBe(confirmedAt + 200);
         expect(f.submissions[0].deadline).toBe(confirmedAt + 3000);
         expect(f.timer.timings.submissionMs).toBe(300);
+        expect(clientTimings.read('timer').records.filter(r => r.operation === action).at(-1)).toMatchObject({
+          outcome: 'success', elapsedMs: 300, phases: { submissionMs: 300, dispatchWaitMs: 200, confirmationMs: 100 },
+        });
         expect(f.timer.notice).toBe('下发成功');
       } finally { f.dispose(); }
     });
@@ -214,6 +218,9 @@ describe('Timer final confirmation owns the BLE submission budget', () => {
         expect(f.client.submit).toHaveBeenCalledOnce();
         expect(f.submissions[0].deadline).toBe(3000);
         expect(f.submissions[0].signal.aborted).toBe(true);
+        expect(clientTimings.read('timer').records.filter(r => r.operation === action).at(-1)).toMatchObject({
+          outcome: 'failure', elapsedMs: 3000, phases: { submissionMs: 3000, dispatchWaitMs: 200, confirmationMs: null },
+        });
         expect(f.timer.notice).toBe('');
         expect(f.timer.error).toContain('3 秒');
         expect(f.nav.navigateBack).not.toHaveBeenCalled();
@@ -257,6 +264,9 @@ describe('Timer final confirmation owns the BLE submission budget', () => {
         expect(f.client.submit).toHaveBeenCalledOnce();
         expect(f.submissions[0]).toMatchObject({ at: 3100, deadline: 6100 });
         expect(f.timer.timings.submissionMs).toBe(100);
+        expect(clientTimings.read('timer').records.filter(r => r.operation === action).at(-1)).toMatchObject({
+          outcome: 'success', elapsedMs: 100, phases: { submissionMs: 100, dispatchWaitMs: 0, confirmationMs: 100 },
+        });
         expect(f.timer.notice).toBe('下发成功');
       } finally { f.dispose(); }
     });
