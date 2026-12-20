@@ -367,7 +367,11 @@ export class TimerService implements OnDestroy {
     });
     void link.closed.then(() => {
       if (this.controller === controller && this.direct?.link === link && this.foreground) {
+        // Retiring an owner aborts the read before its catch can report the
+        // failure. Keep it separate from the already confirmed submission.
+        const readback = this.readbackBusy && this.directAllowed();
         this.retireDirect('TASK_BLE_CONNECTION_REQUIRED');
+        if (readback) this.markReadbackFailure(new Error('TASK_BLE_CONNECTION_REQUIRED'));
       }
     });
     return coldWaitMs;
@@ -543,13 +547,16 @@ export class TimerService implements OnDestroy {
       }
     }
     if (this.direct) this.direct.lostDuringRead = false;
-    let read = false, fullTable = false;
+    let read = false, fullTable = false, finished = false;
     this.state.update(s => ({ ...s, readbackBusy: readback, readbackCode: '' }));
     this.busy = !readback; this.phase = readback ? 'readback' : 'refreshing'; this.clearTable(); this.readFailed = false; this.error = ''; this.lastCode = '';
     try {
       this.assertCurrent(controller);
       let assertSession: (() => void) | undefined;
       const observeCapacity = (capacity: number, check?: () => void) => {
+        // A timed-out child can still deliver progress while this page owns
+        // the same route. Never repopulate a failed read's capacity hint.
+        if (finished || performance.now() >= deadline) return;
         this.assertOperation(controller, operation);
         assertSession = check;
         this.state.update(s => ({ ...s, observedCapacity: capacity }));
@@ -604,6 +611,7 @@ export class TimerService implements OnDestroy {
       }
     }
     finally {
+      finished = true;
       if (this.controller === controller && this.operation === operation) {
         const ended = performance.now();
         this.timings = { ...this.timings, refreshMs: Math.max(0, ended - started),
@@ -764,10 +772,19 @@ export class TimerService implements OnDestroy {
         timing.update({ dispatchWaitMs: this.timings.dispatchWaitMs });
       }, deadline), deadline, 'TASK_SUBMISSION_TIMEOUT');
       this.assertOperation(controller, operation);
-      confirmed = true;
       const now = performance.now();
       this.timings = { ...this.timings, submissionMs: Math.max(0, now - started),
         confirmationMs: dispatched === undefined ? null : Math.max(0, now - dispatched), evidence: response.evidence };
+      // The client has already verified the response and settled the exact
+      // intent. A slow final route check cannot make it eligible for replay.
+      this.journal = authorityRecovery ? { ...this.journal, authority: undefined, held: true } : { held: false };
+      if (bleDispatch && now >= deadline) {
+        const receipt = response.evidence === 'historical' ? '已收到历史确认' : '已收到设备确认';
+        this.lastCode = 'TASK_SUBMISSION_TIMEOUT';
+        this.error = (authorityRecovery ? '授权同步' : '') + receipt + '，但页面核对已达 3 秒时限。请手动查询当前任务，勿重复下发。';
+        return false;
+      }
+      confirmed = true;
       timing.finish('success', { submissionMs: this.timings.submissionMs,
         dispatchWaitMs: this.timings.dispatchWaitMs, confirmationMs: this.timings.confirmationMs }, response.evidence);
       this.activeTimings.delete(timing);
@@ -776,8 +793,6 @@ export class TimerService implements OnDestroy {
         ? (response.evidence === 'historical' ? '下发成功：授权同步已有历史确认；原操作仍需核对，不会自动重提。'
           : '下发成功：设备已确认授权同步；原操作仍需核对，不会自动重提。')
         : response.evidence === 'historical' ? '原请求下发成功（历史确认）；仍需回读核对当前任务。' : '下发成功';
-      // Client.submit only resolves after verified response + exact journal settlement.
-      this.journal = authorityRecovery ? { ...this.journal, authority: undefined, held: true } : { held: false };
       if (!refreshAfter) submissionHandoff.set(this.client, { scope: JSON.stringify(this.account), id: this.id, grant: this.direct?.scope,
         notice: this.notice, expires: performance.now() + OPERATION_BUDGET_MS });
     } catch (error) {

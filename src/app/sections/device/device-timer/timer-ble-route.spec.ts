@@ -1310,6 +1310,36 @@ describe('Timer route BLE ownership', () => {
     } finally { f.timer.ngOnDestroy(); }
   });
 
+  it('keeps an interrupted BLE readback distinct from the confirmed write when its owner closes', async () => {
+    const f = fixture(), started = deferred(), late = deferred();
+    try {
+      await f.timer.open(id);
+      f.client.submit.mockResolvedValueOnce({ evidence: 'fresh' });
+      f.client.snapshot.mockImplementationOnce(async () => {
+        started.resolve(); await late.promise;
+        return { catalog: { targets: [], capacity: 2 }, table: { revision: 4, records: [] } };
+      });
+      expect(await f.timer.write({ operation: 'remove', taskId: 7, expectedRevision: 3 })).toBe(true);
+      await started.promise;
+      expect(f.timer.readbackBusy).toBe(true);
+      const owner = f.route.open.mock.results[0].value;
+      owner.close(); await owner.closed;
+      expect(f.timer.readbackBusy).toBe(false);
+      expect(f.timer.ready).toBe(false);
+      expect(f.timer.notice).toBe('');
+      expect(f.timer.error).toContain('回读失败');
+      expect(f.timer.readbackCode).toBe('TASK_BLE_CONNECTION_REQUIRED');
+      expect(f.timer.canRefresh).toBe(true);
+      await f.timer.refresh();
+      late.resolve(); await Promise.resolve();
+      expect(f.timer.readbackCode).toBe('');
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.revision).toBe(3);
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { late.resolve(); f.timer.ngOnDestroy(); }
+  });
+
   it('keeps a failed reconnect after an editor confirmation in the readback lane', async () => {
     const f = fixture();
     try {
@@ -1424,6 +1454,68 @@ describe('Timer route BLE ownership', () => {
       expect(f.client.submit).toHaveBeenCalledOnce();
       expect(f.client.retry).not.toHaveBeenCalled();
     } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it.each([2999, 3000, 3001])('checks the BLE submission deadline after the final route check at %i ms', async elapsed => {
+    const f = fixture();
+    let now = 0;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      await f.timer.open(id);
+      f.client.submit.mockImplementationOnce(async () => {
+        // The carrier completes within budget. The final page-side checks
+        // still run before a success notice can be published.
+        now = 2998;
+        f.route.allowed.mockImplementationOnce(() => { now = elapsed; return true; });
+        return { evidence: 'fresh' };
+      });
+      const accepted = await f.timer.write({ operation: 'remove', taskId: 7, expectedRevision: 3 }, false);
+      expect(f.timer.timings.submissionMs).toBe(elapsed);
+      expect(accepted).toBe(elapsed < 3000);
+      expect(f.timer.notice).toBe(elapsed < 3000 ? '下发成功' : '');
+      if (!accepted) {
+        expect(f.timer.error).toContain('已收到设备确认');
+        expect(f.timer.error).toContain('3 秒');
+        expect(f.timer.error).toContain('勿重复下发');
+        expect(f.timer.timings.evidence).toBe('fresh');
+      }
+      expect(f.timer.busy).toBe(false);
+      expect(f.timer.canRefresh).toBe(true);
+      await f.timer.refresh();
+      expect(f.timer.ready).toBe(true);
+      expect(f.client.submit).toHaveBeenCalledOnce();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { f.timer.ngOnDestroy(); }
+  });
+
+  it.each(['table', 'create'] as const)('ignores a late BLE capacity callback after a %s timeout', async view => {
+    vi.useFakeTimers();
+    const f = fixture(), started = deferred(), late = deferred();
+    try {
+      const read = view === 'table' ? f.client.snapshot : f.client.creationSnapshot;
+      read.mockImplementationOnce(async () => {
+        started.resolve(); await late.promise; throw Error('TASK_CONNECTION_CHANGED');
+      });
+      const opening = f.timer.open(id, view);
+      await started.promise;
+      const [, signal, observe] = read.mock.calls[0] as unknown as [string, AbortSignal, (n: number) => void];
+      observe(4);
+      expect(f.timer.capacityText).toContain('设备容量 4 条');
+      await vi.advanceTimersByTimeAsync(3000);
+      await opening;
+      expect(signal.aborted).toBe(true);
+      expect(f.timer.error).toContain('3 秒');
+      expect(f.timer.capacityText).toBe('容量尚未确认');
+      observe(9);
+      expect(f.timer.capacityText).toBe('容量尚未确认');
+      expect(f.timer.canWrite).toBe(false);
+      await f.timer.refresh();
+      late.resolve(); await Promise.resolve();
+      expect(f.timer.ready).toBe(true);
+      expect(f.timer.capacity).toBe(2);
+      expect(f.client.submit).not.toHaveBeenCalled();
+      expect(f.client.retry).not.toHaveBeenCalled();
+    } finally { late.resolve(); f.timer.ngOnDestroy(); }
   });
 
   it.each(['table', 'create'] as const)('does not publish a %s projection that overran its original read deadline', async view => {
