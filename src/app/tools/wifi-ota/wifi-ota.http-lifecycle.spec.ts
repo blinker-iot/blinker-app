@@ -1,4 +1,8 @@
 import 'zone.js';
+import { provideZoneChangeDetection } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { provideIonicAngular } from '@ionic/angular/standalone';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WifiOtaPage } from './wifi-ota.page';
 const request = vi.hoisted(() => vi.fn());
@@ -66,6 +70,128 @@ describe('HTTP OTA upload lifecycle', () => {
     expect(page.progress).toBe(100);
     expect(page.isBusy).toBe(false);
   });
+
+  it('retires the previous HTTP result on manual edits without attributing it to another target', async () => {
+    TestBed.configureTestingModule({ imports: [WifiOtaPage], providers: [
+      provideZoneChangeDetection(), provideRouter([]), provideIonicAngular({ animated: false }),
+    ] });
+    const view = TestBed.createComponent(WifiOtaPage);
+    const page = view.componentInstance;
+    const el = view.nativeElement as HTMLElement;
+    Object.defineProperty(page, 'isNative', { value: false });
+    view.autoDetectChanges();
+    await view.whenStable();
+    const target = { id: 'one', name: '设备一', host: 'one.invalid', port: 8080,
+      uploadPath: '/sketch', username: 'demo', password: 'demo', txt: {} };
+    page.targets = [target];
+    page.firmwareFile = new File(['synthetic'], 'fixture.bin');
+    for (const [selector, value, changedTarget] of [
+      ['.host-field input', 'two.invalid', true],
+      ['.port-field input', '8888', true],
+      ['input[placeholder="/sketch"]', '/other', true],
+      ['input[autocomplete="username"]', 'other', false],
+      ['input[autocomplete="current-password"]', 'updated', false],
+      ['.timeout-field input', '90', false],
+      ['.toggle-chip', '', true],
+    ] as const) {
+      page.selectTarget(target);
+      view.detectChanges();
+      await view.whenStable();
+      const done = page.upload();
+      const current = ControlledRequest.last;
+      current.complete();
+      await done;
+      view.detectChanges();
+      expect(el.querySelector('.ota-status.success')).not.toBeNull();
+      if (selector === '.toggle-chip') {
+        el.querySelector<HTMLButtonElement>(selector)!.click();
+      } else {
+        const field = el.querySelector<HTMLInputElement>(selector)!;
+        field.value = value;
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+      view.detectChanges();
+      await view.whenStable();
+      if (selector === '.host-field input') expect(page.targetPreview).toContain('two.invalid');
+      expect(el.querySelector('.ota-status.success'), selector).toBeNull();
+      expect(page.statusMessage, selector).not.toContain('已上传');
+      expect(page.progress, selector).toBe(0);
+      if (changedTarget) expect(page.selectedTargetId, selector).toBe('');
+      expect(ControlledRequest.last).toBe(current);
+    }
+  });
+
+  it('keeps the transfer intact while busy and resets progress on file replacement', async () => {
+    const { page } = fixture();
+    const file = new File(['updated'], 'other.bin');
+    const choose = () => page.chooseFirmware({ target: { files: [file], value: '' } } as unknown as Event);
+    const done = page.upload();
+    const current = ControlledRequest.last;
+    current.progress();
+    const progress = page.progress;
+    page.toggleHttps();
+    page.clearFirmware();
+    await choose();
+    expect(page.state).toBe('uploading');
+    expect(page.progress).toBe(progress);
+    expect(page.useHttps).toBe(false);
+    expect(page.firmwareFile?.name).toBe('fixture.bin');
+    expect(current.abort).not.toHaveBeenCalled();
+    current.complete();
+    await done;
+    page.clearFirmware();
+    await choose();
+    expect(page.firmwareFile).toBe(file);
+    expect(page.state).toBe('idle');
+    expect(page.progress).toBe(0);
+  });
+
+  it('does not attribute a rejection to a different endpoint after a manual edit', async () => {
+    const { page } = fixture();
+    const done = page.upload();
+    const current = ControlledRequest.last;
+    current.status = 400;
+    current.responseText = 'rejected by first target';
+    current.onload!();
+    await done;
+    expect(page.state).toBe('error');
+    expect(page.statusDetail).toContain('400');
+    page.host = 'other.invalid';
+    page.connectionEdited(true);
+    expect(page.state).toBe('idle');
+    expect(page.progress).toBe(0);
+    expect(page.statusDetail).toBe('');
+    expect(ControlledRequest.last).toBe(current);
+  });
+
+  it('resets stale transfer progress when switching to discovery', async () => {
+    const { page } = fixture();
+    const done = page.upload();
+    ControlledRequest.last.complete();
+    await done;
+    await page.startDiscovery(); // Browser has no discovery plugin.
+    expect(page.state).toBe('error');
+    expect(page.statusMessage).toBe('自动发现不可用');
+    expect(page.progress).toBe(0);
+  });
+
+  for (const outcome of ['cancel', 'timeout'] as const) {
+    it(`keeps the ${outcome} warning after editing the target and replacing the file`, async () => {
+      const { page } = fixture();
+      const done = page.upload();
+      const current = ControlledRequest.last;
+      if (outcome === 'cancel') page.cancelUpload();
+      current.ontimeout!();
+      await done;
+      page.toggleHttps();
+      page.clearFirmware();
+      const files = [new File(['updated'], 'other.bin')];
+      await page.chooseFirmware({ target: { files, value: '' } } as unknown as Event);
+      expect(page.statusDetail).toMatch(/核对.*上次目标设备.*版本/);
+      expect(page.progress).toBe(0);
+      expect(ControlledRequest.last).toBe(current);
+    });
+  }
 
   it('a 200 resolved just before cancellation cannot overwrite the cancelled outcome', async () => {
     const { page } = fixture();

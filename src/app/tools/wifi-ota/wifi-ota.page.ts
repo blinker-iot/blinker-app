@@ -104,6 +104,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   state: WifiOtaState = 'idle';
   progress = 0;
+  private unconfirmedUpload = false;
   statusMessage = '请选择固件并填写目标地址';
   statusDetail = '';
   isScanning = false;
@@ -217,9 +218,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   async startDiscovery(): Promise<void> {
     if (this.isBusy || this.signedMode) return;
     if (!this.isNative) {
-      this.state = 'error';
-      this.statusMessage = '自动发现不可用';
-      this.statusDetail = '浏览器不支持 mDNS 扫描，请手动填写设备地址';
+      this.resetStatus('自动发现不可用', '浏览器不支持 mDNS 扫描，请手动填写设备地址', 'error');
       return;
     }
 
@@ -228,8 +227,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     const session = ++this.scanSession;
     this.targets = [];
     this.isScanning = true;
-    this.statusMessage = '正在搜索局域网 OTA 设备…';
-    this.statusDetail = '通过 _arduino._tcp mDNS 服务发现';
+    this.resetStatus('正在搜索局域网 OTA 设备…', '通过 _arduino._tcp mDNS 服务发现');
 
     try {
       this.discoverListener = await Mdns.addListener('discover', (event) => {
@@ -264,11 +262,11 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     } catch (error) {
       if (session !== this.scanSession) return;
       await this.removeDiscoveryListeners();
+      if (session !== this.scanSession || this.destroyed || this.isBusy) return;
       this.isScanning = false;
-      this.state = 'error';
-      this.statusMessage = '自动发现不可用';
-      this.statusDetail = this.errorMessage(error);
-      await this.showToast(this.statusDetail);
+      const detail = this.errorMessage(error);
+      this.resetStatus('自动发现不可用', detail, 'error');
+      await this.showToast(detail);
     }
   }
 
@@ -284,13 +282,11 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     }
     await this.removeDiscoveryListeners();
 
-    if (wasScanning && updateStatus && !this.destroyed && !this.isBusy && !this.isScanning) {
-      this.statusMessage = this.targets.length
-        ? `发现 ${this.targets.length} 台 OTA 设备`
-        : '未发现 OTA 设备';
-      this.statusDetail = this.targets.length
-        ? '选择设备可自动填入连接参数'
-        : '可在下方手动填写 IP 地址';
+    if (wasScanning && updateStatus && !this.destroyed && !this.isBusy && !this.isScanning && this.state === 'idle') {
+      this.resetStatus(
+        this.targets.length ? `发现 ${this.targets.length} 台 OTA 设备` : '未发现 OTA 设备',
+        this.targets.length ? '选择设备可自动填入连接参数' : '可在下方手动填写 IP 地址'
+      );
     }
   }
 
@@ -305,8 +301,22 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     this.resetStatus(`已选择 ${target.name}`);
   }
 
+  connectionEdited(targetChanged = false): void {
+    if (this.destroyed || this.isBusy || this.signedMode) return;
+    if (targetChanged) this.selectedTargetId = '';
+    if (this.isScanning) return;
+    // Keep actionable errors while editing settings for the same endpoint.
+    if (!targetChanged && this.state === 'error' && !this.unconfirmedUpload) {
+      this.progress = 0;
+      return;
+    }
+    this.resetStatus(this.firmwareFile ? '固件已就绪，请确认 OTA 目标' : '请选择固件并填写目标地址');
+  }
+
   toggleHttps(): void {
-    if (!this.isBusy) this.useHttps = !this.useHttps;
+    if (this.destroyed || this.isBusy || this.signedMode) return;
+    this.useHttps = !this.useHttps;
+    this.connectionEdited(true);
   }
 
   async upload(): Promise<void> {
@@ -323,6 +333,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     this.saveTarget();
     const attempt: HttpUpload = { awaitingResponse: false };
     this.activeUpload = attempt;
+    this.unconfirmedUpload = false;
     const file = this.firmwareFile;
     this.setState(
       'preparing',
@@ -355,6 +366,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       );
     } catch (error) {
       if (attempt !== this.activeUpload) return;
+      this.unconfirmedUpload = attempt.awaitingResponse;
       this.setState(
         'error',
         this.progress,
@@ -371,6 +383,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     if (!request || !this.isBusy) return;
     this.activeUpload = undefined;
     request.abort();
+    this.unconfirmedUpload = true;
     this.setState('cancelled', this.progress, '已停止本机上传',
       '无法确认设备是否已收到固件。请先核对设备运行版本，再决定是否重新上传。');
   }
@@ -403,14 +416,12 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   private handleDiscoveryError(event: MdnsErrorEvent): void {
     if (event.code !== 'MDNS_WATCH_FAILED') {
-      this.statusDetail = this.errorMessage(event);
+      this.resetStatus(this.statusMessage, this.errorMessage(event));
       this.cdr.detectChanges();
       return;
     }
 
-    this.state = 'error';
-    this.statusMessage = '自动发现不可用';
-    this.statusDetail = this.errorMessage(event);
+    this.resetStatus('自动发现不可用', this.errorMessage(event), 'error');
     void this.stopDiscovery(false);
   }
 
@@ -624,11 +635,13 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     this.cdr.detectChanges();
   }
 
-  private resetStatus(message: string): void {
-    this.state = 'idle';
+  private resetStatus(message: string, detail = '', state: 'idle' | 'error' = 'idle'): void {
+    this.state = state;
     this.progress = 0;
     this.statusMessage = message;
-    this.statusDetail = '';
+    this.statusDetail = this.unconfirmedUpload
+      ? [detail, '上次上传结果未确认，请先核对上次目标设备的运行版本，再决定是否重新上传。'].filter(Boolean).join(' ')
+      : detail;
   }
 
   private clearScanTimer(): void {
