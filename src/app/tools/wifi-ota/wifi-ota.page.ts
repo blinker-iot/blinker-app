@@ -53,6 +53,11 @@ interface WifiOtaTarget {
   txt: Record<string, string>;
 }
 
+interface HttpUpload {
+  request?: XMLHttpRequest;
+  awaitingResponse: boolean;
+}
+
 interface UploadResponse {
   status: number;
   body: string;
@@ -113,7 +118,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   private discoverListener?: PluginListenerHandle;
   private errorListener?: PluginListenerHandle;
   private scanSession = 0;
-  private activeRequest?: XMLHttpRequest;
+  private activeUpload?: HttpUpload;
   private destroyed = false;
 
   constructor(
@@ -146,6 +151,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
 
   get canUpload(): boolean {
     return (
+      !this.destroyed &&
       !!this.firmwareFile &&
       !this.signedMode &&
       !!this.host.trim() &&
@@ -155,7 +161,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   get canCancelUpload(): boolean {
-    return !!this.activeRequest && this.isBusy;
+    return !!this.activeUpload?.request && this.isBusy && !this.destroyed;
   }
 
   get validPort(): boolean {
@@ -178,7 +184,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     const input = event.target as HTMLInputElement;
     const file = input.files?.[0];
     input.value = '';
-    if (!file) return;
+    if (!file || this.destroyed || this.isBusy) return;
 
     if (!file.name.toLowerCase().endsWith('.bin')) {
       await this.showToast('请选择 .bin 固件文件');
@@ -218,6 +224,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     }
 
     await this.stopDiscovery(false);
+    if (this.destroyed || this.isBusy || this.signedMode) return;
     const session = ++this.scanSession;
     this.targets = [];
     this.isScanning = true;
@@ -277,7 +284,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     }
     await this.removeDiscoveryListeners();
 
-    if (wasScanning && updateStatus) {
+    if (wasScanning && updateStatus && !this.destroyed && !this.isBusy && !this.isScanning) {
       this.statusMessage = this.targets.length
         ? `发现 ${this.targets.length} 台 OTA 设备`
         : '未发现 OTA 设备';
@@ -303,7 +310,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
   }
 
   async upload(): Promise<void> {
-    if (!this.canUpload || !this.firmwareFile) return;
+    if (!this.canUpload || !this.firmwareFile || this.activeUpload) return;
 
     let targetUrl: string;
     try {
@@ -314,6 +321,9 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     }
 
     this.saveTarget();
+    const attempt: HttpUpload = { awaitingResponse: false };
+    this.activeUpload = attempt;
+    const file = this.firmwareFile;
     this.setState(
       'preparing',
       3,
@@ -322,17 +332,15 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     );
 
     try {
+      if (this.isScanning) await this.stopDiscovery(false);
+      if (attempt !== this.activeUpload) return;
       this.setState('uploading', 8, '正在连接 OTA 设备', targetUrl);
       const response = this.isNative
-        ? await this.uploadNative(targetUrl, this.firmwareFile)
-        : await this.uploadBrowser(targetUrl, this.firmwareFile);
-
-      this.setState(
-        'verifying',
-        90,
-        '设备正在写入并校验固件',
-        response.body || `HTTP ${response.status}`
-      );
+        ? await this.uploadNative(targetUrl, file, attempt)
+        : await this.uploadBrowser(targetUrl, file, attempt);
+      if (attempt !== this.activeUpload) return;
+      // A response confirms the HTTP exchange, not the image that booted.
+      attempt.awaitingResponse = false;
       if (response.status !== 200) {
         throw new Error(
           `HTTP ${response.status}：${response.body || '设备拒绝升级'}`
@@ -342,36 +350,38 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       this.setState(
         'success',
         100,
-        'WiFi OTA 升级完成',
-        '设备已接收固件并将自动重启'
+        '固件已上传',
+        '请在设备重启后核对运行版本，确认升级是否生效。'
       );
     } catch (error) {
-      if (this.state === 'cancelled') return;
+      if (attempt !== this.activeUpload) return;
       this.setState(
         'error',
         this.progress,
-        'WiFi OTA 升级失败',
-        this.errorMessage(error)
+        attempt.awaitingResponse ? '无法确认设备是否已收到固件' : '固件上传失败',
+        attempt.awaitingResponse ? '请先核对设备状态和运行版本，再决定是否重新上传。' : this.errorMessage(error)
       );
     } finally {
-      this.activeRequest = undefined;
+      if (attempt === this.activeUpload) this.activeUpload = undefined;
     }
   }
 
   cancelUpload(): void {
-    if (!this.activeRequest || !this.isBusy) return;
-    this.state = 'cancelled';
-    this.statusMessage = '上传已取消';
-    this.statusDetail = '设备不会启用未完成的固件';
-    this.activeRequest.abort();
-    this.activeRequest = undefined;
+    const request = this.activeUpload?.request;
+    if (!request || !this.isBusy) return;
+    this.activeUpload = undefined;
+    request.abort();
+    this.setState('cancelled', this.progress, '已停止本机上传',
+      '无法确认设备是否已收到固件。请先核对设备运行版本，再决定是否重新上传。');
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    const request = this.activeUpload?.request;
+    this.activeUpload = undefined;
+    request?.abort();
     this.clearScanTimer();
-    void this.stopDiscovery();
-    this.activeRequest?.abort();
+    void this.stopDiscovery(false);
   }
 
   private handleDiscovery(result: MdnsWatchEvent): void {
@@ -431,8 +441,9 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     };
   }
 
-  private async uploadNative(url: string, file: File): Promise<UploadResponse> {
+  private async uploadNative(url: string, file: File, attempt: HttpUpload): Promise<UploadResponse> {
     const base64 = await this.readFileAsBase64(file);
+    if (attempt !== this.activeUpload) throw new Error('上传已取消');
     this.setState(
       'uploading',
       10,
@@ -440,6 +451,8 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       '原生网络传输进行中，请保持在当前页面'
     );
 
+    if (attempt !== this.activeUpload) throw new Error('上传已取消');
+    attempt.awaitingResponse = true;
     const response: HttpResponse = await CapacitorHttp.request({
       url,
       method: 'POST',
@@ -459,10 +472,10 @@ export class WifiOtaPage implements OnInit, OnDestroy {
     return { status: response.status, body: this.responseText(response.data) };
   }
 
-  private uploadBrowser(url: string, file: File): Promise<UploadResponse> {
+  private uploadBrowser(url: string, file: File, attempt: HttpUpload): Promise<UploadResponse> {
     return new Promise((resolve, reject) => {
       const request = new XMLHttpRequest();
-      this.activeRequest = request;
+      attempt.request = request;
       request.open('POST', url, true);
       request.timeout = Math.max(10, Number(this.timeoutSeconds) || 60) * 1000;
       request.responseType = 'text';
@@ -472,7 +485,7 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       }
 
       request.upload.onprogress = (event) => {
-        if (!event.lengthComputable) return;
+        if (attempt !== this.activeUpload || !event.lengthComputable || !event.total) return;
         this.zone.run(() => {
           const sentPercent = Math.floor((event.loaded / event.total) * 100);
           this.progress = 10 + Math.floor(sentPercent * 0.75);
@@ -490,7 +503,9 @@ export class WifiOtaPage implements OnInit, OnDestroy {
       request.ontimeout = () =>
         reject(new Error(`上传超时（${this.timeoutSeconds} 秒）`));
       request.onabort = () => reject(new Error('上传已取消'));
+      if (attempt !== this.activeUpload) throw new Error('上传已取消');
       request.send(file);
+      attempt.awaitingResponse = true;
     });
   }
 
