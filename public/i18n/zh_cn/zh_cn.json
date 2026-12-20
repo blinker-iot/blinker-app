@@ -119,6 +119,7 @@
       "STATE_checking": "正在检查更新",
       "STATE_waiting": "等待原请求结束",
       "STATE_current": "当前已是最新版本",
+      "STATE_unchanged": "更新服务未要求升级，当前版本未变",
       "STATE_available": "发现更新",
       "STATE_downloading": "正在下载",
       "STATE_ready": "已准备好更新",

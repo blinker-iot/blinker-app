@@ -78,7 +78,7 @@ register('startup sees the native selection made before the final listener was a
   return add(name,cb);
  };
  await Promise.all([h.service.init(),h.service.init()]);
- assert.equal(h.events.size,7);
+ assert.equal(h.events.size,9);
  assert.equal(h.service.state.phase,'ready');assert.equal(h.service.state.nativeWorking,false);
  assert.equal(h.service.state.availableVersion,h.candidate.version);
  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
@@ -114,7 +114,7 @@ register('a terminal native selection can be checked again without applying or d
   await h.service.init();
   assert.equal(h.service.state.currentVersion,h.active.version);
   assert.equal(h.service.state.error,'apply');assert.equal(h.service.state.availableVersion,'');
-  assert.equal(h.events.size,7);assert.deepEqual(h.calls,[]);
+  assert.equal(h.events.size,9);assert.deepEqual(h.calls,[]);
   await h.service.applyUpdate();await h.service.checkUpdate(true);
   assert.deepEqual(h.calls,[['trigger']]);
   const newer={...h.candidate,id:'fresh-copy',version:'3.0'};
@@ -266,6 +266,78 @@ register('missing or unavailable native queue cannot fall back to an unverified 
   if(result)h.native.triggerUpdateCheck=async()=>result;
   await h.service.init();await h.service.checkUpdate(true);
   assert.equal(h.service.state.error,'check');assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ }
+});
+function emitNoChange(h,bundle=h.active) {
+ h.events.get('noNeedUpdate')({bundle});
+ h.events.get('appReady')({status:'No need to update',bundle});
+}
+function sameVersionHost() {
+ const h=harness({nativeAuto:true});delete h.host.manualFeedVerified;
+ Object.assign(h.active,{id:'current-v2',version:'3.0.156',checksum:'1'.repeat(64)});
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+ return h;
+}
+register('Android ordinary same-version response reconciles the running bundle without a new job',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ for(const early of [false,true]){
+  const h=sameVersionHost(),enqueue=h.native.triggerUpdateCheck;
+  if(early)h.native.triggerUpdateCheck=async()=>{emitNoChange(h);return enqueue();};
+  await h.service.init();await h.service.checkUpdate(true);
+  if(!early)emitNoChange(h);
+  await turn();assert.equal(h.service.state.phase,'unchanged');
+  t.mock.timers.tick(15000);await turn();
+  assert.equal(h.service.state.phase,'unchanged');assert.equal(h.service.state.error,null);
+  assert.equal(h.service.currentVersion,h.active.version);assert.equal(h.service.hasNewVersion,false);
+  assert.deepEqual(h.calls,[['trigger']]);h.service.ngOnDestroy();
+ }
+});
+register('neither retained appReady nor noNeedUpdate alone confirms a check or carries across visits',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=sameVersionHost(),add=h.native.addListener;
+ const ready={status:'No need to update',bundle:h.active};
+ h.native.addListener=async(name,cb)=>{if(name==='appReady')cb(ready);return add(name,cb);};
+ await h.service.init();assert.equal(h.service.state.phase,'idle');
+ await h.service.checkUpdate(true);
+ h.events.get('noNeedUpdate')({bundle:h.active});
+ h.pause();h.resume();await turn();await h.service.checkUpdate(true);
+ h.events.get('appReady')(ready);
+ h.events.get('noNeedUpdate')({bundle:h.active});
+ await turn();assert.equal(h.service.state.phase,'checking');
+ t.mock.timers.tick(15000);await turn();emitNoChange(h);await turn();
+ assert.equal(h.service.state.error,'check');
+ assert.deepEqual(h.calls,[['trigger'],['trigger']]);h.service.ngOnDestroy();
+});
+register('same-version fallback requires exact native events, a new queue and unchanged verified identity',async()=>{
+ for(const change of ['already_running','mismatched-id','checksum','status','message','current','pending','next']){
+  const h=sameVersionHost();
+  if(change==='already_running')h.native.triggerUpdateCheck=async()=>({status:'already_running',queued:false});
+  await h.service.init();await h.service.checkUpdate(true);
+  const bundle={...h.active};
+  if(change==='mismatched-id')bundle.id='old';
+  if(change==='checksum')bundle.checksum='other';
+  if(change==='status')bundle.status='pending';
+  if(change==='current'||change==='pending')h.native.current=async()=>({bundle:{...h.active,...(change==='current'?{checksum:'other'}:{status:'pending'})}});
+  if(change==='next'){h.native.list=async()=>({bundles:[h.candidate]});h.native.getNextBundle=async()=>h.candidate;}
+  h.events.get('noNeedUpdate')({bundle});
+  h.events.get('appReady')({bundle:h.active,status:change==='message'?'disabled':'No need to update'});
+  await turn();
+  assert.notEqual(h.service.state.phase,'unchanged',change);assert.notEqual(h.service.state.phase,'current',change);
+  if(change==='next')assert.equal(h.service.state.phase,'ready');
+  h.service.ngOnDestroy();
+ }
+});
+register('same-version notifications cannot mask failure, worker progress or a stale reconciliation',async()=>{
+ for(const event of ['failed','blocked','downloadFailed','updateFailed','download']){
+  const h=sameVersionHost(),read=deferred();
+  await h.service.init();await h.service.checkUpdate(true);
+  h.native.list=()=>read.promise;
+  emitNoChange(h);await turn();
+  if(event==='failed'||event==='blocked')h.events.get('updateCheckResult')({kind:event,bundle:h.active});
+  else h.events.get(event)({version:h.active.version,percent:24});
+  emitNoChange(h);read.resolve({bundles:[h.active]});await turn();
+  assert.equal(h.service.state.phase,event==='download'?'downloading':'error',event);
+  assert.deepEqual(h.calls,[['trigger']]);h.service.ngOnDestroy();
  }
 });
 register('a native queue with no result expires observation and permits a later explicit check',async t=>{

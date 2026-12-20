@@ -119,6 +119,7 @@
       "STATE_checking": "Checking for updates",
       "STATE_waiting": "Waiting for the original request",
       "STATE_current": "Up to date",
+      "STATE_unchanged": "更新の指示はありません。現在のバージョンを維持しています。",
       "STATE_available": "Update available",
       "STATE_downloading": "Downloading",
       "STATE_ready": "Ready to update",

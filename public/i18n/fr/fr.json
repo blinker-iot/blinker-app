@@ -119,6 +119,7 @@
       "STATE_checking": "Checking for updates",
       "STATE_waiting": "Waiting for the original request",
       "STATE_current": "Up to date",
+      "STATE_unchanged": "Aucune mise à jour demandée. La version reste inchangée.",
       "STATE_available": "Update available",
       "STATE_downloading": "Downloading",
       "STATE_ready": "Ready to update",
