@@ -143,6 +143,81 @@ describe('Panel widget editor layout and preview boundary', () => {
     expect(navigateBack).toHaveBeenCalledWith(page.editorUrl);
   });
 
+  it('keeps a confirmed save distinct from a rejected return navigation', async () => {
+    navigateBack.mockRejectedValueOnce(new Error('internal route error'));
+    await page.save();
+    expect(page.error).toContain('已保存');
+    expect(page.error).toContain('返回');
+    expect(page.error).not.toMatch(/失败|重试|internal/);
+    expect(page.saving).toBe(false);
+    expect(context.save).toHaveBeenCalledOnce();
+  });
+
+  it('retries only the return for an unchanged confirmed draft and accepts a later edit', async () => {
+    navigateBack.mockResolvedValue(false);
+    await page.save();
+    await page.save();
+    expect(navigateBack).toHaveBeenCalledTimes(2);
+    expect(context.save).toHaveBeenCalledOnce();
+    page.updateWidget({ ...original, title: '新的修改' });
+    await page.save();
+    expect(context.save).toHaveBeenCalledTimes(2);
+    expect(context.save).toHaveBeenLastCalledWith(page.widget);
+  });
+
+  it('never reports a removal without an explicit confirmation from the owner', async () => {
+    const unknown = { ...context, error: '保存结果尚未确认，请重新读取。' };
+    contexts.set(unknown);
+    page.ionViewWillEnter();
+    vi.mocked(unknown.remove).mockResolvedValueOnce(false);
+    await page.remove();
+    expect(page.error).toBe(unknown.error);
+    expect(navigateBack).not.toHaveBeenCalled();
+    expect(page.saving).toBe(false);
+  });
+
+  it('explains a cancelled return after removal and never writes the removed widget again', async () => {
+    navigateBack.mockResolvedValueOnce(false);
+    await page.remove();
+    expect(page.error).toContain('已移除');
+    expect(page.error).toContain('返回');
+    expect(page.saving).toBe(false);
+    await page.remove();
+    await page.save();
+    expect(context.remove).toHaveBeenCalledOnce();
+    expect(context.save).not.toHaveBeenCalled();
+  });
+
+  it('locks the confirmed draft until its own return navigation settles', async () => {
+    let finish!: (returned: boolean) => void;
+    navigateBack.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
+    const pending = page.save();
+    await vi.waitFor(() => expect(navigateBack).toHaveBeenCalledOnce());
+    expect(await page.canDeactivate(page.editorUrl)).toBe(true);
+    expect(await page.canDeactivate('/home')).toBe(false);
+    await page.save();
+    await page.remove();
+    finish(true);
+    await pending;
+    expect(context.save).toHaveBeenCalledOnce();
+    expect(context.remove).not.toHaveBeenCalled();
+    expect(page.saving).toBe(false);
+  });
+
+  it('does not navigate away from a new property session when an earlier owner finishes', async () => {
+    let confirm!: (saved: boolean) => void;
+    vi.mocked(context.save).mockReturnValueOnce(new Promise<boolean>(resolve => { confirm = resolve; }));
+    const first = page.save();
+    contexts.set({ ...context, card: { ...context.card, widget: { ...original, title: '本次新草稿' } } });
+    page.ionViewWillEnter();
+    confirm(true);
+    await first;
+    expect(navigateBack).not.toHaveBeenCalled();
+    expect(page.widget!.title).toBe('本次新草稿');
+    expect(page.error).toBe('');
+    expect(page.saving).toBe(false);
+  });
+
   it('does not reuse a different widget context or create a replacement layout', () => {
     contexts.set({ ...context, widgetId: 'another-widget' });
     page.ionViewWillEnter();

@@ -136,6 +136,34 @@ describe('inline panel editor borrowed-session boundary', () => {
     f.noOwnedConnection(); f.noPersistence();
   });
 
+  it('accepts one choice per library opening and allows another display after reopening', () => {
+    const f = setup();
+    f.page.openLibrary();
+    const preset = f.page.catalogue.find(entry => entry.preset.type === 'switch')!;
+    f.page.add(preset.id);
+    f.page.add(preset.id); // second tap while the modal is dismissing
+    expect(f.page.document!.widgets).toHaveLength(3);
+    f.page.openLibrary();
+    f.page.add(preset.id);
+    expect(f.page.document!.widgets).toHaveLength(4);
+    f.page.undo();
+    f.page.undo();
+    expect(f.page.canUndo).toBe(false);
+    expect(f.page.dirty).toBe(false);
+    f.noPersistence();
+  });
+
+  it('delivers a confirmed save to the host even if the success toast cannot be displayed', async () => {
+    const f = setup();
+    f.page.updateWidget({ ...f.document.widgets[0], title: '已保存的电压' });
+    f.showToast.mockRejectedValueOnce(new Error('toast unavailable'));
+    expect(await f.page.save(false)).toBe(true);
+    expect(f.consoles.save).toHaveBeenCalledOnce();
+    expect(f.saved).toHaveBeenCalledOnce();
+    expect(f.page.dirty).toBe(false);
+    expect(f.page.error).toBe('');
+  });
+
   it('adds a second display instance of an existing Manifest field without creating a capability or saving', () => {
     const f = setup(); f.page.openLibrary();
     const preset = f.page.catalogue.find(entry => entry.preset.type === 'switch')!;
