@@ -1,6 +1,7 @@
 import '@angular/compiler';
 import { BehaviorSubject } from 'rxjs';
 import { WiFiProv } from 'capacitor-wifiprov';
+import { WiFiProvCloudBoundary, wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -8,13 +9,14 @@ vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
 } }));
 const granted = { bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' } as const;
 const pages: Esp32ProvisionPage[] = [];
-function setup() {
+function setup(withHotspotName = true) {
   const page = new Esp32ProvisionPage({ run: (cb: () => void) => cb() } as any,
     { detectChanges: vi.fn() } as any, {} as any, {} as any, {} as any,
     { auth: { uuid: 'permission-fixture' }, sessionEpoch: 1 } as any, {} as any,
     { snapshot: { queryParamMap: { get: () => null } } } as any, {} as any, {} as any,
     { active: new BehaviorSubject(true) } as any);
   Object.defineProperty(page, 'nativeSupported', { value: true }); pages.push(page);
+  if (withHotspotName) page.deviceName = 'BLINKER_FIXTURE';
   const acquire = vi.spyOn(page as any, 'acquireDiscovery').mockResolvedValue(undefined);
   const connect = vi.spyOn(page as any, 'connectSession').mockResolvedValue(undefined);
   vi.spyOn(page as any, 'releasePlugin').mockResolvedValue(undefined);
@@ -36,6 +38,24 @@ describe('WiFiProv operation-specific permission prerequisite', () => {
     const f = setup(); f.page.transport = 'softap'; await f.page.startBleScan();
     expect(WiFiProv.requestPermissions).toHaveBeenCalledExactlyOnceWith({ transport: 'ble' });
     expect(f.acquire).toHaveBeenCalledOnce(); expect(WiFiProv.startBleScan).toHaveBeenCalledOnce();
+  });
+
+  it('never submits a default hotspot name but allows the exact name BLINKER_ when entered explicitly', async () => {
+    const f = setup(false);
+    // This permission fixture does not create a native owner or run SDK teardown.
+    const boundary = new WiFiProvCloudBoundary();
+    vi.spyOn(wiFiProvCloudBoundary, 'enter').mockImplementationOnce(() => boundary.enter());
+    f.page.setTransport('softap');
+    await f.page.connectSoftAp();
+    expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(f.page.softApNameError).toContain('请输入');
+    expect(f.page.canOperate).toBe(true);
+    f.page.beginSoftApNameEdit();
+    f.page.editSoftApName('BLINKER_');
+    expect(f.page.softApNameError).toBe('');
+    await f.page.connectSoftAp();
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'BLINKER_' }));
   });
 
   it('asks for SoftAP permissions before creating its SDK device, independently of the UI selector', async () => {

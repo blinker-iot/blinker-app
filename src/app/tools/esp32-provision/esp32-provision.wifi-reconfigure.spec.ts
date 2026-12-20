@@ -338,6 +338,36 @@ describe('explicit same-root system-connected WiFi-only Page', () => {
     await f.connect(); expect(WiFiProv.createDevice).not.toHaveBeenCalled(); expect(f.page.phase).toBe('error'); noIdentityWrites(f);
   });
 
+  it('allows explicit restart after an unanswered manual hotspot capability check and ignores its late reply', async () => {
+    const f = await setup();
+    const stalled = deferred<Awaited<ReturnType<typeof WiFiProv.getCapabilities>>>();
+    vi.mocked(WiFiProv.getCapabilities).mockReturnValueOnce(stalled.promise);
+    const attempt = f.connect();
+    try {
+      await turn();
+      expect(WiFiProv.getCapabilities).toHaveBeenCalledTimes(2);
+      expect(f.page.operationBusy).toBe(true);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.page.operationBusy).toBe(false);
+      expect(f.page.phase).toBe('error');
+      expect(f.page.automaticSoftApUnavailable).toBe(true);
+      expect(f.page.canBeginWifiReconfigure).toBe(false);
+      expect(WiFiProv.getCapabilities).toHaveBeenCalledTimes(2);
+      await f.page.startOver();
+      expect(WiFiProv.getCapabilities).toHaveBeenCalledTimes(3);
+      expect(f.page.canBeginWifiReconfigure).toBe(true);
+    } finally {
+      stalled.resolve({ ...capabilities, softApProvisioning: false, softApSystemConnectedWifiReconfigure: false } as any);
+      await attempt; await turn();
+    }
+    expect(f.page.canBeginWifiReconfigure).toBe(true);
+    expect(f.page.automaticSoftApUnavailable).toBe(false);
+    expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
   it('can begin Local reads after returning from system WLAN without requiring the AP to provide Cloud access', async () => {
     const f = await setup(); expect(f.management.readDeviceContextV2).toHaveBeenCalledOnce();
     f.page.transport = 'ble';

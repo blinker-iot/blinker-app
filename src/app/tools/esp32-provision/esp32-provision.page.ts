@@ -210,7 +210,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   transport: WiFiProvTransport = 'ble';
   readonly security = 1;
   devicePrefix = 'BLINKER_';
-  deviceName = 'BLINKER_';
+  deviceName = '';
   private softApNameAtFocus?: string;
   nearbySoftAp: NearbySoftAp[] = [];
   nearbySoftApScanning = false;
@@ -665,8 +665,16 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     this.capabilityRead = 'pending';
     await this.bindPluginEvents();
     if (!this.current(generation)) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const capabilities = await WiFiProv.getCapabilities();
+      // Teardown waits for initialization. Bound only this read-only query,
+      // never the native session close or a provisioning operation.
+      const capabilities = await Promise.race([
+        WiFiProv.getCapabilities(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new ProvisioningNotice('检查热点连接能力超时，请重新开始。')), 15_000);
+        }),
+      ]);
       if (!this.current(generation)) return;
       if (Capacitor.getPlatform() === 'android'
         && (capabilities?.platform !== 'android' || typeof capabilities.softApProvisioning !== 'boolean')) {
@@ -684,6 +692,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           this.setError(this.errorMessage(error, '无法读取配网插件能力'));
         } else this.cdr.detectChanges();
       }
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   }
 
@@ -875,7 +885,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private hasSoftApName(name: string): boolean {
-    return !!name.trim() && name.trim() !== 'BLINKER_';
+    return !!name.trim();
   }
 
   private retireSoftApDraft(keepNamedPassword: boolean): void {
@@ -1143,6 +1153,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         await this.restartPage(wifiReconfigure ? { account: requestedAccount!, identity: allocationContext(this.reconfigureContext!) } : undefined);
         generation = this.generation;
         if (generation !== previous + 1 || !this.canOperate || this.phase !== 'idle') return;
+        if (this.capabilityRead === 'failed') throw new ProvisioningNotice(this.automaticSoftApNotice);
         assertDeviceV2AccountContext(this.dataService, requestedAccount!);
         if (requestedAccount!.authority !== API.BASE_URL) throw new ProvisioningNotice('配网服务已变化，请手动重新开始');
       }

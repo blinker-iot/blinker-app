@@ -408,6 +408,10 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     const f = await render('softap');
     (await f.read()).flush({ status: 200, data: context }, { headers });
     await f.settle();
+    if (id === 'softap-password') {
+      const name = f.element.querySelector<HTMLInputElement>('#device-name')!;
+      name.value = 'BLINKER_FIXTURE'; name.dispatchEvent(new Event('input')); await f.settle();
+    }
     const input = f.element.querySelector<HTMLInputElement>('#' + id)!;
     input.value = value; input.dispatchEvent(new Event('input')); await f.settle();
     const button = f.automatic();
