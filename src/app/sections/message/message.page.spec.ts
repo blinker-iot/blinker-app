@@ -328,6 +328,72 @@ describe('MessagePage', () => {
     ).not.toBeNull();
   });
 
+  it.each([true, false])('offers one explicit retry for a notification outside the restored list (empty=%s)', async empty => {
+    const target = message({ id: 'remote', unread: false, readAt: 123 });
+    service.items = empty ? [] : [message()];
+    service.getMessage.mockImplementationOnce(async () => {
+      service.errorMessage = '网络连接失败，请检查网络后重试。';
+      service.retryTarget = { detailId: target.id };
+      throw Error('offline');
+    }).mockResolvedValueOnce(target);
+    queryParamMap.next(convertToParamMap({ messageId: target.id }));
+    createFixture();
+    await vi.waitFor(() => expect(page.failedNotification?.id).toBe(target.id));
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const retry = () => element.querySelector<HTMLButtonElement>('[data-testid="notification-open-error"] button:not(.cancel-review)')!;
+    expect(retry().textContent).toContain('重试打开');
+    expect(element.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(element.querySelectorAll('[role="alert"] button')).toHaveLength(2);
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain('网络');
+    service.errorMessage = null;
+    service.retryTarget = undefined;
+    fixture.detectChanges();
+    expect(retry().disabled).toBe(false);
+    expect(element.querySelector('[role="alert"]')?.textContent).not.toContain('网络');
+    expect(service.getMessage).toHaveBeenCalledOnce();
+    active.next(false);
+    retry().click();
+    expect(service.getMessage).toHaveBeenCalledOnce();
+    active.next(true);
+    retry().click();
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(target.id));
+    fixture.detectChanges();
+    expect(retry()).toBeNull();
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('keeps the unread-count retry separate and cancels the failed notification without reading it', async () => {
+    const router = vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    service.items = [message()];
+    service.unreadUnavailable = true;
+    service.getMessage.mockImplementationOnce(async () => {
+      service.errorMessage = '网络连接失败，请检查网络后重试。';
+      service.retryTarget = { detailId: 'remote' };
+      throw Error('offline');
+    });
+    queryParamMap.next(convertToParamMap({ messageId: 'remote' }));
+    createFixture();
+    await vi.waitFor(() => expect(page.failedNotification?.id).toBe('remote'));
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    const count = element.querySelector<HTMLElement>('[role="alert"]:not([data-testid="notification-open-error"])')!;
+    expect(count.textContent).toContain('未读数暂不可用');
+    count.querySelector('button')!.click();
+    await vi.waitFor(() => expect(service.loadFirst).toHaveBeenCalledOnce());
+    expect(page.failedNotification?.id).toBe('remote');
+    const cancel = element.querySelector<HTMLButtonElement>('[data-testid="notification-open-error"] .cancel-review')!;
+    expect(cancel.textContent).toContain('取消');
+    cancel.click();
+    fixture.detectChanges();
+    expect(element.querySelector('[data-testid="notification-open-error"]')).toBeNull();
+    expect(service.dismissDetailRetry).toHaveBeenCalledExactlyOnceWith('remote');
+    expect(router).toHaveBeenCalledWith([], expect.objectContaining({ queryParams: { messageId: null }, replaceUrl: true }));
+    expect(service.getMessage).toHaveBeenCalledOnce();
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
   it('loads detail and marks an unread message before displaying it as read', async () => {
     const item = message({ id: 'message-1', unread: true, readAt: null });
     service.items = [item];
@@ -801,6 +867,7 @@ function createMessageService() {
     items: [] as MessageItem[],
     summary: { total: 0, categories: {}, beforeCursor: null },
     unreadTotal: 0,
+    unreadUnavailable: false,
     hasMore: false,
     hasLoaded: true,
     notificationPending: false,
@@ -808,6 +875,8 @@ function createMessageService() {
     loading: false,
     loadingMore: false,
     errorMessage: null as string | null,
+    retryTarget: undefined as { detailId: string } | undefined,
+    dismissDetailRetry: vi.fn(),
     init: vi.fn().mockResolvedValue(undefined),
     loadFirst: vi.fn().mockResolvedValue(undefined),
     loadMore: vi.fn().mockResolvedValue(undefined),

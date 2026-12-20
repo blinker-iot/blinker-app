@@ -63,9 +63,11 @@ test('message metadata and destructive targets no longer steal the narrow text c
 test('message presentation retains every existing action, retry and deployment gate',()=>{
  const html=read(messages+'.html');
  for(const event of ['closeDetail()','markAllRead()','deleteMessage(detailItem, $event)','retryDetail()',
-  'openInvitation()','loadFirst()','openMessage(message)','deleteMessage(message, $event)',
+  'openInvitation()', "loadFirst('list')", 'retryNotification(failed)', 'cancelNotification(failed)',
+  'openMessage(message)','deleteMessage(message, $event)',
   'refreshMessages($event)','loadMoreMessages($event)'])assert.ok(html.includes(`="${event}"`),event);
- for(const state of ['message-detail-loading','message-loading','message-error','message-empty'])assert.ok(html.includes(`data-testid="${state}"`));
+ assert.equal(html.split(`(click)="loadFirst('list')"`).length - 1, 2, 'Both inbox retries are list-only');
+ for(const state of ['notification-open-error','message-detail-loading','message-loading','message-error','message-empty'])assert.ok(html.includes(`data-testid="${state}"`));
  assert.match(read('src/app/app.routes.ts'),/path: 'message', canMatch: \[deploymentGuard\('messages'\)\]/);
  // Opening a real unread detail has side effects. UI fixtures may not pretend
  // this existing write is a safe read-only native acceptance path.

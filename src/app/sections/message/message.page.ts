@@ -29,6 +29,12 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { MessageItem } from './message.model';
 import { MessageService } from './message.service';
 
+interface FailedNotification {
+  readonly id: string;
+  readonly epoch: number;
+  readonly request: number;
+}
+
 @Component({
   selector: 'app-message',
   templateUrl: './message.page.html',
@@ -115,6 +121,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
   private linkOnEnter?: number;
+  private readonly failedLink = signal<FailedNotification | undefined>(undefined);
   private routeSubscription: Subscription | null = null;
   private notificationReview?: {
     epoch: number;
@@ -179,6 +186,30 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   get pageError(): string {
     return this.messageService.errorMessage || this.actionError;
+  }
+
+  get listError(): string {
+    const target = this.messageService.retryTarget;
+    return target && 'detailId' in target ? '' : this.messageService.errorMessage || '';
+  }
+
+  // A foreground list refresh owns its own errors and cursor. It cannot
+  // settle an off-page notification or silently open it on the user's behalf.
+  get failedNotification(): FailedNotification | undefined {
+    const failed = this.failedLink();
+    if (failed && !this.detailItem && this.currentLink === failed.id
+      && this.currentRequest(failed.request, failed.epoch)) return failed;
+  }
+
+  async retryNotification(failed: FailedNotification): Promise<void> {
+    if (!failed || failed !== this.failedNotification || !this.foreground || this.retryBusy) return;
+    await this.openMessageById(failed.id);
+  }
+
+  cancelNotification(failed: FailedNotification): void {
+    if (!failed || failed !== this.failedNotification || !this.foreground) return;
+    this.messageService.dismissDetailRetry(failed.id);
+    this.closeDetail();
   }
 
   get retryBusy(): boolean {
@@ -333,7 +364,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
-  async loadFirst(): Promise<void> {
+  async loadFirst(source: 'current' | 'list' = 'current'): Promise<void> {
     // A failed unread counter can keep the Retry button visible while a
     // page or linked detail is already retrying. Pull-to-refresh is separate.
     if (this.retryBusy) return;
@@ -356,9 +387,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
       // A linked item can live outside the loaded page. Only retry it when
       // the visible failure still belongs to this link and this session.
-      if (retry && 'detailId' in retry && retry.detailId === this.currentLink
-          && this.detailError && !this.detailItem && !this.detailLoading) {
-        await this.openMessageById(retry.detailId);
+      const failed = this.failedNotification;
+      if (source === 'current' && failed && retry && 'detailId' in retry && retry.detailId === failed.id) {
+        await this.retryNotification(failed);
         return;
       }
       await this.messageService.loadFirst();
@@ -424,6 +455,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (this.destroyed || !this.visible) return;
     const epoch = this.messageService.sessionEpoch;
     const requestId = ++this.detailRequestId;
+    this.failedLink.set(undefined);
     this.deferredRead = undefined;
     for (const [id, owner] of this.readAttempts) {
       if (owner !== epoch) this.readAttempts.delete(id);
@@ -454,6 +486,9 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         this.detailError =
           this.messageService.errorMessage ||
           '消息详情加载失败，请稍后重试';
+        if (!this.detailItem && this.currentLink === messageId) {
+          this.failedLink.set({ id: messageId, epoch, request: requestId });
+        }
       }
     } finally {
       if (this.currentRequest(requestId, epoch)) {
@@ -560,6 +595,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   private resetDetail(): void {
+    this.failedLink.set(undefined);
     this.deferredRead = undefined;
     this.detailRequestId += 1;
     this.detailItem = null;

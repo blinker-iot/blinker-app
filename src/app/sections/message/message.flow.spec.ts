@@ -529,6 +529,115 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
   });
 
+  it('keeps an explicit notification retry after a foreground refresh restores only the first page', async () => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      f.server.online = false;
+      f.routeTo('remote');
+      await tick();
+      expect(page.detailItem).toBeNull();
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.pageError).toContain('网络');
+      f.active.next(false);
+      f.server.items.push(item('remote'));
+      f.server.override = req => req.url === api.COLLECTION
+        ? of(response({ items: f.server.items.slice(0, 1), nextCursor: 'older' })) : undefined;
+      f.server.online = true;
+      f.calls.length = 0;
+      f.active.next(true);
+      await tick();
+      expect(f.calls.map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(page.messages.map(m => m.id)).toEqual(['first']);
+      expect(page.unreadTotal).toBe(2);
+      expect(page.detailItem).toBeNull();
+      expect(page.pageError).toBe('');
+      expect(f.service.retryTarget).toBeUndefined();
+      const failed = page.failedNotification!;
+      expect(failed).toMatchObject({ id: 'remote' });
+      f.calls.length = 0;
+      await page.loadFirst('list');
+      expect(f.calls.map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(page.failedNotification).toBe(failed);
+      f.calls.length = 0;
+      await Promise.all([page.retryNotification(failed), page.retryNotification(failed)]);
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('remote')], ['POST', api.READ('remote')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+      expect(page.detailItem).toMatchObject({ id: 'remote', unread: false });
+      expect(page.failedNotification).toBeUndefined();
+      expect(page.unreadTotal).toBe(1);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['leave', 'switch', 'cancel', 'replace', 'same-id', 'item', 'destroy'] as const)(
+    'retires a failed notification retry on %s and ignores earlier button events', async reason => {
+      const f = inbox(), page = f.enter();
+      try {
+        await tick();
+        f.server.online = false;
+        f.routeTo('remote');
+        await tick();
+        const old = page.failedNotification!;
+        expect(old?.id).toBe('remote');
+        if (reason === 'leave') { page.ionViewWillLeave(); page.ionViewWillEnter(); }
+        if (reason === 'switch') f.changeAccount();
+        if (reason === 'cancel') f.routeTo('');
+        if (reason === 'replace') f.routeTo('new');
+        if (reason === 'same-id') { f.routeTo(''); f.routeTo('remote'); }
+        if (reason === 'item') await page.openMessage(page.messages[0]);
+        if (reason === 'destroy') page.ngOnDestroy();
+        await tick();
+        f.server.online = true;
+        f.server.items.push(item('remote'));
+        f.calls.length = 0;
+        page.cancelNotification(old);
+        await page.retryNotification(old);
+        expect(f.calls).toEqual([]);
+        expect(page.failedNotification).not.toBe(old);
+        expect(page.failedNotification?.id).toBe(reason === 'replace' ? 'new' : reason === 'same-id' ? 'remote' : undefined);
+      } finally {
+        if (reason !== 'destroy') page.ngOnDestroy();
+        f.service.reset();
+      }
+    });
+
+  it.each([false, true])('cancels an initial failed link without dropping another list retry or marking read (paging=%s)', async paging => {
+    const f = inbox();
+    f.server.items.push(item('remote'));
+    f.server.override = req => {
+      if (req.url === api.COLLECTION && !req.params.has('cursor')) {
+        return of(response({ items: f.server.items.slice(0, 1), nextCursor: 'older' }));
+      }
+      if (req.url === api.DETAIL('remote') || req.params.has('cursor')) {
+        return throwError(() => new HttpErrorResponse({ status: 0 }));
+      }
+    };
+    f.routeTo('remote');
+    const page = f.enter();
+    try {
+      await tick();
+      const failed = page.failedNotification!;
+      expect(failed?.id).toBe('remote');
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.unreadTotal).toBe(2);
+      if (paging) await page.loadMoreMessages();
+      const before = f.calls.length;
+      page.cancelNotification(failed);
+      await page.retryNotification(failed);
+      expect(f.router.navigate).toHaveBeenCalledExactlyOnceWith([], expect.objectContaining({
+        queryParams: { messageId: null }, replaceUrl: true,
+      }));
+      expect(page.failedNotification).toBeUndefined();
+      expect(f.service.retryTarget).toEqual(paging ? { cursor: 'older' } : undefined);
+      expect(!!page.pageError).toBe(paging);
+      expect(f.calls).toHaveLength(before);
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      expect(page.unreadTotal).toBe(2);
+      expect(f.server.items.every(row => row.unread)).toBe(true);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
   it('retries a linked message missing from the loaded page after an offline detail failure', async () => {
     const f = inbox(), page = f.enter();
     await tick();

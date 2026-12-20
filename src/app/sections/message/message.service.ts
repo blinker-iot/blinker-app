@@ -131,6 +131,11 @@ export class MessageService {
     return this.currentError?.retry;
   }
 
+  dismissDetailRetry(messageId: string): void {
+    const target = this.retryTarget;
+    if (target && 'detailId' in target && target.detailId === messageId) this.currentError = null;
+  }
+
   get unreadTotal(): number {
     return this.summary.total;
   }
