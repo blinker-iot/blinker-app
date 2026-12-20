@@ -105,15 +105,15 @@
   }
 </ng-template>
 
-<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving"
+<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving" [backdropDismiss]="!editing?.conflicted"
   (didPresent)="watchEditorViewport($event)" (didDismiss)="dismissEditor()" aria-label="组件样式">
   <ng-template>
     <ion-header class="control-page-header">
       <ion-toolbar>
-        <ion-buttons slot="start"><ion-button class="text-action" [disabled]="saving" (click)="editing = undefined">取消</ion-button></ion-buttons>
+        <ion-buttons slot="start"><ion-button class="text-action" [disabled]="saving" (click)="dismissEditor()">{{ editing?.conflicted ? '放弃修改' : '取消' }}</ion-button></ion-buttons>
         <ion-title>组件样式</ion-title>
         <ion-buttons slot="end">
-          <ion-button class="text-action" [disabled]="saving || editing?.invalid" (click)="saveStyle()">{{ saving ? '保存中…' : '保存' }}</ion-button>
+          <ion-button class="text-action" [disabled]="saving || editing?.invalid || editing?.conflicted || !writable" (click)="saveStyle()">{{ saving ? '保存中…' : '保存' }}</ion-button>
         </ion-buttons>
       </ion-toolbar>
     </ion-header>
@@ -130,7 +130,18 @@
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
           @if (saving) { <p class="save-status" role="status">正在保存组件与页面布局…</p> }
           @if (editing?.invalid) { <p class="validation-hint" role="status">请先修正标出的属性，再保存。</p> }
-          @if (editing) {
+          @if (editing?.conflicted) {
+            <section class="style-conflict" aria-label="处理样式冲突" [attr.aria-busy]="editing?.reading">
+              <strong>组件样式有更新</strong>
+              @if (editing?.latest; as latest) {
+                <p class="save-status" role="status">已读取最新样式「{{ latest.widget.title || latest.widget.endpointKey }}」。预览仍是你的草稿。使用最新样式会放弃本次修改。</p>
+                <button class="retry" type="button" (click)="useLatestStyle()">放弃草稿，使用最新样式</button>
+              } @else {
+                <p class="save-status" role="status">{{ editing?.reading ? '正在读取最新样式…' : '重新读取只查看最新版本，不会覆盖草稿。' }}</p>
+              }
+              <button class="retry" type="button" [disabled]="editing?.reading || saving" (click)="reloadStyle()">重新读取</button>
+            </section>
+          } @else if (editing) {
             <app-widget-inspector class="component-settings" [widget]="editing.widget" [field]="previewCards[0]?.field"
               [extraCandidates]="extraCandidates" [disabled]="saving" (widgetChange)="updateStyleWidget($event)"
               (invalidChange)="setStyleInvalid($event)" />

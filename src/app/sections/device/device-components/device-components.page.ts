@@ -45,6 +45,18 @@ interface AliasSession {
   manifest: string;
 }
 
+interface StyleDraft {
+  widget: PageLayoutWidget;
+  layout: PageLayout;
+  revision: number;
+  consoleRevision?: number;
+  context?: DeviceV2AccountContext;
+  invalid?: boolean;
+  conflicted?: boolean;
+  reading?: boolean;
+  latest?: { source: DeviceConsole; layout: PageLayout; widget: PageLayoutWidget };
+}
+
 @Component({
   selector: 'app-device-components',
   standalone: true,
@@ -202,8 +214,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   error = '';
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
-  editing?: { widget: PageLayoutWidget; layout: PageLayout; revision: number; consoleRevision?: number;
-    context?: DeviceV2AccountContext; invalid?: boolean; conflicted?: boolean };
+  editing?: StyleDraft;
 
   private connection?: DeviceUiConnection;
   private stateSubscription?: Subscription;
@@ -312,6 +323,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   dismissEditor(): void {
     this.releaseEditorViewport?.();
+    if (this.editing?.conflicted && !this.configReady) {
+      this.error = '组件配置已在其他位置更新，请重新读取后再编辑。';
+    }
     this.editing = undefined;
   }
 
@@ -515,14 +529,16 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async openStyle(key: string): Promise<void> {
-    if (this.saving || !this.writable) return;
+    if (this.editing || this.saving || !this.writable || !this.pageActive || this.destroyed) return;
     this.error = '';
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       const { layout, revision } = await this.editableLayout();
       assertDeviceV2AccountContext(this.data, context);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.destroyed && this.writable && widget) this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
+      if (!this.destroyed && this.pageActive && !this.editing && this.writable && widget) {
+        this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
+      }
     } catch {
       if (!this.destroyed) this.error = '读取组件布局失败，请重试。';
     } finally {
@@ -530,14 +546,88 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     }
   }
 
+  private styleScopeCurrent(draft: StyleDraft): boolean {
+    const device = this.device;
+    if (this.destroyed || !this.pageActive || this.editing !== draft || !device || !cloudConsole(device)
+      || this.data.getDevice(this.id) !== device || device.config.disabled || device.config.isShared
+      || device.config.canEditConsole === false || !this.writable || !draft.context
+      || draft.context.authority !== API.BASE_URL || draft.layout.manifestFingerprint !== this.snapshot?.manifestFingerprint) return false;
+    try { assertDeviceV2AccountContext(this.data, draft.context); return true; }
+    catch { return false; }
+  }
+
+  async reloadStyle(): Promise<void> {
+    const draft = this.editing;
+    if (!draft?.conflicted || draft.reading || this.saving) return;
+    draft.latest = undefined;
+    const changed = '账号、设备或权限已改变，当前草稿已保留。请关闭后重新进入。';
+    if (!this.styleScopeCurrent(draft)) { this.error = changed; return; }
+    draft.reading = true;
+    this.error = '';
+    try {
+      // Only stage the read. Installing it now would silently advance the old draft's revision.
+      const source = await this.consoles.get(this.id);
+      if (this.destroyed || this.editing !== draft) return;
+      if (!this.styleScopeCurrent(draft) || source.logicalDeviceId !== this.id
+        || !source.capabilities.canRead || !source.capabilities.canEditConsole) {
+        this.error = changed;
+        return;
+      }
+      if (!source.layout || source.layout.manifestFingerprint !== draft.layout.manifestFingerprint
+        || source.uiConfig.hiddenEndpointKeys?.includes(draft.widget.endpointKey)) {
+        this.error = '组件已隐藏或布局已改变，无法匹配原组件。当前草稿已保留。';
+        return;
+      }
+      const layout = parsePageLayout(source.layout, this.snapshot!.endpoints);
+      if (!Number.isSafeInteger(source.revision) || source.revision <= (draft.consoleRevision ?? -1)
+        || layout.revision < draft.revision) {
+        this.error = '尚未读取到更新的版本，草稿已保留。请稍后重新读取。';
+        return;
+      }
+      const widget = layout.widgets.find(item => item.widgetId === draft.widget.widgetId && item.endpointKey === draft.widget.endpointKey);
+      if (!widget) {
+        this.error = '最新布局中已找不到原组件，当前草稿已保留。';
+        return;
+      }
+      draft.latest = { source, layout, widget };
+    } catch {
+      if (!this.destroyed && this.editing === draft) this.error = '读取失败，当前草稿已保留。请检查连接后重新读取。';
+    } finally {
+      if (!this.destroyed && this.editing === draft) {
+        draft.reading = false;
+        this.cd.markForCheck();
+      }
+    }
+  }
+
+  useLatestStyle(): void {
+    const draft = this.editing;
+    if (!draft?.conflicted || !draft.latest || draft.reading || this.saving) return;
+    const { source, layout, widget } = draft.latest;
+    try {
+      if (!this.styleScopeCurrent(draft)) throw new Error('component-settings-inactive');
+      this.acceptCloudConsole(this.device!, source, draft.context!);
+      this.layout = layout;
+      this.configReady = true;
+      this.editing = { widget, layout, revision: layout.revision, consoleRevision: source.revision, context: draft.context };
+      this.error = '';
+    } catch {
+      draft.latest = undefined;
+      this.error = '读取的版本已失效，当前草稿已保留。请重新读取。';
+    }
+  }
+
   async saveStyle(): Promise<void> {
     const editing = this.editing;
-    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.writable) return;
+    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.writable || this.destroyed || !this.pageActive) return;
     this.saving = true;
     this.error = '';
     try {
       const context = editing.context ?? captureDeviceV2AccountContext(this.data, API.BASE_URL);
       assertDeviceV2AccountContext(this.data, context);
+      if (context.authority !== API.BASE_URL || (editing.consoleRevision !== undefined && !this.styleScopeCurrent(editing))) {
+        throw new Error('component-settings-inactive');
+      }
       const placed = placeWidget(editing.widget, editing.layout.widgets.filter(widget => widget.widgetId !== editing.widget.widgetId));
       const widgets = editing.layout.widgets.map(widget => widget.widgetId === placed.widgetId ? placed : widget);
       const candidate = { ...editing.layout, revision: Math.max(1, editing.revision), widgets };
@@ -562,11 +652,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   updateStyleWidget(widget: PageLayoutWidget): void {
-    if (this.editing && !this.saving) this.editing.widget = widget;
+    if (this.editing && !this.editing.conflicted && !this.saving) this.editing.widget = widget;
   }
 
   setStyleInvalid(invalid: boolean): void {
-    if (this.editing && !this.saving) this.editing.invalid = invalid;
+    if (this.editing && !this.editing.conflicted && !this.saving) this.editing.invalid = invalid;
   }
 
   // The stored layout for the current Manifest, or a fresh default one.
@@ -637,6 +727,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageActive = false;
+    if (this.editing?.conflicted) this.editing = { ...this.editing, reading: false, latest: undefined };
     this.resetAliases();
     this.connection?.close();
     this.connection = undefined;

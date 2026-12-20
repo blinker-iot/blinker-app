@@ -1,4 +1,15 @@
 import { BehaviorSubject, Subject } from 'rxjs';
+import { TemplateRef } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { ActivatedRoute, provideRouter } from '@angular/router';
+import { IonModal, provideIonicAngular } from '@ionic/angular/standalone';
+import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
+import { DataService } from '../../../core/services/data.service';
+import { DeviceService } from '../../../core/services/device.service';
+import { DeviceConsoleService } from '../../../core/services/device-console.service';
+import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
+import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import type { DeviceDisplayMetadata } from '../../../core/device-v2/display-metadata';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import type { PageLayout } from '../../../core/device-v2/page-layout';
@@ -400,6 +411,112 @@ describe('component settings Console/legacy routing', () => {
     f.page.setStyleInvalid(false); await f.page.saveStyle();
     expect(f.consoles.save).toHaveBeenCalledOnce(); expect(f.consoles.get).toHaveBeenCalledTimes(2);
     expect(f.page.configReady).toBe(false);
+  });
+
+  describe('style conflict recovery inside the component modal', () => {
+    afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
+
+    async function conflict() {
+      const f = setup();
+      vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+      await TestBed.configureTestingModule({ imports: [DeviceComponentsPage], providers: [
+        provideRouter([]), provideIonicAngular({ animated: false }),
+        { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => f.id } } } },
+        { provide: DataService, useValue: f.data }, { provide: DeviceService, useValue: f.devices },
+        { provide: DeviceUiPort, useValue: f.port }, { provide: DeviceConsoleService, useValue: f.consoles },
+        { provide: DeviceV2PageLayoutService, useValue: f.layouts }, { provide: DeviceV2ManagementService, useValue: {} },
+      ] }).compileComponents();
+      const fixture = TestBed.createComponent(DeviceComponentsPage);
+      const page = fixture.componentInstance;
+      fixture.detectChanges();
+      await vi.waitFor(() => expect(page.configReady).toBe(true));
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '本次未保存' });
+      f.consoles.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+      await page.saveStyle();
+      const modal = fixture.debugElement.query(By.directive(IonModal)).componentInstance;
+      const view = (modal.template as TemplateRef<unknown>).createEmbeddedView({});
+      fixture.componentRef.onDestroy(() => view.destroy());
+      view.detectChanges();
+      const element = document.createElement('div');
+      for (const node of view.rootNodes) element.appendChild(node);
+      const button = (label: string) => Array.from(element.querySelectorAll('button'))
+        .find(item => item.textContent?.includes(label))!;
+      const latest = f.source();
+      latest.revision = 104;
+      latest.layout!.revision = 9;
+      latest.layout!.widgets[0].title = '另一处修改的电压';
+      latest.layout!.widgets[1].title = '最新温度';
+      f.replace(latest);
+      return { ...f, page, latest, button, element, draft: page.editing!.widget, update: () => view.detectChanges() };
+    }
+
+    it('disables stale Save and only replaces the draft after an explicit second choice', async () => {
+      const f = await conflict();
+      const save = f.element.querySelector<HTMLIonButtonElement>('ion-buttons[slot=end] ion-button')!;
+      expect(save.disabled).toBe(true);
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      expect(f.page.editing!.widget).toBe(f.draft);
+      expect(f.page.editing!.conflicted).toBe(true);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      f.button('放弃草稿').click(); f.update();
+      expect(f.page.editing!.widget.title).toBe('最新温度');
+      expect(f.page.configReady).toBe(true);
+      expect(save.disabled).toBe(false);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      await f.page.saveStyle();
+      expect(f.consoles.save).toHaveBeenLastCalledWith(f.id, { layout: expect.objectContaining({
+        revision: 9, widgets: expect.arrayContaining([expect.objectContaining({ title: '另一处修改的电压' })]),
+      }) }, 104);
+      f.oldApisUnused();
+    });
+
+    it('retains the exact draft on read failure and offers another in-modal read without a PUT', async () => {
+      const f = await conflict();
+      f.consoles.get.mockRejectedValueOnce(new Error('internal diagnostic'));
+      expect(f.button('重新读取')).toBeDefined();
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.element.textContent).toContain('读取失败'); });
+      expect(f.element.textContent).not.toContain('internal diagnostic');
+      expect(f.page.editing!.widget).toBe(f.draft);
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      expect(f.consoles.get).toHaveBeenCalledTimes(4);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a page-level reload action if the user dismisses a staged or pending refresh', async () => {
+      const f = await conflict();
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      f.page.dismissEditor();
+      expect(f.page.editing).toBeUndefined();
+      expect(f.page.configReady).toBe(false);
+      expect(f.page.error).toContain('重新读取');
+      await f.page.load();
+      expect(f.page.layout?.revision).toBe(9);
+      expect(f.page.configReady).toBe(true);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
+
+    it.each(['account', 'device', 'leave'] as const)('rejects a delayed refresh after %s changes', async reason => {
+      const f = await conflict(), read = deferred<DeviceConsole>();
+      f.latest.uiConfig.hiddenEndpointKeys = ['voltage'];
+      f.consoles.get.mockReturnValueOnce(read.promise);
+      expect(f.button('重新读取')).toBeDefined();
+      f.button('重新读取').click();
+      expect(f.consoles.get).toHaveBeenCalledTimes(3);
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'device') f.data.getDevice.mockReturnValue({ ...f.device, config: { ...f.device.config } } as BlinkerDevice);
+      if (reason === 'leave') f.page.ionViewDidLeave();
+      read.resolve(f.latest);
+      await Promise.resolve(); await Promise.resolve(); f.update();
+      expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+      expect(f.page.layout?.revision).toBe(7);
+      expect(f.button('放弃草稿')).toBeUndefined();
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
   });
 
   it('retains the cloud property draft and previous layout after conflict, without automatically retrying', async () => {
