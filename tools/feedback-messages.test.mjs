@@ -69,6 +69,11 @@ test('message presentation retains every existing action, retry and deployment g
  assert.match(read('src/app/app.routes.ts'),/path: 'message', canMatch: \[deploymentGuard\('messages'\)\]/);
  // Opening a real unread detail has side effects. UI fixtures may not pretend
  // this existing write is a safe read-only native acceptance path.
- assert.match(read(messages+'.ts'),/await this\.messageService\.markRead\(detail\.id\)/);
+ const source = read(messages+'.ts');
+ assert.match(source,/await this\.coordinateDetailRead\(detail, requestId, epoch\)/);
+ const readDetail = source.slice(source.indexOf('private async coordinateDetailRead('));
+ assert.match(readDetail,/this\.detailItem !== item \|\| !item\.unread/);
+ assert.match(readDetail,/if \(!this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
+ assert.match(readDetail,/this\.readAttempts\.set\(item\.id, epoch\);[\s\S]*?await this\.messageService\.markRead\(item\.id\)/);
  assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });
