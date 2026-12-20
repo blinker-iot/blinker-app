@@ -104,6 +104,35 @@ export class NoticeService {
       this.tipService.show({ message: code.toString(), delay: delay })
   }
 
+  private messageRetry?: HTMLIonToastElement;
+
+  dismissMessageRetry(): void {
+    const toast = this.messageRetry;
+    this.messageRetry = undefined;
+    if (toast) void toast.dismiss().catch(() => undefined);
+  }
+
+  async offerMessageRetry(current: () => boolean, retry: () => void): Promise<void> {
+    const toast = await this.toastCtrl.create({
+      message: '未能打开这条消息',
+      duration: 8000,
+      buttons: [
+        { text: '关闭', role: 'cancel' },
+        { text: '重新打开', handler: retry },
+      ],
+    });
+    if (!current()) { toast.remove(); return; }
+    this.messageRetry = toast;
+    try {
+      const closed = toast.onDidDismiss();
+      await toast.present();
+      if (!current() && this.messageRetry === toast) this.dismissMessageRetry();
+      await closed;
+    } finally {
+      if (this.messageRetry === toast) this.messageRetry = undefined;
+    }
+  }
+
   async showAlert(code) {
     this.hideLoading();
     if (typeof code == 'string')

@@ -1318,6 +1318,21 @@ export class NtfyService {
     return typeof value === 'string' ? normalizeMessageId(value) : null;
   }
 
+  /** Capture the verified Android destination at the moment of a native tap. */
+  notificationTapGuard(): () => boolean {
+    const owner = this.currentAccountId();
+    const epoch = this.dataService.sessionEpoch;
+    const revision = this.statusRevision;
+    const stream = this.verifiedStream;
+    return () => {
+      const record = this.storedInstallation;
+      return !!owner && !!stream && stream === this.verifiedStream && stream.epoch === epoch
+        && revision === this.statusRevision && this.visibility.active.value && this.isCurrentSession(owner, epoch)
+        && record?.state === 'active' && record.ownerAccountId === owner && stream.credentials === record.ntfy
+        && !!record.scope && this.matchesScope(record);
+    };
+  }
+
   private async consumeNotificationAction(): Promise<void> {
     const epoch = this.dataService.sessionEpoch;
     const accountId = this.currentAccountId();

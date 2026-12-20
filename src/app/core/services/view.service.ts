@@ -48,6 +48,7 @@ import {
 })
 
 export class ViewService {
+  private notificationAttempt = 0;
   private activeTheme: AppTheme = "light";
   viewMode = "home";
   swipeEnable = true;
@@ -224,19 +225,35 @@ export class ViewService {
   // Route shortcuts, app links and native notification taps through validated inputs.
   checkShortcut() {
     this.ntfyService.notificationActions$.subscribe(messageId => {
+      const attempt = ++this.notificationAttempt;
+      const sameDetail = () => {
+        const url = this.router.url;
+        if (!url) return true;
+        if (!/^\/message\/?(?:[?#]|$)/.test(url)) return false;
+        const query = url.split('#', 1)[0].split('?')[1] ?? '';
+        return new URLSearchParams(query).get('messageId') === messageId;
+      };
+      const current = 'notificationTapGuard' in this.ntfyService
+        && typeof this.ntfyService.notificationTapGuard === 'function'
+        ? this.ntfyService.notificationTapGuard() : undefined;
+      if (current) this.noticeService.dismissMessageRetry();
       const opened = this.openMessageFromLink(messageId);
-      // Only the iOS provider reserves a tap until routing succeeds.
       if ('trackNotificationNavigation' in this.ntfyService
         && typeof this.ntfyService.trackNotificationNavigation === 'function') {
-        this.ntfyService.trackNotificationNavigation(messageId, opened, () => {
-          // Only re-open after leaving this exact detail. A different query
-          // parameter or a fragment on the same message need not re-navigate.
-          const url = this.router.url;
-          if (!url) return true;
-          if (!/^\/message\/?(?:[?#]|$)/.test(url)) return false;
-          const query = url.split('#', 1)[0].split('?')[1] ?? '';
-          return new URLSearchParams(query).get('messageId') === messageId;
-        });
+        // iOS can release its reservation and receive another tap.
+        this.ntfyService.trackNotificationNavigation(messageId, opened, sameDetail);
+      } else if (current) {
+        // Android already consumed the tap. Never repeat a cancelled route
+        // automatically or allow an old button to act on a different inbox.
+        const valid = () => attempt === this.notificationAttempt && current() && !sameDetail();
+        void opened.then(success => {
+          if (success || !valid()) return;
+          return this.noticeService.offerMessageRetry(valid, () => {
+            if (!valid()) return;
+            this.notificationAttempt++;
+            void this.openMessageFromLink(messageId);
+          });
+        }).catch(() => undefined);
       }
     });
 

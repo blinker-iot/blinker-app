@@ -23,11 +23,20 @@ import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.
 import { NTFY_CONFIG } from '../../configs/ntfy.config';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { ViewService } from './view.service';
+import { NoticeService } from './notice.service';
 import { androidMessageAlerts } from './android-message-alerts';
 import { AppVisibilityService } from './app-visibility.service';
 import { MessageService } from '../../sections/message/message.service';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import type { AuthData } from '../model/data.model';
+
+vi.mock('@capacitor/app', () => ({ App: {
+  addListener: async () => ({ remove: async () => {} }), getLaunchUrl: async () => undefined,
+} }));
+vi.mock('capacitor-android-shortcuts', () => ({ AndroidShortcuts: {
+  addListener: async () => ({ remove: async () => {} }),
+} }));
 
 vi.mock('@aparajita/capacitor-secure-storage', () => ({
   SecureStorage: {
@@ -1912,6 +1921,100 @@ describe('NtfyService backend installation', () => {
     await service.init();
     httpTesting.expectNone(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
   }
+
+  // Native Android removes the tap on consumption. Drive the real subscriber,
+  // navigation and toast code so recovery never depends on another native tap.
+  function attachTapRouter() {
+    type RetryToast = { message: string; buttons: Array<{ text: string; handler?: () => void }> };
+    const offers: RetryToast[] = [];
+    const dismiss = vi.fn(async () => true);
+    const toastCtrl = { create: async (options: RetryToast) => ({
+      present: async () => { offers.push(options); }, dismiss, onDidDismiss: () => new Promise(() => {}),
+    }) };
+    const notice = TestBed.runInInjectionContext(() => new NoticeService(toastCtrl as never,
+      {} as never, {} as never, {} as never));
+    const router = { navigate: vi.fn().mockResolvedValue(true), url: '/home/device' };
+    const args = [{}, {}, { is: () => false }, {}, {}, router, {}, { run: (work: () => unknown) => work() },
+      {}, {}, notice, {}, service] as unknown as ConstructorParameters<typeof ViewService>;
+    new ViewService(...args).checkShortcut();
+    const tap = async (id: string) => {
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+        message: message('android', { sequence_id: id }),
+      });
+      actionListener?.();
+      await settle();
+    };
+    const retry = () => {
+      const button = offers[0]?.buttons.find(option => option.text === '重新打开');
+      expect(button?.handler).toBeTypeOf('function');
+      button!.handler!();
+    };
+    return { router, tap, offers, retry, dismiss };
+  }
+
+  it.each(['cancel', 'reject'])('lets the user retry a consumed Android tap once after navigation %s', async mode => {
+    const { router, offers, retry } = attachTapRouter();
+    if (mode === 'cancel') router.navigate.mockResolvedValueOnce(false);
+    else router.navigate.mockRejectedValueOnce(new Error('navigation interrupted'));
+    vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({
+      message: message('cold', { sequence_id: 'message-1' }),
+    });
+    await startWithStoredInstallation();
+    await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(1);
+    expect(offers).toHaveLength(1);
+    expect(offers[0].message).not.toContain('message-1');
+    retry(); retry(); await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(2);
+    expect(router.navigate).toHaveBeenLastCalledWith(['/message'], {
+      queryParams: { messageId: 'message-1' }, replaceUrl: true,
+    });
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(1);
+    expect(offers).toHaveLength(1);
+  });
+
+  it.each(['logout', 'disconnect', 'pause', 'new-tap', 'already-open'])(
+    'retires the Android notification retry on %s', async change => {
+      const { router, offers, retry, tap } = attachTapRouter();
+      await startWithStoredInstallation();
+      router.navigate.mockResolvedValueOnce(false);
+      await tap('first');
+      expect(offers).toHaveLength(1);
+      if (change === 'logout') dataService.sessionEpoch++;
+      if (change === 'disconnect') statusListener?.(disconnected);
+      if (change === 'pause') active.next(false);
+      if (change === 'new-tap') await tap('second');
+      if (change === 'already-open') router.url = '/message?messageId=first';
+      retry(); await settle();
+      expect(router.navigate).toHaveBeenCalledTimes(change === 'new-tap' ? 2 : 1);
+    });
+
+  it('dismisses an obsolete retry prompt when another Android notification opens', async () => {
+    const { router, tap, offers, dismiss } = attachTapRouter();
+    await startWithStoredInstallation();
+    router.navigate.mockResolvedValueOnce(false);
+    await tap('first');
+    expect(offers).toHaveLength(1);
+    await tap('second');
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(offers).toHaveLength(1);
+    expect(router.navigate).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores cancelled Android routes already open or superseded by a later tap', async () => {
+    const { router, offers, tap } = attachTapRouter();
+    await startWithStoredInstallation();
+    router.url = '/message?messageId=first&from=test';
+    router.navigate.mockResolvedValueOnce(false);
+    await tap('first');
+    router.url = '/home/device';
+    let finishOld!: (value: boolean) => void;
+    router.navigate.mockReturnValueOnce(new Promise<boolean>(resolve => { finishOld = resolve; }));
+    await tap('earlier'); await tap('latest');
+    finishOld(false); await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(3);
+    expect(offers).toEqual([]);
+  });
 
   it('consumes a cold-start tap then routes warm taps independently of received-message deduplication', async () => {
     const tapped = message('transport-1', { sequence_id: 'message-1', click: 'https://untrusted.invalid' });
