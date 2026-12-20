@@ -67,8 +67,11 @@ const record = {
 // Exercise the actual migrated header slots with navigation replaced by an inert test stub.
 const migration = 'src/app/sections/legacy-device-migration/legacy-device-migration.page';
 const detail = readFileSync(resolve(root, migration + '.html'), 'utf8');
-const header = detail.slice(detail.indexOf('<ion-back-button originalBack'), detail.indexOf('<div originalInfo>'));
-assert.ok(header.includes('获取此设备授权码'));
+const header = detail.slice(detail.indexOf('@if (error && !record.previewOnly)'), detail.indexOf('<div originalInfo>'))
+  .replace('[devicePage]="true"', '[devicePage]="model.full()" [endpoints]="model.endpoints()" '
+    + '[allowBlank]="model.create()" [generationActive]="model.create()" generationScope="fixture-accepted" '
+    + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\'control\')"');
+assert.ok(header.includes('获取此设备授权码') && header.includes('detail-error') && header.includes('model.full()'));
 const fixture = `
 import '@angular/compiler';
 import { HttpClient } from '@angular/common/http';
@@ -105,7 +108,7 @@ const data = { auth: { uuid: 'fixture-owner', accessToken: 'fixture' }, sessionE
 const attempts = [];
 const fixture = window.layoutFixture = {
   record: signal(window.initialRecord), endpoints: signal([]), enabled: signal(false), attempts, full: signal(false),
-  create: signal(false), proposal: false, generations: 0,
+  create: signal(false), proposal: false, generations: 0, failKeyNavigation: false,
   restore(raw) {
     return restoreOriginalDraft(raw, readOriginalDocument(this.record().snapshot.layout));
   },
@@ -124,15 +127,16 @@ const fixture = window.layoutFixture = {
   standalone: true, selector: 'fixture-root', imports: [ImportedLayoutComponent],
   schemas: [NO_ERRORS_SCHEMA],
   styles: [${JSON.stringify(css(migration + '.scss'))}],
-  template: '@let record = model.record(); <app-imported-layout [record]="record" [devicePage]="model.full()" [endpoints]="model.endpoints()" '
-    + '[allowBlank]="model.create()" [generationActive]="model.create()" generationScope="fixture-accepted" '
-    + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\\'control\\')">'
-    + ${JSON.stringify(header)} + '</app-imported-layout>',
+  template: '@let record = model.record(); ' + ${JSON.stringify(header)} + '</app-imported-layout>',
 })
 class Fixture {
   model = fixture;
+  error = '';
   canGetAuthorizationCode(record) { return !record.logicalDeviceId && !record.previewOnly; }
-  getAuthorizationCode() { attempts.push('unexpected navigation'); }
+  getAuthorizationCode() {
+    if (fixture.failKeyNavigation) this.error = '暂时无法打开授权码页面，请重试';
+    else attempts.push('unexpected navigation');
+  }
 }
 bootstrapApplication(Fixture, { providers: [
   { provide: InterfaceGenerationService, useValue: { generate: async (prompt, source) => {
@@ -500,6 +504,31 @@ try {
     const inset = width <= 340 ? width * .05 : 18;
     assert.ok(Math.abs(info.x-inset)<=1 && Math.abs(info.y-(width <= 340 ? 76 : 82))<=1);
     assert.ok(Math.abs(info.size - ((width-inset*2+5)/4 - 5)) < 2 && Math.abs(info.bg-info.y-info.size+5)<2);
+    if (width === 320) {
+      await page.setViewportSize({ width, height: 620 });
+      await page.evaluate(() => { window.layoutFixture.failKeyNavigation = true; });
+      const notice = page.locator('.detail-error');
+      const dismiss = notice.getByRole('button', { name: '关闭授权码提示' });
+      await layout.locator('.get-key').click();
+      await dismiss.waitFor();
+      assert.match(await notice.getByRole('alert').innerText(), /无法打开授权码页面/);
+      const close = await dismiss.boundingBox();
+      assert.ok(close.y >= 30 && close.width >= 44 && close.height >= 44 && close.x + close.width <= width);
+      await dismiss.click();
+      await notice.waitFor({ state: 'detached' });
+      await layout.locator('.get-key').click();
+      await dismiss.waitFor();
+      await layout.locator('.more').click();
+      const menu = await layout.locator('.edit-layout').boundingBox();
+      const banner = await notice.boundingBox();
+      assert.ok(banner.y + banner.height <= menu.y, 'the error must not cover the device menu');
+      await openEditor();
+      await notice.waitFor({ state: 'detached' });
+      assert.ok((await layout.locator('.cancel-layout').boundingBox()).y >= 30, 'restore the editor safe area');
+      await cancelEditor();
+      await page.evaluate(() => { window.layoutFixture.failKeyNavigation = false; });
+      await quiet();
+    }
   }
   await layout.locator('.more').click();
   await openEditor();

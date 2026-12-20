@@ -15,7 +15,14 @@
       @if (busy) {
         <p role="status">正在读取旧设备资料…</p>
       } @else if (selected; as record) {
-        <app-imported-layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly">
+        @if (error && !record.previewOnly) {
+          <div class="detail-error">
+            <p role="alert">{{ error }}</p>
+            <button type="button" aria-label="关闭授权码提示" (click)="error = ''">关闭</button>
+          </div>
+        }
+        <app-imported-layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly"
+          (editingChange)="error = ''">
           <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
           <div originalState class="original-state">
             @if (record.previewOnly) {
@@ -91,7 +98,6 @@
           }
           </div>
         </app-imported-layout>
-        @if (error && !record.previewOnly) { <p class="notice detail-error" role="alert">{{ error }}</p> }
       } @else { <button type="button" (click)="refresh()">重新读取资料</button> }
     } @else {
       <ol class="steps" aria-label="迁入步骤">

@@ -170,6 +170,51 @@ describe('legacy device automatic import', () => {
     fixture.destroy();
   });
 
+  it('keeps the imported layout and menu usable after cancelled or rejected key navigation', async () => {
+    const { data, nav } = harness();
+    nav.navigateForward.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('cancelled'));
+    const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: { ...item.snapshot,
+      layout: { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'lamp', t0: '客厅灯' }] } },
+    } }) };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    await fixture.componentInstance.ionViewWillEnter();
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const layout = root.querySelector('app-imported-layout')!;
+    const failNavigation = async () => {
+      root.querySelector<HTMLButtonElement>('.get-key')!.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(root.querySelector('.detail-error [role="alert"]')?.textContent).toContain('暂时无法打开授权码页面');
+      });
+      expect(root.querySelector('.get-key:disabled')).toBeNull();
+      expect(layout.querySelector('[data-key="lamp"]')).toBeTruthy();
+    };
+    await failNavigation();
+    root.querySelector<HTMLButtonElement>('[aria-label="关闭授权码提示"]')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-error')).toBeNull();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    await failNavigation();
+    layout.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    layout.querySelector<HTMLButtonElement>('.edit-layout')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-error')).toBeNull();
+    expect(layout.querySelector('.save-layout')).toBeTruthy();
+    expect(imports.detail).toHaveBeenCalledOnce();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
   it('releases a cancelled key request, then reads the actual association on return without creating again', async () => {
     const data = { auth: { uuid: 'account', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const imports = { detail: vi.fn().mockResolvedValueOnce(item)
