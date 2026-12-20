@@ -494,6 +494,63 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites(); expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
   });
 
+  it('accepts a new PoP only on an explicit first-install click after the idle WLAN round trip', async () => {
+    const f = await setup();
+    f.page.provisioningPoP = 'previous-code';
+    f.page.provisioningPoPVisible = true;
+    f.visibility.active.next(false);
+    await turn();
+    expect(f.page.provisioningPoP).toBe('');
+    expect(f.page.provisioningPoPVisible).toBe(false);
+    expect(WiFiProv.getCapabilities).toHaveBeenCalledTimes(1);
+    f.visibility.active.next(true);
+    await turn();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.canOperate).toBe(true);
+    expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+    expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+    expect(WiFiProv.connect).not.toHaveBeenCalled();
+    expect(WiFiProv.scanWifiNetworks).not.toHaveBeenCalled();
+    await f.connect();
+    expect(f.page.phase).toBe('ready');
+    expect(WiFiProv.createDevice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      name: 'BLINKER_FIXTURE', pop, softApPurpose: 'blinker-first-install',
+    }));
+    expect(WiFiProv.connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pop, softApConnectionMode: 'system-connected' }));
+    expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it.each(['failed close', 'changed epoch', 'account event', 'leave', 'pending recovery'])(
+    'does not reopen the idle hotspot form after %s', async cause => {
+      const f = await setup(), close = deferred<void>();
+      if (cause === 'failed close') vi.mocked(WiFiProv.clearState).mockRejectedValueOnce(Error('unconfirmed'));
+      else vi.mocked(WiFiProv.clearState).mockReturnValueOnce(close.promise);
+      if (cause === 'pending recovery') f.page.unknownRecoveryError = '暂无法读取配网核对记录';
+      f.visibility.active.next(false);
+      f.visibility.active.next(true);
+      await turn();
+      if (cause === 'changed epoch') f.data.sessionEpoch++;
+      if (cause === 'account event') {
+        f.data.auth = { uuid: 'another-owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next();
+      }
+      if (cause === 'leave') f.page.ionViewWillLeave();
+      close.resolve();
+      await turn();
+      expect(f.page.phase).toBe('error');
+      expect(f.page.canOperate).toBe(false);
+      expect(WiFiProv.getCapabilities).toHaveBeenCalledTimes(1);
+      expect(WiFiProv.clearState).toHaveBeenCalledTimes(1);
+      expect(WiFiProv.requestPermissions).not.toHaveBeenCalled();
+      expect(WiFiProv.createDevice).not.toHaveBeenCalled();
+      expect(WiFiProv.connect).not.toHaveBeenCalled();
+      expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+      noGenericWrites();
+    },
+  );
+
   it('creates an explicit fresh first-install owner with caller PoP and no generic identity/WiFi writes', async () => {
     const f = await setup(); await f.connect();
     expect(f.page.firstInstallSoftAp).toBe(true); expect(f.page.readOnlySoftAp).toBe(false); expect(f.page.phase).toBe('ready');

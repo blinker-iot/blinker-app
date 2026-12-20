@@ -266,13 +266,19 @@
             @if (offersManualSoftAp) {
               <div class="manual-connection">
                 @if (canUseSystemConnectedReadOnly) {
-                <p id="system-connected-help">自动连接不可用时，可先在系统 WLAN 连接上面的热点，返回后只读查看。不会写入身份或 Wi-Fi 配置。</p>
-                <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
-                  [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
-                  (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
-                @if (phase === 'error') {
-                  <span>请先点击“重新开始”关闭原会话。</span>
-                }
+                  <p id="system-connected-help">
+                    @if (canUseFirstInstall) {
+                      请在系统 WLAN 连接设备热点。返回后核对热点名，重新输入配网码（PoP），再展开“新设备首次接入”。只读查看不会发送配置。
+                    } @else {
+                      手动连接仅支持查看。请先在系统 WLAN 连接设备热点，返回后点“重新开始”，再核对热点名。不会写入身份或 Wi-Fi 配置。
+                    }
+                  </p>
+                  <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
+                    [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
+                    (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
+                  @if (phase === 'error' && !nativeRestartRequired) {
+                    <span>请先点击“重新开始”关闭原会话。</span>
+                  }
                 }
                 @if (canUseFirstInstall || canUseWifiReconfigure) {
                   <details class="first-install-options">
@@ -281,7 +287,7 @@
                       <p id="wifi-reconfigure-help">让原设备进入配网模式，在系统 WLAN 连接其热点后继续。保留原设备卡和授权，不清除身份。</p>
                     }
                     <button type="button" class="system-connected-button" [id]="reconfiguring ? 'wifi-reconfigure-connect' : 'first-install-connect'"
-                      [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : null"
+                      [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : 'system-connected-help'"
                       [disabled]="reconfiguring ? !canBeginWifiReconfigure : !canOperate || operationBusy || isScanning || phase !== 'idle'"
                       (click)="reconfiguring ? connectWifiReconfigureSoftAp() : connectFirstInstallSoftAp()">{{ reconfiguring ? '已连接原设备热点，重新配网' : '已连接热点，首次接入' }}</button>
                   </details>

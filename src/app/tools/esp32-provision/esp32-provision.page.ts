@@ -653,10 +653,17 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.suspendPage('配网已进入后台，请返回后手动重新开始。');
       }
     }));
+    let idleDraft: ProvisionAccountContext | undefined;
     this.subscriptions.add(this.visibility.active.subscribe(active => {
       if (!active && !(this.visibilityReason === 'pause' && this.pauseRetained)) {
+        const account = this.idleFirstInstallAccount();
         this.suspendPage('配网已暂停，请返回后手动重新开始。', true);
-      } else if (active && (this.acquisitionWaiting || this.phase === 'error')) this.cdr.detectChanges();
+        idleDraft = account && { ...account, generation: this.generation };
+      } else if (active) {
+        if (this.acquisitionWaiting || this.phase === 'error') this.cdr.detectChanges();
+        if (idleDraft && this.current(idleDraft.generation)) void this.restoreFirstInstallForm(idleDraft);
+        idleDraft = undefined;
+      }
     }));
     this.subscriptions.add(this.dataService.authDataChanged.subscribe(() => {
       this.oppoBle?.clear();
@@ -752,6 +759,41 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   private current(generation: number): boolean {
     return !this.destroyed && this.viewActive && this.visibility.active.value && generation === this.generation;
+  }
+
+  // At pause active.value is already false. Only a pristine form can return
+  // from system WLAN settings without the explicit restart used by a session.
+  private idleFirstInstallAccount(): DeviceV2AccountContext | undefined {
+    if (this.destroyed || !this.viewActive || !this.nativeSupported || this.transport !== 'softap'
+      || !this.canUseFirstInstall || this.phase !== 'idle' || this.operationBusy || this.pluginRelease
+      || this.closeFailed || this.nativeRestartRequired || this.provisioningOwnedElsewhere
+      || this.discoveryLease || this.scanRequestPending || this.permissionRequest || this.selectionStarting
+      || this.selectedDevice || this.accountContext || this.softApCloudLease || this.softApStages || this.suspendedHandoff
+      || this.pendingWiFi || this.unknownWiFi || this.completion || this.unknownRecoveries.length
+      || this.unknownRecoveryError || this.sealedRecoveries.length || this.sealedReadAbort) return;
+    return this.unknownHintsAccount;
+  }
+
+  private async restoreFirstInstallForm(draft: ProvisionAccountContext): Promise<void> {
+    const closing = this.pluginRelease;
+    if (!closing) return;
+    try { await closing; }
+    catch { return; } // suspendPage preserves the failed close and its recovery message.
+    if (!this.current(draft.generation) || this.pluginRelease !== closing) return;
+    if (this.closeFailed || this.provisioningOwnedElsewhere || this.operationBusy || this.phase !== 'error') {
+      this.cdr.detectChanges();
+      return;
+    }
+    try {
+      assertDeviceV2AccountContext(this.dataService, draft);
+      if (draft.authority !== API.BASE_URL) throw Error('WIFIPROV_KEY_CONTEXT_CHANGED');
+    } catch {
+      this.setError('登录账号或配网服务已变化，请重新进入页面。');
+      return;
+    }
+    // Re-read local records and plugin capabilities only. A fresh PoP and
+    // explicit click are still required to create the first-install owner.
+    await this.restartPage(undefined, 'reentry');
   }
 
   private suspendPage(message: string, preserveHandoff = false): void {
