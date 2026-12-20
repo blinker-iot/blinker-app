@@ -292,7 +292,12 @@ export class NtfyService {
       // A fresh install has no previous native destination. Old/unknown plugin
       // responses are not evidence of an empty installation.
       if (status.running !== false || status.connected !== false || status.state !== 'stopped'
-        || status.notificationPermission === 'denied' || status.baseUrl !== undefined || status.topics !== undefined) return;
+        || status.baseUrl !== undefined || status.topics !== undefined) return;
+      if (status.notificationPermission === 'denied') {
+        // Surface the settings action without requesting access or starting a stream.
+        this.permissionRequired.set(true);
+        return;
+      }
       // A missing native destination does not authorize replaying pending cleanup.
       if (this.pendingCleanup.some(item => item.ownerAccountId === accountId && this.matchesScope(item))) return;
       // Installation is not a connection. Android normally returns "starting".

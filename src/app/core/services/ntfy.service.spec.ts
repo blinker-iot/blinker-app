@@ -1692,6 +1692,25 @@ describe('NtfyService backend installation', () => {
     });
     await service.init();
     expect(service.confirmationPending()).toBe(true);
+    expect(service.notificationPermissionRequired()).toBe(true);
+    assertUntouched();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue({ ...running, notificationPermission: 'denied' });
+    active.next(false); active.next(true); await settle();
+    expect(service.notificationPermissionRequired()).toBe(false);
+    assertUntouched();
+  });
+
+  it('does not show an old permission denial after the app leaves the foreground', async () => {
+    let release!: (value: NtfyStatus) => void;
+    const status = new Promise<NtfyStatus>(resolve => { release = resolve; });
+    vi.mocked(Ntfy.getStatus).mockReturnValueOnce(status);
+    const starting = service.init();
+    await settle();
+    expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+    active.next(false);
+    release({ ...connectedStatus, state: 'stopped', running: false, connected: false, notificationPermission: 'denied' });
+    await starting; await settle();
+    expect(service.notificationPermissionRequired()).toBe(false);
     assertUntouched();
   });
 
