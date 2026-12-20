@@ -151,7 +151,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private legacyRecord?: DevicePanelRecord | null;
   private previous: { document: PanelDocument; bindings: Record<string, LegacyBinding> }[] = [];
   private pending = new Set<string>();
-  private queued = new Map<string, { field: DeviceUiEndpoint; value: unknown }>();
+  private queued = new Map<string, { field: DeviceUiEndpoint; value: unknown; hold?: WidgetAct['hold'] }>();
+  private readonly pressed = new Map<string, NonNullable<WidgetAct['hold']>>();
   private fieldErrors = new Map<string, string>();
   private drafts = new Map<string, string>();
   private propertyContext?: PanelWidgetEditorContext;
@@ -541,6 +542,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.connection = undefined;
     this.pending = new Set();
     this.queued.clear();
+    this.pressed.clear();
   }
 
   private initialize(): void {
@@ -573,6 +575,10 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   setMode(mode: EditorMode): void {
     if (this.embedded || this.saving) return;
 
+    if (mode !== 'preview') {
+      // Changing mode cancels trailing values, never an already paired release.
+      for (const [key, next] of this.queued) if (next.hold?.phase !== 'release') this.queued.delete(key);
+    }
     this.mode = mode;
 
     this.drafts.clear();
@@ -736,22 +742,31 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
     if (action.kind === 'select' && !field.choices?.length) return;
     if (field.choices?.length && (typeof value !== 'string' || !field.choices.includes(value))) return;
-    void this.sendPreview(field, value);
+    void this.sendPreview(field, value, action.hold);
   }
 
-  private async sendPreview(field: DeviceUiEndpoint, value: unknown): Promise<void> {
-    if (!this.device || !this.canControl) return;
+  private async sendPreview(field: DeviceUiEndpoint, value: unknown, hold?: WidgetAct['hold']): Promise<void> {
+    const release = hold?.phase === 'release';
+    if (!this.device || !this.canControl || (this.mode !== 'preview' && !release)) return;
     if (this.device.config.isShared && this.device.data.commandEndpointKeys !== null
       && !this.device.data.commandEndpointKeys?.includes(field.key)) return;
 
+    const pressed = this.pressed.get(field.key);
+    if (release && (!pressed || pressed.id !== hold.id || pressed.target.widgetId !== hold.target.widgetId
+      || pressed.target.scope !== hold.target.scope || pressed.target.field !== hold.target.field || value !== false)) return;
     if (this.pending.has(field.key)) {
-      this.queued.set(field.key, { field, value });
+      // Setpoints coalesce. Once a press was sent, only its release may follow.
+      if ((!pressed && !hold) || release) this.queued.set(field.key, { field, value, hold });
       return;
     }
+    if (hold?.phase === 'press') this.pressed.set(field.key, hold);
+    else this.pressed.delete(field.key);
 
     const pending = this.pending;
     pending.add(field.key);
-    this.fieldErrors.delete(field.key);
+    const unknownHint = '操作结果尚未确认，请先检查设备状态，勿重复操作';
+    let unknown = release && this.fieldErrors.get(field.key) === unknownHint;
+    if (!unknown) this.fieldErrors.delete(field.key);
     this.refreshCards();
 
     try {
@@ -759,8 +774,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     } catch (error) {
       if (this.pending === pending && !this.destroyed) {
         const code = (error as { code?: string })?.code ?? (error instanceof Error ? error.message : '');
-        const message = code === 'DEVICE_V2_READY_CANCELLED' ? ''
-          : code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' || code === 'UNKNOWN_OUTCOME' ? '操作结果尚未确认，请先检查设备状态，勿重复操作'
+        unknown ||= code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' || code === 'UNKNOWN_OUTCOME';
+        const message = unknown ? unknownHint
+          : code === 'DEVICE_V2_READY_CANCELLED' ? ''
             : code === 'DEVICE_V2_READY_TIMEOUT' ? '设备尚未就绪，本次未发送控制指令'
               : code === 'DEVICE_V2_READY_RETIRED' ? '连接已变化，请重新连接设备'
                 : '暂时无法控制设备，请检查连接和设备状态。';
@@ -775,7 +791,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         this.queued.delete(field.key);
 
         // Keep a hold's release behind its press instead of dropping it.
-        if (next) void this.sendPreview(next.field, next.value);
+        if (next && (!unknown || next.hold?.phase === 'release')) {
+          void this.sendPreview(next.field, next.value, next.hold);
+        }
         this.refreshCards();
       }
     }

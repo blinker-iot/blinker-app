@@ -40,6 +40,52 @@ describe('panel editor offline and permission boundaries', () => {
     return { page, state, source, port, data, device, consoles, connection, nav, contexts };
   }
 
+  it.each(['success', 'UNKNOWN_OUTCOME', 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', 'exit', 'release', 'foreign', 'late-release'])(
+    'settles queued preview values after %s', async outcome => {
+      const { page, port } = setup(online);
+      await page.load(); page.ionViewWillEnter(); await Promise.resolve(); page.setMode('preview');
+      let resolve!: () => void, reject!: (error: Error) => void;
+      port.sendCommand.mockReturnValueOnce(new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
+      const widgetId = page.items[0].widgetId;
+      const card = () => page.cards.get(widgetId)!;
+      const target = { field: { ...card().field }, widgetId, scope: card().controlScope };
+      const hold = outcome === 'release' || outcome === 'foreign' || outcome === 'late-release';
+      const press = () => page.previewAction(card(), { kind: 'toggle', value: true,
+        hold: hold ? { id: 'hold-1', phase: 'press', target } : undefined });
+      const release = () => page.previewAction(card(), { kind: 'toggle', value: false,
+        hold: hold ? { id: outcome === 'foreign' ? 'other' : 'hold-1', phase: 'release', target } : undefined });
+      press();
+      if (outcome !== 'late-release') release();
+      if (outcome === 'release') page.previewAction(card(), { kind: 'toggle', value: true });
+      if (outcome === 'exit') { page.setMode('edit'); page.setMode('preview'); }
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
+      if (outcome === 'success' || outcome === 'exit') resolve();
+      else reject(new Error(hold ? 'UNKNOWN_OUTCOME' : outcome));
+      await Promise.resolve(); await Promise.resolve();
+      if (outcome === 'late-release') { release(); await Promise.resolve(); }
+      const sentRelease = outcome === 'success' || outcome === 'release' || outcome === 'late-release';
+      expect(port.sendCommand.mock.calls.map(call => call[2])).toEqual(sentRelease ? [true, false] : [true]);
+      if (outcome !== 'success' && outcome !== 'exit') expect(card().error).toContain('勿重复操作');
+      if (outcome.startsWith('UNKNOWN') || outcome.startsWith('DEVICE_')) {
+        press();
+        expect(port.sendCommand).toHaveBeenCalledTimes(2);
+        expect(card().error).toBe('');
+      }
+    },
+  );
+
+  it('keeps just the most recent slider value after a confirmed preview', async () => {
+    const snapshot: DeviceUiSnapshot = { ...online, endpoints: [{ ...online.endpoints[0], valueType: 'number' }] };
+    const { page, port } = setup(snapshot);
+    await page.load(); page.ionViewWillEnter(); await Promise.resolve(); page.setMode('preview');
+    let done!: () => void;
+    port.sendCommand.mockReturnValueOnce(new Promise<void>(yes => { done = yes; }));
+    for (const value of [10, 20, 30]) page.previewAction(page.cards.get(page.items[0].widgetId)!, { kind: 'range', value });
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    done(); await Promise.resolve(); await Promise.resolve();
+    expect(port.sendCommand.mock.calls.map(call => call[2])).toEqual([10, 30]);
+  });
+
   it('blocks preview commands when the current device was replaced under the same id', async () => {
     const { page, data, port, device } = setup(online);
     await page.load();
