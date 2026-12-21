@@ -187,11 +187,14 @@ p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
 .account { width: 240px; height: min(22vh, 184px); }
 .saved { width: 210px; height: min(20vh, 168px); }
 form { display: flex; flex-direction: column; flex: 1; }
-.fields { display: flex; flex-direction: column; gap: 16px; padding: 18px 14px; margin: 20px 0; }
+// WebView 80 parses gap but only applies it to grid, not flex layouts.
+.fields { display: flex; flex-direction: column; padding: 18px 14px; margin: 20px 0; }
+.fields > .password { margin-top: 16px; }
+.fields input { margin-inline-start: 12px; }
+.fields .icon { margin-inline-start: 12px; }
 .fields label, .password {
   display: flex;
   align-items: center;
-  gap: 12px;
   padding-left: 14px;
   background: var(--blinker-bg);
   border: 1px solid var(--blinker-text-tertiary);
@@ -274,7 +277,8 @@ ion-modal {
   .steps, .art, .wizard h1, .review { margin-top: 12px; }
   .wizard h2 { margin-block: 16px 8px; }
   .account, .saved { height: 17vh; }
-  .fields { gap: 10px; padding: 12px; margin: 12px 0; }
+  .fields { padding: 12px; margin: 12px 0; }
+  .fields > .password { margin-top: 10px; }
   .progress { padding: 14px 0 7vh; }
   .tips { margin-bottom: 12px; }
 }

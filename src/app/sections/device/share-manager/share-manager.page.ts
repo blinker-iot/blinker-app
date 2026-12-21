@@ -61,6 +61,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private loading = false;
   private memberWatch?: Subscription;
   private memberCursor = 0;
+  private receivedRead?: object;
+  private receivedWake?: () => boolean;
   private receiveOnEntry = false;
   private pasteOpening = false;
   private fromHome = false;
@@ -142,9 +144,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         this.memberCursor = 0;
         this.receiveOnEntry = false;
         this.closeDialogs();
+        this.clearInbox();
         sameSession = this.scopeSession();
       }
-      this.clearInbox();
       this.loadGeneration++;
       // A token renewal also emits authDataChanged without changing sessions.
       if (this.leaveOperation?.epoch !== this.dataService.sessionEpoch) this.leaveOperation = undefined;
@@ -169,7 +171,11 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   changeTab(tab: string): void {
-    if (tab === 'sharing' || tab === 'received') this.tab = tab;
+    if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
+    this.tab = tab;
+    this.resetReceivedRefresh();
+    // An entry read already includes both the received list and the inbox.
+    if (tab === 'received' && !this.loading) void this.refreshReceived();
   }
 
   ionViewWillEnter(): void {
@@ -191,6 +197,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+    if (this.tab === 'received') {
+      if (hint) await this.refreshReceived(active);
+      return;
+    }
     const current = this.scope();
     const generation = this.loadGeneration;
     const ready = () => current() && active() && generation === this.loadGeneration && this.authenticated
@@ -213,8 +223,61 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     }
   }
 
+  private resetReceivedRefresh(): void {
+    this.receivedRead = undefined;
+    this.receivedWake = undefined;
+  }
+
+  private resumeReceivedRefresh(): void {
+    if (!this.receivedWake || this.loading || this.invitationsLoading || this.receivedRead || this.busyDeviceId) return;
+    const active = this.receivedWake;
+    this.receivedWake = undefined;
+    if (active()) void this.refreshReceived(active);
+  }
+
+  private currentReceived(rows: ShareDate['received']): ShareDate['received'] {
+    return rows.filter(item => item.share?.state !== 'revoked' &&
+      !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
+  }
+
+  // A push is a hint only. Re-read both recipient endpoints without reloading
+  // every owned device or replacing a newer inventory with a delayed response.
+  private async refreshReceived(active: () => boolean = () => true): Promise<void> {
+    const current = this.scope();
+    const ready = () => current() && active() && this.authenticated && this.tab === 'received';
+    if (!ready()) return;
+    if (this.loading || this.invitationsLoading || this.receivedRead || this.busyDeviceId) {
+      this.receivedWake = ready;
+      return;
+    }
+    const request = this.receivedRead = {};
+    const valid = () => this.receivedRead === request && ready();
+    const before = this.receivedDevices;
+    const invitations = this.loadPendingInvitations(false, valid);
+    const error = '收到的分享暂未刷新，请重试';
+    try {
+      const rows = await this.sharing.listReceived();
+      if (!valid() || this.receivedDevices !== before) return;
+      this.dataService.share = { ...this.shareData, received: this.currentReceived(rows) };
+      if (this.loadError === error) this.loadError = '';
+      this.cd.markForCheck();
+    } catch {
+      if (valid() && !this.loadError) {
+        this.loadError = error;
+        this.cd.markForCheck();
+      }
+    } finally {
+      await invitations;
+      if (this.receivedRead === request) {
+        this.receivedRead = undefined;
+        this.resumeReceivedRefresh();
+      }
+    }
+  }
+
   ionViewWillLeave(): void {
     this.visible = false;
+    this.resetReceivedRefresh();
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.receiveOnEntry = false;
@@ -272,7 +335,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.invitationsLoading = false;
   }
 
-  async loadPendingInvitations(more = false): Promise<void> {
+  async loadPendingInvitations(more = false, current = this.scope()): Promise<void> {
     if (!environment.deployment.directedSharing) return;
     if (this.inboxEpoch !== this.dataService.sessionEpoch) this.clearInbox();
     if (!this.dataService.auth?.uuid || (more && (!this.invitationCursor || this.invitationsLoading))) return;
@@ -285,7 +348,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     try {
       const page = await this.sharing.listPendingInvitations(cursor);
 
-      if (epoch !== this.dataService.sessionEpoch || generation !== this.inboxGeneration) return;
+      if (!current() || epoch !== this.dataService.sessionEpoch || generation !== this.inboxGeneration) return;
 
       this.pendingInvitations = more
         ? [...new Map([...this.pendingInvitations, ...page.items].map(item => [item.invitationId, item])).values()]
@@ -293,14 +356,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
       this.invitationCursor = page.nextCursor;
     } catch {
-      if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
+      if (current() && epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
         this.invitationError = '待处理邀请暂未刷新，请重试';
       }
     } finally {
       if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
         this.invitationsLoading = false;
-
         this.cd.markForCheck();
+        this.resumeReceivedRefresh();
       }
     }
   }
@@ -425,12 +488,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (this.leaveOperation === operation) {
         this.leaveAlert = undefined;
         this.leaveOperation = undefined;
+        this.resumeReceivedRefresh();
         if (this.visible) this.cd.markForCheck();
       }
     }
   }
 
   async loadShares(): Promise<void> {
+    this.resetReceivedRefresh();
     const generation = ++this.loadGeneration, epoch = this.dataService.sessionEpoch;
     const current = this.scopeSession();
 
@@ -459,8 +524,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (generation !== this.loadGeneration || !current()) return;
 
       this.dataService.share = {
-        received: received.status === 'fulfilled' ? received.value.filter(item => item.share?.state !== 'revoked' &&
-          !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId)) : this.shareData.received,
+        received: received.status === 'fulfilled' ? this.currentReceived(received.value) : this.shareData.received,
         byDevice: { ...this.shareData.byDevice, ...Object.fromEntries(ownerShares.flatMap(result =>
           result.status === 'fulfilled' && initial[result.value.logicalDeviceId] === this.shareData.byDevice[result.value.logicalDeviceId]
             ? [[result.value.logicalDeviceId, result.value]] : [])) },
@@ -475,6 +539,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         this.loaded = true;
 
         this.cd.markForCheck();
+        this.resumeReceivedRefresh();
       }
     }
   }

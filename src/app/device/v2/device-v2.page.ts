@@ -225,10 +225,8 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       // Ionic may retain both pages while AI saves the same source's local edit.
       // A fresh input reference reloads that draft, without any server lookup.
       if (this.legacyRecord) this.legacyRecord = { ...this.legacyRecord };
-      this.useModern = this.legacyRecord ? !!this.legacyRecord.snapshot.disabled || this.legacyThemes?.read(this.legacyRecord) === 'modern'
-        : this.legacyThemes?.readNative(this.logicalDeviceId) !== 'legacy';
       this.nativeOriginal = undefined;
-      this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
+      this.restoreOriginalTheme();
     }
     this.viewEnabled = active;
 
@@ -258,10 +256,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     };
     return this.nativeOriginal;
   }
+  // linkedLayout only emits a preview for a unique source and matching device.
+  // Its local projection is always marked disabled, even for an enabled source.
+  // Allow display only. Live disabled records and all command/edit gates stay strict.
+  private get linkedDisplayBlocked(): boolean {
+    const record = this.legacyRecord;
+    if (!record?.previewOnly) return !!record?.snapshot.disabled;
+    return !this.hasOriginal || !this.logicalDeviceId || record.logicalDeviceId !== this.logicalDeviceId
+      || !this.host.authenticated || this.host.sessionVersion !== this.linkedSession
+      || !!this.device.config.isShared || !!this.device.config.isPreview || !!this.device.config.disabled
+      || !!this.snapshot.accessInvalidated;
+  }
+  private restoreOriginalTheme(): void {
+    this.useModern = this.legacyRecord ? this.linkedDisplayBlocked || this.legacyThemes?.read(this.legacyRecord) === 'modern'
+      : this.legacyThemes?.readNative(this.logicalDeviceId) !== 'legacy';
+    this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
+  }
   get originalThemeAvailable(): boolean {
     if (this.nativeOriginalAllowed) return true;
     return !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId
-      && !this.legacyRecord.snapshot.disabled
+      && !this.linkedDisplayBlocked
       && !this.customMode && !this.device.config.isShared && !this.device.config.isPreview
       && !this.device.config.disabled && !this.snapshot.accessInvalidated && this.host.authenticated
       && (this.hasOriginal || this.canOpenBlankOriginal);
@@ -306,7 +320,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get showOriginal(): boolean {
     return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
       && !this.useModern && !this.customMode && !this.device.config.isShared
-      && !this.snapshot.accessInvalidated && !this.legacyRecord?.snapshot.disabled && !!this.originalContext;
+      && !this.snapshot.accessInvalidated && !this.linkedDisplayBlocked && !!this.originalContext;
   }
 
   get showOriginalReconnect(): boolean {
@@ -946,11 +960,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
           && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
         this.legacyRecord = next;
-        this.useModern = next ? !!next.snapshot.disabled || this.legacyThemes?.read(next) === 'modern'
-          : this.legacyThemes?.readNative(nextId) !== 'legacy';
-        this.creatingOriginal = this.editingOriginal = false;
+        this.editingOriginal = false;
         this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
-        this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
+        this.restoreOriginalTheme();
         this.requestRender();
       }));
     }

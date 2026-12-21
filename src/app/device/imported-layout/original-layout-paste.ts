@@ -1,5 +1,6 @@
 import { readOriginalDocument, type OriginalDocument } from './imported-document';
 import { decodeOriginalZipson } from './original-zipson';
+import { widgetValue } from './original-widget-values';
 
 export interface OriginalLayoutPaste {
   /** The decoded source stays available as JSON, independently of the draft. */
@@ -51,6 +52,15 @@ export function parseOriginalLayoutPaste(input: string): OriginalLayoutPaste {
       if (value === undefined) continue;
       if ((typeof value !== 'number' && !(typeof value === 'string' && /^\d+$/.test(value)))
         || !Number.isSafeInteger(Number(value)) || Number(value) !== document.dashboard[index][key]) throw invalid();
+    }
+    // Pasted cells have no original row to restore legacy aliases from. Resolve
+    // only the renderer's display fields on the parsed copy, leaving the source
+    // JSON and the draft allowlist unchanged. Empty strings and zero override aliases.
+    const widget = document.dashboard[index];
+    for (const field of ['t0', 't1', 'ico', 'clr', 'uni', 't2', 't3', 't4', 'ico1', 'ico2', 'ico3', 'ico4']) {
+      const value = widgetValue(widget, field);
+      if (typeof value === 'string' || typeof value === 'number') widget[field] = value;
+      else if (typeof value === 'boolean' && (field.startsWith('t') || field === 'uni')) widget[field] = String(value);
     }
   }
   return { json: JSON.stringify(source, null, 2), document };

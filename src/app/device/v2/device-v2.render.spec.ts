@@ -3,7 +3,8 @@ import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
-import { BehaviorSubject, Subject } from 'rxjs';
+import { BehaviorSubject, Subject, of, throwError } from 'rxjs';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { DeviceUiConnectivitySnapshot, DeviceUiPort, DeviceUiSnapshot } from '../../core/device-v2/device-ui.port';
 import { BlinkerDevice } from '../../core/model/device.model';
 import { DeviceV2PageLayoutService } from '../../core/services/device-v2-page-layout.service';
@@ -12,6 +13,9 @@ import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DeviceV2Page } from './device-v2.page';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
+import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
+import { previewKey, rememberPreview } from '../../core/services/legacy-layout-preview';
+import { API } from '../../configs/api.config';
 import { InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
 import { clientTimings } from '../../core/device-v2/client-timings';
 
@@ -146,7 +150,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(root.textContent).not.toContain('字段不兼容');
     const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
     expect(child.showOriginal).toBe(true);
-    records.next({ ...record, previewOnly: true } as any);
+    records.next({ ...record, previewOnly: true, snapshot: { ...record.snapshot, disabled: true } } as any);
     await vi.waitFor(() => expect(root.textContent).toContain('本机预览'));
     expect(root.querySelector('.original-reconnect')).toBeNull();
     child.reconnectOriginal();
@@ -195,6 +199,81 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(save).not.toHaveBeenCalled();
     expect(sendCommand).not.toHaveBeenCalled();
     fixture.destroy();
+  });
+
+  it('reopens a real offline import projection and switches themes without granting control or bypassing a live disable', { timeout: 20000 }, async () => {
+    const source = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'test-device' };
+    const widget = { type: 'btn', key: 'power', mode: 1, x: 0, y: 0, cols: 2, rows: 2, lstyle: 1 };
+    const record = { ...source, snapshot: { displayName: 'Lamp', layout: {
+      format: 'layouter', data: { dashboard: [widget] },
+    } } };
+    const data = { auth: { uuid: 'offline-linked-owner', accessToken: 'fixture' }, sessionEpoch: 1,
+      authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<void>() };
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    const previousKeys = new Set(Object.keys(localStorage));
+    rememberPreview(key, source, record);
+    const get = vi.fn().mockImplementation(() => throwError(() => new HttpErrorResponse({ status: 0 })));
+    const host = { authenticated: true, sessionVersion: 1 };
+    // A direct carrier can be ready even though the source inventory is offline.
+    const state = new BehaviorSubject<DeviceUiSnapshot>({
+      manifestRevision: 1, manifestFingerprint: 'ab'.repeat(32), manifestAccepted: true,
+      stateRevision: 1, stateFresh: true, endpoints: [{ id: 1, key: 'power', role: 'property', valueType: 'boolean',
+        readable: true, writable: true, notifies: true, value: false, manifestKind: 0, manifestType: 0 }],
+    });
+    const port = { appActive: new BehaviorSubject(true), isBleDirect: () => false,
+      watchConnection: () => new BehaviorSubject('ready'), watchConnectivity: () => new Subject(),
+      watchState: () => state, watchEvents: () => new Subject(), sendCommand: vi.fn(),
+      openConnection: (_id: string, signal: AbortSignal) => ({ ready: Promise.resolve(),
+        signal, closed: new Promise<void>(() => {}), close: vi.fn() }) };
+    await TestBed.configureTestingModule({ imports: [EmbeddedDeviceHost], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }), { provide: DeviceUiPort, useValue: port },
+      { provide: DeviceV2PageLayoutService, useValue: { get: async () => null } },
+      { provide: DeviceConsoleService, useValue: {} }, { provide: DataService, useValue: data },
+      { provide: HttpClient, useValue: { get } }, LegacyImportService, LegacyDeviceThemeService,
+      { provide: DEVICE_CONSOLE_HOST, useValue: host },
+    ] }).compileComponents();
+    const imports = TestBed.inject(LegacyImportService);
+    const themes = TestBed.inject(LegacyDeviceThemeService);
+    const fixture = TestBed.createComponent(EmbeddedDeviceHost);
+    try {
+      fixture.autoDetectChanges();
+      const root: HTMLElement = fixture.nativeElement;
+      const child: DeviceV2Page = fixture.debugElement.query(By.directive(DeviceV2Page)).componentInstance;
+      const tile = () => root.querySelector('app-imported-layout [data-key="power"]');
+      await vi.waitFor(() => expect(child.canControl).toBe(true));
+      expect(child.legacyRecord).toMatchObject({ ...source, previewOnly: true, snapshot: { disabled: true } });
+      expect(root.textContent).toContain('本机预览');
+      expect(tile()).toBeTruthy();
+      expect(child.beginPanelEdit()).toBe(false);
+      expect(child.canRevealAuthKey).toBe(false);
+      expect(child.originalEditor!.endpoints).toEqual([]);
+      expect(child.originalEditor!.controlEnabled).toBe(false);
+      child.onOriginalCommand({ field: state.value.endpoints[0], widget, value: true, scope: child.controlScope });
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      expect(child.selectModernTheme()).toBe(true);
+      expect(themes.read(source)).toBe('modern');
+      await vi.waitFor(() => expect(tile()).toBeNull());
+      expect(child.selectOriginalTheme()).toBe(true);
+      child.viewActive = false;
+      child.viewActive = true;
+      expect(themes.read(source)).toBe('legacy');
+      await vi.waitFor(() => expect(tile()).toBeTruthy());
+      expect(child.originalEditor!.editable).toBe(false);
+      const disabled = { ...record, snapshot: { ...record.snapshot, disabled: true } };
+      get.mockReturnValueOnce(of({ status: 200, data: { items: [disabled], nextCursor: null } }))
+        .mockReturnValueOnce(of({ status: 200, data: disabled }));
+      await imports.load();
+      await vi.waitFor(() => expect(tile()).toBeNull());
+      expect(child.legacyRecord?.previewOnly).toBeUndefined();
+      expect(child.selectOriginalTheme()).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      localStorage.removeItem(key);
+      for (const name of Object.keys(localStorage)) {
+        if (!previousKeys.has(name) && name.startsWith('blinker:legacy-theme:1:')) localStorage.removeItem(name);
+      }
+    }
   });
 
   it('renders one read-only notice, reconnects on tap and removes the panel after revocation', async () => {

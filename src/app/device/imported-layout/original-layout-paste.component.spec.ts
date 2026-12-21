@@ -92,6 +92,50 @@ describe('paste into the real original layout draft', () => {
     expect(JSON.stringify(f.record)).toBe(original);
   });
 
+  it('keeps Zipson captions, icons, colours and a chosen background after confirming, saving and reopening', () => {
+    const f = fixture();
+    const paste = new OriginalLayoutPasteComponent();
+    paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const source = '|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨¨tex1¨¨手动¨¨icon¨¨fal fa-leaf¨¨color¨¨#338855¨¨cmd¨¨do-not-copy¨}÷';
+    paste.change(source);
+    paste.parse();
+    const expected = { t0: '工作模式', t1: '手动', ico: 'fal fa-leaf', clr: '#338855' };
+    expect(paste.candidate?.document.dashboard[0]).toMatchObject(expected);
+    expect(JSON.parse(paste.json)[0]).not.toHaveProperty('t0');
+    f.page.edit();
+    f.page.openBackground();
+    const skin = { ...f.page.skin, background: { img: 'https://example.com/custom-background.jpg', isFull: true } };
+    f.page.finishBackground(skin);
+    paste.confirm();
+    expect(f.page.cells[0].widget).toMatchObject(expected);
+    expect(localStorage.getItem(f.key)).toBeNull();
+    f.page.save();
+    expect(localStorage.getItem(f.key)).not.toContain('do-not-copy');
+    const reopened = f.create();
+    expect(reopened.skin).toEqual(skin);
+    expect(reopened.cells[0].widget).toMatchObject(expected);
+    expect(reopened.cells[0].widget).not.toHaveProperty('cmd');
+  });
+
+  it('respects display precedence, explicit blanks and zero without promoting chart aliases', () => {
+    const f = fixture();
+    const preview = parseOriginalLayoutPaste(JSON.stringify([
+      { type: 'tex', t0: '', tex: 'old', t1: '', tex1: 'old', ico: '', icon: 'fal fa-leaf', clr: 0, col: '#fff' },
+      { type: 'num', text: '温度', unit: '°C', col: '#abc', color: '#fff' },
+      { type: 'tab', tex: '状态', text: 'old', tex2: '开', icon2: 'fal fa-power-off', t3: '', tex3: 'old' },
+      { type: 'cha', tex: 'old', color: '#fff' },
+    ]));
+    f.page.edit();
+    f.page.applyPastedLayout(preview);
+    f.page.save();
+    const [label, number, tabs, chart] = f.create().cells.map(c => c.widget);
+    expect(label).toMatchObject({ t0: '', t1: '', ico: '', clr: 0 });
+    expect(number).toMatchObject({ t0: '温度', uni: '°C', clr: '#abc' });
+    expect(tabs).toMatchObject({ t0: '状态', t2: '开', ico2: 'fal fa-power-off', t3: '' });
+    expect(chart).not.toHaveProperty('t0');
+    expect(chart).not.toHaveProperty('clr');
+  });
+
   it('preserves the previous saved draft when a replacement is cancelled or storage rejects it', () => {
     const f = fixture(); f.page.edit(); f.page.cells[0].widget['t0'] = '已保存的修改'; f.page.save();
     const stored = localStorage.getItem(f.key);
