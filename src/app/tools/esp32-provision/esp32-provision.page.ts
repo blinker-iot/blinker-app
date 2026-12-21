@@ -232,7 +232,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   password = '';
   passwordVisible = false;
   rememberNetwork = false;
-  private rememberedTarget?: string;
+  private passwordTarget?: string;
+  private pickedNetwork?: WifiNetwork;
+  private pendingChoiceSsid?: string;
   networkStorageNotice = '';
   networkClearPending = false;
   scanningNetworks = false;
@@ -553,7 +555,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   get canProvision(): boolean {
     return !this.verifySwitch && !this.unknownWiFi && !this.readOnlySoftAp && this.canOperate && this.sessionReady
       && !this.operationBusy && !this.isScanning
-      && !!this.ssid && !this.targetSsidError && !this.targetPasswordError
+      && !!this.ssid && !this.targetSsidError && !this.targetPasswordError && !this.targetChoiceNotice
       && (!this.usesRekeyPilot || (this.rekeyPilotReady && this.selectedDevice?.transport === 'ble'))
       && !!this.blinkerDeviceName.trim();
   }
@@ -1301,6 +1303,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.verifySwitch) return;
     if (!this.canOperate || !this.sessionReady || this.operationBusy || this.isScanning) return;
     const generation = this.generation;
+    this.finishTargetSsidEdit();
+    // A failed or empty refresh cannot silently approve a previously
+    // ambiguous SSID and its retained password.
+    if (this.targetChoiceNotice && this.password) this.pendingChoiceSsid = this.ssid;
+    this.pickedNetwork = undefined;
     this.scanningNetworks = true;
     // Retire old choices, not the SSID and password the user has entered.
     this.networks = [];
@@ -1345,23 +1352,73 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     }
   }
 
-  selectNetwork(network: WifiNetwork): void {
-    this.editTargetSsid(network.ssid);
+  get selectedTargetNetwork(): WifiNetwork | undefined {
+    if (this.readOnlySoftAp || !this.ssid || this.pendingChoiceSsid === this.ssid) return;
+    if (this.pickedNetwork?.ssid === this.ssid && this.networks.includes(this.pickedNetwork)) return this.pickedNetwork;
+    // An SSID alone cannot distinguish an open network from a secured one
+    // with the same name. Never infer the open choice from a rescan.
+    let secured: WifiNetwork | undefined;
+    for (const network of this.networks) {
+      if (network.ssid !== this.ssid) continue;
+      if (this.isOpenNetwork(network.security)) return;
+      secured ??= network;
+    }
+    return secured;
   }
 
-  editTargetSsid(ssid: string): void {
+  get targetChoiceNotice(): string {
+    if (!this.ssid || this.readOnlySoftAp) return '';
+    const selected = this.selectedTargetNetwork;
+    if (selected) return this.isOpenNetwork(selected.security) && this.password
+      ? '开放网络无需密码，请清空密码或选择加密网络。' : '';
+    if (this.pendingChoiceSsid === this.ssid) return '请重新选择目标 Wi-Fi，或清空并重新输入网络名称和密码。';
+    return this.networks.some(network => network.ssid === this.ssid)
+      ? '发现同名的开放网络，请在列表中重新选择目标 Wi-Fi。选择开放网络会清空输入的密码。' : '';
+  }
+
+  finishTargetSsidEdit(): void {
+    // Allow password-first entry. Binding on every keystroke would discard
+    // that draft as soon as the user types the second character of the SSID.
+    if (this.ssid && this.password && !this.readOnlySoftAp && this.canOperate && !this.operationBusy) {
+      this.passwordTarget = this.ssid;
+    }
+  }
+
+  selectNetwork(network: WifiNetwork): void {
+    if (this.networks.length) {
+      if (!this.networks.includes(network)) return;
+      this.finishTargetSsidEdit();
+    }
+    this.editTargetSsid(network.ssid, network);
+  }
+
+  editTargetPassword(password: string): void {
     if (this.readOnlySoftAp || !this.canOperate || this.operationBusy) return;
+    this.password = password;
+    if (this.ssid) this.passwordTarget = this.ssid;
+  }
+
+  editTargetSsid(ssid: string, choice?: WifiNetwork): void {
+    if (this.readOnlySoftAp || !this.canOperate || this.operationBusy) return;
+    // A password typed before the first choice may follow that choice. After
+    // selection it belongs to that exact SSID, even if it was never saved.
+    const changed = this.passwordTarget !== undefined && this.passwordTarget !== ssid;
+    const open = choice && this.isOpenNetwork(choice.security);
+    if (choice || this.ssid !== ssid) {
+      this.pickedNetwork = choice;
+      this.pendingChoiceSsid = undefined;
+    }
     this.ssid = ssid;
-    // A saved password belongs to one exact SSID, including spaces. A
-    // never-saved draft remains editable before the first network choice.
-    if (this.rememberedTarget === undefined || this.rememberedTarget === ssid) return;
-    this.rememberedTarget = undefined;
+    if (choice) this.passwordTarget = ssid;
+    else if (changed) this.passwordTarget = undefined;
+    if (!changed && !(open && this.password)) return;
     this.password = '';
     this.passwordVisible = false;
     if (this.rememberNetwork) {
       this.rememberNetwork = false;
       this.networkClearPending = true;
-      this.networkStorageNotice = '已更换 Wi-Fi，未带入原密码。手机仍保存原记录，勾选“记住此 Wi-Fi”可替换。';
+      this.networkStorageNotice = open && !changed ? '已选择开放网络，未带入密码。手机仍保存原记录。'
+        : '已更换 Wi-Fi，未带入原密码。手机仍保存原记录，勾选“记住此 Wi-Fi”可替换。';
     }
   }
 
@@ -1863,8 +1920,12 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   wifiSecurityLabel(security: number | string): string {
+    return this.isOpenNetwork(security) ? '开放' : '加密';
+  }
+
+  private isOpenNetwork(security: number | string): boolean {
     const value = String(security).toLowerCase();
-    return value === '0' || value.includes('open') ? '开放' : '加密';
+    return value === '0' || value.includes('open');
   }
 
   private async connectSession(account?: ProvisionAccountContext, blePoP?: string): Promise<void> {
@@ -3454,8 +3515,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     try {
       if (save) {
         const data: SavedNetwork = { ssid: this.ssid, password: this.password, remember: true };
+        this.passwordTarget = this.ssid;
         localStorage.setItem('wifiProvNetwork', JSON.stringify(data));
-        this.rememberedTarget = this.ssid;
       } else {
         // Forgetting the record keeps the current form filled. Its password
         // still belongs to that network until the user changes the SSID.
@@ -3484,7 +3545,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         return;
       }
       this.ssid = data.ssid;
-      this.rememberedTarget = data.ssid;
+      this.passwordTarget = data.ssid;
       this.password = data.password;
       this.rememberNetwork = true;
     } catch {

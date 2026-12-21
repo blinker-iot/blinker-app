@@ -256,6 +256,120 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
   });
 
+  it.each(['manual', 'scan'] as const)('retires an unsaved password after changing a %s Wi-Fi target on a new SoftAP scan', async source => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, { phase: 'ready', ssid: '', password: '', passwordVisible: true,
+      selectedDevice: { security: 1, connected: true, transport: 'softap' } });
+    const network = { ssid: 'first-router', security: 1, rssi: -40 };
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [network] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    const row = () => f.element.querySelector<HTMLButtonElement>('.wifi-card .network-row')!;
+    const ssid = f.element.querySelector<HTMLInputElement>('#wifi-ssid')!;
+    const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+    if (source === 'manual') { ssid.value = network.ssid; ssid.dispatchEvent(new Event('input')); }
+    else row().click();
+    await f.settle();
+    password.value = 'fixture-draft'; password.dispatchEvent(new Event('input')); await f.settle();
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [{ ...network, ssid: 'next-router' }] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(password.value).toBe('fixture-draft');
+    row().click(); await f.settle();
+    expect(ssid.value).toBe('next-router');
+    expect(password.value).toBe('');
+    expect(password.type).toBe('password');
+    expect(f.page.rememberNetwork).toBe(false);
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['blur', 'rescan', 'row'] as const)('binds a password entered before a manually typed SSID on %s, not on the first character', async boundary => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, { phase: 'ready', ssid: '', password: '',
+      selectedDevice: { security: 1, connected: true, transport: 'softap' } });
+    const targets = { networks: [{ ssid: 'next-router', security: 1, rssi: -40 }] };
+    if (boundary === 'row') {
+      bridge.scanWifiNetworks.mockResolvedValueOnce(targets);
+      await f.page.scanWifiNetworks();
+    }
+    await f.settle();
+    const ssid = f.element.querySelector<HTMLInputElement>('#wifi-ssid')!;
+    const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+    password.value = 'fixture-draft'; password.dispatchEvent(new Event('input')); await f.settle();
+    for (const name of ['f', 'first', 'first-router']) {
+      ssid.value = name; ssid.dispatchEvent(new Event('input')); await f.settle();
+      expect(password.value).toBe('fixture-draft');
+    }
+    if (boundary === 'blur') {
+      ssid.dispatchEvent(new Event('blur')); await f.settle();
+      ssid.value = 'next-router'; ssid.dispatchEvent(new Event('input'));
+    } else {
+      if (boundary === 'rescan') {
+        bridge.scanWifiNetworks.mockResolvedValueOnce(targets);
+        await f.page.scanWifiNetworks(); await f.settle();
+      }
+      expect(password.value).toBe('fixture-draft');
+      f.element.querySelector<HTMLButtonElement>('.wifi-card .network-row')!.click();
+    }
+    await f.settle();
+    expect(ssid.value).toBe('next-router');
+    expect(password.value).toBe('');
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it.each(['open', 'mixed'] as const)('waits for a fresh choice on a same-name %s SoftAP scan before allowing any setup', async mode => {
+    const f = await render('softap');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    Object.assign(f.page, { phase: 'ready', ssid: '', password: '',
+      selectedDevice: { security: 1, connected: true, transport: 'softap' } });
+    const secured = { ssid: 'same-router', security: 1, rssi: -58 };
+    const open = { ...secured, security: 0, rssi: -40 };
+    const rows = () => f.element.querySelectorAll<HTMLButtonElement>('.wifi-card .network-row');
+    const checked = () => [...rows()].filter(row => row.getAttribute('aria-pressed') === 'true');
+    const submit = () => f.element.querySelector<HTMLButtonElement>('.wifi-card .provision-button')!;
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [secured] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    rows()[0].click(); await f.settle();
+    const password = f.element.querySelector<HTMLInputElement>('#wifi-password')!;
+    password.value = 'fixture-draft'; password.dispatchEvent(new Event('input')); await f.settle();
+    expect(submit().disabled).toBe(false);
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: mode === 'open' ? [open] : [secured, open] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(password.value).toBe('fixture-draft');
+    expect(checked()).toHaveLength(0);
+    expect(submit().disabled).toBe(true);
+    expect(f.element.querySelector('.wifi-card')!.textContent).toContain('重新选择');
+    const identity = vi.spyOn(f.page as any, 'installBlinkerIdentity');
+    await f.page.provision();
+    expect(identity).not.toHaveBeenCalled();
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: [] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(password.value).toBe('fixture-draft');
+    expect(submit().disabled).toBe(true);
+    bridge.scanWifiNetworks.mockResolvedValueOnce({ networks: mode === 'open' ? [open] : [secured, open] });
+    await f.page.scanWifiNetworks(); await f.settle();
+    expect(checked()).toHaveLength(0);
+    if (mode === 'mixed') {
+      rows()[1].click(); await f.settle();
+      expect(checked()).toEqual([rows()[1]]);
+      expect(password.value).toBe('fixture-draft');
+      expect(submit().disabled).toBe(false);
+    }
+    rows()[0].click(); await f.settle();
+    expect(checked()).toEqual([rows()[0]]);
+    expect(password.value).toBe('');
+    expect(submit().disabled).toBe(false);
+    // An autofill callback after choosing open must not re-enable the old pair.
+    password.value = 'fixture-draft'; password.dispatchEvent(new Event('input')); await f.settle();
+    expect(submit().disabled).toBe(true);
+    await f.page.provision();
+    expect(identity).not.toHaveBeenCalled();
+    expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
   it.each(['softap', 'ble'] as const)('does not reuse a remembered password when changing the %s Wi-Fi target', async transport => {
     const key = 'wifiProvNetwork', previous = localStorage.getItem(key);
     const saved = JSON.stringify({ remember: true, ssid: 'fixture-router', password: 'private-password' });

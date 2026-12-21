@@ -351,13 +351,14 @@
         }
 
         @if (networks.length) {
+          @let selected = selectedTargetNetwork;
           <div class="network-list">
-            @for (network of networks; track network.ssid + network.bssid) {
-              <button type="button" class="network-row" [disabled]="readOnlySoftAp || !canOperate || operationBusy" [class.selected]="!readOnlySoftAp && ssid === network.ssid" [attr.aria-pressed]="!readOnlySoftAp && ssid === network.ssid" (click)="selectNetwork(network)">
+            @for (network of networks; track network) {
+              <button type="button" class="network-row" [disabled]="readOnlySoftAp || !canOperate || operationBusy" [class.selected]="selected === network" [attr.aria-pressed]="selected === network" (click)="selectNetwork(network)">
                 <i class="fa-light fa-wifi" aria-hidden="true"></i>
                 <span><strong>{{ network.ssid || '隐藏网络' }}</strong><small>信道 {{ network.channel || '—' }} · {{ wifiSecurityLabel(network.security) }}</small></span>
                 <b>{{ network.rssi }} dBm</b>
-                @if (!readOnlySoftAp && ssid === network.ssid) { <i class="fa-solid fa-circle-check" aria-hidden="true"></i> }
+                @if (selected === network) { <i class="fa-solid fa-circle-check" aria-hidden="true"></i> }
               </button>
             }
           </div>
@@ -373,18 +374,20 @@
           <div class="input-shell">
             <i class="fa-light fa-signal-stream" aria-hidden="true"></i>
             <input id="wifi-ssid" type="text" autocomplete="off" placeholder="选择网络或手动输入 SSID"
-              [ngModel]="ssid" (ngModelChange)="editTargetSsid($event)"
+              [ngModel]="ssid" (ngModelChange)="editTargetSsid($event)" (blur)="finishTargetSsidEdit()"
               [attr.aria-invalid]="ssidError ? 'true' : null" [attr.aria-describedby]="ssidError ? 'wifi-ssid-error' : null"
               [disabled]="!canOperate || operationBusy" />
           </div>
           @if (ssidError) { <p id="wifi-ssid-error" class="field-error" role="alert">{{ ssidError }}</p> }
+          @if (targetChoiceNotice; as notice) { <p class="readonly-note" role="status">{{ notice }}</p> }
         </div>
 
         <div class="field-group">
           <label for="wifi-password">Wi-Fi 密码</label>
           <div class="input-shell">
             <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
-            <input id="wifi-password" [type]="passwordVisible ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空" [(ngModel)]="password"
+            <input id="wifi-password" [type]="passwordVisible ? 'text' : 'password'" autocomplete="off" placeholder="开放网络可留空"
+              [ngModel]="password" (ngModelChange)="editTargetPassword($event)"
               [attr.aria-invalid]="passwordError ? 'true' : null" [attr.aria-describedby]="passwordError ? 'wifi-password-error' : null"
               [disabled]="!canOperate || operationBusy" />
             <button type="button" class="inline-action" aria-label="显示或隐藏密码" [disabled]="!canOperate || operationBusy" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible">
