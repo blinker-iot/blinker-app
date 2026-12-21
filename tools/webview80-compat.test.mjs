@@ -101,12 +101,38 @@ test('phone startup hints flatten local static edges and only the first routes o
     'chunk-C.js': 'import("./chunk-G.js");',
     'chunk-D.js': 'import "./chunk-H.js";',
     'chunk-H.js': '',
+    'chunk-E.js': '',
+    'chunk-G.js': '',
+    'chunk-X.js': '',
   };
   const read = name => { assert.ok(Object.hasOwn(assets, name)); return assets[name]; };
   const output = hintPhoneStartup(html, read);
-  assert.deepEqual([...output.matchAll(/rel="modulepreload" href="(.*?)"/g)].map(m => m[1]).sort(), Object.keys(assets).sort());
+  assert.deepEqual([...output.matchAll(/rel="modulepreload" href="(.*?)"/g)].map(m => m[1]).sort(), Object.keys(assets).filter(name => !/^chunk-[EGX]/.test(name)).sort());
   assert.equal(hintPhoneStartup(output, read), output);
   assert.throws(() => hintPhoneStartup('<head></head>', read), /hashed Angular/);
+});
+
+test('only local boot exports and static dependencies join the first wave, never the deferred device modules', () => {
+  const html = '<head></head><script src="main-X.js" type="module"></script>';
+  const assets = {
+    'main-X.js': 'import "./chunk-S.js";import("./chunk-D.js").then(m=>m.DevicePage);' +
+      'import("./chunk-G.js").then(({installLabScreenGuard})=>installLabScreenGuard());' +
+      'import("../chunk-N.js");import("https://example.invalid/chunk-N.js");',
+    'chunk-S.js': 'import("./chunk-P.js");import("./chunk-I.js");import("./chunk-W.js");',
+    'chunk-G.js': 'export {a as installLabScreenGuard};',
+    'chunk-P.js': 'import "./chunk-B.js";export {s as SecureStorageNative};',
+    'chunk-B.js': 'export * from "./chunk-S.js";',
+    'chunk-I.js': 'export {a as startHardwareBackButton};',
+    'chunk-W.js': 'import("./chunk-N.js");a.startKeyboardAssist();export {a as SecureStorageWeb};',
+    'chunk-D.js': 'import "./chunk-S.js";import "./chunk-C.js";import("./chunk-N.js");',
+    'chunk-C.js': 'import "./chunk-D.js";import "./chunk-P.js";',
+  };
+  const read = name => { assert.ok(Object.hasOwn(assets, name), name); return assets[name]; };
+  const output = hintPhoneStartup(html, read);
+  assert.deepEqual([...output.matchAll(/rel="modulepreload" href="(.*?)"/g)].map(m => m[1]).sort(),
+    ['chunk-B.js', 'chunk-G.js', 'chunk-I.js', 'chunk-P.js', 'chunk-S.js', 'main-X.js']);
+  assert.ok(output.includes('<meta name="blinker-device-modules" content="chunk-D.js chunk-C.js">'));
+  assert.equal(hintPhoneStartup(output, read), output);
 });
 
 test('only the explicit company phone profile can opt into writing the native webDir', () => {

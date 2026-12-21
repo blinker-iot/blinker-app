@@ -183,6 +183,20 @@ export class TabDeviceComponent implements OnInit {
   }
 
   ngOnInit() {
+    // Only the Android compatibility build lists local device modules.
+    // Fetch them in parallel here without executing the device route.
+    const hints = typeof document !== 'undefined' &&
+      document.head?.querySelector<HTMLMetaElement>('meta[name="blinker-device-modules"]');
+    if (hints) {
+      hints.remove();
+      for (const name of hints.content.split(' ')) {
+        if (!/^chunk-[A-Z0-9_-]+\.js$/.test(name)) continue;
+        const link = document.createElement('link');
+        link.rel = 'modulepreload';
+        link.href = name;
+        document.head.appendChild(link);
+      }
+    }
     this.homeVisible.next(this.router.url.split(/[?#]/, 1)[0] === '/home/device');
     this.dataService.userDataLoader
       .pipe(takeUntilDestroyed(this.destroyRef))
