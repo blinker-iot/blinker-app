@@ -86,6 +86,14 @@ async function update(f: Awaited<ReturnType<typeof render>>) {
 }
 
 describe('UI6 production sharing grouping and permission boundaries', () => {
+  // Ionic checks the viewport when presenting the share sheet. The test DOM
+  // has no media-query implementation, unlike the WebView on the phone.
+  beforeAll(() => {
+    if (!window.matchMedia) vi.stubGlobal('matchMedia', vi.fn(() => ({
+      matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    })));
+  });
+  afterAll(() => vi.unstubAllGlobals());
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
 
@@ -236,7 +244,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   it('removes cached member names and grant controls when an owner device becomes shared', async () => {
     const f = await render('device');
     f.data.share.byDevice[ID] = { shares: [{ shareId: 's', memberRef: '旧成员', state: 'active', role: 'operator' }],
-      invitations: [{ invitationId: 'i', role: 'viewer', expiresAt: Date.now() + 1000 }] };
+      invitations: [{ invitationId: 'i', state: 'pending', role: 'viewer', expiresAt: Date.now() + 1000 }] };
     await update(f);
     expect(f.element.querySelectorAll('.member-row')).toHaveLength(2);
     f.device.config.isShared = true; f.data.deviceDataLoader.next(true); await update(f);
