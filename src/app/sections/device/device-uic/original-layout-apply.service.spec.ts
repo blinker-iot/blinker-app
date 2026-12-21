@@ -77,6 +77,7 @@ describe('OriginalLayoutApplyService', () => {
     const f = pendingBoard();
     const preview = await f.service.prepare(f.device);
     expect(preview?.replacing).toBe(true);
+    expect(preview?.skin).toEqual(f.skin);
     expect(localStorage.getItem(f.pending)).toBe(f.before);
     expect(localStorage.getItem(f.target)).toBeNull();
     expect(f.themes.read(f.record)).toBe('modern');

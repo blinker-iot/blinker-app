@@ -59,6 +59,8 @@
         <section [hidden]="!showingOriginal">
         <app-original-ai-studio #studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
+              [backgrounded]="originalBackgrounded && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
+              [offline]="originalOffline" [skin]="originalPreviewSkin"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
           [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
         @if (studio.entries.length && !device.config.isShared && !device.config.isPreview) {

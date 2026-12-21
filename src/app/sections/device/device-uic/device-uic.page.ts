@@ -3,6 +3,7 @@ import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
+import { originalSkin, type OriginalSkin } from '../../../device/imported-layout/imported-document';
 import { OriginalLayoutApplyService, type OriginalLayoutApplication } from './original-layout-apply.service';
 import { isOriginalEditing } from './original-layout-editing';
 import { originalReadings } from '../../../device/imported-layout/original-binding';
@@ -109,6 +110,20 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   originalMode = false;
   originalOpened = false;
   originalApplyMessage = '';
+  private readonly plainOriginalSkin = originalSkin();
+  private appearanceRead = 0;
+  private originalAppearance?: { scope: string; skin: OriginalSkin };
+  get originalPreviewSkin(): OriginalSkin {
+    if (!this.canApplyOriginal) return this.plainOriginalSkin;
+    return this.originalCheck?.application?.skin
+      ?? (this.originalAppearance?.scope === this.originalScope ? this.originalAppearance.skin : this.plainOriginalSkin);
+  }
+  get originalOffline(): boolean {
+    return !this.connectionReady || !this.snapshot?.stateFresh || !!this.snapshot.fromCache;
+  }
+  get originalBackgrounded(): boolean {
+    return !this.destroyed && this.pageVisible && !this.appActive;
+  }
   originalCheck?: { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
   get showingOriginal(): boolean { return this.selected === 'ai' && this.isV2 && this.originalMode; }
   get originalScope(): string { return this.generationOwner; }
@@ -220,6 +235,23 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.cancelOriginalApply();
     this.originalMode = original;
     this.originalOpened ||= original;
+    void this.readOriginalAppearance();
+  }
+
+  private async readOriginalAppearance(): Promise<void> {
+    const version = ++this.appearanceRead;
+    this.originalAppearance = undefined;
+    if (!this.canApplyOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
+    const device = this.device!, scope = this.originalScope;
+    try {
+      // Only retain the display values. Confirmation always checks the latest
+      // source, local edits and permissions again, even for a cached preview.
+      const preview = await this.originalLayouts.prepare(device);
+      if (version !== this.appearanceRead || !preview?.skin || device !== this.device
+        || !this.canApplyOriginal || this.originalScope !== scope || this.originalCheck) return;
+      this.originalAppearance = { scope, skin: preview.skin };
+      this.render();
+    } catch { /* A missing appearance cannot block the basic layout. */ }
   }
 
   get canApplyOriginal(): boolean {
@@ -245,6 +277,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       return;
     }
     const check = this.originalCheck = { entries: studio.entries, scope: this.originalScope };
+    this.appearanceRead++;
     this.originalApplyMessage = '';
     let application: OriginalLayoutApplication | undefined;
     try {
@@ -254,6 +287,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (application && this.canApplyOriginal && this.originalStudio?.entries === check.entries
       && this.originalScope === check.scope && !this.originalStudio.busy) {
       this.originalCheck = { ...check, application };
+      if (application.skin) this.originalAppearance = { scope: check.scope, skin: application.skin };
     } else {
       this.originalCheck = undefined;
       this.originalApplyMessage = '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
@@ -342,8 +376,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.subscriptions.add(this.data.deviceDataLoader?.subscribe(() => this.bindDevice()));
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
+      const resumed = !this.appActive && active;
       this.appActive = active;
       if (!active) this.cancelOriginalApply();
+      if (!active || resumed) void this.readOriginalAppearance();
       if (!active) this.cancelGeneration();
 
       this.refreshPreviewTelemetry();
@@ -352,10 +388,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   ionViewWillEnter(): void {
+    const returning = !this.pageVisible;
     this.pageVisible = true;
     this.render();
 
     this.bindDevice();
+    if (returning && this.showingOriginal) void this.readOriginalAppearance();
 
     if (this.selected && this.selected !== 'classic' && this.isV2 && !this.connection) void this.refreshCapabilities();
     if (this.selected === 'ai' && this.waitingForLegacyPanel && !this.loading && !this.consoleRefreshRequired) {
@@ -365,6 +403,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageVisible = false;
+    this.appearanceRead++;
+    this.originalAppearance = undefined;
     this.cancelOriginalApply();
 
     this.releasePreviewTelemetry();
@@ -783,6 +823,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previewHistory.clear();
 
     this.device = device;
+    this.appearanceRead++;
+    this.originalAppearance = undefined;
     this.cancelOriginalApply();
     if (!keepDraft) {
       this.originalMode = false;
@@ -837,6 +879,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     if (device && this.isV2) this.deviceSubscriptions.add(this.deviceUi.watchState(device.deviceName).subscribe({
       next: snapshot => {
+        const firstSnapshot = !this.snapshot;
+        const accessChanged = !!this.snapshot?.accessInvalidated !== !!snapshot.accessInvalidated;
         this.snapshot = snapshot;
 
         const fingerprint = snapshot.manifestAccepted ? snapshot.manifestFingerprint || '' : '';
@@ -861,6 +905,11 @@ export class DeviceUicPage implements OnInit, OnDestroy {
           this.sourceTiles = capabilityTiles(device, snapshot, this.selected === 'custom');
           this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
         }
+
+        // An inventory refresh may replace the device without changing the manifest.
+        // Re-read its appearance once on rebind, never on each sensor update.
+        if (accessChanged) this.cancelOriginalApply();
+        if (this.showingOriginal && (firstSnapshot || changed || accessChanged)) void this.readOriginalAppearance();
 
         if (this.pageVisible && this.appActive) {
           for (const field of snapshot.endpoints) {

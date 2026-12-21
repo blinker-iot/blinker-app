@@ -45,6 +45,88 @@ describe('original layout generation from visible capabilities', () => {
   }
   afterEach(() => TestBed.resetTestingModule());
 
+  function background(t: Awaited<ReturnType<typeof mount>>, paused: boolean) {
+    t.fixture.componentRef.setInput('backgrounded', paused);
+    t.set('active', !paused);
+  }
+
+  async function generateOnce(t: Awaited<ReturnType<typeof mount>>) {
+    const first = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
+    await first;
+    t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+  }
+
+  it.each(['prompt', 'complete', 'regenerating'])('resumes only a finished draft and prompt after app background (%s)', async state => {
+    const t = await mount();
+    t.page.prompt = '温度放在开关上面';
+    if (state !== 'prompt') await generateOnce(t);
+    const last = t.page.entries;
+    const outstanding = state === 'regenerating' ? t.page.generate() : undefined;
+    const request = outstanding && t.http.expectOne(API.INTERFACE_GENERATE);
+    background(t, true);
+    if (request) {
+      expect(request.cancelled).toBe(true);
+      await outstanding;
+    }
+    expect(t.page.busy).toBe(false);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.entries).toHaveLength(0);
+    expect(t.fixture.nativeElement.querySelector('app-original-board')).toBeNull();
+    await t.page.generate();
+    await t.page.copy();
+    expect(t.copyText).not.toHaveBeenCalled();
+    t.set('endpoints', [sw, { ...num, value: 31 }, txt]);
+    t.data.authDataChanged.next();
+    background(t, false);
+    expect(t.page.prompt).toBe('温度放在开关上面');
+    expect(t.page.generated).toBe(state !== 'prompt');
+    expect(t.page.entries).toEqual(last);
+    expect(t.page.entries).not.toBe(last);
+    expect(t.page.values.get(num.key)).toBe(31);
+    if (request) expect(t.page.message).toContain('已停止等待');
+    t.page.reset();
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.adopt).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'session', 'permission', 'device', 'capability', 'exit'])(
+    'discards the paused proposal and prompt permanently on %s change', async change => {
+      const t = await mount();
+      t.page.prompt = '这份草稿不应恢复';
+      await generateOnce(t);
+      background(t, true);
+      if (change === 'account') {
+        t.data.auth.uuid = 'other';
+        t.data.authDataChanged.next();
+        t.data.auth.uuid = 'author';
+      } else if (change === 'session') {
+        t.data.sessionEpoch++;
+        t.data.authDataChanged.next();
+      } else if (change === 'permission') {
+        t.set('allowAi', false);
+        t.set('allowAi', true);
+      } else if (change === 'device') {
+        t.set('scopeKey', 'other');
+        t.set('scopeKey', 'private-device');
+      } else if (change === 'capability') {
+        t.set('endpoints', [{ ...sw, writable: false }, num, txt]);
+        t.set('endpoints', [sw, num, txt]);
+      } else {
+        // The cached Ionic page leaves while the app is still in the background.
+        t.set('backgrounded', false);
+      }
+      background(t, false);
+      expect(t.page.prompt).toBe('');
+      expect(t.page.generated).toBe(false);
+      expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+      t.http.expectNone(API.INTERFACE_GENERATE);
+      expect(t.adopt).not.toHaveBeenCalled();
+    },
+  );
+
   it('renders live read-only original widgets without logging in, requesting AI, sending commands or saving', async () => {
     const t = await mount(false);
     t.http.expectNone(() => true);

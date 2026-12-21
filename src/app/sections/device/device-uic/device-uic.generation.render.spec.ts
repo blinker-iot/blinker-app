@@ -164,6 +164,99 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(dom.querySelector('.apply-bar')).toBeTruthy();
   });
 
+  it('previews the saved appearance and rechecks it at confirmation without granting edit access', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const skin = { headerStyle: 'dark', headerColor: 'transparent', background: { img: 'assets/img/bg/2.jpg', isFull: false } };
+    const full = { ...skin, background: { img: 'https://example.invalid/greenhouse.jpg', isFull: true } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin, confirm: t.confirm });
+    t.page.chooseOriginal(true);
+    const img = () => dom.querySelector<HTMLImageElement>('.canvas.standalone.with-image .preview-background img');
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(img()?.getAttribute('src')).toBe(skin.background.img); });
+    expect(img()?.parentElement?.classList.contains('full')).toBe(false);
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin: full, confirm: t.confirm });
+    await t.page.prepareOriginalApply();
+    t.fixture.detectChanges();
+    expect(img()?.getAttribute('src')).toBe(full.background.img);
+    expect(img()?.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(img()?.parentElement?.classList.contains('full')).toBe(true);
+    expect(t.page.originalStudio!.skin).toEqual(full);
+    t.page.cancelOriginalApply();
+    t.state.next({ ...snapshot, fromCache: true });
+    t.fixture.detectChanges();
+    expect(img()?.parentElement?.classList.contains('offline')).toBe(true);
+    t.state.next({ ...snapshot, accessInvalidated: true });
+    t.fixture.detectChanges();
+    expect(img()).toBeNull();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the original background once on an owner rebind with an unchanged manifest', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const old = t.data.device.dict['device-a'];
+    old.tenantId = 'fixture-tenant';
+    old.config.isShared = false;
+    const skin = { headerStyle: 'dark', headerColor: 'transparent', background: { img: 'assets/img/bg/2.jpg', isFull: true } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin, confirm: t.confirm });
+    t.page.chooseOriginal(true);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.originalStudio!.skin).toEqual(skin); });
+    const updated = { ...skin, background: { ...skin.background, isFull: false } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin: updated, confirm: t.confirm });
+    t.data.device.dict['device-a'] = { ...old };
+    t.data.deviceDataLoader.next(true);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.originalStudio!.skin).toEqual(updated); });
+    t.state.next({ ...snapshot });
+    t.state.next({ ...snapshot });
+    expect(t.prepare).toHaveBeenCalledTimes(2);
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it('resumes an approved account’s previous proposal after a pause but never its pending confirmation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    studio.prompt = '显示温室开关';
+    studio.entries = studio.entries.map(entry => ({ index: -1, widget: { ...entry.widget, t0: '我的温室' } }));
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    t.appActive.next(false);
+    t.fixture.detectChanges();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(studio.entries).toHaveLength(0);
+    t.appActive.next(true);
+    t.fixture.detectChanges();
+    expect(studio.entries[0]?.widget['t0']).toBe('我的温室');
+    expect(studio.prompt).toBe('显示温室开关');
+    expect(studio.generated).toBe(true);
+    expect(t.page.originalCheck).toBeUndefined();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    t.page.ionViewDidLeave();
+    t.fixture.detectChanges();
+    expect(studio.entries).toHaveLength(0);
+    expect(studio.prompt).toBe('');
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it('ignores a previous appearance read that completes after the owner leaves', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    let resolve!: (value: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    t.page.chooseOriginal(false);
+    resolve({ skin: { headerStyle: 'dark', background: { img: 'assets/img/bg/2.jpg', isFull: false } } });
+    await Promise.resolve();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('.preview-background')).toBeNull();
+    expect(t.page.originalStudio?.skin.background.img).toBe('');
+    expect(t.confirm).not.toHaveBeenCalled();
+  });
+
   it('keeps the original proposal on format switch, cancel and failure, applying only on explicit confirmation', async () => {
     const t = await mount(false, undefined, 'ai', true);
     const dom: HTMLElement = t.fixture.nativeElement;
@@ -257,10 +350,16 @@ describe('QA5 AI component generation original template ownership', () => {
     t.fixture.detectChanges();
     expect(dom.querySelector('app-original-ai-studio')?.textContent).toContain('最多生成 64 个组件');
     expect(dom.querySelector('.original-apply .start')).toBeNull();
+    // Entering the studio reads the existing appearance once. An empty
+    // proposal cannot start a separate confirmation or write a draft.
+    expect(t.prepare).toHaveBeenCalledOnce();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(t.confirm).not.toHaveBeenCalled();
     t.state.next(snapshot);
     t.fixture.detectChanges();
     expect(dom.querySelector<HTMLButtonElement>('.original-apply .start')?.disabled).toBe(false);
-    expect(t.prepare).not.toHaveBeenCalled();
+    expect(t.prepare).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])('selects the modern preference only after an accepted AI save (success %s)', async success => {

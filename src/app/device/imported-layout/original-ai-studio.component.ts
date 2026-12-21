@@ -25,6 +25,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) endpoints: readonly DeviceUiEndpoint[] = [];
   @Input({ required: true }) scopeKey = '';
   @Input() active = true;
+  @Input() backgrounded = false;
   @Input() offerApply = false;
   @Input() allowAi = true;
   @Input() skin: OriginalSkin = originalSkin();
@@ -38,12 +39,13 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   private readonly host = inject(DEVICE_CONSOLE_HOST, { optional: true });
   private readonly cd = inject(ChangeDetectorRef);
   private readonly account = this.data.authDataChanged?.subscribe(() => {
-    if (this.owner !== this.identity()) this.clear();
+    if ((this.paused?.owner ?? this.owner) !== this.identity()) this.clear();
     this.cd.markForCheck();
   });
   @ViewChild(GenerationCreditsComponent) private credits?: GenerationCreditsComponent;
   private request?: AbortController;
   private owner = '';
+  private paused?: { owner: string; prompt: string; proposal?: DraftEntry[]; interrupted: boolean };
   private source: InterfaceTile[] = [];
   private basic: DraftEntry[] = [];
   cells: Cell[] = [];
@@ -68,21 +70,42 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   // The local ids assigned to AI are positional. Retire a proposal if a
   // binding, permission, range, order or owner changes, never on a live sample.
   private identity(): string {
-    if (!this.active || !this.scopeKey) return '';
-    return JSON.stringify([this.scopeKey, this.data.sessionEpoch, this.creditScope, this.allowAi,
+    if (!this.scopeKey) return '';
+    const scope = this.allowAi ? generationCreditScope(this.data) : undefined;
+    if (!this.active && (!this.backgrounded || !scope)) return '';
+    return JSON.stringify([this.scopeKey, this.data.sessionEpoch, scope, this.allowAi,
       this.endpoints.map(f => [f.id, f.key, f.role, f.valueType, f.manifestKind, f.manifestType,
         f.readable, f.writable, f.minimum, f.maximum, f.step, f.maxLength, f.unit, f.choices])]);
   }
 
   ngOnChanges(): void {
     const owner = this.identity();
+    if (!this.active) {
+      // Only an authenticated, temporary app pause may keep the completed
+      // proposal. Retire the request and remove all actionable preview state.
+      if (owner && this.owner === owner) {
+        const paused = { owner, prompt: this.prompt, proposal: this.generated ? this.entries.slice() : undefined,
+          interrupted: this.busy };
+        this.clear();
+        this.paused = paused;
+      } else if (!owner || this.paused?.owner !== owner) {
+        this.clear();
+      }
+      return;
+    }
     if (owner !== this.owner) {
+      const resume = this.paused?.owner === owner ? this.paused : undefined;
       this.clear();
       if (!owner) return;
       this.owner = owner;
       try {
         this.source = originalAiTiles(this.endpoints);
-        if (this.source.length) this.basic = this.entries = originalAiArrangement(this.endpoints, this.source);
+        if (this.source.length) {
+          this.basic = originalAiArrangement(this.endpoints, this.source);
+          this.entries = resume?.proposal ?? this.basic;
+          this.prompt = resume?.prompt ?? '';
+          if (resume?.interrupted) this.message = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
+        }
       } catch {
         this.message = '旧版布局一次最多生成 64 个组件，请先隐藏不需要的功能。';
       }
@@ -93,6 +116,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   private clear(): void {
     this.request?.abort();
     this.request = undefined;
+    this.paused = undefined;
     this.owner = this.prompt = this.message = '';
     this.source = [];
     this.entries = this.basic = [];

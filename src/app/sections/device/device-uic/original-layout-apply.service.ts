@@ -9,7 +9,7 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
 import { sameSource } from '../../../core/services/legacy-layout-preview';
 import { isOriginalEditing } from './original-layout-editing';
 import { readDevicePanelMode } from '../../../device/device-panel-mode';
-import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
+import { originalSkin, readOriginalDocument, type OriginalSkin } from '../../../device/imported-layout/imported-document';
 import { originalField } from '../../../device/imported-layout/original-binding';
 import {
   originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
@@ -19,6 +19,7 @@ import {
 
 export interface OriginalLayoutApplication {
   replacing: boolean;
+  readonly skin: OriginalSkin;
   confirm(entries: DraftEntry[], fields: readonly DeviceUiEndpoint[]): boolean;
 }
 
@@ -98,6 +99,8 @@ export class OriginalLayoutApplyService {
     let consumed = false;
     return {
       replacing: existing !== null || !!baseline.dashboard.length,
+      // The preview cannot mutate the background captured for the final write.
+      skin: { ...skin, background: { ...skin.background } },
       confirm: (entries, fields) => {
         if (consumed || !current() || originalDraftKey(record, this.data.auth) !== base
           || localStorage.getItem(key) !== previous

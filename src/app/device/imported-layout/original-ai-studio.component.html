@@ -1,7 +1,13 @@
 <section aria-label="旧版组件预览">
   @if (entries.length) {
-    <div class="canvas" [class.standalone]="!offerApply">
+    <div class="canvas" [class.standalone]="!offerApply"
+         [class.with-image]="!offerApply && !!skin.background.img && skin.headerStyle === 'dark'">
       @if (!offerApply) {
+        @if (skin.background.img) {
+          <div class="preview-background" [class.full]="skin.background.isFull" [class.offline]="offline" aria-hidden="true">
+            <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+          </div>
+        }
         <div class="preview-heading">
           <strong>{{ deviceName || '旧版界面' }}</strong>
           <span>（预览）</span>
