@@ -58,7 +58,17 @@ function validateFeedbackDiagnosticSnapshot(input) {
   oneOf(s.browser, ['Chrome', 'Safari', 'other']); nullable(s.browserMajor, n => integer(n, 1, 999));
   oneOf(s.language, ['zh', 'en', 'other']); oneOf(s.route, ROUTES); nullable(s.online, bool);
   oneOf(s.visibility, ['visible', 'hidden', 'unknown']);
-  const v = plain(s.viewport, ['width', 'height', 'pixelRatio']);
+  const hasScreen = s.viewport != null && Object.prototype.hasOwnProperty.call(s.viewport, 'screen');
+  const v = plain(s.viewport, hasScreen ? ['width', 'height', 'pixelRatio', 'screen'] : ['width', 'height', 'pixelRatio']);
+  if (hasScreen) {
+    const screen = plain(v.screen, ['width', 'height', 'pixelWidth', 'pixelHeight', 'insetTop', 'insetRight', 'insetBottom', 'insetLeft']);
+    integer(screen.width, 1, 16384); integer(screen.height, 1, 16384);
+    if (screen.pixelWidth !== null || screen.pixelHeight !== null) {
+      integer(screen.pixelWidth, 1, 32768); integer(screen.pixelHeight, 1, 32768);
+    }
+    for (const key of ['insetTop', 'insetRight', 'insetBottom', 'insetLeft']) integer(screen[key], 0, 4096);
+    v.screen = screen;
+  }
   integer(v.width, 0, 8192); integer(v.height, 0, 8192);
   if (typeof v.pixelRatio !== 'number' || !Number.isFinite(v.pixelRatio) || v.pixelRatio < 0.5 || v.pixelRatio > 8 || Math.abs(v.pixelRatio * 100 - Math.round(v.pixelRatio * 100)) > 1e-8) invalid();
   oneOf(s.windowMinutes, [15]); oneOf(s.maxEvents, [MAX_EVENTS]); bool(s.truncated);

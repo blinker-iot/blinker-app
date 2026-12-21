@@ -88,6 +88,29 @@ describe('FeedbackPage', () => {
     fixture.detectChanges();
   }
 
+  it('shows the dimensions of the previewed draft and removes them on opt out', async () => {
+    const screen = { width: 360, height: 760, pixelWidth: 720, pixelHeight: 1520,
+      insetTop: 24, insetRight: 0, insetBottom: 12, insetLeft: 0 };
+    const data = diagnosticFixture();
+    diagnosticsMock.collect.mockResolvedValue({ ...data, viewport: { ...data.viewport, screen } });
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const summary = () => fixture.nativeElement.querySelector('.screen-summary')?.textContent;
+    expect(summary()).toContain('720 × 1520 px');
+    expect(summary()).toContain('360 × 760 CSS px');
+    expect(summary()).toContain('375 × 812 CSS px');
+    expect(page.diagnosticsPreview).toContain('"pixelWidth": 720');
+    expect(page.content).not.toContain('720');
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    fixture.detectChanges();
+    expect(summary()).toBeUndefined();
+    expect(page.screenPreview).toBeUndefined();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
   it('preserves typed text when leaving during collection and does not post afterwards', async () => {
     const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
     diagnosticsMock.collect.mockReturnValue(collecting.promise);

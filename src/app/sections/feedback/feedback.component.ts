@@ -29,6 +29,7 @@ import {
 } from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
+import { previewWithDisplay, readFeedbackDisplay, type DisplayReading } from './feedback-display';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -129,6 +130,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
   email = '';
   includeDiagnostics = true;
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
+  // Keep fallback measurements out of saved drafts and the feedback body.
+  private localScreen?: DisplayReading['screen'];
+  get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen; }
   diagnosticsPreview = '';
   diagnosticsLoading = false;
   diagnosticsNotice = '';
@@ -349,6 +353,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   onDiagnosticsChange(): void {
     if (this.formLocked) return;
     if (!this.includeDiagnostics) {
+      this.localScreen = undefined;
       ++this.captureGeneration;
       this.diagnosticsCollection = undefined;
       this.diagnosticsLoading = false;
@@ -365,6 +370,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     const generation = ++this.captureGeneration;
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
+    this.localScreen = undefined;
     if (this.diagnosticsSnapshot) {
       this.diagnosticsSnapshot = null;
       this.diagnosticsPreview = '';
@@ -375,13 +381,17 @@ export class FeedbackPage implements OnInit, OnDestroy {
       try {
         // The native metadata timer is independent of UI stability. Retire it in
         // the same outer zone, then publish the preview on the Angular side.
-        const snapshot = await this.zone.runOutsideAngular(() => Promise.race([
-          Promise.resolve().then(() => this.diagnostics.collect()),
-          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
-        ]).finally(() => clearTimeout(timer)));
+        const [snapshot, display] = await this.zone.runOutsideAngular(() => Promise.all([
+          Promise.race([
+            Promise.resolve().then(() => this.diagnostics.collect()),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+          ]).finally(() => clearTimeout(timer)),
+          readFeedbackDisplay(),
+        ]));
         if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
-        const owned = validateFeedbackDiagnosticSnapshot(snapshot);
+        const owned = previewWithDisplay(validateFeedbackDiagnosticSnapshot(snapshot), display);
+        this.localScreen = display?.include ? undefined : display?.screen;
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);

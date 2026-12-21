@@ -129,6 +129,29 @@ main {
 @container feedback-types (max-width: 19rem) { .type-options { grid-template-columns: minmax(0, 1fr); } }
 
 .diagnostics-section { min-width: 0; width: 100%; }
+.screen-summary {
+  padding: 12px;
+  margin-bottom: 10px;
+  color: var(--blinker-text-primary);
+  background: var(--blinker-card-bg, var(--ion-card-background, var(--ion-background-color)));
+  border: 1px solid var(--ion-border-color, #dce1e9);
+  border-radius: 12px;
+  font-size: .8125rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  .screen-heading, dl > div {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0 8px;
+  }
+  strong { font-size: .875rem; }
+  dl { margin: 6px 0 0; }
+  dl > div { padding: 2px 0; }
+  dd { margin: 0 0 0 auto; font-variant-numeric: tabular-nums; }
+  dt, span, p { color: var(--blinker-text-secondary); }
+  p { margin: 6px 0 0; font-size: .75rem; }
+}
 .diagnostics-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .diagnostics-choice { display: inline-flex; align-items: center; gap: 8px; min-height: 48px; font-size: .875rem; color: var(--blinker-text-primary); }
 .diagnostics-choice input { flex: 0 0 auto; width: 18px; height: 18px; accent-color: var(--ion-color-primary); }
