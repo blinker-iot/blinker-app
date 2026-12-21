@@ -155,6 +155,12 @@
       <strong>{{ unreadTotal }} 条未读</strong>
     </div>
     }
+    <nav class="message-filters" aria-label="消息分类">
+      <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [disabled]="messageService.loading || messageService.loadingMore" (click)="selectCategory()">全部</button>
+      <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [disabled]="messageService.loading || messageService.loadingMore" (click)="selectCategory('device_sharing')">分享</button>
+      <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [disabled]="messageService.loading || messageService.loadingMore" (click)="selectCategory('device_alarm')">设备报警@if (alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
+    </nav>
+
     <section class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">

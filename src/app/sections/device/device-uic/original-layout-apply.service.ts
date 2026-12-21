@@ -1,0 +1,119 @@
+import { Injectable } from '@angular/core';
+import { getServiceRegion } from '../../../configs/service-region.config';
+import type { DeviceUiEndpoint } from '../../../core/device-v2/device-ui.port';
+import type { BlinkerDevice } from '../../../core/model/device.model';
+import { hasLegacyLayout } from '../../../core/model/legacy-import.model';
+import { DataService } from '../../../core/services/data.service';
+import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
+import { sameSource } from '../../../core/services/legacy-layout-preview';
+import { isOriginalEditing } from './original-layout-editing';
+import { readDevicePanelMode } from '../../../device/device-panel-mode';
+import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
+import { originalField } from '../../../device/imported-layout/original-binding';
+import {
+  originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
+  type DraftEntry, type OriginalLayoutContext,
+} from '../../../device/imported-layout/original-draft';
+
+export interface OriginalLayoutApplication {
+  replacing: boolean;
+  confirm(entries: DraftEntry[], fields: readonly DeviceUiEndpoint[]): boolean;
+}
+
+@Injectable({ providedIn: 'root' })
+export class OriginalLayoutApplyService {
+  constructor(private readonly data: DataService, private readonly imports: LegacyImportService,
+    private readonly themes: LegacyDeviceThemeService) {}
+
+  // Called only after the modern layout and component mode have both been
+  // accepted. The original editor draft and its background stay untouched.
+  async selectModern(device: BlinkerDevice, current: () => boolean): Promise<boolean> {
+    try {
+      const id = device.deviceName, epoch = this.data.sessionEpoch, account = this.data.auth?.uuid;
+      const region = getServiceRegion();
+      const owned = () => current() && !!account && this.data.auth?.uuid === account && !!this.data.auth.accessToken
+        && this.data.isAuthCommitted && epoch === this.data.sessionEpoch && region === getServiceRegion()
+        && this.data.device?.dict?.[id] === device && device.deviceName === id && device.config.mode === 'bbp2'
+        && !device.config.isShared && !device.config.isPreview && !device.config.disabled
+        && device.config.canEditConsole !== false && readDevicePanelMode(device) === 'normal' && !isOriginalEditing(id);
+      if (!owned()) return false;
+      const inventory = this.imports.records.value;
+      const rows = inventory.some(row => row.logicalDeviceId === id && !row.previewOnly)
+        ? inventory : await this.imports.load();
+      const matches = rows.filter(row => row.logicalDeviceId === id);
+      if (!owned() || rows !== this.imports.records.value || matches.length > 1
+        || matches[0]?.previewOnly || matches[0]?.snapshot.disabled) return false;
+      return matches[0] ? this.themes.save(matches[0], 'modern') : this.themes.saveNative(id, 'modern');
+    } catch {
+      // A local preference failure must not prompt a duplicate Console save.
+      return false;
+    }
+  }
+
+  // Resolve the actual editor's source before offering to replace its local
+  // layout. A missing or ambiguous directory response isn't a native device.
+  async prepare(device: BlinkerDevice): Promise<OriginalLayoutApplication | undefined> {
+    const id = device.deviceName, epoch = this.data.sessionEpoch, account = this.data.auth?.uuid;
+    const region = getServiceRegion();
+    const owned = () => !!id && !!account && this.data.auth?.uuid === account && !!this.data.auth.accessToken
+      && this.data.isAuthCommitted && this.data.sessionEpoch === epoch && getServiceRegion() === region
+      && this.data.device?.dict?.[id] === device && device.deviceName === id && device.config.mode === 'bbp2'
+      && !device.config.isShared && !device.config.isPreview && !device.config.disabled
+      && device.config.canEditConsole !== false && readDevicePanelMode(device) === 'normal'
+      && !isOriginalEditing(id);
+    if (!owned()) return;
+    const rows = await this.imports.load();
+    const matches = rows.filter(row => row.logicalDeviceId === id);
+    const source = matches[0];
+    const current = () => owned() && rows === this.imports.records.value;
+    if (!current() || matches.length > 1 || source?.previewOnly || source?.snapshot.disabled) return;
+    let record: OriginalLayoutContext;
+    if (source) {
+      record = hasLegacyLayout(source) ? await this.imports.detail(source) : source;
+      if (!current() || !sameSource(source, record) || record.logicalDeviceId !== id
+        || record.previewOnly || record.snapshot.disabled) return;
+    } else {
+      record = { kind: 'native-device' as const, logicalDeviceId: id, snapshot: { displayName: device.config.customName } };
+    }
+    const original = readOriginalDocument(record.snapshot.layout);
+    if (!original && source && (hasLegacyLayout(source) || !('kind' in record) && hasLegacyLayout(record))) return;
+    const baseline = original ?? { dashboard: [], config: {} };
+    const base = originalDraftKey(record, this.data.auth);
+    if (!base) return;
+    const key = source && !original ? base + ':blank:' + id : base;
+    const previous = localStorage.getItem(key);
+    const skin = previous && restoreOriginalSkin(previous, baseline) || originalSkin(baseline);
+    let consumed = false;
+    return {
+      replacing: previous !== null || !!baseline.dashboard.length,
+      confirm: (entries, fields) => {
+        if (consumed || !current() || localStorage.getItem(key) !== previous) return false;
+        consumed = true;
+        const keys = new Set(entries.map(entry => entry.widget.key));
+        if (!entries.length || keys.size !== entries.length ||
+          entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
+        // Keep the previous local draft on storage failure, including a full
+        // disk between writing the layout and switching the active theme.
+        let written = false;
+        try {
+          storeOriginalDraft(key, baseline, entries, skin);
+          written = true;
+          const raw = localStorage.getItem(key);
+          const restored = raw && restoreOriginalDraft(raw, baseline);
+          if (!restored || restored.length !== entries.length ||
+            restored.some((entry, i) => entry.widget.key !== entries[i].widget.key)) return false;
+          const saved = source ? this.themes.save(source, 'legacy') : this.themes.saveNative(id, 'legacy');
+          if (!saved) return false;
+          written = false;
+          return true;
+        } finally {
+          if (written) {
+            if (previous === null) localStorage.removeItem(key);
+            else localStorage.setItem(key, previous);
+          }
+        }
+      },
+    };
+  }
+}

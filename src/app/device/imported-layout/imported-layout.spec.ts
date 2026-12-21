@@ -154,7 +154,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     const { page, create } = fixture();
     page.edit();
     page.openBackground();
-    const chosen = { ...page.skin, background: { img: 'assets/img/bg/f2.jpg', isFull: true } };
+    const chosen = { ...page.skin, background: { img: 'https://example.com/custom-background.jpg', isFull: true } };
     page.finishBackground(chosen);
     page.select(page.cells[2]);
     Object.assign(page.form!, { min: null, max: null, step: null, layerIndex: 2 });

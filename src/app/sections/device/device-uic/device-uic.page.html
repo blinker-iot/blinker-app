@@ -50,22 +50,44 @@
       @if (selected === 'ai' && isV2) {
         <div class="component-format" role="group" aria-label="组件版本">
           <button type="button" [attr.aria-pressed]="!originalMode" [disabled]="saving || generating || !!originalStudio?.busy"
-            (click)="originalMode = false">新版组件</button>
+            (click)="chooseOriginal(false)">新版组件</button>
           <button type="button" [attr.aria-pressed]="originalMode" [disabled]="saving || generating"
-            (click)="originalMode = true">旧版组件</button>
+            (click)="chooseOriginal(true)">旧版组件</button>
         </div>
       }
-      @if (showingOriginal) {
-        <app-original-ai-studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
+      @if (showingOriginal || originalOpened) {
+        <section [hidden]="!showingOriginal">
+        <app-original-ai-studio #studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
-          (closed)="originalMode = false" />
+          [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
+        @if (originalEndpoints.length && !device.config.isShared && !device.config.isPreview) {
+          <section class="original-apply" aria-label="应用旧版布局">
+            @if (originalCheck; as check) {
+              @if (check.application; as application) {
+                <p>{{ application.replacing ? '将替换本机旧版布局中的组件，保留背景。' : '将为这台设备保存本机旧版布局。' }}新版布局不受影响。</p>
+                <button type="button" class="confirm" [disabled]="!canApplyOriginal || studio.busy || studio.entries !== check.entries"
+                  (click)="confirmOriginalApply()">确认应用</button>
+              } @else {
+                <p role="status">正在核对已有布局…</p>
+              }
+              <button type="button" class="cancel" (click)="cancelOriginalApply()">取消</button>
+            } @else if (device.config.panelMode === 'custom') {
+              <p>当前使用自定义 HTML。请先在设备页切回组件模式，再应用旧版布局。</p>
+            } @else if (canApplyOriginal) {
+              <button type="button" class="start" [disabled]="studio.busy" (click)="prepareOriginalApply()">应用到旧版 2.0</button>
+            }
+            @if (originalApplyMessage) { <p role="status">{{ originalApplyMessage }}</p> }
+          </section>
+        }
         @if (!originalEndpoints.length && canEdit) {
           <button type="button" class="refresh-original" [disabled]="loading" (click)="refreshCapabilities()">
             {{ loading ? '读取中…' : '刷新设备能力' }}
           </button>
         }
-      } @else {
+        </section>
+      }
+      @if (!showingOriginal) {
       <div class="workspace">
         <section class="workspace-controls" [class.generation-form]="selected === 'ai'">
             @if (selected === 'ai') {

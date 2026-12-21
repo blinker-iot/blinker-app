@@ -1,4 +1,6 @@
 import { Inject } from '@angular/core';
+import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
+import type { NativeOriginalContext, OriginalLayoutContext } from '../imported-layout/original-draft';
 import { SessionLayoutPreviews } from './session-layout-previews';
 import { readDevicePanelMode } from '../device-panel-mode';
 import { formatValue, numericDraft } from './widgets/widget-kit';
@@ -173,6 +175,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @ViewChild(PanelEditorPage) panelEditor?: PanelEditorPage;
   @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
   @Output() panelEditChanged = new EventEmitter<void>();
+  @Output() themePickerRequested = new EventEmitter<void>();
   panelEditSession?: EmbeddedPanelSession;
   get panelRevision(): number { return this.storedLayout?.revision ?? 0; }
 
@@ -214,6 +217,15 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   @Input() get viewActive(): boolean { return this.viewEnabled; }
 
   set viewActive(active: boolean) {
+    if (active && !this.viewEnabled && this.logicalDeviceId && !this.editingOriginal && !this.panelEditSession) {
+      // Ionic may retain both pages while AI saves the same source's local edit.
+      // A fresh input reference reloads that draft, without any server lookup.
+      if (this.legacyRecord) this.legacyRecord = { ...this.legacyRecord };
+      this.useModern = this.legacyRecord ? !!this.legacyRecord.snapshot.disabled || this.legacyThemes?.read(this.legacyRecord) === 'modern'
+        : this.legacyThemes?.readNative(this.logicalDeviceId) !== 'legacy';
+      this.nativeOriginal = undefined;
+      this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
+    }
     this.viewEnabled = active;
 
     this.setPageVisible(active);
@@ -227,6 +239,45 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   creatingOriginal = false;
   useModern = false;
   editingOriginal = false;
+  private nativeOriginal?: NativeOriginalContext;
+  private get nativeOriginalAllowed(): boolean {
+    return !this.legacyRecord && !!this.logicalDeviceId && this.host.authenticated && !this.customMode
+      && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
+      && !this.snapshot.accessInvalidated && this.canEdit && this.device.config.canEditConsole !== false;
+  }
+  get originalContext(): OriginalLayoutContext | undefined {
+    if (this.legacyRecord) return this.legacyRecord;
+    if (!this.nativeOriginalAllowed) return undefined;
+    if (this.nativeOriginal?.logicalDeviceId !== this.logicalDeviceId) this.nativeOriginal = {
+      kind: 'native-device', logicalDeviceId: this.logicalDeviceId,
+      snapshot: { displayName: this.device.config.customName, layout: { format: 'none' } },
+    };
+    return this.nativeOriginal;
+  }
+  get originalThemeAvailable(): boolean {
+    if (this.nativeOriginalAllowed) return true;
+    return !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId
+      && !this.legacyRecord.snapshot.disabled
+      && !this.customMode && !this.device.config.isShared && !this.device.config.isPreview
+      && !this.device.config.disabled && !this.snapshot.accessInvalidated && this.host.authenticated
+      && (this.hasOriginal || this.canOpenBlankOriginal);
+  }
+  get originalThemeSelected(): boolean { return this.originalThemeAvailable && !this.useModern; }
+  selectOriginalTheme(): boolean {
+    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
+    this.creatingOriginal = !this.hasOriginal;
+    this.useModern = false;
+    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'legacy') ?? false
+      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'legacy') ?? false;
+    this.requestRender(); return saved;
+  }
+  selectModernTheme(): boolean {
+    if (!this.originalThemeAvailable || this.panelEditSession || this.editingOriginal) return false;
+    this.useModern = true;
+    const saved = this.legacyRecord ? this.legacyThemes?.save(this.legacyRecord, 'modern') ?? false
+      : this.legacyThemes?.saveNative(this.logicalDeviceId, 'modern') ?? false;
+    this.requestRender(); return saved;
+  }
   private get mayEditLinkedDevice(): boolean {
     const record = this.legacyRecord;
     return this.host.authenticated && !!this.logicalDeviceId && !!record && record.logicalDeviceId === this.logicalDeviceId
@@ -235,7 +286,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && this.canEdit && this.device.config.canEditConsole !== false;
   }
   get originalGenerationScope(): string {
-    if (!this.mayEditLinkedDevice || !this.snapshot.manifestAccepted || !this.snapshot.manifestFingerprint) return '';
+    if ((!this.mayEditLinkedDevice && !this.nativeOriginalAllowed) || !this.snapshot.manifestAccepted || !this.snapshot.manifestFingerprint) return '';
     return JSON.stringify([this.logicalDeviceId, this.host.sessionVersion, this.snapshot.manifestFingerprint]);
   }
   get originalGenerationActive(): boolean { return this.pageVisible && this.appActive; }
@@ -246,12 +297,12 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
   get canOpenBlankOriginal(): boolean {
     // A previously saved local board must remain reachable before the manifest arrives.
-    return this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord);
+    return this.nativeOriginalAllowed || (this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord));
   }
   get showOriginal(): boolean {
     return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
       && !this.useModern && !this.customMode && !this.device.config.isShared
-      && !this.snapshot.accessInvalidated && !!this.legacyRecord && this.legacyRecord.logicalDeviceId === this.logicalDeviceId;
+      && !this.snapshot.accessInvalidated && !this.legacyRecord?.snapshot.disabled && !!this.originalContext;
   }
 
   get showOriginalReconnect(): boolean {
@@ -380,6 +431,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       markForCheck: () => undefined } as ChangeDetectorRef,
     private readonly previews?: SessionLayoutPreviews,
     private readonly legacyImports?: LegacyImportService,
+    private readonly legacyThemes?: LegacyDeviceThemeService,
   ) {}
 
   ngOnInit(): void {
@@ -432,6 +484,22 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   get canEdit(): boolean { return !this.snapshot.accessInvalidated && canEditConsole(this.device); }
+  get canRevealAuthKey(): boolean {
+    if (!this.host.authenticated || !this.logicalDeviceId || this.snapshot.accessInvalidated
+      || this.legacyRecord?.previewOnly || this.device.config.isShared
+      || this.device.config.isPreview || this.device.config.disabled) return false;
+    // Match DeviceSettings' key/context availability; the destination still
+    // performs its own owner and account checks before revealing anything.
+    const context = this.device as unknown as {
+      logicalDeviceId?: unknown; credentialVersion?: unknown; locator?: unknown;
+    };
+    const id = typeof context.logicalDeviceId === 'string' && context.logicalDeviceId
+      ? context.logicalDeviceId : this.device.id || this.device.deviceName;
+    return !!this.device.config.authKey || (this.device.config.mode === 'bbp2'
+      && id === this.logicalDeviceId && typeof context.credentialVersion === 'number'
+      && Number.isSafeInteger(context.credentialVersion) && context.credentialVersion >= 1
+      && typeof context.locator === 'string' && !!context.locator);
+  }
   get readOnly(): boolean { return this.device.config.isShared === true && this.device.data.canCommand !== true; }
 
   private allowedEndpoint(field: DeviceUiEndpoint): boolean {
@@ -855,13 +923,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.originalRead = undefined;
     this.legacyRecord = undefined;
     this.linkedSession = undefined;
-    this.hasOriginal = this.creatingOriginal = this.useModern = this.editingOriginal = false;
+    this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
+    this.nativeOriginal = undefined;
+    this.useModern = this.legacyThemes?.readNative(nextId) !== 'legacy';
+    this.creatingOriginal = !this.useModern;
     if (!nextId) return;
     if (this.host.authenticated && !this.device.config.isShared && this.legacyImports) {
       const session = this.host.sessionVersion;
       this.linkedSession = session;
       this.deviceSubscriptions.add(this.legacyImports.linkedLayout(nextId).subscribe(record => {
         const next = session === this.host.sessionVersion ? record : undefined;
+        // Unrelated directory refreshes must not retire an in-progress native edit.
+        if (!next && !this.legacyRecord) return;
         if (next && next.sourceCollection === this.legacyRecord?.sourceCollection
           && next.sourceId === this.legacyRecord.sourceId && next.logicalDeviceId === this.legacyRecord.logicalDeviceId
           && (this.hasOriginal || (!hasLegacyLayout(next) && !hasLegacyLayout(this.legacyRecord)))
@@ -869,8 +942,11 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
           && JSON.stringify(next.snapshot.layout) === JSON.stringify(this.legacyRecord.snapshot.layout)
           && next.snapshot.disabled === this.legacyRecord.snapshot.disabled) return;
         this.legacyRecord = next;
+        this.useModern = next ? !!next.snapshot.disabled || this.legacyThemes?.read(next) === 'modern'
+          : this.legacyThemes?.readNative(nextId) !== 'legacy';
         this.creatingOriginal = this.editingOriginal = false;
         this.hasOriginal = !!readOriginalDocument(next?.snapshot.layout);
+        this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
         this.requestRender();
       }));
     }

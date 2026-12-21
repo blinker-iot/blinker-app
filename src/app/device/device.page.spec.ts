@@ -121,6 +121,18 @@ describe('DevicePage component switching', () => {
     page.ngOnDestroy();
   });
 
+  it('routes the fourth theme to the original renderer and modern themes back without overwriting the other layout', () => {
+    const selectOriginalTheme = vi.fn(() => true), selectModernTheme = vi.fn(() => true);
+    Object.assign(componentRefs[0].instance, { originalThemeAvailable: true,
+      originalThemeSelected: true, selectOriginalTheme, selectModernTheme });
+    page.selectOriginalTheme();
+    expect(selectOriginalTheme).toHaveBeenCalledOnce(); expect(page.themeSaved).toBe(true);
+    page.selectDeviceTheme('electronic');
+    expect(selectModernTheme).toHaveBeenCalledOnce();
+    expect(page.selectedDeviceTheme).toBe('electronic');
+    expect(createComponent).toHaveBeenCalledTimes(1);
+  });
+
   it('rebuilds the cached device view when the component event is emitted', () => {
     expect(createComponent).toHaveBeenLastCalledWith(
       deviceComponentDict['Layouter2Component'],

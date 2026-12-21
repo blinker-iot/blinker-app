@@ -22,7 +22,7 @@ import { Subscription } from 'rxjs';
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
-import { MessageItem } from './message.model';
+import { DEVICE_ALARM_MESSAGE_CATEGORY, MessageItem } from './message.model';
 import { MessageService } from './message.service';
 
 interface FailedNotification {
@@ -585,15 +585,29 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
   }
 
+  get alarmUnreadCount(): number {
+    return this.messageService.summary.categories[DEVICE_ALARM_MESSAGE_CATEGORY] || 0;
+  }
+
+  async selectCategory(category?: 'device_sharing' | 'device_alarm'): Promise<void> {
+    if (this.messageService.loading || this.messageService.loadingMore || this.retryBusy) return;
+    this.actionError = '';
+    try { await this.messageService.loadFirst({ limit: 15, ...(category ? { category } : {}) }); }
+    catch { this.actionError = this.messageService.errorMessage || '消息加载失败，请稍后重试'; }
+  }
+
   categoryLabel(message: MessageItem): string {
+    if (message.category === DEVICE_ALARM_MESSAGE_CATEGORY) return '设备报警';
     return message.category === 'device_sharing' ? '分享' : '消息';
   }
 
-  categoryTone(message: MessageItem): 'sharing' | 'generic' {
+  categoryTone(message: MessageItem): 'sharing' | 'alarm' | 'generic' {
+    if (message.category === DEVICE_ALARM_MESSAGE_CATEGORY) return 'alarm';
     return message.category === 'device_sharing' ? 'sharing' : 'generic';
   }
 
   categoryIcon(message: MessageItem): string {
+    if (message.category === DEVICE_ALARM_MESSAGE_CATEGORY) return 'fa-light fa-bell';
     return message.category === 'device_sharing'
       ? 'fa-light fa-share-nodes'
       : 'fa-light fa-envelope';

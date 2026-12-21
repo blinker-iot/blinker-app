@@ -56,6 +56,12 @@ import type { PanelEditorPage } from '../sections/device/panel-editor/panel-edit
 
 interface LoadedDeviceComponent {
   readonly showOriginal?: boolean;
+  readonly originalThemeAvailable?: boolean;
+  readonly originalThemeSelected?: boolean;
+  readonly editingOriginal?: boolean;
+  themePickerRequested?: Observable<void>;
+  selectOriginalTheme?: () => boolean;
+  selectModernTheme?: () => boolean;
   device?: BlinkerDevice;
   customizerUrl?: string;
 
@@ -107,6 +113,13 @@ export class DevicePage implements OnInit, OnDestroy {
   deviceHeaderActions: TemplateRef<unknown> | null = null;
   readonly deviceThemes = UI_THEMES;
   selectedDeviceTheme?: UiTheme;
+  get originalThemeAvailable(): boolean { return !!this.editablePanel?.originalThemeAvailable; }
+  get originalThemeSelected(): boolean { return !!this.editablePanel?.originalThemeSelected; }
+  selectOriginalTheme(): void {
+    if (!this.originalThemeAvailable || this.panelEditing || this.editablePanel?.editingOriginal) return;
+    this.themeSaved = this.editablePanel?.selectOriginalTheme?.() ?? false;
+    this.deviceComponentRef?.changeDetectorRef.detectChanges(); this.cd.markForCheck();
+  }
 
   themePickerOpen = false;
   themeSaved = true;
@@ -168,16 +181,20 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   selectDeviceTheme(theme: UiTheme): void {
-    if (this.customMode) return;
+    if (this.customMode || this.panelEditing || this.editablePanel?.editingOriginal) return;
+
+    const modeSaved = this.originalThemeAvailable ? this.editablePanel?.selectModernTheme?.() ?? false : true;
 
     this.selectedDeviceTheme = theme;
-    this.themeSaved = saveDeviceTheme(this.id, theme);
+    this.themeSaved = saveDeviceTheme(this.id, theme) && modeSaved;
+    this.deviceComponentRef?.changeDetectorRef.detectChanges();
   }
 
   private readonly subscriptions = new Subscription();
   private deviceSubject?: Subscription;
   private deviceComponentRef?: ComponentRef<unknown>;
   private panelEditSubscription?: Subscription;
+  private themePickerSubscription?: Subscription;
   private deviceViewContainer?: ViewContainerRef;
   private loadedComponentConfig = '';
   private loadingDevice = false;
@@ -389,6 +406,7 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   private releaseDeviceView(): void {
+    this.themePickerSubscription?.unsubscribe(); this.themePickerSubscription = undefined;
     this.panelEditSubscription?.unsubscribe();
     this.panelEditSubscription = undefined;
     this.deviceHeaderActions = null;
@@ -547,6 +565,7 @@ export class DevicePage implements OnInit, OnDestroy {
 
       this.deviceViewContainer.clear();
       this.panelEditSubscription?.unsubscribe();
+      this.themePickerSubscription?.unsubscribe();
 
       this.deviceComponentRef =
         this.deviceViewContainer.createComponent(componentType);
@@ -572,6 +591,9 @@ export class DevicePage implements OnInit, OnDestroy {
       const componentRef = this.deviceComponentRef;
       const component = componentRef.instance as LoadedDeviceComponent;
       this.panelEditSubscription = component.panelEditChanged?.subscribe(() => this.cd.markForCheck());
+      this.themePickerSubscription = component.themePickerRequested?.subscribe(() => {
+        this.openThemePicker(); this.cd.markForCheck();
+      });
       const headerActions = component.headerActions ?? null;
 
       queueMicrotask(() => {

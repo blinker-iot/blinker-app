@@ -108,6 +108,11 @@ export class MessageService {
     return this.currentSummary();
   }
 
+  get categoryFilter(): string | undefined {
+    this.syncSession();
+    return this.currentFilters.category;
+  }
+
   get nextCursor(): string | null {
     this.syncSession();
     return this.currentNextCursor;

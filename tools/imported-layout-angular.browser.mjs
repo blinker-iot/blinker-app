@@ -67,7 +67,12 @@ const record = {
 // Exercise the actual migrated header slots with navigation replaced by an inert test stub.
 const migration = 'src/app/sections/legacy-device-migration/legacy-device-migration.page';
 const detail = readFileSync(resolve(root, migration + '.html'), 'utf8');
-const header = detail.slice(detail.indexOf('@if (error && !record.previewOnly)'), detail.indexOf('<div originalInfo>'))
+const noticeStart = detail.indexOf('@if (error && !record.previewOnly)');
+const modernStart = detail.indexOf('@if (modernPending)', noticeStart);
+const layoutStart = detail.indexOf('<app-imported-layout', modernStart);
+const infoStart = detail.indexOf('<div originalInfo>', layoutStart);
+assert.ok(noticeStart >= 0 && modernStart > noticeStart && layoutStart > modernStart && infoStart > layoutStart);
+const header = (detail.slice(noticeStart, modernStart) + detail.slice(layoutStart, infoStart))
   .replace('[devicePage]="true"', '[devicePage]="model.full()" [endpoints]="model.endpoints()" '
     + '[allowBlank]="model.create()" [generationActive]="model.create()" generationScope="fixture-accepted" '
     + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\'control\')"');

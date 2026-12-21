@@ -60,6 +60,43 @@ describe('MessagePage', () => {
     fixture.detectChanges();
   }
 
+  it('displays server alarm text and keeps unknown and sharing categories compatible', () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', body: '温室设备：温度过高' });
+    service.items = [alarm];
+    createFixture();
+    expect(page.categoryLabel(alarm)).toBe('设备报警');
+    expect(page.categoryTone(alarm)).toBe('alarm');
+    expect(fixture.nativeElement.textContent).toContain(alarm.body);
+    expect(page.categoryTone(message())).toBe('sharing');
+    expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
+  });
+
+  it('requests alarm and sharing filters without inventing device actions', async () => {
+    createFixture();
+    await page.selectCategory('device_alarm');
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_alarm' });
+    await page.selectCategory('device_sharing');
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_sharing' });
+    await page.selectCategory();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
+  });
+
+  it('opens an alarm notification through its authenticated message detail without a sharing action', async () => {
+    const alarm = message({ id: 'alarm-notification', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null });
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    service.getMessage.mockResolvedValue(alarm);
+    service.markRead.mockResolvedValue({ id: alarm.id, readAt: 123 });
+    createFixture();
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(alarm.id));
+    await vi.waitFor(() => expect(page.detailItem?.unread).toBe(false));
+    fixture.detectChanges();
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id);
+    expect(service.getMessage).toHaveBeenCalledWith(alarm.id);
+    expect(fixture.nativeElement.textContent).toContain(alarm.body);
+    expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+  });
+
   it('shows the empty inbox without notification setup or permission prompts', () => {
     createFixture();
     expect(fixture.nativeElement.querySelector('[data-testid="message-empty"]')).not.toBeNull();

@@ -129,6 +129,24 @@ async function render(deviceCount = 2, grouped = false) {
 describe('registered imports in the home device list', () => {
   afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 
+  it('places unconnected imported sources after the ordinary cards without reordering either list', async () => {
+    const f = await render();
+    const first = { ...linked, sourceId: '8'.repeat(24), logicalDeviceId: undefined };
+    const second = { ...linked, sourceId: '9'.repeat(24), logicalDeviceId: undefined };
+    const ordinaryIds = () => Array.from(f.root.querySelectorAll('.room-slide-current .device-card-item'))
+      .map(node => node.getAttribute('data-id'));
+    const before = ordinaryIds();
+    f.records.next([first, second]); await f.settle();
+    const slide = f.root.querySelector('.room-slide-current')!;
+    const list = slide.querySelector('deviceblock-list')!;
+    const imports = slide.querySelector('app-legacy-import-cards')!;
+    expect(list.compareDocumentPosition(imports) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(ordinaryIds()).toEqual(before);
+    expect(Array.from(imports.querySelectorAll('a.source')).map(node => node.getAttribute('href')))
+      .toEqual([first, second].map(row => '/legacy-device-migration/devices/' + row.sourceId));
+    expect(f.control).not.toHaveBeenCalled();
+  });
+
   it('uses only the visible grouped BLE cover and keeps both ordinary routes', async () => {
     const f = await render(2, true);
     const ble = { ...linked, logicalDeviceId: 'device-b' };

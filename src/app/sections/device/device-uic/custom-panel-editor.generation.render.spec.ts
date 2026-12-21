@@ -110,6 +110,35 @@ describe('QA5 custom editor generation owner and cancellation production templat
     return JSON.stringify({ type: 'complete', mode: 'custom', data: { html } });
   }
 
+  it.each([
+    ['unknown-before', '{"type":"unexpected"}\n' + complete('<html>new</html>')],
+    ['unknown-after', complete('<html>new</html>') + '\n{"type":"unexpected"}'],
+    ['stage-after', complete('<html>new</html>') + '\n{"type":"stage","mode":"custom","stage":"html"}'],
+    ['duplicate-complete', complete('<html>new</html>') + '\n' + complete('<html>other</html>')],
+    ['wrong-mode', '{"type":"complete","mode":"component","data":{"html":"new"}}'],
+    ['null-event', 'null\n' + complete('<html>new</html>')],
+    ['error-after', complete('<html>new</html>') + '\n{"type":"error","code":"INTERFACE_AI_BUSY"}'],
+  ])('rejects %s without replacing the saved preview or input', (_kind, body) => {
+    const t = render(), good = t.preview(), editor = t.f.componentInstance;
+    editor.prompt = '保留我的输入';
+    t.generate().flush(body); t.detect();
+    expect(editor.error).toContain('未通过校验');
+    expect(t.preview()).toBe(good);
+    expect(editor.prompt).toBe('保留我的输入');
+    expect(editor.message).not.toContain('界面已生成');
+    expect(t.busy).toHaveBeenLastCalledWith(false);
+    http.expectNone(API.INTERFACE_WORKFLOW);
+  });
+
+  it('accepts stages followed by one final custom completion', () => {
+    const t = render();
+    t.generate().flush('{"type":"stage","mode":"custom","stage":"html"}\n'
+      + complete('<html>new-final</html>') + '\n'); t.detect();
+    expect(t.preview()).toContain('new-final');
+    expect(t.f.componentInstance.error).toBe('');
+    expect(t.f.componentInstance.message).toContain('界面已生成');
+  });
+
   it.each(['demo', 'signed-out', 'shared-editor'] as const)('refuses custom AI for %s without changing the draft', kind => {
     const model = device('device-a', 'saved-A');
     if (kind === 'demo') model.config.isPreview = true;

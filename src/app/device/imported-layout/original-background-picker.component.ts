@@ -1,5 +1,5 @@
 import { Component, EventEmitter, Input, Output } from '@angular/core';
-import { originalSkin, type OriginalSkin } from './imported-document';
+import { originalSkin, checkedOriginalSkin, isOriginalBackgroundImage, type OriginalSkin } from './imported-document';
 
 export const originalImages = [
     { img: '', thumbnail: 'assets/img/bg/thumbnail/99.jpg', label: '无背景', full: false },
@@ -15,11 +15,20 @@ export const originalImages = [
 })
 export class OriginalBackgroundPickerComponent {
   draft = originalSkin();
-  @Input() set skin(value: OriginalSkin) { this.draft = this.copy(value); }
+  @Input() set skin(value: OriginalSkin) { this.draft = this.copy(value); this.customUrl = this.draft.background.img; this.customError = ''; }
   @Output() preview = new EventEmitter<OriginalSkin>();
   @Output() confirmed = new EventEmitter<OriginalSkin>();
   @Output() cancelled = new EventEmitter<void>();
   readonly options = originalImages;
+  customUrl = '';
+  customError = '';
+  custom(value: string): void { this.customUrl = value; this.customError = ''; }
+  applyCustom(): void {
+    const img = this.customUrl.trim();
+    if (!isOriginalBackgroundImage(img)) { this.customError = '请输入有效的 http 或 https 图片地址'; return; }
+    this.draft = this.copy({ ...this.draft, background: { ...this.draft.background, img } });
+    this.emitPreview();
+  }
   select(img: string): void {
     const option = this.options.find(item => item.img === img);
     if (!option) return;
@@ -34,5 +43,5 @@ export class OriginalBackgroundPickerComponent {
   confirm(): void { this.confirmed.emit(this.copy(this.draft)); }
   cancel(): void { this.cancelled.emit(); }
   private emitPreview(): void { this.preview.emit(this.copy(this.draft)); }
-  private copy(value: OriginalSkin): OriginalSkin { return originalSkin({ dashboard: [], config: value }); }
+  private copy(value: OriginalSkin): OriginalSkin { return checkedOriginalSkin(value) ?? originalSkin(); }
 }

@@ -10,9 +10,12 @@ import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scro
 import { configList, widgetList } from '../layouter2/widgets/config';
 import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
-import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry } from './original-draft';
+import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
+import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
+import type { OriginalLayoutPaste } from './original-layout-paste';
 
 type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
 
@@ -27,13 +30,13 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '�
 @Component({
   standalone: true,
   selector: 'app-imported-layout',
-  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent],
+  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent, OriginalLayoutPasteComponent],
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
 export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly data = inject(DataService);
-  @Input({ required: true }) record!: LegacyImportRecord;
+  @Input({ required: true }) record!: OriginalLayoutContext;
   @Input() devicePage = false;
   @Input() connected = false;
   @Input() allowReconnect = false;
@@ -114,7 +117,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
   }
 
-  ngOnDestroy(): void { this.topObserver?.disconnect(); }
+  ngOnDestroy(): void { markOriginalEditing(this); this.topObserver?.disconnect(); }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {
@@ -124,7 +127,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.epoch = this.data.sessionEpoch;
       this.storageKey = this.draftKey();
       this.original = readOriginalDocument(this.record.snapshot.layout);
-      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId && !hasLegacyLayout(this.record)) {
+      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId
+        && ('kind' in this.record || !hasLegacyLayout(this.record as LegacyImportRecord))) {
         this.original = { dashboard: [], config: {} };
       }
       this.savedSkin = originalSkin(this.original);
@@ -165,6 +169,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.skin = this.savedSkin;
     this.showKeys = false;
     this.editing = editing;
+    markOriginalEditing(this, editing ? this.record.logicalDeviceId ?? undefined : undefined);
   }
 
   edit(): void {
@@ -182,6 +187,16 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.editingChange.emit(false);
   }
 
+  applyPastedLayout(paste: OriginalLayoutPaste): void {
+    if (!this.original || !this.editing || !this.editable || this.record.previewOnly || this.record.snapshot.disabled
+      || this.form || this.studio || this.choosingSkin || !this.sameOwner()) return;
+    // Treat pasted widgets as new local edits. Original device metadata and
+    // command payloads are never replaced; saving uses the existing projection.
+    this.cells = paste.document.dashboard.map(widget => cell({ index: -1, widget: { ...widget } }));
+    this.generatedScope = undefined;
+    this.status = '已替换组件草稿，尚未保存；取消编辑可恢复原布局。';
+  }
+
   openBackground(): void {
     if (this.editing && !this.studio && !this.form) this.choosingSkin = this.skin;
   }
@@ -194,6 +209,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   private draftKey(): string | undefined {
     const key = originalDraftKey(this.record, this.data.auth);
+    if ('kind' in this.record && this.record.kind === 'native-device') return key;
     // A missing original has no dashboard identity. Keep this board separate
     // from a previous import and from future associations of the source.
     return key && this.allowBlank && this.record.logicalDeviceId

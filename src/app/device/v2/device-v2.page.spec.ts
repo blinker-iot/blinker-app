@@ -205,6 +205,76 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('never edits or falls back to native original storage for a disabled linked source', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', disabled: true, layout: { format: 'none' } } };
+    const save = vi.fn(() => true), saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { save, saveNative };
+    page.legacyRecord = record; page.hasOriginal = true; page.useModern = false;
+    const edit = vi.fn(); (page as any).originalEditor = { edit };
+    try {
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalContext).toBe(record);
+      expect(page.originalGenerationScope).toBe('');
+      // The active native card may still edit its modern layout if ready;
+      // only the disabled source's original editor must remain inaccessible.
+      page.beginPanelEdit();
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(edit).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled(); expect(saveNative).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+  it('opens a native V2 blank original without inventing a migration record and keeps modern layout intact', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { saveNative };
+    try {
+      const modern = page.layout;
+      expect(page.legacyRecord).toBeUndefined();
+      expect(page.originalThemeAvailable).toBe(true);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(page.originalContext).toMatchObject({ kind: 'native-device', logicalDeviceId });
+      expect(page.originalContext).not.toHaveProperty('sourceId');
+      expect(page.originalContext).not.toHaveProperty('sourceCollection');
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'modern');
+      expect(page.layout).toBe(modern); expect(page.legacyRecord).toBeUndefined();
+      page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('switches the same registered source between independent original and modern layouts without discarding either', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    const save = vi.fn(() => true);
+    (page as any).legacyThemes = { save };
+    page.legacyRecord = record;
+    try {
+      const layout = page.layout;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(save).toHaveBeenLastCalledWith(record, 'modern');
+      expect(page.layout).toBe(layout); expect(page.legacyRecord).toBe(record);
+      page.editingOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+      page.editingOriginal = false; page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
   it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
     const context = previewContext();
     const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
@@ -212,9 +282,17 @@ describe('DeviceV2Page UI port lifecycle', () => {
       snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
     try {
       page.legacyRecord = record;
+      // Model the linked-layout subscription's complete projection, rather than
+      // borrowing the native card's current render mode after injecting a record.
+      page.hasOriginal = false;
+      page.creatingOriginal = false;
+      page.useModern = true;
+      const save = vi.fn(() => true);
+      (page as any).legacyThemes = { save };
       expect(page.showOriginal).toBe(false);
       expect(page.canOpenBlankOriginal).toBe(true);
-      page.creatingOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
       expect(page.showOriginal).toBe(true);
       const scope = page.originalGenerationScope;
       expect(scope).toContain(logicalDeviceId);

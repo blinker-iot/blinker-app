@@ -10,9 +10,6 @@
     [attr.aria-hidden]="slide.role === 'incoming' ? 'true' : null"
   >
     @let sourceCount = slide.roomId === -1 ? (imports()?.cards().length ?? 0) : 0;
-    @if (slide.roomId === -1) {
-      <ng-content />
-    }
     @if (hasDirectory || sourceCount || slide.roomId !== -1) {
       <deviceblock-list
         [roomName]="getRoomName(slide.roomId)"
@@ -21,6 +18,9 @@
         (refresherEnabled)="refresherEnabledChanged($event)"
       >
       </deviceblock-list>
+    }
+    @if (slide.roomId === -1) {
+      <ng-content />
     }
   </div>
   }

@@ -174,3 +174,10 @@ ion-infinite-scroll .inbox-hint { min-height: 48px; }
 }
 .detail-status { display: flex; justify-content: flex-end; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--blinker-divider); color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.6; }
 .detail-status .is-unread { color: var(--ion-color-primary); font-weight: 600; }
+
+.message-filters {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-block: 12px;
+  button { min-height: 44px; padding: 8px 12px; border: 1px solid var(--ion-color-medium); border-radius: 12px; background: var(--ion-background-color); color: var(--ion-text-color); }
+  button[aria-pressed='true'] { border-color: var(--ion-color-primary); color: var(--ion-color-primary); }
+}
+.message-icon[data-category='alarm'], .detail-icon[data-category='alarm'] { color: var(--ion-color-danger); }

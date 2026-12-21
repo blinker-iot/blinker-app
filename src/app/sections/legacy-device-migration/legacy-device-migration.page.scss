@@ -64,6 +64,21 @@ ion-back-button[originalBack] {
     &::after { content: ''; position: absolute; inset: -20px -5px -8px; }
   }
 }
+.original-action {
+  min-height: 44px;
+  padding: 0 12px;
+  color: #333;
+  background: transparent;
+  font-size: 14px;
+}
+.control-page-header {
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .state { font-size: 12px; color: var(--blinker-text-secondary); }
+}
+.pending-device {
+  app-menu-list { display: block; }
+  .detail-error { padding: 0 0 12px; }
+}
 .detail-error {
   display: flex;
   align-items: center;
@@ -110,7 +125,7 @@ p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
   margin: 28px -4px 0;
   padding: 0;
   list-style: none;
-  font-size: 14px;
+  font-size: clamp(12px, 3.6vw, 14px);
   color: var(--blinker-text-secondary);
   li { position: relative; flex: 1; }
   li + li::before {
@@ -135,6 +150,32 @@ p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
   li.active::before { border-color: var(--ion-color-primary); }
   .active span { background: var(--ion-color-primary); color: var(--ion-color-primary-contrast); border: none; }
 }
+.theme-name { overflow-wrap: anywhere; }
+.theme-options {
+  display: grid;
+  gap: 12px;
+  margin: 24px 0 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  text-align: left;
+  label {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 14px;
+    border: 1px solid var(--blinker-text-tertiary);
+    border-radius: var(--blinker-radius-control);
+    color: var(--blinker-text-primary);
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .chosen { border-color: var(--ion-color-primary); background: var(--blinker-surface-active); }
+  i { font-size: 23px; color: var(--ion-color-primary); }
+  small { display: block; margin-top: 6px; font-size: 14px; font-weight: 400; line-height: 1.45; color: var(--blinker-text-secondary); }
+  input { flex: none; width: 20px; height: 20px; margin-left: auto; accent-color: var(--ion-color-primary); }
+}
+.wizard .theme-note { margin-bottom: 24px; font-size: 14px; }
 .art { display: block; margin: 24px auto 0; max-width: 85%; object-fit: contain; }
 .account { width: 240px; height: min(22vh, 184px); }
 .saved { width: 210px; height: min(20vh, 168px); }

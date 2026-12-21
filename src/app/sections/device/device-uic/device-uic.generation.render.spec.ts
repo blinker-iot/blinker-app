@@ -10,6 +10,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
+import { OriginalLayoutApplyService } from './original-layout-apply.service';
 import { InterfaceGenerationService, type InterfaceGenerationOptions } from './interface-generation.service';
 import { availableCredits } from './generation-credits.component';
 import type { InterfaceTile } from './interface-draft';
@@ -57,6 +58,9 @@ describe('QA5 AI component generation original template ownership', () => {
     writes.save.mockImplementation(async (_id, change) => ({ ...consoleRecord(), revision: consoleRevision += 2,
       layout: change.layout ? { ...change.layout, revision: 1 } : null }));
     const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn(), navigateBack: vi.fn() };
+    const confirm = vi.fn().mockReturnValue(true);
+    const prepare = vi.fn().mockResolvedValue({ replacing: true, confirm });
+    const selectModern = vi.fn().mockResolvedValue(true);
     const calls: { options: InterfaceGenerationOptions; resolve: (result: { summary: string; tiles: InterfaceTile[]; warning?: string }) => void;
       reject: (error: unknown) => void }[] = [];
     const generate = vi.fn((_prompt: string, _tiles: InterfaceTile[], _style: string, options: InterfaceGenerationOptions) =>
@@ -71,6 +75,7 @@ describe('QA5 AI component generation original template ownership', () => {
       { provide: DEVICE_CONSOLE_HOST, useValue: { authenticated: signedIn, sessionVersion: 1,
         activeChanges: appActive, sessionChanges: data.authDataChanged } },
       { provide: NavController, useValue: nav },
+      { provide: OriginalLayoutApplyService, useValue: { prepare, selectModern } },
       { provide: DataService, useValue: data }, { provide: DeviceService, useValue: writes },
       { provide: NoticeService, useValue: { showToast: vi.fn() } },
       { provide: DeviceUiPort, useValue: { appActive, watchState: () => state, watchConnection: () => new BehaviorSubject('ready'),
@@ -96,7 +101,7 @@ describe('QA5 AI component generation original template ownership', () => {
       call.resolve(result(summary)); await Promise.resolve(); await Promise.resolve(); fixture.detectChanges();
     };
     return { fixture, page: fixture.componentInstance, data, appActive, state, calls, writes, generate, click, result, complete,
-      consoles, consoleRecord, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
+      consoles, consoleRecord, nav, prepare, confirm, selectModern, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
 
   const credits = API.BASE_URL + '/api/v1/credits/me';
@@ -157,6 +162,74 @@ describe('QA5 AI component generation original template ownership', () => {
     toggle[0].click();
     t.fixture.detectChanges();
     expect(dom.querySelector('.apply-bar')).toBeTruthy();
+  });
+
+  it('keeps the original proposal on format switch, cancel and failure, applying only on explicit confirmation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const toggle = dom.querySelectorAll<HTMLButtonElement>('.component-format button');
+    toggle[1].click(); t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    studio.entries = studio.entries.map(entry => ({ index: -1, widget: { ...entry.widget, t0: '我的灯' } }));
+    const proposal = studio.entries;
+    toggle[0].click(); t.fixture.detectChanges();
+    toggle[1].click(); t.fixture.detectChanges();
+    expect(t.page.originalStudio?.entries).toBe(proposal);
+    const begin = async () => {
+      dom.querySelector<HTMLButtonElement>('.original-apply .start')!.click();
+      await vi.waitFor(() => { t.fixture.detectChanges(); expect(dom.querySelector('.original-apply .confirm')).toBeTruthy(); });
+    };
+    await begin();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('保留背景');
+    dom.querySelector<HTMLButtonElement>('.original-apply .cancel')!.click();
+    t.fixture.detectChanges();
+    expect(t.confirm).not.toHaveBeenCalled();
+    t.confirm.mockReturnValueOnce(false);
+    await begin();
+    dom.querySelector<HTMLButtonElement>('.original-apply .confirm')!.click();
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('预览已保留');
+    expect(t.page.originalStudio?.entries).toBe(proposal);
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    await begin();
+    await t.page.confirmOriginalApply();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledTimes(2);
+    expect(t.confirm).toHaveBeenLastCalledWith(proposal, t.page.originalEndpoints);
+    expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('ignores a cancelled directory read and refuses approval after a capability change', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    let resolve!: (value: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const pending = t.page.prepareOriginalApply();
+    t.page.cancelOriginalApply();
+    resolve({ replacing: true, confirm: t.confirm });
+    await pending;
+    expect(t.page.originalCheck).toBeUndefined();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    t.state.next({ ...snapshot, manifestFingerprint: 'b'.repeat(64) });
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('selects the modern preference only after an accepted AI save (success %s)', async success => {
+    const t = await mount(true, undefined, 'ai', true);
+    await t.complete(t.click());
+    if (!success) t.writes.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+    await t.page.apply();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.selectModern).toHaveBeenCalledTimes(success ? 1 : 0);
+    expect(t.prepare).not.toHaveBeenCalled();
+    expect(t.confirm).not.toHaveBeenCalled();
   });
 
   const snapshotOf = (available: unknown) => ({ status: 200,

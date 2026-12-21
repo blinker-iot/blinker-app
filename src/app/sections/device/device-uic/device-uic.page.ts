@@ -3,6 +3,8 @@ import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
+import { OriginalLayoutApplyService, type OriginalLayoutApplication } from './original-layout-apply.service';
+import { isOriginalEditing } from './original-layout-editing';
 import { originalReadings } from '../../../device/imported-layout/original-binding';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
@@ -105,6 +107,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   device?: BlinkerDevice;
   selected: Method | null = null;
   originalMode = false;
+  originalOpened = false;
+  originalApplyMessage = '';
+  originalCheck?: { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
   get showingOriginal(): boolean { return this.selected === 'ai' && this.isV2 && this.originalMode; }
   get originalScope(): string { return this.generationOwner; }
   get originalEndpoints(): readonly DeviceUiEndpoint[] {
@@ -195,7 +200,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     private readonly devices: DeviceService, private readonly notice: NoticeService,
     private readonly deviceUi: DeviceUiPort, private readonly pageLayouts: DeviceV2PageLayoutService,
     private readonly generation: InterfaceGenerationService, private readonly cd: ChangeDetectorRef,
-    private readonly panels: DevicePanelService, private readonly consoles: DeviceConsoleService) {
+    private readonly panels: DevicePanelService, private readonly consoles: DeviceConsoleService,
+    private readonly originalLayouts?: OriginalLayoutApplyService) {
     this.id = route.snapshot.paramMap.get('id') || '';
     this.returnToDevice = route.snapshot.data['returnToDevice'] === true;
     this.backHref = this.id ? `/device-manager/${encodeURIComponent(this.id)}` : '/home/device';
@@ -208,6 +214,73 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   get canEdit(): boolean { return canEditConsole(this.device); }
 
   get isV2(): boolean { return this.device?.config.mode === 'bbp2'; }
+
+  chooseOriginal(original: boolean): void {
+    if (this.saving || this.generating || this.originalStudio?.busy) return;
+    this.cancelOriginalApply();
+    this.originalMode = original;
+    this.originalOpened ||= original;
+  }
+
+  get canApplyOriginal(): boolean {
+    const device = this.device;
+    return this.showingOriginal && this.generationActive && !this.saving && !this.generating
+      && !!this.data.auth?.uuid && !!this.data.auth?.accessToken && this.data.isAuthCommitted
+      && this.deviceSession === this.data.sessionEpoch && !!device && this.data.device.dict[this.id] === device
+      && !device.config.isShared && !device.config.isPreview && !device.config.disabled
+      && device.config.canEditConsole !== false && device.config.panelMode !== 'custom'
+      && !!this.snapshot?.manifestAccepted && !!this.snapshot.manifestFingerprint && !this.snapshot.accessInvalidated;
+  }
+
+  cancelOriginalApply(): void {
+    this.originalCheck = undefined;
+    this.originalApplyMessage = '';
+  }
+
+  async prepareOriginalApply(): Promise<void> {
+    const studio = this.originalStudio;
+    if (!this.canApplyOriginal || !studio?.entries.length || studio.busy || this.originalCheck || !this.originalLayouts) return;
+    if (isOriginalEditing(this.id)) {
+      this.originalApplyMessage = '设备页正在编辑旧版布局，请先保存或退出编辑。';
+      return;
+    }
+    const check = this.originalCheck = { entries: studio.entries, scope: this.originalScope };
+    this.originalApplyMessage = '';
+    let application: OriginalLayoutApplication | undefined;
+    try {
+      application = await this.originalLayouts.prepare(this.device!);
+    } catch { /* The preview stays intact on a failed read. */ }
+    if (this.originalCheck !== check) return;
+    if (application && this.canApplyOriginal && this.originalStudio?.entries === check.entries
+      && this.originalScope === check.scope && !this.originalStudio.busy) {
+      this.originalCheck = { ...check, application };
+    } else {
+      this.originalCheck = undefined;
+      this.originalApplyMessage = '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
+    }
+    this.render();
+  }
+
+  async confirmOriginalApply(): Promise<void> {
+    const check = this.originalCheck;
+    if (!check?.application) return;
+    this.originalCheck = undefined;
+    let saved = false;
+    try {
+      if (this.canApplyOriginal && this.originalStudio?.entries === check.entries
+        && this.originalScope === check.scope && !this.originalStudio.busy) {
+        saved = check.application.confirm(check.entries, this.originalEndpoints);
+      }
+    } catch { /* Never discard a proposal on storage failure. */ }
+    if (!saved) {
+      this.originalApplyMessage = '未能应用，预览已保留。请检查设备资料、编辑状态和本机可用空间后重试。';
+      return;
+    }
+    this.originalApplyMessage = '已在本机保存旧版 2.0 布局。';
+    try {
+      await this.nav.navigateRoot('/device/' + encodeURIComponent(this.id));
+    } catch { /* The layout is saved even if the device page cannot open. */ }
+  }
 
   backToDevice(): void {
     void this.nav.navigateBack(`/device/${encodeURIComponent(this.id)}`);
@@ -270,6 +343,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
       this.appActive = active;
+      if (!active) this.cancelOriginalApply();
       if (!active) this.cancelGeneration();
 
       this.refreshPreviewTelemetry();
@@ -291,6 +365,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageVisible = false;
+    this.cancelOriginalApply();
 
     this.releasePreviewTelemetry();
     this.cancelGeneration();
@@ -309,6 +384,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.pageVisible = false;
+    this.cancelOriginalApply();
     this.cancelGeneration();
 
     this.destroyed = true;
@@ -577,6 +653,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     const device = this.device;
 
     const session = this.data.sessionEpoch, owner = this.generationOwner, operation = ++this.saveEpoch;
+    const account = this.data.auth?.uuid;
     const current = () => operation === this.saveEpoch && !this.destroyed && this.device === device
       && session === this.data.sessionEpoch && owner === this.generationOwner;
     this.saving = true;
@@ -636,8 +713,16 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       if (!saved) throw new Error('config-save-failed');
 
       Object.assign(device.config, config);
+      let switched = true;
+      if (this.selected === 'ai' && this.isV2 && account && this.originalLayouts
+        && !device.config.isShared && !device.config.isPreview) {
+        const sameOwner = () => current() && this.data.auth?.uuid === account && !this.snapshot?.accessInvalidated;
+        if (!sameOwner()) return;
+        switched = await this.originalLayouts.selectModern(device, sameOwner);
+        if (!sameOwner()) return;
+      }
       device.subject.next({ key: 'component', value: component, source: 'device-uic' });
-      await this.notice.showToast('新界面已应用');
+      await this.notice.showToast(switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。');
       if (!current()) return;
       await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`);
     } catch (error) {
@@ -698,8 +783,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previewHistory.clear();
 
     this.device = device;
+    this.cancelOriginalApply();
     if (!keepDraft) {
       this.originalMode = false;
+      this.originalOpened = false;
       this.prompt = '';
       this.adjustment = '';
       this.style = 'natural';
@@ -758,6 +845,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         this.fingerprint = fingerprint;
 
         if (changed) {
+          this.cancelOriginalApply();
           this.saveEpoch++;
           this.saving = false;
           this.cancelGeneration();

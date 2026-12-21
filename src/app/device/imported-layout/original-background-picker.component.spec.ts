@@ -26,7 +26,27 @@ describe('OriginalBackgroundPickerComponent', () => {
     const c = new OriginalBackgroundPickerComponent(); let previews = 0;
     c.preview.subscribe(() => previews++); c.select('https://example.com/bg.jpg');
     expect(previews).toBe(0);
-    c.skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img: 'https://example.com/bg.jpg', isFull: true } };
+    c.skin = { headerColor: 'transparent', headerStyle: 'dark', background: { img: 'javascript:alert(1)', isFull: true } };
     expect(c.draft).toEqual(originalSkin()); expect(c.options).toHaveLength(12);
+  });
+  it('previews a custom background without mutating input, and retains the last valid choice on invalid input', () => {
+    const c = new OriginalBackgroundPickerComponent(), input = originalSkin();
+    c.skin = input;
+    c.custom('https://example.com/background.jpg'); c.applyCustom(); c.position(true); c.style('dark');
+    const valid = structuredClone(c.draft);
+    expect(input).toEqual(originalSkin());
+    expect(valid.background.img).toBe('https://example.com/background.jpg');
+    for (const url of ['javascript:alert(1)', 'data:image/png;base64,AA', 'https://user:password@example.com/a']) {
+      c.custom(url); c.applyCustom(); expect(c.customError).not.toBe(''); expect(c.draft).toEqual(valid);
+    }
+    let confirmed: unknown; c.confirmed.subscribe(value => confirmed = value); c.cancel();
+    expect(confirmed).toBeUndefined(); c.confirm(); expect(confirmed).toEqual(valid);
+  });
+  it('does not promote an arbitrary imported background into the offline source skin', () => {
+    const selected = { headerColor: 'transparent' as const, headerStyle: 'dark' as const,
+      background: { img: 'https://example.com/background.jpg', isFull: true } };
+    expect(originalSkin({ dashboard: [], config: selected })).toEqual(originalSkin());
+    const c = new OriginalBackgroundPickerComponent(); c.skin = selected;
+    expect(c.draft).toEqual(selected);
   });
 });

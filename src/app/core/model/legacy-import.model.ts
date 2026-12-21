@@ -3,6 +3,9 @@ export interface LegacySource {
   sourceId: string;
 }
 
+/** Local display preference only. It never changes the imported snapshot or enrollment. */
+export type LegacyDeviceTheme = 'legacy' | 'modern';
+
 export interface LegacyImportIssue {
   path?: string;
   code: string;

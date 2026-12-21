@@ -105,6 +105,7 @@
       }
       @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
       @if (editing && !form && !choosingSkin) {
+        <app-original-layout-paste (confirmed)="applyPastedLayout($event)" />
         <nav appHorizontalDragScroll aria-label="添加旧版组件">
           @for (item of palette; track item.type) {
             <button type="button" (click)="add(item.type)">

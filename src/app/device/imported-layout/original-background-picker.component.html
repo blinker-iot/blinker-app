@@ -9,6 +9,11 @@
       </button>
     }
   </div></div>
+  <fieldset><legend>自定义背景图</legend>
+    <label>图片地址<input type="url" maxlength="2048" [value]="customUrl" (input)="custom($any($event.target).value)" placeholder="https://" /></label>
+    <button type="button" (click)="applyCustom()">预览图片</button>
+    @if (customError) { <p role="alert">{{ customError }}</p> }
+  </fieldset>
   <fieldset [disabled]="!draft.background.img"><legend>背景位置</legend><div class="select-box">
     <button type="button" [class.active]="draft.background.isFull" [attr.aria-pressed]="draft.background.isFull" (click)="position(true)">全屏</button>
     <button type="button" [class.active]="!draft.background.isFull" [attr.aria-pressed]="!draft.background.isFull" (click)="position(false)">顶部</button>

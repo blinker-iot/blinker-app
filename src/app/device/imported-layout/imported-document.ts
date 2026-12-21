@@ -26,21 +26,32 @@ export interface OriginalSkin {
 }
 
 // The original Blinker background picker also accepted user-entered URLs.
-// Only its bundled images are displayable here, including on offline replay.
+// Bundled widget images remain separate from explicitly selected backgrounds.
 const bundledBackground = /^assets\/img\/(?:headerbg|bg\/f?[1-5])\.jpg$/;
 
 export function isOriginalImagePath(value: unknown): value is string {
   return typeof value === 'string' && bundledBackground.test(value);
 }
 
+// Background-only URLs: do not broaden widget image or command projections.
+export function isOriginalBackgroundImage(value: unknown): value is string {
+  if (isOriginalImagePath(value)) return true;
+  if (typeof value !== 'string' || value.length > 2048 || /[\s\u0000-\u001f\u007f\\]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return (url.protocol === 'https:' || url.protocol === 'http:') && !!url.hostname
+      && !url.username && !url.password && !url.hash;
+  } catch { return false; }
+}
+
 function dataField(source: unknown, name: string): unknown {
   return record(source) ? Object.getOwnPropertyDescriptor(source, name)?.value : undefined;
 }
 
-function skinFrom(config: unknown): OriginalSkin {
+function skinFrom(config: unknown, custom = false): OriginalSkin {
   const background = dataField(config, 'background');
   const path = dataField(background, 'img');
-  const img = isOriginalImagePath(path) ? path : '';
+  const img = (custom ? isOriginalBackgroundImage(path) : isOriginalImagePath(path)) ? path as string : '';
   return {
     headerColor: 'transparent',
     // In the old app "dark" described the background, so it used white text.
@@ -56,7 +67,7 @@ export function originalSkin(document?: OriginalDocument): OriginalSkin {
 // Legacy imports tolerate missing settings. A new edit or a copied preview
 // must instead reproduce the chosen appearance exactly and contain no extras.
 export function checkedOriginalSkin(source: unknown): OriginalSkin | undefined {
-  const skin = skinFrom(source);
+  const skin = skinFrom(source, true);
   const background = dataField(source, 'background');
   if (dataField(source, 'headerColor') !== skin.headerColor ||
     dataField(source, 'headerStyle') !== skin.headerStyle ||

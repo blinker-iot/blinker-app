@@ -214,14 +214,21 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
           if (response.length > 2 * 1024 * 1024) throw interfaceGenerationError('INTERFACE_AI_OUTPUT_TOO_LARGE');
 
           const events = response.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
-          const failure = events.find(event => event.type === 'error');
-          const complete = events.filter(event => event.type === 'complete' && event.mode === 'custom');
+          let completed: { data: { html: string } } | undefined;
+          for (const event of events) {
+            if (!event || typeof event !== 'object' || Array.isArray(event) || completed) {
+              throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
+            }
+            if (event.type === 'error') throw interfaceGenerationError(event.code);
+            if (event.type === 'stage' && (event.mode === undefined || event.mode === 'custom')) continue;
+            if (event.type !== 'complete' || event.mode !== 'custom') {
+              throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
+            }
+            completed = event;
+          }
+          if (!completed) throw interfaceGenerationError('INTERFACE_AI_INCOMPLETE');
 
-          if (failure) throw interfaceGenerationError(failure.code);
-          if (complete.length === 0) throw interfaceGenerationError('INTERFACE_AI_INCOMPLETE');
-          if (complete.length !== 1) throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
-
-          const draft = parseCustomPanel({ version: 1, html: complete[0].data.html, theme });
+          const draft = parseCustomPanel({ version: 1, html: completed.data.html, theme });
 
           this.html = draft.html;
           this.preview = draft;
