@@ -198,7 +198,7 @@ describe('Login code production template and lifecycle', () => {
     f.enter('phone', '13800000000');
     f.button.click(); await f.settle();
     const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
-    expect(f.element.querySelector('.code-progress button')).toBeTruthy();
+    expect(f.element.querySelector('.input-box .cancel-code-btn')).toBeTruthy();
     if (action === 'edit') f.enter('phone', '13800000001');
     else if (action === 'switch') f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click();
     else f.page.ionViewWillLeave();
@@ -469,25 +469,25 @@ describe('Login code production template and lifecycle', () => {
     const f = await render();
     f.button.click(); await f.settle();
     const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
-    const progress = f.element.querySelector('.code-progress')!;
-    expect(progress.textContent).toContain('ACCOUNT.CODE_PREPARING');
+    expect(f.element.textContent).not.toContain('ACCOUNT.CODE_PREPARING');
+    expect(f.button.hidden).toBe(true);
     expect(f.button.disabled).toBe(true);
     expect(f.notice.showLoading).not.toHaveBeenCalled();
-    progress.querySelector('button')!.click(); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.input-box .cancel-code-btn')!.click(); await f.settle();
     expect(challenge.cancelled).toBe(true);
     expect(f.button.disabled).toBe(false);
-    expect(f.element.querySelector('.code-progress')).toBeNull();
+    expect(f.button.hidden).toBe(false);
     f.http.expectNone(API.AUTH.EMAIL_CODE);
     expect(f.notice.showToast).not.toHaveBeenCalled();
     f.button.click();
     const issued = await f.issuedEmailRequest();
-    expect(f.element.querySelector('.code-progress')?.textContent).toContain('ACCOUNT.CODE_SENDING');
-    expect(f.element.querySelector('.code-progress button')).toBeNull();
+    expect(f.element.textContent).not.toContain('ACCOUNT.CODE_SENDING');
+    expect(f.element.querySelector('.cancel-code-btn')).toBeNull();
+    expect(f.button.disabled).toBe(true);
     expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(true);
     issued.flush({ status: 200, data: null }); await f.settle();
     expect(f.page.countdown).toBe(60);
     expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(false);
-    expect(f.element.querySelector('.code-progress')).toBeNull();
   });
 
   it.each(['edit', 'leave', 'cancel', 'destroy'])('aborts slow code preparation on %s even if the solver later resolves', async action => {
@@ -512,7 +512,7 @@ describe('Login code production template and lifecycle', () => {
     } else if (action === 'leave') {
       f.page.ionViewWillLeave(); f.page.ionViewWillEnter();
     } else if (action === 'destroy') f.fixture.destroy();
-    else f.element.querySelector<HTMLButtonElement>('.code-progress button')!.click();
+    else f.element.querySelector<HTMLButtonElement>('.cancel-code-btn')!.click();
     expect(controller.signal.aborted).toBe(true);
     complete({ number: 7, took: 55000 });
     await f.settle();

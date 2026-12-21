@@ -23,8 +23,6 @@
     "SEND_CODE": "Send Code",
     "SESSION_ENDED": "Your session has ended. Sign in again.",
     "RETRY_SESSION": "Couldn’t load your session. Tap to retry.",
-    "CODE_PREPARING": "Preparing your code. Older phones may take a minute.",
-    "CODE_SENDING": "Sending your code…",
     "CODE_CANCEL": "Cancel",
     "SESSION_SAVE_FAILED": "Couldn’t save your sign-in. Unlock your phone and sign in again.",
     "SESSION_RESTORE_FAILED": "Couldn’t read your saved sign-in. Unlock your phone and try again.",

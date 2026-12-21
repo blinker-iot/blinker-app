@@ -23,8 +23,6 @@
     "SEND_CODE": "Code senden",
     "SESSION_ENDED": "Deine Sitzung ist abgelaufen. Melde dich erneut an.",
     "RETRY_SESSION": "Sitzung konnte nicht geladen werden. Tippe zum Wiederholen.",
-    "CODE_PREPARING": "Code wird vorbereitet. Auf älteren Geräten kann das eine Minute dauern.",
-    "CODE_SENDING": "Code wird gesendet…",
     "CODE_CANCEL": "Abbrechen",
     "SESSION_SAVE_FAILED": "Anmeldung konnte nicht gespeichert werden. Entsperre dein Gerät und melde dich erneut an.",
     "SESSION_RESTORE_FAILED": "Gespeicherte Anmeldung konnte nicht gelesen werden. Entsperre dein Gerät und versuche es erneut.",

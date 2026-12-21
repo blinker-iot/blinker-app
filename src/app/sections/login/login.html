@@ -119,6 +119,7 @@
         <button
           type="button"
           class="send-code-btn"
+          [hidden]="preparingCode"
           [disabled]="countdown > 0 || preparingCode || socialPending"
           (click)="sendCode($event)"
         >
@@ -128,15 +129,12 @@
           <span>{{countdown}}s</span>
           }
         </button>
+        @if (preparingCode) {
+          <button type="button" class="cancel-code-btn" (click)="cancelCodePreparation()">
+            {{ 'ACCOUNT.CODE_CANCEL' | translate }}
+          </button>
+        }
       </div>
-      @if (preparingCode || sendingCode) {
-        <div class="code-progress">
-          <span role="status">{{ (preparingCode ? 'ACCOUNT.CODE_PREPARING' : 'ACCOUNT.CODE_SENDING') | translate }}</span>
-          @if (preparingCode) {
-            <button type="button" (click)="cancelCodePreparation()">{{ 'ACCOUNT.CODE_CANCEL' | translate }}</button>
-          }
-        </div>
-      }
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }
