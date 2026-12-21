@@ -69,6 +69,42 @@ describe('discovery with a native scan identifier', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each(['createDevice', 'createDeviceFromQr'])('keeps Stop bound to the restarted scan after a late %s error', async operation => {
+    const { page, errors } = await fixture();
+    Object.assign(page, { capabilities: { bleScanId: true } });
+    await page.toggleBleScan();
+    await page.toggleBleScan();
+    await page.toggleBleScan();
+    const { scanId } = plugin.startBleScan.mock.calls[1][0];
+    // Android name lookup emits a generic error and a scan-state event without
+    // an explicit scan ID. Neither event belongs to the current discovery.
+    events.get('error')!({ operation, message: 'BLE_SCAN_BUSY' });
+    if (operation === 'createDevice') events.get('bleScanState')!({ state: 'failed', message: 'BLE_SCAN_BUSY' });
+    events.get('bleScanResult')!({ scanId, id: 'current', name: 'BLINKER_fixture', transport: 'ble' });
+    await page.toggleBleScan();
+    expect(plugin.startBleScan).toHaveBeenCalledTimes(2);
+    expect(plugin.stopBleScan).toHaveBeenCalledTimes(2);
+    expect(page.devices.map(candidate => candidate.id)).toEqual(['current']);
+    expect(page.statusMessage).toContain('已发现 1 台设备');
+    expect(errors).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not unlock transport switching when a retired lookup fails during BLE permissions', async () => {
+    const { page, errors } = await fixture();
+    const start = page.toggleBleScan();
+    expect(page.phase).toBe('permissions');
+    events.get('error')!({ operation: 'createDevice', message: 'BLE_SCAN_BUSY' });
+    page.setTransport('softap');
+    await start;
+    expect(page.transport).toBe('ble');
+    expect(page.isScanning).toBe(true);
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    expect(errors).not.toHaveBeenCalled();
+    await page.toggleBleScan();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('honours the matching error before the native start promise resolves', async () => {
     const { page, errors } = await fixture();
     Object.assign(page, { capabilities: { bleScanId: true } });
@@ -243,6 +279,8 @@ describe('normal discovery cancellation', () => {
   });
   it.each([
     { operation: 'connect', message: 'BLE_SCAN_CANCELLED' },
+    { operation: 'createDevice', message: 'BLE_SCAN_BUSY' },
+    { operation: 'createDeviceFromQr', message: 'BLE_SCAN_BUSY' },
     { operation: 'startBleScan', message: 'BLE_SCAN_CANCELLED_EXTRA' },
     { operation: 'startBleScan', message: 'BLE_SCAN_CANCELLED', code: 'BLE_SCAN_CLOSE_FAILED' },
   ])('does not hide an unrelated error: $operation / $message', async event => {

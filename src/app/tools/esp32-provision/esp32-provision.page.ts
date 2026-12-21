@@ -3398,6 +3398,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
             return;
           }
           update(() => {
+            // A queued device lookup can report an untagged failure on the
+            // same channel. It must not turn an active BLE Stop into Start.
+            if (this.scanFeedback.active && (event.operation === 'createDevice' || event.operation === 'createDeviceFromQr')) return;
             // A generic error can precede the exact select/connect rejection.
             if ((this.phase === 'selecting' && this.transport === 'ble') ||
                 (this.phase === 'connecting' && this.selectedDevice?.transport === 'ble')) return;
