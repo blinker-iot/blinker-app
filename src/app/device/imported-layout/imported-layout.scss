@@ -83,7 +83,10 @@ nav {
 }
 .properties {
   position: fixed;
-  inset: 0;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
   z-index: 50;
   display: flex;
   flex-direction: column;
@@ -131,13 +134,17 @@ nav {
 }
 .device-bg {
   position: absolute;
-  inset: 0 0 auto;
+  // WebView 80 ignores inset. With only an absolutely positioned child,
+  // shrink-to-fit otherwise collapses the backdrop to zero width.
+  top: 0;
+  left: 0;
+  width: 100%;
   pointer-events: none;
   // End five pixels above the bottom of the first two-row card.
   height: 0;
   padding-bottom: calc(25% + 34.25px + var(--legacy-top));
   &.full { height: 100vh; padding-bottom: 0; }
-  img { position: absolute; inset: 0; width: 100%; max-width: none; height: 100%; object-fit: fill; }
+  img { position: absolute; top: 0; left: 0; width: 100%; max-width: none; height: 100%; object-fit: fill; }
 }
 .original-header {
   position: relative;
@@ -170,7 +177,7 @@ nav {
   }
 }
 .with-image .original-header { text-shadow: 0 1px 3px rgba(0,0,0,.45); }
-.menu-dismiss { position: fixed; inset: 0; z-index: 20; width: 100%; height: 100%; }
+.menu-dismiss { position: fixed; top: 0; left: 0; z-index: 20; width: 100%; height: 100%; }
 .original-menu {
   position: absolute;
   z-index: 21;

@@ -20,7 +20,8 @@ gridster-item {
 .editing app-original-tile { pointer-events: none; }
 .original-handle {
   position: absolute;
-  inset: 0;
+  top: 0;
+  left: 0;
   width: 100%;
   height: 100%;
   min-height: 0;

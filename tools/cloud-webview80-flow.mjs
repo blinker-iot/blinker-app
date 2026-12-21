@@ -399,13 +399,29 @@ try {
     const picker = detail + ' app-original-background-picker';
     const image = origin + '/img/legacy-import/account.webp';
     await waitVisible(picker + ' input');
+    await page.waitForFunction(s => {
+      const form = document.querySelector(s + ' .custom-picture');
+      if (!form) return false;
+      const input = form.querySelector('input').getBoundingClientRect();
+      const button = form.querySelector('button').getBoundingClientRect();
+      return input.width > 100 && input.right + 4 <= button.left && button.right <= innerWidth;
+    }, {}, picker);
     await page.type(picker + ' input', image);
     await tap(picker + ' .actions button:last-child');
-    const loaded = () => page.waitForFunction((s, img) => {
-      const e = document.querySelector(s + ' .device-bg img');
-      return e && e.src === img && e.complete && e.naturalWidth > 0;
-    }, {}, detail, image);
-    await loaded();
+    const loaded = async (img, full) => {
+      await page.waitForFunction((s, src) => {
+        const e = document.querySelector(s + ' .device-bg img');
+        return e && e.src === src && e.complete && e.naturalWidth > 0;
+      }, {}, detail, img);
+      const box = await page.$eval(detail + ' .device-bg img', e => {
+        const b = e.getBoundingClientRect();
+        return { width: b.width, height: b.height, top: b.top, viewport: innerWidth };
+      });
+      assert.ok(box.width >= box.viewport - 1 && box.width <= box.viewport + 1, JSON.stringify(box));
+      assert.ok(full ? box.height >= 719 : box.height > 80 && box.height < 240, JSON.stringify(box));
+      return box;
+    };
+    const custom = await loaded(image, true);
     await tap(detail + ' .save-layout');
     await waitVisible(detail + ' .get-key');
     await waitText(oldBoard, '当前温度');
@@ -430,7 +446,16 @@ try {
     assert.deepEqual(await ordered(), { active: 1, pending: 2, after: true, footer: true });
     await tap(source + '[href$="' + first.sourceId + '"]');
     await waitText(oldBoard, '当前温度');
-    await loaded();
+    const reopened = await loaded(image, true);
+    await tap(detail + ' button.more');
+    await tap(detail + ' button.edit-layout');
+    await tap(detail + ' .edit-background');
+    await tap(picker + ' .item[aria-label="顶部背景 1"]');
+    await tap(picker + ' .actions button:last-child');
+    const builtIn = await loaded(origin + '/assets/img/bg/1.jpg', false);
+    await tap(detail + ' .cancel-layout');
+    await loaded(image, true);
+    result.background = { custom, reopened, builtIn };
     result.step = 'one network enrollment from original card';
     await tap(detail + ' button.get-key');
     await waitVisible('.key-result .complete-action');
