@@ -144,6 +144,12 @@ tasks.register('verifyCloudBetaConfig') {
             !registry.any { it.pkg == '@aparajita/capacitor-secure-storage' && it.classpath }) {
             throw new GradleException('Run pnpm run sync:cloud-beta before assembling beta')
         }
+        // A patch bump can reuse assets synced for a different native startup deadline.
+        def expectedReadyTimeout = betaPatch >= 2 ? 60000 : 30000
+        def readyTimeout = config.plugins?.CapacitorUpdater?.appReadyTimeout
+        if (!(readyTimeout instanceof Integer) || readyTimeout != expectedReadyTimeout) {
+            throw new GradleException("Re-sync cloud beta for ${betaVersion}: CapacitorUpdater.appReadyTimeout must be ${expectedReadyTimeout} ms")
+        }
         def profile = bc5ProfileRequested()
         def admission = bc5AdmissionInput(profile)
         if (bc5AssetProfile(config) != profile || (profile && config.plugins.BlinkerBc5Checkpoint[profile] != admission) ||

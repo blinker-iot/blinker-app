@@ -1,4 +1,5 @@
 import type { AppBundle, AppUpdaterPort } from './app-updater.port';
+import { installedBetaApp } from './app-version-label';
 
 // This capability is kept outside the Settings update workflow. Only the
 // application shell may confirm that the web bundle actually reached a page.
@@ -38,9 +39,10 @@ export function renderedRoute(doc: Document): Element | undefined {
   return visible;
 }
 
-// Our native profiles allow 30 s from launch/reload or return to foreground.
-// JS starts later. Keep a margin for startup and the native ready round trip.
+// Default native timeout is 30 s. Only a matching installed Android beta
+// (3.0.2+) is built with 60 s. Reserve five seconds for the bridge.
 const FOREGROUND_READY_MS = 25_000;
+const BETA_READY_MS = 55_000;
 
 function paintedPage(signal: AbortSignal): Promise<Element | undefined> {
   return new Promise(resolve => {
@@ -96,19 +98,40 @@ export async function acknowledgeRenderedApp(native: StartupPort,
   const observe = <T>(request: Promise<T>) => Promise.race([request, retired]);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let deadline: number | undefined;
+  let extended = false;
+  let foregroundStart = 0;
   const expired = () => lifetime.signal.aborted || (deadline !== undefined && performance.now() >= deadline);
+  const arm = (until: number | undefined) => {
+    clearTimeout(timer);
+    deadline = until;
+    if (until === undefined) return;
+    const remaining = until - performance.now();
+    if (remaining <= 0) retire();
+    else timer = setTimeout(retire, Math.ceil(remaining));
+  };
   const changed = () => {
     visit++;
+    if (expired()) return retire();
     const visible = document.visibilityState === 'visible';
     if (visible === (deadline !== undefined)) return;
-    clearTimeout(timer);
-    deadline = visible ? performance.now() + FOREGROUND_READY_MS : undefined;
-    if (visible) timer = setTimeout(retire, FOREGROUND_READY_MS);
+    if (!visible) return arm(undefined);
+    // On cold start performance.now() already includes parsing the web bundle.
+    // A new foreground visit after suspension has a fresh native window.
+    const now = performance.now();
+    foregroundStart = visit === 1 ? 0 : now;
+    arm(extended ? foregroundStart + BETA_READY_MS : now + FOREGROUND_READY_MS);
   };
   document.addEventListener('visibilitychange', changed);
   window.addEventListener('pagehide', retire);
   try {
     changed();
+    // Query the native package in parallel. Never wait for it, grant a fresh
+    // window from its response time, or revive an already retired attempt.
+    void observe(installedBetaApp()).then(app => {
+      if (!app?.nativePatch || app.nativePatch < 2 || expired()) return;
+      extended = true;
+      if (deadline !== undefined) arm(foregroundStart + BETA_READY_MS);
+    });
     const start = (await observe(native.current()))?.bundle;
     if (!start || expired() || !same(start, start)) return false;
     // A background transition during the bridge read invalidates the paint,

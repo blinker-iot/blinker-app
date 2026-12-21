@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { appOtaProfile } from './app-ota-profile.mjs';
+import { appOtaProfile, nativeReadyTimeout } from './app-ota-profile.mjs';
 import { androidBetaName, bc5Profile, cloudBetaEnvironment, verifyNativeInputs } from './sync-cloud-beta.mjs';
 
 const require = createRequire(import.meta.url);
@@ -159,6 +159,23 @@ test('Android beta stays separate from debug local trust and has a guarded nativ
   assert.doesNotMatch(gradle, /file\('src\/main\/assets/);
   assert.doesNotMatch(gradle, /android\.sourceSets\.beta/);
   assert.match(read('android/app/src/beta/AndroidManifest.xml'), /usesCleartextTraffic="false"/);
+});
+
+test('only the beta packaging gate checks the synced updater deadline against the native patch', () => {
+  const gradle = read('android/app/build.gradle');
+  const gate = gradle.match(/tasks\.register\('verifyCloudBetaConfig'\) \{[\s\S]*?\r?\n\}/)?.[0];
+  assert.ok(gate);
+  const policy = gate.match(/def expectedReadyTimeout = betaPatch >= (\d+) \? (\d+) : (\d+)/);
+  assert.ok(policy);
+  const [threshold, current, original] = policy.slice(1).map(Number);
+  for (const patch of [1, 2, 3, 999999]) {
+    const deadline = patch >= threshold ? current : original;
+    assert.equal(deadline, patch === 1 ? 30000 : 60000);
+    assert.equal(deadline, nativeReadyTimeout('cloud-beta', patch));
+  }
+  assert.match(gate, /def readyTimeout = config\.plugins\?\.CapacitorUpdater\?\.appReadyTimeout/);
+  assert.match(gate, /if \(!\(readyTimeout instanceof Integer\) \|\| readyTimeout != expectedReadyTimeout\) \{\s*throw new GradleException/);
+  assert.doesNotMatch(gradle.replace(gate, ''), /appReadyTimeout/);
 });
 
 test('beta references the fixed provisioning-only network policy without enabling global cleartext', () => {
