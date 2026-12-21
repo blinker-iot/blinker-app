@@ -476,7 +476,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         this.submissionStatus = draft.submissionStatus === 'partial' ? 'partial' : 'complete';
         this.diagnosticsReceipt = ['CONFIRMED','UNCONFIRMED','NOT_INCLUDED'].includes(draft.diagnosticsReceipt ?? '') ? draft.diagnosticsReceipt : 'UNCONFIRMED';
       }
-      if (this.includeDiagnostics && draft.diagnosticsSnapshot) {
+      if (draft.diagnosticsSnapshot && this.keepDraftSnapshot(draft.submissionUnknown === true)) {
         try {
           const validated = validateFeedbackDiagnosticSnapshot(draft.diagnosticsSnapshot);
           this.diagnosticsPreview = this.diagnostics.render(validated);
@@ -493,6 +493,13 @@ export class FeedbackPage implements OnInit, OnDestroy {
     }
   }
 
+  // Opening an empty form also collects a preview. Don't carry that visit's
+  // events into a future report, including empty drafts saved by older builds.
+  private keepDraftSnapshot(submissionUnknown: boolean): boolean {
+    return this.includeDiagnostics && (this.submissionRecorded || submissionUnknown
+      || !!(this.title.trim() || this.content.trim() || this.email.trim()));
+  }
+
   private serializeDraft(submissionUnknown = this.submissionUnknown): string {
     const draft: FeedbackDraft = {
       ownerId: this.ownerId,
@@ -501,7 +508,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
       content: this.content,
       email: this.email,
       includeDiagnostics: this.includeDiagnostics,
-      diagnosticsSnapshot: this.includeDiagnostics ? this.diagnosticsSnapshot : null,
+      diagnosticsSnapshot: this.keepDraftSnapshot(submissionUnknown) ? this.diagnosticsSnapshot : null,
       submissionRecorded: this.submissionRecorded,
       submissionUnknown: submissionUnknown || undefined,
       submissionStatus: this.submissionStatus,

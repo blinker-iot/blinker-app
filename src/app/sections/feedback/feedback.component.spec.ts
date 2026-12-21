@@ -186,6 +186,65 @@ describe('FeedbackPage', () => {
     expect(localStorage.getItem('blinker_feedback_draft')).toBeNull();
   });
 
+  it('collects the current error when reopening feedback after an empty visit', async () => {
+    fixture.destroy();
+    localStorage.removeItem('blinker_feedback_draft');
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsSnapshot?.appVersion).toBe('1.0'));
+    fixture.destroy();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+
+    const current = {
+      ...diagnosticFixture('2.0'), capturedAt: '2026-11-28T12:00:00.000Z',
+      events: [{ sequence: 1, at: '2026-11-28T11:59:58.000Z', kind: 'http', code: 'HTTP_ERROR',
+        route: 'device', endpoint: 'devices', method: 'GET', status: 503, durationMs: 60,
+        errorName: null, asset: null, line: null, column: null }],
+    };
+    diagnosticsMock.collect.mockResolvedValueOnce(current);
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsLoading).toBe(false));
+    fixture.detectChanges();
+    expect(page.diagnosticsSnapshot?.appVersion).toBe('2.0');
+    expect(fixture.nativeElement.querySelector('.diagnostics-preview').textContent).toContain('HTTP_ERROR');
+    page.title = '无法获取设备';
+    page.content = '打开设备列表后加载失败';
+    page.onFormChange();
+    feedbackService.newFeedback.mockResolvedValueOnce({ status: 'complete', feedbackId: 5, diagnosticsStatus: 'CONFIRMED' });
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+    expect(feedbackService.newFeedback.mock.calls[0][1].diagnosticsSnapshot).toEqual(current);
+  });
+
+  it('discards only the stale preview on an older blank draft and respects opt-out', async () => {
+    fixture.destroy();
+    const key = 'blinker_feedback_draft';
+    const old = { title: ' ', content: '', email: '', feedbackType: 'account', diagnosticsSnapshot: diagnosticFixture('1.0') };
+    localStorage.setItem(key, JSON.stringify(old));
+    diagnosticsMock.collect.mockResolvedValueOnce(diagnosticFixture('2.0'));
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsLoading).toBe(false));
+    expect(page.feedbackType).toBe('account');
+    expect(page.diagnosticsSnapshot?.appVersion).toBe('2.0');
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    reopen();
+    await fixture.whenStable();
+    expect(page.includeDiagnostics).toBe(false);
+    expect(page.diagnosticsPreview).toBe('');
+    expect(diagnosticsMock.collect).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a real unsent draft bound to its original preview across visits', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    diagnosticsMock.collect.mockResolvedValueOnce(diagnosticFixture('2.0'));
+    reopen();
+    await fixture.whenStable();
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(diagnosticsMock.collect).toHaveBeenCalledOnce();
+  });
+
   it('keeps an unscoped legacy draft untouched when a logged-in user opens and leaves an empty form', async () => {
     fixture.destroy();
     session.sessionEpoch++;
