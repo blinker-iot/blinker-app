@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,6 +10,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+const testSharing = args.at(-1) === '--sharing';
+if (testSharing) args.pop();
+let simulateAccepted = false;
 const slowStart = args.at(-1) === '--slow-start';
 if (slowStart) args.pop();
 const [cacheArg, bundleArg = 'angular-out/browser'] = args;
@@ -124,6 +127,15 @@ async function intercept(request) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (testSharing && name === api + '/shares' && method === 'GET') {
+    result.ownerReads = (result.ownerReads ?? 0) + 1;
+    return ok({ logicalDeviceId: id, invitations: simulateAccepted ? [] : [
+      { invitationId: 'pending-demo', state: 'pending', role: 'viewer', expiresAt: Date.now() + 60000 }
+    ], shares: !simulateAccepted ? [] : [
+      { shareId: 'accepted-demo', state: 'active', role: 'viewer', version: 1,
+        createdAt: Date.now(), updatedAt: Date.now() }
+    ] });
+  }
   if (method === 'POST' && name === '/api/v1/auth/email/login' && !result.loginCount) {
     const body = JSON.parse(request.postData());
     if (body.email !== email || body.code !== code) return deny();
@@ -281,6 +293,37 @@ try {
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, 1);
   assert.ok(back.cards[0].includes(name));
+  if (testSharing) {
+    result.step = 'receive from home';
+    await tap('#device-add-menu-trigger');
+    await waitVisible('.device-add-menu button:nth-child(3)');
+    assert.deepEqual(await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.device-add-menu strong'), n => n.innerText.trim())),
+      ['添加设备', '添加区域', '接收分享']);
+    await tap('.device-add-menu button:nth-child(3)');
+    await waitVisible('ion-alert input');
+    assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
+    assert.equal(await page.evaluate(() => document.querySelector('ion-alert input').value), '');
+    assert.equal(await page.evaluate(() => document.querySelectorAll('ion-alert').length), 1);
+    await tap('ion-alert .alert-button-role-cancel');
+    await page.waitForFunction(() => !document.querySelector('ion-alert'));
+    await waitVisible('app-share-manager .share-categories button:nth-child(2)[aria-pressed=true]');
+    await tap('app-share-manager .share-categories button:first-child');
+    await page.waitForFunction(() => document.body.innerText.includes('未添加成员'));
+    result.step = 'owner refresh';
+    const beforeReads = result.ownerReads;
+    simulateAccepted = true;
+    await page.waitForFunction(() => document.body.innerText.includes('1 位成员'), {timeout: 14000});
+    await page.waitForFunction(() => document.body.innerText.includes('有人已接受'), {timeout: 4000});
+    assert.ok(result.ownerReads > beforeReads);
+    assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await tap('app-share-manager ion-back-button');
+    await waitVisible(card);
+    assert.equal(await page.evaluate(() => location.pathname), home.path);
+    assert.equal(await page.evaluate(() => document.querySelectorAll('ion-alert').length), 0);
+    result.sharing = 'paste-cancel-refreshed-notified-returned';
+  }
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
   assert.ok(result.snapshots.every(s => !s.errors.length));
