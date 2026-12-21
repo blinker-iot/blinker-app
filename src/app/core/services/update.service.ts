@@ -34,7 +34,9 @@ export class UpdateService implements OnDestroy {
   private foregroundVisit = 0;
   private destroyed = false;
   private nativeWorking = false;
-  private downloadRevision = 0;
+  private nativeRevision = 0;
+  private progressBundleId?: string;
+  private failedDownloadVersion?: string;
   private pendingNative?: NativeOperation;
   private refreshQueued = false;
   private nativeAutomatic = true;
@@ -171,7 +173,11 @@ export class UpdateService implements OnDestroy {
       this.queryDispatched = false;
       if (!this.active || this.nativeWorking || this.state.phase === 'applying'
         || (this.nativeAutomatic && (!force || this.state.phase === 'checking'))) return;
+      const revision = this.nativeRevision;
       await this.snapshot();
+      // A native selection or worker event may arrive after list/next were
+      // requested. Its own reconciliation must run before another enqueue.
+      if (this.nativeAutomatic && revision !== this.nativeRevision) return;
       if (!this.state.supported || !this.active || this.destroyed || visit !== this.foregroundVisit || this.nativeWorking || this.selected) return;
       if (this.nativeAutomatic) {
         if (force) await this.requestNativeCheck();
@@ -372,11 +378,21 @@ export class UpdateService implements OnDestroy {
     return this.sameIdentity(expected, actual) && ['pending', 'success'].includes(actual.status);
   }
   private async snapshot(mode?: { enabled: boolean }): Promise<AppBundle[]> {
+    const revision = this.nativeRevision;
+    try {
+      return await this.readSnapshot(revision, mode);
+    } catch (error) {
+      // A failed stale bridge read has no more authority than a stale list.
+      // Preserve the worker outcome until its queued refresh can settle it.
+      if (this.nativeAutomatic && revision !== this.nativeRevision) return [];
+      throw error;
+    }
+  }
+  private async readSnapshot(revision: number, mode?: { enabled: boolean }): Promise<AppBundle[]> {
     const receipt = this.lateDownload;
     // Only a read begun after both events and queue acceptance can confirm them.
     const confirming = this.sameVersionCheck?.queued && this.sameVersionCheck.stage === 'complete'
       ? this.sameVersionCheck : undefined;
-    const downloadRevision = this.downloadRevision;
     const [current, auto] = await this.observe(Promise.all([
       this.native.current(), mode ?? this.native.isAutoUpdateEnabled(),
     ]), STATE_WAIT_MS);
@@ -398,9 +414,8 @@ export class UpdateService implements OnDestroy {
     ]), STATE_WAIT_MS);
     if (!Array.isArray(list?.bundles)) throw new Error('INVALID_UPDATE_STATE');
     const bundles = list.bundles.map(value => this.bundle(value));
-    // The native worker can start during the read. An older list cannot
-    // release its reservation or erase a newer progress event.
-    if (auto.enabled && downloadRevision !== this.downloadRevision) return bundles;
+    // Progress, failure and native selection can all overtake this read.
+    if (auto.enabled && revision !== this.nativeRevision) return [];
     const previousSelectedId = this.selected?.id;
     const nativeActivated = auto.enabled && this.selected && this.sameCandidate(this.selected, active);
     const changed = !!this.currentId && (this.currentId !== active.id || this.state.currentVersion !== active.version);
@@ -443,7 +458,15 @@ export class UpdateService implements OnDestroy {
     if (this.selected?.id === active.id) this.selected = undefined;
     // A confirmed native selection is visible even if raw history still
     // contains an unrelated worker. Keep the worker guard for all actions.
+    // Android can emit downloadFailed before it persists ERROR. A still-busy
+    // list keeps actions locked, but cannot turn that failure back into progress.
+    const settlingFailure = auto.enabled && !changed && this.state.error === 'download'
+      && bundles.some(b => b.status === 'downloading' && b.version === this.failedDownloadVersion);
+    // A failure for an earlier version must not hide a different transfer.
+    // Show a percentage only when it belongs to a still-running bundle ID.
+    const keepProgress = bundles.some(b => b.status === 'downloading' && b.id === this.progressBundleId);
     const observed = auto.enabled && this.selected ? 'ready'
+      : settlingFailure ? 'error'
       : bundles.some(bundle => bundle.status === 'deleting') ? 'waiting'
       : this.nativeWorking ? 'downloading' : this.selected ? 'ready'
       : failedSelection ? 'error'
@@ -456,6 +479,7 @@ export class UpdateService implements OnDestroy {
     const phase = this.pendingNative && !this.hasQueueResult(observed) ? 'waiting' : observed;
     this.patch({ supported: true, currentVersion: active.version, phase, nativeWorking: this.nativeWorking || !!this.pendingNative,
       nativeAutomatic: auto.enabled, automatic: auto.enabled ? null : (this.state.preference ?? false),
+      ...(auto.enabled && !keepProgress ? { progress: null } : {}),
       ...(phase !== 'error' ? { error: null } : failedSelection ? { error: 'apply' as const } : {}),
       ...(this.selected ? { availableVersion: this.selected.version }
         : previousSelectedId || changed || failedSelection ? { availableVersion: '', cached: false, progress: null } : {}) });
@@ -504,7 +528,10 @@ export class UpdateService implements OnDestroy {
       }
       return;
     }
-    if (name === 'setNext' || name === 'downloadComplete' || name === 'updateAvailable') this.sameVersionCheck = undefined;
+    if (name === 'setNext' || name === 'downloadComplete' || name === 'updateAvailable') {
+      this.sameVersionCheck = undefined;
+      if (this.nativeAutomatic) this.nativeRevision++;
+    }
     if (name === 'setNext') {
       // Native can commit next well after the download notifications. Trust
       // only the fresh getNextBundle/list pair, never the event payload.
@@ -530,7 +557,9 @@ export class UpdateService implements OnDestroy {
     if (name === 'download') {
       this.clearStartupResult();
       this.checkCompanion = undefined;
-      this.downloadRevision++;
+      this.nativeRevision++;
+      this.progressBundleId = typeof event?.bundle?.id === 'string' ? event.bundle.id : undefined;
+      this.failedDownloadVersion = undefined;
       this.nativeWorking = true;
       this.patch({ nativeWorking: true, ...(this.nativeAutomatic ? { phase: 'downloading', error: null } as const : {}) });
       if (typeof event?.percent === 'number' && Number.isFinite(event.percent)) this.patch({ progress: Math.max(0, Math.min(100, event.percent)) });
@@ -564,8 +593,21 @@ export class UpdateService implements OnDestroy {
           }
         }
         this.clearStartupResult();
+        this.failedDownloadVersion = name === 'downloadFailed' && typeof event?.version === 'string'
+          ? event.version : undefined;
+        const reconcile = this.nativeAutomatic && (this.nativeWorking || !!this.operation);
+        if (reconcile) this.nativeRevision++;
         this.patch({ phase: 'error', error: name === 'updateFailed' ? 'apply' : 'download' });
-        if (this.nativeAutomatic && this.nativeWorking) this.requestNativeRefresh();
+        if (reconcile) {
+          this.requestNativeRefresh();
+          // finishDownload reports failure before saving its terminal status.
+          // Allow one more read, never a retry or a release based on time.
+          const revision = this.nativeRevision;
+          clearTimeout(this.nextBundleTimer);
+          this.nextBundleTimer = setTimeout(() => {
+            if (revision === this.nativeRevision && this.nativeWorking) this.requestNativeRefresh();
+          }, 500);
+        }
       }
     }
   }

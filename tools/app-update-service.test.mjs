@@ -827,3 +827,134 @@ for (const outcome of ['match','changed','foreign','duplicate','missing']) {
   assert.equal(h.calls.some(c=>c[0]==='next'||c[0]==='reload'),false);
  });
 }
+
+for (const outcome of ['old progress', 'late read error']) {
+ register('native failure survives a foreground snapshot with '+outcome,async()=>{
+  const h=harness({nativeAuto:true}), list=deferred();
+  await h.service.init();
+  h.events.get('download')({percent:71,bundle:h.candidate});
+  h.pause();
+  let reads=0;
+  h.native.list=async()=>++reads===1?list.promise:{bundles:[{...h.candidate,status:'error'}]};
+  h.resume();await turn();
+  assert.equal(reads,1);
+  h.events.get('downloadFailed')({version:h.candidate.version,error:'download_fail'});
+  assert.equal(h.service.state.nativeWorking,true);
+  if(outcome==='old progress')list.resolve({bundles:[{...h.candidate,status:'downloading'}]});
+  else list.reject(Error('late read'));
+  await turn();
+  assert.equal(reads,2);
+  assert.equal(h.service.state.error,'download');
+  assert.equal(h.service.state.phase,'error');
+  assert.equal(h.service.state.nativeWorking,false);
+  assert.deepEqual(h.calls,[]);
+  h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+  await h.service.checkUpdate(true);
+  assert.deepEqual(h.calls,[['trigger']]);
+  h.events.get('updateCheckResult')({kind:'up_to_date',bundle:h.active});
+  assert.equal(h.service.state.phase,'current');h.service.ngOnDestroy();
+ });
+}
+register('an automatic next selected during the manual check preflight prevents a second queue',async()=>{
+ const h=harness({nativeAuto:true}), list=deferred();
+ await h.service.init();
+ let reads=0;
+ h.native.list=async()=>++reads===1?list.promise:{bundles:[h.candidate]};
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+ const checking=h.service.checkUpdate(true);await turn();
+ assert.equal(reads,1);
+ h.native.getNextBundle=async()=>h.candidate;
+ h.events.get('setNext')({bundle:{...h.candidate,version:'event-only'}});
+ list.resolve({bundles:[]});await checking;await turn();
+ assert.equal(reads,2);
+ assert.equal(h.service.state.phase,'ready');
+ assert.equal(h.service.state.availableVersion,h.candidate.version);
+ assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+});
+register('a failure before Android saves the terminal status keeps its reason and rechecks once',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness({nativeAuto:true});
+ await h.service.init();
+ let reads=0;
+ h.native.list=async()=>({bundles:[{...h.candidate,status:++reads===1?'downloading':'error'}]});
+ h.events.get('download')({percent:91,bundle:h.candidate});
+ h.events.get('downloadFailed')({version:h.candidate.version});
+ await turn();
+ assert.equal(h.service.state.phase,'error');
+ assert.equal(h.service.state.error,'download');
+ assert.equal(h.service.state.nativeWorking,true);
+ assert.equal(reads,1);
+ t.mock.timers.tick(500);await turn();
+ assert.equal(h.service.state.nativeWorking,false);
+ assert.equal(h.service.state.error,'download');
+ t.mock.timers.tick(30000);await turn();
+ assert.equal(reads,2);assert.deepEqual(h.calls,[]);
+ h.service.ngOnDestroy();
+});
+register('a failed download cannot release a later worker or refresh it via an old timer',async t=>{
+ t.mock.timers.enable({apis:['setTimeout']});
+ const h=harness({nativeAuto:true});
+ await h.service.init();
+ let reads=0;
+ h.native.list=async()=>{reads++;return {bundles:[{...h.candidate,status:'downloading'}]};};
+ h.events.get('download')({percent:91,bundle:h.candidate});
+ h.events.get('downloadFailed')({version:h.candidate.version});
+ await turn();
+ h.events.get('download')({percent:8,bundle:{...h.candidate,id:'next-job',version:'3.0'}});
+ t.mock.timers.tick(1000);await turn();
+ assert.equal(h.service.state.phase,'downloading');
+ assert.equal(h.service.state.error,null);
+ assert.equal(h.service.state.nativeWorking,true);
+ assert.equal(h.service.state.progress,8);
+ assert.equal(reads,1);assert.deepEqual(h.calls,[]);
+ h.service.ngOnDestroy();
+});
+register('a failed native download without a progress event retires a concurrent check preflight',async()=>{
+ const h=harness({nativeAuto:true}), list=deferred();
+ await h.service.init();
+ let reads=0;
+ h.native.list=async()=>++reads===1?list.promise:{bundles:[{...h.candidate,status:'error'}]};
+ h.native.triggerUpdateCheck=async()=>{h.calls.push(['trigger']);return{status:'queued',queued:true};};
+ const checking=h.service.checkUpdate(true);await turn();
+ assert.equal(reads,1);
+ h.events.get('downloadFailed')({version:h.candidate.version,error:'download_fail'});
+ list.resolve({bundles:[]});await checking;await turn();
+ assert.deepEqual(h.calls,[]);
+ assert.equal(h.service.state.error,'download');
+ assert.equal(h.service.state.nativeWorking,false);
+ h.service.ngOnDestroy();
+});
+for (const progress of ['newer','earlier','unseen']) {
+ register('an earlier failure cannot hide a different native transfer: '+progress,async t=>{
+  t.mock.timers.enable({apis:['setTimeout']});
+  const h=harness({nativeAuto:true});
+  const newer={...h.candidate,id:'new',version:'3.0',status:'downloading'};
+  await h.service.init();
+  h.native.list=async()=>({bundles:[{...h.candidate,status:'error'},newer]});
+  if(progress==='unseen')await h.service.refreshStatus();
+  else h.events.get('download')({percent:8,bundle:progress==='newer'?newer:h.candidate});
+  h.events.get('downloadFailed')({version:h.candidate.version,error:'download_fail'});
+  await turn();t.mock.timers.tick(600);await turn();
+  assert.equal(h.service.state.phase,'downloading');
+  assert.equal(h.service.state.progress,progress==='newer'?8:null);
+  assert.equal(h.service.state.error,null);
+  assert.equal(h.service.state.nativeWorking,true);
+  await h.service.checkUpdate(true);
+  assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+ });
+}
+register('a resume read overtaken by a failure without progress cannot leave a stuck worker',async()=>{
+ const h=harness({nativeAuto:true}), list=deferred();
+ await h.service.init();
+ h.pause();
+ let reads=0;
+ h.native.list=async()=>++reads===1?list.promise:{bundles:[{...h.candidate,status:'error'}]};
+ h.resume();await turn();
+ assert.equal(reads,1);
+ h.events.get('downloadFailed')({version:h.candidate.version,error:'download_fail'});
+ list.resolve({bundles:[{...h.candidate,status:'downloading'}]});await turn();
+ assert.equal(reads,2);
+ assert.equal(h.service.state.error,'download');
+ assert.equal(h.service.state.nativeWorking,false);
+ assert.deepEqual(h.calls,[]);h.service.ngOnDestroy();
+});
