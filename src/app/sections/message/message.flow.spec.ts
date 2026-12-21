@@ -74,6 +74,35 @@ function inbox() {
 }
 
 describe('MessagePage with MessageService', () => {
+  it('keeps a revoked share in the authenticated inbox with its actor and device, never as a device link', async () => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      const revoked = {
+        ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
+        title: '设备共享已撤销', body: '小林已撤销对“客厅温湿度计”的共享。',
+        // Stale invitation metadata must not turn a revocation into an action.
+        action: { type: 'share_invitation' as const, invitationId: 'A'.repeat(22) },
+      };
+      f.server.items.unshift(revoked);
+      f.messageIds$.next(revoked.id);
+      await tick();
+      expect(page.messages[0]).toMatchObject({ id: revoked.id, body: revoked.body, unread: true });
+      expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+      f.routeTo(revoked.id);
+      await tick();
+      expect(page.detailItem).toMatchObject({
+        id: revoked.id, type: 'share.revoked', body: revoked.body, action: null, unread: false,
+      });
+      await page.openInvitation();
+      expect(f.router.navigate).not.toHaveBeenCalled();
+      expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id)]);
+    } finally {
+      page.ngOnDestroy();
+      f.service.reset();
+    }
+  });
+
   it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
     vi.useFakeTimers();
     const f = inbox();

@@ -133,6 +133,23 @@ describe('iOS-only message delivery', () => {
     return view;
   }
 
+  it('opens the verified inbox entry for a share revocation instead of a device in the APNs payload', async () => {
+    const navigate = vi.fn(async () => true);
+    attachTapView(navigate);
+    await h.service.init();
+    const revoked = {
+      ...payload, url: 'diandeng://device/retired',
+      aps: { alert: { title: '设备共享已撤销', body: '设备所有者已撤销共享，你无法再访问这台设备。' } },
+    };
+    notify(revoked);
+    expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
+    expect(navigate).not.toHaveBeenCalled();
+    tap(revoked);
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: message }, replaceUrl: true,
+    });
+  });
+
   it.each(['false', 'reject'] as const)(
     'reoffers an iOS tap through real ViewService after navigation %s, and deduplicates only success', async outcome => {
       let resolve!: (value: boolean) => void;

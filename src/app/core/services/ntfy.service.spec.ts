@@ -1721,6 +1721,33 @@ describe('NtfyService backend installation', () => {
     return { router, tap, offers, retry, dismiss };
   }
 
+  it.each([
+    ['设备分享邀请', '你收到一条设备分享邀请，请核对设备和权限。'],
+    ['设备共享已接受', '对方已接受共享邀请，可在共享成员中查看。'],
+    ['设备共享已撤销', '设备所有者已撤销共享，你无法再访问这台设备。'],
+    ['设备共享权限已更新', '设备所有者已更新你的共享权限。'],
+    ['成员已退出设备共享', '一名成员已退出你的设备共享。'],
+    ['Blinker', '你有一条新消息，请打开应用查看。'],
+  ])('uses only the verified sequence for Android share alert %s', async (title, body) => {
+    const { router } = attachTapRouter();
+    const incoming = vi.fn();
+    service.messageIds$.subscribe(incoming);
+    await startWithStoredInstallation();
+    const sequence = '22222222-2222-4222-8222-222222222222';
+    const summary = { title, message: body, click: 'diandeng://device/retired' };
+    const event = { ...message('transport', { sequence_id: sequence, ...summary }), ...summary };
+    messageListener?.(event);
+    messageListener?.(event);
+    expect(incoming).toHaveBeenCalledExactlyOnceWith(sequence);
+    expect(router.navigate).not.toHaveBeenCalled();
+    vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: event });
+    actionListener?.();
+    await settle();
+    expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: sequence }, replaceUrl: true,
+    });
+  });
+
   it.each(['cancel', 'reject'])('lets the user retry a consumed Android tap once after navigation %s', async mode => {
     const { router, offers, retry } = attachTapRouter();
     if (mode === 'cancel') router.navigate.mockResolvedValueOnce(false);
