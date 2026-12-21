@@ -126,6 +126,8 @@ export function buildPlan(args = [], parent = process.env) {
         // main.phone-qa.ts, so use the tsconfig that compiles both together.
         args: [cli, 'build', 'app', '--configuration', configuration, ...outputArgs,
           ...(cloudPhone ? ['--ts-config', 'tsconfig.phone-qa.json'] : [])] },
+      ...(cloudPhone ? [{ name: 'phone startup module hints', cwd: projectRoot,
+        args: [resolve(projectRoot, 'tools/preload-phone-startup.mjs'), auditArgs[0]] }] : []),
       { name: 'final syntax audit', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/audit-webview80-syntax.cjs'), ...auditArgs] },
       ...(phone ? [{ name: 'phone QA environment and file digest', cwd: projectRoot,
@@ -135,6 +137,11 @@ export function buildPlan(args = [], parent = process.env) {
 }
 
 export function executePlan(plan, spawn = spawnSync) {
+  const hints = plan.steps.find(s => s.name === 'phone startup module hints');
+  if (hints) {
+    const audit = plan.steps.find(s => s.name === 'final syntax audit');
+    assert.equal(hints.args[1], audit?.args[1], 'Phone startup hints must target the audited assets');
+  }
   const run = () => executeSteps(plan, spawn);
   return plan.honorTimer ? withHonorTimerEnvironment(plan.env, run) : run();
 }

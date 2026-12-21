@@ -7,6 +7,7 @@ import { createRequire } from 'node:module';
 import test from 'node:test';
 import { buildPlan, executePlan, inspectTargets, projectRoot } from './build-webview80.mjs';
 import { originalHashes, patchSource } from './prepare-webview80-dnd.mjs';
+import { hintPhoneStartup } from './preload-phone-startup.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -57,12 +58,16 @@ test('the normal phone sync builds Chrome 80 sub-apps once and audits the flat C
   const candidate = buildPlan(['--configuration', 'production,cloud-phone-qa']);
   assert.deepEqual(plan.steps.map(s => s.name), [
     'pinned dnd compatibility', 'template types', 'template chrome80', 'template runtime APIs',
-    'panel chrome80', 'panel pack chrome80', 'app chrome80', 'final syntax audit',
+    'panel chrome80', 'panel pack chrome80', 'app chrome80', 'phone startup module hints', 'final syntax audit',
   ]);
-  assert.deepEqual(plan.steps.slice(0, -2), candidate.steps.slice(0, -2));
+  assert.deepEqual(plan.steps.slice(0, -3), candidate.steps.slice(0, -3));
   assert.equal(plan.env.BLINKER_WEBVIEW80_BUILD, '1');
   assert.equal(plan.env.BROWSERSLIST_CONFIG, candidate.env.BROWSERSLIST_CONFIG);
-  const app = plan.steps.at(-2);
+  const app = plan.steps.at(-3);
+  for (const target of [plan, candidate]) {
+    assert.equal(target.steps.at(-2).args[1], target.steps.at(-1).args[1]);
+  }
+  assert.ok(!buildPlan([]).steps.some(s => s.name === 'phone startup module hints'));
   assert.deepEqual(app.args.slice(1), ['build', 'app', '--configuration',
     'production,cloud-phone-qa,webview80', '--ts-config', 'tsconfig.phone-qa.json']);
   const angular = require('../angular.json').projects.app.architect.build;
@@ -78,6 +83,30 @@ test('the normal phone sync builds Chrome 80 sub-apps once and audits the flat C
     return { status: args === plan.steps.at(-1).args ? 1 : 0 };
   }), 1, 'a failed final audit must fail the web build before native sync');
   assert.deepEqual(invoked, plan.steps.map(step => step.args));
+  plan.steps.at(-1).args[1] = 'different-directory';
+  assert.throws(() => executePlan(plan, () => assert.fail('unexpected build')), /audited assets/);
+});
+
+test('phone startup hints flatten local static edges and only the first routes once', () => {
+  const html = '<head></head><body><link rel="modulepreload" href="chunk-A.js">' +
+    '<script src="main-M.js" type="module"></script><script defer src="scripts-X.js"></script></body>';
+  const assets = {
+    'main-M.js': 'import "./chunk-A.js"; import("./chunk-B.js").then(m=>m.HomePage);' +
+      'import("./chunk-C.js").then(m=>m.TabDeviceComponent);import("./chunk-D.js").then(m=>m.LoginPage);' +
+      'import("./chunk-E.js").then(m=>m.DevicePage); import("../chunk-X.js");' +
+      'import("https://example.invalid/chunk-X.js").then(m=>m.HomePage);import("./chunk-X.js").then(m=>x.HomePage);',
+    'chunk-A.js': 'export * from "./chunk-F.js";',
+    'chunk-F.js': 'import "./chunk-A.js";',
+    'chunk-B.js': 'import "./chunk-F.js";',
+    'chunk-C.js': 'import("./chunk-G.js");',
+    'chunk-D.js': 'import "./chunk-H.js";',
+    'chunk-H.js': '',
+  };
+  const read = name => { assert.ok(Object.hasOwn(assets, name)); return assets[name]; };
+  const output = hintPhoneStartup(html, read);
+  assert.deepEqual([...output.matchAll(/rel="modulepreload" href="(.*?)"/g)].map(m => m[1]).sort(), Object.keys(assets).sort());
+  assert.equal(hintPhoneStartup(output, read), output);
+  assert.throws(() => hintPhoneStartup('<head></head>', read), /hashed Angular/);
 });
 
 test('only the explicit company phone profile can opt into writing the native webDir', () => {
