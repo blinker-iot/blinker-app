@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "스마트 기기를 연결하고 설정합니다",
     "ADD_ROOM": "공간 추가",
     "ADD_ROOM_DESCRIPTION": "기기가 있는 공간을 추가합니다",
+    "RECEIVE_SHARE": "공유 받기",
+    "RECEIVE_SHARE_DESCRIPTION": "공유 링크나 초대 코드 붙여넣기",
+    "ADD_MENU": "기기 또는 방 추가, 공유 받기",
     "ADD_COMPONENT": "구성 요소 추가",
     "ADD_COMPONENT_DESCRIPTION": "기기 제어판을 맞춤 설정합니다",
     "FEATURE_PENDING": "이 기능은 곧 제공될 예정입니다"

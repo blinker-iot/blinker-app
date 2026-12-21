@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "توصيل جهاز ذكي وإعداده",
     "ADD_ROOM": "إضافة غرفة",
     "ADD_ROOM_DESCRIPTION": "إضافة الغرفة التي يوجد فيها الجهاز",
+    "RECEIVE_SHARE": "استلام مشاركة",
+    "RECEIVE_SHARE_DESCRIPTION": "الصق رابط المشاركة أو رمز الدعوة",
+    "ADD_MENU": "إضافة جهاز أو غرفة أو استلام مشاركة",
     "ADD_COMPONENT": "إضافة مكوّن",
     "ADD_COMPONENT_DESCRIPTION": "تخصيص لوحة التحكم في الجهاز",
     "FEATURE_PENDING": "ستتوفر هذه الميزة قريبًا"

@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "Connecter et configurer un appareil intelligent",
     "ADD_ROOM": "Ajouter une pièce",
     "ADD_ROOM_DESCRIPTION": "Ajouter la pièce où se trouve l’appareil",
+    "RECEIVE_SHARE": "Recevoir un partage",
+    "RECEIVE_SHARE_DESCRIPTION": "Collez un lien ou un code d’invitation",
+    "ADD_MENU": "Ajouter un appareil ou une pièce, ou recevoir un partage",
     "ADD_COMPONENT": "Ajouter un composant",
     "ADD_COMPONENT_DESCRIPTION": "Personnaliser le panneau de commande de l’appareil",
     "FEATURE_PENDING": "Cette fonctionnalité sera bientôt disponible"

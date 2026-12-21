@@ -36,16 +36,40 @@ describe('home BLE presence lifetime', () => {
       callback: (processNext: () => void) => void) => {
         expect(priority).toBe(10000); backHandler = callback; return backSubscription;
       }) } };
+    const navigateForward = vi.fn(async () => true);
     const component = new TabDeviceComponent(data as any, { url: '/home/device', events } as any,
-      {} as any, { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter } as any,
+      { navigateForward } as any, { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter } as any,
       { markForCheck: vi.fn() } as any,
       { onDestroy: (cb: () => void) => { callbacks.add(cb); return () => callbacks.delete(cb); } } as any,
       { active } as any, editor as any, alerts as any, platform as any);
     component.ngOnInit();
-    return { data, events, active, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
+    return { data, events, active, navigateForward, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
       setDismissRole: (role: string) => { dismissRole = role; }, back: (next: () => void) => backHandler(next),
       destroy: () => { for (const cb of [...callbacks]) cb(); } };
   };
+
+  it('opens the same paste prompt once from the home add menu, preserving the other two destinations', async () => {
+    const h = harness();
+    await Promise.all([h.component.openAddPage('/share-manager'), h.component.openAddPage('/share-manager')]);
+    expect(h.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-manager',
+      { state: { backHref: '/home/device', receiveShare: true } });
+    await h.component.openAddPage('/room-manager');
+    expect(h.navigateForward).toHaveBeenLastCalledWith('/room-manager', { state: { backHref: '/home/device' } });
+    await h.component.openAddPage('/guide');
+    expect(h.navigateForward).toHaveBeenLastCalledWith('/guide', { state: undefined });
+    h.destroy();
+  });
+
+  it('does not navigate from a dismissed menu on a new account or while editing', async () => {
+    const h = harness();
+    const leaving = h.component.openAddPage('/share-manager');
+    h.data.sessionEpoch++;
+    await leaving;
+    h.editor.editing.set(true);
+    await h.component.openAddPage('/share-manager');
+    expect(h.navigateForward).not.toHaveBeenCalled();
+    h.destroy();
+  });
 
   it('background, route leave and logout cancel demand; foreground re-evaluates the actual route', async () => {
     const h = harness(); await turn(); expect(h.refresh).toHaveBeenCalledOnce();

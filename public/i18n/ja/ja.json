@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "スマートデバイスを接続して設定します",
     "ADD_ROOM": "部屋を追加",
     "ADD_ROOM_DESCRIPTION": "デバイスを設置する部屋を追加します",
+    "RECEIVE_SHARE": "共有を受け取る",
+    "RECEIVE_SHARE_DESCRIPTION": "共有リンクまたは招待コードを貼り付け",
+    "ADD_MENU": "デバイスや部屋を追加、または共有を受け取る",
     "ADD_COMPONENT": "コンポーネントを追加",
     "ADD_COMPONENT_DESCRIPTION": "デバイスの操作パネルをカスタマイズします",
     "FEATURE_PENDING": "この機能は近日公開予定です"

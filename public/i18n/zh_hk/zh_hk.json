@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "連接並設定智能設備",
     "ADD_ROOM": "新增區域",
     "ADD_ROOM_DESCRIPTION": "新增設備所在區域",
+    "RECEIVE_SHARE": "接收分享",
+    "RECEIVE_SHARE_DESCRIPTION": "貼上分享連結或邀請碼",
+    "ADD_MENU": "新增設備、區域或接收分享",
     "ADD_COMPONENT": "新增元件",
     "ADD_COMPONENT_DESCRIPTION": "自訂設備控制面板",
     "FEATURE_PENDING": "功能尚未推出"

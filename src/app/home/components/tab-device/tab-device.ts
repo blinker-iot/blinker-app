@@ -313,12 +313,22 @@ export class TabDeviceComponent implements OnInit {
     }
   }
 
-  async openAddPage(url: '/guide' | '/room-manager'): Promise<void> {
-    await this.dismissAddMenu();
+  private openingAddPage = false;
 
-    await this.navController.navigateForward(url, {
-      state: url === '/room-manager' ? { backHref: '/home/device' } : undefined,
-    });
+  async openAddPage(url: '/guide' | '/room-manager' | '/share-manager'): Promise<void> {
+    if (this.openingAddPage || this.cardEditor.editing()) return;
+    this.openingAddPage = true;
+    const epoch = this.dataService.sessionEpoch;
+    try {
+      await this.dismissAddMenu();
+      if (!this.homeVisible.value || this.dataService.sessionEpoch !== epoch) return;
+      const state = url === '/share-manager'
+        ? { backHref: '/home/device', receiveShare: true }
+        : url === '/room-manager' ? { backHref: '/home/device' } : undefined;
+      await this.navController.navigateForward(url, { state });
+    } finally {
+      this.openingAddPage = false;
+    }
   }
 
   private async dismissAddMenu(): Promise<void> {

@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "Connect and configure a smart device",
     "ADD_ROOM": "Add room",
     "ADD_ROOM_DESCRIPTION": "Add the room where the device is located",
+    "RECEIVE_SHARE": "Receive a share",
+    "RECEIVE_SHARE_DESCRIPTION": "Paste a share link or invitation code",
+    "ADD_MENU": "Add a device, add a room or receive a share",
     "ADD_COMPONENT": "Add component",
     "ADD_COMPONENT_DESCRIPTION": "Customize the device control panel",
     "FEATURE_PENDING": "This feature is coming soon"

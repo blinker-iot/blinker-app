@@ -33,7 +33,7 @@
         #deviceAddMenuTrigger
         id="device-add-menu-trigger"
         class="header-action add-button"
-        [attr.aria-label]="'HOME.ADD_DEVICE' | translate"
+        [attr.aria-label]="'TAB_DEVICE.ADD_MENU' | translate"
         aria-haspopup="menu"
       >
         <i class="fa-light fa-plus" aria-hidden="true"></i>
@@ -135,6 +135,14 @@
         <span class="menu-copy">
           <strong>{{ 'TAB_DEVICE.ADD_ROOM' | translate }}</strong>
           <small>{{ 'TAB_DEVICE.ADD_ROOM_DESCRIPTION' | translate }}</small>
+        </span>
+      </button>
+
+      <button type="button" role="menuitem" (click)="openAddPage('/share-manager')">
+        <span class="menu-icon" aria-hidden="true"><i class="fa-light fa-link"></i></span>
+        <span class="menu-copy">
+          <strong>{{ 'TAB_DEVICE.RECEIVE_SHARE' | translate }}</strong>
+          <small>{{ 'TAB_DEVICE.RECEIVE_SHARE_DESCRIPTION' | translate }}</small>
         </span>
       </button>
 

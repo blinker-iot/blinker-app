@@ -164,6 +164,9 @@
     "ADD_DEVICE_DESCRIPTION": "Smartgerät verbinden und konfigurieren",
     "ADD_ROOM": "Raum hinzufügen",
     "ADD_ROOM_DESCRIPTION": "Raum des Geräts hinzufügen",
+    "RECEIVE_SHARE": "Freigabe annehmen",
+    "RECEIVE_SHARE_DESCRIPTION": "Link oder Einladungscode einfügen",
+    "ADD_MENU": "Gerät oder Raum hinzufügen oder Freigabe annehmen",
     "ADD_COMPONENT": "Komponente hinzufügen",
     "ADD_COMPONENT_DESCRIPTION": "Gerätesteuerung anpassen",
     "FEATURE_PENDING": "Diese Funktion ist bald verfügbar"
