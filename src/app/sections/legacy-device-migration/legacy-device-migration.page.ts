@@ -11,7 +11,7 @@ import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy
 import { MenuListComponent, type MenuListItem } from '../../core/components/menu-list/menu-list';
 import {
   LegacyDeviceTheme, LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource,
-  legacyImportPath, legacySource, canUseLegacySource,
+  legacyImportPath, legacySource, canUseLegacySource, canStartLegacyCanvas,
 } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
@@ -89,6 +89,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   openingAuthorizationCode = false;
   readonly path = legacyImportPath;
   readonly canUse = canUseLegacySource;
+  readonly canStartCanvas = canStartLegacyCanvas;
   // The receipt determines membership and order, not current registration or
   // access. Returning from a device can change its association in the directory.
   readonly pickerCards = defer(() => this.imports.records.pipe(map(records => {

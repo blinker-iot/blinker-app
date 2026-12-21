@@ -4,7 +4,7 @@ import { OriginalWidgetEditorComponent } from './original-widget-editor.componen
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
-import { hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
+import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
@@ -157,15 +157,20 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.epoch = this.data.sessionEpoch;
       this.storageKey = this.draftKey();
       this.original = readOriginalDocument(this.record.snapshot.layout);
-      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId
-        && ('kind' in this.record || !hasLegacyLayout(this.record as LegacyImportRecord))) {
+      if (this.allowBlank && this.devicePage && (this.record.logicalDeviceId
+        ? 'kind' in this.record || !hasLegacyLayout(this.record as LegacyImportRecord)
+        : !('kind' in this.record) && canStartLegacyCanvas(this.record))) {
         this.original = { dashboard: [], config: {} };
       }
       this.savedSkin = originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
         try {
-          const raw = localStorage.getItem(this.storageKey);
+          let raw = localStorage.getItem(this.storageKey);
+          if (raw === null && this.allowBlank && this.devicePage && this.editable && this.record.logicalDeviceId
+            && !('kind' in this.record) && canStartLegacyCanvas(this.record) && this.sameOwner()) {
+            raw = this.adoptPendingDraft(this.storageKey);
+          }
           if (raw) {
             const local = restoreOriginalDraft(raw, this.original);
             if (local) {
@@ -254,8 +259,24 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if ('kind' in this.record && this.record.kind === 'native-device') return key;
     // A missing original has no dashboard identity. Keep this board separate
     // from a previous import and from future associations of the source.
-    return key && this.allowBlank && this.record.logicalDeviceId
-      ? key + ':blank:' + this.record.logicalDeviceId : key;
+    if (!key || !this.allowBlank) return key;
+    return this.record.logicalDeviceId ? key + ':blank:' + this.record.logicalDeviceId : key + ':pending-blank';
+  }
+
+  /** Carry an owner's saved local canvas through the first confirmed link only. */
+  private adoptPendingDraft(target: string): string | null {
+    const source = originalDraftKey(this.record, this.data.auth);
+    if (!source || !this.original) return null;
+    const pending = source + ':pending-blank';
+    const raw = localStorage.getItem(pending);
+    if (!raw) return null;
+    const entries = restoreOriginalDraft(raw, this.original);
+    if (!entries) return null;
+    const skin = restoreOriginalSkin(raw, this.original);
+    storeOriginalDraft(target, this.original, entries, skin);
+    const saved = localStorage.getItem(target);
+    if (saved && localStorage.getItem(pending) === raw) localStorage.removeItem(pending);
+    return saved;
   }
 
   private sameOwner(): boolean {

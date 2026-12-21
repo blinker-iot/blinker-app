@@ -519,6 +519,73 @@ describe('MessagePage', () => {
     expect(page.markingAllRead).toBe(false);
   });
 
+  it('explains a notification with no invitation action through read confirmation without changing the list', async () => {
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', action: null,
+      body: '你收到一条设备分享邀请。请核对设备和权限后选择接受或拒绝。' });
+    service.items = [item];
+    queryParamMap.next(convertToParamMap({ messageId: item.id }));
+    service.getMessage.mockResolvedValue(item);
+    let finish!: () => void;
+    service.markRead.mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ id: item.id, readAt: 123 });
+    }));
+    createFixture();
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(item.id));
+    const root = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent)
+      .toBe('此邀请当前无法操作。可在“分享给我”查看共享状态。');
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-status')?.textContent?.trim()).toBe('已读');
+    expect(root.querySelector('.message-detail-card p')?.textContent).toContain('当前无法操作');
+    expect(root.textContent).not.toContain('接受或拒绝');
+    expect(page.detailItem?.body).toBe(item.body);
+    expect(service.items[0].body).toContain('接受或拒绝');
+    await page.openInvitation();
+    expect(service.getMessage).toHaveBeenCalledOnce();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+  });
+
+  it('does not infer a closed invitation from a list or a failed detail GET', async () => {
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', body: '小明邀请你查看温室。', action: null });
+    service.items = [item];
+    service.getMessage.mockRejectedValueOnce(new Error('offline'));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('.message-preview')?.textContent).toBe(item.body);
+    await page.openMessage(item);
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(item.body);
+    expect(root.textContent).not.toContain('当前无法操作');
+    expect(root.textContent).toContain('加载失败');
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('keeps inviter and device names when the invitation disappears during revalidation', async () => {
+    const context = '「小明」邀请你查看「温室」。';
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', unread: false, readAt: 123,
+      body: context + '请核对设备和权限后选择接受或拒绝。',
+      action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    service.items = [item];
+    service.getMessage.mockResolvedValueOnce(item).mockResolvedValueOnce({ ...item, action: null });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await page.openMessage(item);
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(item.body);
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).not.toBeNull();
+    await page.openInvitation();
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toContain(context);
+    expect(root.textContent).toContain('当前无法操作');
+    expect(root.textContent).not.toContain('接受或拒绝');
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+  });
+
   it('revalidates the authenticated message action and enters the sole confirmation flow without accepting', async () => {
     const invitationId = 'A'.repeat(22);
     const item = message({ type: 'share.invitation', unread: false, readAt: 100,

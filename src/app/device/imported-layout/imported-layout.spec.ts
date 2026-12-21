@@ -11,6 +11,7 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
 import { originalDraftKey } from './original-draft';
+import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -314,6 +315,67 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     }
     expect(send).not.toHaveBeenCalled();
     view.destroy();
+  });
+
+  it('keeps a pasted pending canvas local and carries it once to the matching owner and linked device', () => {
+    const { page, data, record } = fixture();
+    const pending = { sourceCollection: record.sourceCollection, sourceId: 'c'.repeat(24), logicalDeviceId: null,
+      snapshot: { displayName: '测试花园', layout: { format: 'none' } } };
+    const open = (logicalDeviceId: string | null, editable = true) => {
+      Object.assign(page, { record: { ...pending, logicalDeviceId }, editable, devicePage: true, allowBlank: true });
+      page.ngOnChanges({ record: {} as any });
+      page.infoOpen = true;
+    };
+    const base = originalDraftKey(pending, data.auth)!;
+    const paste = parseOriginalLayoutPaste('{"dashboard":[{"type":"tex","key":"temp","t0":"当前温度","cols":4,"rows":1,"x":0,"y":0}]}');
+    open(null);
+    expect(page.canPasteFromInfo).toBe(true);
+    page.pasteFromInfo(paste);
+    page.cancel();
+    expect(page.cells).toEqual([]);
+    expect(localStorage.getItem(base + ':pending-blank')).toBeNull();
+    page.infoOpen = true;
+    page.pasteFromInfo(paste);
+    page.save();
+    open(null);
+    expect(page.cells[0]?.widget.key).toBe('temp');
+    expect(localStorage.getItem(base)).toBeNull();
+    data.auth.uuid = 'different-owner';
+    open('lamp');
+    expect(page.cells).toEqual([]);
+    data.auth.uuid = 'layout-owner';
+    open('lamp', false);
+    expect(page.cells).toEqual([]);
+    expect(localStorage.getItem(base + ':pending-blank')).toBeTruthy();
+    open('lamp');
+    expect(page.cells[0]?.widget.key).toBe('temp');
+    expect(localStorage.getItem(base + ':pending-blank')).toBeNull();
+    expect(localStorage.getItem(base + ':blank:lamp')).toBeTruthy();
+    open('replacement');
+    expect(page.cells).toEqual([]);
+    open('lamp');
+    expect(page.cells[0]?.widget.key).toBe('temp');
+    expect(pending.snapshot.layout).toEqual({ format: 'none' });
+  });
+
+  it('does not offer a new canvas on preview, disabled, damaged or incomplete pending imports', () => {
+    const { page, record } = fixture();
+    const source = { sourceCollection: record.sourceCollection, sourceId: record.sourceId };
+    for (const snapshot of [
+      { disabled: true }, { issues: [{ code: 'missing', path: 'config.dashboard' }] },
+      { issues: [{ code: 'source_unavailable' }] }, { layout: { format: 'none', data: 'invalid' } },
+      { layout: { format: 'layouter', data: 'invalid' } },
+    ]) {
+      Object.assign(page, { record: { ...source, snapshot: { displayName: '温室', ...snapshot } },
+        devicePage: true, allowBlank: true });
+      page.ngOnChanges({ record: {} as any });
+      page.infoOpen = true;
+      expect(page.canPasteFromInfo).toBe(false);
+    }
+    page.record = { ...source, previewOnly: true, snapshot: { displayName: '温室' } };
+    page.ngOnChanges({ record: {} as any });
+    page.infoOpen = true;
+    expect(page.canPasteFromInfo).toBe(false);
   });
 
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {

@@ -56,6 +56,7 @@ interface FailedNotification {
 })
 export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly currentDetail = signal<MessageItem | null>(null);
+  private readonly detailFetched = signal(false);
   private detailEpoch = -1;
   private foreground = true;
   private visibilitySubscription?: Subscription;
@@ -74,6 +75,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   get detailItem(): MessageItem | null {
     return this.detailEpoch === this.messageService.sessionEpoch ? this.currentDetail() : null;
+  }
+  get detailBody(): string {
+    const item = this.detailItem;
+    // A list row has no action. Only the authenticated detail can tell us
+    // there is no usable invitation, and it doesn't say why.
+    if (!this.detailFetched() || item?.type !== 'share.invitation' ||
+        item.category !== 'device_sharing' || item.action !== null) return item?.body ?? '';
+    const body = typeof item.body === 'string' ? item.body.trim() : '';
+    const context = body.replace(/(?:你收到一条设备分享邀请。)?请核对设备和权限后选择接受或拒绝。$/, '').trim();
+    return [context, '此邀请当前无法操作。可在“分享给我”查看共享状态。'].filter(Boolean).join('\n');
   }
   set detailItem(item: MessageItem | null) {
     this.cancelExpiry();
@@ -410,6 +421,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (owner !== epoch) this.readAttempts.delete(id);
     }
     this.detailPhase.set('fetching');
+    this.detailFetched.set(false);
     this.detailItem = initialItem;
     this.detailError = '';
     this.actionError = '';
@@ -423,6 +435,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         return;
       }
 
+      this.detailFetched.set(true);
       this.detailItem = detail;
       if (!detail.unread) {
         this.readAttempts.delete(detail.id);
@@ -506,9 +519,15 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         this.detailError = '核对期间已到邀请有效期，请重试以确认最新状态';
         return;
       }
+      if (current?.id === item.id && current.type === 'share.invitation' &&
+          current.category === 'device_sharing' && current.action === null) {
+        this.detailFetched.set(true);
+        this.detailItem = current;
+        return;
+      }
       if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
           !this.invitationFlow.stageDirected(item.action.invitationId)) {
-        this.detailError = '该邀请已不可操作，请到“分享给我的”查看当前状态';
+        this.detailError = '该邀请已不可操作，请到“分享给我”查看当前状态';
         return;
       }
       const opened = await this.router.navigateByUrl('/share-invitation');
@@ -547,6 +566,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.failedLink.set(undefined);
     this.deferredRead = undefined;
     this.detailRequestId += 1;
+    this.detailFetched.set(false);
     this.detailItem = null;
     this.detailPhase.set('idle');
     this.detailError = '';

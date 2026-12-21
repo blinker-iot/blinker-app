@@ -15,6 +15,13 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     return { promise, resolve };
   }
 
+  function ownedDirectory() {
+    const id = createResponse().data.device.logicalDeviceId;
+    const card = { id, deviceName: id, deviceType: 'diy',
+      config: { mode: 'bbp2', isShared: false, disabled: false, isPreview: false } };
+    return { list: [id], dict: { [id]: card } };
+  }
+
   function createHarness(source?: { sourceCollection: string; sourceId: string }) {
     const imports = { enrollmentSource: vi.fn(), confirmEnrollment: vi.fn() };
     const router = { currentNavigation: vi.fn(), lastSuccessfulNavigation: vi.fn() };
@@ -27,6 +34,9 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       },
       sessionEpoch: 1,
       authDataChanged,
+      device: { list: [], dict: {} } as ReturnType<typeof ownedDirectory>,
+      getDevice(id: string) { return this.device.dict[id]; },
+      deviceLoadError: { value: null as unknown },
     };
     const deviceService = {
       createDevice: vi.fn(),
@@ -34,7 +44,10 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       revealDeviceKeyV2: vi.fn(),
     };
     const userService = {
-      getAllInfo: vi.fn().mockResolvedValue(true),
+      getAllInfo: vi.fn().mockImplementation(async () => {
+        dataService.device = ownedDirectory();
+        return true;
+      }),
     };
     const navController = {
       navigateRoot: vi.fn().mockResolvedValue(true),
@@ -251,6 +264,96 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     await finishing;
     expect(page.secretKey).toBe('');
     expect(navController.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
+  });
+
+  it.each(['offline', 'profile-only', 'unchanged', 'missing', 'not-listed', 'mismatched', 'shared', 'preview', 'disabled'] as const)(
+    'keeps the registered source and retries only the list when the directory is %s', async scenario => {
+      const f = createHarness(pending);
+      const id = createResponse().data.device.logicalDeviceId;
+      f.imports.enrollmentSource.mockResolvedValue(pending);
+      f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+      f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+      await f.page.ionViewWillEnter();
+      await f.page.createKeyDevice();
+      f.userService.getAllInfo.mockImplementationOnce(async () => {
+        if (scenario === 'offline') throw Error('offline');
+        if (scenario === 'unchanged') return true;
+        const directory = ownedDirectory();
+        const card = directory.dict[id];
+        if (scenario === 'profile-only') f.dataService.deviceLoadError.value = Error('no inventory');
+        if (scenario === 'missing') directory.dict = {};
+        if (scenario === 'not-listed') directory.list = [];
+        if (scenario === 'mismatched') card.deviceName = 'different';
+        if (scenario === 'shared') card.config.isShared = true;
+        if (scenario === 'preview') card.config.isPreview = true;
+        if (scenario === 'disabled') card.config.disabled = true;
+        f.dataService.device = directory;
+        return true;
+      });
+
+      await f.page.finishKeySetup();
+      expect(f.navController.navigateRoot).not.toHaveBeenCalled();
+      expect(f.page.phase).toBe('revealed');
+      expect(f.page.secretKey).toBe(deviceKey);
+      expect(f.page.keyVisible).toBe(false);
+      expect(f.page.finishError).toBe('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+      expect(f.page.finishing).toBe(false);
+      await f.page.createKeyDevice();
+      await f.page.retryReveal();
+      f.dataService.deviceLoadError.value = null;
+      await f.page.finishKeySetup();
+      expect(f.navController.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/' + encodeURIComponent(id));
+      expect(f.page.secretKey).toBe('');
+      expect(f.page.finishError).toBe('');
+      expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+      expect(f.imports.confirmEnrollment).toHaveBeenCalledOnce();
+      expect(f.deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
+    },
+  );
+
+  it('keeps completion single-flight and ignores the old directory after leaving or changing account', async () => {
+    for (const scenario of ['leave', 'account']) {
+      const f = createHarness();
+      f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+      f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+      await f.page.createKeyDevice();
+      const refresh = deferred<boolean>();
+      f.userService.getAllInfo.mockReturnValueOnce(refresh.promise);
+      const completing = f.page.finishKeySetup();
+      await f.page.finishKeySetup();
+      expect(f.page.finishing).toBe(true);
+      expect(f.userService.getAllInfo).toHaveBeenCalledTimes(2);
+      if (scenario === 'leave') f.page.ionViewWillLeave();
+      else f.dataService.auth.uuid = 'account-b';
+      f.dataService.device = ownedDirectory();
+      refresh.resolve(true);
+      await completing;
+      expect(f.page.secretKey).toBe('');
+      expect(f.page.finishing).toBe(false);
+      expect(f.navController.navigateRoot).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([false, true])('does not repeat registration when navigation is cancelled or rejects (blocked=%s)', async blocked => {
+    const f = createHarness();
+    f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+    if (blocked) f.deviceService.revealDeviceKeyV2.mockRejectedValue(
+      new GatewayHttpError({ httpStatus: 403, code: 'DEVICE_KEY_FORBIDDEN', message: 'denied' }),
+    );
+    else f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    await f.page.createKeyDevice();
+    f.navController.navigateRoot.mockResolvedValueOnce(false).mockRejectedValueOnce(Error('cancelled'));
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await f.page.finishKeySetup();
+      expect(f.page.phase).toBe(blocked ? 'reveal-blocked' : 'revealed');
+      expect(f.page.finishError).toBe('DEVICE_GUIDE.BLE_REGISTRATION_OPEN_FAILED');
+      expect(f.page.finishing).toBe(false);
+    }
+    await f.page.finishKeySetup();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.secretKey).toBe('');
+    expect(f.deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();
+    expect(f.deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
   });
 
   it('creates once and reveals with the locked non-secret context', async () => {

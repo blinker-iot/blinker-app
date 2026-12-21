@@ -82,6 +82,8 @@ void loop() {
   secretKey = '';
   keyVisible = false;
   keyError = '';
+  finishing = false;
+  finishError = '';
   createBlockedTitleKey = 'DEVICE_GUIDE.KEY_CREATE_BLOCKED_TITLE';
   phase: KeyDevicePhase = 'idle';
 
@@ -266,15 +268,48 @@ void loop() {
   }
 
   async finishKeySetup(): Promise<void> {
+    const logicalDeviceId = this.revealContext?.logicalDeviceId;
+    if (!logicalDeviceId || this.finishing || (this.phase !== 'revealed' && this.phase !== 'reveal-blocked')) return;
     const generation = this.operationGeneration;
     const epoch = this.dataService.sessionEpoch;
-    const logicalDeviceId = this.revealContext?.logicalDeviceId;
-    if (logicalDeviceId) await this.userService.getAllInfo().catch(() => false);
-    if (!this.isOperationActive(generation, epoch)) return;
-    this.resetProvisioningState();
-    await this.navController.navigateRoot(
-      logicalDeviceId ? `/device/${encodeURIComponent(logicalDeviceId)}` : '/home/device'
-    );
+    const account = this.dataService.auth?.uuid;
+    const current = () => this.isOperationActive(generation, epoch)
+      && (!account || this.dataService.auth?.uuid === account);
+    if (!current()) return;
+    this.finishing = true;
+    this.finishError = '';
+    this.keyVisible = false;
+    this.cd.markForCheck();
+    try {
+      // A profile refresh can succeed even when the device request failed.
+      // Open only a new, owned directory entry for the confirmed creation.
+      const previous = this.dataService.device;
+      const loaded = await this.userService.getAllInfo().catch(() => false);
+      if (!current()) return;
+      const directory = this.dataService.device;
+      const card = this.dataService.getDevice(logicalDeviceId);
+      if (!loaded || directory === previous || this.dataService.deviceLoadError.value !== null
+        || !directory.list.includes(logicalDeviceId) || card?.id !== logicalDeviceId
+        || card.deviceName !== logicalDeviceId || card.deviceType !== 'diy'
+        || card.config?.mode !== 'bbp2' || card.config.isShared !== false
+        || card.config.disabled !== false || card.config.isPreview) {
+        this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+        return;
+      }
+      let opened = false;
+      try {
+        opened = await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
+      } catch { /* Keep the confirmed registration available for a navigation retry. */ }
+      if (!current()) return;
+      if (opened) this.resetProvisioningState();
+      else this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_OPEN_FAILED');
+    } finally {
+      if (this.operationGeneration === generation) {
+        if (!current()) this.resetProvisioningState();
+        else this.finishing = false;
+      }
+      this.cd.markForCheck();
+    }
   }
 
   ionViewWillLeave(): void {
@@ -330,6 +365,8 @@ void loop() {
 
   private resetProvisioningState(): void {
     this.operationGeneration += 1;
+    this.finishing = false;
+    this.finishError = '';
     if (this.source) this.deviceName = '';
     this.source = undefined;
     this.sourceLoading = false;

@@ -45,7 +45,8 @@
             (itemSelected)="selectDetailItem($event)"></app-menu-list>
           <ng-container [ngTemplateOutlet]="deviceDetails"></ng-container>
         } @else {
-        <app-imported-layout #layout [record]="record" [devicePage]="true" [editable]="!record.previewOnly && !record.snapshot.disabled"
+        <app-imported-layout #layout [record]="record" [devicePage]="true" [allowBlank]="canStartCanvas(record)"
+          [editable]="!record.previewOnly && !record.snapshot.disabled"
           (editingChange)="error = ''">
           <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
           <div originalState class="original-state">
