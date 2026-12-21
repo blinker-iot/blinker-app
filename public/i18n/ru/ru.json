@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "Подтвердите почту, чтобы связать её с WeChat.",
     "BIND_WECHAT_AND_LOGIN": "Привязать WeChat и войти",
     "GITHUB_NATIVE_ONLY": "Войдите через GitHub в приложении для Android или iOS либо используйте код из письма.",
+    "GITHUB_RETURN_APP": "Если после входа через GitHub Android предложит выбрать приложение, выберите «{{app}}».",
     "CHANGE_EMAIL": "Сменить адрес почты",
     "VIRTUAL_EMAIL": "Виртуальная почта",
     "NEW_EMAIL": "Новая почта",

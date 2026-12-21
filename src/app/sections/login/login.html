@@ -199,6 +199,7 @@
         <button
           type="button"
           class="social-btn github-btn"
+          [attr.aria-describedby]="githubReturnName ? 'github-return-app' : null"
           aria-label="GitHub登录"
           [disabled]="socialPending"
           (click)="loginWithGithub()"
@@ -215,6 +216,11 @@
           <i class="fa-brands fa-weixin"></i>
         </button>
       </div>
+      @if (githubReturnName) {
+        <p class="github-return-app" id="github-return-app">
+          {{ 'ACCOUNT.GITHUB_RETURN_APP' | translate: { app: githubReturnName } }}
+        </p>
+      }
     </div>
     <button type="button" class="console-link-entry" (click)="openSharedDevices()">
       <i class="fa-light fa-link" aria-hidden="true"></i>

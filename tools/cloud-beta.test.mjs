@@ -129,7 +129,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
   assert.throws(() => verifyNativeInputs(sealed, plugins));
   assert.throws(() => config({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1' }));
   assert.throws(() => cloudBetaEnvironment({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1', BLINKER_BC5_CANDIDATE: '1' }));
-  assert.equal(selected.appName, 'Blinker 内测');
+  assert.equal(selected.appName, 'Blinker 3.0 内测');
   assert.throws(() => config({ BLINKER_APP_PROFILE: 'cloud-beta', BLINKER_LOCAL_CLEARTEXT: '1' }));
   assert.throws(() => config({ BLINKER_APP_PROFILE: 'unknown' }));
 });
@@ -212,4 +212,24 @@ test('system one-shot uses the existing owner without Google acquisition or anot
   const adapter = read('android/geolocation/src/main/kotlin/com/capacitorjs/plugins/geolocation/SystemLocationProvider.kt');
   assert.doesNotMatch(adapter, /FusedLocationProviderClient|LocationServices|postDelayed/);
   assert.match(adapter, /LocationRequestCompat\.Builder\(1000\)/);
+});
+
+test('Android beta identifies itself in the GitHub chooser shared with older installations', () => {
+  const betaManifest = read('android/app/src/beta/AndroidManifest.xml');
+  const android = read('android/app/src/main/AndroidManifest.xml');
+  const label = (tag) => tag?.match(/android:label="([^"]+)"/)?.[1];
+  const application = betaManifest.match(/<application\b[^>]*>/)?.[0];
+  const activity = betaManifest.match(/<activity\b[^>]*android:name="tech\.diandeng\.iot\.MainActivity"[^>]*>/)?.[0];
+  assert.notEqual(label(activity), 'Blinker 内测', 'The previous package has this exact chooser label');
+  assert.equal(label(activity), 'Blinker 3.0 内测');
+  assert.equal(label(application), label(activity));
+  // Android dispatches a registered public redirect. The client cannot
+  // invent a per-build callback without a corresponding provider change.
+  const github = android.match(/<data\b[^>]*android:path="\/github"[^>]*\/>/)?.[0];
+  const scheme = github?.match(/android:scheme="([^"]+)"/)?.[1];
+  const host = github?.match(/android:host="([^"]+)"/)?.[1];
+  assert.equal(scheme + '://' + host + '/github', 'tech.diandeng.iot://auth/github');
+  assert.match(read('src/app/core/services/auth.service.ts'),
+    /GITHUB_CALLBACK_URL = 'tech\.diandeng\.iot:\/\/auth\/github'/);
+  assert.doesNotMatch(betaManifest, /android:path="\/github"/);
 });

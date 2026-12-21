@@ -386,6 +386,15 @@ i {
     }
   }
 
+  .github-return-app {
+    margin: 10px 0 0;
+    color: $text-secondary;
+    font-size: 12px;
+    line-height: 1.5;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+
   .social-buttons {
     display: flex;
     justify-content: center;

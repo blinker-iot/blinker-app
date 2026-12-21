@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "输入常用邮箱并完成验证，即可与微信关联。",
     "BIND_WECHAT_AND_LOGIN": "绑定微信并登录",
     "GITHUB_NATIVE_ONLY": "请在 Android 或 iOS App 中使用 GitHub 登录，也可以使用邮箱验证码。",
+    "GITHUB_RETURN_APP": "GitHub 登录返回时，如需选择应用，请选「{{app}}」。",
     "CHANGE_EMAIL": "更换邮箱",
     "VIRTUAL_EMAIL": "虚拟邮箱",
     "NEW_EMAIL": "新邮箱",

@@ -41,7 +41,7 @@ if (cloudBeta && (localCleartext || process.env['BLINKER_DEBUG_NETWORK_CONFIG_DI
 
 const config: CapacitorConfig = {
   appId: cloudBeta ? 'tech.diandeng.iot.beta' : 'tech.diandeng.iot',
-  appName: cloudBeta ? 'Blinker 内测' : '点灯·blinker',
+  appName: cloudBeta ? 'Blinker 3.0 内测' : '点灯·blinker',
   webDir: 'www',
   // Capacitor's debug bridge logs complete plugin arguments and return values.
   // SecureStorage carries DeviceKey/controller credentials, so bridge logging

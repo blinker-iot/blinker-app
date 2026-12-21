@@ -4,6 +4,7 @@ import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { TipService } from '../../core/services/tip.service';
@@ -28,6 +29,7 @@ vi.mock('@aparajita/capacitor-secure-storage', () => ({
     remove: vi.fn().mockResolvedValue(undefined),
   },
 }));
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
 vi.mock('capacitor-wechat', () => ({
   Wechat: {
     isInstalled: async () => ({ value: true }),
@@ -816,6 +818,39 @@ describe('social login page availability', () => {
     await notice.showToast('githubLoginFailed');
     expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.githubLoginFailed');
     expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'Sign-in failed. Try again.' }));
+  });
+
+  it.each([
+    ['android', 'tech.diandeng.iot.beta', 'Blinker 3.0 内测', true],
+    ['android', 'tech.diandeng.iot.beta', 'Blinker 内测', false],
+    ['android', 'iot.diandeng.tech.beta', 'Blinker 内测', false],
+    ['android', 'tech.diandeng.iot', '点灯·blinker', false],
+    ['ios', 'tech.diandeng.iot.beta', 'Blinker 3.0 内测', false],
+  ] as const)('identifies the Android GitHub return app for %s %s', async (platform, id, name, shown) => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
+    vi.mocked(App.getInfo).mockResolvedValue({ id, name, version: '1.0-beta', build: '1' });
+    const f = await render('China');
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', { ACCOUNT: { GITHUB_RETURN_APP: 'Choose {{app}}' } });
+    translate.use('en');
+    await f.settle();
+    const hint = f.element.querySelector('.github-return-app');
+    expect(!!hint).toBe(shown);
+    if (shown) expect(hint!.textContent).toContain(name);
+    expect(f.element.querySelector<HTMLButtonElement>('.github-btn')?.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.GITHUB_START);
+  });
+  it('keeps the login form usable when the native app name is unavailable', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.mocked(App.getInfo).mockRejectedValueOnce(new Error('Unavailable'));
+    const f = await render();
+    await f.settle();
+    expect(f.element.querySelector('.github-return-app')).toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.github-btn')?.disabled).toBe(false);
+    expect(f.page.socialPending).toBe(false);
+    f.http.expectNone(API.AUTH.GITHUB_START);
   });
 
   it('explains GitHub availability on web without sending legacy login HTTP', async () => {

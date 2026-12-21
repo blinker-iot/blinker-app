@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -61,6 +62,7 @@ type LoginRequest = {
 
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
+  githubReturnName = '';
 
   phoneAvailable = getServiceRegion() === 'China';
   private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
@@ -127,10 +129,23 @@ export class LoginPage implements OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
   ) {
+    void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
       this.syncCountdown();
       if (active) this.loginRequest?.resume?.();
     });
+  }
+
+  // Two Android test packages can handle the same registered callback. Use
+  // the actual launcher label without enumerating other apps or delaying login.
+  private async loadGithubReturnName(): Promise<void> {
+    try {
+      if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
+      const info = await App.getInfo();
+      if (this.destroyed || info.id !== 'tech.diandeng.iot.beta' || info.name !== 'Blinker 3.0 内测') return;
+      this.githubReturnName = info.name;
+      this.cd.markForCheck();
+    } catch { /* Optional help. The native browser flow is independent. */ }
   }
 
   ionViewWillEnter(): void {

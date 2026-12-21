@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "メールを認証してWeChatと連携します。",
     "BIND_WECHAT_AND_LOGIN": "WeChat を連携してログイン",
     "GITHUB_NATIVE_ONLY": "GitHub ログインは Android または iOS アプリでご利用ください。メール認証コードでもログインできます。",
+    "GITHUB_RETURN_APP": "GitHub ログイン後にアプリの選択を求められたら「{{app}}」を選んでください。",
     "CHANGE_EMAIL": "メールアドレスを変更",
     "VIRTUAL_EMAIL": "仮のメールアドレス",
     "NEW_EMAIL": "新しいメールアドレス",

@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "Vérifiez votre e-mail pour l’associer à WeChat.",
     "BIND_WECHAT_AND_LOGIN": "Associer WeChat et se connecter",
     "GITHUB_NATIVE_ONLY": "Utilisez GitHub dans l’appli Android ou iOS, ou connectez-vous avec un code reçu par e-mail.",
+    "GITHUB_RETURN_APP": "Si Android vous demande quelle application ouvrir au retour de GitHub, choisissez « {{app}} ».",
     "CHANGE_EMAIL": "Modifier l’adresse e-mail",
     "VIRTUAL_EMAIL": "Adresse virtuelle",
     "NEW_EMAIL": "Nouvelle adresse",

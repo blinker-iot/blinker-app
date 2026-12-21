@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "이메일을 인증하여 WeChat에 연결하세요.",
     "BIND_WECHAT_AND_LOGIN": "WeChat 연결 후 로그인",
     "GITHUB_NATIVE_ONLY": "Android 또는 iOS 앱에서 GitHub로 로그인하거나 이메일 인증 코드를 사용하세요.",
+    "GITHUB_RETURN_APP": "GitHub 로그인 후 앱을 선택하라는 메시지가 나오면 ‘{{app}}’을 선택하세요.",
     "CHANGE_EMAIL": "이메일 변경",
     "VIRTUAL_EMAIL": "가상 이메일",
     "NEW_EMAIL": "새 이메일",

@@ -46,6 +46,7 @@
     "WECHAT_BIND_TIP": "Bestätige deine E-Mail, um sie mit WeChat zu verknüpfen.",
     "BIND_WECHAT_AND_LOGIN": "WeChat verknüpfen und anmelden",
     "GITHUB_NATIVE_ONLY": "Verwende GitHub in der Android- oder iOS-App oder melde dich per E-Mail-Code an.",
+    "GITHUB_RETURN_APP": "Falls Android nach der GitHub-Anmeldung eine App abfragt, wähle „{{app}}“.",
     "CHANGE_EMAIL": "E-Mail ändern",
     "VIRTUAL_EMAIL": "Virtuelle E-Mail-Adresse",
     "NEW_EMAIL": "Neue E-Mail-Adresse",
