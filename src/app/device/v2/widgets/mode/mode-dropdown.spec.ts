@@ -100,6 +100,19 @@ describe('native dropdown mode presentation', () => {
     expect(t.select.options[0].disabled).toBe(true); expect(t.act).not.toHaveBeenCalled();
     t.choose('性能'); expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '性能' });
   });
+  it('does not ask for an unavailable selection while offline and keeps an actual cached report', () => {
+    const model = { ...card(), value: undefined, controlAvailable: false };
+    const t = create(model);
+    expect(t.select.disabled).toBe(true);
+    expect(t.select.selectedOptions[0].textContent).toBe('暂无读数');
+    const select = (): HTMLSelectElement => t.fixture.nativeElement.querySelector('select');
+    t.fixture.componentRef.setInput('card', { ...model, value: '省电' }); t.fixture.detectChanges();
+    expect(select().value).toBe('省电');
+    t.fixture.componentRef.setInput('card', { ...model, controlAvailable: true }); t.fixture.detectChanges();
+    expect(select().selectedOptions[0].textContent).toBe('请选择');
+    expect(select().disabled).toBe(false);
+    expect(t.act).not.toHaveBeenCalled();
+  });
   it.each(['disabled', 'readOnly', 'empty'] as const)('does not open or send for %s previews', kind => {
     const model = card(); if (kind === 'disabled') model.disabled = true; if (kind === 'empty') model.field.choices = [];
     const t = create(model); if (kind === 'readOnly') { t.fixture.componentRef.setInput('readOnly', true); t.fixture.detectChanges(); }

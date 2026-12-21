@@ -4,7 +4,7 @@ import { Component, ElementRef, Input, OnDestroy, ViewChild, signal } from '@ang
 import { UiIconComponent } from '../icon/ui-icon';
 import { RangeWidgetBase } from '../range-base';
 import { ValueTransitionDirective } from '../value-transition.directive';
-import { numericInput, quantize } from '../widget-kit';
+import { numeric, numericInput, quantize } from '../widget-kit';
 
 const SENT_MS = 1200;
 
@@ -37,6 +37,16 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   get showRange(): boolean { return this.options.showRange !== false; }
   get command(): boolean { return this.card.field.role === 'action'; }
 
+  // The range minimum is a starting point for gestures and stateless actions.
+  // It is not a device report, even when it happens to be zero.
+  private get missingReading(): boolean {
+    return !this.command && this.local() === null && numeric(this.card.value) === undefined;
+  }
+  get entryValue(): string { return this.missingReading ? '' : String(this.value); }
+  override get reading(): { text: string; unit: string } {
+    return this.missingReading ? { text: '—', unit: '' } : super.reading;
+  }
+
   get inputBlocked(): boolean {
     const { field } = this.card;
     return this.card.disabled || this.readOnly || this.card.controlAvailable === false
@@ -63,7 +73,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     }
     this.binding = binding;
     super.ngOnChanges();
-    if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = String(this.value);
+    if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = this.entryValue;
   }
 
   private get parsedDraft(): number | undefined {
@@ -100,7 +110,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   beginNumber(input: HTMLInputElement): void {
     if (this.inputBlocked || this.numberEditing) return;
     this.numberEditing = true;
-    this.numberStart = this.numberDraft = String(this.value);
+    this.numberStart = this.numberDraft = this.entryValue;
     this.numberInvalid = false;
     this.numberComposing = false;
     input.setCustomValidity('');
@@ -143,8 +153,8 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     input.setCustomValidity('');
     // Focusing alone must not overwrite a newer device report. Actions keep
     // their existing draft-only behavior until an explicit send or Enter.
-    if (changed && value !== this.value) this.commit(value);
-    input.value = String(this.value);
+    if (changed && (this.missingReading || value !== this.value)) this.commit(value);
+    input.value = this.entryValue;
     if (submit && this.command) this.send();
     return true;
   }
@@ -154,7 +164,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
     this.numberInvalid = false;
     this.numberComposing = false;
     if (input) {
-      input.setCustomValidity(''); input.value = String(this.value);
+      input.setCustomValidity(''); input.value = this.entryValue;
       if (blur || input === input.ownerDocument.activeElement) input.blur();
     }
   }
