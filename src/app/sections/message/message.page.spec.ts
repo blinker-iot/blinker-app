@@ -1,6 +1,4 @@
 import 'zone.js';
-import { Capacitor } from '@capacitor/core';
-import { AndroidSettings, NativeSettings } from 'capacitor-native-settings';
 
 import { provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
@@ -22,26 +20,18 @@ import { MessageItem } from './message.model';
 import { MessagePage } from './message.page';
 import { MessageService } from './message.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { NtfyService } from 'src/app/core/services/ntfy.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { TabProfileComponent } from '../../home/components/tab-profile/tab-profile';
-
-vi.mock('capacitor-native-settings', () => ({
-  AndroidSettings: { AppNotification: 'app_notification' },
-  NativeSettings: { openAndroid: vi.fn() },
-}));
 
 describe('MessagePage', () => {
   let fixture: ComponentFixture<MessagePage>;
   let page: MessagePage;
   let service: ReturnType<typeof createMessageService>;
   let queryParamMap: BehaviorSubject<ParamMap>;
-  let prepareRecovery: ReturnType<typeof vi.fn>;
   let active: BehaviorSubject<boolean>;
 
   beforeEach(async () => {
     service = createMessageService();
-    prepareRecovery = vi.fn();
     active = new BehaviorSubject(true);
     queryParamMap = new BehaviorSubject(convertToParamMap({}));
 
@@ -57,7 +47,6 @@ describe('MessagePage', () => {
         },
         { provide: MessageService, useValue: service },
         { provide: AppVisibilityService, useValue: { active } },
-        { provide: NtfyService, useValue: { prepareNotificationRecovery: prepareRecovery } },
         { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
       ],
     }).compileComponents();
@@ -71,164 +60,11 @@ describe('MessagePage', () => {
     fixture.detectChanges();
   }
 
-  it('keeps list navigation available while native notifications await confirmation', () => {
-    service.notificationPending = true;
+  it('shows the empty inbox without notification setup or permission prompts', () => {
     createFixture();
-    expect(fixture.nativeElement.querySelector('[role="status"]').textContent).toContain('通知订阅状态待确认');
+    expect(fixture.nativeElement.querySelector('[data-testid="message-empty"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('.status-banner')).toBeNull();
     expect(fixture.nativeElement.querySelector('ion-back-button')).not.toBeNull();
-    expect(fixture.nativeElement.querySelector('[data-testid="message-loading"]')).toBeNull();
-    service.notificationPending = false;
-    fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).not.toContain('通知订阅状态待确认');
-  });
-
-  it('explains disabled system alerts without offering to replace a working subscription', () => {
-    service.notificationPermissionRequired = true;
-    service.items = [message()];
-    createFixture();
-    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
-    expect(banner?.textContent).toContain('系统设置');
-    expect(banner?.textContent).toContain('站内消息');
-    expect(banner.querySelector('button')).toBeNull();
-    expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
-    expect(prepareRecovery).not.toHaveBeenCalled();
-    service.notificationPermissionRequired = false;
-    fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).not.toContain('系统设置');
-  });
-
-  it('only opens Android settings on request and keeps the inbox available if settings cannot open', async () => {
-    const platform = vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
-    const open = vi.mocked(NativeSettings.openAndroid).mockRejectedValueOnce(new Error('unavailable'));
-    try {
-      service.notificationPermissionRequired = true;
-      service.items = [message()];
-      createFixture();
-      const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
-      expect(banner.textContent).toContain('消息提醒（默认）');
-      expect(open).not.toHaveBeenCalled();
-      const button = banner.querySelector('button')!;
-      button.click(); button.click();
-      await vi.waitFor(() => expect(page.notificationSettingsFailed).toBe(true));
-      fixture.detectChanges();
-      expect(open).toHaveBeenCalledTimes(1);
-      expect(open).toHaveBeenCalledWith({ option: AndroidSettings.AppNotification });
-      expect(banner.textContent).toContain('应用管理');
-      expect(fixture.nativeElement.textContent).toContain(service.items[0].title);
-      expect(prepareRecovery).not.toHaveBeenCalled();
-      service.notificationPermissionRequired = false;
-      await page.openNotificationSettings();
-      expect(open).toHaveBeenCalledTimes(1);
-    } finally {
-      platform.mockRestore();
-      open.mockReset();
-    }
-  });
-
-  it('offers an account review before a single explicit notification request', async () => {
-    service.notificationPending = true;
-    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
-    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', confirm});
-    createFixture();
-    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
-    expect(prepareRecovery).not.toHaveBeenCalled();
-    banner.querySelector('button')!.click();
-    await Promise.resolve();
-    fixture.detectChanges();
-    expect(banner.textContent).toContain('账号尾号 1234');
-    expect(confirm).not.toHaveBeenCalled();
-    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
-    fixture.detectChanges();
-    expect(banner.textContent).not.toContain('账号尾号');
-    await page.reviewNotifications();
-    fixture.detectChanges();
-    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
-    expect(button.textContent?.trim()).toBe('确认启用');
-    button.click();
-    button.click();
-    expect(confirm).toHaveBeenCalledOnce();
-    await Promise.resolve();
-    fixture.detectChanges();
-    expect(banner.textContent).toContain('正在等待连接');
-  });
-
-  it('explains renewal of the current subscription without offering a replacement or revocation', async () => {
-    service.notificationPending = true;
-    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
-    prepareRecovery.mockResolvedValue({label: '账号尾号 1234 · 中国区', renewOnly: true, confirm});
-    createFixture();
-    await page.reviewNotifications();
-    fixture.detectChanges();
-    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
-    expect(banner.textContent).toContain('当前订阅');
-    expect(banner.textContent).not.toContain('替换');
-    expect(banner.textContent).not.toContain('撤销');
-    const button = banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
-    expect(button.textContent?.trim()).toBe('确认续订');
-    expect(confirm).not.toHaveBeenCalled();
-    button.click(); button.click();
-    expect(confirm).toHaveBeenCalledOnce();
-    await Promise.resolve();
-  });
-
-  it('reviews old subscription removal separately and waits for a fresh enable request', async () => {
-    service.notificationPending = true;
-    const label = '账号尾号 1234 · 中国区';
-    const revoke = vi.fn().mockResolvedValue('已撤销旧通知订阅。');
-    const enable = vi.fn();
-    prepareRecovery.mockResolvedValue({label, cleanupOnly: true, confirm: revoke});
-    createFixture();
-    const banner = fixture.nativeElement.querySelector('.status-banner') as HTMLElement;
-    const confirmButton = () => banner.querySelector<HTMLButtonElement>('.notification-review button:last-child')!;
-    await page.reviewNotifications();
-    fixture.detectChanges();
-    expect(banner.textContent).toContain(label);
-    expect(banner.textContent).toContain('仅撤销此账号的旧通知订阅');
-    expect(banner.textContent).toContain('不会删除站内消息');
-    expect(banner.textContent).toContain('请再点“启用通知”');
-    expect(confirmButton().textContent?.trim()).toBe('确认撤销旧订阅');
-    banner.querySelector<HTMLButtonElement>('.cancel-review')!.click();
-    fixture.detectChanges();
-    expect(banner.querySelector('.notification-review')).toBeNull();
-    expect(revoke).not.toHaveBeenCalled();
-
-    await page.reviewNotifications();
-    fixture.detectChanges();
-    prepareRecovery.mockResolvedValue({label, cleanupOnly: false, confirm: enable});
-    confirmButton().click();
-    await Promise.resolve();
-    fixture.detectChanges();
-    expect(revoke).toHaveBeenCalledOnce();
-    expect(prepareRecovery).toHaveBeenCalledTimes(2);
-    expect(banner.textContent).toContain('已撤销旧通知订阅');
-    const retry = banner.querySelector('button')!;
-    expect(retry.textContent?.trim()).toBe('启用通知');
-    retry.click();
-    await Promise.resolve();
-    fixture.detectChanges();
-    expect(confirmButton().textContent?.trim()).toBe('确认启用');
-    expect(banner.textContent).toContain('不会导入历史通知');
-    expect(banner.textContent).not.toContain('撤销');
-    expect(enable).not.toHaveBeenCalled();
-  });
-
-  it('retires confirmation on session change and cancels in-flight work when leaving', async () => {
-    service.notificationPending = true;
-    const confirm = vi.fn().mockResolvedValue('正在等待连接。');
-    const review = {label: '账号尾号 1234', confirm};
-    prepareRecovery.mockResolvedValue(review);
-    createFixture();
-    await page.reviewNotifications();
-    service.sessionEpoch++;
-    await page.reviewNotifications(review);
-    expect(confirm).not.toHaveBeenCalled();
-    expect(page.notificationRecovery).toBeUndefined();
-    await page.reviewNotifications();
-    const action = page.reviewNotifications(review);
-    page.ionViewWillLeave();
-    expect(confirm.mock.calls[0][0].aborted).toBe(true);
-    await action;
-    expect(page.notificationRecovery).toBeUndefined();
   });
 
   it('loads the first page after initializing an empty state', async () => {
@@ -827,8 +663,6 @@ function createMessageService() {
     unreadTotal: 0,
     hasMore: false,
     hasLoaded: true,
-    notificationPending: false,
-    notificationPermissionRequired: false,
     loading: false,
     loadingMore: false,
     errorMessage: null as string | null,

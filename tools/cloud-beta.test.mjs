@@ -48,7 +48,7 @@ test('cloud beta has an explicit production Web build followed by official nativ
 
 test('the actual beta opens automation, Task and Direct without mutating production', () => {
   const production = { production: true, gatewayBaseUrl: 'https://iot.yiyu.pro', deployment: Object.freeze({
-    notifications: false, messages: false, tasks: false, automation: false,
+    notifications: true, messages: true, tasks: false, automation: false,
     directAccess: false, directedSharing: false, consoleLinks: false,
   }) };
   const compiled = ts.transpileModule(read('src/environments/environment.cloud-beta.ts'),

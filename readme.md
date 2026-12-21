@@ -45,7 +45,8 @@ npm run build
 
 环境端点位于 `src/environments/`，在构建时选择，不在运行中切换或修改打包后的 JS：
 
-- 云端受限内测：`pnpm run build:cloud-beta`，使用 `https://iot.yiyu.pro`；当前 Gateway 对接统一正式 Auth `https://api.yiyu.pro`，不是旧 `api-test.yysc.tech` 测试账号环境。App 仍经 Gateway 鉴权入口，不直接移植另一环境的 token／设备／Key／scope。该显式 beta 开放既有最小自动化及任务页面，须匹配服务器的 automation／单设备 Task 部署；普通 production／development 配置保持关闭。任务页面只允许所有者查询普通 WiFi 设备，实际准入名单、签发及容量仍由服务器和设备的新鲜结果确认，不代表所有设备均支持四槽。Direct、定向分享及通知／消息不因此开放；H1／H2和原控制沿用现有链路，权限与 CAS 不变。
+- 普通 development、production 和 cloud-beta 构建默认开启消息中心。Android 登录后使用 ntfy 接收提醒，系统通知仍需用户授权。iOS 推送仅在 cloud-ios-qa 构建中启用。
+- 云端受限内测：`pnpm run build:cloud-beta`，使用 `https://iot.yiyu.pro`；当前 Gateway 对接统一正式 Auth `https://api.yiyu.pro`，不是旧 `api-test.yysc.tech` 测试账号环境。App 仍经 Gateway 鉴权入口，不直接移植另一环境的 token／设备／Key／scope。该显式 beta 开放既有最小自动化及任务页面，须匹配服务器的 automation／单设备 Task 部署；普通 production／development 配置保持关闭。任务页面只允许所有者查询普通 WiFi 设备，实际准入名单、签发及容量仍由服务器和设备的新鲜结果确认，不代表所有设备均支持四槽。Direct、定向分享不因此开放；H1／H2和原控制沿用现有链路，权限与 CAS 不变。
 - 浏览器本地：`ng build --configuration local`，使用 `environment.local.ts` 的 HTTP `127.0.0.1:17000`。
 - Android USB 联调：`npm run build:local-device`，叠加 `environment.local-device.ts`，使用 HTTPS `127.0.0.1:17000`；随后执行原 Capacitor copy 和 Android debug 构建。需要匹配的本机 HTTPS proxy、ADB reverse 和仓外 `BLINKER_DEBUG_NETWORK_CONFIG_DIR` CA 配置，不关闭证书校验。默认仍 `deviceV2LanEnabled=false`。
 - 生产：原 production 配置和 release 签名/信任链，不使用本地 authority 或 debug CA。

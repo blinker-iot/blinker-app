@@ -8,11 +8,12 @@ import { environment } from 'src/environments/environment';
 
 describe('deployment route boundaries', () => {
   const originalDeployment = environment.deployment;
+  const closed = { ...cloudBetaCapabilities, notifications: false, messages: false };
   beforeEach(() => TestBed.configureTestingModule({ providers: [provideRouter([])] }));
   afterEach(() => { environment.deployment = originalDeployment; TestBed.resetTestingModule(); });
 
   it('redirects closed feature deep links before constructing their pages', () => {
-    environment.deployment = cloudBetaCapabilities;
+    environment.deployment = closed;
     const router = TestBed.inject(Router);
     for (const feature of Object.keys(cloudBetaCapabilities) as (keyof typeof cloudBetaCapabilities)[]) {
       const result = TestBed.runInInjectionContext(() => deploymentGuard(feature)({}, [], {} as Parameters<CanMatchFn>[2]));
@@ -28,7 +29,7 @@ describe('deployment route boundaries', () => {
   });
 
   it.each([false, true])('admits only explicit automation/Task routes (tasks=%s)', tasks => {
-    environment.deployment = { ...cloudBetaCapabilities, automation: true, tasks };
+    environment.deployment = { ...closed, automation: true, tasks };
     const router = TestBed.inject(Router);
     for (const feature of Object.keys(cloudBetaCapabilities) as (keyof typeof cloudBetaCapabilities)[]) {
       const result = TestBed.runInInjectionContext(() => deploymentGuard(feature)({}, [], {} as Parameters<CanMatchFn>[2]));
@@ -45,14 +46,15 @@ describe('deployment route boundaries', () => {
     }
   });
 
-  it('guards only the closed feature routes, not ordinary control or H1/H2', () => {
+  it('opens the inbox by default while keeping other gated routes closed', () => {
     for (const path of ['message', 'automation-manager', 'guide/ble', 'guide/wifi',
       'device/:id/gateway-enrollment', 's/:token', 'device-manager/:id/timer', 'device-manager/:id/timer/:taskid']) {
       const route = routes.find(route => route.path === path);
       expect(route?.canMatch?.length, path).toBe(1);
       environment.deployment = cloudBetaCapabilities;
       const result = TestBed.runInInjectionContext(() => (route!.canMatch![0] as CanMatchFn)(route!, [], {} as Parameters<CanMatchFn>[2]));
-      expect(TestBed.inject(Router).serializeUrl(result as ReturnType<Router['parseUrl']>)).toBe('/home/device');
+      if (path === 'message') expect(result).toBe(true);
+      else expect(TestBed.inject(Router).serializeUrl(result as ReturnType<Router['parseUrl']>)).toBe('/home/device');
     }
     for (const path of ['guide/key', 'share-manager', 'share-invitation', 'device/:id',
       'device-manager/:id/storage', 'device-manager/:id/trends']) {

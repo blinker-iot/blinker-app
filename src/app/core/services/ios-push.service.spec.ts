@@ -57,18 +57,12 @@ function fixture() {
   const inbox = vi.fn(), actions = vi.fn();
   service.messageIds$.subscribe(inbox);
   service.notificationActions$.subscribe(actions);
-  const review = async () => {
-    const review = await service.prepareNotificationRecovery();
-    if (typeof review === 'string') throw Error(review);
-    return review;
-  };
-  const confirm = async () => (await review()).confirm(new AbortController().signal);
   const resume = async () => {
     visibility.active.next(false);
     visibility.active.next(true);
     await service['tail'];
   };
-  return { service, data, active: visibility.active, post, del, actions, inbox, review, confirm, resume };
+  return { service, data, active: visibility.active, post, del, actions, inbox, resume };
 }
 
 describe('iOS-only message delivery', () => {
@@ -161,7 +155,6 @@ describe('iOS-only message delivery', () => {
     expect(h.data.authDataChanged.observed).toBe(false);
     expect(Object.keys(callbacks)).toHaveLength(0);
     await h.service.init();
-    await h.confirm();
     oldRegistration({ value: second });
     await h.service['tail'];
     expect(h.post).toHaveBeenCalledOnce();
@@ -170,30 +163,27 @@ describe('iOS-only message delivery', () => {
     expect(h.data.authDataChanged.observed).toBe(false);
   });
 
-  it('shares setup across concurrent init and confirmation without reading storage before the prefix is ready', async () => {
+  it('shares concurrent initialization without reading storage before the prefix is ready', async () => {
     let finish!: () => void;
     storage.setKeyPrefix.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
     const firstInit = h.service.init(), secondInit = h.service.init();
-    const review = h.review();
     await vi.waitFor(() => expect(storage.setKeyPrefix).toHaveBeenCalledOnce());
     expect(storage.get).not.toHaveBeenCalled();
     finish();
-    await Promise.all([firstInit, secondInit, review]);
+    await Promise.all([firstInit, secondInit]);
     await h.service.init();
     expect(native.addListener).toHaveBeenCalledTimes(4);
     expect(storage.get).toHaveBeenCalledOnce();
     expect(native.requestPermissions).not.toHaveBeenCalled();
-    expect(native.register).not.toHaveBeenCalled();
+    expect(native.register).toHaveBeenCalledOnce();
   });
 
   it('satisfies the shared notification API without reporting an Android stream recovery on APNs', async () => {
-    const shared: Pick<AndroidPush, 'init' | 'revokeForLogout' | 'prepareNotificationRecovery'
-      | 'confirmationPending' | 'notificationPermissionRequired' | 'messageIds$'
+    const shared: Pick<AndroidPush, 'init' | 'revokeForLogout' | 'messageIds$'
       | 'notificationActions$' | 'inboxRecovered$'> = h.service;
     const recovered = vi.fn();
     shared.inboxRecovered$.subscribe(recovered);
     await shared.init();
-    await h.confirm();
     await h.resume();
     notify();
     expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
@@ -203,23 +193,41 @@ describe('iOS-only message delivery', () => {
   it.each(['web', 'android'])('does not invoke iOS push or touch storage on %s', async platform => {
     vi.mocked(Capacitor.getPlatform).mockReturnValue(platform);
     await h.service.init();
-    expect(h.service.confirmationPending()).toBe(false);
     expect(storage.get).not.toHaveBeenCalled();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
     expect(h.post).not.toHaveBeenCalled();
   });
 
-  it('asks only on explicit confirmation, rebinds a changed token, persists neither token and ignores repeated callbacks', async () => {
+  it('requests permission on the first signed-in foreground and registers once when the dialog closes', async () => {
+    h.data.isAuthCommitted = false;
+    h.data.userDataLoader.next(false);
     native.checkPermissions.mockResolvedValueOnce({ receive: 'prompt' });
+    native.requestPermissions.mockImplementationOnce(async () => {
+      h.active.next(false);
+      return { receive: 'granted' };
+    });
     await h.service.init();
-    const review = await h.review();
+    h.data.userDataLoader.next(true);
+    await h.service['tail'];
+    expect(native.checkPermissions).not.toHaveBeenCalled();
+    h.active.next(false);
+    h.data.isAuthCommitted = true;
+    h.data.authDataChanged.next();
+    await h.service['tail'];
     expect(native.requestPermissions).not.toHaveBeenCalled();
+    h.active.next(true);
+    await vi.waitFor(() => expect(native.requestPermissions).toHaveBeenCalledOnce());
     expect(native.register).not.toHaveBeenCalled();
-    const signal = new AbortController().signal;
-    expect(await review.confirm(signal)).toContain('已启用');
-    expect(await review.confirm(signal)).toContain('变化');
+    h.active.next(true);
+    await h.service['tail'];
     expect(native.requestPermissions).toHaveBeenCalledOnce();
+    expect(native.register).toHaveBeenCalledOnce();
+    expect(h.post).toHaveBeenCalledOnce();
+  });
+
+  it('rebinds a changed token, persists neither token and ignores repeated callbacks', async () => {
+    await h.service.init();
     expect(h.post).toHaveBeenCalledOnce();
     const [url, body, options] = h.post.mock.calls[0];
     expect(url).toBe(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
@@ -236,40 +244,34 @@ describe('iOS-only message delivery', () => {
     expect(persisted).not.toContain(first);
     expect(persisted).not.toContain(second);
     expect(persisted).not.toContain('synthetic');
-    expect(h.service.confirmationPending()).toBe(false);
   });
 
   it('does not enroll after denial or replay the denied prompt on resume', async () => {
     native.checkPermissions.mockResolvedValue({ receive: 'prompt' });
     native.requestPermissions.mockResolvedValue({ receive: 'denied' });
     await h.service.init();
-    expect(await h.confirm()).toContain('系统设置');
-    expect(h.service.notificationPermissionRequired()).toBe(true);
-    h.active.next(false); h.active.next(true);
-    await Promise.resolve();
+    await h.resume();
     expect(native.requestPermissions).toHaveBeenCalledOnce();
+    expect(storage.set).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
     expect(h.post).not.toHaveBeenCalled();
   });
 
-  it('observes an OS settings change without implicitly approving a new installation', async () => {
+  it('automatically registers on return from granting permission in system settings', async () => {
     native.checkPermissions.mockResolvedValueOnce({ receive: 'denied' });
     await h.service.init();
-    await h.confirm();
-    expect(h.service.notificationPermissionRequired()).toBe(true);
-    h.active.next(false); h.active.next(true);
-    await vi.waitFor(() => expect(h.service.notificationPermissionRequired()).toBe(false));
     expect(native.register).not.toHaveBeenCalled();
     expect(h.post).not.toHaveBeenCalled();
-    await h.confirm();
+    await h.resume();
+    expect(native.requestPermissions).not.toHaveBeenCalled();
+    expect(native.register).toHaveBeenCalledOnce();
     expect(h.post).toHaveBeenCalledOnce();
   });
 
   it('does not lose a native rotation while the first installation response is pending', async () => {
     const reply = new Subject<ReturnType<typeof receipt>>();
     h.post.mockImplementationOnce(() => reply);
-    await h.service.init();
-    const firstWrite = h.confirm();
+    const firstWrite = h.service.init();
     await vi.waitFor(() => expect(h.post).toHaveBeenCalledOnce());
     emit('registration', { value: second });
     const id = h.post.mock.calls[0][1].installationId;
@@ -283,15 +285,14 @@ describe('iOS-only message delivery', () => {
   it('does not infer registration from a resolved register call or from a native registration error', async () => {
     native.register.mockImplementation(async () => emit('registrationError', { error: 'do not expose native errors' }));
     await h.service.init();
-    expect(await h.confirm()).toContain('稍后');
+    expect(native.register).toHaveBeenCalledOnce();
     expect(h.post).not.toHaveBeenCalled();
-    expect(h.service.confirmationPending()).toBe(true);
   });
 
-  it('will not overwrite an unreadable installation on manual review', async () => {
+  it('will not overwrite an unreadable installation at startup or on resume', async () => {
     storage.get.mockRejectedValue(new Error('unavailable'));
     await h.service.init();
-    expect(await h.service.prepareNotificationRecovery()).toContain('稍后');
+    await h.resume();
     expect(storage.set).not.toHaveBeenCalled();
     expect(native.requestPermissions).not.toHaveBeenCalled();
   });
@@ -307,15 +308,16 @@ describe('iOS-only message delivery', () => {
     expect(native.register).not.toHaveBeenCalled();
   });
 
-  it.each(['abort', 'other-account', 'region', 'inactive'])('checks confirmation scope immediately before OS registration after %s', async reason => {
+  it.each(['other-account', 'region', 'inactive', 'profile'])('rechecks the session before requesting permission after %s', async reason => {
+    native.checkPermissions.mockImplementationOnce(async () => {
+      if (reason === 'other-account') { h.data.auth = auth('two'); h.data.sessionEpoch++; }
+      if (reason === 'region') setServiceRegion('Global');
+      if (reason === 'inactive') h.active.next(false);
+      if (reason === 'profile') h.data.userDataLoader.next(false);
+      return { receive: 'prompt' };
+    });
     await h.service.init();
-    const review = await h.review();
-    const controller = new AbortController();
-    if (reason === 'abort') controller.abort();
-    if (reason === 'other-account') { h.data.auth = auth('two'); h.data.sessionEpoch++; h.data.authDataChanged.next(); }
-    if (reason === 'region') setServiceRegion('Global');
-    if (reason === 'inactive') h.active.next(false);
-    expect(await review.confirm(controller.signal)).toContain('变化');
+    expect(native.requestPermissions).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
     expect(h.post).not.toHaveBeenCalled();
   });
@@ -324,8 +326,7 @@ describe('iOS-only message delivery', () => {
     'rejects malformed APNs tokens without logging or uploading', async value => {
       native.register.mockImplementation(async () => emit('registration', { value }));
       await h.service.init();
-      expect(await h.confirm()).toContain('稍后');
-      expect(h.service.confirmationPending()).toBe(true);
+      expect(native.register).toHaveBeenCalledOnce();
       expect(h.post).not.toHaveBeenCalled();
     });
 
@@ -351,7 +352,6 @@ describe('iOS-only message delivery', () => {
 
   it('deduplicates receive and tap separately and ignores system IDs, unrelated actions, URLs and wrong installations', async () => {
     await h.service.init();
-    await h.confirm();
     emit('pushNotificationReceived', { id: message, data: { installation_id: server } });
     notify({ ...payload, installation_id: other });
     notify({ ...payload, sequence_id: 'https://invalid.invalid' });
@@ -369,13 +369,16 @@ describe('iOS-only message delivery', () => {
     expect(h.actions).toHaveBeenLastCalledWith(other);
   });
 
-  it.each([0, 503])('retains an idempotent installation after status %i and offers manual retry', async status => {
+  it.each([0, 503])('automatically retries the same installation after status %i and backoff', async status => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const now = Date.now();
     h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status })));
     await h.service.init();
-    expect(await h.confirm()).toContain(status ? '暂未开放' : '稍后');
+    vi.setSystemTime(now + 299_999);
+    await h.resume();
     expect(h.post).toHaveBeenCalledOnce();
-    expect(h.service.confirmationPending()).toBe(true);
-    await h.confirm();
+    vi.setSystemTime(now + 300_000);
+    await h.resume();
     expect(h.post).toHaveBeenCalledTimes(2);
     expect(h.post.mock.calls[0][1]).toEqual(h.post.mock.calls[1][1]);
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
@@ -400,7 +403,6 @@ describe('iOS-only message delivery', () => {
     await h.resume();
     expect(native.requestPermissions).not.toHaveBeenCalled();
     expect(h.post).toHaveBeenCalledTimes(2);
-    expect(h.service.confirmationPending()).toBe(true);
   });
 
   it('limits automatic retries on an unavailable service but accepts a changed token', async () => {
@@ -414,7 +416,6 @@ describe('iOS-only message delivery', () => {
     await h.resume();
     expect(h.post).toHaveBeenCalledTimes(2);
     expect(h.post.mock.calls[1][1].deviceToken).toBe(second);
-    expect(h.service.confirmationPending()).toBe(false);
   });
 
   it('normalizes a token-in-use error through the gateway and never uses the new account to delete the owner', async () => {
@@ -426,7 +427,6 @@ describe('iOS-only message delivery', () => {
     }) });
     h.post.mockImplementationOnce((url, body, options) => http.post(url, body, options) as any);
     await h.service.init();
-    expect(await h.confirm()).toContain('原账号退出');
     const row = storage.set.mock.calls.at(-1)![1];
     expect(row.tokenInUse).toBe(true);
     expect(row.serverId).toBeUndefined();
@@ -440,7 +440,7 @@ describe('iOS-only message delivery', () => {
     expect(h.del).not.toHaveBeenCalled();
   });
 
-  it('keeps the same id and key after a rotation conflict, including across restarts, until explicit confirmation', async () => {
+  it('keeps the same id and key blocked after a rotation conflict, including across restarts', async () => {
     storage.get.mockResolvedValue({ ...saved });
     h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status: 409,
       error: { code: 'NOTIFICATION_APNS_TOKEN_IN_USE' } })));
@@ -453,40 +453,34 @@ describe('iOS-only message delivery', () => {
     await h.service.init();
     tap(); emit('registration', { value: second });
     await h.resume();
-    const review = await h.review();
-    expect(review.label).toContain('旧绑定过期');
     expect(h.post).not.toHaveBeenCalled();
     expect(native.register).toHaveBeenCalledOnce();
-    expect(await review.confirm(new AbortController().signal)).toContain('已启用');
-    expect(h.post.mock.calls[0][1].installationId).toBe(installed);
-    expect(h.post.mock.calls[0][2].headers['Idempotency-Key']).toBe(other);
-    expect(storage.set.mock.calls.at(-1)![1]).toEqual(saved);
+    expect(storage.set).toHaveBeenCalledOnce();
     expect(h.actions).not.toHaveBeenCalled();
     expect(h.del).not.toHaveBeenCalled();
   });
 
-  it('retires a conflicting installation without rotating or retrying before fresh confirmation', async () => {
+  it('does not restore a retired installation or create a replacement on restart', async () => {
     storage.get.mockResolvedValue({ ...saved });
     h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status: 409 })));
     await h.service.init();
-    expect(h.service.confirmationPending()).toBe(true);
+    const retired = storage.set.mock.calls.at(-1)![1];
+    expect(retired).toEqual({ ...saved, retired: true });
+    h.service.ngOnDestroy();
+    storage.get.mockResolvedValue(retired);
+    h = fixture();
+    await h.service.init();
     tap(); emit('registration', { value: second });
-    h.active.next(false); h.active.next(true);
-    const review = await h.review();
-    expect(review.label).toContain('已失效');
+    await h.resume();
     expect(h.actions).not.toHaveBeenCalled();
-    expect(h.post).toHaveBeenCalledOnce();
-    await review.confirm(new AbortController().signal);
-    expect(h.post.mock.calls[1][1].installationId).not.toBe(installed);
-    expect(h.post.mock.calls[1][2].headers['Idempotency-Key']).not.toBe(other);
+    expect(h.post).not.toHaveBeenCalled();
+    expect(storage.remove).not.toHaveBeenCalled();
   });
 
   it('does not publish an unconfirmed installation on missing or mismatched replies', async () => {
     h.post.mockImplementationOnce(() => of(receipt(other)));
     await h.service.init();
-    await h.confirm();
     tap(); notify();
-    expect(h.service.confirmationPending()).toBe(true);
     expect(h.inbox).not.toHaveBeenCalled();
     expect(h.actions).not.toHaveBeenCalled();
   });
@@ -501,7 +495,7 @@ describe('iOS-only message delivery', () => {
     expect(options.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
     notify(); tap(); emit('registration', { value: second });
     h.data.auth = auth('two'); h.data.sessionEpoch++; h.data.authDataChanged.next();
-    expect(await h.confirm()).toContain('已启用');
+    await h.service['tail'];
     expect(h.post.mock.calls[1][1].installationId).not.toBe(installed);
     expect(h.post.mock.calls[1][2].headers['Idempotency-Key']).not.toBe(other);
     expect(h.inbox).not.toHaveBeenCalled();
@@ -511,31 +505,33 @@ describe('iOS-only message delivery', () => {
   it('drops an old in-flight enrollment and tap on account switch, without using the next bearer to revoke', async () => {
     const reply = new Subject<ReturnType<typeof receipt>>();
     h.post.mockImplementationOnce(() => reply);
-    await h.service.init();
-    const old = h.confirm();
+    const old = h.service.init();
     await vi.waitFor(() => expect(h.post).toHaveBeenCalledOnce());
     tap();
     h.data.auth = auth('two'); h.data.sessionEpoch++; h.data.authDataChanged.next();
     reply.next(receipt(h.post.mock.calls[0][1].installationId));
-    expect(await old).toContain('变化');
+    await old;
+    await h.service['tail'];
     expect(h.actions).not.toHaveBeenCalled();
     expect(h.del).not.toHaveBeenCalled();
-    expect(JSON.stringify(storage.set.mock.calls)).not.toContain(server);
+    expect(h.post).toHaveBeenCalledTimes(2);
+    const prior = h.post.mock.calls[0][1].installationId;
+    expect(h.post.mock.calls[1][1].installationId).not.toBe(prior);
+    expect(storage.set.mock.calls.filter(([, row]) => row.serverId).map(([, row]) => row.account)).toEqual(['two']);
     expect(native.unregister).toHaveBeenCalledOnce();
   });
 
   it('requires the original logout scope for late DELETE and rejects incoming taps during cleanup', async () => {
     const reply = new Subject<ReturnType<typeof receipt>>();
     h.post.mockImplementationOnce(() => reply);
-    await h.service.init();
-    const attempt = h.confirm();
+    const attempt = h.service.init();
     await vi.waitFor(() => expect(h.post).toHaveBeenCalledOnce());
     const logout = h.service.revokeForLogout();
     const id = h.post.mock.calls[0][1].installationId;
     h.del.mockImplementationOnce(() => of(receipt(id, 'revoked')));
     tap(); notify();
     reply.next(receipt(id));
-    expect(await attempt).toContain('变化');
+    await attempt;
     expect(await logout).toBe(true);
     expect(h.del).toHaveBeenCalledOnce();
     expect(h.inbox).not.toHaveBeenCalled();

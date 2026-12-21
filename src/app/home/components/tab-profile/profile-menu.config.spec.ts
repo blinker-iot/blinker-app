@@ -44,9 +44,9 @@ describe('profile automation entry', () => {
     expect(automation?.value).toBeUndefined();
   });
   it('adds only one automation entry when automation alone is available', () => {
-    environment.deployment = cloudBetaCapabilities;
+    environment.deployment = { ...cloudBetaCapabilities, notifications: false, messages: false };
     const closed = createProfileMenuGroups(stats, key => key);
-    environment.deployment = { ...cloudBetaCapabilities, automation: true };
+    environment.deployment = { ...environment.deployment, automation: true };
     const opened = createProfileMenuGroups(stats, key => key);
     const entries = opened.flatMap(group => group.items);
     expect(entries.filter(item => item.id === 'automation')).toEqual([{
