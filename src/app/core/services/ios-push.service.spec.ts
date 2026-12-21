@@ -8,6 +8,7 @@ import { environment as iosQA } from '../../../environments/environment.cloud-io
 import { setServiceRegion } from '../../configs/service-region.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
+import { DataService } from './data.service';
 import { NtfyService as IosPush } from './ios-push.service';
 import type { NtfyService as AndroidPush } from './ntfy.service';
 import { ViewService } from './view.service';
@@ -624,6 +625,132 @@ describe('iOS-only message delivery', () => {
     expect(h.post.mock.calls[0][1]).toEqual(h.post.mock.calls[1][1]);
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
   });
+
+  it('recovers one offline foreground return without another resume and delivers a queued tap once', async () => {
+    vi.useFakeTimers();
+    const navigate = vi.fn(async () => true);
+    attachTapView(navigate);
+    storage.get.mockResolvedValue({ ...saved });
+    h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status: 0 })));
+    await h.service.init();
+    h.active.next(false);
+    tap(); tap(); notify(); notify();
+    await vi.advanceTimersByTimeAsync(20_000);
+    h.active.next(true);
+    await h.service['tail'];
+    await vi.advanceTimersByTimeAsync(279_999);
+    expect(h.post).toHaveBeenCalledOnce();
+    expect(navigate).not.toHaveBeenCalled();
+    expect(h.inbox).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await h.service['tail'];
+    expect(h.post).toHaveBeenCalledTimes(2);
+    expect(h.post.mock.calls[1][1]).toEqual(h.post.mock.calls[0][1]);
+    expect(h.post.mock.calls[1][2].headers).toEqual(h.post.mock.calls[0][2].headers);
+    expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+      queryParams: { messageId: message }, replaceUrl: true,
+    });
+    expect(native.requestPermissions).not.toHaveBeenCalled();
+  });
+
+  it('bounds an offline installation recovery and leaves the next attempt to a real foreground', async () => {
+    vi.useFakeTimers();
+    h.post.mockImplementation(() => throwError(() => new HttpErrorResponse({ status: 0 })));
+    await h.service.init();
+    await vi.advanceTimersByTimeAsync(3_600_000);
+    expect(h.post).toHaveBeenCalledTimes(2);
+    expect(native.register).toHaveBeenCalledTimes(2);
+    await h.resume();
+    expect(h.post).toHaveBeenCalledTimes(3);
+  });
+
+  it.each(['resume-during-save', 'permission-during-save', 'commit-before-permission', 'logout', 'background'] as const)(
+    'rechecks a foreground return overlapping a real session renewal only when needed (%s)', async order => {
+      const data = new DataService();
+      const persist = vi.spyOn(data as any, 'persistAuthData').mockResolvedValue(undefined);
+      data.auth = { uuid: 'one', accessToken: 'first', refreshToken: 'refresh', tokenType: 'Bearer' };
+      data.authRestoreCompleted.next(true);
+      data.userDataLoader.next(true);
+      native.checkPermissions.mockResolvedValueOnce({ receive: 'denied' });
+      storage.get.mockResolvedValue({ ...saved });
+      const service = new IosPush({ post: h.post, delete: h.del } as any, data, { active: h.active } as any);
+      try {
+        await service.init();
+        expect(h.post).not.toHaveBeenCalled();
+        h.active.next(false);
+        let allow!: () => void;
+        if (order !== 'resume-during-save') {
+          native.checkPermissions.mockImplementationOnce(() => new Promise(resolve => {
+            allow = () => resolve({ receive: 'granted' });
+          }));
+          h.active.next(true);
+          await vi.waitFor(() => expect(native.checkPermissions).toHaveBeenCalledTimes(2));
+        }
+        let commit!: () => void;
+        persist.mockImplementationOnce(() => new Promise<void>(resolve => { commit = resolve; }));
+        const renewal = data.replaceAuthData(data.auth!, {
+          accessToken: 'renewed', refreshToken: 'next-refresh', tokenType: 'Bearer',
+        });
+        if (order === 'resume-during-save') h.active.next(true);
+        else if (order !== 'commit-before-permission') {
+          allow();
+          await service['tail'];
+        }
+        expect(native.register).not.toHaveBeenCalled();
+        expect(h.post).not.toHaveBeenCalled();
+        if (order === 'background') h.active.next(false);
+        if (order === 'logout') await service.revokeForLogout();
+        commit();
+        expect(await renewal).toBe(true);
+        if (order === 'commit-before-permission') allow();
+        await service['tail'];
+        if (order === 'logout') {
+          h.active.next(false); h.active.next(true);
+          await service['tail'];
+          expect(native.checkPermissions).toHaveBeenCalledTimes(2);
+          expect(native.unregister).toHaveBeenCalledOnce();
+          expect(native.register).not.toHaveBeenCalled();
+          expect(h.post).not.toHaveBeenCalled();
+          expect(h.del).not.toHaveBeenCalled();
+          return;
+        }
+        if (order === 'background') {
+          expect(native.register).not.toHaveBeenCalled();
+          h.active.next(true);
+          await service['tail'];
+        }
+        expect(native.checkPermissions).toHaveBeenCalledTimes(
+          order === 'permission-during-save' || order === 'background' ? 3 : 2);
+        data.userDataLoader.next(true);
+        await service['tail'];
+        expect(native.register).toHaveBeenCalledOnce();
+        expect(h.post).toHaveBeenCalledOnce();
+        expect(native.requestPermissions).not.toHaveBeenCalled();
+      } finally { service.ngOnDestroy(); }
+    });
+
+  it.each(['background', 'logout', 'destroy', 'denied', 'rotated', 'rejected'] as const)(
+    'does not re-post a pending offline installation after %s', async step => {
+      vi.useFakeTimers();
+      storage.get.mockResolvedValue({ ...saved });
+      h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({ status: step === 'rejected' ? 403 : 0 })));
+      await h.service.init();
+      tap();
+      if (step === 'background') h.active.next(false);
+      if (step === 'logout') await h.service.revokeForLogout();
+      if (step === 'destroy') h.service.ngOnDestroy();
+      if (step === 'denied') native.checkPermissions.mockResolvedValue({ receive: 'denied' });
+      if (step === 'rotated') {
+        emit('registration', { value: second });
+        await h.service['tail'];
+      }
+      await vi.advanceTimersByTimeAsync(300_001);
+      await h.service['tail'];
+      expect(h.post).toHaveBeenCalledTimes(step === 'rotated' ? 2 : 1);
+      expect(native.register).toHaveBeenCalledOnce();
+      expect(h.actions).toHaveBeenCalledTimes(step === 'rotated' ? 1 : 0);
+    });
 
   it('keeps the bundle and installation after a gateway topic mismatch', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });

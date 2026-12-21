@@ -84,6 +84,8 @@ export class NtfyService implements OnDestroy {
   private tokenDigest?: string;
   private confirmedAt?: number;
   private failedPost?: { digest: string; at: number };
+  private offlineRecheck?: ReturnType<typeof setTimeout>;
+  private foregroundPending = false;
   private waiting?: (token?: string) => void;
   private tail = Promise.resolve();
   private busy = false;
@@ -178,6 +180,8 @@ export class NtfyService implements OnDestroy {
   }
 
   private forget(): void {
+    this.cancelOfflineRecheck();
+    this.foregroundPending = false;
     this.sessionEnded.next();
     this.waiting?.();
     this.session = undefined;
@@ -202,18 +206,40 @@ export class NtfyService implements OnDestroy {
     void this.reconcile(resume);
   }
 
+  private deferForeground(session?: Session): void {
+    if (session && this.session === session && session.epoch === this.data.sessionEpoch && !this.data.isAuthCommitted) {
+      this.foregroundPending = true;
+    }
+  }
+
   private async reconcile(resume: boolean): Promise<void> {
     if (!this.visibility.active.value || !this.data.userDataLoader.value) return;
     const live = this.identity();
-    if (!live) return;
-    if (this.session && this.current(this.session) && !resume) {
+    if (!live) {
+      // A foreground event may arrive while this same session is saving a
+      // renewal. Recheck native permission once the account is committed.
+      if (resume) this.deferForeground(this.session);
+      return;
+    }
+    if (this.session && this.current(this.session) && !resume && !this.foregroundPending) {
       this.flush();
       return;
     }
     if (this.session && this.busy) return;
+    this.foregroundPending = false;
     const session = this.session ??= live;
     await this.serial(async () => {
-      const valid = () => this.current(session) && this.visibility.active.value && this.data.userDataLoader.value;
+      const valid = () => {
+        if (!this.visibility.active.value || !this.data.userDataLoader.value) return false;
+        // The save can also start after a native check was dispatched.
+        // Discard its late result and repeat admission, never a sent POST.
+        if (!this.current(session)) {
+          this.deferForeground(session);
+          return false;
+        }
+        this.foregroundPending = false;
+        return true;
+      };
       if (!valid()) return;
       this.busy = true;
       try {
@@ -248,6 +274,7 @@ export class NtfyService implements OnDestroy {
           if (!valid()) return;
         }
         if (permission.receive !== 'granted') {
+          this.cancelOfflineRecheck();
           this.verified = false;
           this.hints = [];
           return;
@@ -279,6 +306,22 @@ export class NtfyService implements OnDestroy {
       { account, authority, region, key, installationId, ...(serverId ? { serverId } : {}),
         ...(retired ? { retired: true } : {}), ...(tokenInUse ? { tokenInUse: true } : {}) },
       false, false, KeychainAccess.whenUnlockedThisDeviceOnly));
+  }
+
+  private cancelOfflineRecheck(): void {
+    clearTimeout(this.offlineRecheck);
+    this.offlineRecheck = undefined;
+  }
+
+  // A return during backoff may be the only foreground signal for a queued
+  // notification. Re-run native admission once, without retaining the token.
+  private recheckAfterOffline(session: Session, record: Installation): void {
+    this.offlineRecheck = setTimeout(() => {
+      this.offlineRecheck = undefined;
+      if (this.session === session && this.installation === record && !record.retired && !record.tokenInUse) {
+        void this.reconcile(true);
+      }
+    }, RETRY_DELAY_MS);
   }
 
   // The same web bundle can run in either native app. Never infer the APNs
@@ -323,7 +366,10 @@ export class NtfyService implements OnDestroy {
         const permission = await bounded(PushNotifications.checkPermissions());
         if (!this.current(session)) return;
         if (permission.receive === 'granted') await this.bind(session, record, token, bundleId);
-        else this.verified = false;
+        else {
+          this.cancelOfflineRecheck();
+          this.verified = false;
+        }
       } catch { if (this.current(session)) this.verified = false; }
     });
   }
@@ -352,6 +398,7 @@ export class NtfyService implements OnDestroy {
       && now - this.failedPost.at < RETRY_DELAY_MS) return;
     if (digest !== this.tokenDigest || !this.verified || this.confirmedAt === undefined
       || now < this.confirmedAt || now - this.confirmedAt >= RENEW_MS) {
+      this.cancelOfflineRecheck();
       try {
         const response = await firstValueFrom(this.http.post<RecordEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.COLLECTION,
@@ -384,7 +431,13 @@ export class NtfyService implements OnDestroy {
           await this.save(record);
           return;
         }
+        // A malformed receipt or storage failure is not a network outage.
+        // Server rejections still require a subsequent foreground event.
+        const firstFailure = this.failedPost?.digest !== digest;
         this.failedPost = { digest, at: Date.now() };
+        if (firstFailure && status === 0 && (error instanceof GatewayHttpError || error instanceof HttpErrorResponse)) {
+          this.recheckAfterOffline(session, record);
+        }
         return;
       }
     }
@@ -469,11 +522,15 @@ export class NtfyService implements OnDestroy {
   }
 
   async revokeForLogout(): Promise<boolean> {
-    const session = this.identity();
-    if (!this.subscriptions || !session) return true;
+    if (!this.subscriptions || this.logoutEpoch === this.data.sessionEpoch) return true;
+    const committed = this.identity();
+    // A pending renewal has no committed bearer. Retire its callbacks and
+    // local installation now, without sending a DELETE under that identity.
+    const session = committed ?? this.session;
     let record = this.installation;
-    this.logoutEpoch = session.epoch;
+    this.logoutEpoch = this.data.sessionEpoch;
     this.forget();
+    if (!session || session.epoch !== this.logoutEpoch || this.data.auth?.uuid !== session.account) return !record;
     const cleanup = this.serial(async () => {
       // Logout may precede userDataLoader and the first foreground status read.
       if (!record) {
@@ -489,7 +546,8 @@ export class NtfyService implements OnDestroy {
       const local = this.stopLocal(record);
       try {
         if (!record?.serverId || record.retired) return await local;
-        if (this.data.sessionEpoch !== session.epoch || this.data.auth?.uuid !== session.account
+        if (!committed || !this.data.isAuthCommitted
+          || this.data.sessionEpoch !== session.epoch || this.data.auth?.uuid !== session.account
           || !same(record, session) || !isAuthSessionScopeCurrent(session)) return false;
         const response = await firstValueFrom(this.http.delete<RecordEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.DETAIL(record.serverId),
