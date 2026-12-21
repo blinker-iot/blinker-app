@@ -564,6 +564,31 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    const response=await f.client.retry(f.deviceId);expect(response.result?.kind).toBe('mutation');expect(f.trace.http.at(-1)?.action).toBe('receipt');expect(f.trace.ble).toHaveLength(count);
   }finally{await f.close();}
  });
+ it.each([['wall',10000],['monotonic',10000],['wall',1500],['monotonic',1500]] as const)(
+ 'does not retire a valid session when the %s clock passes the original deadline (issuer window %i ms)',async (clock,beginRemainingMs)=>{
+  const f=await createNormalTimerBleFixture({count:0,loseComplete:true,beginRemainingMs});
+  try{
+   const deadline=performance.now()+3000;
+   await expect(f.client.submit(f.deviceId,{operation:'create',expectedRevision:1,
+    definition:{schedule:{kind:'countdown',durationMillis:1000},enabled:false,key:'power',valueType:'boolean',value:false}},
+    undefined,undefined,undefined,deadline)).rejects.toThrow();
+   const before=await f.client.inspect(f.deviceId), writes=f.trace.ble.length;
+   expect(before.carrierRecord?.checkpoints.pending?.phase).toBe('result-observed');
+   expect(f.nativeRetirement.attempts).toBe(0);
+   // A suspended WebView can resume on a receipt query before an overdue
+   // cleanup timer. The old lease must not be asked to publish expired data.
+   const now=clock==='wall'?Date.now.bind(Date):performance.now.bind(performance);
+   const jump=clock==='wall'?vi.spyOn(Date,'now'):vi.spyOn(performance,'now');
+   jump.mockImplementation(()=>now()+Math.min(beginRemainingMs,3000)+100);
+   const outcome=await f.client.retry(f.deviceId).catch(error=>error);
+   expect(f.trace.http.at(-1)?.action).toBe('receipt');
+   expect(f.trace.ble).toHaveLength(writes);
+   expect(f.nativeRetirement.attempts).toBe(0);
+   expect(outcome).toMatchObject({message:'TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE'});
+   expect(await f.client.inspect(f.deviceId)).toEqual(before);
+   expect(f.service.captureAdminTaskPrivateContext(f.deviceId)).toBeDefined();
+  }finally{await f.close();}
+ });
  it('restart without RAM Result never promotes DIGEST_VERIFIED to a TaskResponse',async()=>{
   const f=await createNormalTimerBleFixture({count:0,loseComplete:true});try{await expect(f.client.submit(f.deviceId,{operation:'create',expectedRevision:1,
     definition:{schedule:{kind:'countdown',durationMillis:1000},enabled:false,key:'power',valueType:'boolean',value:false}})).rejects.toThrow();
