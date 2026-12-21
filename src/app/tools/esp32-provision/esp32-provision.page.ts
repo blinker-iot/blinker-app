@@ -2070,6 +2070,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
 
   cancelHandoff(): void {
     if (!this.handoffWaiting) return;
+    // A user wait has no in-flight Wi-Fi write. Retire its continuation before
+    // cancelling the stage so its rejection cannot replace the cancellation
+    // notice with a configuration failure or resume the old setup.
+    const generation = this.result?.success ? this.generation : ++this.generation;
     this.softApStages?.cancel();
     this.manualWritePort?.retire(); this.clearProvisioningPoP();
     this.handoffWaiting = undefined;
@@ -2078,7 +2082,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.phase = 'success';
       this.statusMessage = '设备已确认 Wi-Fi；云端核对已取消，请稍后从设备列表进入。';
     } else this.setError('本次配网已取消；已确认的身份和未确认请求会保留，不会自动重发。');
-    void this.releasePlugin().catch(() => { this.closeFailed = true; });
+    void this.releasePlugin().catch(() => {
+      this.closeFailed = true;
+      if (this.current(generation)) this.setError('配网已取消，连接关闭尚未确认，请点“重新开始”重试关闭。');
+    });
   }
 
   private localStep<T>(work: () => Promise<T>, write = false): Promise<T> {
