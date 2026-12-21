@@ -102,10 +102,7 @@
 
 // One row high: icon, title and range, then − value +.
 
-:host(.rowc) {
-  padding-inline: 10px;
-  padding-block: min(6px, var(--ui-card-pad-block, 6px));
-}
+:host(.rowc) { padding: 0 2px; }
 
 .rc-body {
   flex: 1;
@@ -114,6 +111,7 @@
   flex-direction: row;
   align-items: center;
   gap: 12px;
+  padding-inline: 8px;
 }
 
 .rc-controls {
@@ -126,6 +124,7 @@
   overflow-x: auto;
 
   .ns-v { white-space: nowrap; }
+  .ns-digits { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
   .ns-input:focus-visible { outline-offset: -2px; }
 }
 
@@ -175,15 +174,21 @@
 
 .hd .ns-go { margin-block: -14px; }
 
-// Compact cards still have one measured row, not a fixed 78px allowance.
-// Keep the title beside the 48px controls; narrow controls scroll sideways.
+// A 63px saved row has 61px inside its borders. Stack the 13px label above
+// the 48px controls so the title cannot collapse. Scroll only if the keys and
+// reading together exceed the full width of the row.
 @mixin narrow-controls {
-  .rc-body { gap: 8px; }
+  .rc-body {
+    flex-direction: column;
+    justify-content: center;
+    align-items: stretch;
+    gap: clamp(0px, calc(var(--fill-h, 78px) - 64px), 4px);
+    padding-inline: 0;
+  }
   .rc-ico, .rc-copy small, .rc-copy.range-only { display: none; }
-  // Reserve the whole touch target, even with a unit and a send key.
-  .rc-copy { flex: 0 1 30%; min-width: 0; }
-  .rc-copy strong { font-size: 12px; line-height: 14px; }
-  .rc-controls { flex: 1 0 auto; justify-content: space-between; gap: 4px; }
+  .rc-copy { flex: none; padding-inline: 12px; }
+  .rc-copy strong { font-size: 12px; line-height: 13px; text-align: center; }
+  .rc-controls { justify-content: space-between; gap: 4px; }
   .ns-v.ns-sm { min-width: 48px; font-size: 20px; }
   .ns-v.ns-sm small { font-size: 11px; }
   .ns.split .ns-v { font-size: 32px; }
