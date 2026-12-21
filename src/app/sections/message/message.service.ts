@@ -36,8 +36,6 @@ function validReceiptTime(value: number): boolean {
 @Injectable({ providedIn: 'root' })
 export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
-  get notificationPending(): boolean { return this.ntfyService.confirmationPending(); }
-  get notificationPermissionRequired(): boolean { return this.ntfyService.notificationPermissionRequired(); }
   // Native push callbacks can run outside Angular. Notify the list and badge
   // independently, including when the screen is idle and no tap follows.
   private readonly currentItems = signal<MessageItem[]>([]);

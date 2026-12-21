@@ -34,14 +34,13 @@
 
     <section class="control-card">
       <div class="section-title">
-        <div>
-          <span>发现范围</span>
-          <h2>选择服务类型</h2>
-        </div>
-        <span class="network-chip" [class.offline]="!canStartScan">
-          <i [class]="networkStatus.connected ? 'fa-solid fa-circle' : 'fa-regular fa-circle'"></i>
+        <h2>选择服务类型</h2>
+        @if (canStartScan) {
+        <span class="network-chip">
+          <i class="fa-solid fa-circle" aria-hidden="true"></i>
           {{ networkLabel }}
         </span>
+        }
       </div>
 
       <div class="type-presets" aria-label="常用服务类型">
@@ -81,23 +80,26 @@
         </span>
         <span>
           <strong>{{ isScanning ? '停止发现' : '开始发现' }}</strong>
-          <small>{{ isScanning ? scanElapsed + ' 秒 · 已发现 ' + services.length + ' 项' : typeLabel(serviceType) + ' · ' + domain }}</small>
+          <small>{{ isScanning ? scanElapsed + ' 秒' : typeLabel(serviceType) + ' · ' + domain }}</small>
         </span>
       </button>
 
+      @if (errorMessage || statusMessage) {
       <div class="scan-status" role="status" [class.active]="isScanning" [class.error]="!!errorMessage">
         <i [class]="errorMessage ? 'fa-solid fa-circle-exclamation' : isScanning ? 'fa-solid fa-circle' : 'fa-light fa-circle-info'"></i>
         <span>{{ errorMessage || statusMessage }}</span>
       </div>
+      }
     </section>
 
+    @if (services.length || searchKeyword) {
     <section class="results-section">
       <div class="results-heading">
         <div>
           <span>发现结果</span>
           <h2>{{ services.length }} 项服务</h2>
         </div>
-        @if (services.length > 1) {
+        @if (services.length > 1 || searchKeyword) {
           <label class="result-search">
             <i class="fa-light fa-magnifying-glass"></i>
             <input type="search" inputmode="search" autocomplete="off" aria-label="筛选发现结果" placeholder="筛选" [(ngModel)]="searchKeyword" />
@@ -158,17 +160,17 @@
           </article>
         } @empty {
           <div class="empty-state">
-            <span class="empty-radar" [class.scanning]="isScanning"><i class="fa-light fa-radar"></i></span>
-            <strong>{{ searchKeyword ? '没有匹配的服务' : isScanning ? '正在监听设备广播…' : '还没有发现结果' }}</strong>
-            <p>{{ searchKeyword ? '换个名称、IP 或 TXT 关键字试试' : isScanning ? '保持手机与设备处于同一局域网' : '选择服务类型并点击“开始发现”' }}</p>
+            <strong>没有匹配的服务</strong>
+            <p>换个名称、IP 或 TXT 关键字试试</p>
           </div>
         }
       </div>
     </section>
+    }
 
     <div class="protocol-note">
       <i class="fa-light fa-circle-info"></i>
-      <p><strong>关于发现范围</strong><span>本工具发现主动广播 mDNS / Bonjour 的服务；未广播服务的普通设备不会出现在结果中。</span></p>
+      <p><span>仅显示同一局域网内主动广播 mDNS / Bonjour 的服务。</span></p>
     </div>
   </main>
 </ion-content>

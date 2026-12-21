@@ -55,7 +55,7 @@ function inbox() {
     },
   });
   const service = new MessageService(client, session as never, {active} as never,
-    { messageIds$, inboxRecovered$: new Subject<() => boolean>(), confirmationPending: () => false } as never);
+    { messageIds$, inboxRecovered$: new Subject<() => boolean>() } as never);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
   const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
@@ -163,7 +163,7 @@ describe('MessagePage with MessageService', () => {
     else await page.openMessage(page.messages[0]);
     expect(page.messages).toMatchObject([{ id: 'first', unread: true }]);
     expect(page.unreadTotal).toBe(1);
-    expect(operation === 'delete' ? page.actionError : page.detailError).toBe('消息服务暂时不可用，请稍后重试。');
+    expect(operation === 'delete' ? page.listError : page.detailError).toBe('消息服务暂时不可用，请稍后重试。');
     expect(f.calls.some(c => c.url === api.UNREAD_SUMMARY)).toBe(false);
   });
 
@@ -179,7 +179,7 @@ describe('MessagePage with MessageService', () => {
     const missing = code === 'MESSAGE_NOT_FOUND';
     expect(page.messages).toHaveLength(missing ? 0 : 1);
     expect(page.unreadTotal).toBe(missing ? 0 : 1);
-    expect(page.actionError).toContain(missing ? '该消息已不可用' : '暂时不可用');
+    expect(missing ? page.actionError : page.listError).toContain(missing ? '该消息已不可用' : '暂时不可用');
   });
 
   it.each([
@@ -210,7 +210,7 @@ describe('MessagePage with MessageService', () => {
 
     expect(page.messages).toMatchObject([{ id: 'first', unread: true, readAt: null }]);
     expect(page.unreadTotal).toBe(1);
-    expect(operation === 'read' ? page.detailError : page.actionError).toContain('待确认');
+    expect(operation === 'read' ? page.detailError : page.listError).toContain('待确认');
     expect(f.calls.filter(c => c.url === api.UNREAD_SUMMARY)).toHaveLength(operation === 'all' ? 1 : 0);
     if (operation === 'read') {
       expect(page.detailItem?.unread).toBe(true);

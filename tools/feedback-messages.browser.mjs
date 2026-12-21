@@ -112,8 +112,7 @@ const feedbackBase = { includeDiagnostics: true, diagnosticsLoading: false, subm
   title: '本地呈现夹具标题', content: fixture.body, email: '', isSubmitting: false, isDone: false, errorMessage: '' };
 const messageBase = { detailItem: null, detailLoading: false, detailError: '', actionError: '', markingAllRead: false,
   openingInvitation: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', listError: '', failedNotification: null, retryBusy: false, messages: [],
-  messageService: { notificationPermissionRequired: false, notificationPending: false,
-    retryTarget: null, unreadUnavailable: false, hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
+  messageService: { retryTarget: null, unreadUnavailable: false, hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
 const pureCalls = { presentationDate, isCurrentSession: () => true,
   categoryLabel: message => message.category === 'device_sharing' ? '分享' : '消息',
   categoryTone: message => message.category === 'device_sharing' ? 'sharing' : 'generic',
@@ -250,8 +249,8 @@ try {
           return { tag: element.localName, className: element.className, ...target, disabled: !!element.disabled };
         });
         const essentialSelectors = kind === 'feedback'
-          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.feedback-tips strong,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.diagnostics-choice span,.diagnostics-refresh,.diagnostics-note,.success-card h1,.success-card p'
-          : '.status-banner span,.status-banner button,.message-state strong,.message-state span,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint strong,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
+          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.diagnostics-choice span,.diagnostics-refresh,.diagnostics-note,.success-card h1,.success-card p'
+          : '.status-banner span,.status-banner button,.message-state strong,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
         const texts = [...host.querySelectorAll(essentialSelectors)].map(element => {
           const style = getComputedStyle(element), bounds = box(element), text = element.textContent.trim();
           check(style.textOverflow !== 'ellipsis' && !Number(style.webkitLineClamp), `${element.localName}.${element.className}: essential text clamped`);

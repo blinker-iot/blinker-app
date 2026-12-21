@@ -52,6 +52,23 @@ describe('DeviceSharePage sharing contract', () => {
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
 
+  it('closes unchanged member permissions silently but still saves a Console-only change', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.page.editPermissions(member);
+    await f.page.savePermissions();
+    expect(f.page.permissionsOpen).toBe(false);
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+
+    f.page.editPermissions(member);
+    f.page.permissionEdit = true;
+    f.sharing.updateShare.mockResolvedValue({ share: { ...member, canEditConsole: true } });
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'operator', undefined, true, undefined);
+  });
+
   it('does not fall back to cached unversioned writes on a failed read and retries the list only', async () => {
     const f = fixture();
     const cached = { ...ownerList(), shares: [member] };
@@ -117,6 +134,7 @@ describe('DeviceSharePage sharing contract', () => {
     f.sharing.updateShare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus, code, message: 'changed' }));
     f.sharing.listDevice.mockResolvedValueOnce(ownerList());
     f.page.editPermissions(member);
+    f.page.permissionRole = 'viewer';
     await f.page.savePermissions();
     await f.page.savePermissions();
     expect(f.page.permissionsOpen).toBe(false);
@@ -145,6 +163,7 @@ describe('DeviceSharePage sharing contract', () => {
     f.sharing.updateShare.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 409,
       code: 'DEVICE_V2_SHARE_VERSION_CONFLICT', message: 'changed' }));
     f.page.editPermissions(member);
+    f.page.permissionRole = 'viewer';
     const task = f.page.savePermissions();
     f.page.ionViewWillLeave();
     await task;

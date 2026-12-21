@@ -70,7 +70,7 @@
       <div class="link-row">
         <span class="link-expiry"><i class="fa-light fa-clock" aria-hidden="true"></i>{{ linkExpiryLabel }}</span>
 
-        @if (viewLink) {
+        @if (linkActive) {
         <button
           type="button"
           class="text-action link-settings-action"
@@ -82,9 +82,7 @@
           <i class="fa-light fa-sliders" aria-hidden="true"></i>
           设置
         </button>
-        }
-
-        @if (!linkActive) {
+        } @else {
         <button type="button" class="compact-primary" [disabled]="!!busyId" (click)="openLinkSettings()">生成链接</button>
         }
 

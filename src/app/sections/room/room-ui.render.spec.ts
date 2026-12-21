@@ -86,9 +86,12 @@ describe('room management production templates', () => {
     expect(f.root.textContent).toContain('客厅'); expect(f.root.textContent).toContain('1 台设备');
     const list = f.fixture.debugElement.query(By.directive(MenuListComponent));
     expect(list.componentInstance.editMode).toBe(false);
+    expect(f.root.querySelector('.hint')).toBeNull();
+    expect(f.root.querySelector('ion-button .fa-plus')).not.toBeNull();
     action(f.root, '编辑').click(); refresh();
     expect(f.page.editMode).toBe(true); expect(list.componentInstance.editMode).toBe(true);
     expect(f.root.querySelectorAll('.handle')).toHaveLength(2);
+    expect(f.root.querySelector('.hint')?.textContent).toContain('拖动');
     expect(rooms.saveData).not.toHaveBeenCalled(); expect(router.navigate).not.toHaveBeenCalled();
   });
 
@@ -114,6 +117,7 @@ describe('room management production templates', () => {
     const f = await render(RoomManagerPage);
     expect(f.root.textContent).toContain('还没有区域');
     expect(action(f.root, '新建区域').disabled).toBe(false);
+    expect(f.root.querySelector('ion-buttons[slot="end"] ion-button')).toBeNull();
     expect(f.root.querySelector('app-menu-list')).toBeNull(); expect(rooms.saveData).not.toHaveBeenCalled();
   });
 
@@ -130,6 +134,8 @@ describe('room management production templates', () => {
   it('disables manager edit, create, row and sorting affordances while saving', async () => {
     const f = await render(RoomManagerPage);
     f.page.editMode = true; f.page.saving = true; refresh();
+    expect(f.root.querySelector('[role="status"]')?.textContent).toContain('正在保存');
+    expect(f.root.querySelector('.hint')).toBeNull();
     expect(action(f.root, '完成').disabled).toBe(true);
     expect((f.root.querySelector('ion-buttons[slot="end"] ion-button:last-child') as HTMLElement & { disabled: boolean }).disabled).toBe(true);
     expect(f.fixture.debugElement.query(By.directive(MenuListComponent)).componentInstance.editMode).toBe(false);
@@ -189,6 +195,8 @@ describe('room management production templates', () => {
     rooms.saveData.mockReturnValueOnce(new Promise<RegionSnapshot>(resolve => { resolveSave = resolve; }));
     const pending = f.page.save(); refresh();
     expect(action(f.root, '保存中…').disabled).toBe(true); expect(action(f.root, '取消').disabled).toBe(true);
+    expect(action(f.root, '保存中…').closest('[aria-live="polite"]')).not.toBeNull();
+    expect(f.root.querySelector('.save-status, .hint')).toBeNull();
     expect(f.root.querySelector<HTMLButtonElement>('.name-row')!.disabled).toBe(true);
     expect([...f.root.querySelectorAll<HTMLButtonElement>('.device-row')].every(row => row.disabled)).toBe(true);
     f.page.toggleDevice('sensor'); f.page.cancel(); await f.page.save();

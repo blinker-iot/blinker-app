@@ -15,8 +15,6 @@ const timer = typeof BLINKER_CLOUD_BLE_TIMER === 'undefined' ? undefined
 export const environment = {
   ...cloudBeta,
   ...(timer ? { cloudPhoneBleTaskCarrier: timer } : {}),
-  // Only company test phones enroll with the private notification provider.
-  deployment: { ...cloudBeta.deployment, messages: true, notifications: true },
   labScreenGuard: true,
   labScreenBadge: false,
 };

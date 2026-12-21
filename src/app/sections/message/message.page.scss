@@ -36,19 +36,8 @@ main::before { display: none !important; }
   button { @include settings.button; margin-inline-start: auto; }
 }
 .status-banner--error > i { color: var(--ion-color-danger); }
-.status-banner .notification-hint, .notification-review {
+.notification-open-actions {
   flex: 1 1 100%;
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-.notification-review {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 8px;
-  strong { color: var(--blinker-text-primary); }
-}
-.notification-open-actions { flex: 1 1 100%; }
-.notification-review > div, .notification-open-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -61,14 +50,13 @@ main::before { display: none !important; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px 16px;
+  justify-content: flex-end;
+  gap: 8px;
   color: var(--blinker-text-secondary);
   font-size: .8125rem;
   line-height: 1.6;
   strong { color: var(--blinker-text-primary); font-weight: 600; }
 }
-.message-summary-counts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .category-unread-badge { padding: 4px 8px; border-radius: 8px; background: var(--blinker-surface); color: var(--blinker-text-primary); font-size: .8125rem; }
 .message-list { @include settings.card; padding: 0; }
 .message-item {
@@ -142,7 +130,8 @@ main::before { display: none !important; }
   ion-spinner { width: 20px; height: 20px; }
 }
 .inbox-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.6; }
-.inbox-hint strong { font-weight: 400; }
+// Ionic needs a nonzero scroll target before the first loading event.
+ion-infinite-scroll .inbox-hint { min-height: 48px; }
 .inbox-hint ion-spinner { width: 20px; height: 20px; }
 .message-state {
   @include settings.card;
@@ -157,7 +146,6 @@ main::before { display: none !important; }
   > i { font-size: 32px; }
   ion-spinner { width: 28px; height: 28px; color: var(--ion-color-primary); }
   strong { color: var(--blinker-text-primary); font-size: 1rem; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
-  > span { font-size: .875rem; line-height: 1.6; overflow-wrap: anywhere; }
   button { @include settings.button; }
 }
 .message-state--error > i { color: var(--ion-color-danger); }

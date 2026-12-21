@@ -70,7 +70,7 @@ describe('DeviceKey recovery production template', () => {
     expect(management.revealDeviceKeyV2).not.toHaveBeenCalled();
   });
 
-  it('offers the retained device, not create/reveal replay, when recent login is required', async () => {
+  it('offers the retained device without prompting for login when an older gateway rejects reveal', async () => {
     const management = {
       createDeviceKeyV2: vi.fn().mockResolvedValue({ data: { device: {
         logicalDeviceId: 'device_a', credentialVersion: 1, locator: 'fixture-locator',
@@ -94,7 +94,8 @@ describe('DeviceKey recovery production template', () => {
     await fixture.whenStable();
     const element = fixture.nativeElement as HTMLElement;
     expect(element.querySelector('form')).toBeNull();
-    expect(element.querySelector('[role="alert"]')?.textContent).toContain('DEVICE_GUIDE.KEY_RECENT_AUTH_DESCRIPTION');
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain('DEVICE_GUIDE.KEY_REVEAL_BLOCKED_DESCRIPTION');
+    expect(nav.navigateRoot).not.toHaveBeenCalled();
     const button = element.querySelector<HTMLButtonElement>('.flow-status button')!;
     expect(button.textContent).toContain('DEVICE_GUIDE.KEY_OPEN_DEVICE');
     button.click(); await fixture.whenStable();

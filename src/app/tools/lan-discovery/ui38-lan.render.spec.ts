@@ -60,13 +60,12 @@ describe('UI38 LAN discovery production template without scanning', () => {
     TestBed.resetTestingModule(); vi.restoreAllMocks();
   });
 
-  it('keeps the existing initial scope and visible empty state without automatically discovering', async () => {
+  it('shows the initial scope without empty results or automatic discovery', async () => {
     const f = await render();
     expect(f.element.querySelector('ion-header')?.classList).toContain('control-page-header');
     expect((f.element.querySelector('ion-back-button') as HTMLElement & { defaultHref: string }).defaultHref).toBe('/home/tools');
     expect(f.element.querySelectorAll('.type-presets button')).toHaveLength(7);
-    expect(f.element.querySelector('.scan-status[role="status"]')?.textContent).toContain('选择服务类型后开始发现');
-    expect(f.element.querySelector('.empty-state')?.textContent).toContain('还没有发现结果');
+    expect(f.element.querySelector('.scan-status, .empty-state')).toBeNull();
     expect(native.status).toHaveBeenCalledOnce();
     expect(native.networkListen).toHaveBeenCalledOnce();
     expect(native.appListen).toHaveBeenCalledOnce();
@@ -87,6 +86,7 @@ describe('UI38 LAN discovery production template without scanning', () => {
     const f = await render();
     f.page.networkStatus = { connected, connectionType }; await f.update();
     expect(f.element.querySelector('.notice.warning')?.textContent).toContain(label);
+    expect(f.element.querySelector('.network-chip, .empty-state')).toBeNull();
     expect(f.element.querySelector<HTMLButtonElement>('.scan-button')!.disabled).toBe(true);
     f.page.networkStatus = { connected: true, connectionType: 'wifi' }; await f.update();
     expect(f.element.querySelector('.notice.warning')).toBeNull();
@@ -95,12 +95,18 @@ describe('UI38 LAN discovery production template without scanning', () => {
 
   it('changes only the local preset/input and clears old results without a watch', async () => {
     const f = await render();
-    f.page.services = [service('old-fixture', '旧结果')]; await f.update();
+    f.page.services = [service('old-fixture', '旧结果')];
+    f.page.searchKeyword = '旧'; await f.update();
+    f.element.querySelector<HTMLButtonElement>('.type-presets button.active')!.click(); await f.update();
+    expect(f.page.services).toHaveLength(1);
+    expect(f.page.searchKeyword).toBe('旧');
     const mqtt = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.type-presets button'))
       .find(button => button.textContent?.includes('MQTT'))!;
     mqtt.click(); await f.update();
     expect(f.page.serviceType).toBe('_mqtt._tcp.');
     expect(f.page.services).toEqual([]);
+    expect(f.page.searchKeyword).toBe('');
+    expect(f.element.querySelector('.scan-status, .empty-state')).toBeNull();
     expect(mqtt.getAttribute('aria-pressed')).toBe('true');
     const input = f.element.querySelector<HTMLInputElement>('#service-type')!;
     input.value = '_fixture._udp.'; input.dispatchEvent(new Event('input', { bubbles: true }));
@@ -108,7 +114,7 @@ describe('UI38 LAN discovery production template without scanning', () => {
     expect(f.page.serviceType).toBe('_fixture._udp.');
   });
 
-  it('renders the existing scanning lock and elapsed result count from local state', async () => {
+  it('renders the scanning lock and elapsed time from local state', async () => {
     const f = await render();
     f.page.isScanning = true; f.page.scanElapsed = 8;
     f.page.statusMessage = '正在发现本地测试服务'; await f.update();
@@ -147,8 +153,11 @@ describe('UI38 LAN discovery production template without scanning', () => {
     expect(details.textContent).toContain('second-fixture.local.');
     expect(details.textContent).toContain('192.0.2.10');
     expect(details.textContent).toContain('/local-fixture');
+    f.page.services = [f.page.services[0]]; await f.update();
+    expect(f.element.querySelector('.empty-state')?.textContent).toContain('没有匹配的服务');
     f.element.querySelector<HTMLButtonElement>('.result-search button')!.click(); await f.update();
-    expect(f.element.querySelectorAll('.service-card')).toHaveLength(2);
+    expect(f.element.querySelectorAll('.service-card')).toHaveLength(1);
+    expect(f.element.querySelector('.empty-state')).toBeNull();
   });
 
   it('retains the scan event binding but replaces its handler before any interaction', async () => {

@@ -23,8 +23,6 @@
     "SEND_CODE": "Enviar código",
     "SESSION_ENDED": "Tu sesión ha finalizado. Vuelve a iniciar sesión.",
     "RETRY_SESSION": "No se pudo cargar tu sesión. Toca para reintentar.",
-    "CODE_PREPARING": "Preparando el código. En teléfonos antiguos puede tardar un minuto.",
-    "CODE_SENDING": "Enviando el código…",
     "CODE_CANCEL": "Cancelar",
     "SESSION_SAVE_FAILED": "No se pudo guardar la sesión. Desbloquea el teléfono y vuelve a iniciar sesión.",
     "SESSION_RESTORE_FAILED": "No se pudo leer la sesión guardada. Desbloquea el teléfono e inténtalo de nuevo.",

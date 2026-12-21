@@ -116,6 +116,7 @@ describe('UI34 support pages retain their existing data and interaction contract
       expect((save.mock.calls[0][0].keys as Record<string, string>)[group.first]).toBe(exact);
       expect(form.querySelector<HTMLButtonElement>('.save-button')?.disabled).toBe(true);
       expect(form.querySelector('[role="status"]')?.textContent).toContain('验证中');
+      expect(form.textContent?.match(/正在验证|验证中/g)).toHaveLength(1);
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
       await f.fixture.whenStable();
       expect(save).toHaveBeenCalledTimes(1); expect(validator.validateCurrentService).toHaveBeenCalledTimes(1);

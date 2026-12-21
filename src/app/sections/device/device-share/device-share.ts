@@ -305,6 +305,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
         await this.notices.showToast('成员权限已变化，请重新查看成员列表');
         return;
       }
+      if (this.permissionRole === member.role && this.displayedPermissionEdit === (member.canEditConsole === true)) {
+        this.permissionsOpen = false;
+        return;
+      }
       await this.run(member.shareId, async current => {
         let result;
         try {

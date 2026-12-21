@@ -384,21 +384,25 @@ describe('UI6 production provisioning templates and retained gates', () => {
     expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();
   });
 
-  it('keeps a revealed Key concealed, allows the original visibility action and progressively shows only the code example', async () => {
+  it('shows the Key immediately after creation and lets the owner hide it without another request', async () => {
     const f = await render(KeyDeviceGuidePage);
-    f.page.phase = 'revealed'; f.page.secretKey = '  exact-Key+/=  ';
-    f.fixture.detectChanges(); await f.fixture.whenStable();
-    expect(f.element.querySelector('.key-value-row code')?.textContent).not.toContain('exact-Key');
-    const reveal = f.element.querySelector<HTMLButtonElement>('.key-visibility')!;
-    expect(reveal.getAttribute('aria-pressed')).toBe('false');
-    reveal.click(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const device = { logicalDeviceId: 'device_a', credentialVersion: 1, locator: 'fixture-locator' };
+    f.management.createDeviceKeyV2.mockResolvedValue({ data: { device } });
+    f.management.revealDeviceKeyV2.mockResolvedValue({ data: { deviceKey: '  exact-Key+/=  ' } });
+    await f.page.createKeyDevice();
+    await f.fixture.whenStable();
     expect(f.element.querySelector('.key-value-row code')?.textContent).toBe('  exact-Key+/=  ');
-    expect(reveal.getAttribute('aria-pressed')).toBe('true');
+    expect(f.element.querySelector('[aria-live]')?.textContent).not.toContain('exact-Key');
+    const toggle = f.element.querySelector<HTMLButtonElement>('.key-visibility')!;
+    expect(toggle.getAttribute('aria-pressed')).toBe('true');
+    toggle.click(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.element.querySelector('.key-value-row code')?.textContent).not.toContain('exact-Key');
+    expect(toggle.getAttribute('aria-pressed')).toBe('false');
     const example = f.element.querySelector<HTMLDetailsElement>('.setup-example')!;
     expect(example.open).toBe(false); expect(example.querySelector('pre')?.getAttribute('tabindex')).toBe('0');
     expect(example.textContent).toContain('REPLACE_WITH_DEVICE_KEY');
     expect(example.textContent).not.toContain(f.page.secretKey);
-    expect(f.management.revealDeviceKeyV2).not.toHaveBeenCalled();
+    expect(f.management.revealDeviceKeyV2).toHaveBeenCalledExactlyOnceWith(device);
   });
 
   it('keeps native unavailability and reconfigure consequences outside the technical disclosure', async () => {

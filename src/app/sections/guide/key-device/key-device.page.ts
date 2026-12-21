@@ -41,8 +41,6 @@ type KeyDevicePhase =
   | 'revealing'
   | 'reveal-failed'
   | 'reveal-blocked'
-  | 'recent-auth-required'
-  | 'step-up-blocked'
   | 'revealed';
 
 @Component({
@@ -309,23 +307,13 @@ void loop() {
       const response = await this.deviceService.revealDeviceKeyV2(context);
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       this.secretKey = response.data.deviceKey;
-      this.keyVisible = false;
+      this.keyVisible = true;
       this.phase = 'revealed';
       void this.userService.getAllInfo().catch(() => false);
     } catch (error) {
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       this.clearSecretKey();
-      if (this.isErrorCode(error, 'DEVICE_KEY_RECENT_AUTH_REQUIRED')) {
-        this.phase = 'recent-auth-required';
-        this.keyError = this.translate.instant(
-          'DEVICE_GUIDE.KEY_RECENT_AUTH_DESCRIPTION'
-        );
-      } else if (this.isErrorCode(error, 'DEVICE_KEY_STEP_UP_UNAVAILABLE')) {
-        this.phase = 'step-up-blocked';
-        this.keyError = this.translate.instant(
-          'DEVICE_GUIDE.KEY_STEP_UP_BLOCKED_DESCRIPTION'
-        );
-      } else if (this.isTerminalV2Error(error)) {
+      if (this.isTerminalV2Error(error)) {
         this.phase = 'reveal-blocked';
         this.keyError = this.translate.instant(
           'DEVICE_GUIDE.KEY_REVEAL_BLOCKED_DESCRIPTION'

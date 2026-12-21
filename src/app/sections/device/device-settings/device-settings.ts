@@ -911,7 +911,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     } catch (error) {
       try { current(); } catch { return; }
       // A timeout can happen after commit; a retry must keep the same request id.
-      this.keyError = this.keyErrorMessage(error, '刷新失败；重试会继续同一笔刷新事务');
+      this.keyError = this.keyErrorMessage(error, '刷新失败；重试会继续同一笔刷新事务', 'rotate');
     } finally {
       this.keyOperation = '';
 
@@ -1094,13 +1094,13 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       const current = baseline ?? await boundedSettingsRead(this.management.getDisplayMetadataV2(id));
       this.assertDisplayCurrent(id, account, generation);
       if (current.logicalDeviceId !== id) throw Error('DEVICE_V2_DISPLAY_INVALID');
+      if (name === current.name) return;
       writing = true;
       const saved = await this.management.saveDisplayMetadataV2({ ...current, name });
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved);
       // A previously opened alias form must be explicitly reloaded after rename.
       this.displayMetadata = undefined;
-      await this.noticeService.showToast('设备名称已保存');
     } catch (error) {
       if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error, !writing);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
@@ -1153,7 +1153,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       const saved = await this.management.saveDisplayMetadataV2(mergeCapabilityNames(current, this.displayRows));
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved); this.displayMetadata = saved;
-      await this.noticeService.showToast('功能名称已保存，控制、自动化和定时页面共用');
+      await this.noticeService.showToast('功能名称已保存');
     } catch (error) {
       if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
@@ -1431,13 +1431,13 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
     }
   }
 
-  private keyErrorMessage(error: unknown, fallback: string): string {
+  private keyErrorMessage(error: unknown, fallback: string, operation: 'reveal' | 'rotate' = 'reveal'): string {
     if (error instanceof GatewayHttpError) {
       if (error.code === 'DEVICE_KEY_RECENT_AUTH_REQUIRED') {
-        return '为保护设备 Key，请先退出并重新登录，再重试本次操作；无需删除或重新创建设备';
+        return operation === 'rotate' ? '刷新设备 Key 需要近期登录，请先退出并重新登录' : fallback;
       }
 
-      if (error.code === 'DEVICE_KEY_STEP_UP_UNAVAILABLE') {
+      if (operation === 'rotate' && error.code === 'DEVICE_KEY_STEP_UP_UNAVAILABLE') {
         return '设备 Key 安全校验暂时不可用，请稍后重试；无需重新创建设备';
       }
 

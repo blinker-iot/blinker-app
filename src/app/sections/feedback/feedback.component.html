@@ -19,7 +19,7 @@
         <i class="fa-light fa-check"></i>
       </div>
       <h1>感谢你的反馈</h1>
-      <p>“{{ selectedTypeLabel }}”已成功提交。需要进一步了解情况时，我们会通过你填写的联系方式与你联系。</p>
+      <p>“{{ selectedTypeLabel }}”已提交。</p>
       @if (submittedDiagnosticsPreview) {
       <div class="diagnostics-section"><span class="field-label">本次提交的诊断日志</span><p class="diagnostics-note" role="status">{{ diagnosticsNotice }}</p><pre class="diagnostics-preview" tabindex="0">{{ submittedDiagnosticsPreview }}</pre></div>
       }
@@ -122,25 +122,23 @@
         </label>
       </section>
 
+      @let reviewing = submissionRecorded || submissionUnknown;
       <div class="diagnostics-section">
         <div class="diagnostics-controls">
           <label class="diagnostics-choice"><input type="checkbox" name="includeDiagnostics" [(ngModel)]="includeDiagnostics" (ngModelChange)="onDiagnosticsChange()" [disabled]="formLocked" /><span>同步提交诊断日志</span></label>
-          @if (includeDiagnostics) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics()" [disabled]="formLocked || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>刷新</button> }
+          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics()" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>刷新</button> }
         </div>
         @if (includeDiagnostics) {
         <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>
-        @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" [attr.aria-label]="submissionUnknown || submissionRecorded ? '上次提交的诊断日志' : '将发送的诊断日志'">{{ diagnosticsPreview }}</pre> }
+        @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" [attr.aria-label]="reviewing ? '上次提交的诊断日志' : '将发送的诊断日志'">{{ diagnosticsPreview }}</pre> }
         }
       </div>
+      @if (!reviewing) {
       <aside class="feedback-tips">
         <i class="fa-light fa-lightbulb-on" aria-hidden="true"></i>
-        <div>
-          <strong>提交小贴士</strong>
-          <p>提供设备型号、固件版本和复现步骤，可以帮助我们更快定位问题。</p>
-          <p>请勿填写密码、设备密钥等敏感信息。</p>
-          <p>开发相关问题也可以前往点灯官网的开发者社区交流。</p>
-        </div>
+        <p>@if (feedbackType === 'device') { 设备问题请注明型号和固件版本。 }请勿填写密码、设备密钥等敏感信息。</p>
       </aside>
+      }
 
       @if (errorMessage) {
       <div class="form-error" role="alert">
@@ -152,8 +150,10 @@
       @if (submissionUnknown) {
         <button type="button" class="diagnostics-refresh feedback-resume" (click)="resumeDraft()">已核对，恢复编辑</button>
       }
-      @if (submissionRecorded || submissionUnknown) { <button type="button" class="diagnostics-refresh" (click)="writeNewFeedback()">写新反馈</button> }
-      <button type="submit" class="primary-action" [disabled]="formLocked || (includeDiagnostics && diagnosticsLoading)">
+      @if (reviewing) {
+      <button type="button" class="diagnostics-refresh" (click)="writeNewFeedback()">写新反馈</button>
+      } @else {
+      <button type="submit" class="primary-action" [disabled]="isSubmitting || (includeDiagnostics && diagnosticsLoading)">
         @if (isSubmitting) {
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <span>正在提交</span>
@@ -167,6 +167,7 @@
         <i class="fa-light fa-floppy-disk" aria-hidden="true"></i>
         未提交的内容会自动保存在本机
       </p>
+      }
     </form>
     }
   </main>

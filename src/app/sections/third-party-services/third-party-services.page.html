@@ -12,16 +12,6 @@
     <section class="service-section" aria-labelledby="weather-services-heading">
     <h2 class="section-label" id="weather-services-heading">天气服务设置</h2>
     <form class="service-card" aria-labelledby="weather-services-heading" (ngSubmit)="saveWeatherServices()" novalidate>
-      <div class="service-card-heading">
-        <span class="service-icon" aria-hidden="true">
-          <i class="fa-light fa-cloud-sun"></i>
-        </span>
-        <div>
-          <strong>天气服务</strong>
-          <p>所有密钥都会保存，调用时只使用下方选中的服务。</p>
-        </div>
-      </div>
-
       <label class="field-label" for="active-weather-provider">
         <span>当前生效服务</span>
       </label>
@@ -43,7 +33,7 @@
         ></i>
       </span>
       <small class="selector-help">
-        未选中的服务密钥仍会记录，但不会用于天气服务请求。
+        所有密钥都会保存，天气查询只使用选中的服务。
       </small>
 
       @for (provider of weatherProviders; track provider.id) {
@@ -108,13 +98,8 @@
         class="save-button"
         [disabled]="weatherValidationStatus === 'validating'"
       >
-        @if (weatherValidationStatus === 'validating') {
-        <i class="fa-light fa-circle-notch fa-spin" aria-hidden="true"></i>
-        正在验证
-        } @else {
         <i class="fa-light fa-floppy-disk" aria-hidden="true"></i>
         保存并验证天气服务
-        }
       </button>
 
       @if (hasSavedWeatherKeys) {
@@ -138,16 +123,6 @@
       (ngSubmit)="saveGeolocationServices()"
       novalidate
     >
-      <div class="service-card-heading">
-        <span class="service-icon" aria-hidden="true">
-          <i class="fa-light fa-map-location-dot"></i>
-        </span>
-        <div>
-          <strong>地理信息服务</strong>
-          <p>所有密钥都会保存，地图与地址解析只使用选中的服务。</p>
-        </div>
-      </div>
-
       <label class="field-label" for="active-geolocation-provider">
         <span>当前生效服务</span>
       </label>
@@ -169,7 +144,7 @@
         ></i>
       </span>
       <small class="selector-help">
-        未选中的服务密钥仍会记录，但不会用于地理信息服务请求。
+        所有密钥都会保存，地图与地址解析只使用选中的服务。
       </small>
 
       @for (provider of geolocationProviders; track provider.id) {
@@ -236,13 +211,8 @@
         class="save-button"
         [disabled]="geolocationValidationStatus === 'validating'"
       >
-        @if (geolocationValidationStatus === 'validating') {
-        <i class="fa-light fa-circle-notch fa-spin" aria-hidden="true"></i>
-        正在验证
-        } @else {
         <i class="fa-light fa-floppy-disk" aria-hidden="true"></i>
         保存并验证地理信息服务
-        }
       </button>
 
       @if (hasSavedGeolocationKeys) {

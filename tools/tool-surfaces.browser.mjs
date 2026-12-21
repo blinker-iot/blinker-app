@@ -103,12 +103,12 @@ export function toolStates() {
       { type: '_googlecast._tcp.', label: 'Chromecast', icon: 'fa-display' },
       { type: '_airplay._tcp.', label: 'AirPlay', icon: 'fa-airplay' },
     ], serviceType: '_http._tcp.', domain: 'local.', isScanning: false, scanElapsed: 10,
-    searchKeyword: '', errorMessage: '', statusMessage: '本地呈现夹具：准备发现 HTTP 服务' };
+    searchKeyword: '', errorMessage: '', statusMessage: '' };
   const otaBase = { isBusy: false, firmwareFile: null, state: 'idle', isScanning: false,
     progress: 0, statusMessage: '本地呈现夹具：等待开始', statusDetail: localFixture.failure,
     canUpload: false, bytesSent: 524288, speedText: '本地夹具：12 KB/s', canCancelUpload: false };
   const bleBase = { ...otaBase, updateType: 'flash', selectedDevice: null, devices: [], scanButtonLabel: '扫描附近设备' };
-  const wifiBase = { ...otaBase, targets: [], selectedTargetId: '', useHttps: false, host: '', port: 8080,
+  const wifiBase = { ...otaBase, signed: { android: false }, signedMode: false, targets: [], selectedTargetId: '', useHttps: false, host: '', port: 8080,
     uploadPath: '/local-fixture-only', username: 'LOCAL_PRESENTATION_ONLY', password: '', passwordVisible: false,
     timeoutSeconds: 60, targetPreview: '本地夹具：未填写地址' };
   const gatewayBase = { available: true, edgeHubLogicalDeviceId: 'LOCAL_STATIC_ONLY_HUB',
@@ -118,7 +118,7 @@ export function toolStates() {
   return [
     { kind: 'lan', name: 'offline', model: { ...lanBase, networkStatus: { connected: false, connectionType: 'none' }, networkLabel: '未连接网络', canStartScan: false } },
     { kind: 'lan', name: 'unsupported', model: { ...lanBase, nativeSupported: false, canStartScan: false } },
-    { kind: 'lan', name: 'busy', model: { ...lanBase, isScanning: true } },
+    { kind: 'lan', name: 'busy', model: { ...lanBase, isScanning: true, statusMessage: '正在发现 HTTP 服务…' } },
     { kind: 'lan', name: 'error', model: { ...lanBase, errorMessage: localFixture.failure } },
     { kind: 'lan', name: 'results', model: { ...lanBase, services: [service, { ...service, id: 'local-static-only-2', resolved: false }],
       visibleServices: [service, { ...service, id: 'local-static-only-2', resolved: false }], searchKeyword: '本地夹具' } },

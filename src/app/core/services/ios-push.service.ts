@@ -1,11 +1,11 @@
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
-import { Injectable, OnDestroy, signal } from '@angular/core';
+import { Injectable, OnDestroy } from '@angular/core';
 import { KeychainAccess, SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { App } from '@capacitor/app';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import CryptoJS from 'crypto-js';
-import { EMPTY, filter, firstValueFrom, from, fromEvent, type Observable, skip, Subject, Subscription, takeUntil, timeout } from 'rxjs';
+import { EMPTY, filter, firstValueFrom, from, type Observable, skip, Subject, Subscription, takeUntil, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -13,13 +13,6 @@ import { GatewayHttpError } from '../model/response.model';
 import { AppVisibilityService } from './app-visibility.service';
 import { type AuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
-
-export interface NotificationRecovery {
-  readonly label: string;
-  readonly cleanupOnly?: boolean;
-  readonly renewOnly?: boolean;
-  confirm(signal: AbortSignal): Promise<string>;
-}
 
 interface Owner extends AuthSessionScope {
   account: string;
@@ -43,13 +36,6 @@ const LEGACY_BUNDLE = 'iot.diandeng.tech';
 type PushBundle = typeof IOS_BUNDLE | typeof LEGACY_BUNDLE;
 const ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const DEVICE_TOKEN = /^(?:[0-9a-f]{2}){16,256}$/i;
-const RETRY = '暂时无法连接通知服务，请稍后再试。站内消息仍可查看。';
-const DISABLED = '此服务器暂未开放 iOS 通知，仍可查看站内消息。';
-const BUNDLE_MISMATCH = '通知服务与当前应用版本不匹配，请联系管理员。站内消息仍可查看。';
-const CHANGED = '账号或页面已变化，请重新确认。';
-const DENIED = '请在系统设置中允许点灯发送通知，再回来确认。';
-const REPLACED = '当前通知安装已失效，如需继续接收，请重新确认启用。';
-const IN_USE = '此设备仍绑定其他通知安装。请先在原账号退出登录，或等旧绑定过期后再确认启用。';
 const IO_MS = 10_000;
 const RENEW_MS = 24 * 60 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
@@ -74,13 +60,9 @@ function bounded<T>(promise: Promise<T>): Promise<T> {
 }
 
 // Replaces only the notification service module in the iOS QA build. The
-// inbox, notification confirmation, logout and tap router use the same API.
+// inbox, logout and tap router use the same API.
 @Injectable({ providedIn: 'root' })
 export class NtfyService implements OnDestroy {
-  private readonly pending = signal(false);
-  private readonly denied = signal(false);
-  readonly confirmationPending = this.pending.asReadonly();
-  readonly notificationPermissionRequired = this.denied.asReadonly();
   private readonly incoming = new Subject<string>();
   private readonly actions = new Subject<string>();
   private readonly sessionEnded = new Subject<void>();
@@ -98,13 +80,12 @@ export class NtfyService implements OnDestroy {
   private session?: Session;
   private installation?: Installation;
   private verified = false;
-  private storageLoaded = false;
+  private canPrompt = true;
   private tokenDigest?: string;
   private confirmedAt?: number;
   private failedPost?: { digest: string; at: number };
   private waiting?: (token?: string) => void;
   private tail = Promise.resolve();
-  private lastHint?: string;
   private busy = false;
 
   constructor(
@@ -119,7 +100,6 @@ export class NtfyService implements OnDestroy {
       || !('iosPushQA' in environment && environment.iosPushQA)
       || !environment.deployment.messages || !environment.deployment.notifications) return;
     const scope = this.subscriptions = new Subscription();
-    this.pending.set(true);
     this.ready = this.setup(scope);
     return this.ready;
   }
@@ -164,7 +144,6 @@ export class NtfyService implements OnDestroy {
       scope.unsubscribe();
       this.subscriptions = undefined;
       this.forget();
-      this.lastHint = RETRY;
     }
   }
 
@@ -203,12 +182,9 @@ export class NtfyService implements OnDestroy {
     this.waiting?.();
     this.session = undefined;
     this.installation = undefined;
-    this.lastHint = this.tokenDigest = undefined;
+    this.tokenDigest = undefined;
     this.confirmedAt = this.failedPost = undefined;
     this.verified = false;
-    this.storageLoaded = false;
-    this.pending.set(true);
-    this.denied.set(false);
     this.seen.clear();
     this.hints = [];
   }
@@ -234,68 +210,67 @@ export class NtfyService implements OnDestroy {
       this.flush();
       return;
     }
+    if (this.session && this.busy) return;
     const session = this.session ??= live;
-    if (this.busy) return;
     await this.serial(async () => {
-      if (!this.current(session) || !this.visibility.active.value) return;
+      const valid = () => this.current(session) && this.visibility.active.value && this.data.userDataLoader.value;
+      if (!valid()) return;
+      this.busy = true;
       try {
         if (!this.installation) {
           const saved = await bounded(SecureStorage.get(STORAGE_KEY, false, false));
-          if (!this.current(session)) return;
-          this.storageLoaded = true;
+          if (!valid()) return;
           if (saved !== null) {
             const row = saved as unknown as Installation;
-            if (!same(row, session) || row.retired || !uuid(row.installationId) || !uuid(row.key)
+            if (!same(row, session) || !uuid(row.installationId) || !uuid(row.key)
               || (row.serverId !== undefined && !uuid(row.serverId))) {
               this.hints = [];
-              await this.stopLocal();
-              return;
-            }
-            this.installation = row;
+              if (!await this.stopLocal() || !valid()) return;
+            } else this.installation = row;
           }
         }
-        if (this.installation?.tokenInUse) {
-          this.hints = [];
-          this.fail(IN_USE);
-          return;
-        }
-        if (!this.installation?.serverId || this.installation.retired) {
-          if (this.denied() && resume) {
-            const permission = await bounded(PushNotifications.checkPermissions());
-            if (this.current(session)) this.denied.set(permission.receive === 'denied');
-          }
+        if (this.installation?.tokenInUse || this.installation?.retired) {
           this.hints = [];
           return;
         }
-        await this.enable(session, undefined);
+        const bundleId = await this.pushBundle();
+        if (!valid()) return;
+        let permission = await bounded(PushNotifications.checkPermissions());
+        if (!valid()) return;
+        const prompt = this.canPrompt && permission.receive === 'prompt';
+        this.canPrompt = false;
+        if (prompt) {
+          permission = await bounded(PushNotifications.requestPermissions());
+          // A system permission dialog may temporarily make the scene inactive.
+          if (!this.visibility.active.value) {
+            await firstValueFrom(this.visibility.active.pipe(filter(Boolean), timeout(IO_MS)));
+          }
+          if (!valid()) return;
+        }
+        if (permission.receive !== 'granted') {
+          this.verified = false;
+          this.hints = [];
+          return;
+        }
+        if (!this.installation) {
+          const { account, authority, region } = session;
+          const fresh = { account, authority, region, installationId: newId(), key: newId() };
+          await this.save(fresh);
+          if (!valid()) return;
+          this.installation = fresh;
+        }
+        const record = this.installation;
+        // Only the registration event carries the APNs token.
+        const token = await this.requestToken();
+        if (!valid() || record !== this.installation) return;
+        if (token) await this.bind(session, record, token, bundleId);
+        else this.verified = false;
       } catch {
-        if (this.current(session)) this.fail(RETRY);
+        if (this.current(session)) this.verified = false;
+      } finally {
+        this.busy = false;
       }
     });
-  }
-
-  async prepareNotificationRecovery(): Promise<NotificationRecovery | string> {
-    await this.init();
-    if (!this.subscriptions) return RETRY;
-    // A failed storage read must never authorize replacing an existing row.
-    await this.tail;
-    if (!this.storageLoaded) {
-      await this.reconcile(true);
-      if (!this.storageLoaded) return RETRY;
-    }
-    const session = this.session;
-    if (!session || !this.current(session) || !this.pending() || !this.visibility.active.value
-      || !this.data.userDataLoader.value) return CHANGED;
-    let used = false;
-    return {
-      label: this.lastHint ?? '为当前账号启用 iOS 系统通知？',
-      confirm: (signal: AbortSignal) => {
-        if (used || signal.aborted || !this.current(session) || !this.pending() || this.busy
-          || !this.visibility.active.value) return Promise.resolve(CHANGED);
-        used = true;
-        return this.serial(() => this.enable(session, signal));
-      },
-    };
   }
 
   private async save(record: Installation): Promise<void> {
@@ -306,70 +281,12 @@ export class NtfyService implements OnDestroy {
       false, false, KeychainAccess.whenUnlockedThisDeviceOnly));
   }
 
-  private fail(hint: string): string {
-    this.lastHint = hint;
-    this.pending.set(true);
-    this.verified = false;
-    return hint;
-  }
-
   // The same web bundle can run in either native app. Never infer the APNs
   // topic from the web build, and don't hold up logout if the bridge stalls.
-  private async pushBundle(signal?: AbortSignal): Promise<{ id: PushBundle } | { error: string }> {
-    try {
-      const { id } = await firstValueFrom(from(App.getInfo()).pipe(
-        timeout(IO_MS), takeUntil(this.sessionEnded), takeUntil(signal ? fromEvent(signal, 'abort') : EMPTY),
-      ));
-      if (id === IOS_BUNDLE || id === LEGACY_BUNDLE) return { id };
-      return { error: '此安装包不支持 iOS 通知，请核对点灯版本。站内消息仍可查看。' };
-    } catch {
-      return { error: '暂时无法读取应用标识，请稍后重试。站内消息仍可查看。' };
-    }
-  }
-
-  private async enable(session: Session, confirmation?: AbortSignal): Promise<string> {
-    const valid = () => this.current(session) && !confirmation?.aborted && this.visibility.active.value;
-    if (!valid() || !this.data.userDataLoader.value || (confirmation && !this.pending())) return CHANGED;
-    this.busy = true;
-    try {
-      const bundle = await this.pushBundle(confirmation);
-      if (!valid()) return CHANGED;
-      if ('error' in bundle) return this.fail(bundle.error);
-      let permission = await bounded(PushNotifications.checkPermissions());
-      if (!valid()) return CHANGED;
-      if (permission.receive === 'prompt' && confirmation) {
-        permission = await bounded(PushNotifications.requestPermissions());
-        // A system permission dialog may temporarily make the scene inactive.
-        if (!this.visibility.active.value) {
-          await firstValueFrom(this.visibility.active.pipe(filter(Boolean), timeout(IO_MS)));
-        }
-      }
-      if (!this.current(session) || confirmation?.aborted) return CHANGED;
-      this.denied.set(permission.receive === 'denied');
-      if (permission.receive !== 'granted') return this.fail(DENIED);
-      if (!valid()) return CHANGED;
-      if (!this.installation || this.installation.retired) {
-        if (!confirmation) return RETRY;
-        const { account, authority, region } = session;
-        const fresh = { account, authority, region, installationId: newId(), key: newId() };
-        await this.save(fresh);
-        if (!valid()) return CHANGED;
-        this.installation = fresh;
-        this.tokenDigest = undefined;
-        this.confirmedAt = this.failedPost = undefined;
-      }
-      const record = this.installation;
-      // register() merely schedules native registration; only its event
-      // carries the APNs token, including when iOS has rotated it.
-      const token = await this.requestToken();
-      if (!valid() || record !== this.installation) return CHANGED;
-      if (!token) return this.fail(RETRY);
-      return await this.bind(session, record, token, bundle.id, confirmation);
-    } catch {
-      return this.current(session) ? this.fail(RETRY) : CHANGED;
-    } finally {
-      this.busy = false;
-    }
+  private async pushBundle(): Promise<PushBundle> {
+    const { id } = await firstValueFrom(from(App.getInfo()).pipe(timeout(IO_MS), takeUntil(this.sessionEnded)));
+    if (id !== IOS_BUNDLE && id !== LEGACY_BUNDLE) throw new Error('Unsupported iOS bundle');
+    return id;
   }
 
   private requestToken(): Promise<string | undefined> {
@@ -401,14 +318,13 @@ export class NtfyService implements OnDestroy {
       if (!this.current(session) || this.installation !== record || record.retired || record.tokenInUse
         || !record.serverId || !this.visibility.active.value) return;
       try {
-        const bundle = await this.pushBundle();
+        const bundleId = await this.pushBundle();
         if (!this.current(session) || this.installation !== record || !this.visibility.active.value) return;
-        if ('error' in bundle) { this.fail(bundle.error); return; }
         const permission = await bounded(PushNotifications.checkPermissions());
         if (!this.current(session)) return;
-        if (permission.receive === 'granted') await this.bind(session, record, token, bundle.id);
-        else { this.denied.set(permission.receive === 'denied'); this.fail(DENIED); }
-      } catch { if (this.current(session)) this.fail(RETRY); }
+        if (permission.receive === 'granted') await this.bind(session, record, token, bundleId);
+        else this.verified = false;
+      } catch { if (this.current(session)) this.verified = false; }
     });
   }
 
@@ -423,17 +339,17 @@ export class NtfyService implements OnDestroy {
     return row.id;
   }
 
-  private async bind(session: Session, record: Installation, token: string, bundleId: PushBundle, signal?: AbortSignal): Promise<string> {
+  private async bind(session: Session, record: Installation, token: string, bundleId: PushBundle): Promise<void> {
     const valid = () => this.current(session) && this.installation === record && !record.retired;
     // Capacitor origins may not expose SubtleCrypto. The fingerprint lives
     // only for this JS session and is never used as an access credential.
     const digest = CryptoJS.SHA256(token).toString();
-    if (!valid() || signal?.aborted || !this.visibility.active.value) return CHANGED;
+    if (!valid() || !this.visibility.active.value || !this.data.userDataLoader.value) return;
     // Reconfirm a long-lived foreground session well before server expiry.
-    // A token change or explicit user action bypasses transient backoff.
+    // A token change bypasses transient backoff.
     const now = Date.now();
-    if (!signal && this.failedPost?.digest === digest && now >= this.failedPost.at
-      && now - this.failedPost.at < RETRY_DELAY_MS) return this.lastHint ?? RETRY;
+    if (this.failedPost?.digest === digest && now >= this.failedPost.at
+      && now - this.failedPost.at < RETRY_DELAY_MS) return;
     if (digest !== this.tokenDigest || !this.verified || this.confirmedAt === undefined
       || now < this.confirmedAt || now - this.confirmedAt >= RENEW_MS) {
       try {
@@ -446,48 +362,39 @@ export class NtfyService implements OnDestroy {
         ).pipe(timeout(IO_MS)));
         // Preserve the ID for a serialized logout racing this response.
         record.serverId = this.validate(response, record, 'active');
-        if (!valid()) return CHANGED;
-        delete record.tokenInUse;
+        if (!valid()) return;
         await this.save(record);
-        if (!valid()) return CHANGED;
+        if (!valid()) return;
         this.tokenDigest = digest;
         this.confirmedAt = Date.now();
         this.failedPost = undefined;
       } catch (error) {
-        if (!valid()) return CHANGED;
+        if (!valid()) return;
+        this.verified = false;
         const status = error instanceof GatewayHttpError ? error.httpStatus
           : error instanceof HttpErrorResponse ? error.status : 0;
-        const code = error instanceof GatewayHttpError ? error.code
-          : error instanceof HttpErrorResponse ? error.error?.errorCode ?? error.error?.code : undefined;
         if (status === 409) {
+          const code = error instanceof GatewayHttpError ? error.code
+            : error instanceof HttpErrorResponse ? error.error?.errorCode ?? error.error?.code : undefined;
           // A different live owner must revoke its own installation. Never
           // adopt an ID from an error or reissue our key to compete with it.
-          const inUse = code === 'NOTIFICATION_APNS_TOKEN_IN_USE';
-          if (inUse) record.tokenInUse = true;
-          else {
-            delete record.tokenInUse;
-            record.retired = true;
-          }
+          if (code === 'NOTIFICATION_APNS_TOKEN_IN_USE') record.tokenInUse = true;
+          else record.retired = true;
           this.hints = [];
-          this.fail(inUse ? IN_USE : REPLACED);
           await this.save(record);
-          return this.current(session) ? (inUse ? IN_USE : REPLACED) : CHANGED;
+          return;
         }
         this.failedPost = { digest, at: Date.now() };
-        if (status === 503 && code === 'NOTIFICATION_APNS_APP_MISMATCH') return this.fail(BUNDLE_MISMATCH);
-        return this.fail(status === 503 ? DISABLED : RETRY);
+        return;
       }
     }
-    this.lastHint = undefined;
-    this.pending.set(false);
     this.verified = true;
     this.flush();
-    return '已启用 iOS 系统通知。';
   }
 
   private receive(data: unknown, tap: boolean): void {
     if (!this.subscriptions || this.destroyed || this.logoutEpoch === this.data.sessionEpoch || this.installation?.tokenInUse
-      || !data || typeof data !== 'object') return;
+      || this.installation?.retired || !data || typeof data !== 'object') return;
     const { installation_id: installation, sequence_id: message } = data as Record<string, unknown>;
     if (!uuid(installation) || !uuid(message)) return;
     if (this.data.authRestoreCompleted.value && !this.data.auth?.accessToken) return;
@@ -508,7 +415,7 @@ export class NtfyService implements OnDestroy {
   private flush(): void {
     const session = this.session;
     if (!session || !this.current(session) || !this.verified || !this.visibility.active.value
-      || !this.data.userDataLoader.value || this.denied()) return;
+      || !this.data.userDataLoader.value) return;
     for (const hint of this.hints.splice(0)) {
       if (!this.current(session) || !this.verified || !this.visibility.active.value) break;
       if (hint.installation !== this.installation?.serverId || this.installation.retired) continue;

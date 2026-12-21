@@ -299,6 +299,18 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
 
+  it('keeps the open alias draft editable when the trimmed device name is unchanged', async () => {
+    const f = harness();
+    await f.page.loadDisplayMetadata();
+    f.page.displayRows[0].displayName = '电源';
+    await f.page.saveName('  Hybrid light  ');
+    expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.page.canSaveDisplay).toBe(true);
+    expect(f.page.displayRows[0].displayName).toBe('电源');
+    f.page.ngOnDestroy();
+  });
+
   it('renames through V2 CAS and preserves existing shared capability aliases', async () => {
     const f = harness();
     const current = { logicalDeviceId, revision: 3, name: 'Hybrid light', capabilities: [
@@ -308,6 +320,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.saveDisplayMetadataV2).toHaveBeenCalledExactlyOnceWith({ ...current, name: '客厅灯' });
     expect(f.data.updateDeviceV2DisplayMetadata).toHaveBeenCalledWith({ ...current, revision: 4, name: '客厅灯' });
     expect(f.device.config.customName).toBe('客厅灯');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
 
@@ -469,15 +482,13 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(device.deviceKey).toBeUndefined();
   });
 
-  it.each([
-    [403, 'DEVICE_KEY_RECENT_AUTH_REQUIRED', '请先退出并重新登录'],
-    [503, 'DEVICE_KEY_STEP_UP_UNAVAILABLE', '安全校验暂时不可用'],
-    [403, 'DEVICE_FORBIDDEN', '只有设备所有者'],
-  ])('distinguishes Key reveal errors %s/%s without changing identity or authorization', async (httpStatus, code, hint) => {
+  it('keeps the current identity and device when the owner check rejects a Key read', async () => {
     const f = harness(), original = structuredClone(f.device), originalAuth = f.data.auth;
-    f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({ httpStatus, code, message: 'Rejected' }));
+    f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({
+      httpStatus: 403, code: 'DEVICE_FORBIDDEN', message: 'Rejected',
+    }));
     await f.page.revealKey();
-    expect(f.page.keyError).toContain(hint);
+    expect(f.page.keyError).toContain('只有设备所有者');
     expect(f.page.secretKey).toBe('');
     expect(f.page.keyVisible).toBe(false);
     expect(f.page.keyBusy).toBe(false);
@@ -522,14 +533,14 @@ describe('DeviceSettingsPage V2 access flow', () => {
     f.page.ngOnDestroy();
   });
 
-  it('does not copy a Key after a recent-auth rejection', async () => {
+  it('does not copy a Key or tell the owner to log out if an older gateway blocks the read', async () => {
     const f = harness(), copy = vi.spyOn(f.page as any, 'writeClipboard');
     f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({
       httpStatus: 403, code: 'DEVICE_KEY_RECENT_AUTH_REQUIRED', message: 'Rejected',
     }));
     await f.page.copyKey();
     expect(copy).not.toHaveBeenCalled();
-    expect(f.page.keyError).toContain('请先退出并重新登录');
+    expect(f.page.keyError).toContain('无法读取设备 Key');
     f.page.ngOnDestroy();
   });
 
@@ -540,7 +551,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     }));
     try {
       await f.page.showAuthKey();
-      expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('请先退出并重新登录'));
+      expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('设备密钥读取失败'));
       expect(log).not.toHaveBeenCalled();
       expect(f.page.showKey).toBe(false);
     } finally { log.mockRestore(); f.page.ngOnDestroy(); }

@@ -3,11 +3,12 @@ import {
   Input,
   OnInit,
   OnDestroy,
-  HostBinding,
+  inject,
   ChangeDetectionStrategy,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { tipOptions } from '../../model/tip.model';
+import { TipService } from '../../services/tip.service';
 
 @Component({
   standalone: true,
@@ -20,7 +21,7 @@ import { tipOptions } from '../../model/tip.model';
 export class BTipComponent implements OnInit, OnDestroy {
   @Input() tip: tipOptions;
 
-  @HostBinding('class.notice-collapsed') collapsed = false;
+  private readonly tips = inject(TipService);
 
   hide = false;
   private closeTimer?: number;
@@ -60,7 +61,7 @@ export class BTipComponent implements OnInit, OnDestroy {
     if (this.hide) return;
     this.hide = true;
     this.collapseTimer = window.setTimeout(() => {
-      this.collapsed = true;
+      this.tips.hide(this.tip);
     }, 220);
   }
 }

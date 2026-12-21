@@ -23,8 +23,6 @@
     "SEND_CODE": "發送驗證碼",
     "SESSION_ENDED": "登入狀態已失效，請重新登入。",
     "RETRY_SESSION": "暫時無法讀取登入資料，點此重試",
-    "CODE_PREPARING": "正在準備驗證碼，舊手機可能需要一分鐘。",
-    "CODE_SENDING": "正在傳送驗證碼…",
     "CODE_CANCEL": "取消",
     "SESSION_SAVE_FAILED": "手機未能儲存登入資料，請解鎖手機後重新登入。",
     "SESSION_RESTORE_FAILED": "暫時無法讀取登入資料，請解鎖手機後重試。",

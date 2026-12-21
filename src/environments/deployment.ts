@@ -11,7 +11,7 @@ export interface DeploymentCapabilities {
 }
 
 export const cloudBetaCapabilities: DeploymentCapabilities = Object.freeze({
-  notifications: false, messages: false, tasks: false, automation: false,
+  notifications: true, messages: true, tasks: false, automation: false,
   directAccess: false, directedSharing: false, consoleLinks: false,
 });
 

@@ -11,20 +11,20 @@
       <ion-button class="text-action" [disabled]="saving" (click)="switchMode()" [attr.aria-pressed]="editMode">
         {{ editMode ? '完成' : '编辑' }}
       </ion-button>
-      }
-      <ion-button [disabled]="!loaded || saving" (click)="addRoom()" aria-label="新建区域">
+      <ion-button [disabled]="saving" (click)="addRoom()" aria-label="新建区域">
         <i class="fa-light fa-plus" aria-hidden="true"></i>
       </ion-button>
+      }
     </ion-buttons>
   </ion-toolbar>
 </ion-header>
 
 <ion-content fullscreen="true">
   <main>
-    <p class="hint">按区域整理设备。编辑时可调整顺序，删除区域不会删除设备。</p>
-
     @if (saving) {
     <p class="save-status" role="status">正在保存区域设置…</p>
+    } @else if (loaded && editMode && roomDataList.length > 1) {
+    <p class="hint">拖动右侧手柄调整区域顺序。</p>
     }
 
     @if (error) {

@@ -72,9 +72,9 @@
   }
   @if (view === 'editor') {
     <div class="editor workflow-stack">
-      <section class="surface-card form-section" aria-label="自动化名称"><h2>名称</h2>
-      <ion-input label="名称" labelPlacement="stacked" maxlength="80" placeholder="例如：关灯后打开风扇" [(ngModel)]="name" [disabled]="automation.state().busy" />
-      @if (!validName) { <p class="hint">请输入 1～80 个字符的名称，不包含控制字符。</p> }
+      <section class="surface-card form-section" aria-label="自动化名称">
+      <ion-input label="名称" labelPlacement="stacked" maxlength="80" placeholder="例如：关灯后打开风扇" [(ngModel)]="name" #ruleName="ngModel" [disabled]="automation.state().busy" />
+      @if ((ruleName.dirty || editing) && !validName) { <p class="hint">请输入 1～80 个字符的名称，不包含控制字符。</p> }
       @if (!editing && !automation.state().ready && !automation.state().busy) {
         <ion-button fill="outline" (click)="automation.refresh()">重新查询自动化</ion-button>
       }

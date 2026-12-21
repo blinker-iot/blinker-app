@@ -18,7 +18,7 @@
       </button>
       <div class="device-summary">
         <div class="device-name-row">
-          <h1>{{ device.config.customName }}</h1>
+          <h1 aria-live="polite">{{ device.config.customName }}</h1>
 
           @if (isSharedDevice) {
           <span class="shared-device-badge" role="img" aria-label="别人共享的设备" title="别人共享的设备">

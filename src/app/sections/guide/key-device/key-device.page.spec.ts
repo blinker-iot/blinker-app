@@ -150,7 +150,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
   const pending = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24),
     snapshot: { deviceName: 'old', displayName: 'Lamp' } };
 
-  it('consumes the detail tap once, then uses the normal masked reveal and waiting device page', async () => {
+  it('consumes the detail tap once, then uses the normal reveal and waiting device page', async () => {
     const { page, imports, router, dataService, deviceService, navController } = createHarness(pending);
     const info = requestLegacyKey(dataService as any, pending);
     router.lastSuccessfulNavigation.mockReturnValue({ extras: { info } });
@@ -169,7 +169,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
       { sourceCollection: 'devices', sourceId: pending.sourceId });
     expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledOnce();
     expect(page.phase).toBe('revealed');
-    expect(page.keyVisible).toBe(false);
+    expect(page.keyVisible).toBe(true);
     await page.finishKeySetup();
     expect(navController.navigateRoot).toHaveBeenCalledWith('/device/logical%2Fdevice%20%231');
     expect(page.secretKey).toBe('');
@@ -281,7 +281,9 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     const { page, deviceService } = createHarness();
     deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
     deviceService.revealDeviceKeyV2
-      .mockRejectedValueOnce(new Error('temporary failure'))
+      .mockRejectedValueOnce(new GatewayHttpError({
+        httpStatus: 503, code: 'DEVICE_KEY_STEP_UP_UNAVAILABLE', message: 'temporary failure',
+      }))
       .mockResolvedValueOnce(revealResponse());
 
     await page.createKeyDevice();
@@ -538,55 +540,6 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     expect(deviceService.createDeviceKeyV2).toHaveBeenCalledTimes(1);
     expect(deviceService.revealDeviceKeyV2).not.toHaveBeenCalled();
     page.ngOnDestroy();
-  });
-
-  it('retains the created device when recent authentication is required without replaying create or reveal', async () => {
-    const { page, deviceService, navController, userService, dataService } = createHarness();
-    deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
-    deviceService.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({
-      httpStatus: 403, code: 'DEVICE_KEY_RECENT_AUTH_REQUIRED', message: 'Recent authentication required',
-    }));
-    const originalAuth = dataService.auth;
-
-    await page.createKeyDevice();
-    await page.createKeyDevice();
-    await page.retryReveal();
-
-    expect(page.phase).toBe('recent-auth-required');
-    expect(page.keyError).toBe('DEVICE_GUIDE.KEY_RECENT_AUTH_DESCRIPTION');
-    expect(page.secretKey).toBe('');
-    expect(page.showsCreateForm).toBe(false);
-    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledTimes(1);
-    expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledTimes(1);
-    expect(dataService.auth).toBe(originalAuth);
-    expect(navController.navigateRoot).not.toHaveBeenCalled();
-
-    await page.finishKeySetup();
-    expect(userService.getAllInfo).toHaveBeenCalledTimes(1);
-    expect(navController.navigateRoot).toHaveBeenCalledWith('/device/logical%2Fdevice%20%231');
-    expect(deviceService.createDevice).not.toHaveBeenCalled();
-    page.ngOnDestroy();
-  });
-
-  it('blocks step-up unavailable without retrying or falling back', async () => {
-    const { page, deviceService } = createHarness();
-    deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
-    deviceService.revealDeviceKeyV2.mockRejectedValue(
-      new GatewayHttpError({
-        httpStatus: 503,
-        code: 'DEVICE_KEY_STEP_UP_UNAVAILABLE',
-        message: 'step-up unavailable',
-      })
-    );
-
-    await page.createKeyDevice();
-    await page.retryReveal();
-
-    expect(page.phase).toBe('step-up-blocked');
-    expect(page.secretKey).toBe('');
-    expect(deviceService.createDeviceKeyV2).toHaveBeenCalledTimes(1);
-    expect(deviceService.revealDeviceKeyV2).toHaveBeenCalledTimes(1);
-    expect(deviceService.createDevice).not.toHaveBeenCalled();
   });
 
   it('treats terminal reveal responses as blocked without a retry action', async () => {
