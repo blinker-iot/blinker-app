@@ -114,6 +114,81 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['opening', 'editing', 'offline'])('rechecks a member hint lost while %s even without a pending link', async reason => {
+    const f = fixture();
+    const before = { ...ownerList(), shares: [member] };
+    f.data.share.byDevice = { 'device-one': before };
+    f.sharing.listDevice.mockResolvedValue(ownerList());
+    let settle!: (value: unknown) => void;
+    if (reason === 'opening') f.sharing.listDevice.mockReturnValueOnce(new Promise(done => { settle = done; }));
+    if (reason === 'offline') f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+    const opening = reason === 'opening' ? f.page.ionViewWillEnter() : undefined;
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      if (reason === 'editing') f.page.editPermissions(member);
+      if (reason === 'offline') await expect(check(true, () => true)).rejects.toThrow('offline');
+      else await check(true, () => true);
+      if (reason === 'opening') { settle(before); await opening; }
+      if (reason === 'editing') {
+        expect(f.sharing.listDevice).not.toHaveBeenCalled();
+        expect(f.page.permissionsOpen).toBe(true);
+        f.page.permissionsOpen = false;
+      }
+      expect(f.page.activeShares).toEqual([member]);
+      f.sharing.listDevice.mockClear();
+      await check(false, () => true);
+      expect(f.page.activeShares).toEqual([]);
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+      expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+      expect(f.sharing.updateShare).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['pause', 'account', 'leave'])('discards the deferred member hint after %s', async reason => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList() };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      let active = true;
+      f.page.permissionsOpen = true;
+      await check(true, () => active);
+      f.page.permissionsOpen = false;
+      if (reason === 'pause') active = false;
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'leave') {
+        f.page.ionViewWillLeave();
+        await f.page.ionViewWillEnter();
+        f.page.ionViewDidEnter();
+        f.sharing.listDevice.mockClear();
+      }
+      await f.sharing.watchOwnerChanges.mock.calls.at(-1)![0](false, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('does not restore a retired grant from a delayed initial read over a newer owner snapshot', async () => {
+    const f = fixture();
+    const before = { ...ownerList(), shares: [member] };
+    const fresh = { ...ownerList(), shares: [{ ...member, version: 2, state: 'revoked' }] };
+    f.data.share.byDevice = { 'device-one': before };
+    let settle!: (value: unknown) => void;
+    f.sharing.listDevice.mockReturnValueOnce(new Promise(done => { settle = done; }));
+    const opening = f.page.ionViewWillEnter();
+    expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+    f.data.share.byDevice = { 'device-one': fresh };
+    settle(before);
+    await opening;
+    expect(f.page.access).toBe(fresh);
+    expect(f.page.activeShares).toEqual([]);
+    expect(f.page.membersLoading).toBe(false);
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
   it('closes unchanged member permissions silently but still saves a Console-only change', async () => {
     const f = fixture();
     f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };

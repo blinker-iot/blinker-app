@@ -1,4 +1,4 @@
-<section class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
+<section #layoutTop class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
   [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
   [class.is-editing]="editing" (keydown.escape)="menuOpen = false; infoOpen = false; finishBackground()">
   @if (devicePage) {
@@ -63,6 +63,9 @@
     }
     <div class="device-info" [hidden]="!infoOpen">
       <button type="button" class="close-info" (click)="infoOpen = false">返回界面</button>
+      @if (canPasteFromInfo) {
+        <app-original-layout-paste (confirmed)="pasteFromInfo($event)" />
+      }
       <ng-content select="[originalInfo]" />
     </div>
   }

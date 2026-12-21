@@ -61,7 +61,7 @@
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
           [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
-        @if (originalEndpoints.length && !device.config.isShared && !device.config.isPreview) {
+        @if (studio.entries.length && !device.config.isShared && !device.config.isPreview) {
           <section class="original-apply" aria-label="应用旧版布局">
             @if (originalCheck; as check) {
               @if (check.application; as application) {

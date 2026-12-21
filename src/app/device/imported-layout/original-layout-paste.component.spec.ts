@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { DataService } from '../../core/services/data.service';
 import { ImportedLayoutComponent } from './imported-layout';
 import { originalDraftKey } from './original-draft';
+import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 
@@ -115,6 +116,48 @@ describe('paste into the real original layout draft', () => {
     expect(reopened.skin).toEqual(skin);
     expect(reopened.cells[0].widget).toMatchObject(expected);
     expect(reopened.cells[0].widget).not.toHaveProperty('cmd');
+  });
+
+  it('cancels independent ZIPSON and picture previews, then persists only the confirmed choices on reopen', () => {
+    const f = fixture();
+    const paste = new OriginalLayoutPasteComponent();
+    paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const openPicture = () => {
+      f.page.openBackground();
+      const picker = new OriginalBackgroundPickerComponent();
+      picker.skin = f.page.skin;
+      picker.preview.subscribe(value => f.page.skin = value);
+      picker.cancelled.subscribe(() => f.page.finishBackground());
+      picker.confirmed.subscribe(value => f.page.finishBackground(value));
+      return picker;
+    };
+    f.page.edit();
+    const first = openPicture();
+    first.custom('https://example.com/garden.jpg');
+    first.confirm();
+    const chosen = f.page.skin;
+    expect(chosen.background.img).toBe('https://example.com/garden.jpg');
+    paste.change('{¨config¨{¨background¨{¨img¨¨https://example.com/from-file.jpg¨}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨}÷}');
+    paste.parse();
+    expect(paste.candidate?.document.dashboard[0].key).toBe('mode');
+    paste.cancel();
+    expect(f.page.cells[0].widget.key).toBe('old');
+    expect(f.page.skin).toEqual(chosen);
+    paste.parse();
+    paste.confirm();
+    expect(f.page.skin).toEqual(chosen);
+    const second = openPicture();
+    second.custom('https://example.com/preview.jpg');
+    second.applyCustom();
+    expect(f.page.skin.background.img).toBe('https://example.com/preview.jpg');
+    second.cancel();
+    expect(f.page.skin).toEqual(chosen);
+    expect(localStorage.getItem(f.key)).toBeNull();
+    f.page.save();
+    const reopened = f.create();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.cells[0].widget).toMatchObject({ key: 'mode', t0: '工作模式' });
+    expect(localStorage.getItem(f.key)).not.toMatch(/from-file|preview\.jpg/);
   });
 
   it('respects display precedence, explicit blanks and zero without promoting chart aliases', () => {

@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,6 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+const testMigration = args.at(-1) === '--migration';
+if (testMigration) args.pop();
 const testAlarm = args.at(-1) === '--alarm';
 if (testAlarm) args.pop();
 const testSharing = args.at(-1) === '--sharing';
@@ -94,6 +96,9 @@ const fixtures = new Map([
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
+const migration = testMigration
+  ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
+  : undefined;
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
   '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
@@ -137,6 +142,8 @@ async function intercept(request) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  const migrated = migration?.handle({ name, method, request, ok, deny, url });
+  if (migrated) return migrated;
   if (testAlarm && name.startsWith('/api/v2/messages')) {
     const details = '/api/v2/messages/' + alarm.id;
     if (name === details + ':read' && method === 'POST') {
@@ -325,6 +332,119 @@ try {
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, 1);
   assert.ok(back.cards[0].includes(name));
+  if (migration) {
+    const { first, second, targetId, stats } = migration;
+    const source = 'app-legacy-import-cards a.source';
+    const detail = 'app-legacy-device-migration:not(.ion-page-hidden)';
+    const info = detail + ' .device-info:not([hidden])';
+    const title = first.snapshot.displayName;
+    const picked = 'ion-modal .sheet a.source';
+    const oldBoard = detail + ' app-original-board';
+    const waitText = (selector, part) => page.waitForFunction((s, p) =>
+      Array.from(document.querySelectorAll(s)).some(e =>
+        e.offsetHeight && !e.closest('.ion-page-hidden') && e.innerText.includes(p)), {}, selector, part);
+    result.step = 'migration profile';
+    await tap('ion-tab-button[tab=profile]');
+    await tap('.profile-menu-group button .fa-file-import');
+    await waitVisible('.wizard input[name=phone]');
+    await waitText('.migration-title', '点灯2.0旧版设备迁入');
+    await page.type('.wizard input[name=phone]', '10000000000');
+    await page.type('.wizard input[name=password]', 'fixture-only');
+    await tap('.wizard button[type=submit]');
+    result.step = 'choose one of two synced sources';
+    await waitText('.wizard h1', '已保存');
+    await tap('.wizard button.primary');
+    await waitText(picked, title);
+    assert.equal((await page.$$(picked)).length, 2);
+    await tap(picked + '[href$="' + first.sourceId + '"]');
+    await waitVisible('.theme-options');
+    await page.waitForFunction(() => !document.querySelector('ion-modal .sheet'));
+    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'legacy');
+    assert.equal(await page.$eval('.steps li:nth-child(4)', el => el.getAttribute('aria-current')), 'step');
+    await tap('.theme-options label:nth-of-type(2)');
+    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'modern');
+    await tap('.theme-options label:first-of-type');
+    await tap('.wizard button.primary');
+    result.step = 'original layout from wizard';
+    await waitText(oldBoard, '旧版温度');
+    assert.equal(stats.create, 0);
+    await tap(detail + ' button.more');
+    await waitText(detail + ' .original-menu', '获取网络接入授权码');
+    await tap(detail + ' .original-menu button:last-child');
+    await waitText(info, '设备资料');
+    result.step = 'paste, cancel and preview a ZIPSON layout inside device info';
+    const paste = info + ' app-original-layout-paste';
+    const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    await tap(paste + ' summary');
+    await page.type(paste + ' .paste-source', draft);
+    await tap(paste + ' .parse-paste');
+    await waitText(paste + ' ul', '当前温度');
+    await tap(paste + ' .cancel-paste');
+    assert.equal(await page.$(paste + ' .confirm-paste'), null);
+    assert.equal(await page.$eval(paste + ' .paste-source', el => el.value), draft);
+    await tap(paste + ' .parse-paste');
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '当前温度');
+    await tap(detail + ' .cancel-layout');
+    await waitText(oldBoard, '旧版温度');
+    await tap(detail + ' button.more');
+    await tap(detail + ' .original-menu button:last-child');
+    await tap(paste + ' summary');
+    await page.type(paste + ' .paste-source', draft);
+    await tap(paste + ' .parse-paste');
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '当前温度');
+    result.step = 'save the current custom URL without previewing an older image';
+    await tap(detail + ' .edit-background');
+    const picker = detail + ' app-original-background-picker';
+    const image = origin + '/img/legacy-import/account.webp';
+    await waitVisible(picker + ' input');
+    await page.type(picker + ' input', image);
+    await tap(picker + ' .actions button:last-child');
+    const loaded = () => page.waitForFunction((s, img) => {
+      const e = document.querySelector(s + ' .device-bg img');
+      return e && e.src === img && e.complete && e.naturalWidth > 0;
+    }, {}, detail, image);
+    await loaded();
+    await tap(detail + ' .save-layout');
+    await waitVisible(detail + ' .get-key');
+    await waitText(oldBoard, '当前温度');
+    await tap(detail + ' ion-back-button');
+    result.step = 'return home after picking a theme';
+    await waitText('.wizard h1', '已保存');
+    await tap(detail + ' ion-back-button');
+    await tap('ion-tab-button[tab=device]');
+    await waitText(source, title);
+    await waitText(source, second.snapshot.displayName);
+    await waitText('.device-count', '共 3 个设备');
+    const ordered = () => page.evaluate((card, source) => {
+      const visible = s => Array.from(document.querySelectorAll(s))
+        .filter(n => n.offsetHeight && !n.closest('.ion-page-hidden'));
+      const active = visible(card), pending = visible(source);
+      const count = visible('.device-count')[0];
+      const boxes = rows => rows.map(el => el.getBoundingClientRect());
+      return { active: active.length, pending: pending.length,
+        after: boxes(active).every(a => boxes(pending).every(b => a.bottom <= b.top + 1)),
+        footer: boxes(pending).every(b => b.bottom <= count.getBoundingClientRect().top + 1) };
+    }, card, source);
+    assert.deepEqual(await ordered(), { active: 1, pending: 2, after: true, footer: true });
+    await tap(source + '[href$="' + first.sourceId + '"]');
+    await waitText(oldBoard, '当前温度');
+    await loaded();
+    result.step = 'one network enrollment from original card';
+    await tap(detail + ' button.get-key');
+    await waitVisible('.key-result .complete-action');
+    assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
+    await tap('.key-result .complete-action');
+    await page.waitForFunction(id => location.pathname === '/device/' + id, {}, targetId);
+    await tap('app-device ion-back-button');
+    await waitText('.device-count', '共 3 个设备');
+    await waitText(source, second.snapshot.displayName);
+    await waitText(card, title);
+    assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+    assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
+    result.migration = stats;
+  }
   if (testAlarm) {
     result.step = 'alarm list';
     await tap('ion-button.notice-button');

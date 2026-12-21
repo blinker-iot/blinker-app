@@ -221,6 +221,48 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.nav.navigateRoot).not.toHaveBeenCalled();
   });
 
+  it('keeps original approval across readings but unlocks the preview after hiding and restoring components', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const model = t.data.device.dict['device-a'];
+    const hide = (keys: string[]) => {
+      model.config.hiddenEndpointKeys = keys;
+      model.subject.next({ key: 'hiddenEndpointKeys', value: keys });
+      t.fixture.detectChanges();
+    };
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    await t.page.prepareOriginalApply();
+    t.state.next({ ...snapshot, stateRevision: 2, endpoints: [{ ...snapshot.endpoints[0], value: true }] });
+    t.fixture.detectChanges();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .confirm')?.disabled).toBe(false);
+    expect(dom.querySelector('app-original-ai-studio')?.hasAttribute('inert')).toBe(true);
+    hide(['power']);
+    expect(dom.querySelector('.original-apply')).toBeNull();
+    hide([]);
+    expect(dom.querySelector('app-original-ai-studio')?.hasAttribute('inert')).toBe(false);
+    expect(dom.querySelector('.original-apply .confirm')).toBeNull();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .start')?.disabled).toBe(false);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not offer to apply an empty original proposal and recovers when the component limit is met', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const endpoints = Array.from({ length: 65 }, (_, i) => ({ ...snapshot.endpoints[0], id: i + 1, key: 'power' + i }));
+    t.state.next({ ...snapshot, endpoints });
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    expect(dom.querySelector('app-original-ai-studio')?.textContent).toContain('最多生成 64 个组件');
+    expect(dom.querySelector('.original-apply .start')).toBeNull();
+    t.state.next(snapshot);
+    t.fixture.detectChanges();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .start')?.disabled).toBe(false);
+    expect(t.prepare).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])('selects the modern preference only after an accepted AI save (success %s)', async success => {
     const t = await mount(true, undefined, 'ai', true);
     await t.complete(t.click());

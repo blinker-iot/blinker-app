@@ -121,6 +121,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
   private top?: HTMLElement;
+  @ViewChild('layoutTop') private layoutTop?: ElementRef<HTMLElement>;
   private topObserver?: IntersectionObserver;
 
   // Keep the original photograph under the toolbar at the top. Once it
@@ -214,6 +215,18 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.resetBoard(false);
     this.status = '';
     this.editingChange.emit(false);
+  }
+
+  get canPasteFromInfo(): boolean {
+    return this.devicePage && this.infoOpen && !this.editing && !!this.original && this.editable
+      && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
+  }
+
+  pasteFromInfo(paste: OriginalLayoutPaste): void {
+    if (!this.canPasteFromInfo) return;
+    this.layoutTop?.nativeElement.scrollIntoView?.({ block: 'start' });
+    this.edit();
+    this.applyPastedLayout(paste);
   }
 
   applyPastedLayout(paste: OriginalLayoutPaste): void {

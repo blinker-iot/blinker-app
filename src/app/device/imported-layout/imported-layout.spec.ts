@@ -240,6 +240,82 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
+  it('lets an owner paste ZIPSON in device info, discard the draft or explicitly save it for reopening', async () => {
+    const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
+    const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24),
+      snapshot: { displayName: '温室', layout: { format: 'layouter', data: {
+        dashboard: [{ type: 'tex', key: 'old', t0: '旧版温度', x: 0, y: 0, cols: 4, rows: 1 }],
+      } } } };
+    await TestBed.configureTestingModule({
+      imports: [ImportedLayoutComponent],
+      providers: [
+        { provide: DataService, useValue: data },
+        { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: LayouterService, useValue: { send: vi.fn() } },
+        { provide: NativeService, useValue: { vibrate: vi.fn() } },
+      ],
+    }).compileComponents();
+    const view = TestBed.createComponent(ImportedLayoutComponent);
+    const root = view.nativeElement as HTMLElement;
+    const board = view.componentInstance;
+    const send = vi.fn();
+    board.control.subscribe(send);
+    const key = originalDraftKey(record, data.auth)!;
+    view.componentRef.setInput('devicePage', true);
+    view.componentRef.setInput('record', record);
+    view.detectChanges();
+    const click = (selector: string) => {
+      root.querySelector<HTMLButtonElement>(selector)!.click();
+      view.detectChanges();
+    };
+    const showInfo = () => { click('.more'); click('.original-menu button:last-child'); };
+    const preview = () => {
+      const text = root.querySelector<HTMLTextAreaElement>('.device-info textarea.paste-source')!;
+      text.value = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+      text.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.device-info .parse-paste');
+      expect(root.querySelector('.device-info ul')?.textContent).toContain('当前温度');
+    };
+    showInfo();
+    preview();
+    click('.device-info .cancel-paste');
+    expect(board.editing).toBe(false);
+    expect(board.cells[0].widget['t0']).toBe('旧版温度');
+    preview();
+    click('.device-info .confirm-paste');
+    expect(board.infoOpen).toBe(false);
+    expect(board.editing).toBe(true);
+    expect(board.cells[0].widget['t0']).toBe('当前温度');
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.cancel-layout');
+    expect(board.cells[0].widget['t0']).toBe('旧版温度');
+    showInfo();
+    preview();
+    click('.device-info .confirm-paste');
+    click('.save-layout');
+    expect(localStorage.getItem(key)).toBeTruthy();
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    expect(board.cells[0].widget['t0']).toBe('当前温度');
+    expect(record.snapshot.layout.data.dashboard[0].t0).toBe('旧版温度');
+    showInfo();
+    preview();
+    data.sessionEpoch++;
+    click('.device-info .confirm-paste');
+    expect(board.editing).toBe(false);
+    expect(root.querySelector('.device-info .paste-source')).toBeNull();
+    for (const restricted of [{ ...record, previewOnly: true },
+      { ...record, snapshot: { ...record.snapshot, disabled: true } }]) {
+      view.componentRef.setInput('record', restricted);
+      view.detectChanges();
+      showInfo();
+      expect(root.querySelector('.device-info .paste-source')).toBeNull();
+    }
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   it('opens the actual studio on a linked empty layout and adopts visible capabilities without sending or saving', async () => {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), logicalDeviceId: 'lamp',

@@ -108,6 +108,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private entered = false;
   private memberWatch?: Subscription;
+  private pendingMemberHint?: () => boolean;
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
   private linkDeviceKey = '';
@@ -230,13 +231,18 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
     const current = this.scope();
+    // The watcher consumes each hint once. Keep it through an in-flight entry
+    // read, an open editor or a failed GET until a valid owner read settles.
+    if (hint && current() && active()) this.pendingMemberHint = () => current() && active();
+    const pending = this.pendingMemberHint;
     const generation = this.readGeneration;
     const before = this.access;
     const ready = () => current() && active() && generation === this.readGeneration && this.access === before
       && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen && !this.alert;
-    if (!ready() || (!hint && !before?.invitations?.length && !this.invitationLink)) return;
+    if (!ready() || (!pending?.() && !before?.invitations?.length && !this.invitationLink)) return;
     const access = await this.sharing.listDevice(this.id);
     if (!ready()) return;
+    if (this.pendingMemberHint === pending) this.pendingMemberHint = undefined;
     this.storeAccess(access);
     this.membersError = '';
     this.cd.markForCheck();
@@ -253,6 +259,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private retireView(keepRetryKeys = false): void {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
+    this.pendingMemberHint = undefined;
     this.pageEpoch++;
     this.readGeneration++;
     this.busyId = '';
@@ -768,24 +775,24 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private async refresh(): Promise<DeviceV2OwnerShares | undefined> {
     if (!this.ownerView) return;
 
-    const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
+    const current = this.scope(), before = this.access;
     const generation = ++this.readGeneration;
     this.membersLoading = true;
     this.membersError = '';
 
     try {
-      const access = await this.sharing.listDevice(deviceId);
+      const access = await this.sharing.listDevice(this.id);
 
-      if (!this.current(epoch, deviceId, pageEpoch) || generation !== this.readGeneration) return;
+      if (!current() || generation !== this.readGeneration || this.access !== before) return;
 
       this.storeAccess(access);
       return access;
     } catch {
-      if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
+      if (current() && generation === this.readGeneration && this.access === before) {
         this.membersError = '共享成员暂不可用，请重试。';
       }
     } finally {
-      if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
+      if (current() && generation === this.readGeneration) {
         this.membersLoading = false;
         this.cd.markForCheck();
       }

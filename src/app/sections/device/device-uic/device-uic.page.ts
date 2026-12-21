@@ -894,6 +894,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     const bindings = this.visibleBindings();
     const changed = bindings !== this.aiBindings;
     if (!changed && !updateReadings) return;
+    // The original studio rebuilds its proposal when visible bindings change.
+    // Discard the pending approval before it can lock the replacement preview.
+    if (changed) this.cancelOriginalApply();
     this.aiBindings = bindings;
     this.sourceTiles = bindings ? capabilityTiles(this.device, this.snapshot) : [];
     if (changed && (this.generated || this.generating)) {
