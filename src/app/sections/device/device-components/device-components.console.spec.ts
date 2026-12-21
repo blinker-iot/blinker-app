@@ -606,6 +606,18 @@ describe('component settings Console/legacy routing', () => {
       return { element, update: () => view.detectChanges() };
     }
 
+    it('keeps touches on the preview scroller when a WebView ignores inert', async () => {
+      const { page, fixture, root } = await renderPage();
+      await page.openStyle('temperature');
+      const { element } = renderModal(fixture);
+      root.appendChild(element);
+      const preview = element.querySelector<HTMLElement>('.preview-area .editor-preview')!;
+      expect(preview.querySelector('.panel[inert]')).not.toBeNull();
+      expect(getComputedStyle(preview).pointerEvents).toBe('none');
+      expect(getComputedStyle(preview.closest('.preview-area')!).pointerEvents).not.toBe('none');
+      expect(getComputedStyle(element.querySelector('.editor-fields')!).pointerEvents).not.toBe('none');
+    });
+
     it('marks just the tapped style button busy, ignoring repeated taps until the same read settles', async () => {
       const { root, page, fixture, consoles, source } = await renderPage();
       const pending = deferred<DeviceConsole>();
