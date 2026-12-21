@@ -1,7 +1,7 @@
 {
   "name": "diandeng-app",
   "version": "3.0.0",
-  "blinkerBetaPatch": 4,
+  "blinkerBetaPatch": 5,
   "author": "Ionic Framework",
   "homepage": "https://ionicframework.com/",
   "workspaces": [
