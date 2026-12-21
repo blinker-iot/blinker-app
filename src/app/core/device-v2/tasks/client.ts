@@ -494,14 +494,19 @@ export class DeviceTaskClient {
   async creationSnapshot(id: string, signal: AbortSignal, onCapacity?: SnapshotObserver, limitMonotonic?: number):
     Promise<{ catalog: TaskCatalog; revision: number; count: number; records?: TaskRecord[]; journal: TaskPendingState }> {
     if(this.carrierFor(id)==='ble-typed-v3'){
-      const account=this.capture();
+      const account=this.capture(), deadline=taskOperationDeadline(limitMonotonic);
       let assertSession: (() => void) | undefined;
       const {catalog,table}=await this.snapshot(id,signal,(capacity, check) => {
         assertSession = check;
         onCapacity?.(capacity, check);
-      },undefined,limitMonotonic);this.assertAccount(account);
-      const journal=await this.inspect(id);signal.throwIfAborted();this.assertAccount(account);
-      assertSession?.();
+      },undefined,deadline.monotonic);this.assertAccount(account);
+      // Share the BLE read deadline with the final journal observation.
+      // A late read cannot mutate the journal or hold the next request.
+      const journal=await this.storageWithin(this.key(account,id),deadline,signal,()=>{
+        this.assertAccount(account);
+        return this.inspect(id);
+      },'detached-read');
+      this.assertAccount(account);assertTaskOperation(deadline,signal);assertSession?.();
       return {catalog,revision:table.revision,count:table.records.length,records:journal.pending?table.records:undefined,journal};
     }
     const account = this.capture(), { catalog, revision, count } = await this.readCatalog(id, signal, onCapacity, limitMonotonic);

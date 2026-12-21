@@ -483,6 +483,36 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   }finally{await f.close();}
  });
 
+ it.each(['cancel','deadline'] as const)('bounds the paired BLE create form final journal read on %s',async mode=>{
+  const f=await createNormalTimerBleFixture({pairedCard:true,count:0,normalNativeAcquisition:true,mtu:247});
+  let resume!:()=>void;
+  const hold=new Promise<void>(resolve=>{resume=resolve;});
+  try{
+   const control=new AbortController(),inspect=f.client.inspect.bind(f.client);
+   const journal=vi.spyOn(f.client,'inspect').mockImplementationOnce(async id=>{
+    await hold;
+    return inspect(id);
+   });
+   const deadline=performance.now()+3000;
+   let failure:unknown;
+   const pending=f.client.creationSnapshot(f.deviceId,control.signal,undefined,deadline)
+    .catch(error=>{failure=error;});
+   await vi.waitFor(()=>expect(journal).toHaveBeenCalledOnce(),{timeout:3100});
+   expect(f.listPages).toBe(1);
+   const frames=f.trace.ble.length,requests=f.trace.http.length;
+   if(mode==='cancel')control.abort();
+   await vi.waitFor(()=>expect(failure).toMatchObject({message:mode==='cancel'?'TASK_CANCELLED':'TASK_DEADLINE_EXPIRED'}),
+    {timeout:mode==='cancel'?500:Math.max(500,deadline-performance.now()+500)});
+   await pending;
+   if(mode==='deadline')expect(performance.now()).toBeGreaterThanOrEqual(deadline-1);
+   resume();
+   await new Promise(resolve=>setTimeout(resolve,0));
+   expect(f.trace.ble).toHaveLength(frames);
+   expect(f.trace.http).toHaveLength(requests);
+   expect(f.physical.writes).toBe(0);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+  }finally{resume();await f.close();}
+ },10000);
  it('manages an already activated paired BLE card without creating authority requests or new pending entries',async()=>{
   const f=await createNormalTimerBleFixture({pairedCard:true,count:0,normalNativeAcquisition:true,mtu:247});
   try{
@@ -499,6 +529,12 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
    await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:12000});
    expect(f.timer.records).toHaveLength(0);
+   const pages=f.listPages,frames=f.trace.ble.length;
+   await f.timer.refresh();
+   expect(f.timer.ready,f.timer.error).toBe(true);
+   expect(f.timer.records).toHaveLength(0);
+   expect(f.listPages).toBe(pages+1);
+   expect(f.trace.ble.slice(frames).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,8,10]);
    expect(f.trace.http.length).toBeGreaterThan(0);
    expect(f.trace.http.every(r=>r.operationClass>2)).toBe(true);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
