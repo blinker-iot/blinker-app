@@ -536,6 +536,51 @@ describe('MessageService', () => {
     expect(service.unreadTotal).toBe(1);
   });
 
+  it('keeps receiving pushes when mark-all overtakes the first page and a queued delivery', async () => {
+    const initial = service.init();
+    const late = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    const summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'old' };
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
+
+    // A notification detail can be read and closed while the list is slow.
+    // Its confirmed counter enables the mark-all button before the first page.
+    const detail = service.getMessage('open');
+    httpTesting.expectOne(API.MESSAGE.DETAIL('open')).flush(envelope(message('open')));
+    await detail;
+    const read = service.markRead('open');
+    httpTesting.expectOne(API.MESSAGE.READ('open')).flush(envelope({ id: 'open', readAt: 10 }));
+    await settleAsync();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
+    await read;
+    expect(service.hasLoaded).toBe(false);
+    expect(service.loading).toBe(true);
+    expect(service.unreadTotal).toBe(1);
+
+    const marked = service.markAllRead();
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).flush(envelope(summary));
+    await settleAsync();
+    const post = httpTesting.expectOne(API.MESSAGE.MARK_ALL_READ);
+    expect(post.request.body).toEqual({ beforeCursor: 'old' });
+    ntfyMessageIds.next('during');
+    await settleAsync();
+    httpTesting.expectNone(() => true);
+    post.flush(envelope({ marked: 1, readAt: 20 }));
+    await settleAsync();
+    flushFirstPage([message('during')], null, { ...summary, beforeCursor: 'during' });
+    await marked;
+    late.flush(envelope({ items: [message('old')], nextCursor: null }));
+    await initial;
+    expect(service.items.map(item => item.id)).toEqual(['during']);
+
+    ntfyMessageIds.next('later');
+    await settleAsync();
+    flushFirstPage([message('later'), message('during')], null,
+      { total: 2, categories: { device_sharing: 2 }, beforeCursor: 'later' });
+    await settleAsync();
+    expect(service.items.map(item => item.id)).toEqual(['later', 'during']);
+    expect(service.unreadTotal).toBe(2);
+  });
+
   it('does not commit an older mark-all request after a newer action took its place', async () => {
     const older = service.markAllRead();
     const previous = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
@@ -992,6 +1037,102 @@ describe('MessageService', () => {
     await view.whenStable();
     expect(view.nativeElement.textContent).toBe('title-fresh|1');
   });
+
+  it('retains an already received page and badge when the next push refresh goes offline', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await initialized;
+    ntfyMessageIds.next('first');
+    await settleAsync();
+    const page = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    const summary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    ntfyMessageIds.next('second');
+    await settleAsync();
+    page.flush(envelope<MessagePage>({ items: [message('first')], nextCursor: 'older' }));
+    summary.flush(envelope({ total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' }));
+    await settleAsync();
+    httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION).error(new ProgressEvent('offline'));
+    httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY).error(new ProgressEvent('offline'));
+    await settleAsync();
+    expect(service.items.map(item => item.id)).toEqual(['first']);
+    expect(service.nextCursor).toBe('older');
+    expect(service.unreadTotal).toBe(1);
+    expect(service.errorMessage).toBeTruthy();
+  });
+
+  it('coalesces a burst into one follow-up even when the current foreground read fails', async () => {
+    const initialized = service.init();
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await initialized;
+    appVisibility.active.next(false);
+    appVisibility.active.next(true);
+    await settleAsync();
+    const page = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+    const summary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+    for (const id of ['first', 'second', 'third']) {
+      ntfyMessageIds.next(id);
+      await settleAsync();
+    }
+    httpTesting.expectNone(() => true);
+    page.error(new ProgressEvent('offline'));
+    summary.error(new ProgressEvent('offline'));
+    await settleAsync();
+    flushFirstPage([message('third'), message('second'), message('first')], null,
+      { total: 3, categories: { device_sharing: 3 }, beforeCursor: 'third' });
+    await settleAsync();
+    expect(service.items.map(item => item.id)).toEqual(['third', 'second', 'first']);
+    expect(service.unreadTotal).toBe(3);
+    expect(service.errorMessage).toBeNull();
+  });
+
+  it('does not tie a later independent delivery to the older reconnect callback', async () => {
+    const initialized = service.init();
+    let connected = true;
+    inboxRecovered.next(() => connected);
+    ntfyMessageIds.next('buffered');
+    await settleAsync();
+    ntfyMessageIds.next('new');
+    await settleAsync();
+    connected = false;
+    flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+    await initialized;
+    await settleAsync();
+    flushFirstPage([message('new')], null, { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'new' });
+    await settleAsync();
+    expect(service.items.map(item => item.id)).toEqual(['new']);
+  });
+
+  it.each(['retired', 'switch', 'resume', 'manual'] as const)(
+    'retires a deferred recovery on %s without holding up a fresh visit', async reason => {
+      const initialized = service.init();
+      flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: null });
+      await initialized;
+      ntfyMessageIds.next('first');
+      await settleAsync();
+      const page = httpTesting.expectOne(req => req.url === API.MESSAGE.COLLECTION);
+      const summary = httpTesting.expectOne(API.MESSAGE.UNREAD_SUMMARY);
+      let valid = true;
+      inboxRecovered.next(() => valid);
+      await settleAsync();
+      httpTesting.expectNone(() => true);
+      if (reason === 'retired') valid = false;
+      if (reason === 'switch') dataService.sessionEpoch++;
+      if (reason === 'resume') {
+        appVisibility.active.next(false);
+        appVisibility.active.next(true);
+      }
+      if (reason === 'manual') void service.refresh();
+      if (reason === 'manual' || reason === 'resume') {
+        await settleAsync();
+        flushFirstPage([message('fresh')], null, { total: 1, categories: { device_sharing: 1 }, beforeCursor: null });
+        await settleAsync();
+      }
+      page.flush(envelope<MessagePage>({ items: [message('first')], nextCursor: null }));
+      summary.flush(envelope({ total: 1, categories: { device_sharing: 1 }, beforeCursor: 'first' }));
+      await settleAsync();
+      expect(service.items.map(item => item.id)).toEqual(reason === 'switch' ? [] : [reason === 'retired' ? 'first' : 'fresh']);
+      httpTesting.expectNone(() => true);
+    });
 
   it('coalesces a verified recovery with a buffered push into one list and summary read', async () => {
     const initialized = service.init();
