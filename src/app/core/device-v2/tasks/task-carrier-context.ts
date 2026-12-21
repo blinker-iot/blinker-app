@@ -13,7 +13,7 @@ type TaskAuthorityMode = 1 | 2 | 'existing';
 export interface TaskCarrierProfile {
   readonly contract: 'admin-ble-tasks/3'; readonly sealed: boolean;
   readonly bindings: ReadonlyArray<Readonly<{authority:string;accountId:string;deviceId:string;authorityOperation:TaskAuthorityMode;offlineAnchor?:'warm';
-    att20Pacing?:'esp32-nimble-ack';
+    att20Pacing?:'esp32-nimble-ack'|'esp32-nimble-paired-ack';
     snapshotBudget?:Readonly<{maxTargets:number;maxRecords:number}>}>>;
 }
 export const TASK_BLE_CARRIER_PROFILE = new InjectionToken<TaskCarrierProfile>('normal Timer BLE carrier', {
@@ -48,7 +48,7 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
    const required=['authority','accountId','deviceId','authorityOperation'],hasWarm=Object.prototype.hasOwnProperty.call(r,'offlineAnchor'),hasBudget=Object.prototype.hasOwnProperty.call(r,'snapshotBudget');
    const hasPacing=Object.prototype.hasOwnProperty.call(r,'att20Pacing');
    if(Reflect.ownKeys(r).length!==4+Number(hasWarm)+Number(hasBudget)+Number(hasPacing)||!required.every(k=>r[k]?.enumerable&&Object.prototype.hasOwnProperty.call(r[k],'value'))
-    ||hasPacing&&(!r['att20Pacing']?.enumerable||!Object.prototype.hasOwnProperty.call(r['att20Pacing'],'value')||r['att20Pacing'].value!=='esp32-nimble-ack')
+    ||hasPacing&&(!r['att20Pacing']?.enumerable||!Object.prototype.hasOwnProperty.call(r['att20Pacing'],'value'))
     ||hasWarm&&(!r['offlineAnchor']?.enumerable||!Object.prototype.hasOwnProperty.call(r['offlineAnchor'],'value')||r['offlineAnchor'].value!=='warm'))return off();
    const x=Object.fromEntries(Object.entries(r).map(([k,d])=>[k,d.value]));
    if(hasBudget){
@@ -63,14 +63,19 @@ export function readTaskCarrierProfile(descriptor:PropertyDescriptor|undefined):
     ||typeof x['accountId']!=='string'||!x['accountId']||x['accountId'].length>128||x['accountId'].includes('\0')
     ||typeof x['deviceId']!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(x['deviceId']))return off();
    if(x['authorityOperation']==='existing'){
-    if(!d['sealed'].value||d['bindings'].value.length!==1||!hasBudget||hasPacing
+    if(!d['sealed'].value||d['bindings'].value.length!==1||!hasBudget
      ||!cloudTimerTarget(x['deviceId'],x['authorityOperation'])||!isLogicalDeviceId(x['deviceId']))return off();
    }else if(![1,2].includes(x['authorityOperation']))return off();
    // The faster ATT20 path is a reviewed single-board opt-in. Never infer
    // queue behavior from advertisements, the radio address or the BLE UUID.
-   if(hasPacing&&(!d['sealed'].value||d['bindings'].value.length!==1||x['authorityOperation']!==1
+   if(hasPacing){
+    const local = x['authorityOperation'] === 1 && x['att20Pacing'] === 'esp32-nimble-ack';
+    const paired = x['authorityOperation'] === 'existing' && x['att20Pacing'] === 'esp32-nimble-paired-ack';
+    if(!local && !paired)return off();
+    if(!d['sealed'].value||d['bindings'].value.length!==1
      ||!x['deviceId'].startsWith('ble_')||!isLogicalDeviceId(x['deviceId'])||!hasBudget||x['snapshotBudget'].maxRecords!==4
-     ||x['snapshotBudget'].maxTargets<1||x['snapshotBudget'].maxTargets+x['snapshotBudget'].maxRecords+3+Number(hasWarm)>32))return off();
+     ||x['snapshotBudget'].maxTargets<1||x['snapshotBudget'].maxTargets+x['snapshotBudget'].maxRecords+3+Number(hasWarm)>32)return off();
+   }
    const key=JSON.stringify([x['authority'],x['accountId'],x['deviceId']]);if(keys.has(key))return off();keys.add(key);bindings.push(Object.freeze(x) as any);
   }
   return Object.freeze({contract:'admin-ble-tasks/3',sealed:d['sealed'].value,bindings:Object.freeze(bindings)});

@@ -111,7 +111,7 @@ export interface Stage2FixtureOptions {
  physicalState?:'Empty'|'Bound'|'Fault'|'Retired';
  nativeClose?:()=>Promise<void>;
  normalNativeAcquisition?:boolean;genericSnapshotBudget?:boolean;mtu?:23|247;
- att20Pacing?:'esp32-nimble-ack';
+ att20Pacing?:'esp32-nimble-ack'|'esp32-nimble-paired-ack';
  database?:ReturnType<typeof createControlledIntentDatabase>;
 }
 // Reusable controlled port harness. The optional issuerTransport can point at a
@@ -395,8 +395,9 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.physical.writes).toBe(0);
   }finally{await f.close();}
  },20000);
- it('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline',async()=>{
-  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,att20Pacing:'esp32-nimble-ack'});
+ it.each([false,true])('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline (paired=%s)',async pairedCard=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,pairedCard,
+   att20Pacing:pairedCard?'esp32-nimble-paired-ack':'esp32-nimble-ack'});
   try{
    await f.timer.open(f.deviceId);
    expect(f.timer.ready,JSON.stringify({error:f.timer.error,timings:f.timer.timings,pages:f.listPages,signatures:f.trace.signatures,fragments:f.nativePortStats})).toBe(true);

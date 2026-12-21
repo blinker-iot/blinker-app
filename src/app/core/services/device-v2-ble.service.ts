@@ -2366,11 +2366,14 @@ export class DeviceV2BleService implements EdgeGatewayChildControl, OnDestroy {
         signal.throwIfAborted();
         if (generation !== this.generation) throw new Error('BLE_DIRECT_CONNECT_CANCELLED');
         const taskBinding = this.typedDeviceBinding(logicalDeviceId, context);
+        const pacing = taskBinding?.att20Pacing === 'esp32-nimble-paired-ack'
+          ? (taskBinding.authorityOperation === 'existing' ? 'esp32-nimble-ack' : undefined)
+          : taskBinding?.att20Pacing;
         const link = this.trackLink(new CapacitorBleDirectRecordLink(taskBootstrap?.guarded ?? {
           signal: admission?.signal ?? signal,
           assertAcquire: () => admission?.assertAcquire(), assertActive: () => admission?.assertActive(),
           onAcquire: () => admission?.onAcquire?.(),
-        }, environment.deviceV2BleBootstrapPriorityEnabled, taskBinding?.att20Pacing));
+        }, environment.deviceV2BleBootstrapPriorityEnabled, pacing));
         const cancelLink = () => { void link.disconnect().catch(() => undefined); };
         signal.addEventListener('abort', cancelLink, { once: true });
         try {
