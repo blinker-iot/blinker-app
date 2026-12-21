@@ -226,6 +226,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
   editing?: StyleDraft;
+  openingStyle?: { key: string };
   styleHint?: { key: string; message: string };
 
   @ViewChild('styleMessage')
@@ -392,6 +393,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async load(): Promise<void> {
+    this.openingStyle = undefined;
     this.styleHint = undefined;
     const device = this.data.getDevice(this.id) as BlinkerDevice | undefined;
     if (!device || device.config.mode !== 'bbp2' || device.config.isShared) {
@@ -415,6 +417,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           const changed = this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint;
           this.snapshot = snapshot;
           if (changed || !this.writable) {
+            this.openingStyle = undefined;
             this.styleHint = undefined;
             this.resetAliases();
           }
@@ -481,6 +484,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     const previouslyVisible = !hidden.has(key);
     const consoleRevision = this.consoleRevision;
     if (visible === previouslyVisible) return;
+    this.openingStyle = undefined;
     this.styleHint = undefined;
 
     this.saving = true;
@@ -497,7 +501,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         // refresh which would silently replace this operation's CAS base.
         const record = cloudConsole(device)
           ? this.layout ? { layout: this.layout, revision: this.layout.revision, manifestFingerprint: this.layout.manifestFingerprint } : null
-          : await this.readLayout();
+          : await this.layouts.get(this.id);
         assertDeviceV2AccountContext(this.data, context);
         if (!this.accessCurrent(access)) return;
         // Empty layouts render automatically. Persisting just the unhidden
@@ -588,16 +592,36 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async openStyle(key: string): Promise<void> {
-    if (this.editing || this.saving || !this.writable || !this.pageActive || this.destroyed) return;
+    const device = this.device;
+    if (!device || this.editing || this.saving || this.loading || !this.configReady || !this.writable
+      || !this.pageActive || this.destroyed || this.openingStyle?.key === key) return;
+    // The user can select another row (even A → B → A) before this read returns.
+    // Check the request itself before installing its Console or showing a draft.
+    const pending = this.openingStyle = { key };
     this.styleHint = undefined;
     this.error = '';
     const access = this.accessGeneration;
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-      const { layout, revision } = await this.editableLayout();
+      let record: DeviceV2PageLayoutRecord | null;
+      let source: DeviceConsole | undefined;
+      if (cloudConsole(device)) {
+        source = await this.consoles.get(this.id);
+        record = consoleLayout(source);
+      } else {
+        record = await this.layouts.get(this.id);
+      }
+      if (this.openingStyle !== pending || !this.accessCurrent(access) || !this.pageActive || !this.writable
+        || this.data.getDevice(this.id) !== device || this.device !== device) return;
       assertDeviceV2AccountContext(this.data, context);
+      if (source) this.acceptCloudConsole(device, source, context);
+      this.layout = record?.layout;
+      if (device.config.hiddenEndpointKeys?.includes(key)) {
+        this.styleHint = { key, message: '该字段已隐藏，重新显示后可修改样式。' };
+        return;
+      }
+      const { layout, revision } = this.editableLayout(record);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.accessCurrent(access) || !this.pageActive || this.editing || !this.writable) return;
       if (!widget) {
         this.styleHint = {
           key,
@@ -609,8 +633,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       }
       this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
     } catch {
-      if (this.accessCurrent(access)) this.error = '读取组件布局失败，请重试。';
+      if (this.openingStyle === pending && this.accessCurrent(access)) this.error = '读取组件布局失败，请重试。';
     } finally {
+      if (this.openingStyle === pending) this.openingStyle = undefined;
       if (!this.destroyed) this.cd.markForCheck();
     }
   }
@@ -730,9 +755,8 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   // The stored layout for the current Manifest, or a fresh default one.
-  private async editableLayout(): Promise<{ layout: PageLayout; revision: number }> {
+  private editableLayout(record: DeviceV2PageLayoutRecord | null): { layout: PageLayout; revision: number } {
     const snapshot = this.snapshot!;
-    const record = await this.readLayout();
     if (!record?.layout.widgets.length) {
       const layout = generateAutomaticPageLayout(snapshot, record?.layout.style ?? 'natural', this.device?.config.hiddenEndpointKeys);
       return { layout: { ...layout, revision: record?.revision ?? 1 }, revision: record?.revision ?? 0 };
@@ -741,12 +765,6 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       ? record.layout
       : migratePageLayout(record.layout, snapshot);
     return { layout: { ...layout, widgets: [...layout.widgets] }, revision: record.revision };
-  }
-
-  private async readLayout(): Promise<DeviceV2PageLayoutRecord | null> {
-    if (!cloudConsole(this.device)) return this.layouts.get(this.id);
-    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-    return consoleLayout(await this.readCloudConsole(context));
   }
 
   private async readCloudConsole(context: DeviceV2AccountContext): Promise<DeviceConsole> {
@@ -804,6 +822,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageActive = false;
+    this.openingStyle = undefined;
     if (this.editing?.conflicted) this.editing = { ...this.editing, reading: false, latest: undefined };
     this.resetAliases();
     this.connection?.close();

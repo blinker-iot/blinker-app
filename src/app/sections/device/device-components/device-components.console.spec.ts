@@ -408,6 +408,81 @@ describe('component settings Console/legacy routing', () => {
     expect(f.source().layout).toEqual(source.layout);
   });
 
+  it('does not let the first style read open a different field after the user switches rows', async () => {
+    const f = setup(), first = deferred<DeviceConsole>(), second = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const temperature = f.page.openStyle('temperature');
+    const voltage = f.page.openStyle('voltage');
+    first.resolve(f.source());
+    await temperature;
+    expect(f.page.editing).toBeUndefined();
+    second.resolve(f.source());
+    await voltage;
+    expect(f.page.previewCards[0].field.key).toBe('voltage');
+    f.page.updateStyleWidget({ ...f.page.editing!.widget, title: '输入电压' });
+    await f.page.saveStyle();
+    expect(f.source().layout!.widgets.map(item => item.title)).toEqual(['输入电压', '温度']);
+    expect(f.consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it.each(['closed', 'failed'] as const)('ignores a superseded style read after the current preview opens (%s)', async outcome => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(pending.promise);
+    const temperature = f.page.openStyle('temperature');
+    await f.page.openStyle('voltage');
+    if (outcome === 'closed') {
+      f.page.dismissEditor();
+      const late = f.source();
+      late.uiConfig.hiddenEndpointKeys = ['voltage'];
+      late.revision++;
+      pending.resolve(late);
+    } else pending.reject(new Error('timeout'));
+    await temperature;
+    expect(f.page.error).toBe('');
+    expect(f.page.editing?.widget.endpointKey).toBe(outcome === 'closed' ? undefined : 'voltage');
+    expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+  });
+
+  it.each(['leave', 'cache', 'manifest', 'visibility'] as const)('retires an outstanding style read on %s', async reason => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(pending.promise);
+    const open = f.page.openStyle('temperature');
+    const live = f.state.value;
+    if (reason === 'leave') {
+      f.page.ionViewDidLeave();
+      f.page.ionViewWillEnter();
+      await vi.waitFor(() => expect(f.page.configReady).toBe(true));
+    } else if (reason === 'cache') {
+      f.state.next({ ...live, fromCache: true });
+      f.state.next(live);
+    } else if (reason === 'manifest') {
+      f.state.next({ ...live, manifestFingerprint: 'cd'.repeat(32) });
+    } else await f.page.setVisible('temperature', f.toggle(false));
+    const late = f.source();
+    late.revision++;
+    late.uiConfig.hiddenEndpointKeys = ['voltage'];
+    pending.resolve(late);
+    await open;
+    expect(f.page.editing).toBeUndefined();
+    expect(f.device.config.hiddenEndpointKeys).toEqual(reason === 'visibility' ? ['temperature'] : []);
+    expect(f.page.error).toBe('');
+  });
+
+  it('does not open a hidden widget when the Console refresh discovers it was hidden elsewhere', async () => {
+    const f = setup();
+    await f.page.load();
+    const changed = f.source(); changed.revision++; changed.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(changed);
+    await f.page.openStyle('temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.rows.find(row => row.key === 'temperature')?.visible).toBe(false);
+    expect(f.page.styleHint?.message).toContain('隐藏');
+    expect(f.consoles.save).not.toHaveBeenCalled();
+  });
+
   it('opens and saves cloud style with layout revision 7, preserving other positions, options and order', async () => {
     const f = setup(); await f.page.load(); await f.page.openStyle('temperature');
     expect(f.page.editing?.revision).toBe(7);
@@ -530,6 +605,25 @@ describe('component settings Console/legacy routing', () => {
       for (const node of view.rootNodes) element.appendChild(node);
       return { element, update: () => view.detectChanges() };
     }
+
+    it('marks just the tapped style button busy, ignoring repeated taps until the same read settles', async () => {
+      const { root, page, fixture, consoles, source } = await renderPage();
+      const pending = deferred<DeviceConsole>();
+      consoles.get.mockReturnValueOnce(pending.promise);
+      const [first, other] = root.querySelectorAll<HTMLButtonElement>('button.style');
+      first.click();
+      first.click();
+      fixture.detectChanges();
+      expect(consoles.get).toHaveBeenCalledTimes(2); // The page load and one style read.
+      expect(first.disabled).toBe(true);
+      expect(first.getAttribute('aria-busy')).toBe('true');
+      expect(other.disabled).toBe(false);
+      pending.resolve(source());
+      await vi.waitFor(() => expect(page.editing).toBeDefined());
+      page.dismissEditor();
+      fixture.detectChanges();
+      expect(first.disabled).toBe(false);
+    });
 
     it('explains cached controls while connecting and offline, then clears the hint on a live manifest', async () => {
       const f = setup(), pending = deferred<void>(), live = f.state.value;
