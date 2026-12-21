@@ -107,9 +107,21 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly detailIssue = signal('');
   get detailError(): string { return this.detailIssue(); }
   set detailError(value: string) { this.detailIssue.set(value); }
-  actionError = '';
-  markingAllRead = false;
-  deletingMessageId: string | null = null;
+  private notice?: { epoch: number; text: string };
+  private markingEpoch?: number;
+  private deleting?: { epoch: number; id: string };
+  get actionError(): string {
+    return this.notice && this.notice.epoch === this.messageService.sessionEpoch ? this.notice.text : '';
+  }
+  set actionError(text: string) {
+    this.notice = text ? { epoch: this.messageService.sessionEpoch, text } : undefined;
+  }
+  get markingAllRead(): boolean {
+    return this.markingEpoch !== undefined && this.markingEpoch === this.messageService.sessionEpoch;
+  }
+  get deletingMessageId(): string | null {
+    return this.deleting && this.deleting.epoch === this.messageService.sessionEpoch ? this.deleting.id : null;
+  }
 
   private detailRequestId = 0;
   private deferredRead?: { request: number; epoch: number; item: MessageItem };
@@ -232,7 +244,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   ngDoCheck(): void {
-    if (this.currentDetail() && this.detailEpoch !== this.messageService.sessionEpoch) this.detailItem = null;
+    // Setting only detailItem to null would adopt a previous account's busy
+    // phase. Its late finally is fenced and cannot unlock the new filters.
+    if (this.detailEpoch !== -1 && this.detailEpoch !== this.messageService.sessionEpoch) {
+      this.clearDetailState();
+    }
   }
 
   ngOnInit(): void {
@@ -328,6 +344,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     // A failed unread counter can keep the Retry button visible while a
     // page or linked detail is already retrying. Pull-to-refresh is separate.
     if (this.retryBusy) return;
+    const epoch = this.messageService.sessionEpoch;
     this.actionError = '';
     try {
       if (this.restoreFailed) {
@@ -354,18 +371,19 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
       await this.messageService.loadFirst();
     } catch {
-      if (!this.messageService.errorMessage) {
+      if (!this.destroyed && epoch === this.messageService.sessionEpoch && !this.messageService.errorMessage) {
         this.actionError = '消息加载失败，请稍后重试';
       }
     }
   }
 
   async refreshMessages(event: RefresherCustomEvent): Promise<void> {
+    const epoch = this.messageService.sessionEpoch;
     this.actionError = '';
     try {
       await this.messageService.refresh();
     } catch {
-      if (!this.messageService.errorMessage) {
+      if (!this.destroyed && epoch === this.messageService.sessionEpoch && !this.messageService.errorMessage) {
         this.actionError = '刷新失败，请稍后重试';
       }
     } finally {
@@ -374,11 +392,12 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   async loadMoreMessages(event?: InfiniteScrollCustomEvent): Promise<void> {
+    const epoch = this.messageService.sessionEpoch;
     try {
       if (!this.messageService.hasMore || this.messageService.loadingMore) return;
       await this.messageService.loadMore();
     } catch {
-      if (!this.messageService.errorMessage) {
+      if (!this.destroyed && epoch === this.messageService.sessionEpoch && !this.messageService.errorMessage) {
         this.actionError = '加载更多消息失败，请稍后重试';
       }
     } finally {
@@ -563,9 +582,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   private resetDetail(): void {
+    this.detailRequestId += 1;
+    this.clearDetailState();
+  }
+
+  // A new route can already be queued for the next account before DoCheck.
+  // Retiring stale UI must leave that request's ID and route ownership intact.
+  private clearDetailState(): void {
     this.failedLink.set(undefined);
     this.deferredRead = undefined;
-    this.detailRequestId += 1;
+    this.inviteRequest.set(null);
     this.detailFetched.set(false);
     this.detailItem = null;
     this.detailPhase.set('idle');
@@ -576,7 +602,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (this.destroyed || !this.visible || this.markingAllRead || this.messageService.unreadUnavailable || this.unreadTotal === 0) return;
 
     const epoch = this.messageService.sessionEpoch;
-    this.markingAllRead = true;
+    this.markingEpoch = epoch;
     this.actionError = '';
     try {
       await this.messageService.markAllRead();
@@ -584,7 +610,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       if (!this.messageService.errorMessage) this.actionError = '全部已读操作失败，请稍后重试';
     } finally {
-      this.markingAllRead = false;
+      if (this.markingEpoch === epoch) this.markingEpoch = undefined;
     }
   }
 
@@ -593,7 +619,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     if (this.deletingMessageId || !this.currentItem(message)) return;
 
     const epoch = this.messageService.sessionEpoch;
-    this.deletingMessageId = message.id;
+    const attempt = this.deleting = { epoch, id: message.id };
     this.actionError = '';
     try {
       const result = await this.messageService.deleteMessage(message.id);
@@ -611,7 +637,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         this.actionError = fallback;
       }
     } finally {
-      this.deletingMessageId = null;
+      if (this.deleting === attempt) this.deleting = undefined;
     }
   }
 
@@ -621,9 +647,15 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async selectCategory(category?: 'device_sharing' | 'device_alarm'): Promise<void> {
     if (this.messageService.loading || this.messageService.loadingMore || this.retryBusy) return;
+    const epoch = this.messageService.sessionEpoch;
     this.actionError = '';
     try { await this.messageService.loadFirst({ limit: 15, ...(category ? { category } : {}) }); }
-    catch { this.actionError = this.messageService.errorMessage || '消息加载失败，请稍后重试'; }
+    catch {
+      // The list already renders the service error with a retry action.
+      if (!this.destroyed && epoch === this.messageService.sessionEpoch && !this.listError) {
+        this.actionError = '消息加载失败，请稍后重试';
+      }
+    }
   }
 
   categoryLabel(message: MessageItem): string {

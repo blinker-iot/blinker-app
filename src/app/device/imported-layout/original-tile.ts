@@ -121,7 +121,7 @@ export class OriginalTileComponent implements DoCheck {
   max = 100;
   step = 1;
   color = '#389bee';
-  binding = '';
+  binding: { id: string; draft?: number | string } = { id: '' };
   display = {
     key: 'display', lstyle: 0, t0: '', ico: '', clr: '', align: '', size: 14,
     val: '—' as number | string, uni: '', min: 0, max: 100, swi: 'off', mode: 0,
@@ -190,8 +190,13 @@ export class OriginalTileComponent implements DoCheck {
     // A new target must never receive a late click or an old text draft.
     // A cloud-to-BLE handoff can keep both the field and its enabled state.
     // Retire the live controls on that handoff, but keep them for new readings.
-    this.binding = JSON.stringify([this.type, key, field?.id, mode, this.min, this.max, this.step,
-      this.enabled, this.numericInput, this.enabled ? this.controlScope : '']);
+    // Disabled editor samples have no command target. Changing their key or
+    // bounds should update the existing preview instead of replacing it.
+    // A focused native input may fire change while Angular removes it. Its
+    // handler compares the captured binding to this one before touching state.
+    const id = this.enabled ? JSON.stringify([this.type, key, field?.id, field?.key, field?.manifestKind, field?.manifestType,
+      mode, this.min, this.max, this.step, this.numericInput, this.controlScope]) : '';
+    if (this.binding.id !== id) this.binding = { id };
     const clr = this.textColor ?? defaultColor(w);
     this.color = rgb(this.value) ?? rgb(w?.['val']) ?? clr;
     if (this.type === 'col') {
@@ -223,6 +228,7 @@ export class OriginalTileComponent implements DoCheck {
       swi: this.on ? 'on' : 'off', mode,
     };
     this.readingValue = this.display.val;
+    if (this.binding.draft !== undefined) this.display.val = this.binding.draft;
     this.readingLength = this.type === 'num' ? String(this.readingValue).length : 0;
     this.gaugeArc = this.type === 'num' ? gaugeArcs[this.display.lstyle] ?? '' : '';
     if (this.type === 'tex') {
@@ -247,15 +253,29 @@ export class OriginalTileComponent implements DoCheck {
     if (this.enabled && this.type === 'btn') this.command.emit(this.toggle ? !this.on : null);
   }
 
+  editNumber(): void {
+    // Leave the native input in charge of partially typed numbers. Keeping
+    // the bound value stable stops a fresh reading from moving the caret.
+    if (this.enabled && this.numericInput && this.endpoint) this.binding.draft = this.display.val;
+  }
+
+  cancelDraft(input: HTMLInputElement): void {
+    if (this.binding.draft !== undefined) this.restoreReading(input);
+  }
+
+  private restoreReading(input?: HTMLInputElement): void {
+    this.binding.draft = undefined;
+    this.display = { ...this.display, val: this.readingValue };
+    if (input) input.value = String(this.readingValue);
+  }
+
   changeRange(value: number, commit: boolean, input?: HTMLInputElement): void {
     // A local drag is a preview. A command is not a confirmed device reading.
-    if (commit && this.endpoint) {
-      this.display = { ...this.display, val: this.readingValue };
-      if (input) input.value = String(this.readingValue);
-    }
+    if (commit && this.endpoint) this.restoreReading(input);
     if (!this.enabled || (this.type !== 'ran' && !this.numericInput) || !Number.isFinite(value) ||
         value < this.min || value > this.max) return;
     if (commit && this.endpoint && !acceptsOriginalCommand(this.widget, this.endpoint, value)) return;
+    if (!commit && this.endpoint) this.binding.draft = value;
     if (!commit || !this.endpoint) this.display = { ...this.display, val: value };
     if (commit) this.command.emit(value);
   }
@@ -267,6 +287,7 @@ export class OriginalTileComponent implements DoCheck {
 
   enterNumber(input: HTMLInputElement): void {
     if (!this.enabled || !this.numericInput || !input.value.trim() || !input.validity.valid) {
+      this.cancelDraft(input);
       input.value = String(this.display.val);
       return;
     }

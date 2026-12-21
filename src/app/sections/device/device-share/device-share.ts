@@ -62,10 +62,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   linkDays: number | null = 7;
   publicFields: string[] = [];
   invitationDetails: DeviceV2ShareInvitation | null = null;
-  private retiredInvitationId?: string;
+  private readonly retiredInvitationIds = new Set<string>();
 
   get invitationUnavailable(): boolean {
-    return !!this.invitationDetails && this.invitationDetails.invitationId === this.retiredInvitationId;
+    return !!this.invitationDetails && this.retiredInvitationIds.has(this.invitationDetails.invitationId);
   }
   permissionsOpen = false;
   permissionRole: DeviceV2ShareRole = 'viewer';
@@ -247,7 +247,17 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const ready = () => current() && active() && generation === this.readGeneration && this.access === before
       && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen && !this.alert;
     if (!ready() || (!pending?.() && !before?.invitations?.length && !this.invitationLink)) return;
-    const access = await this.sharing.listDevice(this.id);
+    let access: DeviceV2OwnerShares;
+    try {
+      access = await this.sharing.listDevice(this.id);
+    } catch (error) {
+      if (ready()) {
+        this.membersError = '共享成员暂未刷新，请重试。';
+        this.cd.markForCheck();
+      }
+      // Keep the confirmed list and let the watcher back off on a failed read.
+      throw error;
+    }
     if (!ready()) return;
     if (this.pendingMemberHint === pending) this.pendingMemberHint = undefined;
     const stored = this.storeAccess(access);
@@ -274,7 +284,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.membersLoading = false;
     this.membersError = '';
     this.linkDeviceKey = '';
-    this.retiredInvitationId = undefined;
+    this.retiredInvitationIds.clear();
     this.viewLink = null;
     this.publicAccessEnabled = false;
     this.publicFields = [];
@@ -542,8 +552,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     await this.run(invitationId, async current => {
       const invitation = await this.sharing.revokeInvitation(this.id, invitationId);
       if (!current()) return;
+      this.retiredInvitationIds.add(invitationId);
       const access = this.access;
-      if (access) this.storeAccess({ ...access, invitations: access.invitations.filter(item => item.invitationId !== invitationId) });
+      if (access) this.storeAccess(access);
       await this.refresh();
       if (!current()) return;
       await this.notices.showToast(invitation.state === 'accepted'
@@ -762,8 +773,17 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private storeAccess(access: DeviceV2OwnerShares): DeviceV2OwnerShares {
     access = reconcileOwnerShares(access, this.access, this.removedGrantVersions);
+    // A consumed or cancelled invitation cannot become pending again. Some
+    // directories retain terminal rows, and a later read may lag a DELETE.
+    for (const item of access.invitations) {
+      if (item.state !== 'pending') this.retiredInvitationIds.add(item.invitationId);
+    }
+    if (this.retiredInvitationIds.size) {
+      const invitations = access.invitations.filter(item => !this.retiredInvitationIds.has(item.invitationId));
+      if (invitations.length !== access.invitations.length) access = { ...access, invitations };
+    }
     if (this.invitationDetails && !access.invitations.some(item => item.invitationId === this.invitationDetails?.invitationId)) {
-      this.retiredInvitationId = this.invitationDetails.invitationId;
+      this.retiredInvitationIds.add(this.invitationDetails.invitationId);
     }
     this.dataService.share = {
       ...this.dataService.share,

@@ -75,6 +75,13 @@
   .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
+// WebView 80 implements gap for grids only. Keep the header spacer outside
+// the section spacing and use the same distances on newer engines.
+@mixin stacked-sections {
+  gap: 0;
+  > * + * { margin-top: 16px; }
+}
+
 @mixin page {
   :host {
     @include surface.tokens;

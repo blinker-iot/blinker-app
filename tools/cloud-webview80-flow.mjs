@@ -94,6 +94,7 @@ const fixtures = new Map([
   ['/api/v2/messages', { items: [], nextCursor: null }],
   ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
   [api + '/console', panel],
+  ...(testSharing ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
@@ -547,10 +548,30 @@ try {
     await tap('ion-alert .alert-button-role-cancel');
     await page.waitForFunction(() => !document.querySelector('ion-alert'));
     await waitVisible('app-share-manager .share-categories button:nth-child(2)[aria-pressed=true]');
+    result.step = 'sharing controls on narrow screens';
+    await waitVisible('app-share-manager #local-bookmarks-title span');
+    result.shareSpacing = await page.$eval('app-share-manager .sharing-page', main => {
+      const tabs = main.querySelector('.share-categories');
+      const [mine, received] = Array.from(tabs.querySelectorAll('button'), el => el.getBoundingClientRect());
+      const title = main.querySelector('#local-bookmarks-title');
+      const label = document.createRange();
+      label.selectNodeContents(title.firstChild);
+      return {
+        tabs: Math.round(received.left - mine.right),
+        section: Math.round(tabs.nextElementSibling.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom),
+        caption: Math.round(title.querySelector('span').getBoundingClientRect().left - label.getBoundingClientRect().right),
+        tappable: Math.min(mine.height, received.height) >= 48,
+      };
+    });
+    assert.deepEqual(result.shareSpacing, { tabs: 8, section: 16, caption: 8, tappable: true });
     await tap('app-share-manager .share-categories button:first-child');
     const row = 'app-share-manager .device-list .device-row';
     await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 条邀请待接受'), {}, row);
     assert.equal(await page.$eval(row, el => el.innerText.includes('1 位成员')), false);
+    assert.equal(await page.$eval(row, el => {
+      const [image, text, arrow] = Array.from(el.children, child => child.getBoundingClientRect());
+      return text.left - image.right >= 8 && arrow.left - text.right >= 8 && el.scrollWidth <= el.clientWidth;
+    }), true, 'the device image, label and navigation arrow need separate space');
     result.step = 'owner refresh';
     const beforeReads = result.ownerReads;
     simulateAccepted = true;
@@ -560,6 +581,17 @@ try {
     assert.ok(result.ownerReads > beforeReads);
     assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    result.step = 'member details on narrow screens';
+    await tap(row);
+    await waitVisible('device-share .member-copy');
+    assert.equal(await page.$eval('device-share #sharing-members-title', el => el.innerText.trim()), '1 位成员');
+    assert.equal(await page.$eval('device-share .member-row', el => {
+      const [icon, copy, edit, remove] = Array.from(el.children, child => child.getBoundingClientRect());
+      return copy.left - icon.right >= 8 && remove.left - edit.right >= 8
+        && edit.height >= 48 && remove.height >= 48 && el.scrollWidth <= el.clientWidth;
+    }), true, 'member name and permission/removal targets must remain separate');
+    await tap('device-share ion-back-button');
+    await waitVisible(row);
     await tap('app-share-manager ion-back-button');
     await waitVisible(card);
     assert.equal(await page.evaluate(() => location.pathname), home.path);

@@ -91,6 +91,63 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['accepted', 'revoked', 'expired', 'declined'])(
+    'retires the open link when the owner list still contains its %s row', async state => {
+      const f = fixture();
+      f.data.share.byDevice = { 'device-one': ownerList(pending) };
+      f.page.invitationDetails = open;
+      f.sharing.listDevice.mockResolvedValue(ownerList({ ...pending, state }));
+      f.page.ionViewDidEnter();
+      try {
+        const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+        await check(true, () => true);
+        expect(f.page.invitationUnavailable).toBe(true);
+        expect(f.page.invitationLink).toBe('');
+        expect(f.page.pendingShares).toEqual([]);
+        await f.page.copyInvitation();
+        await check(false, () => true);
+        expect(f.host.copyText).not.toHaveBeenCalled();
+        expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+
+  it('indicates a stale member list on a failed live check and clears it only on recovery', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValueOnce({ ...ownerList(), shares: [member] });
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await expect(check(true, () => true)).rejects.toThrow('offline');
+      expect(f.page.membersError).toContain('重试');
+      expect(f.page.pendingShares).toEqual([pending]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      await check(false, () => true);
+      expect(f.page.membersError).toBe('');
+      expect(f.page.activeShares).toEqual([member]);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('ignores an old live error after a successful manual refresh', async () => {
+    const f = fixture();
+    let reject!: (error: Error) => void;
+    f.sharing.listDevice.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce({ ...ownerList(), shares: [member] });
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const old = check(true, () => true);
+      await f.page.retryMembers();
+      reject(Error('timeout'));
+      await expect(old).rejects.toThrow('timeout');
+      expect(f.page.membersError).toBe('');
+      expect(f.page.activeShares).toEqual([member]);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('defers live reads during editing and does not confuse expiry with an acceptance', async () => {
     const f = fixture();
     f.data.share.byDevice = { 'device-one': ownerList(pending) };
@@ -805,6 +862,23 @@ describe('DeviceSharePage sharing contract', () => {
     expect(f.sharing.createInvitation).toHaveBeenCalledTimes(1);
     expect(f.sharing.createInvitation.mock.calls[0][4]).toBe('reader@example.com');
     expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('邮箱邀请服务暂不可用'));
+  });
+
+  it.each(['accepted', 'revoked'])('does not restore a confirmed %s invitation from a lagging owner list', async state => {
+    const f = fixture();
+    const other = { ...pending, invitationId: 'b'.repeat(22) };
+    f.data.share.byDevice = { 'device-one': ownerList(pending, other) };
+    f.sharing.revokeInvitation.mockResolvedValue({ ...pending, state });
+    const stale = ownerList(pending, other);
+    f.sharing.listDevice.mockResolvedValue(stale);
+    await f.page.cancelInvitation(pending.invitationId);
+    expect(f.page.pendingShares).toEqual([other]);
+    await f.page.retryMembers();
+    expect(f.page.pendingShares).toEqual([other]);
+    expect(f.sharing.revokeInvitation).toHaveBeenCalledOnce();
+    expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+    expect(stale.invitations).toEqual([pending, other]);
+    f.page.ngOnDestroy();
   });
 
   it('distinguishes cancelling a consumed invitation from removing its member', async () => {

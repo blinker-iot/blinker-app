@@ -110,6 +110,45 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     const task = f.page.openDevice(); f.data.sessionEpoch++; resolve(true); await task;
     expect(f.nav.navigateForward).not.toHaveBeenCalled();
   });
+  it('does not reopen the device if acceptance finishes during the back transition', async () => {
+    const f = fixture();
+    let resolve!: () => void;
+    f.flow.accept.mockImplementationOnce(async () => {
+      await new Promise<void>(done => { resolve = done; });
+      f.flow.state.set({ phase: 'accepted', result: f.result });
+    });
+    f.page.ionViewWillEnter();
+    const pending = f.page.accept();
+    f.page.ionViewWillLeave();
+    resolve();
+    await pending;
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    f.page.ionViewDidLeave();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+  });
+
+  it('ignores the directory response during page exit, then allows a fresh entry', async () => {
+    const f = fixture();
+    let resolve!: (value: boolean) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    f.flow.state.set({ phase: 'accepted', result: f.result });
+    f.page.ionViewWillEnter();
+    const read = f.page.openDevice();
+    f.page.ionViewWillLeave();
+    resolve(true);
+    await read;
+    await f.page.openDevice();
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.page.opening).toBe(false);
+    f.page.ionViewWillEnter();
+    await f.page.openDevice();
+    expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+  });
+
   it('preserves pending input for login, but clears it when otherwise leaving the confirmation page', () => {
     const f = fixture(); f.page.login(); f.page.ionViewDidLeave();
     expect(f.flow.clear).not.toHaveBeenCalled();

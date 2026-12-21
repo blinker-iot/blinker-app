@@ -38,6 +38,7 @@ import { UserService } from 'src/app/core/services/user.service';
 export class ShareInvitationPage {
   private readonly entry = signal<{ result: DeviceV2ShareMutation; error?: string } | null>(null);
   private leavingForLogin = false;
+  private visit: object | null = {};
 
   get opening(): boolean {
     const entry = this.entry();
@@ -54,6 +55,7 @@ export class ShareInvitationPage {
     private readonly route: ActivatedRoute, private readonly router: Router) {}
 
   ionViewWillEnter(): void {
+    this.visit = {};
     this.leavingForLogin = false;
 
     const code = this.route.snapshot.paramMap.get('code');
@@ -62,8 +64,15 @@ export class ShareInvitationPage {
     else void this.invitation.refresh();
   }
 
-  ionViewDidLeave(): void {
+  ionViewWillLeave(): void {
+    // Stop automatic entry as soon as the user goes back. The acceptance or
+    // catalog read can finish while Ionic is still animating the transition.
+    this.visit = null;
     this.entry.set(null);
+  }
+
+  ionViewDidLeave(): void {
+    this.ionViewWillLeave();
     // An outgoing Ionic page must not clear a new invitation opened during its transition.
     if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
@@ -80,12 +89,14 @@ export class ShareInvitationPage {
   }
 
   async accept(): Promise<void> {
+    const visit = this.visit;
+    if (!visit) return;
     const { preview } = this.invitation.state();
     const epoch = this.data.sessionEpoch;
     await this.invitation.accept();
 
     const view = this.invitation.state();
-    if (epoch === this.data.sessionEpoch && view.preview === preview && view.result?.share.state === 'active') {
+    if (visit === this.visit && epoch === this.data.sessionEpoch && view.preview === preview && view.result?.share.state === 'active') {
       await this.openDevice();
     }
   }
@@ -93,7 +104,7 @@ export class ShareInvitationPage {
   async openDevice(): Promise<void> {
     const result = this.invitation.state().result;
 
-    if (this.opening || result?.share.state !== 'active') return;
+    if (!this.visit || this.opening || result?.share.state !== 'active') return;
 
     const entry = { result };
     this.entry.set(entry);

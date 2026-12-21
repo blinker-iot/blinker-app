@@ -81,6 +81,68 @@ describe('MessagePage', () => {
     expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
   });
 
+  it.each([true, false])('shows one retryable category error, including an empty inbox (empty=%s)', async empty => {
+    service.items = empty ? [] : [message()];
+    service.loadFirst.mockImplementationOnce(async () => {
+      service.errorMessage = '网络连接失败';
+      throw new Error('offline');
+    });
+    createFixture();
+    await page.selectCategory('device_alarm');
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent?.match(/网络连接失败/g)).toHaveLength(1);
+    expect(root.querySelector<HTMLButtonElement>('[role="alert"] button')?.disabled).toBe(false);
+    expect(page.actionError).toBe('');
+  });
+
+  it.each(['fetching', 'confirming'] as const)(
+    'frees the new account’s filters when the old detail is still %s', async phase => {
+      const old = message({ title: '原账号的消息' });
+      service.items = [old];
+      let finish!: () => void;
+      const wait = new Promise<void>(resolve => { finish = resolve; });
+      service.getMessage.mockResolvedValue(old);
+      if (phase === 'fetching') service.getMessage.mockReturnValueOnce(wait.then(() => old));
+      else service.markRead.mockReturnValueOnce(wait.then(() => ({ id: old.id, readAt: 123 })));
+      createFixture();
+      const opening = page.openMessage(old);
+      await Promise.resolve();
+      expect(page.confirmingRead).toBe(phase === 'confirming');
+      expect(page.retryBusy).toBe(true);
+      service.sessionEpoch++;
+      service.items = [];
+      fixture.detectChanges();
+      expect(page.detailItem).toBeNull();
+      expect(page.detailLoading).toBe(false);
+      const alarm = (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('.message-filters button')[2];
+      expect(alarm.disabled).toBe(false);
+      alarm.click();
+      expect(service.loadFirst).toHaveBeenCalledWith({ limit: 15, category: 'device_alarm' });
+      finish();
+      await opening;
+      expect(service.markRead).toHaveBeenCalledTimes(phase === 'confirming' ? 1 : 0);
+      expect(page.detailItem).toBeNull();
+      expect(page.retryBusy).toBe(false);
+    },
+  );
+
+  it('keeps a new notification queued before the previous account’s detail is retired', async () => {
+    const old = message({ unread: false, readAt: 2 });
+    const next = message({ id: 'incoming-alarm', category: 'device_alarm', unread: false, readAt: 3 });
+    service.items = [old];
+    service.getMessage.mockResolvedValueOnce(old).mockResolvedValueOnce(next);
+    createFixture();
+    await page.openMessage(old);
+    service.sessionEpoch++;
+    service.items = [];
+    queryParamMap.next(convertToParamMap({ messageId: next.id }));
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(next.id));
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
   it.each(['device_alarm', 'device_sharing'] as const)('keeps all categories reachable after an empty %s result', filter => {
     Object.assign(service, { categoryFilter: filter });
     createFixture();
@@ -885,6 +947,38 @@ describe('MessagePage', () => {
     expect(element.textContent).toContain(page.actionError);
     expect(element.textContent).toContain(service.errorMessage);
   });
+
+  it.each(['markAll', 'delete'] as const)(
+    'keeps the current account’s %s busy when the previous account finishes late', async kind => {
+      const item = message();
+      service.items = [item];
+      service.unreadTotal = 1;
+      const write = kind === 'markAll' ? service.markAllRead : service.deleteMessage;
+      const act = () => kind === 'markAll' ? page.markAllRead() : page.deleteMessage(service.items[0]);
+      const busy = () => kind === 'markAll' ? page.markingAllRead : page.isDeleting(service.items[0]);
+      let previous!: () => void, current!: () => void;
+      write.mockReturnValueOnce(new Promise<void>(resolve => { previous = resolve; }))
+        .mockReturnValueOnce(new Promise<void>(resolve => { current = resolve; }));
+      createFixture();
+      const first = act();
+      expect(busy()).toBe(true);
+      page.actionError = '上一账号的提示';
+      service.sessionEpoch++;
+      service.items = [{ ...item }];
+      fixture.detectChanges();
+      expect(busy()).toBe(false);
+      expect(page.actionError).toBe('');
+      const second = act();
+      previous();
+      await first;
+      expect(busy()).toBe(true);
+      await act();
+      expect(write).toHaveBeenCalledTimes(2);
+      current();
+      await second;
+      expect(busy()).toBe(false);
+    },
+  );
 
   it('shows a delete failure inside an open detail', async () => {
     const item = message({ id: 'detail-message' });

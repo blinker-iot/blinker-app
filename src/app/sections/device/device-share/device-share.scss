@@ -3,6 +3,7 @@
 
 @include workflow.page;
 
+.device-sharing-page { @include workflow.stacked-sections; }
 .sharing-heading p { margin-bottom: 0; }
 .settings-card { @include surface.card; }
 .setting-copy, .member-copy {
@@ -16,7 +17,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  > * + * { margin-inline-start: 16px; }
   min-height: 64px;
   cursor: pointer;
 }
@@ -84,13 +85,13 @@ ion-spinner { width: 20px; height: 20px; flex-shrink: 0; }
   h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
   h2 span { margin-inline-start: 6px; color: var(--blinker-text-secondary); font-size: 0.875rem; font-weight: 400; }
 }
-.invite-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.invite-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 6em), 1fr)); gap: 8px; flex: 0 1 208px; }
 .member-list { padding: 0; }
 .member-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  > * + * { margin-inline-start: 8px; }
   min-width: 0;
   padding: 12px 16px;
   + .member-row { border-top: 1px solid var(--blinker-divider); }
@@ -115,7 +116,7 @@ ion-spinner { width: 20px; height: 20px; flex-shrink: 0; }
   display: flex;
   align-items: center;
   flex: 1 1 150px;
-  gap: 8px;
+  > * + * { margin-inline-start: 8px; }
   min-width: 0;
   min-height: 48px;
   padding: 0;
