@@ -351,7 +351,8 @@ try {
     assert.equal(digest(fs.readFileSync(checked(saved))), digest(picture));
     confirmAlarm();
     await displayed('已读');
-    await tap('ion-button[aria-label="返回消息列表"]');
+    result.step = 'return to filtered inbox';
+    await tap('app-message ion-button.header-back');
     await waitVisible('.message-item:not(.is-unread) .message-open');
     assert.equal(result.receipts, 1);
     result.alarm = 'filtered-visible-before-receipt-marked-once';
