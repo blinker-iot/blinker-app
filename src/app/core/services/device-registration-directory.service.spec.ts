@@ -202,6 +202,45 @@ describe('foreground Android lab registration directory', () => {
       expect(h.get).not.toHaveBeenCalled();
     } finally { h.directory.ngOnDestroy(); }
   });
+  it.each(['invalidate', 'delete'])('%s one registration without splitting an independent pair', async action => {
+    const h = await presenceFixture();
+    const otherCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const otherBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    const list = [...ids, otherBle, otherCloud];
+    h.data.device = { list, dict: { ...h.data.device.dict,
+      [otherBle]: card(otherBle), [otherCloud]: { ...card(otherCloud), cloudEnabled: true } } };
+    const originalRead = h.get.getMockImplementation()!;
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      if (ids.includes(id)) return originalRead(url);
+      return of(response(id, {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: otherCloud,
+        sourceLogicalDeviceId: otherCloud, targetLogicalDeviceId: otherBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct',
+      }));
+    });
+    try {
+      await h.refresh();
+      expect(h.directory.project(list)).toEqual([cloud, otherCloud]);
+      const unaffected = h.directory.alternate(otherCloud);
+      h.get.mockClear();
+      if (action === 'invalidate') await h.store.invalidateRootReferences(h.rootBindingId);
+      else await h.store.removeDeletedRegistration(ble);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.directory.project(list)).toEqual([...ids, otherCloud]);
+      expect(h.directory.alternate(otherCloud)).toBe(unaffected);
+      expect(h.get).not.toHaveBeenCalled();
+      // The old response is still available. Do not revive it on renewal.
+      expect(await h.data.replaceAuthData(h.data.auth!, {
+        accessToken: 'renewed', refreshToken: 'new-refresh', tokenType: 'Bearer',
+      })).toBe(true);
+      await vi.waitFor(() => expect(h.directory.project(list)).toEqual([...ids, otherCloud]));
+      expect(h.get.mock.calls.map(([url]) => url.split('/').at(-2)).sort()).toEqual([otherBle, otherCloud].sort());
+      expect(h.directory.alternate(otherCloud)).not.toBe(unaffected);
+      h.active.next(false);
+      expect(h.directory.project(list)).toEqual(list);
+    } finally { h.directory.ngOnDestroy(); }
+  });
   afterEach(() => {
     for (const [key, descriptor] of original) {
       if (descriptor) Object.defineProperty(environment, key, descriptor);

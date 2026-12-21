@@ -25,6 +25,7 @@ interface DirectoryView {
   inventory: DataService['device'];
   signal: AbortSignal;
   visible?: string[];
+  retired: Set<string>;
   awaitingRenewal: boolean;
   awaitingPresence: boolean;
 }
@@ -60,7 +61,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     }));
     this.subscriptions.add(data.authTokensRenewed.subscribe(() => {
       const view = this.view;
-      if (view?.awaitingRenewal && !view.awaitingPresence && this.sameView(view)) void this.refresh(view.signal, view.visible);
+      if (view?.awaitingRenewal && !view.awaitingPresence && this.sameView(view)) void this.read(view.signal, view.visible, view.retired);
     }));
     // A fresh inventory can reuse the same IDs, role and tenant after re-binding.
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => this.clear()));
@@ -69,6 +70,19 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       const scope = this.scope();
       if (!scope || scope.authority !== change.authority || scope.accountId !== change.accountId) return;
       const view = this.view;
+      const snapshot = this.presented();
+      // A settled directory can retire a known root without splitting other
+      // devices. Never use a partial read to decide which pair to keep.
+      if (change.reason && snapshot?.routes.size && view && !this.pending && this.sameView(view)) {
+        const members = this.groups.members(change.logicalDeviceId, scope);
+        for (const id of members) if (view.inventory.list.includes(id)) view.retired.add(id);
+        if (this.groups.invalidate(change.logicalDeviceId)) {
+          const routes = new Map(snapshot.routes);
+          routes.delete(members[0]);
+          this.presented.set({ ...snapshot, routes });
+        }
+        return;
+      }
       this.clear();
       // Nearby keys rotate in the background without an inventory reload. Retire
       // both proofs, but preserve the visible list through this particular write.
@@ -81,7 +95,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       if (request.awaitingPresence || request.awaitingRenewal) return;
       // One shared root can notify several cards in the same turn.
       queueMicrotask(() => {
-        if (this.view === request && this.sameView(request)) void this.refresh(request.signal, request.visible);
+        if (this.view === request && this.sameView(request)) void this.read(request.signal, request.visible, request.retired);
       });
     }));
   }
@@ -142,17 +156,22 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
       view.visible = visible.slice();
       return;
     }
-    void this.refresh(view.signal, visible);
+    void this.read(view.signal, visible, view.retired);
   }
 
-  async refresh(signal: AbortSignal, visible?: string[]): Promise<void> {
+  refresh(signal: AbortSignal, visible?: string[]): Promise<void> {
+    // Only an explicit foreground refresh may reconsider a retired pair.
+    return this.read(signal, visible, new Set());
+  }
+
+  private async read(signal: AbortSignal, visible: string[] | undefined, retired: Set<string>): Promise<void> {
     this.clear();
     const expected = this.scope(), inventory = this.data.device;
     if (!expected || !inventory?.list?.length || signal.aborted) return;
     // Retain the foreground scope even when only one member is in the room so
     // the later region snapshot can supply its counterpart.
     const request = this.view = {
-      scope: expected, inventory, signal, visible: visible?.slice(), awaitingRenewal: !this.data.isAuthCommitted,
+      scope: expected, inventory, signal, retired, visible: visible?.slice(), awaitingRenewal: !this.data.isAuthCommitted,
       awaitingPresence: directoryPresenceWritePending(expected),
     };
     // Inventory updates and new room components can arrive during token storage.
@@ -160,7 +179,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     if (request.awaitingRenewal || request.awaitingPresence) return;
     const view = new Set(visible ?? inventory.list);
     const cards = inventory.list.flatMap(id => {
-      if (!view.has(id)) return [];
+      if (!view.has(id) || retired.has(id)) return [];
       const d: BlinkerDevice | undefined = inventory.dict[id];
       if (!ownedCard(id, d)) return [];
       return [{ id, tenantId: d.tenantId, cloudEnabled: d.cloudEnabled, config: d.config }];
