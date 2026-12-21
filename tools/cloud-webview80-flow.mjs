@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -9,7 +9,13 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
-const [cacheArg, bundleArg = 'angular-out/browser'] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const slowStart = args.at(-1) === '--slow-start';
+if (slowStart) args.pop();
+const [cacheArg, bundleArg = 'angular-out/browser'] = args;
+let release;
+const gate = new Promise(resolve => { release = resolve; });
+const delayed = new Set();
 const cache = path.resolve(cacheArg);
 assert.match(cache, /^[A-Z]:\\blinker\\\.asl-build-[0-9a-f]{32}$/i);
 const within = (root, child) => {
@@ -98,6 +104,10 @@ async function intercept(request) {
       result.main = path.basename(file);
       result.mainHash = digest(body);
     }
+    if (slowStart && (result.main === path.basename(file) || name.endsWith('/fontawesome6/css/all.min.css'))) {
+      delayed.add(type);
+      await gate;
+    }
     return request.respond({ status: 200, body, headers: { 'Content-Type': type, 'Cache-Control': 'no-store',
       'Content-Security-Policy': csp } });
   }
@@ -184,8 +194,35 @@ try {
     window.open = () => null;
   });
   result.step = 'login';
-  await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+  const navigation = page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+  if (slowStart) {
+    // Prove the first paint is independent of Angular and the icon stylesheet.
+    try {
+      await page.waitForFunction(() => {
+        const startup = document.getElementById('blinker-startup');
+        return startup && startup.offsetHeight && document.querySelector('app-root') &&
+          performance.getEntriesByName('first-contentful-paint').length;
+      }, { timeout: 8000 });
+      result.startup = await page.evaluate(() => ({
+        text: document.querySelector('#blinker-startup [role=status]').innerText,
+        empty: !document.querySelector('app-root').childElementCount,
+        firstPaintMs: Math.round(performance.getEntriesByName('first-contentful-paint')[0].startTime),
+      }));
+      assert.equal(result.startup.text, '正在启动点灯…');
+      assert.equal(result.startup.empty, true);
+      assert.deepEqual([...delayed].sort(), ['text/css', 'text/javascript']);
+    } finally {
+      release();
+      await navigation;
+    }
+  } else await navigation;
   await waitVisible('form .login-btn');
+  await page.waitForFunction(() => !document.getElementById('blinker-startup'));
+  if (slowStart) await page.waitForFunction(() => {
+    const css = document.querySelector('link[href$="fontawesome6/css/all.min.css"]');
+    return css && css.sheet && css.media === 'all';
+  });
+  await page.evaluate(() => document.fonts.ready.then(() => true));
   if (await page.$('input[name=phone]')) await tap('button.email-login-link');
   await waitVisible('input[name=email]');
   await page.type('input[name=email]', email);
