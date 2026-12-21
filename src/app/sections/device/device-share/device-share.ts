@@ -109,6 +109,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private entered = false;
   private memberWatch?: Subscription;
   private pendingMemberHint?: () => boolean;
+  private readonly removedGrantVersions = new Map<string, number>();
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
   private linkDeviceKey = '';
@@ -202,6 +203,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       }
       if (controller.signal.aborted || this.destroyed || controller !== this.bootstrap) return;
       if (!this.dataService.auth?.uuid) throw Error('DEVICE_V2_SHARE_ACCOUNT_CHANGED');
+      // Push and reconnect events are not replayed. Subscribe before the first
+      // owner GET, even if the Ionic transition has not finished yet.
+      this.entered = true;
       this.bindDevice();
       await this.refresh();
     } catch (error) {
@@ -224,7 +228,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private watchMembers(): void {
     // An Ionic transition can finish before the account and inventory restore.
-    if (this.entered && this.ownerView && !this.memberWatch) {
+    if (this.entered && this.ownerView && !this.memberWatch
+      && this.dataService.authRestoreCompleted?.value !== false && this.dataService.initCompleted?.value !== false) {
       this.memberWatch = this.sharing.watchOwnerChanges((hint, active) => this.refreshMembers(hint, active));
     }
   }
@@ -243,10 +248,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const access = await this.sharing.listDevice(this.id);
     if (!ready()) return;
     if (this.pendingMemberHint === pending) this.pendingMemberHint = undefined;
-    this.storeAccess(access);
+    const stored = this.storeAccess(access);
     this.membersError = '';
     this.cd.markForCheck();
-    if (hasNewShareMember(before, access)) void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
+    if (hasNewShareMember(before, stored)) void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
   }
 
   ionViewWillLeave(): void {
@@ -260,6 +265,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.pendingMemberHint = undefined;
+    this.removedGrantVersions.clear();
     this.pageEpoch++;
     this.readGeneration++;
     this.busyId = '';
@@ -752,7 +758,27 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
   }
 
-  private storeAccess(access: DeviceV2OwnerShares): void {
+  private storeAccess(access: DeviceV2OwnerShares): DeviceV2OwnerShares {
+    // A GET issued *after* a mutation can still contain an older grant.
+    // Membership comes from the full list; never append missing rows. Remember
+    // just their last version for this view so a stale retry cannot revive them.
+    const previous = new Map(this.access?.shares.map(grant => [grant.shareId, grant] as const));
+    const shares: DeviceV2ShareGrant[] = [];
+    for (const grant of access.shares) {
+      const prior = previous.get(grant.shareId);
+      previous.delete(grant.shareId);
+      if (prior && (prior.version > grant.version ||
+        (prior.version === grant.version && prior.state === 'revoked' && grant.state === 'active'))) {
+        shares.push(prior);
+      } else if (grant.version > (this.removedGrantVersions.get(grant.shareId) ?? 0)) {
+        this.removedGrantVersions.delete(grant.shareId);
+        shares.push(grant);
+      }
+    }
+    for (const prior of previous.values()) this.rememberRemoval(prior);
+    if (shares.length !== access.shares.length || shares.some((grant, i) => grant !== access.shares[i])) {
+      access = { ...access, shares };
+    }
     if (this.invitationDetails && !access.invitations.some(item => item.invitationId === this.invitationDetails?.invitationId)) {
       this.retiredInvitationId = this.invitationDetails.invitationId;
     }
@@ -760,12 +786,20 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       ...this.dataService.share,
       byDevice: { ...this.dataService.share.byDevice, [this.id]: access },
     };
+    return access;
+  }
+
+  private rememberRemoval(grant: DeviceV2ShareGrant): void {
+    const last = this.removedGrantVersions.get(grant.shareId) ?? 0;
+    if (grant.version > last) this.removedGrantVersions.set(grant.shareId, grant.version);
   }
 
   // A later failure to reload members must not restore an older grant.
   private applyGrant(id: string, grant: DeviceV2ShareGrant, state: DeviceV2ShareGrant['state']): void {
     if (grant.shareId !== id || grant.state !== state) throw new Error('共享权限响应不匹配');
     const access = this.access;
+    // An overlapping owner read may already have removed the row.
+    if (state === 'revoked' && !access?.shares.some(item => item.shareId === id)) this.rememberRemoval(grant);
     if (!access) return;
     this.readGeneration++;
     this.storeAccess({ ...access, shares: access.shares.map(previous =>
@@ -785,8 +819,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
       if (!current() || generation !== this.readGeneration || this.access !== before) return;
 
-      this.storeAccess(access);
-      return access;
+      return this.storeAccess(access);
     } catch {
       if (current() && generation === this.readGeneration && this.access === before) {
         this.membersError = '共享成员暂不可用，请重试。';
