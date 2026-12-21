@@ -30,7 +30,7 @@ describe('DeviceSharePage sharing contract', () => {
       authRestoreCompleted: new BehaviorSubject(true), initCompleted: new BehaviorSubject(true),
       authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(true),
       getDevice: vi.fn(() => device) };
-    const sharing = { createInvitation: vi.fn(), revokeInvitation: vi.fn(), updateShare: vi.fn(), revokeShare: vi.fn(),
+    const sharing = { watchOwnerChanges: vi.fn(), createInvitation: vi.fn(), revokeInvitation: vi.fn(), updateShare: vi.fn(), revokeShare: vi.fn(),
       listDevice: vi.fn().mockResolvedValue({ logicalDeviceId: 'device-one', shares: [], invitations: [] }) };
     const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
       onDidDismiss: () => new Promise(() => {}) }) };
@@ -51,6 +51,68 @@ describe('DeviceSharePage sharing contract', () => {
     commandEndpointKeys: null, targeted: false, expiresAt: Date.now() + 86_400_000 } as const;
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
+
+  it('refreshes membership without closing the copied link sheet and stops offering the spent invitation', async () => {
+    const f = fixture();
+    const before = ownerList(pending);
+    const next = { ...ownerList(), shares: [member] };
+    f.data.share.byDevice = { 'device-one': before };
+    f.page.invitationDetails = open;
+    f.sharing.listDevice.mockResolvedValue(next);
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await check(true, () => true);
+      expect(f.page.activeShares).toEqual([member]);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.invitationDetails).toBe(open);
+      expect(f.page.invitationUnavailable).toBe(true);
+      expect(f.page.invitationLink).toBe('');
+      await f.page.copyInvitation();
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('已接受'));
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      await check(true, () => true);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('defers live reads during editing and does not confuse expiry with an acceptance', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.page.permissionsOpen = true;
+      await check(true, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      f.page.permissionsOpen = false;
+      await check(false, () => true);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('cannot apply a late member result when editing begins in flight', async () => {
+    const f = fixture();
+    const before = ownerList(pending);
+    f.data.share.byDevice = { 'device-one': before };
+    let settle!: (value: unknown) => void;
+    f.sharing.listDevice.mockReturnValue(new Promise(resolve => settle = resolve));
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const updating = check(false, () => true);
+      f.page.permissionsOpen = true;
+      settle({ ...ownerList(), shares: [member] });
+      await updating;
+      expect(f.page.access).toBe(before);
+      expect(f.page.permissionsOpen).toBe(true);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
 
   it('closes unchanged member permissions silently but still saves a Console-only change', async () => {
     const f = fixture();

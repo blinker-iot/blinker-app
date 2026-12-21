@@ -1,6 +1,8 @@
 import { HttpClient } from '@angular/common/http';
-import { Injectable } from '@angular/core';
-import { firstValueFrom, map, Observable } from 'rxjs';
+import { Injectable, NgZone } from '@angular/core';
+import { AppVisibilityService } from './app-visibility.service';
+import { NtfyService } from './ntfy.service';
+import { firstValueFrom, map, Observable, Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { parseShareInvitationId } from '../device-v2/sharing/invitation-link';
 
@@ -46,10 +48,79 @@ export function leaveShareFailure(error: unknown): string {
   return '尚未确认退出结果，请刷新设备列表后核对';
 }
 
+// Never infer acceptance from the disappearance of an invitation. It may
+// have been declined, cancelled or expired instead.
+export function hasNewShareMember(before: DeviceV2OwnerShares | undefined, after: DeviceV2OwnerShares): boolean {
+  return !!before && after.shares.some(member => member.state === 'active' &&
+    !before.shares.some(old => old.state === 'active' && old.shareId === member.shareId));
+}
+
 @Injectable({ providedIn: 'root' })
 
 export class DeviceV2SharingService {
-  constructor(private readonly http: HttpClient) {}
+  constructor(
+    private readonly http: HttpClient,
+    private readonly visibility?: AppVisibilityService,
+    private readonly push?: NtfyService,
+    private readonly zone?: NgZone,
+  ) {}
+
+  // A push ID is only a hint. Only the authenticated owner list may change
+  // membership. The caller selects pending invitations for the slower fallback.
+  watchOwnerChanges(read: (hint: boolean, current: () => boolean) => Promise<void>): Subscription {
+    const watch = new Subscription();
+    let active = this.visibility?.active.value ?? true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let generation = 0;
+    let hinted = false;
+    let reading = false;
+    let delay = 5000;
+    let nextHintAt = 0;
+    const schedule = (ms: number) => {
+      clearTimeout(timer);
+      if (!active || watch.closed || reading) return;
+      const arm = () => setTimeout(check, ms);
+      timer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+    };
+    const check = async () => {
+      const view = generation;
+      const current = () => !watch.closed && active && view === generation;
+      if (!current()) return;
+      reading = true;
+      nextHintAt = Date.now() + 2000;
+      const hint = hinted;
+      hinted = false;
+      try {
+        await read(hint, current);
+        delay = 5000;
+      } catch {
+        // Keep confirmed members usable and cap retries while offline.
+        delay = Math.min(60000, delay * 2);
+      } finally {
+        reading = false;
+        schedule(hinted ? 2000 : delay);
+      }
+    };
+    const wake = () => {
+      if (active && !hinted) {
+        hinted = true;
+        schedule(Math.max(300, Math.min(2000, nextHintAt - Date.now())));
+      }
+    };
+    watch.add(() => clearTimeout(timer));
+    watch.add(this.visibility?.active.subscribe(next => {
+      if (active === next) return;
+      active = next;
+      generation++;
+      clearTimeout(timer);
+      hinted = false;
+      if (active) wake();
+    }));
+    watch.add(this.push?.messageIds$.subscribe(wake));
+    watch.add(this.push?.inboxRecovered$.subscribe(current => { if (current()) wake(); }));
+    schedule(delay);
+    return watch;
+  }
 
   getOwnedSharedDeviceCount(): Observable<number> {
     return this.http.get<{ status: number; data: { ownedSharedDeviceCount: unknown } }>(

@@ -1,4 +1,4 @@
-import { firstValueFrom, of, throwError } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, of, Subject, throwError } from 'rxjs';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { DeviceV2SharingService } from './device-v2-sharing.service';
 
@@ -16,6 +16,69 @@ const grant = {
 };
 
 describe('DeviceV2SharingService', () => {
+  it('combines a push burst, fences paused snapshots, and stops after leaving', async () => {
+    vi.useFakeTimers();
+    const active = new BehaviorSubject(true), incoming = new Subject<string>();
+    const recovered = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, { active } as any,
+      { messageIds$: incoming, inboxRecovered$: recovered } as any);
+    let finish!: () => void;
+    const applied: boolean[] = [];
+    const read = vi.fn(async (hint: boolean, current: () => boolean) => {
+      if (!applied.length && !finish) await new Promise<void>(resolve => finish = resolve);
+      if (current()) applied.push(hint);
+    });
+    const watch = service.watchOwnerChanges(read);
+    try {
+      recovered.next(() => false);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(read).not.toHaveBeenCalled();
+      incoming.next('first');
+      incoming.next('second');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(read).toHaveBeenCalledOnce();
+      incoming.next('third');
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(read).toHaveBeenCalledOnce();
+      active.next(false);
+      finish();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(applied).toEqual([]);
+      active.next(true);
+      recovered.next(() => true);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(applied).toEqual([true]);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(applied).toEqual([true, false]);
+      watch.unsubscribe();
+      incoming.next('last');
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { watch.unsubscribe(); vi.useRealTimers(); }
+  });
+
+  it('backs off missed-push checks on failures and allows only one trailing refresh', async () => {
+    vi.useFakeTimers();
+    const incoming = new Subject<string>();
+    const service = new DeviceV2SharingService({} as any, undefined,
+      { messageIds$: incoming, inboxRecovered$: new Subject() } as any);
+    const read = vi.fn().mockRejectedValueOnce(Error('offline')).mockResolvedValue(undefined);
+    const watch = service.watchOwnerChanges(read);
+    try {
+      await vi.advanceTimersByTimeAsync(14999);
+      expect(read).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(2);
+      for (let index = 0; index < 5; index++) {
+        incoming.next('burst');
+        await vi.advanceTimersByTimeAsync(300);
+      }
+      expect(read).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(read).toHaveBeenCalledTimes(3);
+    } finally { watch.unsubscribe(); vi.useRealTimers(); }
+  });
+
   it('keeps the owner-list permissions contract optional and serializes versions only on negotiated edits', async () => {
     const legacy = { logicalDeviceId: deviceId, shares: [grant], invitations: [] };
     const policy = { supportsGrantVersionCheck: true, canGrantConsoleEdit: false };

@@ -10,8 +10,8 @@ describe('ShareManagerPage input and inventory', () => {
   const originalDeployment = environment.deployment;
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { environment.deployment = originalDeployment; });
-  function fixture(inventory?: DataService) {
-    const sharing = { acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
+  function fixture(inventory?: DataService, router?: any) {
+    const sharing = { watchOwnerChanges: vi.fn(), acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
       listPendingInvitations: vi.fn().mockResolvedValue({ items: [], nextCursor: null }) };
     const data: any = inventory ?? Object.defineProperties(new DataService(), {
       auth: { value: { uuid: 'reader', accessToken: 'test-access' }, writable: true },
@@ -25,7 +25,7 @@ describe('ShareManagerPage input and inventory', () => {
     const nav = { navigateForward: vi.fn() };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
-      invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any);
+      invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any, router);
     return { page, sharing, data, alerts, invitation, nav, notices, users };
   }
   function deferred<T>() {
@@ -33,6 +33,85 @@ describe('ShareManagerPage input and inventory', () => {
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  it('opens the home receive action once, keeps pasted input across renewal and never auto-accepts', async () => {
+    const current = { id: 18, trigger: 'imperative', extras: { state: { receiveShare: true, backHref: '/home/device' } } };
+    const router = { getCurrentNavigation: () => current };
+    const f = fixture(undefined, router);
+    const dismiss = vi.fn(async () => true);
+    f.alerts.create.mockResolvedValue({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    f.page.ngOnInit();
+    try {
+      f.page.ionViewWillEnter();
+      expect(f.page.defaultBackHref).toBe('/home/device');
+      expect(f.page.tab).toBe('received');
+      expect(f.alerts.create).not.toHaveBeenCalled();
+      f.page.ionViewDidEnter();
+      await f.page.showAcceptInvitation();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(f.alerts.create.mock.calls[0][0].header).toBe('粘贴分享链接');
+      f.data.auth.accessToken = 'renewed';
+      f.data.authDataChanged.next();
+      expect(dismiss).not.toHaveBeenCalled();
+      f.page.ionViewWillLeave();
+      expect(dismiss).toHaveBeenCalledOnce();
+      current.id++;
+      current.trigger = 'popstate';
+      f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.invitation.stage).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('keeps the default sharing entry and refreshes only pending owners until confirmed acceptance', async () => {
+    const f = fixture();
+    f.data.device = { list: ['other', 'owned'], dict: { owned: { config: { customName: '书房' } } } };
+    const snapshot = (logicalDeviceId: string, accepted = false) => ({ logicalDeviceId,
+      invitations: logicalDeviceId === 'owned' && !accepted ? [{ invitationId: 'x', state: 'pending' }] : [],
+      shares: accepted ? [{ state: 'active', shareId: 'reader' }] : [],
+    });
+    f.sharing.listDevice.mockImplementation(async id => snapshot(id));
+    f.page.ngOnInit();
+    try {
+      await f.page.loadShares();
+      f.page.ionViewDidEnter();
+      expect(f.page.defaultBackHref).toBe('/home/profile');
+      expect(f.alerts.create).not.toHaveBeenCalled();
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.sharing.listDevice.mockClear().mockResolvedValue(snapshot('owned', true));
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('owned');
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('书房'));
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+      expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['pause', 'mutation', 'leave', 'tab', 'account'])('does not apply a stale owner refresh after %s', async change => {
+    const f = fixture(), delayed = deferred<any>();
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: { logicalDeviceId: 'owned', invitations: [{}], shares: [] } };
+    f.sharing.listDevice.mockReturnValue(delayed.promise);
+    f.page.ionViewDidEnter();
+    const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+    let active = true;
+    const work = check(true, () => active);
+    if (change === 'pause') active = false;
+    if (change === 'mutation') f.data.share.byDevice.owned = { shares: [{ shareId: 's', state: 'revoked' }] };
+    if (change === 'leave') f.page.ionViewWillLeave();
+    if (change === 'tab') f.page.changeTab('received');
+    if (change === 'account') f.data.sessionEpoch++;
+    delayed.resolve({ logicalDeviceId: 'owned', shares: [{ shareId: 's', state: 'active' }], invitations: [] });
+    await work;
+    expect(f.page.activeShareCount('owned')).toBe(0);
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
   it('does not call a closed directed inbox or hide active shares and open invitation links', async () => {
     environment.deployment = cloudBetaCapabilities;
     const f = fixture();

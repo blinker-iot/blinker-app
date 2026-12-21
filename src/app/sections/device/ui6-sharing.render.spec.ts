@@ -83,6 +83,42 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
 
+  it('replaces the empty state with a member when a pending link is accepted on the open list', async () => {
+    const f = await render('manager');
+    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [{ invitationId: 'open' }] };
+    let check!: (hint: boolean, current: () => boolean) => Promise<void>;
+    Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
+    f.page.ionViewDidEnter();
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('未添加成员');
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
+      shares: [{ shareId: 'grant', state: 'active' }] } as any);
+    await check(true, () => true);
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('1 位成员');
+    expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending link sheet open but removes spent links and permission toggles', async () => {
+    const f = await render('device');
+    const invitation = { invitationId: 'open', invitationCode: TOKEN, state: 'pending', role: 'viewer' };
+    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [invitation] };
+    f.page.invitationDetails = invitation;
+    const opened = modal(f, 0);
+    expect(opened.element.querySelector('.invitation-link')).not.toBeNull();
+    let check!: (hint: boolean, current: () => boolean) => Promise<void>;
+    Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
+    f.page.ionViewDidEnter();
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
+      shares: [{ shareId: 'grant', state: 'active', role: 'viewer' }] } as any);
+    await check(true, () => true);
+    opened.update();
+    expect(opened.element.querySelector('[role=status]')?.textContent).toContain('已不在待接受列表');
+    expect(opened.element.querySelector('.invitation-link, .toggle')).toBeNull();
+    expect(f.page.invitationDetails).toBe(invitation);
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+  });
+
   it('does not report an empty member list while the first read is loading or failed', async () => {
     const f = await render('device');
     f.page.membersLoading = true; await update(f);

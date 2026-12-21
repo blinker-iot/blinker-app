@@ -182,6 +182,9 @@
       </div>
       <h3 class="invitation-device">{{ device?.config?.customName || '设备' }}</h3>
 
+      @if (invitationUnavailable) {
+        <p class="empty-members" role="status">此链接已不在待接受列表，请关闭后查看当前成员。</p>
+      } @else {
       <div class="invitation-settings" [attr.aria-busy]="busyId === 'invitation-permissions'">
         <div class="invitation-setting">
           <span>有效期</span>
@@ -205,6 +208,7 @@
         <button type="button" class="options-save" [disabled]="!!busyId" (click)="copyInvitation()">
           <i class="fa-light fa-copy" aria-hidden="true"></i>复制邀请链接
         </button>
+      }
       }
     </section>
     }

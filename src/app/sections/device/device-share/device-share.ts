@@ -20,7 +20,7 @@ import { DatePipe } from '@angular/common';
 import { DeviceV2ShareRole, GatewayHttpError } from 'src/app/core/model/response.model';
 import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-link';
 import { DataService } from 'src/app/core/services/data.service';
-import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -60,6 +60,11 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   linkDays: number | null = 7;
   publicFields: string[] = [];
   invitationDetails: DeviceV2ShareInvitation | null = null;
+  private retiredInvitationId?: string;
+
+  get invitationUnavailable(): boolean {
+    return !!this.invitationDetails && this.invitationDetails.invitationId === this.retiredInvitationId;
+  }
   permissionsOpen = false;
   permissionRole: DeviceV2ShareRole = 'viewer';
   permissionEdit = false;
@@ -93,7 +98,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   get invitationLink(): string {
-    if (this.invitationNeedsReplacement) return '';
+    if (this.invitationUnavailable || this.invitationNeedsReplacement) return '';
     return this.invitationDetails?.invitationCode ? shareInvitationLink(this.invitationDetails.invitationCode) : '';
   }
 
@@ -101,6 +106,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     return this.permissionMember ? '成员权限' : this.permissionRecipient ? '邮箱邀请权限' : '邀请权限';
   }
 
+  private entered = false;
+  private memberWatch?: Subscription;
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
   private linkDeviceKey = '';
@@ -208,19 +215,51 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
   }
 
+  ionViewDidEnter(): void {
+    if (this.hidden || this.destroyed) return;
+    this.entered = true;
+    this.watchMembers();
+  }
+
+  private watchMembers(): void {
+    // An Ionic transition can finish before the account and inventory restore.
+    if (this.entered && this.ownerView && !this.memberWatch) {
+      this.memberWatch = this.sharing.watchOwnerChanges((hint, active) => this.refreshMembers(hint, active));
+    }
+  }
+
+  private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+    const current = this.scope();
+    const generation = this.readGeneration;
+    const before = this.access;
+    const ready = () => current() && active() && generation === this.readGeneration && this.access === before
+      && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen && !this.alert;
+    if (!ready() || (!hint && !before?.invitations?.length && !this.invitationLink)) return;
+    const access = await this.sharing.listDevice(this.id);
+    if (!ready()) return;
+    this.storeAccess(access);
+    this.membersError = '';
+    this.cd.markForCheck();
+    if (hasNewShareMember(before, access)) void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
+  }
+
   ionViewWillLeave(): void {
     this.hidden = true;
+    this.entered = false;
     this.bootstrap?.abort();
     this.retireView(true);
   }
 
   private retireView(keepRetryKeys = false): void {
+    this.memberWatch?.unsubscribe();
+    this.memberWatch = undefined;
     this.pageEpoch++;
     this.readGeneration++;
     this.busyId = '';
     this.membersLoading = false;
     this.membersError = '';
     this.linkDeviceKey = '';
+    this.retiredInvitationId = undefined;
     this.viewLink = null;
     this.publicAccessEnabled = false;
     this.publicFields = [];
@@ -528,6 +567,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     if (this.id && (this.id !== id || !device || device.config.isShared)) this.retireView();
     this.id = id;
     this.device = device;
+    this.watchMembers();
 
     this.cd.markForCheck();
 
@@ -651,7 +691,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   async updateInvitationPermission(permission: 'control' | 'edit', enabled: boolean): Promise<void> {
     const item = this.invitationDetails;
 
-    if (!item || this.busyId || !this.ownerView || (permission === 'edit' && !this.canGrantConsoleEdit)) return;
+    if (!item || this.invitationUnavailable || this.busyId || !this.ownerView || (permission === 'edit' && !this.canGrantConsoleEdit)) return;
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
@@ -706,6 +746,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   private storeAccess(access: DeviceV2OwnerShares): void {
+    if (this.invitationDetails && !access.invitations.some(item => item.invitationId === this.invitationDetails?.invitationId)) {
+      this.retiredInvitationId = this.invitationDetails.invitationId;
+    }
     this.dataService.share = {
       ...this.dataService.share,
       byDevice: { ...this.dataService.share.byDevice, [this.id]: access },
@@ -755,7 +798,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
   private scope(): () => boolean {
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
-    return () => this.current(epoch, deviceId, pageEpoch);
+    const account = this.dataService.auth?.uuid, authority = API.BASE_URL;
+    return () => this.current(epoch, deviceId, pageEpoch) && this.dataService.auth?.uuid === account
+      && API.BASE_URL === authority;
   }
 
   private finish(): void {

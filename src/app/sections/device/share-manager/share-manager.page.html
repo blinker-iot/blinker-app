@@ -1,7 +1,7 @@
 <ion-header>
   <ion-toolbar>
     <ion-buttons slot="start">
-      <ion-back-button text="" [defaultHref]="authenticated ? '/home/profile' : '/login'" />
+      <ion-back-button text="" [defaultHref]="defaultBackHref" />
     </ion-buttons>
     <ion-title>{{ 'MENU.DEVICE_SHARING' | translate }}</ion-title>
     <ion-buttons slot="end">
