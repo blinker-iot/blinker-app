@@ -84,7 +84,7 @@ const fixtures = new Map([
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
   '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
-const result = { passed: false, profileRemoved: false, errors: [], rejected: [], reads: [], loginCount: 0, snapshots: [] };
+const result = { passed: false, profileRemoved: false, errors: [], rejected: [], translationRequests: [], reads: [], loginCount: 0, snapshots: [] };
 const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
   "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
 async function intercept(request) {
@@ -99,6 +99,7 @@ async function intercept(request) {
     const file = path.resolve(bundle, request.isNavigationRequest() ? 'index.html' : '.' + name);
     const type = types[path.extname(file)];
     if (!type || !within(bundle, file) || !fs.existsSync(file) || !fs.statSync(checked(file)).isFile()) return deny();
+    if (name.startsWith('/i18n/') && name.endsWith('.json')) result.translationRequests.push(name);
     const body = fs.readFileSync(file);
     if (path.basename(file).startsWith('main-') && type === 'text/javascript') {
       result.main = path.basename(file);
@@ -192,6 +193,17 @@ try {
   await page.evaluateOnNewDocument(() => {
     window.WebSocket = class { constructor() { throw Error('offline fixture'); } };
     window.open = () => null;
+    if (location.origin === 'http://localhost') {
+      localStorage.setItem('language', 'zh_cn');
+      window.firstTabLabels = [];
+      function observe() {
+        const labels = Array.from(document.querySelectorAll('ion-tab-button ion-label'))
+          .filter(n => n.offsetHeight && n.offsetWidth).map(n => n.innerText.trim());
+        if (labels.length === 4 && labels.every(Boolean)) window.firstTabLabels = labels;
+        else requestAnimationFrame(observe);
+      }
+      requestAnimationFrame(observe);
+    }
   });
   result.step = 'login';
   const navigation = page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
@@ -225,12 +237,31 @@ try {
   await page.evaluate(() => document.fonts.ready.then(() => true));
   if (await page.$('input[name=phone]')) await tap('button.email-login-link');
   await waitVisible('input[name=email]');
+  const deferred = await page.evaluate(() => {
+    const meta = document.head.querySelector('meta[name="blinker-device-modules"]');
+    return meta ? meta.content.split(' ') : [];
+  });
+  if (deferred.length) {
+    assert.ok(await page.evaluate(names => names.every(n =>
+      !document.head.querySelector('link[rel="modulepreload"][href="' + n + '"]') &&
+      !performance.getEntriesByName(new URL(n, document.baseURI).href).length), deferred));
+  }
   await page.type('input[name=email]', email);
   await page.type('input[name=code]', code);
   await tap('form .login-btn');
   result.step = 'home';
   const card = '.device-card-item[role="link"]';
   await waitVisible(card);
+  assert.equal(await page.evaluate(() => /\b(?:HOME|NAVIGATION)\.[A-Z_]+/.test(document.body.innerText)), false);
+  await page.waitForFunction(() => window.firstTabLabels.length === 4);
+  result.initialLabels = await page.evaluate(() => window.firstTabLabels);
+  assert.deepEqual(result.initialLabels, ['设备', '发现', '工具', '我的']);
+  assert.deepEqual(result.translationRequests, []);
+  if (deferred.length) {
+    assert.ok(await page.evaluate(names => !document.head.querySelector('meta[name="blinker-device-modules"]') &&
+      names.every(n => document.head.querySelectorAll('link[rel="modulepreload"][href="' + n + '"]').length === 1), deferred));
+    result.deferredDeviceModules = deferred.length;
+  }
   const home = await capture('home');
   assert.equal(home.cards.length, 1);
   assert.ok(home.cards[0].includes(name));
