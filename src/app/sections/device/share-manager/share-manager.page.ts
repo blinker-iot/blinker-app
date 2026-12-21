@@ -421,6 +421,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     ).length ?? 0;
   }
 
+  pendingShareCount(deviceId: string): number {
+    return this.shareData.byDevice[deviceId]?.invitations?.filter(
+      (item) => item.state === 'pending',
+    ).length ?? 0;
+  }
+
   roleLabel(role: 'viewer' | 'operator'): string {
     return role === 'operator' ? '可控制' : '仅查看';
   }

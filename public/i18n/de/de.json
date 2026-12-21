@@ -344,6 +344,10 @@
     "GUIDE": "Einrichtungsassistent"
   },
   "SHARING": {
+    "MEMBERS": "Mitglieder",
+    "MEMBER_COUNT": "Mitglieder ({{count}})",
+    "PENDING_COUNT": "Offene Einladungen ({{count}})",
+    "NO_MEMBERS": "Noch keine Mitglieder",
     "SHARING": "Freigabe",
     "NO_SHARING": "Das Gerät ist nicht für andere Benutzer freigegeben",
     "WAIT": "Warten auf Annahme durch den Benutzer",

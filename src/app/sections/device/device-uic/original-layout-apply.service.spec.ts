@@ -62,6 +62,94 @@ describe('OriginalLayoutApplyService', () => {
     expect(themes.read(linked)).toBe('legacy');
   });
 
+  function pendingBoard() {
+    const record: LegacyImportRecord = { ...linked, snapshot: { displayName: 'Lamp', layout: { format: 'none' } } };
+    const f = setup([record]);
+    const base = originalDraftKey({ ...record, logicalDeviceId: null }, f.data.auth)!;
+    const pending = base + ':pending-blank', target = base + ':blank:' + id;
+    const skin = { ...originalSkin(empty), background: { img: 'assets/img/bg/2.jpg', isFull: true } };
+    storeOriginalDraft(pending, empty, [{ index: -1, widget: { ...entries[0].widget, key: 'old' } }], skin);
+    f.themes.save(record, 'modern');
+    return { ...f, record, pending, target, skin, before: localStorage.getItem(pending)! };
+  }
+
+  it('finds a pasted board before the old editor opens, keeps its background and consumes it only on confirmation', async () => {
+    const f = pendingBoard();
+    const preview = await f.service.prepare(f.device);
+    expect(preview?.replacing).toBe(true);
+    expect(localStorage.getItem(f.pending)).toBe(f.before);
+    expect(localStorage.getItem(f.target)).toBeNull();
+    expect(f.themes.read(f.record)).toBe('modern');
+    const apply = await f.service.prepare(f.device);
+    expect(apply!.confirm(entries, fields)).toBe(true);
+    expect(preview!.confirm(entries, fields)).toBe(false);
+    expect(localStorage.getItem(f.pending)).toBeNull();
+    const saved = localStorage.getItem(f.target)!;
+    expect(restoreOriginalDraft(saved, empty)?.[0].widget.key).toBe('power');
+    expect(restoreOriginalSkin(saved, empty)).toEqual(f.skin);
+    expect(f.themes.read(f.record)).toBe('legacy');
+  });
+
+  it('prefers an existing linked board without consuming a pending copy', async () => {
+    const f = pendingBoard();
+    const linkedSkin = { ...originalSkin(empty), background: { img: 'assets/img/bg/1.jpg', isFull: false } };
+    storeOriginalDraft(f.target, empty, [], linkedSkin);
+    const apply = await f.service.prepare(f.device);
+    expect(apply?.replacing).toBe(true);
+    expect(apply!.confirm(entries, fields)).toBe(true);
+    expect(restoreOriginalSkin(localStorage.getItem(f.target)!, empty)).toEqual(linkedSkin);
+    expect(localStorage.getItem(f.pending)).toBe(f.before);
+  });
+
+  it.each(['account', 'source', 'association', 'preview', 'disabled', 'pending', 'target', 'appeared'] as const)(
+    'does not replace a board after a change to %s during confirmation', async change => {
+      const f = pendingBoard();
+      if (change === 'appeared') localStorage.removeItem(f.pending);
+      const apply = await f.service.prepare(f.device);
+      expect(apply?.replacing).toBe(change !== 'appeared');
+      if (change === 'account') f.data.auth.uuid = 'other-owner';
+      if (change === 'source') f.record.sourceCollection = 'diy_devices';
+      if (change === 'association') f.record.logicalDeviceId = 'another';
+      if (change === 'preview') f.record.previewOnly = true;
+      if (change === 'disabled') f.record.snapshot.disabled = true;
+      if (change === 'pending' || change === 'appeared') storeOriginalDraft(f.pending, empty, [], f.skin);
+      if (change === 'target') storeOriginalDraft(f.target, empty, [], f.skin);
+      const expectedPending = localStorage.getItem(f.pending), expectedTarget = localStorage.getItem(f.target);
+      expect(apply!.confirm(entries, fields)).toBe(false);
+      expect(localStorage.getItem(f.pending)).toBe(expectedPending);
+      expect(localStorage.getItem(f.target)).toBe(expectedTarget);
+    },
+  );
+
+  it('does not borrow a pending board from a different collection, owner or source', async () => {
+    const f = pendingBoard();
+    f.record.sourceCollection = 'diy_devices';
+    expect((await f.service.prepare(f.device))?.replacing).toBe(false);
+    f.record.sourceCollection = 'devices';
+    f.record.sourceId = 'b'.repeat(24);
+    expect((await f.service.prepare(f.device))?.replacing).toBe(false);
+    f.record.sourceId = linked.sourceId;
+    f.data.auth.uuid = 'other-owner';
+    expect((await f.service.prepare(f.device))?.replacing).toBe(false);
+    expect(localStorage.getItem(f.pending)).toBe(f.before);
+  });
+
+  it('keeps a damaged draft, a read-only preview and a failed theme change untouched', async () => {
+    const f = pendingBoard();
+    localStorage.setItem(f.pending, 'malformed');
+    expect(await f.service.prepare(f.device)).toBeUndefined();
+    expect(localStorage.getItem(f.pending)).toBe('malformed');
+    localStorage.setItem(f.pending, f.before);
+    f.record.previewOnly = true;
+    expect(await f.service.prepare(f.device)).toBeUndefined();
+    delete f.record.previewOnly;
+    vi.spyOn(f.themes, 'save').mockReturnValue(false);
+    expect((await f.service.prepare(f.device))!.confirm(entries, fields)).toBe(false);
+    expect(localStorage.getItem(f.target)).toBeNull();
+    expect(localStorage.getItem(f.pending)).toBe(f.before);
+    expect(f.themes.read(f.record)).toBe('modern');
+  });
+
   it('retains the linked background and refuses a changed draft or an active editor', async () => {
     const layout = { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'text', t0: '原组件' }] } };
     const record = { ...linked, snapshot: { ...linked.snapshot, layout } };

@@ -495,6 +495,10 @@
     "GUIDE": "Setup Guide"
   },
   "SHARING": {
+    "MEMBERS": "Members",
+    "MEMBER_COUNT": "Members ({{count}})",
+    "PENDING_COUNT": "Pending invitations ({{count}})",
+    "NO_MEMBERS": "No members yet",
     "SHARING": "SHARING",
     "NO_SHARING": "The device is not shared with other users",
     "WAIT": "Waiting for user acceptance",

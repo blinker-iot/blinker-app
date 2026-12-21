@@ -495,6 +495,10 @@
     "GUIDE": "配置向导"
   },
   "SHARING": {
+    "MEMBERS": "成员",
+    "MEMBER_COUNT": "{{count}} 位成员",
+    "PENDING_COUNT": "{{count}} 条邀请待接受",
+    "NO_MEMBERS": "未添加成员",
     "SHARING": "共享",
     "NO_SHARING": "该设备没有共享给其他用户",
     "WAIT": "等待用户接受",

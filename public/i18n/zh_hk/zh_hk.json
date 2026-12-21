@@ -344,6 +344,10 @@
     "GUIDE": "設定向導"
   },
   "SHARING": {
+    "MEMBERS": "成員",
+    "MEMBER_COUNT": "{{count}} 位成員",
+    "PENDING_COUNT": "{{count}} 個邀請待接受",
+    "NO_MEMBERS": "未新增成員",
     "SHARING": "共用",
     "NO_SHARING": "該設備尚未與其他用戶共用",
     "WAIT": "等待用戶接受",

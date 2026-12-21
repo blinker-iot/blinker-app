@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration|--migration-blank]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
-const testMigration = args.at(-1) === '--migration';
+const migrateBlank = args.at(-1) === '--migration-blank';
+const testMigration = migrateBlank || args.at(-1) === '--migration';
 if (testMigration) args.pop();
 const testAlarm = args.at(-1) === '--alarm';
 if (testAlarm) args.pop();
@@ -99,6 +100,7 @@ const fixtures = new Map([
 const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
   : undefined;
+if (migrateBlank) migration.first.snapshot.layout = { format: 'none' };
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
   '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
@@ -366,7 +368,9 @@ try {
     await tap('.theme-options label:first-of-type');
     await tap('.wizard button.primary');
     result.step = 'original layout from wizard';
-    await waitText(oldBoard, '旧版温度');
+    const waitForOriginal = () => migrateBlank
+      ? waitText(detail + ' .device-box', '这里还没有组件') : waitText(oldBoard, '旧版温度');
+    await waitForOriginal();
     assert.equal(stats.create, 0);
     await tap(detail + ' button.more');
     await waitText(detail + ' .original-menu', '获取网络接入授权码');
@@ -386,7 +390,7 @@ try {
     await tap(paste + ' .confirm-paste');
     await waitText(oldBoard, '当前温度');
     await tap(detail + ' .cancel-layout');
-    await waitText(oldBoard, '旧版温度');
+    await waitForOriginal();
     await tap(detail + ' button.more');
     await tap(detail + ' .original-menu button:last-child');
     await tap(paste + ' summary');
@@ -483,6 +487,11 @@ try {
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
     await tap('.key-result .complete-action');
     await page.waitForFunction(id => location.pathname === '/device/' + id, {}, targetId);
+    if (migrateBlank) {
+      result.step = 'verify the same pending canvas after enrollment';
+      await waitText('app-device:not(.ion-page-hidden) app-original-board', '当前温度');
+      result.linkedCanvasVisible = true;
+    }
     await tap('app-device ion-back-button');
     await waitText('.device-count', '共 3 个设备');
     await waitText(source, second.snapshot.displayName);
@@ -539,11 +548,14 @@ try {
     await page.waitForFunction(() => !document.querySelector('ion-alert'));
     await waitVisible('app-share-manager .share-categories button:nth-child(2)[aria-pressed=true]');
     await tap('app-share-manager .share-categories button:first-child');
-    await page.waitForFunction(() => document.body.innerText.includes('未添加成员'));
+    const row = 'app-share-manager .device-list .device-row';
+    await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 条邀请待接受'), {}, row);
+    assert.equal(await page.$eval(row, el => el.innerText.includes('1 位成员')), false);
     result.step = 'owner refresh';
     const beforeReads = result.ownerReads;
     simulateAccepted = true;
-    await page.waitForFunction(() => document.body.innerText.includes('1 位成员'), {timeout: 14000});
+    await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 位成员'), {timeout: 14000}, row);
+    assert.equal(await page.$eval(row, el => el.innerText.includes('待接受')), false);
     await page.waitForFunction(() => document.body.innerText.includes('有人已接受'), {timeout: 4000});
     assert.ok(result.ownerReads > beforeReads);
     assert.equal(await page.evaluate(() => location.pathname), '/share-manager');

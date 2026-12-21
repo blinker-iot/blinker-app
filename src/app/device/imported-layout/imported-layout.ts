@@ -10,7 +10,10 @@ import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scro
 import { configList, widgetList } from '../layouter2/widgets/config';
 import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
-import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext } from './original-draft';
+import {
+  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
+} from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
@@ -260,14 +263,14 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     // A missing original has no dashboard identity. Keep this board separate
     // from a previous import and from future associations of the source.
     if (!key || !this.allowBlank) return key;
-    return this.record.logicalDeviceId ? key + ':blank:' + this.record.logicalDeviceId : key + ':pending-blank';
+    return this.record.logicalDeviceId ? originalLinkedBlankDraftKey(key, this.record.logicalDeviceId) : originalPendingDraftKey(key);
   }
 
   /** Carry an owner's saved local canvas through the first confirmed link only. */
   private adoptPendingDraft(target: string): string | null {
     const source = originalDraftKey(this.record, this.data.auth);
     if (!source || !this.original) return null;
-    const pending = source + ':pending-blank';
+    const pending = originalPendingDraftKey(source);
     const raw = localStorage.getItem(pending);
     if (!raw) return null;
     const entries = restoreOriginalDraft(raw, this.original);

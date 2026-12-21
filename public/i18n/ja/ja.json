@@ -344,6 +344,10 @@
     "GUIDE": "設定ガイド"
   },
   "SHARING": {
+    "MEMBERS": "メンバー",
+    "MEMBER_COUNT": "メンバー {{count}} 人",
+    "PENDING_COUNT": "承認待ちの招待 {{count}} 件",
+    "NO_MEMBERS": "メンバーはまだいません",
     "SHARING": "共有",
     "NO_SHARING": "このデバイスは他のユーザーと共有されていません",
     "WAIT": "ユーザーの承認待ち",

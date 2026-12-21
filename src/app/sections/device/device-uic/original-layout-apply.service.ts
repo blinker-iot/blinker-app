@@ -2,7 +2,7 @@ import { Injectable } from '@angular/core';
 import { getServiceRegion } from '../../../configs/service-region.config';
 import type { DeviceUiEndpoint } from '../../../core/device-v2/device-ui.port';
 import type { BlinkerDevice } from '../../../core/model/device.model';
-import { hasLegacyLayout } from '../../../core/model/legacy-import.model';
+import { canStartLegacyCanvas, hasLegacyLayout, legacySource } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
@@ -12,7 +12,8 @@ import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
 import { originalField } from '../../../device/imported-layout/original-binding';
 import {
-  originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
+  originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
   type DraftEntry, type OriginalLayoutContext,
 } from '../../../device/imported-layout/original-draft';
 
@@ -66,8 +67,11 @@ export class OriginalLayoutApplyService {
     const rows = await this.imports.load();
     const matches = rows.filter(row => row.logicalDeviceId === id);
     const source = matches[0];
-    const current = () => owned() && rows === this.imports.records.value;
-    if (!current() || matches.length > 1 || source?.previewOnly || source?.snapshot.disabled) return;
+    const identity = source && legacySource(source);
+    const current = () => owned() && rows === this.imports.records.value
+      && (!source || (sameSource(identity, source) && source.logicalDeviceId === id
+        && !source.previewOnly && !source.snapshot.disabled));
+    if (!current() || matches.length > 1) return;
     let record: OriginalLayoutContext;
     if (source) {
       record = hasLegacyLayout(source) ? await this.imports.detail(source) : source;
@@ -81,14 +85,24 @@ export class OriginalLayoutApplyService {
     const baseline = original ?? { dashboard: [], config: {} };
     const base = originalDraftKey(record, this.data.auth);
     if (!base) return;
-    const key = source && !original ? base + ':blank:' + id : base;
+    const blank = source && !original ? source : undefined;
+    const key = blank ? originalLinkedBlankDraftKey(base, id) : base;
     const previous = localStorage.getItem(key);
-    const skin = previous && restoreOriginalSkin(previous, baseline) || originalSkin(baseline);
+    // The modern theme may have kept the old editor from opening after enrollment.
+    // Preview the pending board in place. Cancel must not move or discard it.
+    const pendingKey = blank && previous === null ? originalPendingDraftKey(base) : undefined;
+    const pending = pendingKey ? localStorage.getItem(pendingKey) : null;
+    if (pending !== null && (!blank || !canStartLegacyCanvas(blank) || !restoreOriginalDraft(pending, baseline))) return;
+    const existing = previous ?? pending;
+    const skin = existing && restoreOriginalSkin(existing, baseline) || originalSkin(baseline);
     let consumed = false;
     return {
-      replacing: previous !== null || !!baseline.dashboard.length,
+      replacing: existing !== null || !!baseline.dashboard.length,
       confirm: (entries, fields) => {
-        if (consumed || !current() || localStorage.getItem(key) !== previous) return false;
+        if (consumed || !current() || originalDraftKey(record, this.data.auth) !== base
+          || localStorage.getItem(key) !== previous
+          || (pendingKey && localStorage.getItem(pendingKey) !== pending)
+          || (pending !== null && (!blank || !canStartLegacyCanvas(blank)))) return false;
         consumed = true;
         const keys = new Set(entries.map(entry => entry.widget.key));
         if (!entries.length || keys.size !== entries.length ||
@@ -106,6 +120,11 @@ export class OriginalLayoutApplyService {
           const saved = source ? this.themes.save(source, 'legacy') : this.themes.saveNative(id, 'legacy');
           if (!saved) return false;
           written = false;
+          if (pendingKey && pending !== null) {
+            try {
+              if (localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
+            } catch { /* The new board and theme are committed. Keep the pending copy on storage errors. */ }
+          }
           return true;
         } finally {
           if (written) {

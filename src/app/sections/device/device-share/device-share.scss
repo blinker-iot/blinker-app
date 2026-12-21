@@ -81,8 +81,8 @@ ion-spinner { width: 20px; height: 20px; flex-shrink: 0; }
   justify-content: space-between;
   gap: 8px;
   padding-inline: 4px;
-  h2 { margin: 0; }
-  h2 span { margin-left: 8px; color: var(--blinker-text-secondary); font-size: 0.875rem; font-weight: 400; }
+  h2 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+  h2 span { margin-inline-start: 6px; color: var(--blinker-text-secondary); font-size: 0.875rem; font-weight: 400; }
 }
 .invite-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .member-list { padding: 0; }

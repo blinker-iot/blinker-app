@@ -42,11 +42,21 @@
           <section class="device-list" aria-label="我的设备">
             @for (deviceId of shareableDeviceList; track deviceId) {
               @let memberCount = activeShareCount(deviceId);
+              @let pendingCount = pendingShareCount(deviceId);
               <a class="device-row" [routerLink]="['/share-manager', deviceId]">
                 <span class="device-image"><b-device-img [deviceId]="deviceId" /></span>
                 <span class="device-copy">
                   <strong>{{ deviceDataDict[deviceId]?.config?.customName }}</strong>
-                  <small [class.has-members]="memberCount">{{ memberCount ? memberCount + ' 位成员' : '未添加成员' }}</small>
+                  <small [class.has-members]="memberCount">
+                    @if (memberCount || pendingCount) {
+                      {{ 'SHARING.MEMBER_COUNT' | translate: { count: memberCount } }}
+                      @if (pendingCount) {
+                        {{ ' · ' }}{{ 'SHARING.PENDING_COUNT' | translate: { count: pendingCount } }}
+                      }
+                    } @else {
+                      {{ 'SHARING.NO_MEMBERS' | translate }}
+                    }
+                  </small>
                 </span>
                 <i class="fa-light fa-chevron-right row-arrow" aria-hidden="true"></i>
               </a>

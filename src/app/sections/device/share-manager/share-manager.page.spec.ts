@@ -80,11 +80,15 @@ describe('ShareManagerPage input and inventory', () => {
       f.page.ionViewDidEnter();
       expect(f.page.defaultBackHref).toBe('/home/profile');
       expect(f.alerts.create).not.toHaveBeenCalled();
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.page.pendingShareCount('owned')).toBe(1);
+      expect(f.page.pendingShareCount('other')).toBe(0);
       const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
       f.sharing.listDevice.mockClear().mockResolvedValue(snapshot('owned', true));
       await check(false, () => true);
       expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('owned');
       expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.page.pendingShareCount('owned')).toBe(0);
       expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('书房'));
       await check(false, () => true);
       expect(f.sharing.listDevice).toHaveBeenCalledOnce();

@@ -53,6 +53,18 @@ describe('DeviceSharePage sharing contract', () => {
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
 
+  it('counts active grants separately from pending links and directed invitations', () => {
+    const f = fixture();
+    const directed = { ...pending, invitationId: 'directed', targeted: true };
+    f.data.share.byDevice = { 'device-one': {
+      ...ownerList(pending, directed, { ...pending, invitationId: 'done', state: 'accepted' },
+        { ...pending, invitationId: 'old', state: 'expired' }, { ...pending, invitationId: 'removed', state: 'revoked' }),
+      shares: [member, { ...member, shareId: 'former', state: 'revoked' }],
+    } };
+    expect(f.page.sharedUserCount).toBe(1);
+    expect(f.page.pendingShares).toEqual([pending, directed]);
+  });
+
   it('refreshes membership without closing the copied link sheet and stops offering the spent invitation', async () => {
     const f = fixture();
     const before = ownerList(pending);

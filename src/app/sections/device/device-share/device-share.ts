@@ -17,6 +17,7 @@ import {
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { DatePipe } from '@angular/common';
+import { TranslatePipe } from '@ngx-translate/core';
 import { DeviceV2ShareRole, GatewayHttpError } from 'src/app/core/model/response.model';
 import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-link';
 import { DataService } from 'src/app/core/services/data.service';
@@ -41,6 +42,7 @@ import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-
     IonTitle,
     IonToolbar,
     DatePipe,
+    TranslatePipe,
   ],
 })
 
@@ -132,7 +134,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   get pendingShares() {
-    return this.access?.invitations ?? [];
+    return this.access?.invitations?.filter((item) => item.state === 'pending') ?? [];
   }
 
   get activeShares() {
@@ -140,7 +142,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   get sharedUserCount(): number {
-    return this.pendingShares.length + this.activeShares.length;
+    return this.activeShares.length;
   }
 
   get defaultBackHref(): string {

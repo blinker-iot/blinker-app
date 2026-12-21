@@ -344,6 +344,10 @@
     "GUIDE": "설정 가이드"
   },
   "SHARING": {
+    "MEMBERS": "멤버",
+    "MEMBER_COUNT": "멤버 {{count}}명",
+    "PENDING_COUNT": "수락 대기 중인 초대 {{count}}건",
+    "NO_MEMBERS": "아직 멤버가 없습니다",
     "SHARING": "공유",
     "NO_SHARING": "이 기기는 다른 사용자와 공유되지 않았습니다",
     "WAIT": "사용자 수락 대기 중",

@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { ChangeDetectorRef, Component, Input, TemplateRef, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { AlertController, IonModal, NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { provideTranslateService } from '@ngx-translate/core';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { Subject } from 'rxjs';
 import { BDeviceImgComponent } from '../../core/components/b-device-img/b-device-img.component';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
@@ -25,6 +27,7 @@ import { ShareManagerPage } from './share-manager/share-manager.page';
 class DeviceImageStub { @Input() deviceId?: string; }
 
 const ID = 'ui6-owned-device', TOKEN = 'A'.repeat(43);
+const dictionary = JSON.parse(readFileSync(resolve('public/i18n/zh_cn/zh_cn.json'), 'utf8'));
 const originalDeployment = environment.deployment;
 const modalViews: { destroy(): void }[] = [];
 
@@ -55,6 +58,9 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
     { provide: DEVICE_CONSOLE_HOST, useValue: host }, { provide: AlertController, useValue: { create: vi.fn() } }] });
   if (kind === 'manager') module.overrideComponent(ShareManagerPage, { remove: { imports: [BDeviceImgComponent] }, add: { imports: [DeviceImageStub] } });
   await module.compileComponents();
+  const translate = TestBed.inject(TranslateService);
+  translate.setTranslation('zh_cn', dictionary);
+  translate.use('zh_cn');
   const fixture = TestBed.createComponent(type as typeof ShareManagerPage);
   const page = fixture.componentInstance as any;
   if (kind === 'manager') page.loaded = true;
@@ -83,18 +89,24 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
 
-  it('replaces the empty state with a member when a pending link is accepted on the open list', async () => {
+  it('replaces a pending invitation with a member when the link is accepted on the open list', async () => {
     const f = await render('manager');
-    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [{ invitationId: 'open' }] };
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('未添加成员');
+    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [{ invitationId: 'open', state: 'pending' }] };
     let check!: (hint: boolean, current: () => boolean) => Promise<void>;
     Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
     f.page.ionViewDidEnter();
-    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('未添加成员');
+    await update(f);
+    const before = f.element.querySelector('.device-copy small')?.textContent;
+    expect(before).toContain('0 位成员');
+    expect(before).toContain('1 条邀请待接受');
+    expect(before).not.toContain('未添加成员');
     f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
       shares: [{ shareId: 'grant', state: 'active' }] } as any);
     await check(true, () => true);
     await f.fixture.whenStable();
     expect(f.element.querySelector('.device-copy small')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('.device-copy small')?.textContent).not.toContain('待接受');
     expect(f.sharing.listDevice).toHaveBeenCalledOnce();
     expect(f.sharing.leaveShare).not.toHaveBeenCalled();
   });
@@ -103,6 +115,10 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     const f = await render('device');
     const invitation = { invitationId: 'open', invitationCode: TOKEN, state: 'pending', role: 'viewer' };
     f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [invitation] };
+    await update(f);
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('0 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 条邀请待接受');
+    expect(f.element.querySelector('.empty-members')).toBeNull();
     f.page.invitationDetails = invitation;
     const opened = modal(f, 0);
     expect(opened.element.querySelector('.invitation-link')).not.toBeNull();
@@ -112,6 +128,9 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
       shares: [{ shareId: 'grant', state: 'active', role: 'viewer' }] } as any);
     await check(true, () => true);
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).not.toContain('待接受');
     opened.update();
     expect(opened.element.querySelector('[role=status]')?.textContent).toContain('已不在待接受列表');
     expect(opened.element.querySelector('.invitation-link, .toggle')).toBeNull();
@@ -252,9 +271,11 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   it('distinguishes active members and pending directed invitations with busy action gates intact', async () => {
     const f = await render('device');
     f.data.share.byDevice[ID] = { shares: [{ shareId: 'active', state: 'active', role: 'viewer', memberRef: '当前成员' }],
-      invitations: [{ invitationId: 'targeted', targeted: true, role: 'operator', expiresAt: Date.now() + 1000 },
-        { invitationId: 'open', targeted: false, role: 'viewer', expiresAt: Date.now() + 1000 }] };
+      invitations: [{ invitationId: 'targeted', state: 'pending', targeted: true, role: 'operator', expiresAt: Date.now() + 1000 },
+        { invitationId: 'open', state: 'pending', targeted: false, role: 'viewer', expiresAt: Date.now() + 1000 }] };
     await update(f);
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('2 条邀请待接受');
     const entries = f.element.querySelectorAll<HTMLButtonElement>('.invitation-entry');
     expect(entries[0].disabled).toBe(true); expect(entries[1].disabled).toBe(false);
     expect(entries[0].textContent).toContain('定向邀请'); expect(entries[0].textContent).toContain('待接受');

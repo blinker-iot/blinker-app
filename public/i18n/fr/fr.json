@@ -344,6 +344,10 @@
     "GUIDE": "Guide de configuration"
   },
   "SHARING": {
+    "MEMBERS": "Membres",
+    "MEMBER_COUNT": "Membres ({{count}})",
+    "PENDING_COUNT": "Invitations en attente ({{count}})",
+    "NO_MEMBERS": "Aucun membre pour le moment",
     "SHARING": "Partage",
     "NO_SHARING": "L'appareil n'est partagé avec aucun autre utilisateur",
     "WAIT": "En attente de l'acceptation de l'utilisateur",

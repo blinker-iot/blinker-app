@@ -13,6 +13,14 @@ export type OriginalLayoutContext = LegacyImportRecord | NativeOriginalContext;
 import { checkedOriginalSkin, isOriginalImagePath, originalSkin, readOriginalDocument,
   type OriginalDocument, type OriginalSkin, type OriginalWidget } from './imported-document';
 
+export function originalPendingDraftKey(base: string): string {
+  return base + ':pending-blank';
+}
+
+export function originalLinkedBlankDraftKey(base: string, logicalDeviceId: string): string {
+  return base + ':blank:' + logicalDeviceId;
+}
+
 export function originalDraftKey(record: OriginalLayoutContext, auth: { uuid?: string } | null): string | undefined {
   if ('kind' in record && record.kind === 'native-device') {
     const scope = deviceV2AccountCacheScope({ auth }, API.BASE_URL);
