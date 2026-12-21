@@ -56,12 +56,14 @@ test('discovery removes only its negative end margin so focusing the actual Ioni
   assert.match(browser, /headerSnapshot\('action-blur'\)/);
 });
 
-test('device and profile keep normal header actions within the toolbar without changing card editor spacing', () => {
+test('device, profile and login keep normal header actions within the toolbar without changing card editor spacing', () => {
   const device = compile('src/app/home/components/tab-device/tab-device.scss');
   const profile = compile('src/app/home/components/tab-profile/tab-profile.scss');
+  const login = compile('src/app/sections/login/login.scss');
   for (const [css, selector] of [
     [device, 'ion-header.main-tab-header ion-toolbar ion-buttons:not(.card-editor-actions) {'],
     [profile, 'ion-header.main-tab-header ion-toolbar ion-buttons {'],
+    [login, 'ion-header.main-tab-header ion-toolbar ion-buttons {'],
   ]) {
     const local = block(css, selector);
     assert.equal(local.slice(local.indexOf('{') + 1, -1).trim(), 'margin-inline-end: 0;');

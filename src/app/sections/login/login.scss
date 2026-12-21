@@ -48,6 +48,10 @@ $text-muted: var(--blinker-text-tertiary);
   }
 }
 
+ion-header.main-tab-header ion-toolbar ion-buttons {
+  margin-inline-end: 0;
+}
+
 .settings-button {
   cursor: pointer;
 
