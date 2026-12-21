@@ -492,6 +492,33 @@ describe('NtfyService backend installation', () => {
     assertUntouched();
   });
 
+  it.each(['read', 'event', 'foreign'] as const)(
+    'reconciles a live Android handoff during a same-account user refresh (%s)', async mode => {
+      inherit();
+      const recovered = vi.fn();
+      service.inboxRecovered$.subscribe(recovered);
+      await service.init();
+      const connecting: NtfyStatus = { ...disconnected, state: 'connecting' };
+      let finish!: (status: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      dataService.userDataLoader.next(true);
+      await settle();
+      if (mode === 'read') finish(connecting);
+      else statusListener?.(mode === 'event' ? connecting : { ...connecting, topics: ['unrelated'] });
+      await settle();
+      expect(service.confirmationPending()).toBe(true);
+      expect(recovered).not.toHaveBeenCalled();
+      statusListener?.(running);
+      await settle();
+      if (mode !== 'read') finish(connecting); // obsolete native read
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      expect(recovered).toHaveBeenCalledTimes(mode === 'foreign' ? 0 : 1);
+      if (mode !== 'foreign') expect(recovered.mock.calls[0][0]()).toBe(true);
+      assertUntouched();
+    },
+  );
+
   it.each(['cold', 'foreign', 'event-only', 'unconfirmed', 'new-session'] as const)(
     'does not manufacture an inbox recovery from a connecting status (%s)', async condition => {
       inherit();

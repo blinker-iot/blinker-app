@@ -114,7 +114,7 @@ export class NtfyService {
   // read. Keep a hint for reconciliation only, never for accepting a tap.
   private pausedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
-  private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean } | null = null;
+  private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean; wasLive: boolean } | null = null;
   private readonly tapReads = new Set<{ revision: number }>();
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
@@ -264,6 +264,7 @@ export class NtfyService {
       if (!current()) return;
     }
     const record = this.storedInstallation;
+    const previous = this.verifiedStream;
     this.clearVerifiedStream();
     this.pending.set(true);
     if (record && (record.ownerAccountId !== accountId || !this.matchesScope(record))) return;
@@ -271,7 +272,12 @@ export class NtfyService {
     if (record?.state === 'active' && record.ntfy) {
       // Android exposes neither the secret nor an explicit disabled bit.
       // Never replay an inherited token or restart a possibly disabled stream.
-      if (record.scope) await this.verifyNativeStream(record, record.ntfy, epoch);
+      if (record.scope) {
+        // A profile refresh temporarily clears the verified destination. Keep
+        // only a handoff hint, scoped to this read and this foreground visit.
+        const wasLive = !this.pausedStream && previous?.epoch === epoch && previous.credentials === record.ntfy;
+        await this.verifyNativeStream(record, record.ntfy, epoch, false, wasLive);
+      }
       return;
     }
     try {
@@ -341,8 +347,11 @@ export class NtfyService {
     // Only an owned getStatus reply may join a background interruption to
     // the last verified subscription. An event alone cannot revive a visit.
     const previous = this.verifiedStream ?? (fromRead ? this.pausedStream : null);
-    const handoff = status.state === 'connecting' && previous?.epoch === epoch
-      && previous.credentials === credentials;
+    const activeRead = this.opening;
+    const handoff = status.state === 'connecting' && (
+      (previous?.epoch === epoch && previous.credentials === credentials)
+      || (activeRead?.wasLive && activeRead.revision === this.statusRevision
+        && activeRead.epoch === epoch && activeRead.credentials === credentials));
     if (handoff || status.state === 'waitingForNetwork' || status.state === 'reconnecting') {
       this.interruptedStream = { credentials, epoch };
     }
@@ -380,9 +389,9 @@ export class NtfyService {
   }
 
   private async verifyNativeStream(
-    record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false,
+    record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false, wasLive = false,
   ): Promise<void> {
-    const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false };
+    const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive };
     this.opening = opening;
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
       && this.visibility.active.value && this.isCurrentSession(record.ownerAccountId, epoch)
