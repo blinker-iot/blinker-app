@@ -88,7 +88,7 @@
       </nav>
     }
 
-    @if (openingLinkedDetail || (detailItem && detailLoading)) {
+    @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
       <div class="message-state" role="status" data-testid="message-detail-loading">
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <strong>正在加载消息详情</strong>
@@ -119,14 +119,14 @@
         <p>{{ detailItem.body }}</p>
 
         @if (detailItem.action?.type === 'share_invitation' && !detailError) {
-        <ion-button [disabled]="openingInvitation" (click)="openInvitation()" data-testid="message-invitation-action">
+        <ion-button [disabled]="openingInvitation || confirmingRead" (click)="openInvitation()" data-testid="message-invitation-action">
           {{ openingInvitation ? '正在核对邀请' : '查看设备分享邀请' }}
         </ion-button>
         }
 
         <div class="detail-status">
           <span [class.is-unread]="detailItem.unread">
-            {{ detailItem.unread ? '未读' : '已读' }}
+            {{ confirmingRead ? '正在同步已读状态…' : detailItem.unread ? '未读' : '已读' }}
           </span>
         </div>
       </article>

@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,6 +10,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+const testAlarm = args.at(-1) === '--alarm';
+if (testAlarm) args.pop();
 const testSharing = args.at(-1) === '--sharing';
 if (testSharing) args.pop();
 let simulateAccepted = false;
@@ -48,6 +50,14 @@ const email = 'sensor-demo@example.invalid';
 const code = '010203';
 const id = 'device_00000000-0000-4000-8000-000000000015';
 const name = '演示传感器';
+// The text is the simulated H reading from WiFiAlarmQuickStart. This fixture
+// exercises the production WebView, not server delivery or Android permissions.
+const now = Date.now();
+const alarm = { id: '00000000-0000-4000-8000-000000000030', category: 'device_alarm',
+  type: 'device.alarm', title: '设备报警', body: name + '：Temperature reached 30 C',
+  createdAt: now, visibleAt: now, expiresAt: now + 86400000, unread: true, readAt: null };
+let confirmAlarm;
+const alarmReceipt = new Promise(resolve => { confirmAlarm = resolve; });
 const tenantId = 'demo-tenant';
 const api = '/api/v2/devices/' + id;
 const device = { logicalDeviceId: id, name, tenantId, cloudEnabled: true, credentialVersion: 1,
@@ -127,6 +137,28 @@ async function intercept(request) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (testAlarm && name.startsWith('/api/v2/messages')) {
+    const details = '/api/v2/messages/' + alarm.id;
+    if (name === details + ':read' && method === 'POST') {
+      result.receipts = (result.receipts ?? 0) + 1;
+      await alarmReceipt;
+      alarm.unread = false;
+      alarm.readAt = Date.now();
+      return ok({ id: alarm.id, readAt: alarm.readAt });
+    }
+    if (method !== 'GET') return deny();
+    if (name === details) return ok(alarm);
+    if (name === '/api/v2/messages/unread-summary') {
+      return ok(alarm.unread ? { total: 1, categories: { device_alarm: 1 }, beforeCursor: 'test-alarm' }
+        : { total: 0, categories: {}, beforeCursor: null });
+    }
+    if (name === '/api/v2/messages') {
+      const filter = url.searchParams.get('category');
+      if (filter === alarm.category) result.filtered = true;
+      return ok({ items: !filter || filter === alarm.category ? [alarm] : [], nextCursor: null });
+    }
+    return deny();
+  }
   if (testSharing && name === api + '/shares' && method === 'GET') {
     result.ownerReads = (result.ownerReads ?? 0) + 1;
     return ok({ logicalDeviceId: id, invitations: simulateAccepted ? [] : [
@@ -293,6 +325,37 @@ try {
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, 1);
   assert.ok(back.cards[0].includes(name));
+  if (testAlarm) {
+    result.step = 'alarm list';
+    await tap('ion-button.notice-button');
+    await tap('.message-filters button:nth-child(3)');
+    await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
+    await waitVisible('.message-item.is-unread .message-open');
+    assert.equal(result.filtered, true);
+    result.step = 'alarm detail before read receipt';
+    await tap('.message-open');
+    const displayed = async status => page.waitForFunction((body, status) => {
+      const article = document.querySelector('.message-detail-card');
+      return article?.querySelector('p')?.innerText.trim() === body
+        && article.querySelector('.detail-status')?.innerText.trim() === status;
+    }, { timeout: 5500 }, alarm.body, status);
+    await displayed('正在同步已读状态…');
+    assert.equal(result.receipts, 1);
+    assert.equal(await page.$('[data-testid=message-invitation-action]'), null);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await sleep(350);
+    const picture = await page.screenshot({type:'png'});
+    result.alarmPreview = 'alarm-sample-' + digest(picture).slice(0, 16) + '.png';
+    const saved = path.join(cache, result.alarmPreview);
+    if (!fs.existsSync(saved)) fs.writeFileSync(saved, picture, {flag:'wx'});
+    assert.equal(digest(fs.readFileSync(checked(saved))), digest(picture));
+    confirmAlarm();
+    await displayed('已读');
+    await tap('ion-button[aria-label="返回消息列表"]');
+    await waitVisible('.message-item:not(.is-unread) .message-open');
+    assert.equal(result.receipts, 1);
+    result.alarm = 'filtered-visible-before-receipt-marked-once';
+  }
   if (testSharing) {
     result.step = 'receive from home';
     await tap('#device-add-menu-trigger');
@@ -338,6 +401,7 @@ try {
     result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
   }
 } finally {
+  confirmAlarm();
   if (browser) await browser.close();
   assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
   fs.rmSync(checked(profile), { recursive: true, force: false, maxRetries: 4, retryDelay: 180 });

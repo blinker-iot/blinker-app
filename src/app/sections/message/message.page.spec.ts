@@ -141,6 +141,61 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
   });
 
+  it.each(['confirmed', 'interrupted'])('shows authenticated alarm text while its read receipt is pending (%s)', async result => {
+    const alarm = message({ id: 'alarm-unread', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null });
+    let finish!: () => void;
+    service.getMessage.mockResolvedValue(alarm);
+    service.markRead.mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => result === 'confirmed' ? resolve({ id: alarm.id, readAt: 123 }) : reject(new Error('offline'));
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    createFixture();
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id));
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).toBeNull();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    expect(root.querySelector('.detail-status')?.textContent).toContain('正在同步已读状态');
+    expect(page.detailItem?.unread).toBe(true);
+    active.next(false); active.next(true);
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    expect(root.querySelector('.detail-status')?.textContent?.trim()).toBe(result === 'confirmed' ? '已读' : '未读');
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id);
+  });
+
+  it('keeps a subsequent notification behind its own GET when the previous receipt settles late', async () => {
+    const first = message({ id: 'first-alarm', type: 'device.alarm', category: 'device_alarm', body: '第一条报警' });
+    const second = message({ ...first, id: 'next-alarm', body: '第二条报警', unread: false, readAt: 123 });
+    service.items = [{ ...second, body: '列表摘要' }];
+    let finishRead!: () => void, finishDetail!: () => void;
+    service.getMessage.mockResolvedValueOnce(first).mockImplementationOnce(() => new Promise(resolve => {
+      finishDetail = () => resolve(second);
+    }));
+    service.markRead.mockImplementation(() => new Promise(resolve => {
+      finishRead = () => resolve({ id: first.id, readAt: 123 });
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: first.id }));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    queryParamMap.next(convertToParamMap({ messageId: second.id }));
+    await vi.waitFor(() => expect(service.getMessage).toHaveBeenLastCalledWith(second.id));
+    finishRead();
+    await Promise.resolve(); await Promise.resolve();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).not.toBeNull();
+    expect(root.querySelector('.message-detail-card')).toBeNull();
+    finishDetail();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(second.body);
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
+
   it('shows the empty inbox without notification setup or permission prompts', () => {
     createFixture();
     expect(fixture.nativeElement.querySelector('[data-testid="message-empty"]')).not.toBeNull();

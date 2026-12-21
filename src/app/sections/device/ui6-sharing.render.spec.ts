@@ -131,13 +131,44 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.sharing.revokeShare).not.toHaveBeenCalled();
   });
 
-  it('keeps owned inventory separate from received shares and does not read or accept on category changes', async () => {
+  it.each([true, false])('refreshes only recipient lists on tab entry without changing grants (directed=%s)', async directed => {
+    environment.deployment = directed ? localCapabilities : cloudBetaCapabilities;
     const f = await render('manager');
+    const extra = { acceptInvitation: vi.fn(), declineInvitation: vi.fn(), updateInvitation: vi.fn(), previewInvitation: vi.fn() };
+    Object.assign(f.sharing, extra);
+    const owned = f.data.share.byDevice;
+    f.sharing.listReceived.mockResolvedValue([{ logicalDeviceId: 'received', name: '已共享设备',
+      share: { shareId: 'active-share', state: 'active', role: 'viewer' } }]);
+    f.sharing.listPendingInvitations.mockResolvedValue({ items: [
+      { invitationId: 'pending', deviceName: '待接受设备', role: 'viewer' },
+    ], nextCursor: null });
     expect(f.element.querySelector('.device-copy strong')?.textContent).toBe(f.device.config.customName);
     expect(f.element.querySelector('.received-devices')).toBeNull();
-    f.element.querySelectorAll<HTMLButtonElement>('.share-categories button')[1].click(); await f.fixture.whenStable();
+    expect(f.sharing.listReceived).not.toHaveBeenCalled();
+    expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
+    const tabs = f.element.querySelectorAll<HTMLButtonElement>('.share-categories button');
+    tabs[1].click();
+    await f.fixture.whenStable();
     expect(f.element.querySelector('.received-devices h2')?.textContent).toBe('已接收设备');
-    expect(f.sharing.listReceived).not.toHaveBeenCalled(); expect(f.invitation.accept).not.toHaveBeenCalled();
+    expect(f.element.querySelector('.received-devices strong')?.textContent).toBe('已共享设备');
+    expect(f.element.querySelector('.pending-invitations strong')?.textContent).toBe(directed ? '待接受设备' : undefined);
+    expect(f.element.querySelector('[aria-label="我的设备"]')).toBeNull();
+    tabs[1].click();
+    tabs[0].click();
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.device-copy strong')?.textContent).toBe(f.device.config.customName);
+    expect(f.element.querySelector('.received-devices, .pending-invitations')).toBeNull();
+    expect(f.data.share.byDevice).toBe(owned);
+    expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+    expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(directed ? 1 : 0);
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.invitation.accept).not.toHaveBeenCalled();
+    for (const action of [f.invitation.stage, f.invitation.stageDirected, f.invitation.decline, f.invitation.refresh,
+      f.sharing.createInvitation, f.sharing.getInvitation, f.sharing.revokeInvitation, f.sharing.revokeShare,
+      f.sharing.leaveShare, f.sharing.updateShare, f.nav.navigateForward, ...Object.values(extra)]) {
+      expect(action).not.toHaveBeenCalled();
+    }
   });
 
   it('separates pending invitations, account shares and local public bookmarks, retaining exact actions', async () => {

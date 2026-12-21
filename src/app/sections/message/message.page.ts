@@ -84,9 +84,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   // A notification outside the selected list has no item to show until
   // its authenticated GET finishes. Keep loading observable even for null → null.
-  private readonly loadingDetail = signal(false);
-  get detailLoading(): boolean { return this.loadingDetail(); }
-  set detailLoading(value: boolean) { this.loadingDetail.set(value); }
+  // The authenticated body is ready before the read receipt and badge refresh.
+  // Keep the in-flight guards for both phases, but only block display for the GET.
+  private readonly detailPhase = signal<'idle' | 'fetching' | 'confirming'>('idle');
+  get detailLoading(): boolean { return this.detailPhase() !== 'idle'; }
+  get confirmingRead(): boolean { return this.detailPhase() === 'confirming'; }
   get openingLinkedDetail(): boolean {
     return this.detailLoading && !this.detailItem && this.detailEpoch === this.messageService.sessionEpoch
       && this.currentLink !== null;
@@ -407,7 +409,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     for (const [id, owner] of this.readAttempts) {
       if (owner !== epoch) this.readAttempts.delete(id);
     }
-    this.detailLoading = true;
+    this.detailPhase.set('fetching');
     this.detailItem = initialItem;
     this.detailError = '';
     this.actionError = '';
@@ -439,7 +441,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     } finally {
       if (this.currentRequest(requestId, epoch)) {
-        this.detailLoading = false;
+        this.detailPhase.set('idle');
         this.scheduleExpiry();
       }
     }
@@ -460,7 +462,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
     this.deferredRead = undefined;
     this.readAttempts.set(item.id, epoch);
-    this.detailLoading = true;
+    this.detailPhase.set('confirming');
     try {
       const result = await this.messageService.markRead(item.id);
       if (this.readAttempts.get(item.id) === epoch) this.readAttempts.delete(item.id);
@@ -477,7 +479,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     } finally {
       if (this.currentRequest(request, epoch)) {
-        this.detailLoading = false;
+        this.detailPhase.set('idle');
         this.scheduleExpiry();
       }
     }
@@ -546,7 +548,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.deferredRead = undefined;
     this.detailRequestId += 1;
     this.detailItem = null;
-    this.detailLoading = false;
+    this.detailPhase.set('idle');
     this.detailError = '';
   }
 

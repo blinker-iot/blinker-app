@@ -6,6 +6,7 @@ import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService } from '@ngx-translate/core';
 import { BehaviorSubject } from 'rxjs';
 import { DataService } from '../core/services/data.service';
+import { AppVisibilityService } from '../core/services/app-visibility.service';
 import { DeviceV2ShareInvitationService } from '../core/services/device-v2-share-invitation.service';
 import { FeedbackPage } from './feedback/feedback.component';
 import { FeedbackService, FeedbackSubmitResult } from './feedback/feedback.service';
@@ -345,19 +346,38 @@ describe('UI36 message production template preserves list, detail and session bo
     expect(f.service.markRead).not.toHaveBeenCalled();
   });
 
-  it('keeps detail busy until an unread result is marked through the existing service response', async () => {
-    const item = message(), read = deferred<{ id: string; readAt: number } | null>();
-    const f = await renderMessages(service => { service.items = [item]; service.getMessage.mockResolvedValue(item); service.markRead.mockReturnValue(read.promise); });
+  it('shows authenticated detail while keeping a single read receipt pending until confirmation', async () => {
+    const item = message(), detail = deferred<MessageItem>(), read = deferred<{ id: string; readAt: number } | null>();
+    const f = await renderMessages(service => {
+      service.items = [{ ...item, body: '列表摘要' }];
+      service.getMessage.mockReturnValue(detail.promise);
+      service.markRead.mockReturnValue(read.promise);
+    });
     const opening = vi.spyOn(f.page, 'openMessage');
-    f.element.querySelector<HTMLButtonElement>('.message-open')!.click();
-    await vi.waitFor(() => expect(f.service.markRead).toHaveBeenCalledWith(item.id));
+    const active = TestBed.inject(AppVisibilityService).active;
+    const status = () => f.element.querySelector('.detail-status')?.textContent?.trim();
+    TestBed.inject(NgZone).run(() => f.element.querySelector<HTMLButtonElement>('.message-open')!.click());
+    TestBed.inject(ApplicationRef).tick();
     expect(f.element.querySelector('[data-testid="message-detail-loading"]')).not.toBeNull();
     expect(f.element.querySelector('.message-detail-card')).toBeNull();
+    expect(f.service.markRead).not.toHaveBeenCalled();
+    TestBed.inject(NgZone).run(() => detail.resolve(item));
+    await vi.waitFor(() => expect(f.service.markRead).toHaveBeenCalledExactlyOnceWith(item.id));
+    TestBed.inject(ApplicationRef).tick();
+    expect(f.element.querySelector('[data-testid="message-detail-loading"]')).toBeNull();
+    expect(f.element.querySelector('.message-detail-card p')?.textContent).toBe(item.body);
+    expect(status()).toBe('正在同步已读状态…');
+    expect(f.page.detailItem).toMatchObject({ unread: true, readAt: null });
+    expect(f.page.retryBusy).toBe(true);
+    active.next(false); active.next(true);
+    expect(f.service.markRead).toHaveBeenCalledExactlyOnceWith(item.id);
     TestBed.inject(NgZone).run(() => read.resolve({ id: item.id, readAt: 200 }));
     await opening.mock.results[0].value;
     TestBed.inject(ApplicationRef).tick();
-    await vi.waitFor(() => expect(f.element.querySelector('.detail-status')?.textContent).toContain('已读'));
-    expect(f.page.detailItem?.readAt).toBe(200);
+    expect(status()).toBe('已读');
+    expect(f.page.detailItem).toMatchObject({ unread: false, readAt: 200 });
+    expect(f.page.retryBusy).toBe(false);
+    expect(f.service.markRead).toHaveBeenCalledExactlyOnceWith(item.id);
     expect(f.service.getMessage.mock.invocationCallOrder[0]).toBeLessThan(f.service.markRead.mock.invocationCallOrder[0]);
   });
 
