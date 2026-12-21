@@ -38,10 +38,13 @@
         <p>基础布局免费。使用 AI 会消耗额度。</p>
       </div>
     }
+  } @else if (renewing) {
+    <p role="status">正在更新登录状态，暂时保留当前预览。</p>
   } @else if (active && !message) {
     <p>暂时没有可显示的设备能力。读取到开关、数值或文字后，这里会自动生成组件。</p>
   }
   @if (message) { <p class="notice" role="status">{{ message }}</p> }
+  @if (copyMessage) { <p class="notice" role="status">{{ copyMessage }}</p> }
   @if (layoutRows > copyMaxRows) {
     <p class="notice copy-warning" role="status">
       当前布局占 {{ layoutRows }} 行，原版点灯 App 最多支持 {{ copyMaxRows }} 行，请减少组件后再复制。

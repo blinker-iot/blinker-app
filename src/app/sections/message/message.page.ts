@@ -31,6 +31,11 @@ interface FailedNotification {
   readonly request: number;
 }
 
+interface ReadAttempt {
+  readonly epoch: number;
+  pending?: ReturnType<MessageService['markRead']>;
+}
+
 @Component({
   selector: 'app-message',
   templateUrl: './message.page.html',
@@ -126,7 +131,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private detailRequestId = 0;
   private deferredRead?: { request: number; epoch: number; item: MessageItem };
   // A dispatched write may have succeeded even when its response was lost.
-  private readonly readAttempts = new Map<string, number>();
+  private readonly readAttempts = new Map<string, ReadAttempt>();
   private routeMessageId: string | null = null;
   private routeEpoch: number | null = null;
   private linkOnEnter?: number;
@@ -436,8 +441,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     const requestId = ++this.detailRequestId;
     this.failedLink.set(undefined);
     this.deferredRead = undefined;
-    for (const [id, owner] of this.readAttempts) {
-      if (owner !== epoch) this.readAttempts.delete(id);
+    for (const [id, attempt] of this.readAttempts) {
+      if (attempt.epoch !== epoch) this.readAttempts.delete(id);
     }
     this.detailPhase.set('fetching');
     this.detailFetched.set(false);
@@ -484,20 +489,26 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (this.deferredRead?.request === request) this.deferredRead = undefined;
       return;
     }
-    if (this.readAttempts.get(item.id) === epoch) {
+    // Returning to the same message can finish a second GET before the
+    // original receipt arrives. Share only that write, never the old detail.
+    const previous = this.readAttempts.get(item.id);
+    const inSession = previous?.epoch === epoch ? previous : undefined;
+    if (inSession && !inSession.pending) {
       this.detailError = '已读状态待确认，请刷新详情。';
       return;
     }
-    if (!this.foreground) {
+    if (!inSession && !this.foreground) {
       this.deferredRead = { item, request, epoch };
       return;
     }
     this.deferredRead = undefined;
-    this.readAttempts.set(item.id, epoch);
+    const attempt: ReadAttempt = inSession ?? { epoch };
+    this.readAttempts.set(item.id, attempt);
     this.detailPhase.set('confirming');
     try {
-      const result = await this.messageService.markRead(item.id);
-      if (this.readAttempts.get(item.id) === epoch) this.readAttempts.delete(item.id);
+      attempt.pending ??= this.messageService.markRead(item.id);
+      const result = await attempt.pending;
+      if (this.readAttempts.get(item.id) === attempt) this.readAttempts.delete(item.id);
       if (!this.currentRequest(request, epoch) || this.detailItem !== item) return;
       if (!result) {
         this.closeDetail();
@@ -506,6 +517,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
       this.detailItem = { ...item, readAt: result.readAt, unread: false };
     } catch {
+      // Unknown outcome: a subsequent retry may only GET the server state.
+      delete attempt.pending;
       if (this.currentRequest(request, epoch) && this.detailItem === item) {
         this.detailError = this.messageService.errorMessage || '已读状态待确认，请刷新详情。';
       }

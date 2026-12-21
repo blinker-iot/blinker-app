@@ -229,6 +229,68 @@ describe('MessagePage', () => {
     expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id);
   });
 
+  it.each(['confirmed', 'interrupted'])('follows one delayed receipt when reopening an alarm from the list (%s)', async outcome => {
+    const first = message({ type: 'device.alarm', category: 'device_alarm', body: '首次查看' });
+    const reopened = { ...first, body: '重新获取的详情' };
+    service.items = [first];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValue(reopened);
+    let finish!: () => void;
+    service.markRead.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'confirmed' ? resolve({ id: first.id, readAt: 123 }) : reject(new Error('offline'));
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: first.id }));
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    fixture.detectChanges();
+    root.querySelector<HTMLElement>('ion-button.header-back')!.click();
+    queryParamMap.next(convertToParamMap({}));
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.message-open')!.click();
+    await vi.waitFor(() => expect(page.detailItem?.body).toBe(reopened.body));
+    expect(page.confirmingRead).toBe(true);
+    expect(page.detailError).toBe('');
+    active.next(false); active.next(true);
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    expect(page.detailItem?.body).toBe(reopened.body);
+    if (outcome === 'interrupted') {
+      expect(page.detailError).toContain('待确认');
+      expect(page.detailItem?.unread).toBe(true);
+      service.getMessage.mockResolvedValue({ ...reopened, unread: false, readAt: 123 });
+      page.retryDetail();
+      await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+      expect(service.getMessage).toHaveBeenCalledTimes(3);
+    }
+    expect(page.detailError).toBe('');
+    expect(page.detailItem).toMatchObject({ body: reopened.body, unread: false, readAt: 123 });
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
+
+  it('does not share an in-flight read with another account opening the same message id', async () => {
+    const first = message(), next = { ...first, body: '新账号消息' };
+    service.items = [first];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValueOnce(next);
+    let finish!: () => void;
+    service.markRead.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ id: first.id, readAt: 123 });
+    })).mockResolvedValueOnce({ id: next.id, readAt: 456 });
+    createFixture();
+    const opening = page.openMessage(first);
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    service.sessionEpoch++;
+    service.items = [next];
+    fixture.detectChanges();
+    queryParamMap.next(convertToParamMap({ messageId: next.id }));
+    await vi.waitFor(() => expect(page.detailItem?.readAt).toBe(456));
+    finish();
+    await opening;
+    expect(page.detailItem).toMatchObject({ body: next.body, unread: false, readAt: 456 });
+    expect(service.markRead).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps a subsequent notification behind its own GET when the previous receipt settles late', async () => {
     const first = message({ id: 'first-alarm', type: 'device.alarm', category: 'device_alarm', body: '第一条报警' });
     const second = message({ ...first, id: 'next-alarm', body: '第二条报警', unread: false, readAt: 123 });

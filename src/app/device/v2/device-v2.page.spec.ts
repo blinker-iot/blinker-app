@@ -286,6 +286,29 @@ describe('DeviceV2Page UI port lifecycle', () => {
       expect(save).toHaveBeenCalledTimes(2);
     } finally { page.ngOnDestroy(); }
   });
+  it.each([true, false])('displays a saved empty-source canvas without an edit grant (cached=%s)', cached => {
+    const context = previewContext();
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    try {
+      page.device.config.canEditConsole = false;
+      page.legacyRecord = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices',
+        previewOnly: cached ? true : undefined, snapshot: { disabled: cached, displayName: 'lamp', layout: { format: 'none' } } };
+      page.hasOriginal = false;
+      (page as any).linkedSession = context.host.sessionVersion;
+      (page as any).legacyThemes = { read: () => 'legacy', hasLinkedCanvas: () => true };
+      (page as any).restoreOriginalTheme();
+      expect(page.showOriginal).toBe(true);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.savedCanvasReadOnly).toBe(true);
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isShared = true;
+      expect(page.showOriginal).toBe(false);
+      page.device.config.isShared = false;
+      context.host.sessionVersion++;
+      expect(page.showOriginal).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
     const context = previewContext();
     const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);

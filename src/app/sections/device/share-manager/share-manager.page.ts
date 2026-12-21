@@ -1,6 +1,6 @@
 import { parseConsoleLink } from '../../../core/services/device-console.service';
 import { ServiceRegion } from '../../../configs/service-region.config';
-import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { Router, RouterModule } from '@angular/router';
 
 import {
@@ -19,8 +19,10 @@ import {
 import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { skip, Subscription } from 'rxjs';
 import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-device-img.component';
+import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { ShareDate } from 'src/app/core/model/data.model';
 import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/model/response.model';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
 import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
@@ -69,7 +71,20 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private pasteOpening = false;
   private fromHome = false;
   private lastNavigationId?: number;
-  pendingInvitations: DeviceV2PendingInvitation[] = [];
+  private inboxItems: DeviceV2PendingInvitation[] = [];
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private visibilitySubscription?: Subscription;
+
+  get pendingInvitations(): DeviceV2PendingInvitation[] {
+    const now = Date.now();
+    return this.inboxItems.filter(item => !invitationPastDeadline(item, now));
+  }
+
+  set pendingInvitations(items: DeviceV2PendingInvitation[]) {
+    this.inboxEpoch = this.dataService.sessionEpoch;
+    this.inboxItems = items;
+    this.scheduleInvitationExpiry();
+  }
 
   invitationCursor: string | null = null;
   invitationsLoading = false;
@@ -122,6 +137,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly translate: TranslateService,
     private readonly router?: Router,
+    private readonly visibility?: AppVisibilityService,
+    private readonly zone?: NgZone,
   ) {
     this.readEntry();
   }
@@ -140,6 +157,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
   ngOnInit(): void {
     if (!this.authenticated) this.tab = 'received';
+    this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      this.scheduleInvitationExpiry();
+      if (active && this.visible) this.cd.markForCheck();
+    });
 
     let sameSession = this.scopeSession();
     this.authSubscription = this.dataService.authDataChanged.subscribe(() => {
@@ -171,6 +192,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.ionViewWillLeave();
+    this.visibilitySubscription?.unsubscribe();
     this.deviceSubscription?.unsubscribe();
     this.authSubscription?.unsubscribe();
   }
@@ -178,6 +200,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   changeTab(tab: string): void {
     if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
     this.tab = tab;
+    this.scheduleInvitationExpiry();
     // Keep unprocessed devices, but invalidate reads from the prior tab visit
     // even when the user switches back before a request finishes.
     if (this.ownerWake) this.ownerWake = { ...this.ownerWake, remaining: new Set(this.ownerWake.remaining) };
@@ -190,6 +213,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.visible = true;
     this.readEntry();
     if (!this.authenticated) this.tab = 'received';
+    this.scheduleInvitationExpiry();
 
     // Push and recovery notifications are not replayed after the transition.
     this.watchMembers();
@@ -203,6 +227,24 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (!this.receiveOnEntry) return;
     this.receiveOnEntry = false;
     void this.showAcceptInvitation();
+  }
+
+  // Both tabs show the inbox badge. Only the sharing tab shows owner counts.
+  // Repaint at the nearest deadline without refreshing or resetting pagination.
+  private scheduleInvitationExpiry(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    if (!this.visible || !this.authenticated || this.visibility?.active.value === false) return;
+    const rows = this.tab === 'sharing'
+      ? this.shareableDeviceList.flatMap(id => this.shareData.byDevice[id]?.invitations ?? []).concat(this.inboxItems)
+      : this.inboxItems;
+    const delay = nextInvitationExpiryDelay(rows);
+    if (delay === undefined) return;
+    const arm = () => setTimeout(() => {
+      this.scheduleInvitationExpiry();
+      this.cd.markForCheck();
+    }, delay);
+    this.expiryTimer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
   }
 
   private watchMembers(): void {
@@ -225,7 +267,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const current = this.scope();
     if (!current() || !active() || !this.authenticated) return;
     const ids = this.shareableDeviceList;
-    const pending = ids.filter(id => this.shareData.byDevice[id]?.invitations?.length);
+    const now = Date.now();
+    const pending = ids.filter(id => this.shareData.byDevice[id]?.invitations?.some(
+      item => item.state === 'pending' && !invitationPastDeadline(item, now)));
     // A hint carries no device ID. Keep a single bounded sweep through visible
     // owners, including those without an invitation. Repeated hints coalesce.
     if (this.ownerWake && !this.ownerWake.current()) this.ownerWake = undefined;
@@ -270,6 +314,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (this.shareData.byDevice[id] !== before || !this.shareableDeviceList.includes(id)) return;
     const access = this.ownerSnapshot(result, before);
     this.dataService.share = { ...this.shareData, byDevice: { ...this.shareData.byDevice, [id]: access } };
+    this.scheduleInvitationExpiry();
     this.cd.markForCheck();
     if (hasNewShareMember(before, access)) {
       const name = this.deviceDataDict[id]?.config?.customName || this.text('DEVICE');
@@ -374,14 +419,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   openPendingInvitation(invitationId: string): void {
-    if (!environment.deployment.directedSharing) return;
+    if (!environment.deployment.directedSharing || !this.visible || !this.authenticated
+      || this.inboxEpoch !== this.dataService.sessionEpoch
+      || !this.pendingInvitations.some(item => item.invitationId === invitationId)) return;
     if (this.invitation.stageDirected(invitationId)) void this.nav.navigateForward('/share-invitation');
   }
 
   private clearInbox(): void {
     this.inboxGeneration++;
-
-    this.inboxEpoch = this.dataService.sessionEpoch;
     this.pendingInvitations = [];
     this.invitationCursor = null;
     this.invitationError = '';
@@ -404,7 +449,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (!current() || epoch !== this.dataService.sessionEpoch || generation !== this.inboxGeneration) return;
 
       this.pendingInvitations = more
-        ? [...new Map([...this.pendingInvitations, ...page.items].map(item => [item.invitationId, item])).values()]
+        ? [...new Map([...this.inboxItems, ...page.items].map(item => [item.invitationId, item])).values()]
         : page.items;
 
       this.invitationCursor = page.nextCursor;
@@ -428,8 +473,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   pendingShareCount(deviceId: string): number {
+    const now = Date.now();
     return this.shareData.byDevice[deviceId]?.invitations?.filter(
-      (item) => item.state === 'pending',
+      (item) => item.state === 'pending' && !invitationPastDeadline(item, now),
     ).length ?? 0;
   }
 
@@ -617,6 +663,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (generation === this.loadGeneration && epoch === this.dataService.sessionEpoch) {
         this.loading = false;
         this.loaded = true;
+        this.scheduleInvitationExpiry();
 
         this.cd.markForCheck();
         this.resumeReceivedRefresh();

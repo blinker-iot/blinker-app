@@ -193,7 +193,9 @@
       </div>
       <h3 class="invitation-device">{{ device?.config?.customName || '设备' }}</h3>
 
-      @if (invitationUnavailable) {
+      @if (invitationExpired) {
+        <p class="empty-members" role="status">按本机时间，此邀请已到期。请关闭后联网核对共享成员。</p>
+      } @else if (invitationUnavailable) {
         <p class="empty-members" role="status">此链接已不在待接受列表，请关闭后查看当前成员。</p>
       } @else {
       <div class="invitation-settings" [attr.aria-busy]="busyId === 'invitation-permissions'">

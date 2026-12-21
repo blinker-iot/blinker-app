@@ -39,10 +39,11 @@ describe('DeviceSharePage sharing contract', () => {
     const ble = { canManagePresenceCredential: vi.fn(async () => false), syncPresenceCredential: vi.fn(async () => {}) };
     const host = { get sessionVersion() { return data.sessionEpoch; }, sessionChanges: data.authDataChanged, copyText: vi.fn() };
     const consoles = { getLink: vi.fn(), revokeLink: vi.fn() };
+    const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
     const page = new DeviceSharePage({ snapshot: { params: { id: 'device-one' } } } as any, data as any, sharing as any,
-      ble as any, alerts as any, notices as any, consoles as any, host as any, { markForCheck: vi.fn() } as any);
+      ble as any, alerts as any, notices as any, consoles as any, host as any, cd as any, { active } as any);
     page.id = 'device-one'; page.device = device;
-    return { page, sharing, alerts, notices, data, ble, host, consoles, device };
+    return { page, sharing, alerts, notices, data, ble, host, consoles, device, active, cd };
   }
 
   const member = { shareId: 's', role: 'operator', commandEndpointKeys: null, state: 'active',
@@ -52,6 +53,104 @@ describe('DeviceSharePage sharing contract', () => {
     commandEndpointKeys: null, targeted: false, expiresAt: Date.now() + 86_400_000 } as const;
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
+
+  it.each(['pending', 'offline'])('stops copying and editing at the exact deadline when the directory is %s', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), expiresAt = Date.now() + 1000;
+    const row = { ...pending, expiresAt };
+    const updateInvitation = vi.fn();
+    Object.assign(f.sharing, { updateInvitation });
+    f.data.share.byDevice = { 'device-one': ownerList(row) };
+    f.page.invitationDetails = { ...open, expiresAt };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.page.invitationLink).toContain(open.invitationCode);
+      expect(f.page.pendingShares).toEqual([row]);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.cd.markForCheck).toHaveBeenCalled();
+      expect(f.page.invitationExpired).toBe(true);
+      expect(f.page.invitationLink).toBe('');
+      expect(f.page.pendingShares).toEqual([]);
+      await check(false, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      if (mode === 'offline') {
+        f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+        await expect(check(true, () => true)).rejects.toThrow('offline');
+      } else {
+        f.sharing.listDevice.mockResolvedValueOnce(ownerList(row));
+        await check(true, () => true);
+      }
+      await f.page.copyInvitation();
+      await f.page.updateInvitationPermission('control', true);
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      expect(updateInvitation).not.toHaveBeenCalled();
+      expect(f.page.access?.invitations).toEqual([row]);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rechecks a suspended link on resume and cancels the next deadline on leaving', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), expiresAt = Date.now() + 1000;
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      f.page.invitationDetails = { ...open, expiresAt };
+      f.active.next(false);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      f.active.next(true);
+      expect(f.cd.markForCheck).toHaveBeenCalled();
+      await f.page.copyInvitation();
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      f.page.invitationDetails = { ...open, invitationId: 'other', expiresAt: Date.now() + 1000 };
+      expect(f.page.invitationUnavailable).toBe(false);
+      f.page.ionViewWillLeave();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['waiting', 'shown'])('prevents manual copying at expiry while the fallback is %s', async phase => {
+    vi.useFakeTimers();
+    const f = fixture(), dismiss = vi.fn(async () => true);
+    let reject!: (error: Error) => void;
+    f.host.copyText.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    f.page.ionViewDidEnter();
+    try {
+      f.page.invitationDetails = { ...open, expiresAt: Date.now() + 1000 };
+      const copying = f.page.copyInvitation();
+      if (phase === 'waiting') await vi.advanceTimersByTimeAsync(1000);
+      reject(Error('clipboard'));
+      await copying;
+      if (phase === 'shown') {
+        expect(f.alerts.create).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(dismiss).toHaveBeenCalledOnce();
+      } else expect(f.alerts.create).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each([false, true])('rejects a pending row already past its deadline after creation (directed=%s)', async directed => {
+    const f = fixture();
+    f.sharing.createInvitation.mockResolvedValue({ ...open, targeted: directed, replayed: true });
+    f.sharing.listDevice.mockResolvedValue(ownerList({ ...pending, targeted: directed, expiresAt: Date.now() - 1 }));
+    await f.page.addShare(directed ? 'reader@example.com' : undefined);
+    await f.page.savePermissions();
+    expect(f.page.invitationDetails).toBeNull();
+    expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已到期'));
+    expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+    f.page.ngOnDestroy();
+  });
 
   it('counts active grants separately from pending links and directed invitations', () => {
     const f = fixture();

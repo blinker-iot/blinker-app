@@ -14,6 +14,7 @@
 
 <ion-content [fullscreen]="true">
   <main class="sharing-page">
+    @let invitations = pendingInvitations;
     @if (authenticated) {
       <div class="share-categories" role="group" [attr.aria-label]="'SHARE_OVERVIEW.TABS' | translate">
         <button type="button" [class.selected]="tab === 'sharing'"
@@ -21,9 +22,9 @@
         <button type="button" [class.selected]="tab === 'received'"
           [attr.aria-pressed]="tab === 'received'" (click)="changeTab('received')">
           {{ 'SHARE_OVERVIEW.RECEIVED' | translate }}
-          @if (pendingInvitations.length) {
-            <span class="invitation-count" [attr.aria-label]="'SHARING.PENDING_COUNT' | translate: { count: pendingInvitations.length }">
-              {{ pendingInvitations.length }}{{ invitationCursor ? '+' : '' }}
+          @if (invitations.length) {
+            <span class="invitation-count" [attr.aria-label]="'SHARING.PENDING_COUNT' | translate: { count: invitations.length }">
+              {{ invitations.length }}{{ invitationCursor ? '+' : '' }}
             </span>
           }
         </button>
@@ -67,7 +68,7 @@
         }
       } @else {
         @if (authenticated) {
-          @if (pendingInvitations.length || invitationsLoading || invitationError) {
+          @if (invitations.length || invitationCursor || invitationsLoading || invitationError) {
             <section class="share-section pending-invitations" aria-labelledby="pending-invitations-title">
               <div class="section-heading"><h2 id="pending-invitations-title">{{ 'SHARE_OVERVIEW.INVITATIONS' | translate }}</h2></div>
 
@@ -77,9 +78,9 @@
                 </p>
               }
 
-              @if (pendingInvitations.length) {
+              @if (invitations.length) {
                 <div class="device-list">
-                  @for (item of pendingInvitations; track item.invitationId) {
+                  @for (item of invitations; track item.invitationId) {
                     <button type="button" class="device-row" (click)="openPendingInvitation(item.invitationId)">
                       <span class="device-image invitation-icon"><i class="fa-light fa-envelope" aria-hidden="true"></i></span>
                       <span class="device-copy">

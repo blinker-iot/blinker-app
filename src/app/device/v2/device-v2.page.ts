@@ -237,6 +237,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
   legacyRecord?: LegacyImportRecord;
   private linkedSession?: number;
+  private savedCanvas?: LegacyImportRecord;
   hasOriginal = false;
   creatingOriginal = false;
   useModern = false;
@@ -262,15 +263,18 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   private get linkedDisplayBlocked(): boolean {
     const record = this.legacyRecord;
     if (!record?.previewOnly) return !!record?.snapshot.disabled;
-    return !this.hasOriginal || !this.logicalDeviceId || record.logicalDeviceId !== this.logicalDeviceId
+    return (!this.hasOriginal && !this.canViewSavedCanvas) || !this.logicalDeviceId || record.logicalDeviceId !== this.logicalDeviceId
       || !this.host.authenticated || this.host.sessionVersion !== this.linkedSession
       || !!this.device.config.isShared || !!this.device.config.isPreview || !!this.device.config.disabled
       || !!this.snapshot.accessInvalidated;
   }
   private restoreOriginalTheme(): void {
+    const record = this.legacyRecord;
+    this.savedCanvas = record && !this.hasOriginal && record.logicalDeviceId === this.logicalDeviceId
+      && this.host.sessionVersion === this.linkedSession && this.legacyThemes?.hasLinkedCanvas?.(record) ? record : undefined;
     this.useModern = this.legacyRecord ? this.linkedDisplayBlocked || this.legacyThemes?.read(this.legacyRecord) === 'modern'
       : this.legacyThemes?.readNative(this.logicalDeviceId) !== 'legacy';
-    this.creatingOriginal = !this.useModern && !this.hasOriginal && this.canOpenBlankOriginal;
+    this.creatingOriginal = !this.useModern && !this.hasOriginal && (this.canOpenBlankOriginal || this.canViewSavedCanvas);
   }
   get originalThemeAvailable(): boolean {
     if (this.nativeOriginalAllowed) return true;
@@ -278,7 +282,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
       && !this.linkedDisplayBlocked
       && !this.customMode && !this.device.config.isShared && !this.device.config.isPreview
       && !this.device.config.disabled && !this.snapshot.accessInvalidated && this.host.authenticated
-      && (this.hasOriginal || this.canOpenBlankOriginal);
+      && (this.hasOriginal || this.canOpenBlankOriginal || this.canViewSavedCanvas);
   }
   get originalThemeSelected(): boolean { return this.originalThemeAvailable && !this.useModern; }
   selectOriginalTheme(): boolean {
@@ -317,8 +321,19 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     // A previously saved local board must remain reachable before the manifest arrives.
     return this.nativeOriginalAllowed || (this.mayEditLinkedDevice && !!this.legacyRecord && !this.hasOriginal && !hasLegacyLayout(this.legacyRecord));
   }
+  private get canViewSavedCanvas(): boolean {
+    const record = this.savedCanvas;
+    return !!record && record === this.legacyRecord && record.logicalDeviceId === this.logicalDeviceId
+      && this.host.authenticated && this.host.sessionVersion === this.linkedSession
+      && (record.previewOnly === true || !record.snapshot.disabled)
+      && !this.device.config.isShared && !this.device.config.isPreview && !this.device.config.disabled
+      && !this.snapshot.accessInvalidated && !this.customMode;
+  }
+  get savedCanvasReadOnly(): boolean {
+    return this.canViewSavedCanvas && !this.mayEditLinkedDevice;
+  }
   get showOriginal(): boolean {
-    return (this.hasOriginal || (this.creatingOriginal && this.canOpenBlankOriginal))
+    return (this.hasOriginal || (this.creatingOriginal && (this.canOpenBlankOriginal || this.canViewSavedCanvas)))
       && !this.useModern && !this.customMode && !this.device.config.isShared
       && !this.snapshot.accessInvalidated && !this.linkedDisplayBlocked && !!this.originalContext;
   }
@@ -338,7 +353,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   onOriginalCommand(command: ImportedCommand): void {
     const { field, widget, value, scope } = command;
     const current = this.endpointsByKey.get(field.key);
-    if (!this.showOriginal || this.editingOriginal || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || !this.canControl
+    if (!this.showOriginal || this.editingOriginal || this.savedCanvasReadOnly || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || !this.canControl
       || scope !== this.controlScope || current !== field || this.pending.has(field.key)
       || this.device.config.hiddenEndpointKeys?.includes(field.key) || !this.allowedEndpoint(field)
       || !acceptsOriginalCommand(widget, field, value)) return;
@@ -940,6 +955,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     this.originalRead = undefined;
     this.legacyRecord = undefined;
+    this.savedCanvas = undefined;
     this.linkedSession = undefined;
     this.hasOriginal = this.creatingOriginal = this.editingOriginal = false;
     this.nativeOriginal = undefined;

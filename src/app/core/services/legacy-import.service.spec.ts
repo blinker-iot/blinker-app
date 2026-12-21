@@ -4,6 +4,7 @@ import { GatewayHttpError } from '../model/response.model';
 import { previewKey } from './legacy-layout-preview';
 import { canUseLegacySource, hasLegacyLayout } from '../model/legacy-import.model';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
+import { originalDraftKey, originalLinkedBlankDraftKey } from '../../device/imported-layout/original-draft';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { LegacyImportService } from './legacy-import.service';
 
@@ -675,6 +676,80 @@ describe('legacy source inventory', () => {
     await expect(service.load()).rejects.toThrow();
     expect(service.records.value[0]).toMatchObject({ previewOnly: true, logicalDeviceId: cloudId });
     expect(canUseLegacySource(service.records.value[0], 'key')).toBe(false);
+  });
+
+  it('keeps a linked blank source as a minimal read-only reference and retires it on a later list', async () => {
+    const row = { ...source, logicalDeviceId: cloudId, snapshot: { ...source.snapshot, layout: { format: 'none' },
+      parameters: { hidden: 'sensitive' }, deviceMac: 'private-mac' } };
+    const { service, data } = harness(vi.fn().mockReturnValueOnce(page([row])).mockReturnValueOnce(page([])));
+    await service.load();
+    const restored = await coldCards();
+    expect(restored).toHaveLength(1);
+    expect(restored[0]).toMatchObject({ logicalDeviceId: cloudId, previewOnly: true,
+      snapshot: { disabled: true, displayName: 'Lamp', layout: { format: 'none' } } });
+    expect(canUseLegacySource(restored[0], 'key')).toBe(false);
+    expect(service.cachedLayout(row)).toBeUndefined();
+    const key = previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)!;
+    expect(localStorage.getItem(key + 'blank-links:1')).not.toMatch(/old-id|sensitive|private-mac/);
+    await service.load();
+    expect(await coldCards()).toEqual([]);
+  });
+
+  it('retains the blank reference immediately after enrollment and after opening device information', async () => {
+    const row = { ...source, snapshot: { ...source.snapshot, layout: { format: 'none' } } };
+    const get = vi.fn().mockReturnValueOnce(page([row]))
+      .mockReturnValueOnce(of({ status: 200, data: row }))
+      .mockReturnValueOnce(of({ status: 200, data: { ...row, logicalDeviceId: cloudId } }))
+      .mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status: 403 })));
+    const { service } = harness(get);
+    await service.load();
+    service.confirmEnrollment(await service.enrollmentSource(params, 'key'), cloudId);
+    const matches = [{ logicalDeviceId: cloudId, previewOnly: true, snapshot: { disabled: true } }];
+    expect(await coldCards()).toMatchObject(matches);
+    await service.detail(source);
+    expect(await coldCards()).toMatchObject(matches);
+    await expect(service.detail(source)).rejects.toThrow();
+    expect(await coldCards()).toEqual([]);
+  });
+
+  it('forgets an old offline blank association on a partial rebind to a new source', async () => {
+    const row = { ...source, logicalDeviceId: cloudId, snapshot: { ...source.snapshot, layout: { format: 'none' } } };
+    const next = { ...row, sourceId: 'b'.repeat(24) };
+    const get = vi.fn().mockReturnValueOnce(page([row]));
+    const post = vi.fn().mockReturnValue(of({ status: 200, data: { results: [{ record: next }] } }));
+    const { data } = harness();
+    const service = new LegacyImportService({ get, post } as any, data as any);
+    await service.load();
+    expect(await coldCards()).toHaveLength(1);
+    await service.sync('fixture', 0);
+    expect(await coldCards()).toEqual([]);
+  });
+
+  it('prioritizes saved linked boards beyond twelve blank sources without evicting pending cards', async () => {
+    const links = Array.from({ length: 13 }, (_, i) => ({
+      ...source, sourceId: i.toString(16).padStart(24, '0'),
+      logicalDeviceId: 'device_11111111-1111-4111-8111-' + String(i).padStart(12, '0'),
+      snapshot: { ...source.snapshot, layout: { format: 'none' } },
+    }));
+    const last = links[12];
+    const { data, service } = harness(vi.fn().mockReturnValueOnce(page([...links, source])));
+    const base = originalDraftKey(last, data.auth)!;
+    localStorage.setItem(originalLinkedBlankDraftKey(base, last.logicalDeviceId), 'presence only');
+    await service.load();
+    expect((await coldCards()).map(r => r.sourceId)).toEqual([source.sourceId, last.sourceId]);
+  });
+
+  it('does not remember ambiguous, damaged or disabled blank associations', async () => {
+    const row = { ...source, logicalDeviceId: cloudId, snapshot: { ...source.snapshot, layout: { format: 'none' } } };
+    for (const rows of [
+      [row, { ...row, sourceId: 'b'.repeat(24) }],
+      [{ ...row, snapshot: { ...row.snapshot, issues: [{ path: 'config.layout', code: 'invalid' }] } }],
+      [{ ...row, snapshot: { ...row.snapshot, disabled: true } }],
+    ]) {
+      const { service } = harness(vi.fn().mockReturnValueOnce(page(rows)));
+      await service.load();
+      expect(await coldCards()).toEqual([]);
+    }
   });
 
   it('keeps a linked summary without a cached layout only until an authoritative list arrives', async () => {

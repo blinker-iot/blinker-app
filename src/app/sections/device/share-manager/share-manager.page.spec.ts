@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
-import { Subject } from 'rxjs';
+import { BehaviorSubject, Subject } from 'rxjs';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
@@ -33,9 +33,10 @@ describe('ShareManagerPage input and inventory', () => {
     const invitation = { stage: vi.fn().mockReturnValue(true), stageDirected: vi.fn().mockReturnValue(true), code: 'A'.repeat(43) };
     const nav = { navigateForward: vi.fn() };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
+    const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
-      invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any, language as any, router);
-    return { page, sharing, data, alerts, invitation, nav, notices, users };
+      invitation as any, nav as any, bookmarks as any, cd as any, language as any, router, { active } as any);
+    return { page, sharing, data, alerts, invitation, nav, notices, users, active, cd };
   }
   function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -764,6 +765,101 @@ describe('ShareManagerPage input and inventory', () => {
     const task = f.page.loadShares(); f.data.sessionEpoch++;
     resolve([{ logicalDeviceId: 'old-account' }]); await task;
     expect(f.data.share.received).toEqual([]);
+  });
+
+  it('expires owner and inbox counts together, then waits for a confirmed member before notifying', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), expiresAt = Date.now() + 1000;
+    const row = { invitationId: 'outgoing', state: 'pending', expiresAt };
+    const incoming = { ...row, invitationId: 'A'.repeat(22), targeted: true };
+    const owner = { logicalDeviceId: 'owned', shares: [], invitations: [row] };
+    f.data.device.list = ['owned'];
+    f.sharing.listDevice.mockResolvedValue(owner);
+    f.sharing.listPendingInvitations.mockResolvedValue({ items: [incoming], nextCursor: null });
+    try {
+      f.page.ngOnInit();
+      await f.page.loadShares();
+      f.page.ionViewDidEnter();
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.page.pendingShareCount('owned')).toBe(1);
+      expect(f.page.pendingInvitations).toEqual([incoming]);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      expect(f.page.pendingShareCount('owned')).toBe(0);
+      expect(f.page.pendingInvitations).toEqual([]);
+      expect(f.data.share.byDevice.owned.invitations).toEqual([row]);
+      f.page.openPendingInvitation(incoming.invitationId);
+      expect(f.invitation.stageDirected).not.toHaveBeenCalled();
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+      await check(true, () => true);
+      expect(f.page.pendingShareCount('owned')).toBe(0);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      f.sharing.listDevice.mockResolvedValue({ ...owner, invitations: [], shares: [{ shareId: 'member', state: 'active' }] });
+      await check(true, () => true);
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('keeps a cursor through an expired first page and an offline retry, ignoring expired duplicates', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), expired = { invitationId: 'A'.repeat(22), state: 'pending', expiresAt: Date.now() };
+    const valid = { ...expired, invitationId: 'B'.repeat(22), expiresAt: Date.now() + 1000 };
+    f.page.tab = 'received';
+    f.sharing.listPendingInvitations.mockResolvedValueOnce({ items: [expired], nextCursor: 'next' })
+      .mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValueOnce({ items: [expired, valid], nextCursor: null });
+    try {
+      await f.page.loadPendingInvitations();
+      expect(f.page.pendingInvitations).toEqual([]);
+      expect(f.page.invitationCursor).toBe('next');
+      await f.page.loadPendingInvitations(true);
+      expect(f.page.invitationError).toBeTruthy();
+      expect(f.page.invitationCursor).toBe('next');
+      await f.page.loadPendingInvitations(true);
+      expect(f.sharing.listPendingInvitations).toHaveBeenLastCalledWith('next');
+      expect(f.page.invitationError).toBe('');
+      expect(f.page.pendingInvitations).toEqual([valid]);
+      f.page.openPendingInvitation(expired.invitationId);
+      f.page.openPendingInvitation(valid.invitationId);
+      expect(f.invitation.stageDirected).toHaveBeenCalledExactlyOnceWith(valid.invitationId);
+      // The click can arrive before a suspended WebView runs its timer.
+      vi.setSystemTime(valid.expiresAt);
+      f.page.openPendingInvitation(valid.invitationId);
+      expect(f.invitation.stageDirected).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rechecks a suspended inbox on resume, schedules the next deadline and cancels on leave', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), now = Date.now();
+    const rows = [1, 2, 3].map(n => ({ invitationId: String(n), state: 'pending', expiresAt: now + n * 1000 }));
+    f.sharing.listPendingInvitations.mockResolvedValue({ items: rows, nextCursor: null });
+    try {
+      f.page.ngOnInit();
+      f.page.tab = 'received';
+      await f.page.loadPendingInvitations();
+      f.active.next(false);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      f.active.next(true);
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      expect(f.page.pendingInvitations).toEqual(rows.slice(1));
+      await vi.advanceTimersByTimeAsync(500);
+      expect(f.cd.markForCheck).toHaveBeenCalledTimes(2);
+      expect(f.page.pendingInvitations).toEqual(rows.slice(2));
+      f.page.ionViewWillLeave();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
   it('shows only real pending invitations, paginates and opens the common confirmation page', async () => {

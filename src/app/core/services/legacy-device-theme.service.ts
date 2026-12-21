@@ -2,12 +2,26 @@ import { Injectable } from '@angular/core';
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
-import { legacySource, type LegacyDeviceTheme, type LegacySource } from '../model/legacy-import.model';
+import { canStartLegacyCanvas, legacySource, type LegacyDeviceTheme, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { originalDraftKey, originalLinkedBlankDraftKey, restoreOriginalDraft } from '../../device/imported-layout/original-draft';
 import { DataService } from './data.service';
 
 @Injectable({ providedIn: 'root' })
 export class LegacyDeviceThemeService {
   constructor(private readonly data: DataService) {}
+
+  /** A local view is not an edit grant. Never adopt a pending draft here. */
+  hasLinkedCanvas(record: LegacyImportRecord): boolean {
+    const { logicalDeviceId: id, snapshot } = record;
+    if (!id || !this.data.auth?.accessToken || snapshot.layout?.format !== 'none'
+      || snapshot.layout.data != null || (record.previewOnly ? !snapshot.disabled : !canStartLegacyCanvas(record))) return false;
+    try {
+      const base = originalDraftKey(record, this.data.auth);
+      if (!base) return false;
+      const raw = localStorage.getItem(originalLinkedBlankDraftKey(base, id));
+      return !!raw && !!restoreOriginalDraft(raw, { dashboard: [], config: {} })?.length;
+    } catch { return false; }
+  }
 
   // Keep the original source identity across registration and re-import.
   // Never copy the snapshot, credentials or the current logical device ID.

@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration|--migration-blank]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,8 +10,10 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
-const migrateBlank = args.at(-1) === '--migration-blank';
-const testMigration = migrateBlank || args.at(-1) === '--migration';
+const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes(args.at(-1));
+const reopenOffline = ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
+const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
+let offlineGateway = false;
 if (testMigration) args.pop();
 const testAlarm = args.at(-1) === '--alarm';
 if (testAlarm) args.pop();
@@ -139,6 +141,11 @@ async function intercept(request) {
     'Access-Control-Allow-Methods': 'GET,OPTIONS,POST',
     'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
   if (method === 'OPTIONS') return request.respond({ status: 204, headers });
+  if (offlineGateway) {
+    if (method !== 'GET') return deny();
+    result.offlineGets.push(name);
+    return request.abort('internetdisconnected');
+  }
   // No broker, real or simulated. The app must render the layout without inventing live readings.
   if (name === '/api/v2/account/connection' && method === 'GET') {
     result.offline = true;
@@ -157,7 +164,10 @@ async function intercept(request) {
       return ok({ id: alarm.id, readAt: alarm.readAt });
     }
     if (method !== 'GET') return deny();
-    if (name === details) return ok(alarm);
+    if (name === details) {
+      result.detailReads = (result.detailReads ?? 0) + 1;
+      return ok(alarm);
+    }
     if (name === '/api/v2/messages/unread-summary') {
       return ok(alarm.unread ? { total: 1, categories: { device_alarm: 1 }, beforeCursor: 'test-alarm' }
         : { total: 0, categories: {}, beforeCursor: null });
@@ -171,8 +181,13 @@ async function intercept(request) {
   }
   if (testSharing && name === api + '/shares' && method === 'GET') {
     result.ownerReads = (result.ownerReads ?? 0) + 1;
-    return ok({ logicalDeviceId: id, invitations: simulateAccepted ? [] : [
-      { invitationId: 'pending-demo', state: 'pending', role: 'viewer', expiresAt: Date.now() + 60000 }
+    // A stale directory can still call a past-deadline link pending. Its
+    // disappearance alone must never count as a new member.
+    return ok({ logicalDeviceId: id, invitations: [
+      { invitationId: 'elapsed-demo', state: 'pending', role: 'viewer', expiresAt: now - 1 },
+      ...(simulateAccepted ? [] : [
+        { invitationId: 'pending-demo', state: 'pending', role: 'viewer', expiresAt: Date.now() + 60000 },
+      ]),
     ], shares: !simulateAccepted ? [] : [
       { shareId: 'accepted-demo', state: 'active', role: 'viewer', version: 1,
         createdAt: Date.now(), updatedAt: Date.now() }
@@ -498,6 +513,40 @@ try {
     await waitText(source, second.snapshot.displayName);
     await waitText(card, title);
     assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+    if (reopenOffline) {
+      result.step = 'confirm linked legacy draft before offline restart';
+      const linked = card + '[data-id="' + targetId + '"]';
+      const board = 'app-device:not(.ion-page-hidden) app-original-board';
+      await tap(linked);
+      await waitText(board, '当前温度');
+      await tap('app-device ion-back-button');
+      await waitText(linked, title);
+      result.step = 'offline cold start with a linked import';
+      result.offlineGets = [];
+      offlineGateway = true;
+      await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+      await waitText(linked, title);
+      await waitText(source, second.snapshot.displayName);
+      await waitText('.device-count', '共 3 个设备');
+      assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+      result.step = 'open cached legacy layout without enabling control';
+      await tap(linked);
+      await waitText(board, '当前温度');
+      await waitText('app-device .original-state', '本机预览');
+      assert.equal(await page.$$eval(board + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
+      assert.ok(result.offlineGets.includes('/api/v2/account/legacy-imports'));
+      await tap('app-device button.more');
+      await waitText('app-device .original-menu', '设备资料');
+      assert.equal(await page.$('app-device .original-menu .edit-layout'), null);
+      await tap('app-device .original-menu button:last-child');
+      await waitVisible('app-device .device-info .close-info');
+      assert.equal(await page.$('app-device .device-info app-original-layout-paste'), null);
+      await tap('app-device .device-info .close-info');
+      await waitText(board, '当前温度');
+      await tap('app-device ion-back-button');
+      await waitText(linked, title);
+      result.cachedLayout = true;
+    }
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
     result.migration = stats;
   }
@@ -525,13 +574,19 @@ try {
     const saved = path.join(cache, result.alarmPreview);
     if (!fs.existsSync(saved)) fs.writeFileSync(saved, picture, {flag:'wx'});
     assert.equal(digest(fs.readFileSync(checked(saved))), digest(picture));
+    result.step = 'reopen the alarm before its pending receipt completes';
+    await tap('app-message ion-button.header-back');
+    await tap('.message-item.is-unread .message-open');
+    await displayed('正在同步已读状态…');
+    assert.equal(result.detailReads, 2);
+    assert.equal(result.receipts, 1);
     confirmAlarm();
     await displayed('已读');
     result.step = 'return to filtered inbox';
     await tap('app-message ion-button.header-back');
     await waitVisible('.message-item:not(.is-unread) .message-open');
     assert.equal(result.receipts, 1);
-    result.alarm = 'filtered-visible-before-receipt-marked-once';
+    result.alarm = 'reopened-before-receipt-marked-once';
   }
   if (testSharing) {
     result.step = 'receive from home';
@@ -584,6 +639,7 @@ try {
     result.step = 'member details on narrow screens';
     await tap(row);
     await waitVisible('device-share .member-copy');
+    assert.equal(await page.$('device-share .invitation-entry'), null);
     assert.equal(await page.$eval('device-share #sharing-members-title', el => el.innerText.trim()), '1 位成员');
     assert.equal(await page.$eval('device-share .member-row', el => {
       const [icon, copy, edit, remove] = Array.from(el.children, child => child.getBoundingClientRect());

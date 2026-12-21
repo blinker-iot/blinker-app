@@ -2,6 +2,7 @@ import { getServiceRegion, setServiceRegion } from '../../configs/service-region
 import type { LegacyImportRecord, LegacySource } from '../model/legacy-import.model';
 import type { DataService } from './data.service';
 import { LegacyDeviceThemeService } from './legacy-device-theme.service';
+import { originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, storeOriginalDraft } from '../../device/imported-layout/original-draft';
 
 describe('LegacyDeviceThemeService', () => {
   const source: LegacySource = { sourceCollection: 'devices', sourceId: 'a'.repeat(24) };
@@ -19,6 +20,33 @@ describe('LegacyDeviceThemeService', () => {
     vi.stubGlobal('localStorage', storage);
   });
   afterEach(() => vi.unstubAllGlobals());
+
+  it('only recognizes an already saved, nonempty canvas for the current owner, source and linked device', () => {
+    const id = 'device_11111111-1111-4111-8111-111111111111';
+    const record = { ...source, logicalDeviceId: id, snapshot: { displayName: 'Lamp', layout: { format: 'none' } } };
+    const cached = { ...record, previewOnly: true as const, snapshot: { ...record.snapshot, disabled: true } };
+    const base = originalDraftKey(record, data.auth)!;
+    const linked = originalLinkedBlankDraftKey(base, id);
+    const pending = originalPendingDraftKey(base);
+    const doc = { dashboard: [], config: {} };
+    const item = { index: -1, widget: { type: 'tex', key: 'temp', x: 0, y: 0, cols: 4, rows: 2, lstyle: 0, t0: '室温' } };
+    storeOriginalDraft(pending, doc, [item]);
+    expect(service().hasLinkedCanvas(cached)).toBe(false);
+    expect(values.has(linked)).toBe(false);
+    storeOriginalDraft(linked, doc, [item]);
+    expect(service().hasLinkedCanvas(record)).toBe(true);
+    expect(service().hasLinkedCanvas(cached)).toBe(true);
+    expect(service().hasLinkedCanvas({ ...record, snapshot: cached.snapshot })).toBe(false);
+    expect(service().hasLinkedCanvas({ ...record, snapshot: { ...record.snapshot, issues: [{ code: 'damaged' }] } })).toBe(false);
+    expect(service().hasLinkedCanvas({ ...cached, sourceId: 'b'.repeat(24) })).toBe(false);
+    expect(service().hasLinkedCanvas({ ...cached, logicalDeviceId: 'another' })).toBe(false);
+    data.auth!.uuid = 'account-b';
+    expect(service().hasLinkedCanvas(cached)).toBe(false);
+    data.auth!.uuid = 'account-a';
+    values.set(linked, '{');
+    expect(service().hasLinkedCanvas(cached)).toBe(false);
+    expect(values.has(pending)).toBe(true);
+  });
 
   it('defaults to 2.0 and reads the saved selection after registration, re-import and service recreation', () => {
     const record: LegacyImportRecord = { ...source, snapshot: { displayName: 'Private label' } };

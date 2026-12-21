@@ -99,7 +99,7 @@
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
         [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
-        [controlEnabled]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
+        [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
         [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
         <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
@@ -108,6 +108,8 @@
             <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
               {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
             </button>
+          } @else if (savedCanvasReadOnly) {
+            本机预览 · 仅查看
           } @else if (showOriginalReconnect) {
             <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
           } @else { ({{ stateLabel }}) }
