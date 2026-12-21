@@ -16,14 +16,14 @@ import {
   IonToolbar,
   NavController,
 } from '@ionic/angular/standalone';
-import { TranslatePipe } from '@ngx-translate/core';
+import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { skip, Subscription } from 'rxjs';
 import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-device-img.component';
 import { ShareDate } from 'src/app/core/model/data.model';
 import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/model/response.model';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailure, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -120,6 +120,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     private readonly nav: NavController,
     readonly bookmarks: PublicConsoleBookmarksService,
     private readonly cd: ChangeDetectorRef,
+    private readonly translate: TranslateService,
     private readonly router?: Router,
   ) {
     this.readEntry();
@@ -271,8 +272,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.dataService.share = { ...this.shareData, byDevice: { ...this.shareData.byDevice, [id]: access } };
     this.cd.markForCheck();
     if (hasNewShareMember(before, access)) {
-      const name = this.deviceDataDict[id]?.config?.customName || '设备';
-      void this.notices.showToast('有人已接受“' + name + '”的分享邀请');
+      const name = this.deviceDataDict[id]?.config?.customName || this.text('DEVICE');
+      void this.notices.showToast(this.text('ACCEPTED', { name }));
     }
   }
 
@@ -307,7 +308,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const valid = () => this.receivedRead === request && ready();
     const before = this.receivedDevices;
     const invitations = this.loadPendingInvitations(false, valid);
-    const error = '收到的分享暂未刷新，请重试';
+    const error = this.text('RECEIVED_FAILED');
     try {
       const rows = await this.sharing.listReceived();
       if (!valid() || this.receivedDevices !== before) return;
@@ -368,7 +369,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     try {
       await this.bookmarks.remove(deviceId, region);
     } catch {
-      await this.notices.showToast('未能移除本机设备，请重试');
+      await this.notices.showToast(this.text('REMOVE_FAILED'));
     }
   }
 
@@ -409,7 +410,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       this.invitationCursor = page.nextCursor;
     } catch {
       if (current() && epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
-        this.invitationError = '待处理邀请暂未刷新，请重试';
+        this.invitationError = this.text('INVITES_FAILED');
       }
     } finally {
       if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
@@ -432,8 +433,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     ).length ?? 0;
   }
 
+  private text(key: string, params?: Record<string, string>): string {
+    return this.translate.instant('SHARE_OVERVIEW.' + key, params);
+  }
+
   roleLabel(role: 'viewer' | 'operator'): string {
-    return role === 'operator' ? '可控制' : '仅查看';
+    return role === 'operator' ? this.text('CONTROL') : this.text('READ_ONLY');
   }
 
   async showAcceptInvitation(): Promise<void> {
@@ -449,13 +454,13 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private async presentInvitationDialog(): Promise<void> {
     const current = this.scope();
     const alert = await this.alerts.create({
-      header: '粘贴分享链接',
-      message: '控制台链接可直接查看；成员邀请需核对权限后接受。',
-      inputs: [{ name: 'code', type: 'text', placeholder: '分享链接或邀请码' }],
+      header: this.text('PASTE'),
+      message: this.text('PERMISSIONS'),
+      inputs: [{ name: 'code', type: 'text', placeholder: this.text('PLACEHOLDER') }],
       buttons: [
-        { text: '取消', role: 'cancel' },
+        { text: this.text('CANCEL'), role: 'cancel' },
         {
-          text: '打开',
+          text: this.text('OPEN'),
           handler: (data: { code?: string }) => {
             if (!current()) return;
             const consoleToken = parseConsoleLink(data.code);
@@ -463,7 +468,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
             if (consoleToken) { void this.nav.navigateForward('/s/' + consoleToken); return true; }
 
             if (!this.invitation.stage(data.code ?? '')) {
-              void this.notices.showToast('分享链接或邀请码格式无效');
+              void this.notices.showToast(this.text('INVALID'));
 
               return false;
             }
@@ -492,7 +497,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       && item.share?.shareId === shareId && item.share.state === 'active');
     const item = matching();
     if (!shareId || !item) {
-      await this.notices.showToast('设备共享已变更，请刷新列表后重新确认');
+      await this.notices.showToast(this.text('CHANGED'));
       return;
     }
     const operation = { deviceId: logicalDeviceId, epoch, awaitingReceipt: false };
@@ -500,10 +505,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
     try {
       const dialog = await this.alerts.create({
-        header: '确认退出分享',
+        header: this.text('LEAVE_TITLE'),
         subHeader: item.name,
-        message: '退出后，你将失去该设备的分享权限',
-        buttons: [{ text: '取消', role: 'cancel' }, { text: '退出分享', role: 'confirm' }],
+        message: this.text('LEAVE_MESSAGE'),
+        buttons: [{ text: this.text('CANCEL'), role: 'cancel' }, { text: this.text('LEAVE_CONFIRM'), role: 'confirm' }],
       });
       if (!current()) { dialog.remove(); return; }
       this.leaveAlert = dialog;
@@ -513,7 +518,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (this.leaveAlert !== dialog || !current() || !this.authenticated || role !== 'confirm') return;
       this.leaveAlert = undefined;
       if (!matching()) {
-        await this.notices.showToast('设备共享已变更，请刷新列表后重新确认');
+        await this.notices.showToast(this.text('CHANGED'));
         return;
       }
 
@@ -522,7 +527,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       operation.awaitingReceipt = false;
       if (epoch !== this.dataService.sessionEpoch || !this.authenticated
         || account !== this.dataService.auth.uuid || authority !== API.BASE_URL) return;
-      if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('退出共享未确认');
+      if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('share-leave-unconfirmed');
 
       // The server has already removed this grant. An earlier list must
       // not restore it, and a failed refresh must not prompt another DELETE.
@@ -537,11 +542,13 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       const refreshed = await this.userService.getAllInfo().catch(() => false);
       if (!current()) return;
 
-      const message = result.realtimeRefreshPending ? '已退出分享，通信权限同步中' : '已退出分享';
-      await this.notices.showToast(refreshed && !this.dataService.deviceLoadError?.value
-        ? message : message + '，设备列表暂未刷新');
+      const stale = !refreshed || !!this.dataService.deviceLoadError?.value;
+      const key = result.realtimeRefreshPending
+        ? (stale ? 'LEFT_PENDING_STALE' : 'LEFT_PENDING')
+        : (stale ? 'LEFT_STALE' : 'LEFT');
+      await this.notices.showToast(this.text(key));
     } catch (error) {
-      if (current()) await this.notices.showToast(leaveShareFailure(error));
+      if (current()) await this.notices.showToast(this.text(leaveShareFailureReason(error)));
     } finally {
       if (this.leaveOperation === operation) {
         this.leaveAlert = undefined;
@@ -604,7 +611,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
           ? this.currentReceived(received.value) : this.receivedDevices };
 
       if ([received, ...ownerShares].some(result => result.status === 'rejected')) {
-        this.loadError = '部分分享信息暂未刷新，请重试';
+        this.loadError = this.text('PARTIAL');
       }
     } finally {
       if (generation === this.loadGeneration && epoch === this.dataService.sessionEpoch) {

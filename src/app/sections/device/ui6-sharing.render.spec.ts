@@ -37,7 +37,8 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
     hasLeftShare: () => false,
     authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
     device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
-  const sharing = { listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
+  const sharing = { watchOwnerChanges: vi.fn(() => ({ unsubscribe: vi.fn() })),
+    listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
     listDevice: vi.fn(async () => ({ logicalDeviceId: ID, shares: [], invitations: [] })), createInvitation: vi.fn(),
     revokeShare: vi.fn(), leaveShare: vi.fn(), updateShare: vi.fn(), revokeInvitation: vi.fn(), getInvitation: vi.fn() };
   const invitation = { state: signal<any>({ phase: 'empty' }), refresh: vi.fn(), accept: vi.fn(), decline: vi.fn(),
@@ -96,6 +97,48 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   afterAll(() => vi.unstubAllGlobals());
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
+
+  it('uses the active language for both sharing tabs, the link dialog and the received list', async () => {
+    const f = await render('manager');
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', JSON.parse(readFileSync(resolve('public/i18n/en/en.json'), 'utf8')));
+    translate.use('en');
+    await update(f);
+    const tabs = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.share-categories button'));
+    expect(tabs.map(tab => tab.textContent?.trim())).toEqual(['My devices', 'Shared with me']);
+    expect(f.element.querySelector('ion-button[aria-label="Open sharing link"]')).not.toBeNull();
+    f.page.ionViewWillEnter();
+    await update(f);
+    const create = vi.mocked(TestBed.inject(AlertController).create);
+    create.mockResolvedValueOnce({ present: vi.fn(), onDidDismiss: async () => ({ role: 'cancel' }) } as any);
+    await f.page.showAcceptInvitation();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      header: 'Paste a sharing link',
+      inputs: [expect.objectContaining({ placeholder: 'Sharing link or invitation code' })],
+    }));
+    tabs[1].click();
+    await update(f);
+    expect(f.element.querySelector('.received-devices')?.textContent).toContain('No shared devices yet');
+    expect(f.element.querySelector('.local-bookmarks')?.textContent).toContain('Bookmarks');
+    expect(f.element.textContent).not.toMatch(/SHARE_OVERVIEW\.|分享给我|本机收藏|待处理邀请/);
+    translate.use('zh_cn');
+    await update(f);
+    expect(tabs[1].textContent?.trim()).toBe('分享给我');
+    expect(f.element.querySelector('.received-devices')?.textContent).toContain('暂无接收的设备');
+  });
+
+  it('provides matching labels and interpolation variables for every supported language', () => {
+    const languages = JSON.parse(readFileSync(resolve('public/i18n/i18n.json'), 'utf8')) as { code: string }[];
+    const variables = (label: string) => (label.match(/{{\s*\w+\s*}}/g) ?? []).sort();
+    for (const { code } of languages) {
+      const labels = JSON.parse(readFileSync(resolve('public/i18n', code, code + '.json'), 'utf8')).SHARE_OVERVIEW;
+      expect(Object.keys(labels).sort(), code).toEqual(Object.keys(dictionary.SHARE_OVERVIEW).sort());
+      for (const key of Object.keys(labels)) {
+        expect(labels[key].trim(), code + '.' + key).toBeTruthy();
+        expect(variables(labels[key]), code + '.' + key).toEqual(variables(dictionary.SHARE_OVERVIEW[key]));
+      }
+    }
+  });
 
   it('replaces a pending invitation with a member when the link is accepted on the open list', async () => {
     const f = await render('manager');

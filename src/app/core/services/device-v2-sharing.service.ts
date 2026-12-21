@@ -38,14 +38,20 @@ interface ShareMutationResponse {
 
 export type ShareInvitationReference = string | { invitationId: string };
 
-export function leaveShareFailure(error: unknown): string {
+export function leaveShareFailureReason(error: unknown): 'CHANGED' | 'LEAVE_UNAVAILABLE' | 'LEAVE_UNCONFIRMED' {
   if (error instanceof GatewayHttpError) {
-    if (error.code === 'DEVICE_V2_SHARE_REPLACED') return '设备共享已变更，请刷新列表后重新确认';
-    if (error.httpStatus === 404 || error.httpStatus === 405) {
-      return '未找到这份共享或服务暂不支持退出，请刷新列表后核对';
-    }
+    if (error.code === 'DEVICE_V2_SHARE_REPLACED') return 'CHANGED';
+    if (error.httpStatus === 404 || error.httpStatus === 405) return 'LEAVE_UNAVAILABLE';
   }
-  return '尚未确认退出结果，请刷新设备列表后核对';
+  return 'LEAVE_UNCONFIRMED';
+}
+
+export function leaveShareFailure(error: unknown): string {
+  switch (leaveShareFailureReason(error)) {
+    case 'CHANGED': return '设备共享已变更，请刷新列表后重新确认';
+    case 'LEAVE_UNAVAILABLE': return '未找到这份共享或服务暂不支持退出，请刷新列表后核对';
+    case 'LEAVE_UNCONFIRMED': return '尚未确认退出结果，请刷新设备列表后核对';
+  }
 }
 
 // Never infer acceptance from the disappearance of an invitation. It may

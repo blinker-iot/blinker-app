@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
@@ -12,6 +14,11 @@ describe('ShareManagerPage input and inventory', () => {
   const originalDeployment = environment.deployment;
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { environment.deployment = originalDeployment; });
+  const overview = JSON.parse(readFileSync(resolve('public/i18n/zh_cn/zh_cn.json'), 'utf8')).SHARE_OVERVIEW;
+  const language = {
+    instant: (key: string, args?: { name: string }) => overview[key.split('.')[1]].replace('{{name}}', args?.name ?? ''),
+  };
+
   function fixture(inventory?: DataService, router?: any) {
     const sharing = { watchOwnerChanges: vi.fn(), acceptInvitation: vi.fn(), leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]), listDevice: vi.fn(),
       listPendingInvitations: vi.fn().mockResolvedValue({ items: [], nextCursor: null }) };
@@ -27,7 +34,7 @@ describe('ShareManagerPage input and inventory', () => {
     const nav = { navigateForward: vi.fn() };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
-      invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any, router);
+      invitation as any, nav as any, bookmarks as any, { markForCheck: vi.fn() } as any, language as any, router);
     return { page, sharing, data, alerts, invitation, nav, notices, users };
   }
   function deferred<T>() {
