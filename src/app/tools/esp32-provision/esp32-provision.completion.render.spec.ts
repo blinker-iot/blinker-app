@@ -209,6 +209,38 @@ describe('onboarding completion real production template', () => {
     expect(f.card.textContent).not.toContain('重新开始'); expect(f.send).not.toHaveBeenCalled();
   });
 
+  it('explains the manual handoff and the network wait before Wi-Fi dispatch', async () => {
+    const f = await render('confirmed', 'checking');
+    f.page.completion = undefined;
+    f.page.transport = 'softap'; f.page.phase = 'provisioning'; f.page.handoffWaiting = 'cloud';
+    vi.spyOn(f.page, 'manualWritableSoftAp', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.element.textContent).toContain('本次 Wi-Fi 配置尚未发给设备');
+    f.page.handoffWaiting = undefined;
+    vi.spyOn(f.page, 'waitingForPhoneNetwork', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.element.textContent).toContain('下一次云端请求尚未发出');
+    expect(f.element.textContent).toContain('保持点灯在前台');
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'unknown'] as const)('keeps a %s Wi-Fi receipt distinct from the phone network wait', async receipt => {
+    const f = await render(receipt, 'checking');
+    const waiting = vi.spyOn(f.page, 'waitingForPhoneNetwork', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('等待手机恢复上网');
+    expect(f.card.textContent).toContain('下一次云端查询尚未发出');
+    expect(f.card.querySelector('.completion-message')?.textContent).toContain(
+      receipt === 'confirmed' ? '设备已确认连接 Wi-Fi' : '设备是否连上 Wi-Fi 仍待确认');
+    expect(f.card.textContent).not.toContain('Wi-Fi 配置尚未发给设备');
+    expect(f.card.textContent).toContain('再次检查状态');
+    waiting.mockReturnValue(false);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.card.textContent).not.toContain('等待手机恢复上网');
+    expect(f.card.textContent).toContain('正在只读检查设备状态');
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
   it('shows a bounded busy stage and disables repeated manual checks', async () => {
     const f = await render('confirmed', 'checking');
     expect(f.card.getAttribute('aria-busy')).toBe('true');

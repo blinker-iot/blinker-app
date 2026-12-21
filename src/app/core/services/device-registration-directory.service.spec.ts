@@ -328,6 +328,82 @@ describe('foreground Android lab registration directory', () => {
     } finally { h.directory.ngOnDestroy(); }
   });
 
+  it('finishes both pairs on first sync when one slow peer overlaps another independent pair', async () => {
+    vi.useFakeTimers();
+    const h = fixture();
+    const secondCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const secondBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    h.data.device.list.push(secondBle, secondCloud);
+    h.data.device.dict[secondBle] = card(secondBle);
+    h.data.device.dict[secondCloud] = { ...card(secondCloud), cloudEnabled: true };
+    const latency: Record<string, number> = { [ble]: 1200, [cloud]: 3800, [secondBle]: 200, [secondCloud]: 3350 };
+    const reads: string[] = [];
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      reads.push(id);
+      const second = id === secondBle || id === secondCloud;
+      const result = response(id, second ? {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: secondCloud,
+        sourceLogicalDeviceId: secondCloud, targetLogicalDeviceId: secondBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct', cloudCredentialVersion: 2,
+      } : {});
+      return of(result).pipe(delay(latency[id]));
+    });
+    try {
+      const pending = h.refresh();
+      expect(reads).toEqual([ble]); // Probe once before scheduling additional cards.
+      await vi.advanceTimersByTimeAsync(4800);
+      expect(h.directory.project(h.data.device.list)).toEqual(h.data.device.list);
+      await vi.advanceTimersByTimeAsync(3300);
+      await pending;
+      expect(reads.sort()).toEqual([...h.data.device.list].sort());
+      expect(h.directory.project(h.data.device.list)).toEqual([cloud, secondCloud]);
+      expect(h.directory.alternate(cloud)?.ble).toBe(ble);
+      expect(h.directory.alternate(secondCloud)?.ble).toBe(secondBle);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
+  it('stops the queue on a network failure and ignores late peers after the next inventory arrives', async () => {
+    const h = fixture();
+    const waiting = new Subject<ReturnType<typeof response>>();
+    const failure = new Subject<ReturnType<typeof response>>();
+    const extraBle: string[] = [];
+    for (let n = 3; n <= 6; n++) {
+      const extra = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(n));
+      const owner = 'device_' + base64UrlEncode(new Uint8Array(16).fill(n));
+      extraBle.push(extra);
+      h.data.device.list.push(extra, owner);
+      h.data.device.dict[extra] = card(extra);
+      h.data.device.dict[owner] = { ...card(owner), cloudEnabled: true };
+    }
+    const reads: string[] = [];
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      reads.push(id);
+      if (id === ble || id === cloud) return of(response(id));
+      return id === extraBle[0] ? failure : waiting;
+    });
+    try {
+      const pending = h.refresh();
+      await vi.waitFor(() => expect(reads).toEqual([ble, ...extraBle]));
+      // The first WiFi peer is already queued but all four slots are occupied.
+      failure.error({ httpStatus: 0 });
+      await pending;
+      expect(reads).toEqual([ble, ...extraBle]);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      h.data.device = { dict: { [cloud]: card(cloud), [ble]: card(ble) }, list: ids.slice() };
+      h.data.deviceDataLoader.next(true);
+      await h.refresh();
+      const current = h.directory.alternate(cloud);
+      expect(current?.ble).toBe(ble);
+      waiting.next(response(extraBle[1], { materialOwnerLogicalDeviceId: extraBle[1],
+        sourceLogicalDeviceId: extraBle[1], bindingRevision: 2 }));
+      await Promise.resolve();
+      expect(h.directory.alternate(cloud)).toBe(current);
+      expect(reads).toEqual([ble, ...extraBle, ...ids]);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+
   it.each([true, false])('does not pick a winner when two cards claim the same binding and peer (Cloud first=%s)',
     async fromCloud => {
       const h = fixture();

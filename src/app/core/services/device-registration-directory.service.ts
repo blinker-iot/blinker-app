@@ -194,20 +194,21 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     const timeout = setTimeout(cancel, 8000);
     const current = () => !controller.signal.aborted && this.pending === controller && this.sameView(request);
     try {
-      for (let offset = 0; offset < queue.length && current();) {
-        // Probe once before fanning out on older gateways without this route.
-        const batch = queue.slice(offset, offset + (offset === 0 && candidates.length > 2 ? 1 : 4));
-        offset += batch.length;
-        await Promise.all(batch.map(async ({ id, tenantId, cloudEnabled }) => {
+      let next = 0;
+      // A discovery adds its peer before taking another card. An idle slot
+      // can start that peer without waiting for unrelated slow responses.
+      const drain = async (limit = Infinity) => {
+        for (let n = 0; n < limit && next < queue.length && current(); n++) {
+          const { id, tenantId, cloudEnabled } = queue[next++];
           const ticket = this.groups.beginRead(id, expected);
           try {
             const read = await this.api.read(id, controller.signal);
             if (!current()) return;
             this.groups.accept(read, ticket, expected);
             const binding = read.binding;
-            if (!binding) return;
+            if (!binding) continue;
             const peer = id === binding.sourceLogicalDeviceId ? binding.targetLogicalDeviceId : binding.sourceLogicalDeviceId;
-            if (scheduled.has(peer)) return;
+            if (scheduled.has(peer)) continue;
             const card = candidates.find(c => c.id === peer && c.tenantId === tenantId && c.cloudEnabled !== cloudEnabled);
             if (card) {
               scheduled.add(peer);
@@ -220,8 +221,11 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
             const status = failure?.httpStatus ?? failure?.status;
             if (status !== 409) controller.abort();
           }
-        }));
-      }
+        }
+      };
+      // Probe once before fanning out on older gateways without this route.
+      if (candidates.length > 2) await drain(1);
+      await Promise.all(Array.from({ length: 4 }, () => drain()));
       if (current()) {
         const routes = new Map<string, RegistrationAlternate>();
         for (const card of candidates) {

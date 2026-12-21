@@ -403,6 +403,19 @@ describe('explicit same-root system-connected WiFi-only Page', () => {
     expect(f.page.provisioningPoP).toBe(''); noIdentityWrites(f);
   });
 
+  it('guides the user back to the original AP after Cloud checks if WLAN cannot be verified on re-entry', async () => {
+    const f = await setup(); await f.connect(); const local = await f.toLocal();
+    expect(f.page.statusMessage).toContain('保持连接');
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SYSTEM_WIFI_UNVERIFIED', message: 'private-ssid' });
+    await local.resume(); await local.work;
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('系统 WLAN');
+    expect(f.page.statusMessage).not.toContain('private-ssid');
+    expect(f.management.resolveDeviceInstanceV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.provisionBlinkerWifiOnly).not.toHaveBeenCalled();
+    noIdentityWrites(f);
+  });
+
   it('does no Cloud lookup before the old owner actually dies, even with a ready snapshot', async () => {
     const f = await setup(); await f.connect(); const death = deferred<void>();
     vi.mocked(WiFiProv.clearState).mockReturnValueOnce(death.promise);

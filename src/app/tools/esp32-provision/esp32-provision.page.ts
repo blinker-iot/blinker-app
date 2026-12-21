@@ -5,6 +5,7 @@ import {
   NgZone,
   OnDestroy,
   OnInit,
+  signal,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { Capacitor, type Plugin, PluginListenerHandle } from '@capacitor/core';
@@ -371,6 +372,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   // clearState is not proof that SDK callbacks can no longer rebind the process.
   // Keep the legacy main-process fence; isolated worker sessions never clear it.
   private softApNetworkUnconfirmed = false;
+  private readonly phoneNetworkWait = signal<AbortSignal | undefined>(undefined);
+  get waitingForPhoneNetwork(): boolean { return this.phoneNetworkWait()?.aborted === false; }
   private cloudNetworkAbort = new AbortController();
   private provisionTransport?: WiFiProvTransport;
   private provisioningGeneration?: number;
@@ -1932,8 +1935,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
           const previous = this.handoffWaiting;
           this.handoffWaiting = stage;
           if (stage) this.statusMessage = stage === 'cloud'
-            ? '热点会话已关闭，请确认手机可访问互联网后继续。'
-            : '下一步需重连原设备热点，核对设备后继续下发。';
+            ? '热点会话已关闭。请确认手机可上网后再继续。若仍连着设备热点，可尝试使用移动数据。'
+            : this.manualWritableSoftAp
+              ? '请确认手机连着原设备热点。如果提示无互联网，选择保持连接，再继续。'
+              : '下一步需重连原设备热点，核对设备后继续下发。';
           else if (previous) this.statusMessage = previous === 'cloud' ? '正在核对云端步骤…' : '正在重连并核对原设备…';
           this.cdr.detectChanges();
         },
@@ -2299,7 +2304,11 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     await this.assertProvisioningCloudNetwork(signal);
     check();
     if (Capacitor.getPlatform() === 'android' && transport === 'softap') {
-      await waitForWiFiProvWebNetwork(signal, check);
+      // Display only. The existing WebView wait, owner checks and deadline
+      // still govern this operation. An older wait cannot clear a newer hint.
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) this.phoneNetworkWait.set(signal);
+      try { await waitForWiFiProvWebNetwork(signal, check); }
+      finally { if (this.phoneNetworkWait() === signal) this.phoneNetworkWait.set(undefined); }
       check();
       await this.assertProvisioningCloudNetwork(signal);
     }
@@ -3574,6 +3583,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         return '原设备、云端凭据或已有授权不一致。请返回原设备设置核对，不要重置设备。';
     }
     if (code === 'PROVISIONING_RESULT_UNKNOWN') return '配网回执未知，请核对原设备，不会自动重发配置。';
+    if (this.manualWritableSoftAp && code === 'WIFIPROV_SYSTEM_WIFI_UNVERIFIED') {
+      return '无法核对当前热点。请在系统 WLAN 连接原设备热点，提示无互联网时选择保持连接。返回后请按页面提示重新核对设备。';
+    }
     const systemMessage = this.readOnlySoftAp ? systemConnectedErrorMessage(error) : undefined;
     if (systemMessage) return systemMessage;
     switch (code) {

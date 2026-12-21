@@ -426,7 +426,7 @@
           <div>
             <strong id="completion-title">
               @switch (completed.outcome) {
-                @case ('checking') { 正在确认设备是否上线 }
+                @case ('checking') { {{ waitingForPhoneNetwork ? '正在等待手机恢复上网' : '正在确认设备是否上线' }} }
                 @case ('ready') { 设备已上线 }
                 @case ('wifi-connected') { 已连接 Wi-Fi，云端尚未就绪 }
                 @case ('failed') { 设备未能连接 Wi-Fi }
@@ -445,6 +445,9 @@
                 核对条件已变化或连接退出尚未确认，请检查账号与网络后重新进入；不会重发配置。
               } @else if (completed.outcome === 'failed') {
                 {{ completionFailureMessage || '请检查目标网络和密码。' }}本次不会自动重发配置。
+              } @else if (completed.outcome === 'checking' && waitingForPhoneNetwork) {
+                {{ completed.officialReceipt === 'confirmed' ? '设备已确认连接 Wi-Fi。' : '设备是否连上 Wi-Fi 仍待确认。' }}
+                下一次云端查询尚未发出。请让手机改用可上网的 Wi-Fi 或移动数据。检查停止后可点“再次检查状态”，不会重发配置。
               } @else if (completed.outcome === 'checking') {
                 正在只读检查设备状态，完成后会显示结果。
               } @else if (usesRekeyPilot) {
@@ -509,7 +512,12 @@
             }
           </span>
           <div>
-            <strong>{{ statusMessage }}</strong>
+            <strong>{{ waitingForPhoneNetwork ? '正在等待手机恢复上网' : statusMessage }}</strong>
+            @if (waitingForPhoneNetwork) {
+              <span>下一次云端请求尚未发出。请让手机使用移动数据或可上网的 Wi-Fi，保持点灯在前台。超时或暂停后请重新核对原设备。</span>
+            } @else if (handoffWaiting && manualWritableSoftAp) {
+              <span>本次 Wi-Fi 配置尚未发给设备。请保持点灯在前台，离开后需重新核对原设备。</span>
+            }
             @if (originalAdminRestart && !nativeRestartRequired) {
               <span>“重新开始”会重新核对原设备，不会自动开通或发送 Wi-Fi 配置。确认可以继续后，请重新输入配网码并连接。</span>
             }

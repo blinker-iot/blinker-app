@@ -651,6 +651,20 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith({ ssid, password });
   });
 
+  it('explains a lost system hotspot before first install without treating it as a Cloud failure', async () => {
+    const f = await setup();
+    vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SYSTEM_WIFI_UNVERIFIED', message: 'private-ssid' });
+    await f.connect(); await turn();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.statusMessage).toContain('系统 WLAN');
+    expect(f.page.statusMessage).toContain('保持连接');
+    expect(f.page.statusMessage).not.toContain('private-ssid');
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it('waits for confirmed SoftAP close and WebView return before the first Cloud request', async () => {
     const online = vi.spyOn(window.navigator, 'onLine', 'get').mockReturnValue(false);
     const f = await setup(); await f.connect();
@@ -664,13 +678,17 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
 
     death.resolve(); await turn();
     expect(f.state()).toBe('await-cloud');
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
     f.page.continueHandoff(); await turn();
     window.dispatchEvent(new Event('online')); await turn();
+    expect(f.page.waitingForPhoneNetwork).toBe(true);
     expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
     expect(f.store.prepareNew).not.toHaveBeenCalled();
 
     online.mockReturnValue(true); window.dispatchEvent(new Event('online'));
     await vi.waitFor(() => expect(f.state()).toBe('await-local'));
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
+    expect(f.page.statusMessage).toContain('保持连接');
     expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
     expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
     f.page.cancelHandoff(); await work;
@@ -716,6 +734,7 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
 
       expect(f.page.phase).toBe('error');
       if (outcome === 'deadline') expect(f.page.statusMessage).toContain('手机网络');
+      expect(f.page.waitingForPhoneNetwork).toBe(false);
       expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
       expect(f.store.prepareNew).not.toHaveBeenCalled();
       expect(f.management.createDeviceKeyV2).not.toHaveBeenCalled();

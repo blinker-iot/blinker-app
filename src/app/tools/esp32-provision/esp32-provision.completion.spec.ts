@@ -111,8 +111,10 @@ describe('SoftAP WebView network return', () => {
     if (environment.production) expectNoCompletionTimings(f.page);
     else expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'assertCloud', outcome: 'enter' });
     window.dispatchEvent(new Event('online')); await turn();
+    expect(f.page.waitingForPhoneNetwork).toBe(true);
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
     f.online(); await work;
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
     expect(WiFiProv.provision).toHaveBeenCalledOnce(); expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled();
@@ -121,6 +123,7 @@ describe('SoftAP WebView network return', () => {
   it('uses the existing total deadline and preserves the confirmed WiFi receipt if network never returns', async () => {
     const f = softAp(), work = tracked(f.page.provision()); await turn();
     await vi.advanceTimersByTimeAsync(30000); await work;
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', reason: 'timeout', outcome: 'wifi-connected' });
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
     f.online(); await turn(); expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
