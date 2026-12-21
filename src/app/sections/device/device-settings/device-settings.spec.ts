@@ -266,6 +266,18 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
 
+  it('keeps the open alias draft editable when the trimmed device name is unchanged', async () => {
+    const f = harness();
+    await f.page.loadDisplayMetadata();
+    f.page.displayRows[0].displayName = '电源';
+    await f.page.saveName('  Hybrid light  ');
+    expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.page.canSaveDisplay).toBe(true);
+    expect(f.page.displayRows[0].displayName).toBe('电源');
+    f.page.ngOnDestroy();
+  });
+
   it('renames through V2 CAS and preserves existing shared capability aliases', async () => {
     const f = harness();
     const current = { logicalDeviceId, revision: 3, name: 'Hybrid light', capabilities: [
@@ -275,6 +287,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.saveDisplayMetadataV2).toHaveBeenCalledExactlyOnceWith({ ...current, name: '客厅灯' });
     expect(f.data.updateDeviceV2DisplayMetadata).toHaveBeenCalledWith({ ...current, revision: 4, name: '客厅灯' });
     expect(f.device.config.customName).toBe('客厅灯');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
 

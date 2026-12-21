@@ -1249,8 +1249,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.setError('Wi-Fi 扫描状态尚未确认，请手动重新开始；不会继续发送配置。');
         return;
       }
-      this.reportNetworkScan('Wi-Fi 列表读取失败，可重试或手动输入 SSID');
-      await this.showToast(this.errorMessage(error, this.networkScanMessage));
+      this.reportNetworkScan(this.errorMessage(error, 'Wi-Fi 列表读取失败，可重试或手动输入 SSID'));
     } finally {
       if (this.current(generation)) { this.scanningNetworks = false; this.cdr.detectChanges(); }
     }

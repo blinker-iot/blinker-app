@@ -51,6 +51,22 @@ describe('DeviceSharePage sharing contract', () => {
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
 
+  it('closes unchanged member permissions silently but still saves a Console-only change', async () => {
+    const f = fixture();
+    f.page.editPermissions(member);
+    await f.page.savePermissions();
+    expect(f.page.permissionsOpen).toBe(false);
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+
+    f.page.editPermissions(member);
+    f.page.permissionEdit = true;
+    f.sharing.updateShare.mockResolvedValue({ share: { ...member, canEditConsole: true } });
+    await f.page.savePermissions();
+    expect(f.sharing.updateShare).toHaveBeenCalledExactlyOnceWith('device-one', 's', 'operator', undefined, true);
+  });
+
   it.each(['remove', 'downgrade', 'cancel'])('drops a late %s after switching accounts before any follow-up', async action => {
     const f = fixture(); f.page.ngOnInit();
     f.ble.canManagePresenceCredential.mockResolvedValue(true);

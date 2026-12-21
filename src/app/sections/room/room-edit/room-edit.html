@@ -4,7 +4,7 @@
       <ion-button class="text-action" [disabled]="saving" (click)="cancel()">取消</ion-button>
     </ion-buttons>
     <ion-title>区域设置</ion-title>
-    <ion-buttons slot="end">
+    <ion-buttons slot="end" aria-live="polite">
       <ion-button class="text-action" [disabled]="!loaded || saving" (click)="save()">{{ saving ? '保存中…' : '保存' }}</ion-button>
     </ion-buttons>
   </ion-toolbar>
@@ -12,12 +12,6 @@
 
 <ion-content fullscreen="true">
   <main>
-    <p class="hint">修改仅在保存后生效；保存失败会保留当前修改。</p>
-
-    @if (saving) {
-    <p class="save-status" role="status">正在保存区域设置…</p>
-    }
-
     @if (error) {
     <div class="error-message" role="alert">
       <span>{{ error }}</span>

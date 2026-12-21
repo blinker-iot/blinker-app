@@ -22,7 +22,8 @@ const themeCss = sass.compileString('@use "ui-theme" as theme; html { @include t
 }).css;
 for (const name of ['room-manager', 'room-edit']) {
   const template = read(`${base}${name}/${name}.html`);
-  for (const marker of ['control-page-header', 'class="text-action"', 'class="hint"', 'class="save-status" role="status"',
+  const feedback = name === 'room-manager' ? ['class="hint"', 'class="save-status" role="status"'] : ['aria-live="polite"'];
+  for (const marker of ['control-page-header', 'class="text-action"', ...feedback,
     'class="loading-state" role="status"', '[disabled]="saving" (click)="load()"']) {
     assert.ok(template.includes(marker), `Update ${name} fixture: ${marker}`);
   }
@@ -66,14 +67,19 @@ try {
             document.documentElement.style.cssText = `font-size:${16 * scale}px;--ion-safe-area-top:${safeTop}px;--ion-safe-area-bottom:20px;--ion-safe-area-left:0px;--ion-safe-area-right:0px`;
             const shell = document.createElement('room-probe'); document.body.append(shell);
             const manager = name === 'room-manager', busy = state === 'busy';
-            const header = `<ion-header class="control-page-header ${manager ? 'manager-header' : ''}" mode="${mode}"><ion-toolbar mode="${mode}"><ion-buttons slot="start">${manager ? `<ion-back-button mode="${mode}" text="" default-href="/fixture"></ion-back-button>` : `<ion-button class="text-action" mode="${mode}" ${busy ? 'disabled' : ''}>取消</ion-button>`}</ion-buttons><ion-title mode="${mode}">${manager ? '区域管理' : '区域设置'}</ion-title><ion-buttons slot="end"><ion-button class="text-action" mode="${mode}" ${busy || state === 'loading' ? 'disabled' : ''}>${manager ? '完成' : busy ? '保存中…' : '保存'}</ion-button>${manager ? `<ion-button mode="${mode}" aria-label="新建区域" ${busy || state === 'loading' ? 'disabled' : ''}><i aria-hidden="true"></i></ion-button>` : ''}</ion-buttons></ion-toolbar></ion-header>`;
+            const actions = manager
+              ? state === 'empty' || state === 'loading' ? '' : `<ion-button class="text-action" mode="${mode}" ${busy ? 'disabled' : ''}>${state === 'edit' ? '完成' : '编辑'}</ion-button><ion-button mode="${mode}" aria-label="新建区域" ${busy ? 'disabled' : ''}><i aria-hidden="true"></i></ion-button>`
+              : `<ion-button class="text-action" mode="${mode}" ${busy || state === 'loading' ? 'disabled' : ''}>${busy ? '保存中…' : '保存'}</ion-button>`;
+            const header = `<ion-header class="control-page-header ${manager ? 'manager-header' : ''}" mode="${mode}"><ion-toolbar mode="${mode}"><ion-buttons slot="start">${manager ? `<ion-back-button mode="${mode}" text="" default-href="/fixture"></ion-back-button>` : `<ion-button class="text-action" mode="${mode}" ${busy ? 'disabled' : ''}>取消</ion-button>`}</ion-buttons><ion-title mode="${mode}">${manager ? '区域管理' : '区域设置'}</ion-title><ion-buttons slot="end"${manager ? '' : ' aria-live="polite"'}>${actions}</ion-buttons></ion-toolbar></ion-header>`;
             const error = `<div class="error-message" role="alert"><span>读取区域失败，请稍后重试。${longName}</span><button ${busy ? 'disabled' : ''}>重新加载</button></div>`;
             const projected = `<app-menu-list class="manager-list"><div class="item-list-box ${state === 'edit' ? 'edit sort' : ''}"><app-menu-item><div class="item-box">${state === 'edit' ? '<div class="del-btn" style="height:auto"><i></i></div><div class="handle" style="height:auto"><i></i></div>' : ''}<div class="item ${busy ? 'disabled' : ''}" style="height:auto"><div class="content"><span class="entry-copy"><strong>${longName}</strong><small>99 台设备</small></span></div>${state === 'edit' ? '' : '<div class="arrow"><i></i></div>'}</div></div></app-menu-item></div></app-menu-list>`;
             const row = `<button class="device-row" ${busy ? 'disabled' : ''} aria-pressed="true"><b-device-img></b-device-img><span>${longName}</span><i aria-hidden="true"></i></button>`;
             const content = state === 'loading' ? '<p class="loading-state" role="status">正在读取区域…</p>' : manager
               ? state === 'empty' ? '<section class="empty-state"><p>还没有区域</p><button>新建区域</button></section>' : `<section class="manager-card" aria-busy="${busy}">${projected}</section>`
               : `<button class="name-row" ${busy ? 'disabled' : ''}><span>区域名称</span><strong>${longName}</strong><i></i></button><h2>设备 <small>99 台已选择</small></h2><section class="device-list" aria-busy="${busy}">${state === 'empty' ? '<p class="empty-state">暂无可添加的设备</p>' : row + row}</section>`;
-            shell.attachShadow({ mode: 'open' }).innerHTML = `<style>${globalCss}${menuCss}${pageCss[name]}:host{display:block;position:relative;height:100vh}*{box-sizing:border-box}i::before{content:'•'}b-device-img{display:block}</style>${header}<ion-content fullscreen mode="${mode}"><main><p class="hint">按区域整理设备，修改仅在保存后生效。</p>${busy ? '<p class="save-status" role="status">正在保存区域设置…</p>' : ''}${state === 'error' ? error : ''}${content}</main></ion-content>`;
+            const status = state === 'edit' ? '<p class="hint">拖动右侧手柄调整区域顺序。</p>'
+              : manager && busy ? '<p class="save-status" role="status">正在保存区域设置…</p>' : '';
+            shell.attachShadow({ mode: 'open' }).innerHTML = `<style>${globalCss}${menuCss}${pageCss[name]}:host{display:block;position:relative;height:100vh}*{box-sizing:border-box}i::before{content:'•'}b-device-img{display:block}</style>${header}<ion-content fullscreen mode="${mode}"><main>${status}${state === 'error' ? error : ''}${content}</main></ion-content>`;
           }, { mode, theme, scale, safeTop, name, state, pageCss, menuCss, globalCss, longName });
           await page.waitForFunction(() => [...document.querySelector('room-probe').shadowRoot.querySelectorAll('ion-toolbar,ion-title,ion-content,ion-button,ion-back-button')]
             .every(element => element.classList.contains('hydrated')));
@@ -129,7 +135,7 @@ try {
           assert.ok(result.scrollWidth <= result.scrollClient + 1, `${label}: content horizontal overflow`);
           assert.ok(result.bottomPadding >= 51.9, `${label}: bottom safe area`);
           assert.ok(result.title.x >= result.headerTargets[0].right - .5, `${label}: title/start overlap`);
-          assert.ok(result.title.right <= result.headerTargets[1].x + .5, `${label}: title/end overlap`);
+          assert.ok(result.title.right <= (result.headerTargets[1]?.x ?? width) + .5, `${label}: title/end overlap`);
           for (const text of result.headerText) {
             assert.ok(text.scrollWidth <= text.clientWidth + 1 && text.scrollHeight <= text.clientHeight + 1,
               `${label}/${text.text}: header text clipped inside Ionic button ${JSON.stringify(text)}`);

@@ -99,7 +99,7 @@
     </div>
     }
 
-    @if (actionError && !detailItem) {
+    @if (actionError && !detailItem && (messages.length || messageService.errorMessage)) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>{{ actionError }}</span>
@@ -171,7 +171,6 @@
     <div class="message-state" role="status" data-testid="message-empty">
       <i class="fa-light fa-inbox" aria-hidden="true"></i>
       <strong>暂无消息</strong>
-      <span>新消息将显示在这里</span>
     </div>
     } @else if (messages.length > 0) {
       @if (messageService.errorMessage || messageService.unreadUnavailable) {
@@ -182,17 +181,14 @@
       </div>
       }
 
+    @if (!messageService.unreadUnavailable) {
     <div class="message-summary" aria-live="polite">
-      <span>按服务端时间排序</span>
-      @if (!messageService.unreadUnavailable) {
-        <span class="message-summary-counts">
-          @if (sharingUnreadCount > 0) {
-            <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
-          }
-          <strong>{{ unreadTotal }} 条未读</strong>
-        </span>
+      @if (sharingUnreadCount > 0) {
+        <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
       }
+      <strong>{{ unreadTotal }} 条未读</strong>
     </div>
+    }
     <section class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
@@ -245,15 +241,9 @@
       }
 
     </section>
-    <div class="inbox-hint" role="status">
-      @if (messageService.loadingMore) {
-      <ion-spinner name="dots" aria-hidden="true"></ion-spinner>
-      <strong>正在加载更多消息</strong>
-      } @else if (!messageService.hasMore && !messageService.errorMessage) {
-      <strong>以上是全部消息</strong>
-      }
-
-    </div>
+    @if (!messageService.hasMore && !messageService.errorMessage) {
+    <div class="inbox-hint" role="status">以上是全部消息</div>
+    }
     }
 
   </main>
@@ -271,10 +261,12 @@
     [disabled]="!messageService.hasMore || messageService.loading || messages.length === 0"
     (ionInfinite)="loadMoreMessages($event)"
   >
-    <ion-infinite-scroll-content
-      loadingSpinner="bubbles"
-      loadingText="正在加载更多消息"
-    ></ion-infinite-scroll-content>
+    <div class="inbox-hint" role="status">
+      @if (messageService.loadingMore) {
+      <ion-spinner name="dots" aria-hidden="true"></ion-spinner>
+      正在加载更多消息
+      }
+    </div>
   </ion-infinite-scroll>
   }
 

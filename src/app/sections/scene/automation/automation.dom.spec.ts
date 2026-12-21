@@ -468,12 +468,19 @@ describe('automation rendered form management flow (local API/cache/storage doub
     expect(fixture.nativeElement.textContent).toContain('客厅灯 · 电源开关：亮');
   });
   it('DOM name/edit uses fresh CAS, keeps endpoints and explicitly confirms enabled edits', async () => {
-    await click('新建自动化'); await input('ion-input', '名称', '  开灯联动  ');
+    await click('新建自动化'); await input('ion-input', '名称', '  ');
+    expect(fixture.nativeElement.textContent).toContain('请输入 1～80 个字符的名称');
+    await input('ion-input', '名称', '  开灯联动  ');
     await input('ion-select', '源属性', 'source:1'); await input('ion-select', '目标属性', 'target:1');
     await click('保存自动化');
     const created = api.write.mock.calls[0][0];
     expect(created).toMatchObject({ body: { name: '开灯联动', enabled: false } });
     await click('启用'); await click('编辑');
+    await input('ion-input', '名称', ' 开灯联动 ');
+    expect(button('保存修改').disabled).toBe(true);
+    await fixture.componentInstance.save();
+    expect(alerts.create).not.toHaveBeenCalled();
+    expect(api.write).toHaveBeenCalledTimes(2);
     expect(fixture.nativeElement.querySelector('ion-select[label="源属性"]')).toBeNull();
     expect(fixture.nativeElement.querySelector('ion-select[label="目标属性"]')).toBeNull();
     expect(button('刷新').disabled).toBe(true);

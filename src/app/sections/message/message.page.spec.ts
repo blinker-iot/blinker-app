@@ -669,6 +669,11 @@ describe('MessagePage', () => {
     if (empty) service.errorMessage = '网络连接失败';
     else Object.assign(service, { unreadUnavailable: true });
     createFixture();
+    if (!empty) {
+      expect(fixture.nativeElement.querySelector('.message-summary')).toBeNull();
+      expect(fixture.nativeElement.querySelector('main').textContent).not.toContain('正在加载更多消息');
+      expect(fixture.nativeElement.querySelector('ion-infinite-scroll').textContent).toContain('正在加载更多消息');
+    }
     const button: HTMLButtonElement = fixture.nativeElement.querySelector('[role="alert"] button');
     expect(button.disabled).toBe(true);
     button.click();
@@ -720,6 +725,25 @@ describe('MessagePage', () => {
     expect(service.deleteMessage).toHaveBeenCalledOnce();
     expect(page.detailItem).toBeNull();
     expect(page.actionError).toContain('已不可用');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent.match(/该消息已不可用/g)).toHaveLength(1);
+  });
+
+  it('shows a failed list action once with retry, preserving independent notices', async () => {
+    const item = message();
+    service.items = [item];
+    service.errorMessage = '网络连接失败';
+    service.deleteMessage.mockRejectedValue(new Error('network failure'));
+    createFixture();
+    await page.deleteMessage(item);
+    fixture.detectChanges();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.textContent?.match(/网络连接失败/g)).toHaveLength(1);
+    expect(element.querySelector('[role="alert"] button')).not.toBeNull();
+    page.actionError = '该消息已不可用，列表已更新';
+    fixture.detectChanges();
+    expect(element.textContent).toContain(page.actionError);
+    expect(element.textContent).toContain(service.errorMessage);
   });
 
   it('shows a delete failure inside an open detail', async () => {

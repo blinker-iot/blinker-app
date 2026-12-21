@@ -1,5 +1,4 @@
 import { Injectable } from '@angular/core';
-import { arrayRemove } from '../functions/func';
 import { tipOptions } from '../model/tip.model';
 
 @Injectable({
@@ -9,18 +8,13 @@ export class TipService {
 
   list: tipOptions[] = []
 
-  constructor() { }
-
   show(options: tipOptions) {
-    if (typeof options.delay == 'undefined') options['delay'] = 5000;
-    this.list.push(options)
-    setTimeout(() => {
-      arrayRemove(this.list, this.list.indexOf(options))
-    }, options.delay + 1000)
-    
+    if (this.list.some(tip => tip.message === options.message
+      && tip.type === options.type && tip.url === options.url)) return;
+    this.list.push(options);
   }
 
-  hide() {
-
+  hide(tip: tipOptions) {
+    this.list = this.list.filter(item => item !== tip);
   }
 }

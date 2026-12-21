@@ -115,7 +115,7 @@ export class AutomationPage {
     if (!this.editing) return this.canCreate;
     const s = this.automation.state();
     return s.ready && !s.busy && this.editing.retiredAtMs === null && !this.hasPending(this.editing.ruleId)
-      && !!this.validName && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined;
+      && !!this.validName && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined && this.draftChanged;
   }
   hasPending(ruleId: string): boolean { return this.automation.state().pending.some(p => p.ruleId === ruleId); }
   ruleTitle(rule: AutomationRule): string {
@@ -152,7 +152,7 @@ export class AutomationPage {
   get draftChanged(): boolean {
     if (!this.editing) return !!(this.name || this.source || this.target || this.threshold !== null || this.hysteresis !== null || !this.value);
     const original = this.editing.condition === 'rising-boolean' ? { kind: 'boolean-edge', direction: 'rising' } : this.editing.condition;
-    return this.name !== (this.editing.name || '') || this.value !== this.editing.target.value
+    return (this.validName ?? this.name) !== (this.editing.name || '') || (this.targetValue ?? this.value) !== this.editing.target.value
       || JSON.stringify(this.conditionValue) !== JSON.stringify(original);
   }
   startCreate(): void { if (this.canStartCreate) { ++this.generation; this.resetForm(); this.setView('editor'); } }

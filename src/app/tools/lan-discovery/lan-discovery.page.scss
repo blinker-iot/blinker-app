@@ -65,7 +65,6 @@ main.tool-page-shell {
   font-size: .8125rem;
   line-height: 1.5;
   i { flex: 0 0 8px; font-size: 8px; }
-  &.offline { color: var(--blinker-text-secondary); }
 }
 .type-presets {
   display: flex;
@@ -216,4 +215,3 @@ main.tool-page-shell {
   strong { font-size: 1rem; font-weight: 600; line-height: 1.5; }
   p { margin: 0; color: var(--blinker-text-secondary); font-size: .875rem; line-height: 1.6; }
 }
-.empty-radar { display: grid; place-items: center; width: 48px; height: 48px; color: var(--ion-color-primary); font-size: 28px; }

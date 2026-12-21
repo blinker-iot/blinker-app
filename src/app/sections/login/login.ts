@@ -112,7 +112,6 @@ export class LoginPage implements OnDestroy {
   socialMessage = '';
   loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED'
     | 'ACCOUNT.SESSION_SAVE_FAILED' | 'ACCOUNT.SESSION_RESTORE_FAILED' = '';
-  showPoweredBy = true;
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
   PRIVACY_POLICY = CONFIG.PRIVACY_POLICY;
 
@@ -315,14 +314,6 @@ export class LoginPage implements OnDestroy {
     }
     // A deliberate code login supersedes a pending provider preflight.
     await this.submitLogin(this.method);
-  }
-
-  onFocus() {
-    this.showPoweredBy = false;
-  }
-
-  onBlur() {
-    this.showPoweredBy = true;
   }
 
   async openUrl(url, title) {

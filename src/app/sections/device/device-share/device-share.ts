@@ -286,6 +286,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const member = this.permissionMember;
 
     if (member) {
+      if (this.permissionRole === member.role && this.permissionEdit === (member.canEditConsole === true)) {
+        this.permissionsOpen = false;
+        return;
+      }
       await this.run(member.shareId, async current => {
         const result = await this.sharing.updateShare(this.id, member.shareId, this.permissionRole,
           this.permissionRole === 'operator' ? member.commandEndpointKeys ?? undefined : undefined, this.permissionEdit);

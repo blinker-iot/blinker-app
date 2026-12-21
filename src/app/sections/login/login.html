@@ -84,8 +84,6 @@
           [attr.aria-label]="'ACCOUNT.PHONENUM' | translate"
           [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.PHONENUM' | translate}}"
-          (focus)="onFocus()"
-          (blur)="onBlur()"
         />
         } @else {
         <div class="item-img">
@@ -100,8 +98,6 @@
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
           [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.EMAIL' | translate}}"
-          (focus)="onFocus()"
-          (blur)="onBlur()"
         />
         }
       </div>
@@ -119,8 +115,6 @@
           [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.VERIFY_CODE' | translate}}"
           maxlength="6"
-          (focus)="onFocus()"
-          (blur)="onBlur()"
         />
         <button
           type="button"

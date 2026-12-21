@@ -140,6 +140,9 @@ describe('UI36 feedback production template preserves local draft and submission
     }
     expect(f.element.querySelectorAll('.type-option[aria-checked="true"]')).toHaveLength(1);
     expect(f.element.querySelector('.type-option[aria-checked="true"]')?.textContent).toContain('功能建议');
+    expect(f.element.querySelector('.feedback-tips')?.textContent).toContain('请勿填写密码');
+    expect(f.element.querySelector('.feedback-tips')?.textContent).not.toContain('固件版本');
+    expect(f.element.querySelector('.draft-hint')).not.toBeNull();
     expect(f.element.querySelector('ion-back-button')?.getAttribute('defaultHref')).toBe('/home/profile');
     expect(f.feedback.newFeedback).not.toHaveBeenCalled();
   });
@@ -221,7 +224,8 @@ describe('UI36 feedback production template preserves local draft and submission
       f.feedback.newFeedback.mockResolvedValue({ status, feedbackId: 36 });
       await submitAndRender(f);
       expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('请勿重复提交');
-      expect(f.element.querySelector<HTMLButtonElement>('button[type="submit"]')?.disabled).toBe(true);
+      expect(f.element.querySelector('button[type="submit"], .draft-hint, .feedback-tips, .diagnostics-controls button')).toBeNull();
+      expect(f.element.textContent).toContain('写新反馈');
       expect(JSON.parse(localStorage.getItem(draftKey)!)).toEqual({
         ...exactDraft(), includeDiagnostics: true, diagnosticsSnapshot: f.page.diagnosticsSnapshot,
         submissionRecorded: true, submissionStatus: status, diagnosticsReceipt: 'UNCONFIRMED',
@@ -233,12 +237,13 @@ describe('UI36 feedback production template preserves local draft and submission
   }
 
   it('clears only this draft after complete delivery with a log receipt and offers the return action', async () => {
-      const f = await renderFeedback();
+      const f = await renderFeedback({ ...exactDraft(), email: '' });
       localStorage.setItem(unrelatedKey, 'LOCAL_FIXTURE_keep');
       f.feedback.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 36, diagnosticsStatus: 'CONFIRMED' });
       await submitAndRender(f);
       await vi.waitFor(() => expect(f.element.querySelector('.success-card')).not.toBeNull());
       expect(f.element.querySelector('.feedback-form')).toBeNull();
+      expect(f.element.querySelector('.success-card > p')?.textContent).toContain('“功能建议”已提交。');
       expect(localStorage.getItem(draftKey)).toBeNull();
       expect(localStorage.getItem(unrelatedKey)).toBe('LOCAL_FIXTURE_keep');
       expect(f.feedback.newFeedback).toHaveBeenCalledTimes(1);

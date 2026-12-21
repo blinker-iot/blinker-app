@@ -107,24 +107,27 @@ const item = { id: 'local-presentation-only-1', title: fixture.title, body: fixt
   category: 'device_sharing', unread: true, createdAt: '2026-10-24T10:25:00.000Z',
   action: { type: 'share_invitation', invitationId: 'local-presentation-only-invitation' } };
 const feedbackBase = { feedbackTypes, feedbackType: feedbackTypes[0].value, selectedTypeLabel: feedbackTypes[0].label,
+  includeDiagnostics: true, diagnosticsLoading: false, diagnosticsNotice: '本地呈现夹具：日志预览', diagnosticsPreview: '',
+  submittedDiagnosticsPreview: '', submissionRecorded: false, submissionUnknown: false,
   title: '本地呈现夹具标题', content: fixture.body, email: '', isSubmitting: false, isDone: false, errorMessage: '' };
 const messageBase = { detailItem: null, detailLoading: false, detailError: '', actionError: '', markingAllRead: false,
-  openingInvitation: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', messages: [],
-  messageService: { hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
-const pureCalls = { presentationDate,
+  openingInvitation: false, retryBusy: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', messages: [],
+  messageService: { hasLoaded: true, unreadUnavailable: false, errorMessage: '', hasMore: false, loadingMore: false, loading: false,
+    notificationPermissionRequired: false, notificationPending: false } };
+const pureCalls = { presentationDate, isCurrentSession: () => true,
   categoryLabel: message => message.category === 'device_sharing' ? '分享' : '消息',
   categoryTone: message => message.category === 'device_sharing' ? 'sharing' : 'generic',
   categoryIcon: message => message.category === 'device_sharing' ? 'fa-light fa-share-nodes' : 'fa-light fa-envelope',
   isDeleting: () => false };
 const states = [
   ...['idle', 'busy', 'error', 'success'].map(name => ({ kind: 'feedback', name,
-    model: { ...feedbackBase, isSubmitting: name === 'busy', isDone: name === 'success', errorMessage: name === 'error' ? fixture.failure : '' } })),
+    model: { ...feedbackBase, formLocked: name === 'busy', isSubmitting: name === 'busy', isDone: name === 'success', errorMessage: name === 'error' ? fixture.failure : '' } })),
   { kind: 'messages', name: 'loading', model: { ...messageBase, initialLoading: true } },
   { kind: 'messages', name: 'empty', model: { ...messageBase } },
   { kind: 'messages', name: 'error', model: { ...messageBase, pageError: fixture.failure } },
   ...['list', 'list-error'].map(name => ({ kind: 'messages', name,
     model: { ...messageBase, messages: [item, { ...item, id: 'local-presentation-only-2', category: 'generic', unread: false, action: null }],
-      unreadTotal: 1, sharingUnreadCount: 1, actionError: name === 'list-error' ? fixture.failure : '',
+      unreadTotal: 1, sharingUnreadCount: 1,
       messageService: { ...messageBase.messageService, errorMessage: name === 'list-error' ? fixture.failure : '' } } })),
   ...['detail-loading', 'detail', 'detail-error'].map(name => ({ kind: 'messages', name,
     model: { ...messageBase, detailItem: item, detailLoading: name === 'detail-loading', detailError: name === 'detail-error' ? fixture.failure : '' } })),
@@ -223,7 +226,7 @@ try {
           return boxes;
         };
         const targets = [...host.querySelectorAll('button,input,textarea,ion-button,ion-back-button')].map(element => {
-          const target = box(element);
+          const target = box(element.closest('label.diagnostics-choice') ?? element);
           check(target.width >= 47.5 && target.height >= 47.5, `${element.localName}.${element.className}: touch target below48px`);
           check(target.x >= -.5 && target.right <= environment.width + .5, `${element.localName}.${element.className}: target outside width`);
           if (element.localName.startsWith('ion-')) {
@@ -233,8 +236,8 @@ try {
           return { tag: element.localName, className: element.className, ...target, disabled: !!element.disabled };
         });
         const essentialSelectors = kind === 'feedback'
-          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.feedback-tips strong,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.success-card h1,.success-card p'
-          : '.status-banner span,.status-banner button,.message-state strong,.message-state span,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint strong,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
+          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.diagnostics-choice,.diagnostics-note,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.success-card h1,.success-card p'
+          : '.status-banner span,.status-banner button,.message-state strong,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
         const texts = [...host.querySelectorAll(essentialSelectors)].map(element => {
           const style = getComputedStyle(element), bounds = box(element), text = element.textContent.trim();
           check(style.textOverflow !== 'ellipsis' && !Number(style.webkitLineClamp), `${element.localName}.${element.className}: essential text clamped`);

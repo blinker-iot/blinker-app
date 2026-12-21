@@ -122,6 +122,6 @@ describe('BLE firmware PoP uses the existing WiFiProv selection and connection',
     if (environment.production) expectNoLocalTimings(page);
     else expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'wifi-scan', outcome: 'failure', code: 'OTHER' });
     expect(page.localTimingsJson).not.toContain('private router details');
-    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce(); expect(present).toHaveBeenCalledOnce();
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledOnce(); expect(present).not.toHaveBeenCalled();
   });
 });

@@ -138,7 +138,9 @@ describe('UI5 automation grouped production template', () => {
   });
 
   it('groups the editor into name, condition and action without changing empty numeric or explicit zero semantics', async () => {
-    page.startCreate(); page.name = '有效名称'; page.source = 'source:1'; page.target = 'target:2'; page.value = ''; render();
+    page.startCreate(); render();
+    expect(fixture.nativeElement.querySelector('.form-section').querySelector('.hint')).toBeNull();
+    page.name = '有效名称'; page.source = 'source:1'; page.target = 'target:2'; page.value = ''; render();
     const sections = [...fixture.nativeElement.querySelectorAll('.editor > .form-section')] as HTMLElement[];
     expect(sections.map(section => section.getAttribute('aria-label'))).toEqual(['自动化名称', '自动化条件', '自动化动作']);
     expect(sections[0].querySelector('ion-input[label="名称"]')?.getAttribute('maxlength')).toBe('80');
@@ -161,6 +163,8 @@ describe('UI5 automation grouped production template', () => {
     expect(fixture.nativeElement.textContent).toContain('保留原设备与属性');
     expect(fixture.nativeElement.textContent).toContain('保存后保留原启停状态');
     expect(rule.definitionRevision).toBe(7); expect(rule.target.value).toBe(0); expect(rule.enabled).toBe(false);
+    expect(button('保存修改').disabled).toBe(true);
+    page.value = 2; render();
     expect(button('保存修改').disabled).toBe(false);
     service.state.update(s => ({ ...s, busy: true })); render();
     expect(button('保存修改').disabled).toBe(true); expect(button('取消').disabled).toBe(true);

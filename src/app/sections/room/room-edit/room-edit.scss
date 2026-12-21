@@ -145,12 +145,12 @@ h2 {
   }
 }
 
-.hint, .save-status, .loading-state {
+.loading-state {
   margin: 0;
+  padding: 32px 0;
   color: var(--blinker-text-secondary);
   font-size: 0.875rem;
   line-height: 1.6;
+  text-align: center;
   overflow-wrap: anywhere;
 }
-
-.loading-state { padding: 32px 0; text-align: center; }

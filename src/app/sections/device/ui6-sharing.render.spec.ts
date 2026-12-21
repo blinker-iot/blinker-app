@@ -171,6 +171,17 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelectorAll('.copy-action')).toHaveLength(0);
   });
 
+  it('offers only one public link action when a link expires', async () => {
+    const f = await render('device'); f.page.publicAccessEnabled = true;
+    f.page.viewLink = { token: TOKEN, version: 7, state: 'active', expiresAt: null, publicFields: [] };
+    await update(f);
+    expect(f.element.querySelector('.link-row .link-settings-action')).not.toBeNull();
+    f.page.viewLink.expiresAt = 1; await update(f);
+    const actions = f.element.querySelectorAll('.public-card .link-row button');
+    expect(actions).toHaveLength(1);
+    expect(actions[0].textContent).toBe('生成链接');
+  });
+
   it('distinguishes active members and pending directed invitations with busy action gates intact', async () => {
     const f = await render('device');
     f.data.share.byDevice[ID] = { shares: [{ shareId: 'active', state: 'active', role: 'viewer', memberRef: '当前成员' }],

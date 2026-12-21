@@ -1093,13 +1093,13 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       const current = baseline ?? await boundedSettingsRead(this.management.getDisplayMetadataV2(id));
       this.assertDisplayCurrent(id, account, generation);
       if (current.logicalDeviceId !== id) throw Error('DEVICE_V2_DISPLAY_INVALID');
+      if (name === current.name) return;
       writing = true;
       const saved = await this.management.saveDisplayMetadataV2({ ...current, name });
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved);
       // A previously opened alias form must be explicitly reloaded after rename.
       this.displayMetadata = undefined;
-      await this.noticeService.showToast('设备名称已保存');
     } catch (error) {
       if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error, !writing);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }
@@ -1152,7 +1152,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       const saved = await this.management.saveDisplayMetadataV2(mergeCapabilityNames(current, this.displayRows));
       this.assertDisplayCurrent(id, account, generation);
       this.dataService.updateDeviceV2DisplayMetadata(saved); this.displayMetadata = saved;
-      await this.noticeService.showToast('功能名称已保存，控制、自动化和定时页面共用');
+      await this.noticeService.showToast('功能名称已保存');
     } catch (error) {
       if (this.displayCurrent(id, account, generation)) this.displayError = this.displayErrorMessage(error);
     } finally { if (generation === this.displayGeneration) { this.displayBusy = false; if (!this.destroyed) this.cd.markForCheck(); } }

@@ -10,7 +10,6 @@ import {
   IonContent,
   IonHeader,
   IonInfiniteScroll,
-  IonInfiniteScrollContent,
   IonRefresher,
   IonRefresherContent,
   IonSpinner,
@@ -44,7 +43,6 @@ import { MessageService } from './message.service';
     IonContent,
     IonHeader,
     IonInfiniteScroll,
-    IonInfiniteScrollContent,
     IonRefresher,
     IonRefresherContent,
     IonSpinner,
@@ -573,9 +571,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       await this.messageService.markAllRead();
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
-      this.actionError =
-        this.messageService.errorMessage ||
-        '全部已读操作失败，请稍后重试';
+      if (!this.messageService.errorMessage) this.actionError = '全部已读操作失败，请稍后重试';
     } finally {
       this.markingAllRead = false;
     }
@@ -597,13 +593,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       }
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
-      const errorMessage =
-        this.messageService.errorMessage ||
-        '删除失败，请稍后重试';
+      const fallback = '删除失败，请稍后重试';
       if (this.detailItem?.id === message.id) {
-        this.detailError = errorMessage;
-      } else {
-        this.actionError = errorMessage;
+        this.detailError = this.messageService.errorMessage || fallback;
+      } else if (!this.messageService.errorMessage) {
+        this.actionError = fallback;
       }
     } finally {
       this.deletingMessageId = null;
