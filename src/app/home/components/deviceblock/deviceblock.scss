@@ -279,14 +279,15 @@
 
 .device-data-hint {
   position: absolute;
-  right: 0;
+  // Use half the 12px card inset to clear the device photo on narrow cards.
+  right: -6px;
   bottom: calc(100% + 2px);
   // The image starts 2px inside the footer's left edge. Keep each label
   // intact, letting the cache marker use a second line on compact tiles.
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  max-width: calc(100% - var(--device-image-size) - 6px);
+  max-width: calc(100% - var(--device-image-size));
   pointer-events: none;
   color: var(--blinker-text-secondary);
   font-size: min(0.6875rem, 12px);
