@@ -31,6 +31,23 @@ test('legacy profile targets Chrome 80 without changing parent or normal build o
     .ignore.includes('custom-panel-runtime/**'));
 });
 
+test('the company phone build keeps its screen guard, region and WebView 80 compatibility', () => {
+  const plan = buildPlan(['--configuration', 'production,cloud-phone-qa']);
+  const step = plan.steps.find(s => s.name === 'app chrome80');
+  const angular = require('../angular.json').projects.app.architect.build.configurations;
+  const configs = step.args[step.args.indexOf('--configuration') + 1].split(',');
+  assert.deepEqual(configs, ['production', 'cloud-phone-qa', 'webview80']);
+  const merged = Object.assign({}, ...configs.map(name => angular[name]));
+  assert.equal(merged.fileReplacements[0].with, 'src/environments/environment.cloud-phone-qa.ts');
+  assert.equal(merged.browser, 'src/main.phone-qa.ts');
+  const i = step.args.indexOf('--ts-config');
+  const tsconfig = require('../' + (i < 0 ? merged.tsConfig : step.args[i + 1]));
+  assert.deepEqual(tsconfig.files, [merged.browser, ...merged.polyfills]);
+  assert.equal(tsconfig.extends, './tsconfig.webview80.json');
+  assert.equal(plan.steps.some(s => s.name.startsWith('phone QA environment')), false);
+  assert.throws(() => buildPlan(['--configuration', 'production,local,cloud-phone-qa']), /cloud-phone-qa/);
+});
+
 test('pinned drag code rejects an unexpected dependency before patching', () => {
   const upstream = dirname(require.resolve('@dnd-kit/dom'));
   for (const name of Object.keys(originalHashes)) {

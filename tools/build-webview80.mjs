@@ -79,6 +79,11 @@ export function buildPlan(args = [], parent = process.env) {
   // retains its original polyfills and custom-panel entry.
   // Each QA variant owns its full profile and output. Never combine a phone
   // with another environment or append a hardware pilot to a regular build.
+  // Keep the company endpoint and its screen guard separate from the LAN profiles.
+  const cloudPhone = configuration === 'production,cloud-phone-qa';
+  if (!cloudPhone && configuration.split(',').includes('cloud-phone-qa')) {
+    throw new Error('Use production,cloud-phone-qa without additional profiles');
+  }
   const phone = /^production,phone-qa-(redmi|honor|honor-timer|oppo|redmi-8266|redmi-8266-lab195)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
     throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, honor-timer, oppo, redmi-8266 or redmi-8266-lab195)');
@@ -107,7 +112,10 @@ export function buildPlan(args = [], parent = process.env) {
       { name: 'panel chrome80', cwd: projectRoot, args: [cli, 'build', 'custom-panel-runtime', '--output-path', resolve(stage, 'panel')] },
       { name: 'panel pack chrome80', cwd: projectRoot, args: [resolve(projectRoot, 'tools/custom-panel/pack.mjs')] },
       { name: 'app chrome80', cwd: projectRoot,
-        args: [cli, 'build', 'app', '--configuration', configuration, '--output-path', outputPath] },
+        // webview80 supplies legacy assets and polyfills. The app entry is
+        // main.phone-qa.ts, so use the tsconfig that compiles both together.
+        args: [cli, 'build', 'app', '--configuration', configuration, '--output-path', outputPath,
+          ...(cloudPhone ? ['--ts-config', 'tsconfig.phone-qa.json'] : [])] },
       { name: 'final syntax audit', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/audit-webview80-syntax.cjs'), resolve(outputPath, 'browser'),
           resolve(outputPath, 'webview80-syntax-audit.json')] },
