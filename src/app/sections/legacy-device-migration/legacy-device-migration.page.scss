@@ -1,6 +1,13 @@
 :host { --ion-toolbar-background: var(--blinker-bg); color: var(--blinker-text-primary); }
 ion-content { --background: var(--blinker-bg); }
 ion-title { font-size: 18px; }
+// Only this wizard has one back button and no trailing toolbar action.
+ion-title.migration-title.ios {
+  padding-inline: 52px;
+}
+@media (max-width: 300px) {
+  ion-title.migration-title { font-size: 16px; }
+}
 ion-content.detail::part(scroll) { top: var(--transparent-page-content-top); }
 ion-content.original-page {
   --background: #f5f5f5;

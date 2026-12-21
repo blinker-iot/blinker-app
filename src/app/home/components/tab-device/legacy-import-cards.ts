@@ -35,9 +35,10 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
     :host { display: block; }
     app-legacy-device-grid { margin: 0 -7px 12px; padding-top: 10px; }
     .import-notice button { color: var(--ion-color-primary); }
-    .import-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    .import-notice { display: flex; align-items: center; justify-content: space-between; padding-inline: 10px;
       margin: 0 0 12px; min-height: 44px; color: var(--blinker-text-secondary); font-size: 14px; }
-    .import-notice button { flex: none; min-width: 44px; min-height: 44px; background: transparent; }
+    p.import-notice { justify-content: center; font-size: 13px; }
+    .import-notice button { flex: none; margin-inline-start: 8px; min-width: 44px; min-height: 44px; background: transparent; }
   `],
 })
 export class LegacyImportCards implements OnInit {
