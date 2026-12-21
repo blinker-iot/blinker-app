@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { AlertController } from '@ionic/angular';
 import { By } from '@angular/platform-browser';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
 import { DataService } from '../../core/services/data.service';
@@ -14,9 +15,10 @@ import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 
-function fixture() {
+function fixture(exitAlerts?: object) {
   const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
-  TestBed.configureTestingModule({ providers: [{ provide: DataService, useValue: data }] });
+  TestBed.configureTestingModule({ providers: [{ provide: DataService, useValue: data },
+    ...(exitAlerts ? [{ provide: AlertController, useValue: exitAlerts }] : [])] });
   const record = {
     sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24), logicalDeviceId: 'lamp',
     snapshot: { displayName: 'lamp', layout: { format: 'layouter', data: {
@@ -42,6 +44,35 @@ const power: DeviceUiEndpoint = { id: 4, role: 'property', key: 'power', valueTy
   manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Boolean };
 
 describe('original Blinker document editing and safe endpoint binding', () => {
+  it.each(['native', 'linked'] as const)('confirms an unsaved %s edit, retains it on cancel and never auto-saves', async kind => {
+    let dismiss!: (value: { role: string }) => void;
+    const alerts = { create: vi.fn(async () => ({ present: vi.fn(async () => undefined),
+      onDidDismiss: () => new Promise<{ role: string }>(resolve => { dismiss = resolve; }) })) };
+    const { page } = fixture(alerts);
+    if (kind === 'native') {
+      page.record = { kind: 'native-device' as const, logicalDeviceId: 'native-lamp', snapshot: page.record.snapshot };
+      page.ngOnChanges({ record: {} as any });
+    }
+    page.edit();
+    expect(page.canDeactivate()).toBe(true);
+    page.cells[0].grid.x = 4;
+    const before = localStorage.length;
+    const cancelled = page.canDeactivate();
+    expect(page.canDeactivate()).toBe(cancelled);
+    await vi.waitFor(() => expect(dismiss).toBeDefined());
+    dismiss({ role: 'cancel' }); expect(await cancelled).toBe(false);
+    expect(page.editing).toBe(true); expect(page.cells[0].grid.x).toBe(4);
+    expect(localStorage.length).toBe(before);
+    dismiss = undefined as any;
+    const discarded = page.canDeactivate();
+    await vi.waitFor(() => expect(dismiss).toBeDefined());
+    dismiss({ role: 'discard' }); expect(await discarded).toBe(true);
+    expect(page.editing).toBe(false); expect(page.cells[0].grid.x).toBe(0);
+    expect(localStorage.length).toBe(before);
+    page.edit(); page.cells[0].grid.x = 3; page.save();
+    expect(page.canDeactivate()).toBe(true); expect(alerts.create).toHaveBeenCalledTimes(2);
+    page.ngOnDestroy();
+  });
   afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
 
   it.each([{ min: null, max: null }, { min: undefined, max: null }, { min: null, max: undefined }])(

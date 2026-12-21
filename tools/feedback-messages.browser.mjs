@@ -110,9 +110,9 @@ const feedbackBase = { includeDiagnostics: true, diagnosticsLoading: false, subm
   submissionRecorded: false, submittedDiagnosticsPreview: '', diagnosticsNotice: '预览无敏感信息',
   diagnosticsPreview: '网络连接状态：暂时离线', feedbackTypes, feedbackType: feedbackTypes[0].value, selectedTypeLabel: feedbackTypes[0].label,
   title: '本地呈现夹具标题', content: fixture.body, email: '', isSubmitting: false, isDone: false, errorMessage: '' };
-const messageBase = { detailItem: null, detailLoading: false, detailError: '', actionError: '', markingAllRead: false,
-  openingInvitation: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', listError: '', failedNotification: null, retryBusy: false, messages: [],
-  messageService: { retryTarget: null, unreadUnavailable: false, hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
+const messageBase = { detailItem: null, detailLoading: false, openingLinkedDetail: false, detailError: '', actionError: '', markingAllRead: false,
+  openingInvitation: false, unreadTotal: 0, sharingUnreadCount: 0, alarmUnreadCount: 0, initialLoading: false, pageError: '', listError: '', failedNotification: null, retryBusy: false, messages: [],
+  messageService: { categoryFilter: undefined, retryTarget: null, unreadUnavailable: false, hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
 const pureCalls = { presentationDate, isCurrentSession: () => true,
   categoryLabel: message => message.category === 'device_sharing' ? '分享' : '消息',
   categoryTone: message => message.category === 'device_sharing' ? 'sharing' : 'generic',
@@ -121,8 +121,16 @@ const pureCalls = { presentationDate, isCurrentSession: () => true,
 const states = [
   ...['idle', 'no-diagnostics', 'busy', 'error', 'success'].map(name => ({ kind: 'feedback', name,
     model: { ...feedbackBase, includeDiagnostics: name !== 'no-diagnostics', formLocked: name === 'busy', isSubmitting: name === 'busy', isDone: name === 'success', errorMessage: name === 'error' ? fixture.failure : '' } })),
-  { kind: 'messages', name: 'loading', model: { ...messageBase, initialLoading: true } },
+  { kind: 'messages', name: 'loading', model: { ...messageBase, initialLoading: true,
+    messageService: { ...messageBase.messageService, hasLoaded: false, loading: true } } },
   { kind: 'messages', name: 'empty', model: { ...messageBase } },
+  { kind: 'messages', name: 'linked-alarm-loading', model: { ...messageBase, detailLoading: true, openingLinkedDetail: true } },
+  ...['device_sharing', 'device_alarm'].map(categoryFilter => ({
+    kind: 'messages', name: 'legacy-empty-' + categoryFilter, model: { ...messageBase,
+      messageService: { ...messageBase.messageService, categoryFilter } },
+  })),
+  { kind: 'messages', name: 'legacy-list', model: { ...messageBase, messages: [item],
+    unreadTotal: 8, sharingUnreadCount: 1, alarmUnreadCount: 7 } },
   { kind: 'messages', name: 'error', model: { ...messageBase, pageError: fixture.failure, listError: fixture.failure } },
   ...['notification-error', 'notification-refreshed', 'notification-counter-error', 'notification-cold-offline'].map(name => ({
     kind: 'messages', name, model: { ...messageBase, failedNotification: { id: 'outside-first-page' },
@@ -189,7 +197,8 @@ try {
       assert.ok(Date.now() < deadline, 'Finite browser deadline exceeded');
       const html = renderTemplate(templatePaths[state.kind], state.model, dictionary(), pureCalls);
       await page.setViewportSize({ width: environment.width, height: environment.height });
-      await page.evaluate(({ environment, kind, html, globalCss, pageCss }) => {
+      const legacy = state.name.startsWith('legacy-');
+      await page.evaluate(({ environment, kind, html, globalCss, pageCss, legacy }) => {
         const safeTop = environment.width > environment.height ? 0 : 35;
         const safeSides = environment.width > environment.height ? 20 : 0;
         document.documentElement.dataset.uiTheme = environment.theme === 'light' ? 'natural' : 'dark';
@@ -206,7 +215,12 @@ try {
           if (input.type === 'checkbox') input.checked = input.getAttribute('value') === 'true';
           else input.value = input.getAttribute('value') ?? '';
         }
-      }, { environment, kind: state.kind, html, globalCss, pageCss: css[state.kind] });
+        // Simulate WebView 80 ignoring gaps on flex containers. Grid gaps work.
+        if (legacy) for (const node of host.querySelectorAll('main,main *')) {
+          if (getComputedStyle(node).display.includes('flex')) node.style.gap = '0px';
+        }
+      }, { environment, kind: state.kind, html, globalCss, legacy,
+        pageCss: legacy ? css[state.kind].replaceAll('light-dark(', 'unsupported-light-dark(') : css[state.kind] });
       await page.waitForFunction(() => [...document.querySelectorAll('ion-header,ion-toolbar,ion-title,ion-buttons,ion-button,ion-back-button,ion-content')]
         .every(node => node.classList.contains('hydrated')));
       await page.evaluate(async () => { await document.fonts.ready; await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); });
@@ -250,7 +264,7 @@ try {
         });
         const essentialSelectors = kind === 'feedback'
           ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.diagnostics-choice span,.diagnostics-refresh,.diagnostics-note,.success-card h1,.success-card p'
-          : '.status-banner span,.status-banner button,.message-state strong,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
+          : '.status-banner span,.status-banner button,.message-state strong,.message-state button,.message-summary,.message-filters button,.message-category,.message-title,.message-meta time,.inbox-hint,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
         const texts = [...host.querySelectorAll(essentialSelectors)].map(element => {
           const style = getComputedStyle(element), bounds = box(element), text = element.textContent.trim();
           check(style.textOverflow !== 'ellipsis' && !Number(style.webkitLineClamp), `${element.localName}.${element.className}: essential text clamped`);
@@ -324,6 +338,30 @@ try {
           }
         } else {
           if (stateName === 'error') check(!!host.querySelector('[data-testid=message-error]'), 'List retry is missing');
+          if (stateName === 'linked-alarm-loading') {
+            check(!!host.querySelector('[data-testid=message-detail-loading]') && !!host.querySelector('.header-back'),
+              'Uncached alarm must show a loading state with a back action');
+            check(!host.querySelector('[data-testid=message-empty],.message-filters'), 'Alarm loading must not show an empty inbox');
+          }
+          if (stateName.startsWith('legacy-') || ['list', 'empty'].includes(stateName)) {
+            const filters = host.querySelector('.message-filters');
+            const buttons = [...filters.querySelectorAll('button')];
+            const selected = stateName.endsWith('device_alarm') ? 2 : stateName.endsWith('device_sharing') ? 1 : 0;
+            check(buttons.length === 3 && buttons.every((button, i) => !button.disabled &&
+              button.getAttribute('aria-pressed') === String(i === selected)), 'All categories must remain reachable with one selection');
+            for (const [i, button] of buttons.entries()) {
+              if (i) check(box(button).x - box(buttons[i - 1]).right >= 7.9, 'Category controls must have 8px separation');
+              const b = box(button);
+              check(button.contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)), 'Category button is obscured');
+            }
+            const list = host.querySelector('.message-list,[data-testid=message-empty]');
+            check(box(list).y - box(filters).bottom >= 12, 'List or empty state touches filters');
+            if (selected) check(list.textContent.includes(selected === 2 ? '暂无设备报警' : '暂无分享消息'), 'Wrong filtered empty message');
+            if (stateName.endsWith('list')) {
+              const badge = box(host.querySelector('.category-unread-badge')), total = box(host.querySelector('.message-summary strong'));
+              check(total.x - badge.right >= 8, 'Unread counts need separation without flex gap');
+            }
+          }
           if (stateName.startsWith('notification-')) {
             const hint = host.querySelector('[data-testid=notification-open-error]');
             const buttons = [...host.querySelectorAll('main button')];

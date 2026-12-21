@@ -81,6 +81,50 @@ describe('MessagePage', () => {
     expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
   });
 
+  it.each(['device_alarm', 'device_sharing'] as const)('keeps all categories reachable after an empty %s result', filter => {
+    Object.assign(service, { categoryFilter: filter });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const buttons = root.querySelectorAll<HTMLButtonElement>('.message-filters button');
+    const alarm = filter === 'device_alarm';
+    expect(root.querySelector('[data-testid="message-empty"]')?.textContent).toContain(alarm ? '暂无设备报警' : '暂无分享消息');
+    expect(buttons).toHaveLength(3);
+    expect(buttons[alarm ? 2 : 1].getAttribute('aria-pressed')).toBe('true');
+    buttons[alarm ? 1 : 2].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: alarm ? 'device_sharing' : 'device_alarm' });
+    buttons[0].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
+  });
+
+  it('shows detail loading for an uncached alarm and returns to an empty sharing filter with working controls', async () => {
+    const alarm = message({ id: 'alarm-notification', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null, unread: false, readAt: 123 });
+    Object.assign(service, { categoryFilter: 'device_sharing' });
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockReturnValueOnce(new Promise<MessageItem>(resolve => { finish = resolve; }));
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(service.getMessage).toHaveBeenCalledWith(alarm.id));
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="message-empty"], .message-filters, [aria-label="删除当前消息"]')).toBeNull();
+    finish(alarm);
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(alarm.id));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    // Ionic moves aria-label onto the native button inside the shadow root.
+    const back = root.querySelector<HTMLElement>('ion-button.header-back')!;
+    expect(back.getAttribute('aria-label') ?? back.shadowRoot?.querySelector('button')?.getAttribute('aria-label'))
+      .toBe('返回消息列表');
+    back.click();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-empty"]')?.textContent).toContain('暂无分享消息');
+    root.querySelectorAll<HTMLButtonElement>('.message-filters button')[2].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_alarm' });
+  });
+
   it('opens an alarm notification through its authenticated message detail without a sharing action', async () => {
     const alarm = message({ id: 'alarm-notification', type: 'device.alarm', category: 'device_alarm',
       title: '设备报警', body: '温室设备：温度过高', action: null });

@@ -205,6 +205,17 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('forwards the original editor exit decision without overriding cancellation', async () => {
+    const { page } = harness();
+    const canDeactivate = vi.fn().mockResolvedValue(false);
+    (page as any).originalEditor = { canDeactivate };
+    try {
+      expect(await page.canDeactivate()).toBe(false);
+      canDeactivate.mockResolvedValue(true);
+      expect(await page.canDeactivate()).toBe(true);
+      expect(canDeactivate).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
   it('never edits or falls back to native original storage for a disabled linked source', () => {
     const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
     const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,

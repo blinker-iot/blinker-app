@@ -144,7 +144,30 @@ describe('registered imports in the home device list', () => {
     expect(ordinaryIds()).toEqual(before);
     expect(Array.from(imports.querySelectorAll('a.source')).map(node => node.getAttribute('href')))
       .toEqual([first, second].map(row => '/legacy-device-migration/devices/' + row.sourceId));
+    const count = slide.querySelector('.device-count')!;
+    expect(slide.querySelectorAll('.device-count')).toHaveLength(1);
+    expect(imports.compareDocumentPosition(count) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(count).toBe(slide.lastElementChild);
+    expect(imports.closest('.device-list')).toBeNull();
     expect(f.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps a single trailing count when All has only pending imports, no cards, or enters card editing', async () => {
+    const f = await render();
+    const source = { ...linked, sourceId: '7'.repeat(24), logicalDeviceId: undefined };
+    f.records.next([source]); await f.settle();
+    f.editor.begin(undefined, [...f.data.device.list], 'device-a'); await f.settle();
+    expect(f.root.querySelectorAll('.room-slide-current .device-count')).toHaveLength(1);
+    expect(f.root.querySelector('app-legacy-import-cards')).toBeNull();
+    f.editor.cancel(); await f.settle();
+    f.data.device.list = []; f.data.deviceDataLoader.next(true); await f.settle();
+    const slide = f.root.querySelector('.room-slide-current')!;
+    expect(slide.querySelectorAll('.device-count')).toHaveLength(1);
+    expect(f.count()).toBe('共 1 个设备');
+    expect(slide.querySelector('app-legacy-import-cards')!.compareDocumentPosition(slide.querySelector('.device-count')!)
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    f.records.next([]); await f.settle();
+    expect(slide.querySelectorAll('.device-count')).toHaveLength(0);
   });
 
   it('uses only the visible grouped BLE cover and keeps both ordinary routes', async () => {

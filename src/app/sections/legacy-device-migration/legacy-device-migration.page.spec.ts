@@ -49,6 +49,36 @@ function pendingDetail() {
 }
 
 describe('legacy device automatic import', () => {
+  it('guards only a current editable detail and allows exit after account loss or invalidation', async () => {
+    const f = harness(), record = item as LegacyImportRecord;
+    const params = convertToParamMap({ collection: record.sourceCollection, sourceId: record.sourceId });
+    (f.page as any).route = { snapshot: { paramMap: params } };
+    (f.page as any).displaySource = record;
+    f.page.selected = record;
+    const canDeactivate = vi.fn().mockReturnValue(false);
+    f.page.originalEditor = { canDeactivate } as any;
+    expect(f.page.canDeactivate()).toBe(false);
+    expect(f.page.selected).toBe(record);
+    canDeactivate.mockReturnValue(true);
+    expect(f.page.canDeactivate()).toBe(true);
+    let resolve!: (value: boolean) => void;
+    canDeactivate.mockReturnValue(new Promise<boolean>(done => { resolve = done; }));
+    const waiting = f.page.canDeactivate();
+    f.data.auth = { accessToken: '', uuid: 'owner' };
+    expect(f.page.canDeactivate()).toBe(true);
+    resolve(false); expect(await waiting).toBe(true);
+    f.data.auth = { accessToken: 'test', uuid: 'owner' };
+    f.page.selected = { ...record, snapshot: { ...record.snapshot, disabled: true } };
+    expect(f.page.canDeactivate()).toBe(true);
+    expect(canDeactivate).toHaveBeenCalledTimes(3);
+    f.page.ngOnDestroy();
+  });
+
+  it('does not guard the wizard or a detail without an editor', () => {
+    const f = harness();
+    expect(f.page.canDeactivate()).toBe(true);
+    f.page.ngOnDestroy();
+  });
   it('shows only the saved layout during a pending read, retires it immediately and recovers by explicit retry', async () => {
     const { source, live, late, imports, data, nav, route } = pendingDetail();
     await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [

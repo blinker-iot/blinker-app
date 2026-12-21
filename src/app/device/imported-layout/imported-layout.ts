@@ -15,6 +15,7 @@ import { OriginalAiStudioComponent } from './original-ai-studio.component';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
 import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
+import { AlertController } from '@ionic/angular';
 import type { OriginalLayoutPaste } from './original-layout-paste';
 
 type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
@@ -36,6 +37,34 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '�
 })
 export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly data = inject(DataService);
+  private readonly exitAlerts = inject(AlertController, { optional: true });
+  private exitConfirmation?: Promise<boolean>;
+  private destroyed = false;
+  get hasUnsavedChanges(): boolean {
+    return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
+      || JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved)
+      || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
+  }
+  canDeactivate(): boolean | Promise<boolean> {
+    if (!this.hasUnsavedChanges) return true;
+    if (!this.exitConfirmation) {
+      this.exitConfirmation = this.confirmExit().finally(() => { this.exitConfirmation = undefined; });
+    }
+    return this.exitConfirmation;
+  }
+  private async confirmExit(): Promise<boolean> {
+    if (!this.exitAlerts) return false;
+    const record = this.record, epoch = this.data.sessionEpoch, key = this.storageKey;
+    try {
+      const alert = await this.exitAlerts.create({ header: '放弃尚未保存的修改？',
+        buttons: [{ text: '继续编辑', role: 'cancel' }, { text: '放弃修改', role: 'discard' }] });
+      await alert.present();
+      const result = await alert.onDidDismiss();
+      if (result.role !== 'discard' || this.destroyed || this.record !== record || this.data.sessionEpoch !== epoch
+        || this.storageKey !== key || !this.sameOwner()) return false;
+      this.cancel(); return true;
+    } catch { return false; }
+  }
   @Input({ required: true }) record!: OriginalLayoutContext;
   @Input() devicePage = false;
   @Input() connected = false;
@@ -117,7 +146,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
   }
 
-  ngOnDestroy(): void { markOriginalEditing(this); this.topObserver?.disconnect(); }
+  ngOnDestroy(): void { this.destroyed = true; markOriginalEditing(this); this.topObserver?.disconnect(); }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {

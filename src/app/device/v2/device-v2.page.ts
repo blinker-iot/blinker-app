@@ -196,6 +196,10 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     return true;
   }
 
+  canDeactivate(): boolean | Promise<boolean> {
+    return this.originalEditor?.canDeactivate() ?? true;
+  }
+
   endPanelEdit(): void {
     this.panelEditSession = undefined;
     this.refreshTelemetry();

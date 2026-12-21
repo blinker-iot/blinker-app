@@ -82,7 +82,15 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     this.detailEpoch = this.messageService.sessionEpoch;
     this.scheduleExpiry();
   }
-  detailLoading = false;
+  // A notification outside the selected list has no item to show until
+  // its authenticated GET finishes. Keep loading observable even for null → null.
+  private readonly loadingDetail = signal(false);
+  get detailLoading(): boolean { return this.loadingDetail(); }
+  set detailLoading(value: boolean) { this.loadingDetail.set(value); }
+  get openingLinkedDetail(): boolean {
+    return this.detailLoading && !this.detailItem && this.detailEpoch === this.messageService.sessionEpoch
+      && this.currentLink !== null;
+  }
   private readonly detailIssue = signal('');
   get detailError(): string { return this.detailIssue(); }
   set detailError(value: string) { this.detailIssue.set(value); }

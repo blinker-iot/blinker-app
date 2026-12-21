@@ -2,7 +2,7 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { GatewayHttpError } from '../../core/model/response.model';
 import { CommonModule } from '@angular/common';
 import { environment } from 'src/environments/environment';
-import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy } from '@angular/core';
+import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
@@ -55,6 +55,21 @@ const ISSUE_LABELS: Record<string, string> = {
   styleUrls: ['./legacy-device-migration.page.scss'],
 })
 export class LegacyDeviceMigrationPage implements OnDestroy {
+  @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
+  private get guardOriginalEdit(): boolean {
+    return this.detail && !!this.selected && !this.selected.previewOnly && !this.selected.snapshot.disabled
+      && !!this.displaySource && sameSource(this.selected, this.displaySource)
+      && !!this.data.auth?.accessToken && this.data.auth.uuid === this.observedAccount
+      && this.data.sessionEpoch === this.observedEpoch && this.matchesRoute(this.selected);
+  }
+  canDeactivate(): boolean | Promise<boolean> {
+    if (!this.guardOriginalEdit || !this.originalEditor) return true;
+    const record = this.selected, editor = this.originalEditor;
+    const result = editor.canDeactivate();
+    if (typeof result === 'boolean') return !this.guardOriginalEdit || result;
+    return result.then(allowed => !this.guardOriginalEdit || this.selected !== record
+      || this.originalEditor !== editor || allowed);
+  }
   readonly allowBle = environment.deployment.directAccess;
   phone = '';
   password = '';

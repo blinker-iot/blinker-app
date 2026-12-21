@@ -12,6 +12,7 @@ import {
   provideHttpClientTesting,
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
+import { convertToParamMap } from '@angular/router';
 import type { NavController } from '@ionic/angular/standalone';
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
@@ -28,6 +29,7 @@ import { NoticeService } from './notice.service';
 import { androidMessageAlerts } from './android-message-alerts';
 import { AppVisibilityService } from './app-visibility.service';
 import { MessageService } from '../../sections/message/message.service';
+import { MessagePage } from '../../sections/message/message.page';
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import type { AuthData } from '../model/data.model';
 
@@ -1747,6 +1749,80 @@ describe('NtfyService backend installation', () => {
     };
     return { router, tap, offers, retry, dismiss };
   }
+
+  it.each(['cold', 'empty sharing filter'] as const)('opens the Rust device alarm from a verified Android tap with %s', async mode => {
+    const { router } = attachTapRouter();
+    await startWithStoredInstallation();
+    const inbox = new MessageService(TestBed.inject(HttpClient),
+      Object.assign(dataService, { authDataExpire: new Subject<boolean>() }) as unknown as DataService,
+      { active } as AppVisibilityService, service);
+    const queryParamMap = new BehaviorSubject(convertToParamMap({}));
+    router.navigate.mockImplementation(async (_: unknown, options: { queryParams: object }) => {
+      queryParamMap.next(convertToParamMap(options.queryParams));
+      return true;
+    });
+    const page = new MessagePage(inbox, { queryParamMap } as never, router as never, {} as never);
+    const api = API.MESSAGE;
+    const summary = (unread: boolean) => httpTesting.expectOne(api.UNREAD_SUMMARY).flush({
+      status: 200, data: { total: unread ? 1 : 0, categories: unread ? { device_alarm: 1 } : {}, beforeCursor: unread ? 'cursor' : null },
+    });
+    const empty = (filter: string | null) => {
+      httpTesting.expectOne(r => r.url === api.COLLECTION && r.params.get('category') === filter)
+        .flush({ status: 200, data: { items: [], nextCursor: null } });
+      summary(true);
+    };
+    const id = '161efde9-69be-4f84-b3dd-73363d5b05eb';
+    // Gateway provider.rs uses sequence_id for the inbox UUID. The Android
+    // bridge retains it in raw; its top-level transport id is unrelated.
+    const raw = { id: 'transport', time: 1000, event: 'message', topic: credentials.topic, sequence_id: id,
+      title: '设备报警', message: '设备触发了报警，点按查看详情。' };
+    const event = { ...message(raw.id, raw), title: raw.title, message: raw.message };
+    const alarm = { id, type: 'device.alarm', category: 'device_alarm', title: raw.title, body: '温室设备：温度过高',
+      createdAt: 1000000, visibleAt: 1000000, expiresAt: null, readAt: null, unread: true };
+    try {
+      if (mode !== 'cold') {
+        page.ngOnInit();
+        empty(null);
+        await settle();
+        const filter = page.selectCategory('device_sharing');
+        empty('device_sharing');
+        await filter;
+        messageListener?.(event);
+        await settle();
+        empty('device_sharing');
+        await settle();
+        expect(router.navigate).not.toHaveBeenCalled();
+      }
+      vi.mocked(Ntfy.consumeNotificationAction).mockResolvedValueOnce({ message: event });
+      actionListener?.();
+      await settle();
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: id }, replaceUrl: true,
+      });
+      if (mode === 'cold') {
+        page.ngOnInit();
+        empty(null);
+        await settle();
+      }
+      expect(page.openingLinkedDetail).toBe(true);
+      expect(page.detailItem).toBeNull();
+      httpTesting.expectNone(api.READ(id));
+      httpTesting.expectOne(api.DETAIL(id)).flush({ status: 200, data: alarm });
+      await settle();
+      const read = httpTesting.expectOne(api.READ(id));
+      expect(read.request.method).toBe('POST');
+      read.flush({ status: 200, data: { id, readAt: 1002000 } });
+      await settle();
+      summary(false);
+      await settle();
+      expect(page.detailItem).toMatchObject({ id, body: alarm.body, category: 'device_alarm', unread: false, action: null });
+      expect(page.messages).toEqual([]);
+      expect(page.alarmUnreadCount).toBe(0);
+      expect(inbox.categoryFilter).toBe(mode === 'cold' ? undefined : 'device_sharing');
+    } finally {
+      page.ngOnDestroy();
+    }
+  });
 
   it.each([
     ['设备分享邀请', '你收到一条设备分享邀请，请核对设备和权限。'],

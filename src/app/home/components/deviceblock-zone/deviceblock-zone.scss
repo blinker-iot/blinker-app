@@ -45,3 +45,9 @@ deviceblock-list {
   display: block;
   width: 100%;
 }
+.device-count {
+  padding: 9px 0 4px;
+  color: var(--blinker-text-tertiary);
+  font-size: 11px;
+  text-align: center;
+}

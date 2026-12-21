@@ -43,6 +43,7 @@ import { HomeCardControlIntent } from '../../device-card-control.models';
 
 export class DeviceblockListComponent implements AfterViewInit, OnDestroy {
   @Input() sourceCount = 0;
+  @Input() showCount = true;
   readonly legacyCards = inject(LegacyCardIndex, { optional: true });
   @Output() swipeEnabled = new EventEmitter<boolean>();
   @Output() refresherEnabled = new EventEmitter<boolean>();
