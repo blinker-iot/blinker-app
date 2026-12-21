@@ -9,6 +9,7 @@ import {
 import { Capacitor } from '@capacitor/core';
 import { bleScanner } from '../../bluetooth/scan';
 import { BleBootstrapPriorityWindow, startBleBootstrapPriority } from './bootstrap-priority';
+import { writeGuardedNativeFragment } from './guarded-native-write';
 
 import {
   BleApplicationMode,
@@ -367,10 +368,8 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
       if (generation !== this.generation || !this.connected || this.disconnected)
         throw new Error('BLE_DIRECT_NOT_CONNECTED');
     };
-    // BleClient 8.3 copies options *inside* its shared queue, immediately
-    // before the native write. Read the timeout lazily there so a task that
-    // expired in the queue cannot send even its first fragment. Keep the
-    // real queue contract covered by transport-queue.spec.ts on upgrades.
+    // Web BLE still checks when the plugin dequeues the options. Native
+    // task writes also guard the later Capacitor dispatch itself.
     const options = assertAdminTaskCurrent
       ? { get timeout() { checkFragment(); return writeTimeoutMs; } }
       : writeTimeoutMs === undefined ? undefined : { timeout: writeTimeoutMs };
@@ -389,18 +388,16 @@ export class CapacitorBleDirectRecordLink implements BleDirectRecordLink {
       for (let index = 0; index < fragments.length; index += 1) {
         checkFragment();
         const fragment = fragments[index]!;
-        const write = this.writeWithoutResponse
-          ? BleClient.writeWithoutResponse.bind(BleClient)
-          : BleClient.write.bind(BleClient);
+        const method = this.writeWithoutResponse ? 'writeWithoutResponse' : 'write';
         const started = acknowledgedTask ? performance.now() : 0;
         try {
-          await write(
-            this.target.device.deviceId,
-            BLINKER_BLE_SERVICE_UUID,
-            BLINKER_BLE_RECEIVE_UUID,
-            new DataView(fragment.buffer),
-            options,
-          );
+          const view = new DataView(fragment.buffer);
+          const deviceId = this.target.device.deviceId;
+          if (assertAdminTaskCurrent && Capacitor.isNativePlatform()) {
+            await writeGuardedNativeFragment(deviceId, method, view, writeTimeoutMs, checkFragment);
+          } else {
+            await BleClient[method](deviceId, BLINKER_BLE_SERVICE_UUID, BLINKER_BLE_RECEIVE_UUID, view, options);
+          }
         } catch (error) {
           if (generation !== this.generation) throw error;
           if (packetSize > GATT_PACKET_SIZE) rememberBaselinePacket(this.target.device.deviceId);

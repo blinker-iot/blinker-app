@@ -313,6 +313,8 @@ export class DeviceTaskClient {
     // Own the device slot BEFORE async storage. Never race two new intents.
     const routed=carrierApi(this.api),deadline=taskOperationDeadline(limitMonotonic),ble=routed?.selectCarrier(id,account)==='ble-typed-v3';
     const initial=ble?routed!.captureCarrier(id,account,deadline):undefined;initial?.assertCurrent();
+    // A paired card never creates an authority intent in the durable journal.
+    if (initial?.authorityOperation === 'existing' && intent.operation === 'initialize') throw Error('TASK_PAIRED_ORIGINAL_REQUIRED');
     const request = taskRequest({ ...intent, contract: 'device-tasks/1', requestId: base64UrlEncode(this.random()) });
     return this.exclusive(key, async () => {
       if ((await (ble ? this.loadWithin(key, deadline, signal) : this.load(key))).pending) throw new Error('TASK_PENDING_INTENT');
@@ -381,6 +383,7 @@ export class DeviceTaskClient {
         assertTaskOperation(selected.deadline, signal);
         let record=state.carrierRecord;
         const recover=!!record.authority;
+        if (!recover && selected.authorityOperation === 'existing') throw Error('TASK_PAIRED_ORIGINAL_REQUIRED');
         if (!recover && record.pending.operation==='initialize') throw Error('TASK_INTENT_HELD');
         if(!record.authority){const authority=taskRequest({contract:'device-tasks/1',operation:'initialize',requestId:base64UrlEncode(this.random())});
           if(authority.requestId===record.pending.requestId)throw Error('TASK_JOURNAL_CHANGED');record={...record,authority};

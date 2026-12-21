@@ -77,6 +77,11 @@ export class BleDeviceGuidePage implements OnDestroy {
 
   private operation = 0;
   private finishingOperation?: number;
+  private retryOpen?: {
+    operation: number;
+    inventory: DataService['device'];
+    card: ReturnType<DataService['getDevice']>;
+  };
   private recovery?: AbortController;
   private session?: BleDirectSession;
   private observedSessionEpoch: number;
@@ -106,6 +111,7 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.subscriptions.add(this.data.authDataChanged.subscribe(() => {
       if (this.observedSessionEpoch === this.data.sessionEpoch) return;
       this.observedSessionEpoch = this.data.sessionEpoch;
+      this.retryOpen = undefined;
       this.operation += 1;
       this.clearSource();
       this.registration.retire(true);
@@ -127,6 +133,7 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.subscriptions.add(appVisibility.active.subscribe(active => {
       this.foreground = active;
       if (active) return; // No query, scan or authentication on return.
+      this.retryOpen = undefined;
       this.operation++; this.recovery?.abort(); this.registration.retire();
       this.replacingPendingId = undefined;
       if (this.sourceLoading) {
@@ -379,21 +386,33 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.changeDetector.markForCheck();
     const previous = this.data.device;
     try {
-      // A successful account read can still leave the previous catalog in place.
-      // Only the new, unprojected BLE card may receive this handoff.
-      const loaded = await this.users.getAllInfo().catch(() => false);
-      if (!current()) return;
-      if (!loaded || this.data.device === previous || !this.hasEnrolledCard(logicalDeviceId)) {
-        this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
-        return;
+      // Retry navigation alone only while the same confirmed, unprojected
+      // card is still present in the freshly loaded inventory.
+      const retry = this.retryOpen;
+      this.retryOpen = undefined;
+      if (retry?.operation !== operation || retry.inventory !== previous
+          || retry.card !== this.data.getDevice(logicalDeviceId) || !this.hasEnrolledCard(logicalDeviceId)) {
+        const loaded = await this.users.getAllInfo().catch(() => false);
+        if (!current()) return;
+        if (!loaded || this.data.device === previous || !this.hasEnrolledCard(logicalDeviceId)) {
+          this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+          return;
+        }
+        await this.closeSession();
+        if (!current()) return;
       }
-      await this.closeSession();
-      if (!current()) return;
       if (!this.hasEnrolledCard(logicalDeviceId)) {
         this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
         return;
       }
-      await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
+      const inventory = this.data.device, card = this.data.getDevice(logicalDeviceId);
+      let opened = false;
+      try { opened = await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`); }
+      catch { /* A router failure does not invalidate confirmed registration. */ }
+      if (!opened && current()) {
+        this.retryOpen = { operation, inventory, card };
+        this.error = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_OPEN_FAILED');
+      }
     } finally {
       if (this.finishingOperation === operation) {
         this.finishingOperation = undefined;
@@ -411,6 +430,7 @@ export class BleDeviceGuidePage implements OnDestroy {
 
   ionViewWillLeave(): void {
     this.viewActive = false; this.registration.retire(true); this.registrationReady = false;
+    this.retryOpen = undefined;
     this.operation += 1;
     this.recovery?.abort();
     this.pendingEnrollments = [];
@@ -428,6 +448,7 @@ export class BleDeviceGuidePage implements OnDestroy {
 
   ngOnDestroy(): void {
     this.viewActive = false; this.registration.retire(true);
+    this.retryOpen = undefined;
     this.operation += 1;
     this.recovery?.abort();
     this.subscriptions.unsubscribe();

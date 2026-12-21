@@ -19,7 +19,7 @@ class TaskViewChild { @Input({ required: true }) timer!: TimerService; }
 @Component({ imports: [TaskViewChild], template: '{{ timer.deviceName }} {{ timer.ready }} {{ timer.records.length }} <task-view-child [timer]="timer" />' })
 class TaskViewProbe { timer!: TimerService; }
 function fixture({ capacity = 4, targetCount = 1 } = {}) {
-  const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+  const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(false),
     device: { dict: { [id]: { config: { mode: 'bbp2', customName: 'test' } } } } };
   const records: TaskRecord[] = [];
   let revision = 0, initialized = true, serial = 1;
@@ -68,6 +68,8 @@ describe('V2 task page lifecycle and original intent', () => {
       checkpoints: { pending: { phase: 'prepared', operationClass: 1, resultDigest: null } }
     } } as any;
     (page as any).journal = journal;
+    Object.assign(f.data.device.dict[id], { deviceType: 'diy', cloudEnabled: true });
+    Object.assign(f.data.device.dict[id].config, { disabled: false, isShared: false });
     (page as any).displayedCarrier.set('ble-typed-v3');
     (page as any).lastCode = 'TASK_SCOPE_REQUIRED';
     page.ready = false;
@@ -429,6 +431,8 @@ describe('V2 task page lifecycle and original intent', () => {
   it.each([
     { config: { mode: 'bbp2', disabled: true } },
     { config: { mode: 'bbp2' }, deviceType: 'ble' },
+    { config: { mode: 'bbp2' }, deviceType: 'diy', cloudEnabled: false },
+    { config: { mode: 'bbp2' }, cloudEnabled: false },
     undefined,
   ])('DS-4 preserves the actual denied-entry reason for %j without reading or granting capacity', async device => {
     const f = fixture();
@@ -585,6 +589,83 @@ describe('V2 task page lifecycle and original intent', () => {
       expect(f.execute).not.toHaveBeenCalled(); expect(f.storage.size).toBe(0);
       expect(page.error).toBe(taskEntryState(f.data.device.dict[id]).description);
       expect(page.ready).toBe(false); expect(page.records).toEqual([]);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each(['table', 'create'] as const)('retires a cloud %s view if only the offline card remains', async view => {
+    const f = fixture(), page = f.page();
+    const device = f.data.device.dict[id];
+    Object.assign(device, { deviceType: 'diy', cloudEnabled: true });
+    try {
+      await page.open(id, view);
+      expect(page.canCreate).toBe(true);
+      f.execute.mockClear();
+      Object.assign(device, { cloudEnabled: false });
+      f.data.deviceDataLoader.next(true);
+      expect(page.ready).toBe(false);
+      expect(page.canWrite).toBe(false);
+      expect(page.error).toContain('未启用云端连接');
+      expect(await page.write({ operation: 'create', expectedRevision: 0, definition })).toBe(false);
+      await page.refresh();
+      expect(f.execute).not.toHaveBeenCalled();
+      expect(f.storage.size).toBe(0);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each(['isShared', 'disabled'])('retires a live cloud view on %s without discarding the UNKNOWN journal', async field => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id);
+      f.execute.mockRejectedValueOnce(new Error('TASK_OUTCOME_UNKNOWN'));
+      await page.write({ operation: 'create', expectedRevision: 0, definition }, false);
+      await page.refresh();
+      const storage = [...f.storage], pending = page.pending, scope = page.editScope, signal = page.viewSignal;
+      expect(pending?.operation).toBe('create');
+      expect(page.canReviewPending).toBe(true);
+      page.notice = 'prior confirmation';
+      f.execute.mockClear();
+      Object.assign(f.data.device.dict[id].config, { [field]: true });
+      f.data.deviceDataLoader.next(true);
+      expect(signal?.aborted).toBe(true);
+      expect(page.ready).toBe(false);
+      expect(page.records).toEqual([]);
+      expect(page.targets).toEqual([]);
+      expect(page.capacity).toBeNull();
+      expect(page.pending).toBeUndefined();
+      expect(page.notice).toBe('');
+      expect(page.error).toBe(taskEntryState(f.data.device.dict[id]).description);
+      expect(page.canWrite || page.canRetry || page.canInitialize).toBe(false);
+      expect(page.canRefresh).toBe(true);
+      Object.assign(f.data.device.dict[id].config, { [field]: false });
+      f.data.deviceDataLoader.next(true);
+      expect(page.ready).toBe(false);
+      expect(f.execute).not.toHaveBeenCalled();
+      expect([...f.storage]).toEqual(storage);
+      await page.refresh();
+      expect(page.editScope).not.toBe(scope);
+      expect(page.pending).toEqual(pending);
+      expect(page.canReviewPending).toBe(true);
+      expect(f.execute.mock.calls.every(([, request]) => ['catalog', 'read'].includes(request.operation))).toBe(true);
+      expect([...f.storage]).toEqual(storage);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('keeps the admitted cloud view on rename and same-session renewal, closing it on account replacement', async () => {
+    const f = fixture(), page = f.page();
+    try {
+      await page.open(id, 'create');
+      const signal = page.viewSignal, scope = page.editScope, generation = page.generation;
+      f.execute.mockClear();
+      f.data.device.dict[id].config.customName = 'updated';
+      f.data.deviceDataLoader.next(true);
+      f.data.auth = { uuid: 'owner' }; f.data.authDataChanged.next();
+      expect(page.deviceName).toBe('updated');
+      expect(page.canCreate).toBe(true);
+      expect(page.generation).toBe(generation);
+      expect(page.editScope).toBe(scope);
+      expect(signal?.aborted).toBe(false);
+      f.data.sessionEpoch++; f.data.authDataChanged.next();
+      expect(signal?.aborted).toBe(true);
+      expect(page.canRefresh).toBe(false);
+      expect(page.ready).toBe(false);
+      expect(f.execute).not.toHaveBeenCalled();
     } finally { page.ngOnDestroy(); }
   });
   it('drops a successful catalog response when the device was disabled in flight', async () => {

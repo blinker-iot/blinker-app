@@ -211,6 +211,68 @@ describe('GIS owner location and accepted state', () => {
     http.expectNone(() => true);
   });
 
+  it.each(['revoked', 'stale'] as const)(
+    'immediately replots the remaining metric after the selected reading becomes %s', async reason => {
+      const { data, fixture, states, readBrokerSnapshot } = mount(true);
+      await roster({ logicalDeviceId: north }, { logicalDeviceId: south });
+      position(north); position(south, 121);
+      await settle();
+      fixture!.detectChanges();
+      const root: HTMLElement = fixture!.nativeElement;
+      const map: GisMapStubComponent = fixture!.debugElement.query(By.directive(GisMapStubComponent)).componentInstance;
+      root.querySelector<HTMLButtonElement>('.gis-heatmap-toggle')!.click();
+      fixture!.detectChanges();
+      const select = (unit: string) => {
+        const picker = root.querySelector<HTMLSelectElement>('.heatmap-controls select')!;
+        picker.value = page.metrics.find(metric => metric.unit === unit)!.id;
+        picker.dispatchEvent(new Event('change'));
+        fixture!.detectChanges();
+        expect(map.heatmapMetric?.unit).toBe(unit);
+      };
+      const plotted = () => map.heatmapDataset && map.heatmapMetric
+        && projectHeatmapData(map.heatmapDataset.context, map.heatmapDataset, map.heatmapMetric).data;
+      select('°F');
+      expect(plotted()).toEqual([{ lng: 121, lat: 30, count: 21 }]);
+
+      if (reason === 'revoked') {
+        data.device.dict[south].config.isShared = true;
+        data.deviceDataLoader.next(true);
+      } else states.get(south)!.next(snapshot(17, '°F', false));
+      fixture!.detectChanges();
+      expect(map.heatmapMetric).toBeNull();
+      expect(map.heatmapDataset).toBeNull();
+      expect(page.metrics.map(metric => metric.unit)).toEqual(['°C']);
+
+      map.markerSelect.emit(north);
+      select('°C');
+      expect(root.querySelector('.gis-device-metric strong')?.textContent).toBe('0 °C');
+      expect(plotted()).toEqual([{ lng: 120, lat: 30, count: 0 }]);
+      if (reason === 'revoked') expect(map.heatmapDataset?.ownerDeviceIds.has(south)).toBe(false);
+      expect(readBrokerSnapshot).toHaveBeenCalledTimes(2);
+      http.expectNone(() => true);
+    },
+  );
+
+  it('checks GNSS age on metric selection even before the expiry timer runs', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { states } = mount();
+    await roster();
+    page.selectSource('device');
+    await roster({ logicalDeviceId: north }, { logicalDeviceId: south });
+    reportedPosition(north, DEVICE_LOCATION_FRESH_MS - 2);
+    reportedPosition(south, 0, 1210000000);
+    await settle();
+    page.selectMarker(north);
+    const id = page.metrics.find(metric => metric.unit === '°F')!.id;
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 3);
+    page.selectMetric({ target: { value: id } } as unknown as Event);
+    expect(page.selectedDevice).toBeUndefined();
+    expect(page.markers.map(marker => marker.id)).toEqual([south]);
+    expect(page.heatmapDataset?.samples.map(sample => sample.reported?.logicalDeviceId)).toEqual([south]);
+    expect(states.get(north)!.observers).toHaveLength(0);
+    http.expectNone(() => true);
+  });
+
   it.each([[403, 'DENIED'], [404, 'DEVICE_NOT_FOUND'], [404, 'NOT_FOUND'], [410, 'GONE']] as const)(
     'removes the position and never reuses received samples after %i %s', async (httpStatus, code) => {
       const { watchState, readBrokerSnapshot } = mount();

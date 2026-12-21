@@ -5,6 +5,7 @@ import { BehaviorSubject, Subject } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
 import { wiFiProvCompletionResult, WiFiProvOfficialReceipt, WiFiProvCompletionResult } from '../../core/device-v2/provisioning/wifiprov-completion';
+import { createWiFiProvUnknownCheckpoint } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { DataService } from '../../core/services/data.service';
 import { DeviceV2ManagementService } from '../../core/services/device-v2-management.service';
 import { UserService } from '../../core/services/user.service';
@@ -52,6 +53,27 @@ describe('onboarding completion real production template', () => {
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备已上线');
     expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
   });
+  it('explains aggregate permission timing in a collapsed development view distinct from OPPO connection diagnostics', async () => {
+    const f = await render('confirmed', 'online');
+    Object.defineProperty(f.page, 'provisioningDiagnosticsEnabled', { value: true });
+    Object.defineProperty(f.page, 'oppoBle', { value: undefined });
+    f.page.localDiagnostics = [
+      { phase: 'softap-discovery', outcome: 'failure', elapsedMs: 13, run: 1, code: 'SOFTAP_DISCOVERY_LOCATION_DISABLED' },
+      { phase: 'softap-manual-permissions', outcome: 'success', elapsedMs: 87, run: 2 },
+      { phase: 'select', outcome: 'success', elapsedMs: 34, run: 3 },
+    ];
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges(); await f.fixture.whenStable();
+    const details = f.element.querySelector<HTMLDetailsElement>('details[data-provisioning-local-timings]');
+    expect(details?.open).toBe(false);
+    expect(details?.querySelector('summary')?.textContent).toContain('本地配网耗时');
+    expect(details?.textContent).toContain('扫描附近热点 · 失败 · 13 ms');
+    expect(details?.textContent).toContain('手动连接热点权限 · 已完成 · 87 ms');
+    expect(details?.textContent).toContain('选择配网设备 · 已完成 · 34 ms');
+    expect(details?.textContent).toContain('定位');
+    expect(f.element.textContent).not.toContain('蓝牙连接诊断');
+    expect(f.send).not.toHaveBeenCalled(); expect(f.check).not.toHaveBeenCalled();
+  });
+
   it('shows connection failure phase and safe timing data after device selection is no longer visible', async () => {
     const f = await render('confirmed', 'online');
     f.page.localDiagnostics = [{ run: 2, phase: 'connect', outcome: 'failure', elapsedMs: 413, code: 'OTHER' }];
@@ -187,6 +209,38 @@ describe('onboarding completion real production template', () => {
     expect(f.card.textContent).not.toContain('重新开始'); expect(f.send).not.toHaveBeenCalled();
   });
 
+  it('explains the manual handoff and the network wait before Wi-Fi dispatch', async () => {
+    const f = await render('confirmed', 'checking');
+    f.page.completion = undefined;
+    f.page.transport = 'softap'; f.page.phase = 'provisioning'; f.page.handoffWaiting = 'cloud';
+    vi.spyOn(f.page, 'manualWritableSoftAp', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.element.textContent).toContain('本次 Wi-Fi 配置尚未发给设备');
+    f.page.handoffWaiting = undefined;
+    vi.spyOn(f.page, 'waitingForPhoneNetwork', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.element.textContent).toContain('下一次云端请求尚未发出');
+    expect(f.element.textContent).toContain('保持点灯在前台');
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'unknown'] as const)('keeps a %s Wi-Fi receipt distinct from the phone network wait', async receipt => {
+    const f = await render(receipt, 'checking');
+    const waiting = vi.spyOn(f.page, 'waitingForPhoneNetwork', 'get').mockReturnValue(true);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.card.querySelector('#completion-title')?.textContent).toContain('等待手机恢复上网');
+    expect(f.card.textContent).toContain('下一次云端查询尚未发出');
+    expect(f.card.querySelector('.completion-message')?.textContent).toContain(
+      receipt === 'confirmed' ? '设备已确认连接 Wi-Fi' : '设备是否连上 Wi-Fi 仍待确认');
+    expect(f.card.textContent).not.toContain('Wi-Fi 配置尚未发给设备');
+    expect(f.card.textContent).toContain('再次检查状态');
+    waiting.mockReturnValue(false);
+    f.fixture.componentRef.changeDetectorRef.markForCheck(); f.fixture.detectChanges();
+    expect(f.card.textContent).not.toContain('等待手机恢复上网');
+    expect(f.card.textContent).toContain('正在只读检查设备状态');
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
   it('shows a bounded busy stage and disables repeated manual checks', async () => {
     const f = await render('confirmed', 'checking');
     expect(f.card.getAttribute('aria-busy')).toBe('true');
@@ -272,6 +326,25 @@ describe('onboarding completion real production template', () => {
     expect(f.card.querySelector('.completion-action-message')?.getAttribute('role')).toBe('status');
     expect(f.card.querySelector('#completion-title')?.textContent).toContain('设备未能连接 Wi-Fi');
     expect(f.nav.navigateRoot).toHaveBeenCalledOnce(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
+  });
+
+  it.each(['confirmed', 'unknown'] as const)('keeps a list exit when a ready %s result cannot open the device', async receipt => {
+    const f = await render(receipt, 'online');
+    vi.spyOn(f.page, 'canOpenCompletion', 'get').mockReturnValue(false);
+    f.page.unknownRecoveries = [{ requestId: 'older', name: 'Previous', availability: 'available',
+      context: { logicalDeviceId: 'previous', credentialVersion: 1, locator: 'fixture' },
+      deviceInstanceId: new Uint8Array(16).fill(3), checkpoint: createWiFiProvUnknownCheckpoint(Date.now()) }];
+    f.fixture.componentRef.changeDetectorRef.markForCheck();
+    f.fixture.detectChanges(); await f.fixture.whenStable();
+    expect(f.element.querySelector('#unknown-recoveries-title')).toBeNull();
+    expect(f.page.unknownRecoveries).toHaveLength(1);
+    expect(f.card.querySelector('.primary-button')).toBeNull();
+    const back = f.card.querySelector<HTMLButtonElement>('[data-action="return-to-devices"]');
+    expect(back?.disabled).toBe(false);
+    back!.click(); await f.fixture.whenStable();
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/home/device');
+    expect(f.page.completion).toMatchObject({ officialReceipt: receipt, outcome: 'ready' });
+    expect(f.check).not.toHaveBeenCalled(); expect(f.send).not.toHaveBeenCalled(); expect(f.restart).not.toHaveBeenCalled();
   });
 
   it('renders a navigation failure on the existing ready card without hiding success or offering a resend', async () => {

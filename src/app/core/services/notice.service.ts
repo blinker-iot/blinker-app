@@ -1,4 +1,4 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, inject, OnDestroy } from '@angular/core';
 import { TranslateService } from '@ngx-translate/core';
 import {
   ToastController,
@@ -36,12 +36,13 @@ const accountMessages = {
 @Injectable({
   providedIn: 'root',
 })
-export class NoticeService {
+export class NoticeService implements OnDestroy {
   private readonly translate = inject(TranslateService, { optional: true });
   toast;
   alert;
-  loading;
-  loadTimer;
+  loading?: HTMLIonLoadingElement;
+  loadTimer?: number;
+  private loadingRevision = 0;
 
   toastCodeList = [
     -1,
@@ -104,6 +105,35 @@ export class NoticeService {
       this.tipService.show({ message: code.toString(), delay: delay })
   }
 
+  private messageRetry?: HTMLIonToastElement;
+
+  dismissMessageRetry(): void {
+    const toast = this.messageRetry;
+    this.messageRetry = undefined;
+    if (toast) void toast.dismiss().catch(() => undefined);
+  }
+
+  async offerMessageRetry(current: () => boolean, retry: () => void): Promise<void> {
+    const toast = await this.toastCtrl.create({
+      message: '未能打开这条消息',
+      duration: 8000,
+      buttons: [
+        { text: '关闭', role: 'cancel' },
+        { text: '重新打开', handler: retry },
+      ],
+    });
+    if (!current()) { toast.remove(); return; }
+    this.messageRetry = toast;
+    try {
+      const closed = toast.onDidDismiss();
+      await toast.present();
+      if (!current() && this.messageRetry === toast) this.dismissMessageRetry();
+      await closed;
+    } finally {
+      if (this.messageRetry === toast) this.messageRetry = undefined;
+    }
+  }
+
   async showAlert(code) {
     this.hideLoading();
     if (typeof code == 'string')
@@ -115,32 +145,66 @@ export class NoticeService {
     this.alert.present()
   }
 
-  async showLoading(content) {
-    await this.hideLoading();
+  async showLoading(content): Promise<void> {
+    // Retire the previous request before yielding: either create or present can
+    // finish after a hide, a replacement, or destruction of the service.
+    const revision = ++this.loadingRevision;
+    await this.dismissLoading();
+    if (revision !== this.loadingRevision) return;
     const options = ['login', 'sendingCode', 'wechatBinding'].includes(content)
       ? { message: this.accountText(content, accountMessages[content] ?? this.loadingMess[content]?.message ?? '正在发送验证码…') }
       : this.loadingMess[content];
-    this.loading = await this.loadingCtrl.create(options)
-    await this.loading.present();
-    if (content == "connect" || content == "login" || content == "load")
-      this.loadTimer = window.setTimeout(async () => {
-        let toast = await this.toastCtrl.create(this.loadTimeoutMess[content])
-        toast => toast.present()
-        if (typeof this.loading != 'undefined') {
-          this.loading.dismiss();
-        }
-      }, 10000);
-    return
+    let overlay: HTMLIonLoadingElement | undefined;
+    try {
+      overlay = await this.loadingCtrl.create(options);
+      if (revision !== this.loadingRevision) {
+        // Ionic dismiss() is a no-op on an overlay that was never presented.
+        overlay.remove();
+        return;
+      }
+      await overlay.present();
+    } catch (error) {
+      overlay?.remove();
+      if (revision === this.loadingRevision) throw error;
+      return;
+    }
+    if (revision !== this.loadingRevision) {
+      await this.dismissOverlay(overlay);
+      return;
+    }
+    this.loading = overlay;
+    if (['connect', 'login', 'load'].includes(content)) {
+      // A timeout only retires this spinner. It cannot decide the operation's outcome.
+      this.loadTimer = window.setTimeout(() => {
+        if (revision === this.loadingRevision && this.loading === overlay) void this.hideLoading();
+      }, 10_000);
+    }
   }
 
-  async hideLoading() {
+  async hideLoading(): Promise<void> {
+    ++this.loadingRevision;
+    await this.dismissLoading();
+  }
+
+  private async dismissLoading(): Promise<void> {
     if (this.loadTimer !== undefined) {
       window.clearTimeout(this.loadTimer);
       this.loadTimer = undefined;
     }
-    if (typeof this.loading != 'undefined')
-      await this.loading.dismiss();
-    return
+    const overlay = this.loading;
+    this.loading = undefined;
+    if (overlay) await this.dismissOverlay(overlay);
+  }
+
+  private async dismissOverlay(overlay: HTMLIonLoadingElement): Promise<void> {
+    try {
+      if (await overlay.dismiss()) return;
+    } catch { /* A failed dismissal must not strand the backdrop. */ }
+    overlay.remove();
+  }
+
+  ngOnDestroy(): void {
+    void this.hideLoading();
   }
 
   hideAlert() {
@@ -177,24 +241,6 @@ export class NoticeService {
     },
     "loadingTiming": {
       message: `同步定时任务中...`
-    }
-  }
-
-  loadTimeoutMess = {
-    'connect': {
-      message: '连接失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
-    },
-    'login': {
-      message: '登录失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
-    },
-    'load': {
-      message: '加载失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
     }
   }
 

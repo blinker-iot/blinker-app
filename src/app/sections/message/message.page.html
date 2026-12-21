@@ -61,6 +61,17 @@
     </div>
     }
 
+    @if (failedNotification; as failed) {
+    <div class="status-banner status-banner--error" role="alert" data-testid="notification-open-error">
+      <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
+      <span>未能打开通知中的消息。{{ listError ? '' : messageService.errorMessage }}</span>
+      <div class="notification-open-actions">
+        <button type="button" class="cancel-review" (click)="cancelNotification(failed)">取消</button>
+        <button type="button" [disabled]="retryBusy" (click)="retryNotification(failed)">重试打开</button>
+      </div>
+    </div>
+    }
+
     @if (detailItem) {
       @if (detailLoading) {
       <div class="message-state" role="status" data-testid="message-detail-loading">
@@ -110,11 +121,11 @@
       <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
       <strong>正在加载消息</strong>
     </div>
-    } @else if (pageError && messages.length === 0) {
+    } @else if ((listError || actionError) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
-      <strong>{{ pageError }}</strong>
-      <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
+      <strong>{{ listError || actionError }}</strong>
+      <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
     </div>
     } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {
     <div class="message-state" role="status" data-testid="message-older">
@@ -128,11 +139,11 @@
       <strong>暂无消息</strong>
     </div>
     } @else if (messages.length > 0) {
-      @if (messageService.errorMessage || messageService.unreadUnavailable) {
+      @if (listError || messageService.unreadUnavailable) {
       <div class="status-banner status-banner--error" role="alert">
         <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
-        <span>{{ messageService.errorMessage || '未读数暂不可用' }}</span>
-        <button type="button" [disabled]="retryBusy" (click)="loadFirst()">重试</button>
+        <span>{{ listError || '未读数暂不可用' }}</span>
+        <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
       </div>
       }
 

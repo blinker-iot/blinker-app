@@ -1,5 +1,7 @@
 import '@angular/compiler';
+import { Subject } from 'rxjs';
 import { DeviceTimerPage } from './device-timer.page';
+import { TimerService } from './timer.service';
 import { TimingEditPage } from './timing-edit/timing-edit';
 import { TaskStatusComponent } from './task-status.component';
 import { taskErrorText, taskProgressText, taskScheduleText, taskTargets, taskValue } from './device-timer.models';
@@ -23,6 +25,53 @@ function setup(routeId = 'task-7') {
     editor: new TimingEditPage(timer as any, route as any, nav as any, alerts as any, notices as any),
     list: new DeviceTimerPage(timer as any, route as any, router as any, alerts as any) };
 }
+
+describe('once task wall time', () => {
+  beforeEach(() => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2031, 0, 1));
+    return () => { now.mockRestore(); };
+  });
+  it('keeps the original instant when only the action changes, including the second 01:30 in Los Angeles', async () => {
+    const f = setup();
+    const schedule = { kind: 'once' as const, utcMillis: Date.parse('2032-11-07T09:30:00.120Z') };
+    f.timer.records[0].definition.schedule = schedule;
+    await f.editor.ionViewWillEnter();
+    f.editor.dateTime = f.editor.dateTime.replace(/\.120$/, '.12'); // datetime-local may trim zeros.
+    f.editor.value = false;
+    await f.editor.save();
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'replace', taskId: 7, expectedRevision: 2,
+      definition: { ...record.definition, value: false, schedule } }, false);
+  });
+  it('retains an unchanged date after a phone timezone change, but interprets an edit in the new zone', async () => {
+    const f = setup();
+    const schedule = { kind: 'once' as const, utcMillis: Date.parse('2032-08-11T10:30:00.000Z') };
+    f.timer.records[0].definition.schedule = schedule;
+    const offset = new Date(schedule.utcMillis).getTimezoneOffset();
+    const prior = vi.spyOn(Date.prototype, 'getTimezoneOffset').mockReturnValue(offset + 60);
+    try { await f.editor.ionViewWillEnter(); } finally { prior.mockRestore(); }
+    f.editor.dateTime = f.editor.dateTime.slice(0, 16);
+    expect(f.editor.definition().schedule).toEqual(schedule);
+    f.editor.dateTime = '2032-08-13T17:20:14.056';
+    expect(f.editor.definition().schedule).toEqual({ kind: 'once', utcMillis: new Date(2032, 7, 13, 17, 20, 14, 56).getTime() });
+  });
+  it('blocks calendar overflow and local times skipped by a daylight saving transition before writing', async () => {
+    const f = setup('new'); await f.editor.ionViewWillEnter(); f.editor.kind = 'once';
+    f.editor.dateTime = '2032-02-30T13:00';
+    await f.editor.save();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toBe('所选日期或时间在手机当前时区不存在，请重新选择。');
+    f.editor.error = '';
+    f.editor.dateTime = '2032-03-14T02:30';
+    const local = new Date(2032, 2, 14, 2, 30);
+    if (local.getHours() !== 2 || local.getMinutes() !== 30) {
+      await f.editor.save();
+      expect(f.timer.write).not.toHaveBeenCalled();
+      expect(f.editor.error).toBe('所选日期或时间在手机当前时区不存在，请重新选择。');
+    } else {
+      expect(f.editor.definition().schedule).toEqual({ kind: 'once', utcMillis: local.getTime() });
+    }
+  });
+});
 
 describe('V2 task pages', () => {
   it.each(['unknown', 'cancel', 'replaced', 'account', 'confirmed'])(
@@ -141,6 +190,73 @@ describe('V2 task pages', () => {
     expect(f.editor.error).toBe(taskErrorText(new Error('TASK_CONTRACT_INVALID')));
     expect(f.timer.write).toHaveBeenCalledOnce();
   });
+  it.each([['save', 'confirmed'], ['delete', 'confirmed'], ['save', 'rejected'], ['delete', 'rejected']])(
+    'ignores a delayed %s result after the real timer service has %s the write for another device', async (action, outcome) => {
+      const f = setup();
+      const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+        device: { dict: { device_a: { config: { mode: 'bbp2' } }, device_b: { config: { mode: 'bbp2' } } } } };
+      const client = {
+        carrierFor: () => 'cloud-v1',
+        inspect: async () => ({ held: false }),
+        snapshot: async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+          table: { revision: 2, records: structuredClone([record]) } }),
+        submit: vi.fn(async () => ({ evidence: 'fresh' })),
+      };
+      const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+      const editor = new TimingEditPage(timer, f.route as any, f.nav as any, f.alerts as any, f.notices as any);
+      try {
+        await editor.ionViewWillEnter();
+        const write = timer.write.bind(timer);
+        let settled: unknown;
+        // Delay delivery to the editor only after the service has decided the result.
+        const call = vi.spyOn(timer, 'write').mockImplementationOnce(async (...args) => {
+          if (outcome === 'rejected') timer.revision++;
+          try {
+            const confirmed = await write(...args);
+            settled = confirmed;
+            return confirmed;
+          } catch (error) {
+            settled = error;
+            throw error;
+          } finally {
+            editor.ionViewWillLeave();
+            f.route.snapshot.paramMap.get = name => name === 'id' ? 'device_b' : 'task-7';
+            await editor.ionViewWillEnter();
+            timer.notice = 'device B notice';
+            editor.error = 'device B error';
+          }
+        });
+        if (action === 'save') await editor.save(); else await editor.deleteTask();
+        expect(call).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+          operation: action === 'save' ? 'replace' : 'remove', taskId: 7, expectedRevision: 2,
+        }), false);
+        expect(settled).toEqual(outcome === 'confirmed' ? true : new Error('TASK_TABLE_CHANGED'));
+        expect(client.submit).toHaveBeenCalledTimes(outcome === 'confirmed' ? 1 : 0);
+        expect(editor.id).toBe('device_b');
+        expect(editor.canSave).toBe(true);
+        expect(editor.error).toBe('device B error');
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+        expect(f.nav.navigateBack).not.toHaveBeenCalled();
+      } finally { timer.ngOnDestroy(); }
+    });
+  it.each(['reentry', 'service', 'device', 'grant', 'revision'])(
+    'keeps confirmed writes bound to the submitting view, independent of table changes: %s', async change => {
+      const f = setup('new'), timer = Object.assign(f.timer, { editScope: {} });
+      await f.editor.ionViewWillEnter();
+      timer.write.mockImplementationOnce(async () => {
+        if (change === 'reentry') { f.editor.ionViewWillLeave(); await f.editor.ionViewWillEnter(); }
+        if (change === 'service') timer.generation++;
+        if (change === 'device') timer.id = 'device_b';
+        if (change === 'grant') timer.editScope = {};
+        if (change === 'revision') { timer.revision++; timer.ready = false; timer.canWrite = false; }
+        return true;
+      });
+      await f.editor.save();
+      expect(timer.write).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).toHaveBeenCalledTimes(change === 'revision' ? 1 : 0);
+      expect(f.nav.navigateBack).toHaveBeenCalledTimes(change === 'revision' ? 1 : 0);
+      expect(f.editor.error).toBe('');
+    });
   it('explains that countdown starts at device acceptance and persistence rather than the phone click', async () => {
     const f = setup(); await f.list.change(record, 'start');
     expect(f.alerts.create.mock.calls[0][0]).toMatchObject({ message: expect.stringContaining('设备接受并持久化开始请求后才起算') });
@@ -174,6 +290,99 @@ describe('V2 task pages', () => {
     expect(f.timer.write).not.toHaveBeenCalled();
     expect(f.nav.navigateBack).not.toHaveBeenCalled();
     if (change === 'revision') expect(f.editor.error).toContain('重新载入');
+  });
+
+  it.each(['create', 'present', 'shown'].flatMap(phase =>
+    ['editor', 'list', 'authority'].map(source => ({ phase, source }))))(
+    'retires a $source dialog at $phase and refuses a second tap', async ({ phase, source }) => {
+    const f = setup();
+    const status = new TaskStatusComponent(f.alerts as any);
+    status.timer = f.timer as any;
+    f.timer.canInitialize = source === 'authority';
+    const view = source === 'editor' ? f.editor : f.list;
+    const request = () => source === 'editor' ? f.editor.deleteTask()
+      : source === 'list' ? f.list.change(record, 'start') : status.initialize();
+    await view.ionViewWillEnter();
+    let resume!: () => void, started!: () => void;
+    const pending = new Promise<void>(resolve => { resume = resolve; });
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const waitAt = async (step: string) => {
+      if (step === phase) { started(); await pending; }
+    };
+    const dialog = {
+      present: vi.fn(async () => waitAt('present')),
+      onDidDismiss: vi.fn(async () => { await waitAt('shown'); return { role: 'confirm' }; }),
+      remove: vi.fn(), dismiss: vi.fn(async () => true),
+    };
+    f.alerts.create.mockImplementation(async () => { await waitAt('create'); return dialog; });
+    const first = request();
+    await ready;
+    const second = request();
+    view.ionViewWillLeave();
+    await view.ionViewWillEnter();
+    const closedOnLeave = dialog.dismiss.mock.calls.length;
+    resume();
+    await Promise.all([first, second]);
+    expect(f.alerts.create).toHaveBeenCalledOnce();
+    if (phase === 'create') {
+      expect(dialog.present).not.toHaveBeenCalled();
+      expect(dialog.remove).toHaveBeenCalledOnce();
+    } else {
+      if (phase === 'shown') expect(closedOnLeave).toBe(1);
+      expect(dialog.dismiss).toHaveBeenCalledExactlyOnceWith(undefined, 'cancel');
+    }
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'device'])('dismisses the active task prompt on %s loss without waiting for navigation', async loss => {
+    const f = setup(), authDataChanged = new Subject<void>(), deviceDataLoader = new Subject<boolean>();
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged, deviceDataLoader,
+      device: { dict: { device_a: { config: { mode: 'bbp2', disabled: false } } } } };
+    const client = { carrierFor: () => 'cloud-v1', inspect: async () => ({ held: false }),
+      snapshot: async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+        table: { revision: 2, records: structuredClone([record]) } }), submit: vi.fn() };
+    const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+    const page = new DeviceTimerPage(timer, f.route as any, f.router as any, f.alerts as any);
+    let shown!: () => void, resolve!: (value: { role: string }) => void;
+    const ready = new Promise<void>(done => { shown = done; });
+    const pending = new Promise<{ role: string }>(done => { resolve = done; });
+    const dialog = { present: vi.fn(async () => undefined), onDidDismiss: vi.fn(async () => { shown(); return pending; }),
+      dismiss: vi.fn(async () => true) };
+    f.alerts.create.mockResolvedValueOnce(dialog);
+    try {
+      await timer.open('device_a');
+      expect(timer.canWrite).toBe(true);
+      const work = page.change(record, 'enable');
+      await ready;
+      if (loss === 'account') { data.sessionEpoch++; authDataChanged.next(); }
+      else { data.device.dict.device_a.config.disabled = true; deviceDataLoader.next(true); }
+      expect(dialog.dismiss).toHaveBeenCalledExactlyOnceWith(undefined, 'cancel');
+      resolve({ role: 'confirm' });
+      await work;
+      expect(client.submit).not.toHaveBeenCalled();
+    } finally { timer.ngOnDestroy(); }
+  });
+  it('allows a single new list confirmation after presentation fails, without an automatic write', async () => {
+    const f = setup();
+    f.alerts.create.mockRejectedValueOnce(new Error('presentation failed'));
+    await f.list.change(record, 'start');
+    expect(f.timer.write).not.toHaveBeenCalled();
+    await Promise.all([f.list.change(record, 'enable'), f.list.change(record, 'start')]);
+    expect(f.alerts.create).toHaveBeenCalledTimes(2);
+    expect(f.timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'enable', taskId: 7, enabled: false, expectedRevision: 2 });
+  });
+
+  it('releases the delete prompt after a presentation failure without dispatching the operation', async () => {
+    const f = setup();
+    await f.editor.ionViewWillEnter();
+    f.alerts.create.mockRejectedValueOnce(new Error('presentation failed'));
+    await f.editor.deleteTask();
+    expect(f.editor.error).toContain('删除确认');
+    expect(f.timer.write).not.toHaveBeenCalled();
+    await f.editor.deleteTask();
+    expect(f.timer.write).toHaveBeenCalledOnce();
   });
 
   it('explains a changed table before opening a stale delete dialog', async () => {
@@ -237,6 +446,25 @@ describe('V2 task pages', () => {
     await f.editor.save();
     expect(f.timer.write).toHaveBeenCalledWith(expect.objectContaining({ operation: 'replace', taskId: 7, expectedRevision: 2 }), false);
     f.editor.loadForm(); expect(f.editor.revision).toBe(9); expect(f.editor.seconds).toBe(4); expect(f.editor.value).toBe(true);
+  });
+  it.each(['new', 'task-7'])('discards the whole schedule draft only on explicit reload for %s', async routeId => {
+    const f = setup(routeId); await f.editor.ionViewWillEnter();
+    const offset = f.editor.utcOffsetMinutes;
+    f.editor.kind = 'weekly'; f.editor.weekdays = 64; f.editor.time = '23:50'; f.editor.utcOffsetMinutes = -210;
+    f.editor.seconds = 12; f.editor.dateTime = '2032-05-06T10:00'; f.editor.enabled = false;
+    f.editor.selectTarget('level'); f.editor.value = '25';
+    f.timer.revision = 9;
+    expect(f.editor.definition()).toEqual({ key: 'level', valueType: 'uint', value: 25, enabled: false,
+      schedule: { kind: 'weekly', minuteOfDay: 1430, weekdays: 64, utcOffsetMinutes: -210 } });
+    f.editor.loadForm();
+    expect(f.editor.revision).toBe(9);
+    expect(f.editor.definition()).toEqual(routeId === 'new'
+      ? { key: 'power', valueType: 'boolean', value: false, enabled: true, schedule: { kind: 'countdown', durationMillis: 1800000 } }
+      : record.definition);
+    expect(f.editor.dateTime).toBe('');
+    f.editor.kind = 'weekly';
+    expect(f.editor.definition().schedule).toEqual({ kind: 'weekly', minuteOfDay: 480, weekdays: 31, utcOffsetMinutes: offset });
+    expect(f.timer.write).not.toHaveBeenCalled();
   });
   it.each(['task-7', 'new'])('recovers a failed first query through an explicit form load for %s', async routeId => {
     const f = setup(routeId); f.timer.ready = false;
@@ -342,6 +570,27 @@ describe('V2 task pages', () => {
     f.editor.kind = 'countdown'; f.editor.seconds = 0;
     await f.editor.save(); expect(f.timer.write).not.toHaveBeenCalled(); expect(f.timer.ready).toBe(true);
     f.editor.seconds = 3; f.editor.value = '-1'; await f.editor.save(); expect(f.timer.write).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['uint', '0x10'], ['int', '1.0000000000000001'], ['uint', '1e-999'],
+    ['float32', '0b10'], ['float64', '1.0000000000000001'],
+  ])('does not send a different %s action for the typed value %s', async (type, input) => {
+    const f = setup('new'); f.timer.targets[1].valueType = type;
+    await f.editor.ionViewWillEnter(); f.editor.selectTarget('level'); f.editor.value = input;
+    await f.editor.save();
+    expect(f.timer.write).not.toHaveBeenCalled();
+    expect(f.editor.error).toContain('十进制');
+    expect(f.nav.navigateBack).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['uint', '  +120.0 ', 120], ['uint', '1.e2', 100], ['int', '-9007199254740991', Number.MIN_SAFE_INTEGER],
+    ['uint', '9007199254740991', Number.MAX_SAFE_INTEGER], ['float32', '-.5', -0.5],
+    ['float32', '3.4028234663852886e+38', Math.fround(3.4028234663852886e+38)],
+    ['float64', '5e-324', Number.MIN_VALUE], ['float64', '1.7976931348623157e+308', Number.MAX_VALUE],
+  ] as const)('preserves valid %s decimal %s and its exact action', async (type, input, value) => {
+    const f = setup('new'); f.timer.targets[1].valueType = type;
+    await f.editor.ionViewWillEnter(); f.editor.selectTarget('level'); f.editor.value = input;
+    expect(f.editor.definition()).toMatchObject({ valueType: type, value });
   });
   it('enable does not mean Start; Start is explicit and rejects active/claimed countdowns', async () => {
     const f = setup(); f.list.ionViewWillEnter();

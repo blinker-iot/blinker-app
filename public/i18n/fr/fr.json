@@ -117,6 +117,7 @@
       "STATE_checking": "Checking for updates",
       "STATE_waiting": "Waiting for the original request",
       "STATE_current": "Up to date",
+      "STATE_unchanged": "Aucune mise à jour demandée. La version reste inchangée.",
       "STATE_available": "Update available",
       "STATE_downloading": "Downloading",
       "STATE_ready": "Ready to update",
@@ -167,6 +168,7 @@
     "FEATURE_PENDING": "Cette fonctionnalité sera bientôt disponible"
   },
   "DEVICE_GUIDE": {
+    "COMPLETE": "Terminé",
     "BLE_REGISTRATION_TITLE": "Add a Bluetooth card for an existing device",
     "BLE_REGISTRATION_DESCRIPTION": "Keep the Wi-Fi card and its authorization. A separate Bluetooth card uses one additional device slot.",
     "BLE_REGISTRATION_RECORDS": "Previous Bluetooth additions",
@@ -189,7 +191,9 @@
     "BLE_REGISTRATION_CONTEXT_CHANGED": "Device authorization or account context changed. Verify the original device before continuing.",
     "BLE_REGISTRATION_UNSUPPORTED": "This device does not support this registration path. No authorization was replaced.",
     "BLE_REGISTRATION_UNCONFIRMED": "The result is not confirmed. Read the original record; configuration will not be resent automatically.",
-    "BLE_REGISTRATION_REFRESH_FAILED": "Registration is confirmed, but the device list could not refresh. Tap Complete again to refresh.",
+    "BLE_RECOVERY_LOAD_FAILED": "Impossible de charger les associations en attente. Rouvrez cette page pour réessayer.",
+    "BLE_REGISTRATION_REFRESH_FAILED": "Inscription confirmée. Impossible d’actualiser la liste des appareils. Appuyez de nouveau sur « Terminé ».",
+    "BLE_REGISTRATION_OPEN_FAILED": "L’inscription est confirmée, mais la fiche de l’appareil n’a pas pu s’ouvrir. Appuyez de nouveau sur le bouton ci-dessous.",
     "BLE_REGISTRATION_LOAD_RECORDS": "Existing devices and addition records",
     "BLE_REGISTRATION_CANCEL_OPERATION": "Stop this operation without resubmitting",
     "BLE_REGISTRATION_NOT_FOUND": "No device in Bluetooth Direct mode was found. Check the device firmware and running mode.",

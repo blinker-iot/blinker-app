@@ -33,7 +33,7 @@
         </div>
       </section>
     }
-    @if (unknownRecoveries.length && !wifiReceiptUnknown) {
+    @if (unknownRecoveries.length && !wifiReceiptUnknown && !completion) {
       <section class="form-card" aria-labelledby="unknown-recoveries-title">
         <div class="section-title"><div><h2 id="unknown-recoveries-title">待核对的配网</h2></div></div>
         @for (entry of unknownRecoveries; track entry.requestId) {
@@ -266,13 +266,19 @@
             @if (offersManualSoftAp) {
               <div class="manual-connection">
                 @if (canUseSystemConnectedReadOnly) {
-                <p id="system-connected-help">自动连接不可用时，可先在系统 WLAN 连接上面的热点，返回后只读查看。不会写入身份或 Wi-Fi 配置。</p>
-                <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
-                  [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
-                  (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
-                @if (phase === 'error') {
-                  <span>请先点击“重新开始”关闭原会话。</span>
-                }
+                  <p id="system-connected-help">
+                    @if (canUseFirstInstall) {
+                      请在系统 WLAN 连接设备热点。返回后核对热点名，重新输入配网码（PoP），再展开“新设备首次接入”。只读查看不会发送配置。
+                    } @else {
+                      手动连接仅支持查看。请先在系统 WLAN 连接设备热点，返回后点“重新开始”，再核对热点名。不会写入身份或 Wi-Fi 配置。
+                    }
+                  </p>
+                  <button type="button" class="system-connected-button" aria-describedby="system-connected-help"
+                    [disabled]="!canUseSystemConnectedReadOnly || !canOperate || operationBusy || isScanning || phase !== 'idle'"
+                    (click)="connectSoftAp('system-connected')">已连接热点，只读查看</button>
+                  @if (phase === 'error' && !nativeRestartRequired) {
+                    <span>请先点击“重新开始”关闭原会话。</span>
+                  }
                 }
                 @if (canUseFirstInstall || canUseWifiReconfigure) {
                   <details class="first-install-options">
@@ -281,7 +287,7 @@
                       <p id="wifi-reconfigure-help">让原设备进入配网模式，在系统 WLAN 连接其热点后继续。保留原设备卡和授权，不清除身份。</p>
                     }
                     <button type="button" class="system-connected-button" [id]="reconfiguring ? 'wifi-reconfigure-connect' : 'first-install-connect'"
-                      [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : null"
+                      [attr.aria-describedby]="reconfiguring ? 'wifi-reconfigure-help' : 'system-connected-help'"
                       [disabled]="reconfiguring ? !canBeginWifiReconfigure : !canOperate || operationBusy || isScanning || phase !== 'idle'"
                       (click)="reconfiguring ? connectWifiReconfigureSoftAp() : connectFirstInstallSoftAp()">{{ reconfiguring ? '已连接原设备热点，重新配网' : '已连接热点，首次接入' }}</button>
                   </details>
@@ -294,7 +300,11 @@
     }
 
     @if (provisioningDiagnosticsEnabled && localTimingSummary) {
-      <p class="scan-timing" [attr.data-provisioning-local-timings]="localTimingsJson">{{ localTimingSummary }}</p>
+      <details class="completion-diagnostics" [attr.data-provisioning-local-timings]="localTimingsJson">
+        <summary>本地配网耗时 · {{ localTimingSummary }}</summary>
+        @for (line of localTimingHistory; track $index) { <p>{{ line }}</p> }
+        <p>权限按一次系统请求计时，定位没有单独计时。扫描附近热点显示整次扫描的等待时间。</p>
+      </details>
     }
 
     @if (!completion && sessionReady && !wifiReceiptUnknown) {
@@ -416,7 +426,7 @@
           <div>
             <strong id="completion-title">
               @switch (completed.outcome) {
-                @case ('checking') { 正在确认设备是否上线 }
+                @case ('checking') { {{ waitingForPhoneNetwork ? '正在等待手机恢复上网' : '正在确认设备是否上线' }} }
                 @case ('ready') { 设备已上线 }
                 @case ('wifi-connected') { 已连接 Wi-Fi，云端尚未就绪 }
                 @case ('failed') { 设备未能连接 Wi-Fi }
@@ -435,6 +445,9 @@
                 核对条件已变化或连接退出尚未确认，请检查账号与网络后重新进入；不会重发配置。
               } @else if (completed.outcome === 'failed') {
                 {{ completionFailureMessage || '请检查目标网络和密码。' }}本次不会自动重发配置。
+              } @else if (completed.outcome === 'checking' && waitingForPhoneNetwork) {
+                {{ completed.officialReceipt === 'confirmed' ? '设备已确认连接 Wi-Fi。' : '设备是否连上 Wi-Fi 仍待确认。' }}
+                下一次云端查询尚未发出。请让手机改用可上网的 Wi-Fi 或移动数据。检查停止后可点“再次检查状态”，不会重发配置。
               } @else if (completed.outcome === 'checking') {
                 正在只读检查设备状态，完成后会显示结果。
               } @else if (usesRekeyPilot) {
@@ -475,10 +488,8 @@
           } @else if (!nativeRestartRequired && completed.officialReceipt !== 'rejected' && completed.outcome !== 'ready' && (!usesRekeyPilot || canCheckCompletion)) {
             <button type="button" class="retry-button" [disabled]="!canCheckCompletion" (click)="checkCompletionCloud()">{{ completionChecking ? '正在检查…' : '再次检查状态' }}</button>
           }
-          @if (completed.outcome !== 'ready') {
-            <button type="button" class="retry-button" data-action="return-to-devices" [disabled]="!canReturnToDeviceList"
-              (click)="returnToDeviceList()">返回设备列表</button>
-          }
+          <button type="button" class="retry-button" data-action="return-to-devices" [disabled]="!canReturnToDeviceList"
+            (click)="returnToDeviceList()">返回设备列表</button>
         </div>
         @if (completionActionMessage) {
           <p class="completion-action-message" role="status">{{ completionActionMessage }}</p>
@@ -501,7 +512,12 @@
             }
           </span>
           <div>
-            <strong>{{ statusMessage }}</strong>
+            <strong>{{ waitingForPhoneNetwork ? '正在等待手机恢复上网' : statusMessage }}</strong>
+            @if (waitingForPhoneNetwork) {
+              <span>下一次云端请求尚未发出。请让手机使用移动数据或可上网的 Wi-Fi，保持点灯在前台。超时或暂停后请重新核对原设备。</span>
+            } @else if (handoffWaiting && manualWritableSoftAp) {
+              <span>本次 Wi-Fi 配置尚未发给设备。请保持点灯在前台，离开后需重新核对原设备。</span>
+            }
             @if (originalAdminRestart && !nativeRestartRequired) {
               <span>“重新开始”会重新核对原设备，不会自动开通或发送 Wi-Fi 配置。确认可以继续后，请重新输入配网码并连接。</span>
             }

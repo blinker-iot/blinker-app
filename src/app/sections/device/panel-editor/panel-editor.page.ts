@@ -131,6 +131,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private consoleRevision?: number;
   private consoleConflict = false;
   private unconfirmedSave = '';
+  private confirmedReturnUrl?: string;
+  private confirmedSaveScope?: string;
   private connection?: DeviceUiConnection;
   private connectionSubscription?: Subscription;
   private connectionReady = false;
@@ -149,7 +151,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   private legacyRecord?: DevicePanelRecord | null;
   private previous: { document: PanelDocument; bindings: Record<string, LegacyBinding> }[] = [];
   private pending = new Set<string>();
-  private queued = new Map<string, { field: DeviceUiEndpoint; value: unknown }>();
+  private queued = new Map<string, { field: DeviceUiEndpoint; value: unknown; hold?: WidgetAct['hold'] }>();
+  private readonly pressed = new Map<string, NonNullable<WidgetAct['hold']>>();
   private fieldErrors = new Map<string, string>();
   private drafts = new Map<string, string>();
   private propertyContext?: PanelWidgetEditorContext;
@@ -199,6 +202,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   get stale(): boolean {
     if (!this.document) return false;
+    if (!this.embedded && this.data.device?.dict?.[this.id] !== this.device) return true;
     if (this.embedded && (JSON.stringify(this.device?.config.hiddenEndpointKeys ?? []) !== this.hiddenAtStart
       || readDevicePanelMode(this.device) !== 'normal'
       || (this.hostRevision !== undefined && this.hostRevision !== (this.isV2 ? this.record?.revision ?? 0 : this.legacyRecord?.revision ?? 0)))) return true;
@@ -384,6 +388,8 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.consoleRevision = undefined;
     this.consoleConflict = false;
     this.unconfirmedSave = '';
+    this.confirmedReturnUrl = undefined;
+    this.confirmedSaveScope = undefined;
     this.editContext = undefined;
     this.loadedFingerprint = '';
     this.message = this.error = this.savedState = this.fieldKey = this.newKey = this.choices = '';
@@ -536,6 +542,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     this.connection = undefined;
     this.pending = new Set();
     this.queued.clear();
+    this.pressed.clear();
   }
 
   private initialize(): void {
@@ -568,6 +575,10 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
   setMode(mode: EditorMode): void {
     if (this.embedded || this.saving) return;
 
+    if (mode !== 'preview') {
+      // Changing mode cancels trailing values, never an already paired release.
+      for (const [key, next] of this.queued) if (next.hold?.phase !== 'release') this.queued.delete(key);
+    }
     this.mode = mode;
 
     this.drafts.clear();
@@ -595,29 +606,34 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     }
 
     const editor = this;
-    this.propertyContext = {
+    const current = (): boolean => this.propertyContext === context && this.propertyContexts.get(this.id, widgetId) === context;
+    const context: PanelWidgetEditorContext = {
       deviceId: this.id, widgetId, card, theme: this.theme,
       extraCandidates: this.extraCandidates,
-      get error() { return editor.error; },
+      get error() { return current() ? editor.error : '此属性页已失效，请返回后重新打开。'; },
       preview: widget => this.cardFor(widget, card.field),
-      save: widget => this.saveWidgetChange(() => this.updateWidget(widget)),
-      remove: () => this.saveWidgetChange(() => this.removeWidget(widgetId)),
-      canLeave: () => this.canDeactivate(),
+      save: widget => current() && widget.widgetId === widgetId
+        ? this.saveWidgetChange(() => this.updateWidget(widget)) : Promise.resolve(false),
+      remove: () => current() ? this.saveWidgetChange(() => this.removeWidget(widgetId)) : Promise.resolve(false),
+      canLeave: () => current() ? this.canDeactivate() : Promise.resolve(true),
     };
-    this.propertyContexts.set(this.propertyContext);
+    this.propertyContext = context;
+    this.propertyContexts.set(context);
 
     try {
       const opened = await this.nav.navigateForward(this.widgetUrl(widgetId));
 
-      if (!opened) this.releasePropertyContext();
+      if (!opened && current()) this.releasePropertyContext();
     } catch {
+      if (!current()) return;
       this.releasePropertyContext();
       this.error = '无法打开部件属性，请重试。';
     }
   }
 
   add(id: WidgetPresetId): void {
-    if (!this.document || this.saving || (this.embedded && !this.editingAllowed)) return;
+    // An Ionic modal can still receive a second tap while it is dismissing.
+    if (!this.libraryOpen || !this.document || !this.editingAllowed) return;
 
     const preset: WidgetPreset = WIDGET_PRESETS[id];
     const field = this.libraryField(preset);
@@ -726,22 +742,31 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
     if (action.kind === 'select' && !field.choices?.length) return;
     if (field.choices?.length && (typeof value !== 'string' || !field.choices.includes(value))) return;
-    void this.sendPreview(field, value);
+    void this.sendPreview(field, value, action.hold);
   }
 
-  private async sendPreview(field: DeviceUiEndpoint, value: unknown): Promise<void> {
-    if (!this.device || !this.canControl) return;
+  private async sendPreview(field: DeviceUiEndpoint, value: unknown, hold?: WidgetAct['hold']): Promise<void> {
+    const release = hold?.phase === 'release';
+    if (!this.device || !this.canControl || (this.mode !== 'preview' && !release)) return;
     if (this.device.config.isShared && this.device.data.commandEndpointKeys !== null
       && !this.device.data.commandEndpointKeys?.includes(field.key)) return;
 
+    const pressed = this.pressed.get(field.key);
+    if (release && (!pressed || pressed.id !== hold.id || pressed.target.widgetId !== hold.target.widgetId
+      || pressed.target.scope !== hold.target.scope || pressed.target.field !== hold.target.field || value !== false)) return;
     if (this.pending.has(field.key)) {
-      this.queued.set(field.key, { field, value });
+      // Setpoints coalesce. Once a press was sent, only its release may follow.
+      if ((!pressed && !hold) || release) this.queued.set(field.key, { field, value, hold });
       return;
     }
+    if (hold?.phase === 'press') this.pressed.set(field.key, hold);
+    else this.pressed.delete(field.key);
 
     const pending = this.pending;
     pending.add(field.key);
-    this.fieldErrors.delete(field.key);
+    const unknownHint = '操作结果尚未确认，请先检查设备状态，勿重复操作';
+    let unknown = release && this.fieldErrors.get(field.key) === unknownHint;
+    if (!unknown) this.fieldErrors.delete(field.key);
     this.refreshCards();
 
     try {
@@ -749,8 +774,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     } catch (error) {
       if (this.pending === pending && !this.destroyed) {
         const code = (error as { code?: string })?.code ?? (error instanceof Error ? error.message : '');
-        const message = code === 'DEVICE_V2_READY_CANCELLED' ? ''
-          : code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' || code === 'UNKNOWN_OUTCOME' ? '操作结果尚未确认，请先检查设备状态，勿重复操作'
+        unknown ||= code === 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' || code === 'UNKNOWN_OUTCOME';
+        const message = unknown ? unknownHint
+          : code === 'DEVICE_V2_READY_CANCELLED' ? ''
             : code === 'DEVICE_V2_READY_TIMEOUT' ? '设备尚未就绪，本次未发送控制指令'
               : code === 'DEVICE_V2_READY_RETIRED' ? '连接已变化，请重新连接设备'
                 : '暂时无法控制设备，请检查连接和设备状态。';
@@ -765,7 +791,9 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         this.queued.delete(field.key);
 
         // Keep a hold's release behind its press instead of dropping it.
-        if (next) void this.sendPreview(next.field, next.value);
+        if (next && (!unknown || next.hold?.phase === 'release')) {
+          void this.sendPreview(next.field, next.value, next.hold);
+        }
         this.refreshCards();
       }
     }
@@ -794,6 +822,20 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     }
 
     this.refreshCards();
+  }
+
+  private standaloneSaveScope(device: BlinkerDevice): string {
+    const account = this.editAccountSource();
+    return JSON.stringify([API.BASE_URL, account.sessionEpoch, account.auth?.uuid || account.user?.id,
+      device.id, device.deviceName, device.config.mode, !!device.config.isPreview, !!device.config.isShared, cloudConsole(device)]);
+  }
+
+  private async returnAfterSave(retired: () => boolean): Promise<void> {
+    this.confirmedReturnUrl = `/device/${encodeURIComponent(this.id)}`;
+    let returned = false;
+    try { returned = await this.nav.navigateBack(this.confirmedReturnUrl); }
+    catch { /* Keep the editor open with the saved document. */ }
+    if (!retired() && !returned) this.message = '组件面板已保存，请点击左上角返回。';
   }
 
   async save(returnToDevice = true): Promise<boolean> {
@@ -826,6 +868,22 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
     let consoleRevision: number | undefined;
 
     try {
+      const scope = this.embedded ? undefined : this.standaloneSaveScope(this.device);
+      // An initial default layout also starts clean. Only a confirmed write
+      // from this load can turn a later save into a navigation-only retry.
+      if (this.confirmedSaveScope !== undefined) {
+        if (this.confirmedSaveScope !== scope || this.device.config.canEditConsole === false
+          || (cloudConsole(this.device) && installedConsoleRevision(this.device) !== this.consoleRevision)) {
+          this.error = '账号、权限或设备布局已改变，请重新读取后确认。';
+          return false;
+        }
+        if (this.serialize() === this.savedState) {
+          if (returnToDevice) await this.returnAfterSave(retired);
+          return true;
+        }
+        // A new write may persist its layout even if the subsequent mode switch fails.
+        this.confirmedSaveScope = undefined;
+      }
       const component = this.isV2 ? 'DeviceV2' : 'Layouter2Component';
       const config = { component, panelMode: 'normal' as const };
 
@@ -907,14 +965,19 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
       this.dirty = false;
       this.savedState = this.serialize();
+      this.confirmedSaveScope = scope;
 
-      await this.notice.showToast(matchedReadback ? '已核对，云端布局与当前草稿一致' : '组件面板已保存');
+      // Presentation failures must not roll back a confirmed property change or invite a second write.
+      try { await this.notice.showToast(matchedReadback ? '已核对，云端布局与当前草稿一致' : '组件面板已保存'); }
+      catch { /* The persisted document remains authoritative. */ }
       if (retired()) return false;
 
-      this.saving = false;
-
-      if (this.embedded) this.saved.emit({ record: this.record, legacyRecord: this.legacyRecord, consoleRevision });
-      else if (returnToDevice) await this.nav.navigateBack(`/device/${encodeURIComponent(this.id)}`);
+      if (this.embedded) {
+        this.saving = false;
+        this.saved.emit({ record: this.record, legacyRecord: this.legacyRecord, consoleRevision });
+      } else if (returnToDevice) {
+        await this.returnAfterSave(retired);
+      }
 
       return true;
     } catch (error) {
@@ -937,7 +1000,13 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
         : layoutSaved ? '布局已保存，但面板切换失败。请重试保存以完成切换。' : '保存失败，当前草稿已保留，请重试。';
 
       return false;
-    } finally { if (!retired()) { this.saving = false; this.changed.emit(); } }
+    } finally {
+      if (!retired()) {
+        this.confirmedReturnUrl = undefined;
+        this.saving = false;
+        this.changed.emit();
+      }
+    }
   }
 
   applyProperty(widget: PageLayoutWidget): void {
@@ -998,7 +1067,7 @@ export class PanelEditorPage implements OnInit, OnChanges, OnDestroy {
 
   async canDeactivate(nextUrl?: string): Promise<boolean> {
     if (this.accessLost) return true;
-    if (this.saving) return false;
+    if (this.saving && (!this.confirmedReturnUrl || nextUrl?.split('?')[0] !== this.confirmedReturnUrl)) return false;
     if (this.propertyContext && nextUrl?.split('?')[0] === this.widgetUrl(this.propertyContext.widgetId)) return true;
     if (!this.dirty && !this.propertyEditor?.hasUnappliedChanges) {
       this.releasePropertyContext();

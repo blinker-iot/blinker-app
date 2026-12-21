@@ -1,5 +1,4 @@
 import { Capacitor } from '@capacitor/core';
-import { Wechat } from 'capacitor-wechat';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -359,6 +358,10 @@ export class LoginPage implements OnDestroy {
 
   cancelBinding(): void {
     if (this.socialPending) return;
+    this.resetBinding();
+  }
+
+  private resetBinding(): void {
     this.cancelCodePreparation();
     this.authService.cancelEmailWechatBinding();
     this.choosingEmail = false;
@@ -425,7 +428,7 @@ export class LoginPage implements OnDestroy {
           native: Capacitor.isNativePlatform(),
           platform: Capacitor.getPlatform(),
           pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
-          installed: () => Wechat.isInstalled(),
+          guard,
         });
         if (!current()) return;
         if (unavailable) {
@@ -445,6 +448,11 @@ export class LoginPage implements OnDestroy {
       }
       const reportSaveFailure = () => {
         if (!owns() || this.dataService.sessionEpoch !== request.epoch + 1 || !saveFailed) return false;
+        // Binding completed on the server. A rejected local write consumed its
+        // epoch, so return to the login form instead of offering the stale ticket.
+        if (provider === 'bindWechat' || provider === 'bindEmail' || provider === 'skipEmail') {
+          this.resetBinding();
+        }
         this.loginStatus = 'ACCOUNT.SESSION_SAVE_FAILED';
         return true;
       };

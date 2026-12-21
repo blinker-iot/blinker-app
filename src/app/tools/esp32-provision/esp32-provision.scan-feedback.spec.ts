@@ -63,10 +63,44 @@ describe('WiFiProv scan cooldown and compact phase evidence', () => {
     expect(JSON.parse(page.scanTimingsJson).events.at(-1)).toMatchObject({ phase: 'ownership', code: 'BLE_SCAN_BUSY' });
     expect(plugin.startBleScan).not.toHaveBeenCalled();
   });
-  it('reports a permission failure before any ownership or native start', async () => {
-    const page = await fixture(); plugin.requestPermissions.mockResolvedValue({ bluetooth: 'denied' });
-    await page.startBleScan(); expect(page.scanFeedback.events.at(-1)).toMatchObject({ phase: 'permissions', outcome: 'failure' });
-    expect((page as any).acquireDiscovery).not.toHaveBeenCalled(); expect(plugin.startBleScan).not.toHaveBeenCalled();
+  it.each([
+    [{ bluetooth: 'denied' }, 'WIFIPROV_PERMISSION_REQUIRED'],
+    [{ bluetooth: 'granted', nearbyWifi: 'granted', location: 'denied' }, 'WIFIPROV_LOCATION_PERMISSION_REQUIRED'],
+  ] as const)('classifies missing scan permissions before taking the scanner (%s)', async (result, code) => {
+    const page = await fixture();
+    plugin.requestPermissions.mockResolvedValue(result);
+    await page.startBleScan();
+    expect(JSON.parse(page.scanTimingsJson).events.at(-1)).toMatchObject({ phase: 'permissions', outcome: 'failure', code });
+    expect((page as any).acquireDiscovery).not.toHaveBeenCalled();
+    expect(plugin.startBleScan).not.toHaveBeenCalled();
+  });
+  it('records the permission deadline once, separately from a pending prompt on manual retry', async () => {
+    const page = await fixture();
+    let grant!: () => void;
+    plugin.requestPermissions.mockReturnValueOnce(new Promise(resolve => {
+      grant = () => resolve({ bluetooth: 'granted', location: 'granted', nearbyWifi: 'granted' });
+    }));
+    const scan = page.startBleScan();
+    await vi.advanceTimersByTimeAsync(15_000);
+    await scan;
+    expect(page.scanFeedback.events.at(-1)).toMatchObject({
+      phase: 'permissions', elapsedMs: 15_000, outcome: 'failure', code: 'WIFIPROV_PERMISSION_TIMEOUT',
+    });
+    expect(page.scanTimingSummary).toContain('超时');
+    await page.startBleScan();
+    expect(page.scanFeedback.events.at(-1)).toMatchObject({
+      phase: 'permissions', outcome: 'failure', code: 'WIFIPROV_OPERATION_BUSY',
+    });
+    expect(page.scanTimingSummary).toContain('等待确认');
+    expect(plugin.requestPermissions).toHaveBeenCalledOnce();
+    const snapshot = page.scanTimingsJson;
+    grant(); await turn();
+    expect(page.scanTimingsJson).toBe(snapshot);
+    expect(plugin.startBleScan).not.toHaveBeenCalled();
+    expect((page as any).acquireDiscovery).not.toHaveBeenCalled();
+    await page.startBleScan();
+    expect(plugin.startBleScan).toHaveBeenCalledOnce();
+    await page.stopBleScan();
   });
   it('captures first result and stop while omitting device data, SSID and raw errors', async () => {
     const page = await fixture(); await page.startBleScan();

@@ -47,3 +47,18 @@ SecureChannel 将 TaskManagement 与0x3D证明分流给私有 holder。lease 绑
 真实设备需要相同25/27/28合同、List1、匹配的授权 profile 与正常在线手机签发服务。ATT20与协商大包的耗时分开记录；本机 negotiated-MTU 受控用例不代表手机已实际协商同样包长。保持账号、任务原记录和 UNKNOWN，失败不自动补偿写入或回退 Cloud。
 
 新增资源仅为上述源码、focused fixtures、本文档及证据目录；由主控统一登记。没有设备、服务、端口或安装增量。
+
+## 公司手机内测的已配对蓝牙卡
+
+只用于已经从原 Wi-Fi 卡登记到同一块双模板的蓝牙副卡。原卡先完成定时启用，服务端确认配对、设备实例及账号归属后，副卡才能查询和管理已有任务表。独立蓝牙首注、两张分别创建的卡、网关子设备和收到的分享不适用。设备可以在已有授权允许的范围内断开 Wi-Fi，手机仍需联网。首次启用或重绑回原卡办理。
+
+1. 确认原卡已开通，板端具备持久任务表和蓝牙任务能力，网关已为请求所用的副卡加载匹配的档案。原卡单设备配置检查通过只说明原卡配置一致。副卡不会自动继承原卡的上线名单。
+2. 使用 `cloud-phone-qa`，将下方合成例子替换为实际的网关、账号、蓝牙副卡 ID 和容量。仅在服务端也配置预热锚点时保留 `offlineAnchor`。一份文件仅选一张卡。保存为仓库外的单行紧凑 UTF-8 JSON。标识会编进测试包，勿加入密码、令牌或配对资料。
+3. 将文件的绝对路径和小写 SHA-256 分别设置为 `BLINKER_CLOUD_BLE_TIMER_PROFILE`、`BLINKER_CLOUD_BLE_TIMER_SHA256`。在 App 根目录用 Node 22.18 或更新版本运行 `node tools/cloud-timer-snapshot.mjs --check cloud-phone-qa`。通过后使用同一环境运行 `node tools/cloud-timer-snapshot.mjs --build cloud-phone-qa` 生成网页资源。普通构建默认不选择副卡。
+4. 在实体测试手机进入该蓝牙卡的定时页面，核对已有列表、一次变更及独立读回。双身份卡片从蓝牙入口进入。没有蓝牙连接时不自动改走云端。若操作结果未确认，保留原记录核对。
+
+```json
+{"contract":"admin-ble-tasks/3","sealed":true,"bindings":[{"authority":"https://iot.yiyu.pro","accountId":"synthetic-owner","deviceId":"ble_AgICAgICAgICAgICAgICAg","authorityOperation":"existing","offlineAnchor":"warm","snapshotBudget":{"maxTargets":1,"maxRecords":4}}]}
+```
+
+`existing` 仅是 App 的选择标记，不作为协议操作发送。原 DIY 云卡的配置仍使用 `device_<uuid>` 与数字 1 或 2，分别对应首次启用和重绑。选择副卡时禁止这两个值。配置验证不会建立配对或授予定时权限。

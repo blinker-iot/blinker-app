@@ -125,15 +125,17 @@ export function rememberPreview(key: string | undefined, source: LegacySource, d
   write(key, items.slice(0, MAX_RECORDS));
 }
 
-export function keepListedPreviews(key: string | undefined, inventory: LegacyImportRecord[]): void {
+export function keepListedPreviews(key: string | undefined, inventory: LegacyImportRecord[], partial = false): void {
   if (!key) return;
   const known = previews(key);
   const kept: LegacyImportRecord[] = [];
   let changed = false;
   for (const row of known) {
-    const listed = inventory.find(entry => sameSource(row, entry)
-      && (row.logicalDeviceId ?? null) === (entry.logicalDeviceId ?? null));
-    const snapshot = listed?.snapshot;
+    const listed = inventory.find(entry => sameSource(row, entry));
+    // A sync receipt says nothing about sources outside this page.
+    if (!listed && partial) { kept.push(row); continue; }
+    if (!listed || (row.logicalDeviceId ?? null) !== (listed.logicalDeviceId ?? null)) continue;
+    const snapshot = listed.snapshot;
     if (!snapshot?.layout || snapshot.layout.format === 'none' || snapshot.disabled ||
       typeof snapshot.displayName !== 'string') continue;
     // The directory owns the card summary. Only a detail read can replace the layout.

@@ -12,7 +12,7 @@ import {
 
 import { UiIconComponent } from '../../../device/v2/widgets/icon/ui-icon';
 import { UI_ICONS } from '../../../device/v2/widgets/icon/ui-icons';
-import { OPTION_HINTS, OPTION_LABELS, TYPE_LABELS, VALUE_LABELS, VARIANT_LABELS } from './widget-labels';
+import { distinguishFieldLabels, OPTION_HINTS, OPTION_LABELS, TYPE_LABELS, VALUE_LABELS, VARIANT_LABELS } from './widget-labels';
 
 const CONTROL_ICONS = new Set(['plus', 'minus', 'send', 'chevron', 'arrow', 'check', 'unlock']);
 const COMMON_FIELDS: readonly PageWidgetOptionKey[] = ['caption', 'showTitle'];
@@ -109,8 +109,9 @@ export class WidgetInspectorComponent {
   }
 
   get candidates(): readonly { key: string; label: string }[] {
-    return this.extraCandidates.filter(candidate => candidate.key !== this.widget.endpointKey
+    const choices = this.extraCandidates.filter(candidate => candidate.key !== this.widget.endpointKey
       && (this.variant !== 'memory' || (candidate.role === 'property' && ['integer', 'number'].includes(candidate.valueType))));
+    return distinguishFieldLabels(choices, 'label');
   }
 
   get maxExtras(): number { return this.variant === 'memory' ? 1 : MAX_EXTRA_KEYS; }

@@ -98,6 +98,7 @@ main {
   input { @include settings.field; }
 }
 .component-item + .component-item { border-top: 1px solid var(--blinker-divider); }
+.style-message { padding: 0 12px 8px; scroll-margin-block: 8px; }
 
 .components {
   @include settings.card;
@@ -111,6 +112,16 @@ main {
   gap: 8px;
   min-width: 0;
   padding-inline-end: 8px;
+}
+
+// Let a long key use the full row instead of competing with the switch and button.
+.field-key {
+  display: block;
+  padding: 0 10px 8px;
+  overflow-wrap: anywhere;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--blinker-text-secondary);
 }
 
 .style {
@@ -174,6 +185,13 @@ ion-toggle {
 }
 
 .retry { @include settings.button; flex: 0 0 auto; }
+.style-conflict {
+  display: grid;
+  gap: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+  .retry { min-height: 44px; white-space: normal; }
+}
 .save-status { margin: 0; color: var(--blinker-text-secondary); font-size: 0.875rem; line-height: 1.6; overflow-wrap: anywhere; }
 
 // This overlay is portaled outside the routed host. Opt in its chrome here,

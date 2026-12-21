@@ -277,13 +277,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
   readonly legacyPath = legacyImportPath;
   readonly hasLegacyLayout = hasLegacyLayout;
-  refreshingOriginal = false;
+  private originalRead?: symbol;
+  get refreshingOriginal(): boolean { return !!this.originalRead; }
   async refreshOriginal(): Promise<void> {
-    if (this.refreshingOriginal || !this.legacyImports || this.snapshot.accessInvalidated || !this.host.authenticated) return;
-    this.refreshingOriginal = true;
-    try { await this.legacyImports.load(); }
+    if (this.refreshingOriginal || !this.legacyImports || !this.showOriginal || !this.legacyRecord?.previewOnly
+      || this.editingOriginal || !this.host.authenticated || this.host.sessionVersion !== this.linkedSession
+      || this.destroyed) return;
+    const attempt = this.originalRead = Symbol();
+    try { await this.legacyImports.refreshLinkedLayout(this.logicalDeviceId); }
     catch { /* The inventory stream selects a read-only preview or removes the association. */ }
-    finally { this.refreshingOriginal = false; this.requestRender(); }
+    finally {
+      if (this.originalRead === attempt) {
+        this.originalRead = undefined;
+        this.requestRender();
+      }
+    }
   }
 
   accountState: DeviceUiConnectionState = 'idle';
@@ -844,6 +852,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.deviceSubscriptions = new Subscription();
     this.cloudAccountReady = undefined;
 
+    this.originalRead = undefined;
     this.legacyRecord = undefined;
     this.linkedSession = undefined;
     this.hasOriginal = this.creatingOriginal = this.useModern = this.editingOriginal = false;

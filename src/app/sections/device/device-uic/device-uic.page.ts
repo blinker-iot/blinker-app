@@ -140,6 +140,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private revision = 0;
   private layoutReady = false;
   private fingerprint = '';
+  private aiBindings?: string;
   private epoch = 0;
   private refreshVersion = 0;
   private readonly subscriptions = new Subscription();
@@ -221,6 +222,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   get canApply(): boolean {
+    if (this.selected === 'ai' && this.isV2 && this.aiBindings !== this.visibleBindings()) return false;
     return !this.showingOriginal && this.generationActive && !!this.selected && !!this.device && this.canEdit && !this.saving && !this.generating
       && (this.selected === 'classic' || (!!this.tiles.length && this.layoutReady
         && (!cloudConsole(this.device) || this.consoleRevision !== undefined && this.consoleSession === this.data.sessionEpoch)
@@ -403,6 +405,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
       if (version !== this.refreshVersion || epoch !== this.data.sessionEpoch) return;
       if (source) installConsole(device, source);
+      this.syncAiInputs();
 
       const record = source ? consoleLayout(source) : await this.pageLayouts.get(device.deviceName);
 
@@ -425,6 +428,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   async generate(refining = false): Promise<void> {
     if (this.showingOriginal) return;
+    this.syncAiInputs();
     const prompt = refining ? this.adjustment.trim() : this.prompt.trim() || this.selectedStyle.prompt;
 
     if (refining && (!this.generated || !this.isV2 || !prompt)) return;
@@ -465,20 +469,25 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.render();
     this.scrollToPreview();
 
+    const current = () => {
+      if (epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return false;
+      this.syncAiInputs();
+      return epoch === this.epoch;
+    };
     try {
       const options: InterfaceGenerationOptions = {
         signal: controller.signal,
         base,
         snapshot: this.isV2 ? this.snapshot : undefined,
         onProgress: message => {
-          if (epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return;
+          if (!current()) return;
 
           this.progressMessage = message;
 
           this.render();
         },
         onPreview: result => {
-          if (epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return;
+          if (!current()) return;
 
           this.tiles = this.withLiveValues(result.tiles);
           this.previewCount = result.tiles.length;
@@ -492,7 +501,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         ? this.generation.refine(prompt, this.sourceTiles, this.style, { ...options, base, snapshot: this.snapshot })
         : this.generation.generate(prompt, this.sourceTiles, this.style, options));
 
-      if (epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return;
+      if (!current()) return;
       this.tiles = this.withLiveValues(result.tiles);
       this.summary = result.summary;
       this.generationWarning = result.warning;
@@ -502,7 +511,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
       this.previousDraft = undefined;
     } catch (error) {
-      if (epoch === this.epoch && this.generationActive && owner === this.generationOwner) {
+      if (current()) {
         this.restoreDraft();
 
         this.error = interfaceGenerationErrorMessage(error)
@@ -556,6 +565,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   async apply(): Promise<void> {
+    this.syncAiInputs();
     if (!this.canApply || !this.device) return;
 
     if (this.selected === 'classic') {
@@ -654,7 +664,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (this.device && this.deviceSession !== this.data.sessionEpoch) this.retiredDevices.add(this.device);
     const candidate = this.data.device?.dict?.[this.id];
     const device = candidate && !this.retiredDevices.has(candidate) ? candidate : undefined;
-    if (device === this.device && this.deviceSession === this.data.sessionEpoch) return;
+    if (device === this.device && this.deviceSession === this.data.sessionEpoch) {
+      this.syncAiInputs();
+      return;
+    }
 
     // Inventory refresh replaces the device object, retaining config and
     // event stream for the same owner. Keep only this in-page draft. A new
@@ -691,6 +704,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       this.adjustment = '';
       this.style = 'natural';
       this.fingerprint = '';
+      this.aiBindings = undefined;
       this.summary = '';
       this.generated = false;
       this.generationWarning = undefined;
@@ -715,6 +729,9 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (device && this.isV2 && !device.config.component && !this.selected) void this.readLayout();
 
     if (device && this.isV2) {
+      if (this.selected === 'ai') this.deviceSubscriptions.add(device.subject.subscribe(event => {
+        if (event?.key === 'hiddenEndpointKeys') this.syncAiInputs();
+      }));
       this.deviceSubscriptions.add(this.deviceUi.watchConnection(device.deviceName).subscribe(state => {
         this.connectionReady = state === 'ready';
 
@@ -739,7 +756,6 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         const changed = fingerprint !== this.fingerprint;
 
         this.fingerprint = fingerprint;
-        this.sourceTiles = capabilityTiles(device, snapshot, this.selected === 'custom');
 
         if (changed) {
           this.saveEpoch++;
@@ -752,8 +768,11 @@ export class DeviceUicPage implements OnInit, OnDestroy {
           if (fingerprint && this.selected && this.connection) void this.readLayout();
         }
 
-        if (!this.generated && !this.generating) this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
-        else this.tiles = this.withLiveValues(this.tiles);
+        if (this.selected === 'ai') this.syncAiInputs(true);
+        else {
+          this.sourceTiles = capabilityTiles(device, snapshot, this.selected === 'custom');
+          this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
+        }
 
         if (this.pageVisible && this.appActive) {
           for (const field of snapshot.endpoints) {
@@ -770,6 +789,37 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (device && this.isV2 && this.selected && this.pageVisible) void this.refreshCapabilities();
 
     this.render();
+  }
+
+  // Console visibility and edit rights can change without a new device manifest.
+  // Live values never change the identity of a draft.
+  private visibleBindings(): string {
+    const snapshot = this.snapshot;
+    if (!snapshot?.manifestAccepted || snapshot.accessInvalidated || !this.canEdit || this.device?.config.disabled) return '';
+    const hidden = new Set(this.device?.config.hiddenEndpointKeys);
+    return JSON.stringify(snapshot.endpoints.filter(field => !hidden.has(field.key))
+      .map(field => [field.id, field.key, field.role, field.valueType, field.readable, field.writable]));
+  }
+
+  private syncAiInputs(updateReadings = false): void {
+    if (this.selected !== 'ai' || !this.device || !this.isV2 || !this.snapshot) return;
+    const bindings = this.visibleBindings();
+    const changed = bindings !== this.aiBindings;
+    if (!changed && !updateReadings) return;
+    this.aiBindings = bindings;
+    this.sourceTiles = bindings ? capabilityTiles(this.device, this.snapshot) : [];
+    if (changed && (this.generated || this.generating)) {
+      this.cancelGeneration();
+      this.generated = false;
+      this.summary = this.progressMessage = '';
+      this.previewCount = 0;
+      this.generationWarning = undefined;
+      this.error = this.canEdit ? '可见组件已变化，原预览无法应用。请核对当前组件后重新生成。'
+        : '当前账号已无编辑权限，原预览无法应用。';
+    }
+    this.tiles = this.generated || this.generating ? this.withLiveValues(this.tiles)
+      : arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
+    if (changed) this.render();
   }
 
   private render(): void { if (!this.destroyed) this.cd.markForCheck(); }

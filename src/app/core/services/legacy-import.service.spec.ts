@@ -122,6 +122,173 @@ describe('legacy source inventory', () => {
       expect(await coldCards()).toEqual([]);
     });
 
+  it('shows sanitized cold-start tiles immediately and waits for a verified response before allowing enrollment', async () => {
+    const simple = { ...source, sourceId: 'b'.repeat(24) };
+    const unbound = { ...full, logicalDeviceId: null };
+    const previous = harness(vi.fn().mockReturnValueOnce(page([simple, { ...summary, logicalDeviceId: null }]))
+      .mockReturnValueOnce(of({ status: 200, data: unbound })));
+    await previous.service.load();
+    await previous.service.detail(source);
+    const list = new Subject<unknown>(), live = new Subject<unknown>();
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(list).mockReturnValueOnce(live));
+    const loading = service.load();
+    expect(service.records.value.map(row => row.sourceId)).toEqual([simple.sourceId, source.sourceId]);
+    expect(service.records.value.every(row => row.previewOnly && row.snapshot.disabled && !row.snapshot.layout?.data)).toBe(true);
+    expect(service.cachedLayout(simple)).toBeUndefined();
+    const preview = service.cachedLayout(source)!;
+    expect(readOriginalDocument(preview.snapshot.layout)?.dashboard[0]['t0']).toBe('客厅');
+    expect(JSON.stringify(preview)).not.toMatch(/secret-value|sensitive|private-/);
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    const display = service.detail(source, true);
+    list.next({ status: 200, data: { items: [{ ...summary, logicalDeviceId: null }], nextCursor: null } });
+    await loading;
+    const same = service.detail(source, true);
+    live.next({ status: 200, data: unbound });
+    await expect(Promise.all([display, same])).resolves.toEqual([unbound, unbound]);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(service.records.value).toHaveLength(1);
+    expect(service.records.value[0].previewOnly).toBeUndefined();
+  });
+
+  it('keeps a preview refresh pending through the matching layout read without refetching either source', async () => {
+    const other = { ...summary, sourceId: 'b'.repeat(24), logicalDeviceId: 'device_b' };
+    const first = new Subject<unknown>(), second = new Subject<unknown>();
+    const { service, get } = harness(vi.fn().mockReturnValueOnce(page([]))
+      .mockReturnValueOnce(page([summary, other])).mockReturnValueOnce(first).mockReturnValueOnce(second));
+    await service.load();
+    const a = vi.fn(), b = vi.fn(), done = vi.fn();
+    const subA = service.linkedLayout('device_a').subscribe(a);
+    const subB = service.linkedLayout('device_b').subscribe(b);
+    try {
+      const pending = service.refreshLinkedLayout('device_a').then(done);
+      await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(4));
+      expect(done).not.toHaveBeenCalled();
+      first.next({ status: 200, data: full });
+      await pending;
+      expect(a).toHaveBeenLastCalledWith(full);
+      expect(b).toHaveBeenLastCalledWith(undefined);
+      expect(get).toHaveBeenCalledTimes(4);
+    } finally {
+      second.next({ status: 200, data: other });
+      subA.unsubscribe();
+      subB.unsubscribe();
+    }
+  });
+
+  it('does not restart or grant an enrollment read over a concurrent list completion', async () => {
+    const slow = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([source])).mockReturnValueOnce(slow)
+      .mockReturnValueOnce(page([source])));
+    await service.load();
+    const enrolling = service.enrollmentSource({ get: (p: keyof typeof source) => source[p] } as any, 'key');
+    await service.load();
+    slow.next({ status: 200, data: { ...full, logicalDeviceId: null } });
+    await expect(enrolling).rejects.toThrow('资料已更新');
+  });
+
+  it.each(['removed', 'disabled', 'reassigned', 'denied'])('withdraws a pending layout on a %s inventory', async reason => {
+    await harness(vi.fn().mockReturnValue(of({ status: 200, data: full }))).service.detail(source);
+    const list = new Subject<unknown>(), live = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(list).mockReturnValueOnce(live));
+    const invalid = vi.fn();
+    service.displayInvalidated.subscribe(invalid);
+    const loading = service.load();
+    expect(service.cachedLayout(source)?.previewOnly).toBe(true);
+    const detail = service.detail(source, true);
+    if (reason === 'denied') list.error(new HttpErrorResponse({ status: 403 }));
+    else list.next({ status: 200, data: { items: reason === 'removed' ? [] : [reason === 'disabled'
+      ? { ...summary, snapshot: { ...summary.snapshot, disabled: true } }
+      : { ...summary, logicalDeviceId: 'device_b' }], nextCursor: null } });
+    await loading.catch(() => undefined);
+    expect(invalid).toHaveBeenCalledWith(reason === 'denied' ? null : expect.objectContaining({ sourceId: source.sourceId }));
+    expect(service.cachedLayout(source)).toBeUndefined();
+    live.next({ status: 200, data: full });
+    await expect(detail).rejects.toThrow('资料已更新');
+    expect(service.cachedLayout(source)).toBeUndefined();
+  });
+
+  it('does not borrow the new binding preview for an earlier interrupted display', async () => {
+    const slow = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(slow)
+      .mockReturnValueOnce(of({ status: 200, data: full })));
+    const old = service.detail(source, true);
+    await service.detail(source);
+    slow.error(new HttpErrorResponse({ status: 0 }));
+    await expect(old).rejects.toMatchObject({ status: 0 });
+    expect(service.cachedLayout(source)?.logicalDeviceId).toBe('device_a');
+  });
+
+  it.each([401, 403, 404])('retires only the rejected source immediately and from a late page (%s)', async status => {
+    const other = { ...source, sourceCollection: 'diy_devices' as const };
+    const old = new Subject<unknown>();
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([source, other]))
+      .mockReturnValueOnce(old).mockReturnValueOnce(throwError(() => new HttpErrorResponse({ status }))));
+    await service.load();
+    const pending = service.load();
+    await expect(service.detail(source, true)).rejects.toMatchObject({ status });
+    expect(service.records.value).toEqual([other]);
+    old.next({ status: 200, data: { items: [other, source], nextCursor: null } });
+    expect(await pending).toEqual([other]);
+    expect(service.records.value).toEqual([other]);
+    expect((await coldCards()).map(row => row.sourceCollection)).toEqual(['diy_devices']);
+  });
+
+  it('keeps untouched cold layouts and their pending detail while an incremental receipt replaces another source', async () => {
+    const other = { ...full, sourceId: 'b'.repeat(24), logicalDeviceId: null };
+    const seed = harness(vi.fn().mockReturnValueOnce(of({ status: 200, data: full }))
+      .mockReturnValueOnce(of({ status: 200, data: other }))).service;
+    await seed.detail(source);
+    await seed.detail(other);
+    const oldList = new Subject<unknown>(), delayed = new Subject<unknown>();
+    const get = vi.fn().mockReturnValueOnce(oldList).mockReturnValueOnce(delayed);
+    const replacement = { ...summary, logicalDeviceId: 'device_new' };
+    const post = vi.fn().mockReturnValue(of({ status: 200, data: { results: [
+      { record: replacement }, { record: other, code: 'skipped' },
+    ] } }));
+    const service = new LegacyImportService({ get, post } as any, harness().data as any);
+    const invalidate = vi.fn();
+    service.displayInvalidated.subscribe(invalidate);
+    const listing = service.load();
+    expect(service.records.value).toHaveLength(2);
+    const pending = service.detail(other, true);
+    await service.sync('fixture', 0);
+    expect(service.cachedLayout(other)?.previewOnly).toBe(true);
+    expect(service.cachedLayout(source)).toBeUndefined();
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sourceId: source.sourceId }));
+    oldList.next({ status: 200, data: { items: [summary], nextCursor: null } });
+    await listing;
+    expect(service.records.value).toContainEqual(replacement);
+    delayed.next({ status: 200, data: other });
+    await expect(pending).resolves.toEqual(other);
+    expect(get).toHaveBeenCalledTimes(2);
+  });
+
+  it('withdraws an enabled home tile when its new detail has been disabled during a list refresh', async () => {
+    const late = new Subject<unknown>();
+    const disabled = { ...full, snapshot: { ...full.snapshot, disabled: true } };
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([summary]))
+      .mockReturnValueOnce(late).mockReturnValueOnce(of({ status: 200, data: disabled })));
+    await service.load();
+    const loading = service.load();
+    await expect(service.detail(source, true)).resolves.toEqual(disabled);
+    expect(service.records.value).toEqual([]);
+    late.next({ status: 200, data: { items: [summary], nextCursor: null } });
+    expect(await loading).toEqual([]);
+    expect(service.cachedLayout(source)).toBeUndefined();
+  });
+
+  it('retires a listed association if a display GET contradicts it instead of offering a key', async () => {
+    const { service } = harness(vi.fn().mockReturnValueOnce(page([summary]))
+      .mockReturnValueOnce(of({ status: 200, data: { ...full, logicalDeviceId: null } })));
+    await service.load();
+    const invalidate = vi.fn();
+    service.displayInvalidated.subscribe(invalidate);
+    await expect(service.detail(source, true)).rejects.toThrow('资料已更新');
+    expect(service.records.value).toEqual([]);
+    expect(service.cachedLayout(source)).toBeUndefined();
+    expect(invalidate).toHaveBeenCalledOnce();
+  });
+
   it('does not resurrect a denied directory card through an older in-flight list', async () => {
     const slow = new Subject<unknown>();
     const { service } = harness(vi.fn().mockReturnValueOnce(page([source])).mockReturnValueOnce(slow)
@@ -478,7 +645,10 @@ describe('legacy source inventory', () => {
     await service.load();
     const pending = service.load();
     const selected = await service.enrollmentSource(params, method);
+    const invalidate = vi.fn();
+    service.displayInvalidated.subscribe(invalidate);
     service.confirmEnrollment(selected, id);
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sourceId: source.sourceId }));
     const linked = { ...source, logicalDeviceId: id };
     expect(service.records.value).toEqual([linked, another]);
     old.next({ status: 200, data: { items: [], nextCursor: null } });

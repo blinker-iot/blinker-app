@@ -106,28 +106,35 @@ const fixture = {
 const item = { id: 'local-presentation-only-1', title: fixture.title, body: fixture.body,
   category: 'device_sharing', unread: true, createdAt: '2026-10-24T10:25:00.000Z',
   action: { type: 'share_invitation', invitationId: 'local-presentation-only-invitation' } };
-const feedbackBase = { feedbackTypes, feedbackType: feedbackTypes[0].value, selectedTypeLabel: feedbackTypes[0].label,
-  includeDiagnostics: true, diagnosticsLoading: false, diagnosticsNotice: '本地呈现夹具：日志预览', diagnosticsPreview: '',
-  submittedDiagnosticsPreview: '', submissionRecorded: false, submissionUnknown: false,
+const feedbackBase = { includeDiagnostics: true, diagnosticsLoading: false, submissionUnknown: false,
+  submissionRecorded: false, submittedDiagnosticsPreview: '', diagnosticsNotice: '预览无敏感信息',
+  diagnosticsPreview: '网络连接状态：暂时离线', feedbackTypes, feedbackType: feedbackTypes[0].value, selectedTypeLabel: feedbackTypes[0].label,
   title: '本地呈现夹具标题', content: fixture.body, email: '', isSubmitting: false, isDone: false, errorMessage: '' };
 const messageBase = { detailItem: null, detailLoading: false, detailError: '', actionError: '', markingAllRead: false,
-  openingInvitation: false, retryBusy: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', messages: [],
-  messageService: { hasLoaded: true, unreadUnavailable: false, errorMessage: '', hasMore: false, loadingMore: false, loading: false,
-    notificationPermissionRequired: false, notificationPending: false } };
+  openingInvitation: false, unreadTotal: 0, sharingUnreadCount: 0, initialLoading: false, pageError: '', listError: '', failedNotification: null, retryBusy: false, messages: [],
+  messageService: { retryTarget: null, unreadUnavailable: false, hasLoaded: true, errorMessage: '', hasMore: false, loadingMore: false, loading: false } };
 const pureCalls = { presentationDate, isCurrentSession: () => true,
   categoryLabel: message => message.category === 'device_sharing' ? '分享' : '消息',
   categoryTone: message => message.category === 'device_sharing' ? 'sharing' : 'generic',
   categoryIcon: message => message.category === 'device_sharing' ? 'fa-light fa-share-nodes' : 'fa-light fa-envelope',
   isDeleting: () => false };
 const states = [
-  ...['idle', 'busy', 'error', 'success'].map(name => ({ kind: 'feedback', name,
-    model: { ...feedbackBase, formLocked: name === 'busy', isSubmitting: name === 'busy', isDone: name === 'success', errorMessage: name === 'error' ? fixture.failure : '' } })),
+  ...['idle', 'no-diagnostics', 'busy', 'error', 'success'].map(name => ({ kind: 'feedback', name,
+    model: { ...feedbackBase, includeDiagnostics: name !== 'no-diagnostics', formLocked: name === 'busy', isSubmitting: name === 'busy', isDone: name === 'success', errorMessage: name === 'error' ? fixture.failure : '' } })),
   { kind: 'messages', name: 'loading', model: { ...messageBase, initialLoading: true } },
   { kind: 'messages', name: 'empty', model: { ...messageBase } },
-  { kind: 'messages', name: 'error', model: { ...messageBase, pageError: fixture.failure } },
+  { kind: 'messages', name: 'error', model: { ...messageBase, pageError: fixture.failure, listError: fixture.failure } },
+  ...['notification-error', 'notification-refreshed', 'notification-counter-error', 'notification-cold-offline'].map(name => ({
+    kind: 'messages', name, model: { ...messageBase, failedNotification: { id: 'outside-first-page' },
+      messages: name === 'notification-error' || name === 'notification-cold-offline' ? [] : [item],
+      listError: name === 'notification-cold-offline' ? fixture.failure : '',
+      messageService: { ...messageBase.messageService, unreadUnavailable: name === 'notification-counter-error',
+        retryTarget: name === 'notification-error' ? { detailId: 'outside-first-page' } : null,
+        errorMessage: name === 'notification-error' ? fixture.failure : '' } },
+  })),
   ...['list', 'list-error'].map(name => ({ kind: 'messages', name,
     model: { ...messageBase, messages: [item, { ...item, id: 'local-presentation-only-2', category: 'generic', unread: false, action: null }],
-      unreadTotal: 1, sharingUnreadCount: 1,
+      unreadTotal: 1, sharingUnreadCount: 1, listError: name === 'list-error' ? fixture.failure : '', actionError: name === 'list-error' ? fixture.failure : '',
       messageService: { ...messageBase.messageService, errorMessage: name === 'list-error' ? fixture.failure : '' } } })),
   ...['detail-loading', 'detail', 'detail-error'].map(name => ({ kind: 'messages', name,
     model: { ...messageBase, detailItem: item, detailLoading: name === 'detail-loading', detailError: name === 'detail-error' ? fixture.failure : '' } })),
@@ -150,7 +157,7 @@ const server = createServer((request, response) => {
   const pathname = decodeURIComponent(new URL(request.url, 'http://127.0.0.1').pathname);
   if (pathname === '/') {
     response.setHeader('Content-Type', 'text/html');
-    response.end('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/fontawesome6/css/all.min.css"></head><body></body></html>'); return;
+    response.end('<!doctype html><html><head><link rel="icon" href="data:,"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/fontawesome6/css/all.min.css"></head><body></body></html>'); return;
   }
   let file;
   if (/^\/ionic\/[\w./-]+\.(js|svg)$/.test(pathname) && !pathname.includes('..')) file = new URL('node_modules/@ionic/core/' + pathname.slice(7), root);
@@ -195,7 +202,10 @@ try {
         }
         // Reflect Angular's ngModel property binding for static native controls.
         // No input/change/submit event, storage owner or service is installed.
-        for (const input of host.querySelectorAll('input,textarea')) input.value = input.getAttribute('value') ?? '';
+        for (const input of host.querySelectorAll('input,textarea')) {
+          if (input.type === 'checkbox') input.checked = input.getAttribute('value') === 'true';
+          else input.value = input.getAttribute('value') ?? '';
+        }
       }, { environment, kind: state.kind, html, globalCss, pageCss: css[state.kind] });
       await page.waitForFunction(() => [...document.querySelectorAll('ion-header,ion-toolbar,ion-title,ion-buttons,ion-button,ion-back-button,ion-content')]
         .every(node => node.classList.contains('hydrated')));
@@ -226,7 +236,10 @@ try {
           return boxes;
         };
         const targets = [...host.querySelectorAll('button,input,textarea,ion-button,ion-back-button')].map(element => {
-          const target = box(element.closest('label.diagnostics-choice') ?? element);
+          // A native checkbox receives taps through its enclosing label.
+          const label = element.type === 'checkbox' ? element.closest('label') : null;
+          if (element.type === 'checkbox') check(label?.control === element, 'Missing tappable checkbox label');
+          const target = box(label ?? element);
           check(target.width >= 47.5 && target.height >= 47.5, `${element.localName}.${element.className}: touch target below48px`);
           check(target.x >= -.5 && target.right <= environment.width + .5, `${element.localName}.${element.className}: target outside width`);
           if (element.localName.startsWith('ion-')) {
@@ -236,7 +249,7 @@ try {
           return { tag: element.localName, className: element.className, ...target, disabled: !!element.disabled };
         });
         const essentialSelectors = kind === 'feedback'
-          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.diagnostics-choice,.diagnostics-note,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.success-card h1,.success-card p'
+          ? '.section-label,.type-title strong,.type-copy small,.field-label,.field-count,.feedback-tips p,.form-error span,.primary-action,.draft-hint,.diagnostics-choice span,.diagnostics-refresh,.diagnostics-note,.success-card h1,.success-card p'
           : '.status-banner span,.status-banner button,.message-state strong,.message-state button,.message-summary,.message-category,.message-title,.message-meta time,.inbox-hint,.message-detail-card h1,.message-detail-card p,.message-detail-card time,.detail-category,.detail-status';
         const texts = [...host.querySelectorAll(essentialSelectors)].map(element => {
           const style = getComputedStyle(element), bounds = box(element), text = element.textContent.trim();
@@ -275,6 +288,10 @@ try {
           const done = stateName === 'success', busy = stateName === 'busy';
           check(host.querySelectorAll('.success-card').length === Number(done), 'Success state must use actual template branch');
           if (!done) {
+            const attached = stateName !== 'no-diagnostics';
+            check(host.querySelector('.diagnostics-choice input')?.checked === attached, 'Diagnostics checkbox differs from draft');
+            check(!!host.querySelector('.diagnostics-preview') === attached, 'Diagnostics visibility differs from draft');
+            check(!!host.querySelector('.diagnostics-refresh') === attached, 'Unexpected diagnostics refresh state');
             check(host.querySelectorAll('.type-option').length === 4, 'Actual feedback type options missing');
             check([...host.querySelectorAll('.type-option,input,textarea,.primary-action')].every(element => element.disabled === busy), 'Busy form disabled contract changed');
             check(host.querySelectorAll('[role=radio][aria-checked=true]').length === 1, 'Exactly one actual feedback type selected');
@@ -306,6 +323,26 @@ try {
             }
           }
         } else {
+          if (stateName === 'error') check(!!host.querySelector('[data-testid=message-error]'), 'List retry is missing');
+          if (stateName.startsWith('notification-')) {
+            const hint = host.querySelector('[data-testid=notification-open-error]');
+            const buttons = [...host.querySelectorAll('main button')];
+            const reopen = buttons.filter(b => b.textContent.trim() === '重试打开');
+            check(hint && reopen.length === 1 && hint.contains(reopen[0]) && !reopen[0].disabled, 'Notification retry is not reachable');
+            check(buttons.filter(b => b.textContent.trim() === '重试').length === (stateName === 'notification-counter-error' || stateName === 'notification-cold-offline' ? 1 : 0),
+              'Counter and notification must have distinct retry buttons');
+            if (reopen.length) {
+              const b = box(reopen[0]);
+              const cancel = hint.querySelector('.cancel-review');
+              check(!!cancel, 'Notification cancellation is missing');
+              if (cancel) {
+                const c = box(cancel);
+                check(Math.max(c.x - b.right, b.x - c.right, c.y - b.bottom, b.y - c.bottom) >= 7,
+                  'Notification actions require touch separation even without flex gap');
+              }
+              check(reopen[0].contains(document.elementFromPoint(b.x + b.width / 2, b.y + b.height / 2)), 'Notification retry is obscured');
+            }
+          }
           const items = [...host.querySelectorAll('.message-open')];
           for (const item of items) {
             const copy = item.querySelector('.message-copy'), meta = item.querySelector('.message-meta'), title = item.querySelector('.message-title'), preview = item.querySelector('.message-preview');

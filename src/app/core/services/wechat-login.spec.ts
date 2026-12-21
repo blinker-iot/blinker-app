@@ -65,6 +65,7 @@ describe('WeChat native login', () => {
 
   afterEach(() => {
     try { http.verify(); } finally {
+      vi.useRealTimers();
       TestBed.resetTestingModule();
       vi.restoreAllMocks();
     }
@@ -104,6 +105,34 @@ describe('WeChat native login', () => {
     expect(data.auth).toBeNull();
     expect(SecureStorage.set).not.toHaveBeenCalled();
   }
+
+  it.each(['login', 'bind'] as const)('bounds a stalled native probe for direct %s and allows a fresh attempt', async mode => {
+    if (mode === 'bind') await verifyEmail();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let resolve!: (value: { value: boolean }) => void;
+    vi.mocked(Wechat.isInstalled).mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const submit = () => mode === 'bind' ? service.bindWechatForLogin() : service.loginWithWechat();
+    const first = submit();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await first).toBe(mode === 'bind' ? 'failed' : false);
+    expect(service.emailNeedsWechatBinding).toBe(mode === 'bind');
+    resolve({ value: true });
+    await vi.advanceTimersByTimeAsync(0);
+    http.expectNone(API.AUTH.WECHAT_MOBILE_START);
+    expect(Wechat.login).not.toHaveBeenCalled();
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+
+    vi.useRealTimers();
+    const retry = submit();
+    await settle();
+    expect(Wechat.isInstalled).toHaveBeenCalledTimes(2);
+    http.expectOne(API.AUTH.WECHAT_MOBILE_START).flush({ status: 200, data: startData });
+    await settle();
+    http.expectOne(mode === 'bind' ? API.AUTH.WECHAT_MOBILE_BIND : API.AUTH.WECHAT_MOBILE_LOGIN)
+      .flush({ status: 200, data: tokens });
+    expect(await retry).toBe(mode === 'bind' ? 'success' : true);
+    expect(Wechat.login).toHaveBeenCalledOnce();
+  });
 
   it.each([true, false])('uses the binding screen guard after leaving email verification (binding active: %s)', async (stillBinding) => {
     await attemptUnboundLogin();

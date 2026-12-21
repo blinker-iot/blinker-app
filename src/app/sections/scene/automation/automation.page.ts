@@ -212,7 +212,10 @@ export class AutomationPage {
   async query(intent: AutomationIntent): Promise<void> {
     const generation = this.generation;
     await this.automation.recover(intent);
-    if (generation === this.generation && !this.automation.state().error && this.automation.state().detail?.rule.ruleId === intent.ruleId) this.setView('detail');
+    if (generation !== this.generation) return;
+    const { detail, error } = this.automation.state();
+    if (!detail && this.view === 'detail') this.backToList();
+    else if (!error && detail?.rule.ruleId === intent.ruleId) this.setView('detail');
   }
   async retry(intent: AutomationIntent): Promise<void> {
     const generation = this.generation;

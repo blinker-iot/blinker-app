@@ -208,21 +208,61 @@ describe('registered imports in the home device list', () => {
     expect(f.control).not.toHaveBeenCalled();
   });
 
-  it('counts only rendered offline sources and refreshes both inventories from the same surface', async () => {
+  it('keeps both the preview and the other source for an ambiguous offline target across refresh', async () => {
     const f = await render();
     f.data.device.list = []; f.data.deviceDataLoader.next(true);
-    f.records.next([{ ...linked, previewOnly: true }, { ...linked, sourceId: '2'.repeat(24) }]);
+    const other = { ...linked, sourceId: '2'.repeat(24) };
+    f.records.next([{ ...linked, previewOnly: true }, other]);
     await f.settle();
-    expect(f.root.querySelectorAll('a.source')).toHaveLength(1);
-    expect(f.root.querySelector('a.source')?.textContent).toContain('打开本机预览');
-    expect(f.count()).toBe('共 1 个设备');
+    const sources = f.root.querySelectorAll('a.source');
+    expect(sources).toHaveLength(2);
+    expect(sources[0].getAttribute('href')).toBe('/legacy-device-migration/devices/' + linked.sourceId);
+    expect(sources[0].textContent).toContain('打开本机预览');
+    expect(sources[1].getAttribute('href')).toBe('/legacy-device-migration/devices/' + other.sourceId);
+    expect(sources[1].textContent).not.toContain('打开本机预览');
+    expect(f.count()).toBe('共 2 个设备');
     f.load.mockRejectedValueOnce({ status: 0 });
     await f.zone.refresh(); await f.settle();
     expect(f.reload).toHaveBeenCalledOnce();
     expect(f.load).toHaveBeenCalledTimes(2);
     expect(f.root.querySelector('.import-notice')?.textContent).toContain('暂时无法更新');
-    expect(f.count()).toBe('共 1 个设备');
+    expect(f.count()).toBe('共 2 个设备');
     expect(f.control).not.toHaveBeenCalled();
+  });
+
+  it('keeps each ambiguous source route when the directory arrives and collapses only the unique link', async () => {
+    const f = await render();
+    const other = { ...linked, sourceCollection: 'diy_devices' as const };
+    const unique = { ...linked, sourceId: '3'.repeat(24), logicalDeviceId: 'device-b' };
+    const paths = ['/legacy-device-migration/devices/', '/legacy-device-migration/diy_devices/']
+      .map(prefix => prefix + linked.sourceId);
+    const sources = () => Array.from(f.root.querySelectorAll<HTMLAnchorElement>('a.source'));
+    const links = () => sources().map(link => link.getAttribute('href'));
+    f.data.device.list = ['device-b']; f.data.deviceDataLoader.next(true);
+    f.records.next([linked, other, unique]); await f.settle();
+    expect(links()).toEqual(paths);
+    expect(f.count()).toBe('共 3 个设备');
+
+    f.data.device.list = ['device-a', 'device-b']; f.data.deviceDataLoader.next(true); await f.settle();
+    expect(links()).toEqual(paths);
+    expect(f.count()).toBe('共 4 个设备');
+    expect(f.card().classList.contains('legacy-linked')).toBe(false);
+    expect(f.card().querySelector('img.device-art')).toBeNull();
+    expect(f.card('device-b').classList.contains('legacy-linked')).toBe(true);
+
+    const route = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    for (const source of sources()) source.click();
+    expect(route.mock.calls.map(([url]) => url.toString())).toEqual(paths);
+    expect(f.navigate).not.toHaveBeenCalled();
+    expect(f.control).not.toHaveBeenCalled();
+
+    f.records.next([other, linked, unique]); await f.settle();
+    expect(links()).toEqual([...paths].reverse());
+    expect(f.card().classList.contains('legacy-linked')).toBe(false);
+    f.records.next([linked, unique]); await f.settle();
+    expect(links()).toEqual([]);
+    expect(f.count()).toBe('共 2 个设备');
+    expect(f.card().querySelector('img.device-art')?.getAttribute('src')).toBe(illustration);
   });
 
   it('replaces the source with a single live card, preserving the current name, status and ordinary device route', async () => {

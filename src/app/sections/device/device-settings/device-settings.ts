@@ -236,9 +236,10 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
       accountId, authority: API.BASE_URL, sessionEpoch: this.dataService.sessionEpoch,
     }, this.id));
     const entry = taskEntryState(this.device, selected);
-    // An explicit binding still selects BLE on Wi-Fi cards. An unsealed
-    // profile cannot enter the Timer route or fall back to Cloud.
-    if (entry.available && selected && !this.taskProfile?.sealed) {
+    // An explicit binding selects BLE even on Wi-Fi cards. Match the routed
+    // view's platform and deployment checks without falling back to Cloud.
+    if (entry.available && selected && (!this.taskProfile?.sealed
+      || !environment.deployment.directAccess || !Capacitor.isNativePlatform())) {
       return { available: false, description: '蓝牙定时暂不可用，当前版本尚未为此设备开放。' };
     }
     return entry;

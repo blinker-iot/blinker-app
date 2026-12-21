@@ -1,10 +1,11 @@
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable, OnDestroy } from '@angular/core';
 import { KeychainAccess, SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { App } from '@capacitor/app';
 import { Capacitor, type PluginListenerHandle } from '@capacitor/core';
 import { PushNotifications } from '@capacitor/push-notifications';
 import CryptoJS from 'crypto-js';
-import { EMPTY, filter, firstValueFrom, from, type Observable, skip, Subject, Subscription, timeout } from 'rxjs';
+import { EMPTY, filter, firstValueFrom, from, type Observable, skip, Subject, Subscription, takeUntil, timeout } from 'rxjs';
 import { environment } from '../../../environments/environment';
 import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
@@ -24,12 +25,15 @@ interface Installation extends Owner {
   retired?: boolean;
   tokenInUse?: boolean;
 }
-interface Hint { installation: string; message: string; tap: boolean }
+interface Hint { installation: string; message: string; tap: boolean; stillOpen?: () => boolean }
 interface RecordEnvelope {
   status: number;
   data: { installation: { platform: string; state: string; id: string; installationId: string } };
 }
 const STORAGE_KEY = 'ios-apns-installation-v1';
+const IOS_BUNDLE = 'tech.diandeng.iot';
+const LEGACY_BUNDLE = 'iot.diandeng.tech';
+type PushBundle = typeof IOS_BUNDLE | typeof LEGACY_BUNDLE;
 const ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const DEVICE_TOKEN = /^(?:[0-9a-f]{2}){16,256}$/i;
 const IO_MS = 10_000;
@@ -61,6 +65,7 @@ function bounded<T>(promise: Promise<T>): Promise<T> {
 export class NtfyService implements OnDestroy {
   private readonly incoming = new Subject<string>();
   private readonly actions = new Subject<string>();
+  private readonly sessionEnded = new Subject<void>();
   readonly messageIds$ = this.incoming.asObservable();
   // APNs has no app-owned stream. Foreground and push events already refresh the inbox.
   readonly inboxRecovered$: Observable<() => boolean> = EMPTY;
@@ -68,7 +73,7 @@ export class NtfyService implements OnDestroy {
 
   private subscriptions?: Subscription;
   private ready = Promise.resolve();
-  private readonly seen = new Set<string>();
+  private readonly seen = new Map<string, Hint>();
   private hints: Hint[] = [];
   private destroyed = false;
   private logoutEpoch?: number;
@@ -173,6 +178,7 @@ export class NtfyService implements OnDestroy {
   }
 
   private forget(): void {
+    this.sessionEnded.next();
     this.waiting?.();
     this.session = undefined;
     this.installation = undefined;
@@ -227,6 +233,8 @@ export class NtfyService implements OnDestroy {
           this.hints = [];
           return;
         }
+        const bundleId = await this.pushBundle();
+        if (!valid()) return;
         let permission = await bounded(PushNotifications.checkPermissions());
         if (!valid()) return;
         const prompt = this.canPrompt && permission.receive === 'prompt';
@@ -255,7 +263,7 @@ export class NtfyService implements OnDestroy {
         // Only the registration event carries the APNs token.
         const token = await this.requestToken();
         if (!valid() || record !== this.installation) return;
-        if (token) await this.bind(session, record, token);
+        if (token) await this.bind(session, record, token, bundleId);
         else this.verified = false;
       } catch {
         if (this.current(session)) this.verified = false;
@@ -271,6 +279,14 @@ export class NtfyService implements OnDestroy {
       { account, authority, region, key, installationId, ...(serverId ? { serverId } : {}),
         ...(retired ? { retired: true } : {}), ...(tokenInUse ? { tokenInUse: true } : {}) },
       false, false, KeychainAccess.whenUnlockedThisDeviceOnly));
+  }
+
+  // The same web bundle can run in either native app. Never infer the APNs
+  // topic from the web build, and don't hold up logout if the bridge stalls.
+  private async pushBundle(): Promise<PushBundle> {
+    const { id } = await firstValueFrom(from(App.getInfo()).pipe(timeout(IO_MS), takeUntil(this.sessionEnded)));
+    if (id !== IOS_BUNDLE && id !== LEGACY_BUNDLE) throw new Error('Unsupported iOS bundle');
+    return id;
   }
 
   private requestToken(): Promise<string | undefined> {
@@ -302,9 +318,11 @@ export class NtfyService implements OnDestroy {
       if (!this.current(session) || this.installation !== record || record.retired || record.tokenInUse
         || !record.serverId || !this.visibility.active.value) return;
       try {
+        const bundleId = await this.pushBundle();
+        if (!this.current(session) || this.installation !== record || !this.visibility.active.value) return;
         const permission = await bounded(PushNotifications.checkPermissions());
         if (!this.current(session)) return;
-        if (permission.receive === 'granted') await this.bind(session, record, token);
+        if (permission.receive === 'granted') await this.bind(session, record, token, bundleId);
         else this.verified = false;
       } catch { if (this.current(session)) this.verified = false; }
     });
@@ -321,7 +339,7 @@ export class NtfyService implements OnDestroy {
     return row.id;
   }
 
-  private async bind(session: Session, record: Installation, token: string): Promise<void> {
+  private async bind(session: Session, record: Installation, token: string, bundleId: PushBundle): Promise<void> {
     const valid = () => this.current(session) && this.installation === record && !record.retired;
     // Capacitor origins may not expose SubtleCrypto. The fingerprint lives
     // only for this JS session and is never used as an access credential.
@@ -337,7 +355,8 @@ export class NtfyService implements OnDestroy {
       try {
         const response = await firstValueFrom(this.http.post<RecordEnvelope>(
           API.NOTIFICATION_INSTALLATIONS.COLLECTION,
-          { installationId: record.installationId, platform: 'ios', deviceToken: token },
+          { installationId: record.installationId, platform: 'ios', deviceToken: token,
+            ...(bundleId === IOS_BUNDLE ? { bundleId } : {}) },
           { observe: 'response', headers: { 'Idempotency-Key': record.key },
             context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) },
         ).pipe(timeout(IO_MS)));
@@ -382,7 +401,13 @@ export class NtfyService implements OnDestroy {
     const hint = { installation, message, tap };
     // The retained launch action can precede account restore. Keep only
     // bounded opaque IDs, never an alert, URL, credentials or native payload.
-    if (this.hints.length >= 32) this.hints.shift();
+    if (this.hints.length >= 32) {
+      // Passive refresh hints can be recovered from the inbox. They must
+      // not evict a user's explicit action while the app is resuming.
+      const passive = this.hints.findIndex(item => !item.tap);
+      if (passive < 0 && !tap) return;
+      this.hints.splice(Math.max(0, passive), 1);
+    }
     this.hints.push(hint);
     this.flush();
   }
@@ -394,12 +419,40 @@ export class NtfyService implements OnDestroy {
     for (const hint of this.hints.splice(0)) {
       if (!this.current(session) || !this.verified || !this.visibility.active.value) break;
       if (hint.installation !== this.installation?.serverId || this.installation.retired) continue;
-      const key = (hint.tap ? 'tap.' : 'inbox.') + hint.message;
-      if (this.seen.has(key)) continue;
-      this.seen.add(key);
-      if (this.seen.size > 128) this.seen.delete(this.seen.values().next().value!);
+      const key = (hint.tap ? 'tap.' : 'inbox.') + hint.installation + '.' + hint.message;
+      const prior = this.seen.get(key);
+      // A bridge replay while routing, or a second callback for the open
+      // detail, is a duplicate. An explicit tap after leaving it is not.
+      if (prior && (!prior.stillOpen || prior.stillOpen())) continue;
+      if (prior) this.seen.delete(key);
+      this.seen.set(key, hint);
+      if (this.seen.size > 128) {
+        // Keep the bounded history, preferring to evict an inbox entry or
+        // a completed tap whose detail is no longer open.
+        let oldest = this.seen.keys().next().value!;
+        for (const [id, item] of this.seen) {
+          if (!item.tap || item.stillOpen?.() === false) { oldest = id; break; }
+        }
+        this.seen.delete(oldest);
+      }
       (hint.tap ? this.actions : this.incoming).next(hint.message);
     }
+  }
+
+  /** A cancelled navigation must not swallow the user's next explicit tap. */
+  trackNotificationNavigation(messageId: string, opened: Promise<boolean>, stillOpen?: () => boolean): void {
+    const key = 'tap.' + this.installation?.serverId + '.' + messageId;
+    const attempt = this.seen.get(key);
+    if (!attempt) return;
+    const release = () => {
+      // A prior navigation can finish after logout, a new tap or eviction.
+      // Never clear a newer attempt or route an old action into a new session.
+      if (this.seen.get(key) === attempt) this.seen.delete(key);
+    };
+    void opened.then(success => {
+      if (!success) release();
+      else if (this.seen.get(key) === attempt) attempt.stillOpen = stillOpen;
+    }, release);
   }
 
   private async stopLocal(record?: Installation): Promise<boolean> {

@@ -1,4 +1,4 @@
-import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { NgTemplateOutlet } from '@angular/common';
 import { HttpErrorResponse } from '@angular/common/http';
@@ -23,6 +23,7 @@ import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { DeviceUiConnection, DeviceUiEndpoint, DeviceUiPort, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { generateAutomaticPageLayout } from '../../../core/device-v2/automatic-page-layout';
 import {
   generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayout, PageLayoutWidget, parsePageLayout,
 } from '../../../core/device-v2/page-layout';
@@ -37,12 +38,27 @@ import { DeviceV2PageLayoutRecord, DeviceV2PageLayoutService } from '../../../co
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageLayoutPanelComponent, PanelCard } from '../../../device/v2/panel/page-layout-panel';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
+import { distinguishFieldLabels } from '../widget-inspector/widget-labels';
+
+class ConsoleEditDenied extends Error {}
 
 interface AliasSession {
   device: BlinkerDevice;
   account: DeviceV2AccountContext;
   scope: AuthSessionScope;
   manifest: string;
+}
+
+interface StyleDraft {
+  widget: PageLayoutWidget;
+  layout: PageLayout;
+  revision: number;
+  consoleRevision?: number;
+  context?: DeviceV2AccountContext;
+  invalid?: boolean;
+  conflicted?: boolean;
+  reading?: boolean;
+  latest?: { source: DeviceConsole; layout: PageLayout; widget: PageLayoutWidget };
 }
 
 @Component({
@@ -75,6 +91,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   aliasNeedsReload = false;
   private aliasGeneration = 0;
   private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
+  private pendingAliasRead?: AliasSession;
   private pageActive = true;
 
   get canEditAliases(): boolean {
@@ -100,6 +117,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.aliasError = '';
     this.aliases = undefined;
     this.aliasEditor = undefined;
+    this.pendingAliasRead = undefined;
   }
 
   cancelAliases(): void {
@@ -156,6 +174,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     try {
       const session = { device: this.device!, manifest: this.snapshot!.manifestFingerprint!,
         account: captureDeviceV2AccountContext(this.data, API.BASE_URL), scope: captureAuthSessionScope() };
+      this.pendingAliasRead = session;
       const result = await this.management.getDisplayMetadataV2(this.id);
       if (generation !== this.aliasGeneration) return;
       if (!this.aliasCurrent(session)) return this.resetAliases();
@@ -163,7 +182,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     } catch (error) {
       if (generation === this.aliasGeneration) this.aliasFailure(error, false);
     } finally {
-      if (generation === this.aliasGeneration) { this.aliasBusy = false; this.cd.markForCheck(); }
+      if (generation === this.aliasGeneration) {
+        this.pendingAliasRead = undefined;
+        this.aliasBusy = false;
+        this.cd.markForCheck();
+      }
     }
   }
 
@@ -202,13 +225,26 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   error = '';
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
-  editing?: { widget: PageLayoutWidget; layout: PageLayout; revision: number; consoleRevision?: number;
-    context?: DeviceV2AccountContext; invalid?: boolean; conflicted?: boolean };
+  editing?: StyleDraft;
+  styleHint?: { key: string; message: string };
+
+  @ViewChild('styleMessage')
+  set styleMessage(message: ElementRef<HTMLElement> | undefined) {
+    // An alias form can put the first row several screens above this field.
+    message?.nativeElement.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+  }
 
   private connection?: DeviceUiConnection;
+  private connectionAttempt?: 'pending' | 'ready' | 'failed';
   private stateSubscription?: Subscription;
   private readonly subscriptions = new Subscription();
   private destroyed = false;
+  // Revocation ends this subscription. A later grant can refer to the same
+  // device and account, but must not accept a reply from before revocation.
+  private accessGeneration = 0;
+  private accessCurrent(generation: number): boolean {
+    return !this.destroyed && generation === this.accessGeneration && !this.snapshot?.accessInvalidated;
+  }
   private consoleRevision?: number;
   private consoleContext?: DeviceV2AccountContext;
 
@@ -229,17 +265,27 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     return !!this.snapshot?.manifestAccepted && !this.snapshot.accessInvalidated && !this.snapshot.fromCache;
   }
 
+  get connectionHint(): string {
+    if (this.loading || this.saving || this.error || this.aliasError || !this.configReady || !this.connection
+      || this.snapshot?.accessInvalidated || this.writable) return '';
+    // A ready connection alone cannot turn cached fields into live capabilities.
+    const state = this.connectionAttempt === 'pending' ? '正在连接设备'
+      : this.connectionAttempt === 'failed' ? '暂未连上设备' : '设备功能尚未同步';
+    if (this.editing) return state + '，暂时无法保存。';
+    return state + (this.snapshot?.fromCache ? '，仅可查看缓存。' : '。');
+  }
+
   private fieldName(field: DeviceUiEndpoint, title?: string): string {
     return capabilityDisplayName(this.device, { key: field.key, kind: field.manifestKind,
       type: field.manifestType, valueType: field.valueType }, title === field.key ? undefined : title);
   }
 
-  get rows(): { key: string; title: string; visible: boolean; alias?: CapabilityDisplayMetadata }[] {
+  get rows(): { key: string; title: string; baseLabel?: string; visible: boolean; alias?: CapabilityDisplayMetadata }[] {
     const snapshot = this.snapshot;
     if (!snapshot?.manifestAccepted || !snapshot.manifestFingerprint || snapshot.accessInvalidated) return [];
     const fields = new Map(snapshot.endpoints.map(item => [item.key, item]));
     const aliases = new Map(this.aliases?.capabilities.map(item => [item.key, item]));
-    return generateDefaultPageLayout(snapshot).widgets.map(widget => {
+    const rows = generateDefaultPageLayout(snapshot).widgets.map(widget => {
       const key = widget.endpointKey;
       const field = fields.get(key)!;
       const alias = aliases.get(key);
@@ -250,6 +296,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         alias: alias && alias.kind === field.manifestKind && alias.type === field.manifestType ? alias : undefined,
       };
     });
+    return distinguishFieldLabels(rows, 'title');
   }
 
   // Keep metadata fields without a matching widget editable in their own
@@ -312,6 +359,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   dismissEditor(): void {
     this.releaseEditorViewport?.();
+    if (this.editing?.conflicted && !this.configReady) {
+      this.error = '组件配置已在其他位置更新，请重新读取后再编辑。';
+    }
     this.editing = undefined;
   }
 
@@ -326,6 +376,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           && current.subject === this.device.subject) {
           this.device = current;
           if (this.aliasEditor) this.aliasEditor.session.device = current;
+          if (this.pendingAliasRead) this.pendingAliasRead.device = current;
         }
         if (!loaded || !this.canEditAliases || (this.aliasEditor && !this.aliasCurrent(this.aliasEditor.session))) {
           this.resetAliases();
@@ -341,6 +392,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async load(): Promise<void> {
+    this.styleHint = undefined;
     const device = this.data.getDevice(this.id) as BlinkerDevice | undefined;
     if (!device || device.config.mode !== 'bbp2' || device.config.isShared) {
       this.error = '仅设备所有者可以配置组件。';
@@ -354,6 +406,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.consoleRevision = undefined;
     this.consoleContext = undefined;
     this.error = '';
+    const access = this.accessGeneration;
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       if (!this.connection) {
@@ -361,24 +414,33 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         this.stateSubscription = this.deviceUi.watchState(this.id).subscribe(snapshot => {
           const changed = this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint;
           this.snapshot = snapshot;
-          if (changed || !this.writable) this.resetAliases();
+          if (changed || !this.writable) {
+            this.styleHint = undefined;
+            this.resetAliases();
+          }
           if (snapshot.accessInvalidated) {
+            this.accessGeneration++;
+            this.consoleRevision = undefined;
+            this.consoleContext = undefined;
             this.editing = undefined;
             this.layout = undefined;
             this.configReady = false;
-            this.error = '访问权限已失效，请重新读取。';
+            this.error = '访问权限已失效，请返回设备列表。';
           }
           this.cd.markForCheck();
         });
-        this.connection = this.deviceUi.openConnection(this.id);
-        void this.connection.ready.catch(() => {
-          if (!this.destroyed && !this.snapshot?.manifestAccepted) {
-            this.error = '设备能力尚未就绪，请连接设备后重试。';
-            this.cd.markForCheck();
-          }
-        });
+        if (!this.accessCurrent(access)) return;
+        const connection = this.connection = this.deviceUi.openConnection(this.id);
+        this.connectionAttempt = 'pending';
+        const settle = (state: 'ready' | 'failed') => {
+          if (this.destroyed || this.connection !== connection) return;
+          this.connectionAttempt = state;
+          this.cd.markForCheck();
+        };
+        void connection.ready.then(() => settle('ready'), () => settle('failed'));
       }
 
+      if (!this.accessCurrent(access)) return;
       let config: { hiddenEndpointKeys?: string[] } | undefined;
       let record: DeviceV2PageLayoutRecord | null;
       if (cloudConsole(device)) {
@@ -392,14 +454,19 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         ]);
       }
       assertDeviceV2AccountContext(this.data, context);
-      if (this.destroyed) return;
+      if (!this.accessCurrent(access)) return;
       if (!config) throw new Error('config-unavailable');
 
       device.config.hiddenEndpointKeys = config.hiddenEndpointKeys ?? [];
       this.layout = record?.layout;
       this.configReady = true;
-    } catch {
-      if (!this.destroyed) this.error = '读取组件配置失败，请重试。';
+    } catch (error) {
+      if (this.accessCurrent(access)) {
+        const denied = error instanceof ConsoleEditDenied
+          || (error instanceof GatewayHttpError && error.httpStatus === 403)
+          || (error instanceof HttpErrorResponse && error.status === 403);
+        this.error = denied ? '当前账号没有组件配置权限。' : '读取组件配置失败，请重试。';
+      }
     } finally {
       this.loading = false;
       if (!this.destroyed) this.cd.markForCheck();
@@ -414,9 +481,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     const previouslyVisible = !hidden.has(key);
     const consoleRevision = this.consoleRevision;
     if (visible === previouslyVisible) return;
+    this.styleHint = undefined;
 
     this.saving = true;
     this.error = '';
+    const access = this.accessGeneration;
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       let restoredLayout: PageLayout | undefined;
@@ -430,13 +499,15 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           ? this.layout ? { layout: this.layout, revision: this.layout.revision, manifestFingerprint: this.layout.manifestFingerprint } : null
           : await this.readLayout();
         assertDeviceV2AccountContext(this.data, context);
-        if (this.destroyed) return;
-        const layout = record
-          ? record.manifestFingerprint === this.snapshot.manifestFingerprint
+        if (!this.accessCurrent(access)) return;
+        // Empty layouts render automatically. Persisting just the unhidden
+        // field would replace every other automatically displayed card.
+        const layout = !record?.layout.widgets.length ? undefined
+          : record.manifestFingerprint === this.snapshot.manifestFingerprint
             ? { ...record.layout, widgets: [...record.layout.widgets] }
-            : migratePageLayout(record.layout, this.snapshot)
-          : generateDefaultPageLayout(this.snapshot);
-        if (record && !layout.widgets.some(widget => widget.endpointKey === key)) {
+            : migratePageLayout(record.layout, this.snapshot);
+        if (record && layout && !layout.widgets.some(widget =>
+          widget.endpointKey === key || widget.extraKeys?.includes(key))) {
           const widget = generateDefaultPageLayout(this.snapshot).widgets.find(item => item.endpointKey === key);
           if (widget) {
             let widgetId = widget.widgetId;
@@ -448,6 +519,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
               restoredRevision = record.revision;
             } else {
               const saved = await this.layouts.saveCandidate(this.id, layout, this.snapshot.endpoints, record.revision);
+              if (!this.accessCurrent(access)) return;
               this.layout = saved.layout;
             }
           }
@@ -458,7 +530,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       }
 
       assertDeviceV2AccountContext(this.data, context);
-      if (this.destroyed) return;
+      if (!this.accessCurrent(access)) return;
       const hiddenEndpointKeys = [...hidden];
       if (cloudConsole(device)) {
         // Console owns both fields: restore a missing widget and its visibility
@@ -467,17 +539,18 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           ...(restoredLayout ? { layout: restoredLayout } : {}),
           uiConfig: { hiddenEndpointKeys },
         }, context, consoleRevision, restoredRevision);
+        if (!this.accessCurrent(access)) return;
         this.layout = consoleLayout(source)?.layout;
       } else if (!await this.devices.saveDeviceConfig(device, { hiddenEndpointKeys })) throw new Error('save-failed');
       assertDeviceV2AccountContext(this.data, context);
-      if (this.destroyed) return;
+      if (!this.accessCurrent(access)) return;
 
       device.config.hiddenEndpointKeys = hiddenEndpointKeys;
       device.subject.next({ key: 'hiddenEndpointKeys', value: hiddenEndpointKeys, source: 'component-settings' });
     } catch (error) {
       (event.target as HTMLIonToggleElement).checked = previouslyVisible;
       if (consoleWriteConflict(error)) this.configReady = false;
-      if (!this.destroyed) this.error = consoleWriteConflict(error)
+      if (this.accessCurrent(access)) this.error = consoleWriteConflict(error)
         ? '界面已在其他位置更新，请重新读取后确认。开关已恢复。' : '保存失败，开关已恢复。请重试。';
     } finally {
       this.saving = false;
@@ -515,29 +588,116 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async openStyle(key: string): Promise<void> {
-    if (this.saving || !this.writable) return;
+    if (this.editing || this.saving || !this.writable || !this.pageActive || this.destroyed) return;
+    this.styleHint = undefined;
     this.error = '';
+    const access = this.accessGeneration;
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
       const { layout, revision } = await this.editableLayout();
       assertDeviceV2AccountContext(this.data, context);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.destroyed && this.writable && widget) this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
+      if (!this.accessCurrent(access) || !this.pageActive || this.editing || !this.writable) return;
+      if (!widget) {
+        this.styleHint = {
+          key,
+          message: layout.widgets.some(item => item.extraKeys?.includes(key))
+            ? '该字段是附属读数，请在显示它的主组件中修改样式。'
+            : '当前面板没有该字段的独立组件，请先在面板编辑中添加展示。',
+        };
+        return;
+      }
+      this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
     } catch {
-      if (!this.destroyed) this.error = '读取组件布局失败，请重试。';
+      if (this.accessCurrent(access)) this.error = '读取组件布局失败，请重试。';
     } finally {
       if (!this.destroyed) this.cd.markForCheck();
     }
   }
 
+  private styleScopeCurrent(draft: StyleDraft): boolean {
+    const device = this.device;
+    if (this.destroyed || !this.pageActive || this.editing !== draft || !device || !cloudConsole(device)
+      || this.data.getDevice(this.id) !== device || device.config.disabled || device.config.isShared
+      || device.config.canEditConsole === false || !this.writable || !draft.context
+      || draft.context.authority !== API.BASE_URL || draft.layout.manifestFingerprint !== this.snapshot?.manifestFingerprint) return false;
+    try { assertDeviceV2AccountContext(this.data, draft.context); return true; }
+    catch { return false; }
+  }
+
+  async reloadStyle(): Promise<void> {
+    const draft = this.editing;
+    if (!draft?.conflicted || draft.reading || this.saving) return;
+    draft.latest = undefined;
+    const changed = '账号、设备或权限已改变，当前草稿已保留。请关闭后重新进入。';
+    if (!this.styleScopeCurrent(draft)) { this.error = changed; return; }
+    draft.reading = true;
+    this.error = '';
+    try {
+      // Only stage the read. Installing it now would silently advance the old draft's revision.
+      const source = await this.consoles.get(this.id);
+      if (this.destroyed || this.editing !== draft) return;
+      if (!this.styleScopeCurrent(draft) || source.logicalDeviceId !== this.id
+        || !source.capabilities.canRead || !source.capabilities.canEditConsole) {
+        this.error = changed;
+        return;
+      }
+      if (!source.layout || source.layout.manifestFingerprint !== draft.layout.manifestFingerprint
+        || source.uiConfig.hiddenEndpointKeys?.includes(draft.widget.endpointKey)) {
+        this.error = '组件已隐藏或布局已改变，无法匹配原组件。当前草稿已保留。';
+        return;
+      }
+      const layout = parsePageLayout(source.layout, this.snapshot!.endpoints);
+      if (!Number.isSafeInteger(source.revision) || source.revision <= (draft.consoleRevision ?? -1)
+        || layout.revision < draft.revision) {
+        this.error = '尚未读取到更新的版本，草稿已保留。请稍后重新读取。';
+        return;
+      }
+      const widget = layout.widgets.find(item => item.widgetId === draft.widget.widgetId && item.endpointKey === draft.widget.endpointKey);
+      if (!widget) {
+        this.error = '最新布局中已找不到原组件，当前草稿已保留。';
+        return;
+      }
+      draft.latest = { source, layout, widget };
+    } catch {
+      if (!this.destroyed && this.editing === draft) this.error = '读取失败，当前草稿已保留。请检查连接后重新读取。';
+    } finally {
+      if (!this.destroyed && this.editing === draft) {
+        draft.reading = false;
+        this.cd.markForCheck();
+      }
+    }
+  }
+
+  useLatestStyle(): void {
+    const draft = this.editing;
+    if (!draft?.conflicted || !draft.latest || draft.reading || this.saving) return;
+    const { source, layout, widget } = draft.latest;
+    try {
+      if (!this.styleScopeCurrent(draft)) throw new Error('component-settings-inactive');
+      this.acceptCloudConsole(this.device!, source, draft.context!);
+      this.layout = layout;
+      this.configReady = true;
+      this.editing = { widget, layout, revision: layout.revision, consoleRevision: source.revision, context: draft.context };
+      this.error = '';
+    } catch {
+      draft.latest = undefined;
+      this.error = '读取的版本已失效，当前草稿已保留。请重新读取。';
+    }
+  }
+
   async saveStyle(): Promise<void> {
     const editing = this.editing;
-    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.writable) return;
+    if (!editing || editing.invalid || editing.conflicted || this.saving || !this.writable || this.destroyed || !this.pageActive) return;
     this.saving = true;
     this.error = '';
+    const access = this.accessGeneration;
     try {
       const context = editing.context ?? captureDeviceV2AccountContext(this.data, API.BASE_URL);
       assertDeviceV2AccountContext(this.data, context);
+      if (context.authority !== API.BASE_URL || (editing.consoleRevision !== undefined && !this.styleScopeCurrent(editing))) {
+        throw new Error('component-settings-inactive');
+      }
       const placed = placeWidget(editing.widget, editing.layout.widgets.filter(widget => widget.widgetId !== editing.widget.widgetId));
       const widgets = editing.layout.widgets.map(widget => widget.widgetId === placed.widgetId ? placed : widget);
       const candidate = { ...editing.layout, revision: Math.max(1, editing.revision), widgets };
@@ -546,14 +706,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         : await this.layouts.saveCandidate(this.id, candidate, this.snapshot.endpoints, editing.revision);
       if (!saved) throw new Error('layout-unavailable');
       assertDeviceV2AccountContext(this.data, context);
-      if (this.destroyed) return;
+      if (!this.accessCurrent(access)) return;
       this.layout = saved.layout;
       this.editing = undefined;
       // Same signal as Interface Studio: the device page reloads its panel.
       this.device?.subject.next({ key: 'component', value: 'DeviceV2', source: 'component-settings' });
     } catch (error) {
       if (consoleWriteConflict(error)) { editing.conflicted = true; this.configReady = false; }
-      if (!this.destroyed) this.error = consoleWriteConflict(error)
+      if (this.accessCurrent(access)) this.error = consoleWriteConflict(error)
         ? '界面已在其他位置更新，请重新读取后确认。当前样式草稿已保留。' : '样式保存失败，请重试。';
     } finally {
       this.saving = false;
@@ -562,18 +722,21 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   updateStyleWidget(widget: PageLayoutWidget): void {
-    if (this.editing && !this.saving) this.editing.widget = widget;
+    if (this.editing && !this.editing.conflicted && !this.saving) this.editing.widget = widget;
   }
 
   setStyleInvalid(invalid: boolean): void {
-    if (this.editing && !this.saving) this.editing.invalid = invalid;
+    if (this.editing && !this.editing.conflicted && !this.saving) this.editing.invalid = invalid;
   }
 
   // The stored layout for the current Manifest, or a fresh default one.
   private async editableLayout(): Promise<{ layout: PageLayout; revision: number }> {
     const snapshot = this.snapshot!;
     const record = await this.readLayout();
-    if (!record) return { layout: generateDefaultPageLayout(snapshot), revision: 0 };
+    if (!record?.layout.widgets.length) {
+      const layout = generateAutomaticPageLayout(snapshot, record?.layout.style ?? 'natural', this.device?.config.hiddenEndpointKeys);
+      return { layout: { ...layout, revision: record?.revision ?? 1 }, revision: record?.revision ?? 0 };
+    }
     const layout = record.manifestFingerprint === snapshot.manifestFingerprint
       ? record.layout
       : migratePageLayout(record.layout, snapshot);
@@ -588,7 +751,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   private async readCloudConsole(context: DeviceV2AccountContext): Promise<DeviceConsole> {
     const device = this.device!;
+    const access = this.accessGeneration;
     const source = await this.consoles.get(this.id);
+    if (!this.accessCurrent(access)) throw new Error('component-settings-inactive');
     this.acceptCloudConsole(device, source, context);
     return source;
   }
@@ -616,15 +781,17 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     if (!this.consoleContext) throw new Error('console-not-read');
     assertDeviceV2AccountContext(this.data, this.consoleContext);
     if (this.destroyed || this.data.getDevice(this.id) !== device) throw new Error('component-settings-inactive');
+    const access = this.accessGeneration;
     const source = await this.consoles.save(this.id, change, expectedConsoleRevision!);
+    if (!this.accessCurrent(access)) throw new Error('component-settings-inactive');
     this.acceptCloudConsole(device, source, context);
     return source;
   }
 
   private acceptCloudConsole(device: BlinkerDevice, source: DeviceConsole, context: DeviceV2AccountContext): void {
     assertDeviceV2AccountContext(this.data, context);
-    if (this.destroyed || this.device !== device || device.config.isShared
-      || !source.capabilities.canEditConsole) throw new Error('component-settings-inactive');
+    if (this.destroyed || this.device !== device || device.config.isShared) throw new Error('component-settings-inactive');
+    if (!source.capabilities.canEditConsole) throw new ConsoleEditDenied('component-settings-inactive');
     installConsole(device, source);
     this.consoleRevision = source.revision;
     this.consoleContext = context;
@@ -637,6 +804,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageActive = false;
+    if (this.editing?.conflicted) this.editing = { ...this.editing, reading: false, latest: undefined };
     this.resetAliases();
     this.connection?.close();
     this.connection = undefined;

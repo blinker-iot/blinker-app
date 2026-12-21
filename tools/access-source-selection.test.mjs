@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import vm from 'node:vm';
 import ts from 'typescript';
+import { angularSuites, checkSuiteInputs, coreSuites } from './test-access-registration.suites.mjs';
 import { selectAccessApi, selectAccessLocale } from './access-source-selection.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -16,7 +17,7 @@ const apiSource = current('src/app/configs/api.config.ts').replace(/\r\n/g, '\n'
 const registration = Object.fromEntries(Object.entries(JSON.parse(current('public/i18n/en/en.json')).DEVICE_GUIDE)
   .filter(([key]) => key.startsWith('BLE_REGISTRATION_') || key === 'BLE_CLOUD_IDENTITY_CONFLICT')
   .map(([key]) => [key, 'fixture ' + key]));
-assert.equal(Object.keys(registration).length, 27);
+assert.equal(Object.keys(registration).length, 29);
 
 function apiFixture() {
   const referenceImport = apiSource.match(/^import \{ isLogicalDeviceReferenceId \} from .*;\n/m)[0];
@@ -96,7 +97,8 @@ test('projected API resolves the selected metadata helper without widening its a
 
 test('finite core runner and selected sources retain the metadata and paired Presence regressions', () => {
   const selected = JSON.parse(current('tools/access-source-files.json'));
-  const core = current('tools/test-access-registration.vitest.mts');
+  assert.match(current('tools/test-access-registration.vitest.mts'), /include: coreSuites,/);
+  assert.match(current('tools/test-access-registration.mjs'), /angularSuites\.map\(name => '--include=' \+ name\)/);
   for (const name of ['src/app/core/protocol/device-v2/logical-device-reference.spec.ts',
     'src/app/core/device-v2/ble-direct/registration-presence-api.spec.ts',
     'src/app/core/device-v2/ble-direct/bc5-registered-presence.spec.ts',
@@ -104,10 +106,27 @@ test('finite core runner and selected sources retain the metadata and paired Pre
     'src/app/core/device-v2/ready-waits.spec.ts', 'src/app/core/protocol/device-v2/presence.spec.ts',
     'src/app/core/protocol/device-v2/session.spec.ts']) {
     assert([...selected.access, ...selected.baseline].includes(name));
-    assert.equal(core.split("'" + name + "'").length, 2);
+    assert.equal(coreSuites.filter(input => input === name).length, 1);
     assert([...selected.access, ...selected.baseline].includes(name.replace('.spec.ts', '.ts')));
   }
   assert(selected.access.includes('src/app/core/protocol/device-v2/store.ts'));
+});
+
+test('preflight keeps the registration inventory finite and disjoint across the two runners', () => {
+  const { include } = JSON.parse(current('tools/test-access-registration.tsconfig.json'));
+  const selected = JSON.parse(current('tools/access-source-files.json'));
+  const present = name => fs.statSync(path.join(root, name)).isFile();
+  checkSuiteInputs(include, present);
+  assert.equal(coreSuites.length, 15);
+  assert.equal(angularSuites.length, 2);
+  for (const name of [...coreSuites, ...angularSuites]) {
+    assert([...selected.baseline, ...selected.access].includes(name), name);
+    assert.throws(() => checkSuiteInputs(include, file => file !== name), /registration suite/);
+  }
+  for (const bad of [include.slice(1), [...include, include[0]], [...include, '../src/**/*.spec.ts'],
+    include.map(name => name === include[0] ? '../src/other.spec.ts' : name)]) {
+    assert.throws(() => checkSuiteInputs(bad, present), /tsconfig inputs/);
+  }
 });
 
 test('real locale projections preserve HEAD sharing count and select registration in all 11 locales', () => {
@@ -117,12 +136,40 @@ test('real locale projections preserve HEAD sharing count and select registratio
     const before = [base, dirty], selected = selectAccessLocale(base, dirty);
     const baseline = JSON.parse(base), actual = JSON.parse(selected), source = JSON.parse(dirty);
     assert.deepEqual(actual.PROFILE, baseline.PROFILE, locale + ': no sharing-count hunk');
+    for (const key of Object.keys(registration)) {
+      assert.equal(actual.DEVICE_GUIDE[key], source.DEVICE_GUIDE[key], locale + '/' + key);
+    }
     assert.equal(actual.DEVICE_GUIDE.BLE_REGISTRATION_PRESENCE_PENDING,
       source.DEVICE_GUIDE.BLE_REGISTRATION_PRESENCE_PENDING);
     assert.equal(actual.DEVICE_GUIDE.BLE_CLOUD_IDENTITY_CONFLICT,
       source.DEVICE_GUIDE.BLE_CLOUD_IDENTITY_CONFLICT);
     assert.deepEqual([base, dirty], before);
     assert.equal(current(name), dirty, locale + ': original worktree is unchanged');
+  }
+});
+
+test('current API selects exactly the original registration changes across the Android and account updates', () => {
+  const name = 'src/app/configs/api.config.ts';
+  const from = rev => execFileSync('git', ['show', rev + ':' + name], { cwd: root, encoding: 'utf8' });
+  const base = head(name), integrated = current(name).replace(/\r\n/g, '\n');
+  const original = selectAccessApi(base, from('3fc39ffbdf56963f18bafeb4ecd9129dd3b9298c'));
+  assert.equal(selectAccessApi(base, integrated), original);
+  assert.equal(selectAccessApi(base, integrated.replace(/\n/g, '\r\n')), original);
+  assert.doesNotMatch(original, /registrationDirectoryEnabled|PHONE_CODE|CREDITS_ME|LEGACY_IMPORTS|ORIGINAL_ADMIN|TASK_SNAPSHOT/);
+  const phone = "    PHONE_CODE: API_V1_URL + '/auth/phone/code',\n";
+  for (const changed of [
+    integrated.replace(phone, ''), integrated.replace(phone, phone + phone),
+    integrated.replace(phone, '') + phone,
+    integrated.replace("from './android-lab'", "from './other-lab'"),
+    integrated.replace('/account/legacy-imports', '/account/other'),
+    integrated.replace('encodeURIComponent(shareId)', 'shareId'),
+    integrated.replace('registrationDirectoryEnabled();', 'true;'),
+    integrated.replace('/direct-admin:bootstrap', '/other:bootstrap'),
+    integrated.replace("parts[1] === 'tasks:snapshot'", 'true'),
+    integrated + '// outside this review\n',
+  ]) {
+    assert.notEqual(changed, integrated);
+    assert.throws(() => selectAccessApi(base, changed), /ACCESS_SOURCE_API_SHAPE/);
   }
 });
 
@@ -188,6 +235,8 @@ test('locale refuses missing, unknown, empty or non-string registration keys and
   const missing = { ...registration }; delete missing.BLE_REGISTRATION_TITLE;
   const values = [
     { DEVICE_GUIDE: missing },
+    { DEVICE_GUIDE: { ...registration, BLE_REGISTRATION_OPEN_FAILED: undefined } },
+    { DEVICE_GUIDE: { ...registration, BLE_REGISTRATION_CLOUD_INSTANCE_CONFLICT: undefined } },
     { DEVICE_GUIDE: { ...registration, BLE_REGISTRATION_UNKNOWN: 'unknown' } },
     { DEVICE_GUIDE: { ...registration, BLE_REGISTRATION_TITLE: '' } },
     { DEVICE_GUIDE: { ...registration, BLE_REGISTRATION_TITLE: ' \n\t' } },

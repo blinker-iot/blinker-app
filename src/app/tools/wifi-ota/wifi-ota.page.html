@@ -136,29 +136,29 @@
       <div class="field-row">
         <label class="field-group host-field">
           <span>设备地址</span>
-          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-router"></i><input type="text" inputmode="url" placeholder="192.168.1.100" [(ngModel)]="host" [disabled]="isBusy" /></span>
+          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-router"></i><input type="text" inputmode="url" placeholder="192.168.1.100" [(ngModel)]="host" (ngModelChange)="connectionEdited(true)" [disabled]="isBusy" /></span>
         </label>
         <label class="field-group port-field">
           <span>端口</span>
-          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-plug"></i><input type="number" inputmode="numeric" min="1" max="65535" [(ngModel)]="port" [disabled]="isBusy" /></span>
+          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-plug"></i><input type="number" inputmode="numeric" min="1" max="65535" [(ngModel)]="port" (ngModelChange)="connectionEdited(true)" [disabled]="isBusy" /></span>
         </label>
       </div>
 
       <label class="field-group">
         <span>上传路径</span>
-        <span class="input-shell"><i aria-hidden="true" class="fa-light fa-route"></i><input type="text" placeholder="/sketch" [(ngModel)]="uploadPath" [disabled]="isBusy" /></span>
+        <span class="input-shell"><i aria-hidden="true" class="fa-light fa-route"></i><input type="text" placeholder="/sketch" [(ngModel)]="uploadPath" (ngModelChange)="connectionEdited(true)" [disabled]="isBusy" /></span>
       </label>
 
       <div class="field-row auth-row">
         <label class="field-group">
           <span>用户名</span>
-          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-user"></i><input type="text" autocomplete="username" [(ngModel)]="username" [disabled]="isBusy" /></span>
+          <span class="input-shell"><i aria-hidden="true" class="fa-light fa-user"></i><input type="text" autocomplete="username" [(ngModel)]="username" (ngModelChange)="connectionEdited()" [disabled]="isBusy" /></span>
         </label>
         <label class="field-group">
           <span>密码</span>
           <span class="input-shell">
             <i aria-hidden="true" class="fa-light fa-key"></i>
-            <input [type]="passwordVisible ? 'text' : 'password'" autocomplete="current-password" [(ngModel)]="password" [disabled]="isBusy" />
+            <input [type]="passwordVisible ? 'text' : 'password'" autocomplete="current-password" [(ngModel)]="password" (ngModelChange)="connectionEdited()" [disabled]="isBusy" />
             <button type="button" class="inline-button" [attr.aria-label]="passwordVisible ? '隐藏密码' : '显示密码'" [attr.aria-pressed]="passwordVisible" (click)="passwordVisible = !passwordVisible"><i aria-hidden="true" [class]="passwordVisible ? 'fa-light fa-eye-slash' : 'fa-light fa-eye'"></i></button>
           </span>
         </label>
@@ -166,7 +166,7 @@
 
       <label class="field-group timeout-field">
         <span>超时时间 <small>秒</small></span>
-        <span class="input-shell"><i aria-hidden="true" class="fa-light fa-clock"></i><input type="number" inputmode="numeric" min="10" max="600" [(ngModel)]="timeoutSeconds" [disabled]="isBusy" /></span>
+        <span class="input-shell"><i aria-hidden="true" class="fa-light fa-clock"></i><input type="number" inputmode="numeric" min="10" max="600" [(ngModel)]="timeoutSeconds" (ngModelChange)="connectionEdited()" [disabled]="isBusy" /></span>
       </label>
 
       <div class="target-preview"><i aria-hidden="true" class="fa-light fa-link"></i><span>{{ targetPreview }}</span></div>
@@ -177,7 +177,7 @@
       {{ isBusy ? '正在升级…' : '开始 WiFi OTA' }}
     </button>
 
-    @if (state !== 'idle' || firmwareFile || host) {
+    @if (state !== 'idle' || firmwareFile || host || unconfirmedUpload) {
       <section class="ota-status" [class.success]="state === 'success'" [class.error]="state === 'error'" [class.cancelled]="state === 'cancelled'">
         <div class="status-heading">
           <span class="status-icon">

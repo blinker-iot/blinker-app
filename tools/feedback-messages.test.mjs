@@ -63,12 +63,19 @@ test('message metadata and destructive targets no longer steal the narrow text c
 test('message presentation retains every existing action, retry and deployment gate',()=>{
  const html=read(messages+'.html');
  for(const event of ['closeDetail()','markAllRead()','deleteMessage(detailItem, $event)','retryDetail()',
-  'openInvitation()','loadFirst()','openMessage(message)','deleteMessage(message, $event)',
+  'openInvitation()', "loadFirst('list')", 'retryNotification(failed)', 'cancelNotification(failed)',
+  'openMessage(message)','deleteMessage(message, $event)',
   'refreshMessages($event)','loadMoreMessages($event)'])assert.ok(html.includes(`="${event}"`),event);
- for(const state of ['message-detail-loading','message-loading','message-error','message-empty'])assert.ok(html.includes(`data-testid="${state}"`));
+ assert.equal(html.split(`(click)="loadFirst('list')"`).length - 1, 2, 'Both inbox retries are list-only');
+ for(const state of ['notification-open-error','message-detail-loading','message-loading','message-error','message-empty'])assert.ok(html.includes(`data-testid="${state}"`));
  assert.match(read('src/app/app.routes.ts'),/path: 'message', canMatch: \[deploymentGuard\('messages'\)\]/);
  // Opening a real unread detail has side effects. UI fixtures may not pretend
  // this existing write is a safe read-only native acceptance path.
- assert.match(read(messages+'.ts'),/await this\.messageService\.markRead\(item\.id\)/);
+ const source = read(messages+'.ts');
+ assert.match(source,/await this\.coordinateDetailRead\(detail, requestId, epoch\)/);
+ const readDetail = source.slice(source.indexOf('private async coordinateDetailRead('));
+ assert.match(readDetail,/this\.detailItem !== item \|\| !item\.unread/);
+ assert.match(readDetail,/if \(!this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
+ assert.match(readDetail,/this\.readAttempts\.set\(item\.id, epoch\);[\s\S]*?await this\.messageService\.markRead\(item\.id\)/);
  assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

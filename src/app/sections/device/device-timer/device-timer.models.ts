@@ -1,4 +1,6 @@
 import { TaskCatalog, TaskDefinition, TaskIntent, TaskRecord } from '../../../core/device-v2/tasks/contract';
+import { decimalInput } from '../../../core/device-v2/numeric-input';
+import { directTaskCard, isGatewayRoutedDevice } from '../../../core/device-v2/device-routing';
 import { DeviceV2EndpointAccess, DeviceV2EndpointKind, DeviceV2Manifest, DeviceV2ManifestConstraints } from '../../../core/protocol/device-v2/types';
 
 export type TaskTarget = TaskCatalog['targets'][number] & { constraints?: DeviceV2ManifestConstraints };
@@ -11,8 +13,10 @@ export function taskOperationText(operation: TaskIntent['operation']): string { 
 
 type TaskEntryDevice = {
   config?: { mode?: string; isPreview?: boolean; isShared?: boolean; disabled?: boolean };
-  deviceType?: string; gatewayRouted?: boolean;
+  deviceType?: string; gatewayRouted?: boolean; cloudEnabled?: boolean;
 };
+
+export const bleTaskSourceText = '设备本地执行。查询和新操作通过已认证的蓝牙连接完成，手机需联网授权。';
 
 // Availability grants access to a read-only query, not task support or authority.
 // Only the fresh authenticated catalog/table can confirm capacity and targets.
@@ -24,9 +28,13 @@ export function taskEntryState(device?: TaskEntryDevice | null, typedBleSelected
   else if (device.config?.disabled) description = '设备已停用，暂不能管理定时任务。';
   else if (device.config?.mode !== 'bbp2') description = '此设备未使用 BBP/2，暂不能查询定时任务。';
   else if (device.deviceType === 'edge-hub') description = '网关设备的定时管理暂未开放。';
-  else if (device.gatewayRouted) description = '网关子设备的定时管理暂未开放。';
-  else if (device.deviceType === 'ble' && !typedBleSelected) description = 'BLE 设备的定时管理暂未开放。';
-  else if (typedBleSelected) return { available: true, description: '任务数据仅通过当前认证蓝牙连接读取和下发，手机联网完成授权。' };
+  else if (isGatewayRoutedDevice(device)) description = '网关子设备的定时管理暂未开放。';
+  else if (typedBleSelected) {
+    if (directTaskCard(device)) return { available: true, description: bleTaskSourceText };
+    description = '蓝牙定时暂不可用，请核对设备类型和管理权限。';
+  } else if (device.deviceType === 'ble') description = 'BLE 设备的定时管理暂未开放。';
+  // Older Wi-Fi inventories omit this flag. An explicit false cannot use Cloud.
+  else if (device.cloudEnabled === false) description = '此设备未启用云端连接，无法通过云端管理定时任务。';
   else return { available: true, description: '设备本地执行，通过云端查询和管理；容量以设备查询结果为准。' };
   return { available: false, description };
 }
@@ -109,6 +117,7 @@ export function taskErrorText(error: unknown): string {
     TASK_BOOTSTRAP_STATUS_UNKNOWN: '蓝牙定时授权状态尚未确认，请稍后手动查询，勿重复下发。',
     TASK_BOOTSTRAP_STATUS_REQUIRED: '当前版本无法查询蓝牙定时授权，请检查应用版本。',
     TASK_BOOTSTRAP_PROFILE_MISMATCH: '设备与当前应用的蓝牙定时授权配置不匹配，请核对绑定的设备和服务。',
+    TASK_PAIRED_ORIGINAL_REQUIRED: '请先在原 Wi-Fi 设备上启用或重新绑定定时，再用这张蓝牙卡管理。',
     TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE: '服务已核对回执，但本机没有原操作结果。请查询当前任务，勿重复下发。',
     TASK_PROFILE_NOT_ADMITTED: '本设备暂未开放任务管理试点。',
     TASK_FORBIDDEN: '只有当前设备所有者可以管理任务。',
@@ -137,6 +146,8 @@ export function taskErrorText(error: unknown): string {
     TASK_ATTEMPT_WRITE_BUDGET: '设备写入额度不足，' + rejected,
     TASK_ATTEMPT_START_COOLDOWN: '任务仍在启动冷却期，' + rejected,
     TASK_RETRY_LIMIT: '原请求重试次数已用完，请先刷新核对任务。',
+    TASK_NUMBER_INVALID: '请输入有效的十进制数值，检查小数位数和数值范围。',
+    TASK_LOCAL_TIME_INVALID: '所选日期或时间在手机当前时区不存在，请重新选择。',
     TASK_CONTRACT_INVALID: '参数或响应不符合任务合同，请核对数值和时间。',
     TASK_ACCOUNT_CHANGED: '账号会话已变化，请重新进入任务页面。',
     TASK_CONTEXT_UNAVAILABLE: '账号或设备列表尚未加载完成，请检查连接后手动重新查询。',
@@ -151,8 +162,10 @@ export function taskValue(target: TaskTarget, input: string | boolean): TaskDefi
     if (typeof input !== 'boolean') throw new Error('TASK_CONTRACT_INVALID');
     return input;
   }
-  if (typeof input !== 'string' || input.trim() === '') throw new Error('TASK_CONTRACT_INVALID');
-  const value = Number(input);
-  if (!Number.isFinite(value)) throw new Error('TASK_CONTRACT_INVALID');
+  if (typeof input !== 'string') throw new Error('TASK_CONTRACT_INVALID');
+  // The task editor also accepts a leading plus and a trailing dot (e.g. +1.e2).
+  const raw = input.trim().replace(/^\+(?=[\d.])/, '').replace(/^(-?\d+)\.(?=[eE]|$)/, '$1');
+  const value = decimalInput(raw);
+  if (value === undefined) throw new Error('TASK_NUMBER_INVALID');
   return value; // Exact scalar widths/ranges are checked by the shared contract.
 }

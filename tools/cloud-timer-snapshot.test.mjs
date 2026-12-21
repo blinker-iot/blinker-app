@@ -116,6 +116,31 @@ test('a separate cloud snapshot may coexist with explicit rebind and warm suppor
   }
 });
 
+test('only the company QA build can select an existing paired BLE card without an authority operation', t => {
+  const paired = { ...diy, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing', offlineAnchor: 'warm' };
+  const selection = pinned(t, bleText([paired]));
+  const { args } = timerBuildArgs(company, selection);
+  const phone = compileEnvironment(company, args);
+  assert.deepEqual(phone.cloudPhoneBleTaskCarrier.bindings, [paired]);
+  assert.equal(compileEnvironment('prod', args).cloudPhoneBleTaskCarrier, undefined);
+  assert.equal(compileEnvironment('cloud-beta', args).cloudPhoneBleTaskCarrier, undefined);
+  for (const preset of ['phone-qa-honor', 'cloud-beta', 'local', 'local-device']) {
+    assert.throws(() => timerBuildArgs(preset, selection));
+  }
+  const clash = pinned(t, snapshotText(paired.deviceId), 'BLINKER_CLOUD_TIMER');
+  assert.throws(() => timerBuildArgs(company, { ...selection, ...clash }));
+  for (const change of [{ authorityOperation: 1 }, { authorityOperation: 2 }, { authorityOperation: 0 },
+      { deviceId: diy.deviceId }, { deviceId: 'ble_AAAAAAAAAAAAAAAAAAAAAA' },
+      { deviceId: 'ble_AgICAgICAgICAgICAgICAg=' }, { deviceId: 'ble_AgICAgICAgICAgICAgICAx' },
+      { deviceId: 'ble_example' }, { deviceId: 'ble_AgICAgICAgICAgICAgICAg\n' },
+      { accountId: '*' }, { att20Pacing: 'esp32-nimble-ack' }]) {
+    const bad = bleText([{ ...paired, ...change }]);
+    assert.throws(() => timerBuildArgs(company, pinned(t, bad)));
+    assert.throws(() => compileEnvironment(company,
+      ['--define=BLINKER_CLOUD_BLE_TIMER=' + JSON.stringify(bad)]), /CLOUD_PHONE_TIMER_PROFILE_INVALID/);
+  }
+});
+
 test('invalid or ambiguous selectors fail before any cloud fallback', t => {
   const malformed = [bleText([]), bleText([diy, diy]), bleText().replace('"sealed":true', '"sealed":false'),
     bleText().replace('"sealed":true', '"sealed":false,"sealed":true'),

@@ -16,6 +16,59 @@ const grant = {
 };
 
 describe('DeviceV2SharingService', () => {
+  it('keeps the owner-list permissions contract optional and serializes versions only on negotiated edits', async () => {
+    const legacy = { logicalDeviceId: deviceId, shares: [grant], invitations: [] };
+    const policy = { supportsGrantVersionCheck: true, canGrantConsoleEdit: false };
+    const get = vi.fn().mockReturnValueOnce(of({ status: 200, data: legacy }))
+      .mockReturnValueOnce(of({ status: 200, data: { ...legacy, ...policy } }));
+    const patch = vi.fn(() => of({ status: 200, data: {
+      logicalDeviceId: deviceId, share: grant, replayed: true, realtimeRefreshPending: false,
+    } }));
+    const service = new DeviceV2SharingService({ get, patch } as any);
+    await expect(service.listDevice(deviceId)).resolves.toEqual(legacy);
+    await expect(service.listDevice(deviceId)).resolves.toMatchObject(policy);
+    await service.updateShare(deviceId, grant.shareId, 'operator', ['power'], true);
+    await service.updateShare(deviceId, grant.shareId, 'operator', ['power'], undefined, 4);
+    const url = API.DEVICE_V2.SHARE(deviceId, grant.shareId);
+    expect(patch.mock.calls).toEqual([
+      [url, { role: 'operator', commandEndpointKeys: ['power'], canEditConsole: true }],
+      [url, { role: 'operator', commandEndpointKeys: ['power'], expectedVersion: 4 }],
+    ]);
+  });
+
+  it.each([
+    { supportsGrantVersionCheck: false }, { supportsGrantVersionCheck: null }, { supportsGrantVersionCheck: 'true' },
+    { canGrantConsoleEdit: 'false' }, { canGrantConsoleEdit: null }, { canGrantConsoleEdit: 0 },
+  ])('does not interpret malformed flags as an older owner-list response (%j)', async flags => {
+    const data = { logicalDeviceId: deviceId, shares: [grant], invitations: [], ...flags };
+    const service = new DeviceV2SharingService({ get: () => of({ status: 200, data }) } as any);
+    await expect(service.listDevice(deviceId)).rejects.toThrow();
+  });
+
+  it.each([0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1, null, '1'])(
+    'does not send an invalid grant version or fall back to an unconditional update (%s)', async version => {
+      const patch = vi.fn();
+      const service = new DeviceV2SharingService({ patch } as any);
+      await expect(service.updateShare(deviceId, grant.shareId, 'viewer', undefined, false, version as number)).rejects.toThrow();
+      expect(patch).not.toHaveBeenCalled();
+    },
+  );
+
+  it('only confirms cancellation for the same invitation in a terminal state', async () => {
+    const invitationId = 'A'.repeat(22);
+    const data = { invitationId, state: 'pending', role: 'viewer', commandEndpointKeys: null, expiresAt: 2000 };
+    const remove = vi.fn(() => of({ status: 200, data }));
+    const service = new DeviceV2SharingService({ delete: remove } as any);
+    await expect(service.revokeInvitation(deviceId, invitationId)).rejects.toThrow();
+    data.state = 'revoked'; data.invitationId = 'B'.repeat(22);
+    await expect(service.revokeInvitation(deviceId, invitationId)).rejects.toThrow();
+    data.invitationId = invitationId;
+    for (const state of ['accepted', 'revoked', 'declined', 'expired']) {
+      data.state = state;
+      await expect(service.revokeInvitation(deviceId, invitationId)).resolves.toMatchObject({ invitationId, state });
+    }
+  });
+
   it('gets one owned-device summary from the authenticated Gateway route', async () => {
     const get = vi.fn(() => of({ status: 200, data: { ownedSharedDeviceCount: 0 } }));
     const service = new DeviceV2SharingService({ get } as any);

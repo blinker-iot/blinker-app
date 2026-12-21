@@ -42,6 +42,32 @@ describe('SoftAP discovery before connection', () => {
     expect(bridge.provision).not.toHaveBeenCalled();
   });
 
+  it.each(['SOFTAP_DISCOVERY_PERMISSION_REQUIRED', 'SOFTAP_DISCOVERY_LOCATION_DISABLED', 'SOFTAP_DISCOVERY_TIMEOUT'])(
+    'observes one native hotspot discovery without a second permission request (%s)', async code => {
+      const page = fixture();
+      Object.defineProperty(page, 'provisioningDiagnosticsEnabled', { value: true });
+      bridge.discoverNearbySoftAp.mockRejectedValueOnce(Object.assign(Error('private system detail'), { code }));
+      await page.discoverNearbySoftAp();
+      expect(page.localDiagnostics.at(-1)).toMatchObject({ phase: 'softap-discovery', outcome: 'failure', code });
+      expect(page.localTimingSummary).toContain('扫描附近热点');
+      expect(page.localTimingsJson).not.toContain('private system detail');
+      expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+    });
+
+  it('records the complete hotspot scan as one interval, without names, RSSI or a separate location interval', async () => {
+    const page = fixture();
+    Object.defineProperty(page, 'provisioningDiagnosticsEnabled', { value: true });
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(next));
+    await page.discoverNearbySoftAp();
+    expect(page.nearbySoftAp).toEqual(results(next).hotspots);
+    expect(page.localDiagnostics).toEqual([
+      { phase: 'softap-discovery', outcome: 'enter', elapsedMs: 0, run: 1 },
+      { phase: 'softap-discovery', outcome: 'success', elapsedMs: 0, run: 1 },
+    ]);
+    expect(page.localTimingsJson).not.toMatch(/BLINKER_|rssi/);
+    expect(bridge.discoverNearbySoftAp).toHaveBeenCalledOnce();
+  });
+
   it('unlocks manual input if the bridge never settles and ignores its late reply after a new scan', async () => {
     let late!: (value: unknown) => void;
     bridge.discoverNearbySoftAp.mockReturnValueOnce(new Promise(resolve => { late = resolve; }));
@@ -90,12 +116,49 @@ describe('SoftAP discovery before connection', () => {
     expect(page.password).toBe('fixture-target');
   });
 
+  it.each(['edited leading', 'edited trailing', 'chosen'])(
+    'retires the previous device credentials when only an edge space differs (%s)', async route => {
+      const page = fixture();
+      page.softApPassword = 'fixture-ap'; page.provisioningPoP = 'fixture-pop'; page.provisioningPoPVisible = true;
+      page.ssid = 'fixture-router'; page.password = 'fixture-target';
+      if (route === 'chosen') {
+        page.deviceName = first + ' ';
+        bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(first));
+        await page.discoverNearbySoftAp();
+        page.chooseNearbySoftAp(first);
+      } else {
+        page.beginSoftApNameEdit();
+        page.editSoftApName(route === 'edited leading' ? ' ' + first : first + ' ');
+      }
+      expect(page.softApPassword).toBe('');
+      expect(page.provisioningPoP).toBe('');
+      expect(page.provisioningPoPVisible).toBe(false);
+      expect(page.ssid).toBe('fixture-router');
+      expect(page.password).toBe('fixture-target');
+      expect(page.nearbySoftApMessage).toContain('已清除');
+    });
+
+  it('clears credentials for an explicitly named BLINKER_ hotspot when selecting another device', async () => {
+    const page = fixture();
+    page.beginSoftApNameEdit();
+    page.editSoftApName('BLINKER_');
+    page.provisioningPoP = 'fixture-pop';
+    page.softApPassword = 'fixture-ap';
+    bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(next));
+    await page.discoverNearbySoftAp();
+    page.chooseNearbySoftAp(next);
+    expect(page.deviceName).toBe(next);
+    expect(page.softApPassword).toBe('');
+    expect(page.provisioningPoP).toBe('');
+  });
+
   it('protects a manually edited name after selection and keeps the code supplied before the first name', async () => {
     const page = fixture();
-    page.deviceName = 'BLINKER_';
+    page.deviceName = '';
     page.provisioningPoP = 'fixture-pop';
     page.softApPassword = 'fixture-ap';
     page.beginSoftApNameEdit();
+    page.editSoftApName('BLINKER_');
     page.editSoftApName('BLINKER_1');
     page.editSoftApName(first);
     expect(page.provisioningPoP).toBe('fixture-pop');
@@ -116,7 +179,7 @@ describe('SoftAP discovery before connection', () => {
     const active = new BehaviorSubject(true);
     const page = fixture(active);
     await page.ngOnInit();
-    page.deviceName = action === 'restart' ? '' : 'BLINKER_';
+    page.deviceName = '';
     page.beginSoftApNameEdit();
     page.softApPassword = 'fixture-ap';
     page.password = 'fixture-router';
@@ -142,6 +205,7 @@ describe('SoftAP discovery before connection', () => {
       expect(page.nearbySoftAp).toEqual([]);
     }
     expect(page.operationBusy).toBe(false);
+    expect(page.softApPassword).toBe('');
     bridge.discoverNearbySoftAp.mockResolvedValueOnce(results(next));
     await page.discoverNearbySoftAp();
     page.chooseNearbySoftAp(next);

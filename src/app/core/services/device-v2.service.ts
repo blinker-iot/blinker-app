@@ -84,7 +84,7 @@ export class DeviceV2Service implements OnDestroy {
   ) {
     this.client = new DeviceV2AccountClient(
       signal => this.readConnectionCredential(signal),
-      response => openMqttDeviceV2Channel(response.mqtt),
+      (response, signal) => openMqttDeviceV2Channel(response.mqtt, undefined, signal),
     );
     this.store = this.client.store;
     // The account store outlives individual device grants. Presence updates

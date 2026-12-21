@@ -103,13 +103,23 @@ def bc5AdmissionInput = { profile ->
         throw new GradleException('BC-5 requires an explicit valid local admission file')
     }
 }
+// Resolve the actual source sets at execution time. A phone build can stage
+// its assets separately while a previous synced bundle is still on disk.
+def mainAssets = android.sourceSets.getByName('main').assets
+def betaAssets = android.sourceSets.getByName('beta').assets
 tasks.register('verifyCloudBetaConfig') {
     doLast {
         if (providers.environmentVariable('BLINKER_DEBUG_NETWORK_CONFIG_DIR').isPresent() ||
             providers.environmentVariable('BLINKER_LOCAL_CLEARTEXT').getOrElse('0') == '1') {
             throw new GradleException('Cloud beta forbids local network trust overrides')
         }
-        def assets = file('src/main/assets')
+        def roots = mainAssets.srcDirs
+        if (roots.size() != 1 || betaAssets.srcDirs.any { dir ->
+            new File(dir, 'capacitor.config.json').exists() || new File(dir, 'capacitor.plugins.json').exists()
+        }) {
+            throw new GradleException('Cloud beta requires one unambiguous Capacitor config and plugin registry')
+        }
+        def assets = roots.iterator().next()
         def config = new groovy.json.JsonSlurper().parse(new File(assets, 'capacitor.config.json'))
         def registry = new groovy.json.JsonSlurper().parse(new File(assets, 'capacitor.plugins.json'))
         if (config.appId != 'tech.diandeng.iot.beta' || config.server?.androidScheme != 'https' ||
@@ -127,9 +137,11 @@ tasks.register('verifyCloudBetaConfig') {
 }
 tasks.register('verifyBc5CandidateDisabled') {
     doLast {
-        def asset = file('src/main/assets/capacitor.config.json')
+        def configs = mainAssets.srcDirs.collect { new File(it, 'capacitor.config.json') }
         bc5AdmissionInput(null)
-        if (bc5ProfileRequested() || (asset.isFile() && bc5AssetProfile(new groovy.json.JsonSlurper().parse(asset)))) {
+        if (bc5ProfileRequested() || configs.any { asset ->
+            asset.isFile() && bc5AssetProfile(new groovy.json.JsonSlurper().parse(asset))
+        }) {
             throw new GradleException('BC-5 profile assets are forbidden in debug/release; re-sync ordinary native inputs')
         }
     }

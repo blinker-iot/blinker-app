@@ -10,6 +10,17 @@ import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.
 import { bindAuthSessionScope, captureAuthSessionScope } from './auth-session-scope';
 import { NtfyService as IosPush } from './ios-push.service';
 import type { NtfyService as AndroidPush } from './ntfy.service';
+import { ViewService } from './view.service';
+
+const getInfo = vi.hoisted(() => vi.fn());
+vi.mock('@capacitor/app', () => ({ App: {
+  getInfo,
+  addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+  getLaunchUrl: vi.fn(async () => undefined),
+} }));
+vi.mock('capacitor-android-shortcuts', () => ({ AndroidShortcuts: {
+  addListener: vi.fn(async () => ({ remove: vi.fn(async () => {}) })),
+} }));
 
 const originalDeployment = environment.deployment;
 const native = vi.hoisted(() => ({
@@ -69,6 +80,7 @@ describe('iOS-only message delivery', () => {
   let h: ReturnType<typeof fixture>;
   beforeEach(() => {
     vi.resetAllMocks();
+    getInfo.mockResolvedValue({ id: 'tech.diandeng.iot' });
     Object.assign(environment, { deployment: iosQA.deployment, iosPushQA: iosQA.iosPushQA });
     vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('ios');
     setServiceRegion('China');
@@ -95,9 +107,144 @@ describe('iOS-only message delivery', () => {
     setServiceRegion('China');
   });
 
+  // Real ViewService subscribes to real iOS receive/flush. Only native,
+  // storage, HTTP, zone and router are ports; no synthetic tap Subject.
+  function attachTapView(navigate: (...args: unknown[]) => unknown, route?: { url: string }): ViewService {
+    // A successful synthetic navigation must also expose the destination
+    // to later taps, just as the application router does.
+    const current = route ?? { url: '/' };
+    const router = {
+      get url() { return current.url; },
+      navigate: async (...args: unknown[]) => {
+        const opened = await navigate(...args);
+        if (opened && !route) {
+          const { queryParams } = args[1] as { queryParams: { messageId: string } };
+          current.url = '/message?messageId=' + encodeURIComponent(queryParams.messageId);
+        }
+        return opened;
+      },
+    };
+    const args = [ {}, {}, { is: () => false }, {}, {},
+      router, {}, { run: (work: () => unknown) => work() },
+      {}, {}, {}, {}, h.service,
+    ] as unknown as ConstructorParameters<typeof ViewService>;
+    const view = new ViewService(...args);
+    view.checkShortcut();
+    return view;
+  }
+
+  it.each(['false', 'reject'] as const)(
+    'reoffers an iOS tap through real ViewService after navigation %s, and deduplicates only success', async outcome => {
+      let resolve!: (value: boolean) => void;
+      let reject!: (reason: Error) => void;
+      const firstNavigation = new Promise<boolean>((yes, no) => { resolve = yes; reject = no; });
+      // Observe the synthetic router rejection without converting its result.
+      void firstNavigation.catch(() => undefined);
+      const navigate = vi.fn().mockReturnValueOnce(firstNavigation).mockResolvedValue(true);
+      attachTapView(navigate);
+      await h.service.init();
+      tap(); tap();
+      expect(navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: message }, replaceUrl: true,
+      });
+      if (outcome === 'false') resolve(false); else reject(new Error('synthetic router not ready'));
+      for (let i = 0; i < 32; i++) await Promise.resolve();
+      tap();
+      await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(2));
+      for (let i = 0; i < 32; i++) await Promise.resolve();
+      tap(); tap();
+      expect(navigate).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each(['/home/device', '/message', '/message?messageId=' + other])(
+    'accepts a new explicit tap once the previously opened detail has been left for %s', async destination => {
+      const route = { url: '/home/device' };
+      const navigate = vi.fn(async () => { route.url = '/message?messageId=' + message + '&from=notification'; return true; });
+      attachTapView(navigate, route);
+      await h.service.init();
+      notify(); tap(); tap();
+      await vi.waitFor(() => expect(navigate).toHaveBeenCalledTimes(1));
+      await new Promise(resolve => setTimeout(resolve, 0));
+      tap();
+      expect(navigate).toHaveBeenCalledTimes(1);
+      route.url = destination;
+      notify(); tap(); tap();
+      expect(navigate).toHaveBeenCalledTimes(2);
+      expect(h.actions).toHaveBeenCalledTimes(2);
+      expect(h.inbox).toHaveBeenCalledExactlyOnceWith(message);
+      expect(h.post).toHaveBeenCalledOnce();
+    },
+  );
+
+  function inboxBurst(count: number): void {
+    for (let i = 0; i < count; i++) notify({
+      ...payload, sequence_id: '55555555-5555-4555-8555-' + String(i).padStart(12, '0'),
+    });
+  }
+
+  it('keeps a pending navigation reserved during a burst of passive deliveries', async () => {
+    let finish!: (opened: boolean) => void;
+    const navigate = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    attachTapView(navigate);
+    await h.service.init();
+    tap(); inboxBurst(128); tap();
+    finish(true);
+    expect(h.inbox).toHaveBeenCalledTimes(128);
+    expect(navigate).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains an explicit tap across queued passive deliveries before resuming', async () => {
+    const navigate = vi.fn(async () => true);
+    attachTapView(navigate);
+    await h.service.init();
+    h.active.next(false);
+    tap(); inboxBurst(33);
+    expect(navigate).not.toHaveBeenCalled();
+    h.active.next(true);
+    await h.service['tail'];
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(h.inbox).toHaveBeenCalledTimes(31);
+  });
+
+  it('keeps the in-flight tap reserved if a different route appears before navigation settles', async () => {
+    const route = { url: '/home/device' };
+    let finish!: (opened: boolean) => void;
+    const navigate = vi.fn(() => new Promise<boolean>(resolve => { finish = resolve; }));
+    attachTapView(navigate, route);
+    await h.service.init();
+    tap();
+    route.url = '/home/profile';
+    tap();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    finish(true);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    tap();
+    expect(navigate).toHaveBeenCalledTimes(2);
+    finish(true);
+  });
+
+  it('retires an old iOS tap awaiting real ViewService navigation when the account changes', async () => {
+    let finish!: (value: boolean) => void;
+    const navigate = vi.fn().mockImplementationOnce(() => new Promise<boolean>(resolve => { finish = resolve; }))
+      .mockResolvedValue(true);
+    attachTapView(navigate);
+    await h.service.init();
+    tap(); tap(); expect(navigate).toHaveBeenCalledTimes(1);
+    h.data.auth = auth('two'); h.data.sessionEpoch++; h.data.authDataChanged.next();
+    finish(false);
+    await h.service['tail'];
+    h.active.next(false); h.active.next(true);
+    await h.service['tail'];
+    for (let i = 0; i < 32; i++) await Promise.resolve();
+    expect(navigate).toHaveBeenCalledTimes(1);
+    expect(h.service['hints']).toEqual([]);
+  });
+
   it('does not activate the iOS adapter for other notification-enabled builds', async () => {
     Reflect.deleteProperty(environment, 'iosPushQA');
     await h.service.init();
+    expect(getInfo).not.toHaveBeenCalled();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(storage.get).not.toHaveBeenCalled();
   });
@@ -193,6 +340,7 @@ describe('iOS-only message delivery', () => {
   it.each(['web', 'android'])('does not invoke iOS push or touch storage on %s', async platform => {
     vi.mocked(Capacitor.getPlatform).mockReturnValue(platform);
     await h.service.init();
+    expect(getInfo).not.toHaveBeenCalled();
     expect(storage.get).not.toHaveBeenCalled();
     expect(native.addListener).not.toHaveBeenCalled();
     expect(native.register).not.toHaveBeenCalled();
@@ -215,6 +363,7 @@ describe('iOS-only message delivery', () => {
     h.data.isAuthCommitted = true;
     h.data.authDataChanged.next();
     await h.service['tail'];
+    expect(getInfo).not.toHaveBeenCalled();
     expect(native.requestPermissions).not.toHaveBeenCalled();
     h.active.next(true);
     await vi.waitFor(() => expect(native.requestPermissions).toHaveBeenCalledOnce());
@@ -231,7 +380,8 @@ describe('iOS-only message delivery', () => {
     expect(h.post).toHaveBeenCalledOnce();
     const [url, body, options] = h.post.mock.calls[0];
     expect(url).toBe(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
-    expect(body).toEqual({ installationId: expect.any(String), platform: 'ios', deviceToken: first });
+    expect(body).toStrictEqual({ installationId: expect.any(String), platform: 'ios', deviceToken: first,
+      bundleId: 'tech.diandeng.iot' });
     expect(options.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
     const key = options.headers['Idempotency-Key'];
     expect(key).not.toBe(body.installationId);
@@ -244,6 +394,79 @@ describe('iOS-only message delivery', () => {
     expect(persisted).not.toContain(first);
     expect(persisted).not.toContain(second);
     expect(persisted).not.toContain('synthetic');
+    expect(persisted).not.toContain('bundleid');
+    expect(persisted).not.toContain('tech.diandeng.iot');
+  });
+
+  it('omits bundleId entirely for a restored legacy package and its rotated token', async () => {
+    getInfo.mockResolvedValue({ id: 'iot.diandeng.tech' });
+    storage.get.mockResolvedValue({ ...saved });
+    await h.service.init();
+    emit('registration', { value: second });
+    await h.service['tail'];
+    expect(h.post.mock.calls.map(([, body]) => body)).toStrictEqual([first, second].map(deviceToken => ({
+      installationId: installed, platform: 'ios', deviceToken,
+    })));
+  });
+
+  it.each(['tech.diandeng.iot.beta', 'tech.diandeng.iot ', 'IOT.DIANDENG.TECH', '', undefined])(
+    'rejects an unrecognized native identifier %s before permissions or enrollment', async id => {
+      getInfo.mockResolvedValue({ id });
+      await h.service.init();
+      expect(native.checkPermissions).not.toHaveBeenCalled();
+      expect(native.register).not.toHaveBeenCalled();
+      expect(storage.set).not.toHaveBeenCalled();
+      expect(h.post).not.toHaveBeenCalled();
+    });
+
+  it('does not default to the legacy contract if getInfo fails during startup or unsolicited rotation', async () => {
+    getInfo.mockRejectedValueOnce(new Error('private native error'));
+    await h.service.init();
+    expect(h.post).not.toHaveBeenCalled();
+    await h.resume();
+    expect(h.post).toHaveBeenCalledOnce();
+    getInfo.mockImplementationOnce(() => { throw new Error('bridge unavailable'); });
+    emit('registration', { value: second });
+    await h.service['tail'];
+    expect(h.post).toHaveBeenCalledOnce();
+  });
+
+  it('times out an unresolved getInfo, discards its late result and rechecks on resume', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    getInfo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ id: 'iot.diandeng.tech' }); }));
+    const done = vi.fn();
+    const attempt = h.service.init().then(done);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(getInfo).toHaveBeenCalledOnce();
+    expect(done).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await attempt;
+    expect(done).toHaveBeenCalledOnce();
+    finish();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(native.register).not.toHaveBeenCalled();
+    expect(h.post).not.toHaveBeenCalled();
+    await h.resume();
+    expect(h.post.mock.calls[0][1].bundleId).toBe('tech.diandeng.iot');
+  });
+
+  it('releases a stalled bundle lookup on logout and still revokes the existing installation', async () => {
+    storage.get.mockResolvedValue({ ...saved });
+    let finish!: () => void;
+    getInfo.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve({ id: 'tech.diandeng.iot' }); }));
+    const opening = h.service.init();
+    await vi.waitFor(() => expect(getInfo).toHaveBeenCalledOnce());
+    expect(await h.service.revokeForLogout()).toBe(true);
+    expect(h.del.mock.calls[0][0]).toBe(API.NOTIFICATION_INSTALLATIONS.DETAIL(server));
+    expect(native.unregister).toHaveBeenCalledOnce();
+    expect(storage.remove).toHaveBeenCalledOnce();
+    finish();
+    await opening;
+    emit('registration', { value: first });
+    await h.service['tail'];
+    expect(native.register).not.toHaveBeenCalled();
+    expect(h.post).not.toHaveBeenCalled();
   });
 
   it('does not enroll after denial or replay the denied prompt on resume', async () => {
@@ -278,7 +501,8 @@ describe('iOS-only message delivery', () => {
     reply.next(receipt(id));
     await firstWrite;
     await vi.waitFor(() => expect(h.post).toHaveBeenCalledTimes(2));
-    expect(h.post.mock.calls[1][1]).toEqual({ platform: 'ios', deviceToken: second, installationId: id });
+    expect(h.post.mock.calls[1][1]).toStrictEqual({ platform: 'ios', deviceToken: second, installationId: id,
+      bundleId: 'tech.diandeng.iot' });
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
   });
 
@@ -382,6 +606,23 @@ describe('iOS-only message delivery', () => {
     expect(h.post).toHaveBeenCalledTimes(2);
     expect(h.post.mock.calls[0][1]).toEqual(h.post.mock.calls[1][1]);
     expect(h.post.mock.calls[0][2].headers).toEqual(h.post.mock.calls[1][2].headers);
+  });
+
+  it('keeps the bundle and installation after a gateway topic mismatch', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    storage.get.mockResolvedValue({ ...saved });
+    h.post.mockImplementationOnce(() => throwError(() => new HttpErrorResponse({
+      status: 503, error: { errorCode: 'NOTIFICATION_APNS_APP_MISMATCH' },
+    })));
+    await h.service.init();
+    await h.resume();
+    expect(h.post).toHaveBeenCalledOnce();
+    expect(storage.set).not.toHaveBeenCalled();
+    vi.setSystemTime(Date.now() + 300_000);
+    await h.resume();
+    expect(h.post.mock.calls[1][1]).toStrictEqual(h.post.mock.calls[0][1]);
+    expect(h.post.mock.calls[1][1].bundleId).toBe('tech.diandeng.iot');
+    expect(h.post.mock.calls[1][2].headers['Idempotency-Key']).toBe(other);
   });
 
   it('renews a long-lived installation on the first foreground after 24h, with no prompt or repeated POST', async () => {

@@ -5,6 +5,7 @@ import { AlertController, IonBackButton, IonButtons, IonContent, IonHeader, IonT
 import { TaskDefinition, TaskRecord, TaskSchedule, taskDefinition } from '../../../../core/device-v2/tasks/contract';
 import { TaskTarget, taskErrorText, taskValue } from '../device-timer.models';
 import { TaskStatusComponent } from '../task-status.component';
+import { cancelTaskConfirmation, confirmTask } from '../task-confirmation';
 import { TimerService } from '../timer.service';
 import { timerBleRouteProvider } from '../timer-ble-route';
 import { NoticeService } from '../../../../core/services/notice.service';
@@ -16,6 +17,24 @@ function countdownMillis(seconds: number): number {
   if (typeof seconds !== 'number' || !Number.isInteger(millis) || millis < 1 || millis > 0x7fffffff
     || seconds !== millis / 1000) throw new Error('TASK_CONTRACT_INVALID');
   return millis;
+}
+
+function localDateTime(utcMillis: number): string {
+  const offset = new Date(utcMillis).getTimezoneOffset();
+  return new Date(utcMillis - offset * 60000).toISOString().slice(0, 23);
+}
+
+function onceMillis(input: string, loaded?: { local: string; utcMillis: number }): number {
+  // datetime-local may omit zero seconds or trim fractional trailing zeros.
+  const parts = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(input);
+  if (!parts) throw new Error('TASK_LOCAL_TIME_INVALID');
+  const local = `${parts[1]}:${parts[2] ?? '00'}.${(parts[3] ?? '').padEnd(3, '0')}`;
+  // A wall time can occur twice at the end of daylight saving time.
+  if (loaded?.local === local) return loaded.utcMillis;
+  const utcMillis = new Date(local).getTime();
+  // Date silently advances skipped hours and some impossible calendar dates.
+  if (!Number.isFinite(utcMillis) || localDateTime(utcMillis) !== local) throw new Error('TASK_LOCAL_TIME_INVALID');
+  return utcMillis;
 }
 
 @Component({
@@ -32,6 +51,7 @@ export class TimingEditPage implements OnDestroy {
   readonly days = ['一', '二', '三', '四', '五', '六', '日'];
   private generation = 0;
   private record?: TaskRecord;
+  private loadedOnce?: { local: string; utcMillis: number };
   private loaded = false;
   private loadedScope?: object;
   constructor(public readonly timer: TimerService, private readonly route: ActivatedRoute,
@@ -48,6 +68,7 @@ export class TimingEditPage implements OnDestroy {
   }
   async ionViewWillEnter(): Promise<void> {
     const generation = ++this.generation;
+    cancelTaskConfirmation(this.timer);
     this.id = this.route.snapshot.paramMap.get('id') || '';
     const routeId = this.route.snapshot.paramMap.get('taskid') || '';
     const match = /^task-([1-9]\d*)$/.exec(routeId);
@@ -63,9 +84,16 @@ export class TimingEditPage implements OnDestroy {
     if (generation !== this.generation || !this.timer.ready) return;
     this.loadForm();
   }
-  ionViewWillLeave(): void { ++this.generation; this.loaded = false; this.timer.close(); }
+  ionViewWillLeave(): void {
+    ++this.generation;
+    cancelTaskConfirmation(this.timer);
+    this.loaded = false;
+    this.timer.close();
+  }
+
   ngOnDestroy(): void { this.ionViewWillLeave(); }
   private resetForm(): void {
+    this.loadedOnce = undefined;
     this.record = undefined; this.loaded = false; this.loadedScope = undefined;
     this.error = ''; this.key = ''; this.kind = 'countdown';
     this.seconds = 1800; this.value = ''; this.enabled = true;
@@ -74,8 +102,8 @@ export class TimingEditPage implements OnDestroy {
   }
   loadForm(): void {
     if (!this.timer.ready || this.taskNotFound) return;
-    if (this.loaded && !this.formLoaded) this.resetForm();
-    this.error = '';
+    // Reload replaces the entire draft, including fields hidden by the selected schedule.
+    this.resetForm();
     this.loadedScope = this.timer.editScope;
     this.revision = this.timer.revision;
     this.record = this.timer.records.find(record => record.taskId === this.taskId);
@@ -87,8 +115,8 @@ export class TimingEditPage implements OnDestroy {
     this.value = typeof d.value === 'boolean' ? d.value : String(d.value);
     if (d.schedule.kind === 'countdown') this.seconds = d.schedule.durationMillis / 1000;
     if (d.schedule.kind === 'once') {
-      const date = new Date(d.schedule.utcMillis);
-      this.dateTime = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 23);
+      this.dateTime = localDateTime(d.schedule.utcMillis);
+      this.loadedOnce = { local: this.dateTime, utcMillis: d.schedule.utcMillis };
     }
     if (d.schedule.kind === 'weekly') {
       this.time = `${String(Math.floor(d.schedule.minuteOfDay / 60)).padStart(2, '0')}:${String(d.schedule.minuteOfDay % 60).padStart(2, '0')}`;
@@ -105,8 +133,8 @@ export class TimingEditPage implements OnDestroy {
     let schedule: TaskSchedule;
     if (this.kind === 'countdown') schedule = { kind: 'countdown', durationMillis: countdownMillis(this.seconds) };
     else if (this.kind === 'once') {
-      const utcMillis = new Date(this.dateTime).getTime();
-      if (!this.dateTime || !Number.isFinite(utcMillis) || utcMillis <= Date.now()) throw new Error('TASK_CONTRACT_INVALID');
+      const utcMillis = onceMillis(this.dateTime, this.loadedOnce);
+      if (utcMillis <= Date.now()) throw new Error('TASK_CONTRACT_INVALID');
       schedule = { kind: 'once', utcMillis };
     } else {
       if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(this.time)
@@ -117,48 +145,58 @@ export class TimingEditPage implements OnDestroy {
     }
     return taskDefinition({ schedule, key: target.key, valueType: target.valueType, value: taskValue(target, this.value), enabled: this.enabled });
   }
+  private captureView(): () => boolean {
+    const { generation, id, taskId, timer } = this;
+    const { generation: view, id: device, editScope } = timer;
+    // A confirmed write may clear or advance the table. Only the original
+    // editor and its grant can present the result, regardless of revision.
+    return () => generation === this.generation && id === this.id && taskId === this.taskId
+      && timer === this.timer && view === timer.generation && device === timer.id && editScope === timer.editScope;
+  }
   async save(): Promise<void> {
     if (!this.canSave) return;
+    const current = this.captureView();
     try {
       const definition = this.definition();
       this.error = '';
       const confirmed = await this.timer.write(this.taskId === undefined
         ? { operation: 'create', expectedRevision: this.revision, definition }
         : { operation: 'replace', expectedRevision: this.revision, taskId: this.taskId, definition }, false);
-      if (confirmed) await this.returnConfirmed();
-    } catch (error) { this.error = taskErrorText(error); }
+      if (confirmed) await this.returnConfirmed(current);
+    } catch (error) { if (current()) this.error = taskErrorText(error); }
   }
   async deleteTask(): Promise<void> {
     if (!this.timer.canWrite || !this.formLoaded || this.taskNotFound || !this.record) return;
     const changed = '任务表已变化，请从当前查询重新载入后再操作。';
     if (this.revision !== this.timer.revision) { this.error = changed; return; }
-    const generation = this.generation, view = this.timer.generation;
+    const current = this.captureView();
     const taskId = this.record.taskId, revision = this.revision;
-    const alert = await this.alerts.create({ header: '删除任务？', message: '删除定义不会撤销已经执行的属性赋值。',
-      buttons: [{ text: '取消', role: 'cancel' }, { text: '删除', role: 'confirm' }] });
-    await alert.present();
-    if ((await alert.onDidDismiss()).role !== 'confirm' || generation !== this.generation
-      || view !== this.timer.generation || !this.timer.canWrite || !this.formLoaded
+    const confirmation = await confirmTask(this.timer, this.alerts, current,
+      '删除任务？', '删除定义不会撤销已经执行的属性赋值。', () => { this.error = '无法完成删除确认，请重试。'; }, '删除');
+    if (!confirmation || !current() || !this.timer.canWrite || !this.formLoaded
       || this.taskNotFound || taskId !== this.record?.taskId) return;
     if (revision !== this.timer.revision) { this.error = changed; return; }
     try {
       this.error = '';
-      if (await this.timer.write({ operation: 'remove', expectedRevision: revision, taskId }, false))
-        await this.returnConfirmed();
-    } catch (error) { this.error = taskErrorText(error); }
+      const intent = { operation: 'remove' as const, expectedRevision: revision, taskId };
+      const confirmed = confirmation.at === undefined ? await this.timer.write(intent, false)
+        : await this.timer.write(intent, false, confirmation.at);
+      if (confirmed) await this.returnConfirmed(current);
+    } catch (error) { if (current()) this.error = taskErrorText(error); }
   }
-  private async returnConfirmed(): Promise<void> {
+  private async returnConfirmed(current: () => boolean): Promise<void> {
+    if (!current()) return;
     // The editor leaves immediately after a verified response. Keep its exact
     // fresh/historical feedback visible while the list performs its own read.
     if (this.timer.notice) {
       try { void this.notices?.showToast(this.timer.notice, 3000).catch(() => undefined); }
       catch { /* Presentation failure cannot turn a confirmed write into unknown. */ }
     }
-    const generation = this.generation, view = this.timer.generation;
+    if (!current()) return;
     try {
       if (await this.nav.navigateBack(this.defaultBackHref)) return;
     } catch { /* The write is already confirmed, even if navigation fails. */ }
-    if (generation === this.generation && view === this.timer.generation && !this.error) {
+    if (current() && !this.error) {
       this.error = '定时操作已确认，请手动返回任务列表核对。';
     }
   }

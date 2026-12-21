@@ -111,8 +111,10 @@ describe('SoftAP WebView network return', () => {
     if (environment.production) expectNoCompletionTimings(f.page);
     else expect(f.page.completionDiagnostics.at(-1)).toMatchObject({ phase: 'assertCloud', outcome: 'enter' });
     window.dispatchEvent(new Event('online')); await turn();
+    expect(f.page.waitingForPhoneNetwork).toBe(true);
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
     f.online(); await work;
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
     expect(WiFiProv.provision).toHaveBeenCalledOnce(); expect(f.management.readProvisioningCloudV2).toHaveBeenCalledOnce();
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled();
@@ -121,6 +123,7 @@ describe('SoftAP WebView network return', () => {
   it('uses the existing total deadline and preserves the confirmed WiFi receipt if network never returns', async () => {
     const f = softAp(), work = tracked(f.page.provision()); await turn();
     await vi.advanceTimersByTimeAsync(30000); await work;
+    expect(f.page.waitingForPhoneNetwork).toBe(false);
     expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', reason: 'timeout', outcome: 'wifi-connected' });
     expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); expect(WiFiProv.provision).toHaveBeenCalledOnce();
     f.online(); await turn(); expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled();
@@ -218,12 +221,31 @@ describe('foreground-only one-shot automatic entry', () => {
     expect(f.nav.navigateRoot).toHaveBeenCalledTimes(2); expect(WiFiProv.provision).toHaveBeenCalledOnce();
   });
 
+  it('offers the suggested list exit after confirmed SoftAP automatically opens a cancelled device route', async () => {
+    const f = setup();
+    f.page.selectedDevice = { ...f.page.selectedDevice!, transport: 'softap' };
+    f.page.transport = 'softap';
+    f.nav.navigateRoot.mockResolvedValueOnce(false);
+    await f.page.provision();
+    expect(f.page.completion).toMatchObject({ officialReceipt: 'confirmed', outcome: 'ready' });
+    expect(f.page.completionActionMessage).toContain('从列表进入');
+    expect(f.page.canOpenCompletion).toBe(true);
+    await f.page.returnToDeviceList();
+    expect(f.nav.navigateRoot).toHaveBeenCalledTimes(2);
+    expect(f.nav.navigateRoot).toHaveBeenLastCalledWith('/home/device');
+    expect(f.management.readDeviceContextV2).toHaveBeenCalledOnce();
+    expect(WiFiProv.provision).toHaveBeenCalledOnce();
+    expect(f.store.complete).not.toHaveBeenCalled();
+  });
+
   it('shares the busy gate with a manual click while automatic navigation is reading context', async () => {
     const f = setup(), context = deferred<typeof identity>();
     f.management.readDeviceContextV2.mockReturnValueOnce(context.promise);
     const work = tracked(f.page.provision()); await turn();
     try {
       expect(f.page.isProvisioning).toBe(false); expect(f.management.readDeviceContextV2).toHaveBeenCalledOnce();
+      expect(f.page.canReturnToDeviceList).toBe(false); await f.page.returnToDeviceList();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
       expect(f.page.canOpenCompletion).toBe(false); await f.page.openCompletionDevice();
       expect(f.management.readDeviceContextV2).toHaveBeenCalledOnce();
     } finally { context.resolve({ ...identity }); }

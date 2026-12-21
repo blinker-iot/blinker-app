@@ -17,7 +17,7 @@ import { choicesOf } from '../widget-kit';
 export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterViewChecked {
   @Input() readOnly = false;
   @ViewChild('dropdown') private dropdown?: ElementRef<HTMLSelectElement>;
-  dropdownKeys: { id: string }[] = [];
+  inputKeys: { id: string }[] = [];
   private wasBlocked = false;
   private generation = 0;
   get inputBlocked(): boolean {
@@ -27,14 +27,15 @@ export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterV
   }
 
   ngOnChanges(): void {
-    // Retire the native picker when the device changes or access returns.
-    // A delayed platform change event then has no listener on its old node.
+    // Retire old controls when the target changes or access returns. A
+    // delayed click or native change then has no listener on the old node.
     if (this.wasBlocked && !this.inputBlocked) this.generation++;
     this.wasBlocked = this.inputBlocked;
     // Native pickers may return an index. Adding/removing the leading
     // placeholder shifts every index, even if the enum itself is unchanged.
-    const key = JSON.stringify([this.generation, this.controlBinding, !this.dropdownValue, this.card.field.choices]);
-    if (this.dropdownKeys[0]?.id !== key) this.dropdownKeys = [{ id: key }];
+    const placeholder = this.style === 'dropdown' && !this.dropdownValue;
+    const key = JSON.stringify([this.generation, this.controlBinding, this.style, placeholder, this.card.field.choices]);
+    if (this.inputKeys[0]?.id !== key) this.inputKeys = [{ id: key }];
   }
 
   get style(): string { return this.options.style ?? 'tiles'; }

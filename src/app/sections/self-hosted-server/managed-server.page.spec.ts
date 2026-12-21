@@ -366,6 +366,88 @@ describe('ManagedServerPage', () => {
     expect(service.getMigration).toHaveBeenCalledWith('9007199254740993');
   });
 
+  it.each(['leave', 'change-account', 'logout'] as const)(
+    'pairs a committed configuration stop with a restart only for the original session on %s',
+    async action => {
+      const stopping = deferred<void>();
+      connection.stop.mockReturnValueOnce(stopping.promise);
+      const saving = page.save();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.stop).toHaveBeenCalledOnce();
+      expect(connection.start).not.toHaveBeenCalled();
+      page.ionViewWillLeave();
+      if (action !== 'leave') {
+        data.sessionEpoch++;
+        data.auth = action === 'logout' ? null : { accessToken: 'account-b' };
+        data.authDataChanged.next();
+      }
+      stopping.resolve();
+      await saving;
+      expect(connection.start).toHaveBeenCalledTimes(action === 'leave' ? 1 : 0);
+      expect(service.saveConfig).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([true, false])('reconnects a late committed save after leaving only in the same session (%s)', async same => {
+    const writing = deferred<SelfHostedServerConfig>();
+    service.saveConfig.mockReturnValueOnce(writing.promise);
+    const saving = page.save();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(service.saveConfig).toHaveBeenCalledOnce();
+    page.ionViewWillLeave();
+    if (!same) {
+      data.sessionEpoch++;
+      data.auth = { accessToken: 'account-b' };
+      data.authDataChanged.next();
+    }
+    writing.resolve(enabled);
+    await saving;
+    expect(page.saved).toBe(false);
+    expect(connection.stop).toHaveBeenCalledTimes(same ? 1 : 0);
+    expect(connection.start).toHaveBeenCalledTimes(same ? 1 : 0);
+  });
+
+  it('clears the previous reconnect warning after a later successful configuration', async () => {
+    connection.start.mockRejectedValueOnce(new Error('offline'));
+    await page.save();
+    expect(page.refreshError).toContain('重试刷新');
+    await page.save();
+    expect(page.saved).toBe(true);
+    expect(page.refreshError).toBe('');
+  });
+
+  it('keeps a new draft but requires a fresh preview after retrying a previous refresh', async () => {
+    connection.start.mockRejectedValueOnce(new Error('offline'));
+    await page.save();
+    expect(page.refreshError).toContain('重试刷新');
+    await prepareMigration();
+    expect(page.preview).toBe(preview);
+    await page.retryRefresh();
+    expect(page.refreshError).toBe('');
+    expect(page.preview).toBeNull();
+    await page.confirmMigration();
+    expect(service.startMigration).not.toHaveBeenCalled();
+    expect(page.serverAddress).toBe(hostedTarget.serverUrl);
+    expect(page.serverKey).toBe('candidate-key');
+    expect(page.showKey).toBe(false);
+    await page.save();
+    expect(service.previewMigration).toHaveBeenLastCalledWith({ ...hostedTarget, serverKey: 'candidate-key' });
+    expect(page.preview).toBe(preview);
+  });
+
+  it('does not reapply a stale confirmation if a configuration read fails during a retry', async () => {
+    connection.start.mockRejectedValueOnce(new Error('offline'));
+    await page.save();
+    await prepareMigration();
+    service.getConfig.mockRejectedValueOnce(networkError());
+    await page.retryRefresh();
+    await page.confirmMigration();
+    expect(page.config).toBeNull();
+    expect(service.startMigration).not.toHaveBeenCalled();
+    expect(page.preview).toBeNull();
+    expect(page.refreshError).toContain('尚未刷新');
+  });
+
   it('blocks writes when the current configuration could not be read', async () => {
     service.getConfig.mockRejectedValue(networkError());
     await page.ionViewWillEnter();

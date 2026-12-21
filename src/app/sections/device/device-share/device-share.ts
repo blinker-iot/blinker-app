@@ -17,7 +17,7 @@ import {
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { DatePipe } from '@angular/common';
-import { DeviceV2ShareRole } from 'src/app/core/model/response.model';
+import { DeviceV2ShareRole, GatewayHttpError } from 'src/app/core/model/response.model';
 import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-link';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
@@ -86,7 +86,14 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     return this.viewLink?.expiresAt ? new Date(this.viewLink.expiresAt).toLocaleDateString('zh-CN') + ' 到期' : '长期有效';
   }
 
+  // In the shared pool the owner may see an old invitation whose
+  // console edit permission makes it impossible to claim.
+  get invitationNeedsReplacement(): boolean {
+    return this.invitationDetails?.canEditConsole === true && this.access?.canGrantConsoleEdit === false;
+  }
+
   get invitationLink(): string {
+    if (this.invitationNeedsReplacement) return '';
     return this.invitationDetails?.invitationCode ? shareInvitationLink(this.invitationDetails.invitationCode) : '';
   }
 
@@ -282,18 +289,48 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   async savePermissions(): Promise<void> {
-    if (!this.permissionsOpen || !this.ownerView) return;
+    if (!this.permissionsOpen || !this.ownerView || this.permissionSaveBlocked) return;
     const member = this.permissionMember;
 
     if (member) {
-      if (this.permissionRole === member.role && this.permissionEdit === (member.canEditConsole === true)) {
+      // The sheet can open from the cached list while the entry read is pending.
+      // The gateway advances the grant version on every permissions change.
+      const latest = this.activeShares.find(item => item.shareId === member.shareId);
+      const checkVersion = this.access?.supportsGrantVersionCheck === true;
+      if (!latest || latest.version !== member.version
+        || (checkVersion && (!Number.isSafeInteger(member.version) || member.version < 1))) {
+        this.permissionsOpen = false;
+        this.permissionMember = undefined;
+        this.cd.markForCheck();
+        await this.notices.showToast('成员权限已变化，请重新查看成员列表');
+        return;
+      }
+      if (this.permissionRole === member.role && this.displayedPermissionEdit === (member.canEditConsole === true)) {
         this.permissionsOpen = false;
         return;
       }
       await this.run(member.shareId, async current => {
-        const result = await this.sharing.updateShare(this.id, member.shareId, this.permissionRole,
-          this.permissionRole === 'operator' ? member.commandEndpointKeys ?? undefined : undefined, this.permissionEdit);
-
+        let result;
+        try {
+          // Omit edit access on a restricted server. Sending false here would
+          // revoke a previously granted permission when only control changed.
+          result = await this.sharing.updateShare(this.id, member.shareId, this.permissionRole,
+            this.permissionRole === 'operator' ? member.commandEndpointKeys ?? undefined : undefined,
+            this.canGrantConsoleEdit ? this.permissionEdit : undefined, checkVersion ? member.version : undefined);
+        } catch (error) {
+          if (!(error instanceof GatewayHttpError)) throw error;
+          const stale = (error.httpStatus === 409 && (error.code === 'DEVICE_V2_SHARE_VERSION_CONFLICT'
+            || error.code === 'DEVICE_V2_SHARE_REVOKED'))
+            || (error.httpStatus === 404 && error.code === 'DEVICE_V2_SHARE_NOT_FOUND');
+          if (!stale) throw error;
+          if (!current()) return;
+          this.permissionsOpen = false;
+          this.permissionMember = undefined;
+          const refreshed = await this.refresh();
+          if (current()) await this.notices.showToast(refreshed
+            ? '成员权限已变化，请重新核对后再修改' : '成员权限已变化，请重新读取成员列表');
+          return;
+        }
         if (!current()) return;
         this.applyGrant(member.shareId, result.share, 'active');
         this.permissionsOpen = false;
@@ -304,8 +341,24 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     } else {
       this.permissionsOpen = false;
 
-      await this.createInvitation(this.permissionRole, this.permissionRecipient, this.permissionEdit);
+      await this.createInvitation(this.permissionRole, this.permissionRecipient, this.canGrantConsoleEdit && this.permissionEdit);
     }
+  }
+
+  get permissionSaveBlocked(): boolean {
+    return !!this.busyId || (!!this.permissionMember && (this.membersLoading || !!this.membersError));
+  }
+
+  get canGrantConsoleEdit(): boolean {
+    return !this.membersLoading && !this.membersError && this.access?.canGrantConsoleEdit !== false;
+  }
+
+  get displayedPermissionEdit(): boolean {
+    return this.canGrantConsoleEdit ? this.permissionEdit : this.permissionMember?.canEditConsole === true;
+  }
+
+  async retryMembers(): Promise<void> {
+    if (!this.busyId && !this.membersLoading) await this.refresh();
   }
 
   async refreshLink(): Promise<void> {
@@ -598,7 +651,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   async updateInvitationPermission(permission: 'control' | 'edit', enabled: boolean): Promise<void> {
     const item = this.invitationDetails;
 
-    if (!item || this.busyId || !this.ownerView) return;
+    if (!item || this.busyId || !this.ownerView || (permission === 'edit' && !this.canGrantConsoleEdit)) return;
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
@@ -686,7 +739,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       return access;
     } catch {
       if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {
-        this.membersError = '共享成员暂不可用，请重新进入共享管理。';
+        this.membersError = '共享成员暂不可用，请重试。';
       }
     } finally {
       if (this.current(epoch, deviceId, pageEpoch) && generation === this.readGeneration) {

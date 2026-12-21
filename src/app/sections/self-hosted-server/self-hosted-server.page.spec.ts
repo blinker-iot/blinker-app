@@ -1,3 +1,4 @@
+import { SelfHostedServerService } from '../../core/services/self-hosted-server.service';
 import { SelfHostedServerPage } from './self-hosted-server.page';
 
 describe('SelfHostedServerPage local configuration contract', () => {
@@ -23,6 +24,32 @@ describe('SelfHostedServerPage local configuration contract', () => {
       create: vi.fn().mockResolvedValue({ present }),
     };
     page = new SelfHostedServerPage(service as never, alertController as never);
+  });
+
+  it('restores the exact address shown after saving and leaves it intact on invalid input', () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+    });
+    try {
+      const local = new SelfHostedServerService();
+      const open = () => new SelfHostedServerPage(local, alertController as never);
+      const editor = open();
+      editor.serverAddress = 'https://server.example.com/api///';
+      editor.serverKey = 'demo';
+      editor.save();
+      expect(editor.saved).toBe(true);
+      expect(open().serverAddress).toBe(editor.serverAddress);
+
+      editor.serverAddress = 'https:other.example.com';
+      editor.save();
+      expect(editor.saved).toBe(false);
+      expect(editor.addressError).toBe('请输入包含协议的有效服务器地址');
+      expect(open().serverAddress).toBe('https://server.example.com/api');
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it('starts empty and masked without connecting or saving anything', () => {

@@ -111,6 +111,16 @@ describe('AR-4t persistent UNKNOWN explicit read-only recovery Page', () => {
     expect(f.store.load).not.toHaveBeenCalled(); expect(f.store.clearUnknown).not.toHaveBeenCalled(); f.noWrites();
   });
 
+  it('does not let an older checkpoint take over an active BLE scan and stop it', async () => {
+    const f = setup(); await f.page.ngOnInit();
+    f.page.phase = 'scanning';
+    await f.page.recoverUnknownWiFi(f.candidate);
+    expect(f.page.phase).toBe('scanning');
+    expect(f.page.canRecoverUnknown(f.candidate)).toBe(false);
+    expect(WiFiProv.stopBleScan).not.toHaveBeenCalled(); expect(WiFiProv.clearState).not.toHaveBeenCalled();
+    expect(f.management.readProvisioningCloudV2).not.toHaveBeenCalled(); f.noWrites();
+  });
+
   it('does not reload or read on background, foreground or cached-page return', async () => {
     const f = setup(); await f.page.ngOnInit(); f.visibility.active.next(false); await turn();
     f.visibility.active.next(true); f.page.ionViewWillLeave(); await f.page.ionViewWillEnter(); await turn();

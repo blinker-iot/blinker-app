@@ -41,7 +41,7 @@ function harness() {
     acquireStateInterest: vi.fn(async () => undefined),
     waitUntilReady: vi.fn(async () => undefined), command: vi.fn(async () => undefined),
     stop: vi.fn(), start: vi.fn(), openTelemetry: vi.fn() };
-  const ble = { connectionSnapshot: () => 'idle', watchConnection: () => new BehaviorSubject('idle'),
+  const ble = { adapterEnabledSnapshot: () => true, connectionSnapshot: () => 'idle', watchConnection: () => new BehaviorSubject('idle'),
     watchAdapterEnabled: () => new BehaviorSubject(true), subscribe: () => () => undefined,
     subscribeEvents: () => () => undefined, hasActiveCredential: async () => false, disconnect: vi.fn(async () => undefined),
     ensureReady: vi.fn(), refreshPresence: vi.fn(async () => undefined), snapshot: () => raw };
@@ -74,6 +74,43 @@ function successor(h: ReturnType<typeof harness>) {
 }
 
 describe('existing page owner with background LAN candidate and one account MQTT', () => {
+  it.each([1, 3] as const)('counts a selected live LAN grant %s for card ordering without changing cloud presence', async permissions => {
+    const h = harness();
+    const device = { ...h.data.getDevice(id), data: { cloudReachable: false } };
+    h.data.getDevice = () => device;
+    h.cloud.waitUntilReady.mockRejectedValueOnce(Error('DEVICE_OFFLINE'));
+    expect(h.ui.isOnline(id)).toBe(false);
+    expect(h.lan.open).not.toHaveBeenCalled();
+    const page = h.ui.openConnection(id);
+    await turn();
+    expect(h.ui.isOnline(id)).toBe(false); // A candidate is not a connection.
+    await h.promote(permissions);
+    await page.ready;
+    expect(h.ui.isOnline(id)).toBe(true);
+    expect(device.data.cloudReachable).toBe(false);
+    expect(h.lan.open).toHaveBeenCalledOnce();
+    expect(h.ble.ensureReady).not.toHaveBeenCalled();
+    expect(h.cloud.command).not.toHaveBeenCalled();
+    expect(h.session.command).not.toHaveBeenCalled();
+    page.close();
+    expect(h.ui.isOnline(id)).toBe(false); // Last owner aborted before deferred cleanup.
+    await turn();
+    expect(h.ui.isOnline(id)).toBe(false);
+  });
+
+  it('does not count a deselected or closed LAN session even before the transport label catches up', async () => {
+    const h = harness(), page = h.ui.openConnection(id);
+    await page.ready; await h.promote();
+    const selected = (h.ui as any).transport(id);
+    expect(h.ui.isOnline(id)).toBe(true);
+    selected.next('cloud');
+    expect(h.ui.isOnline(id)).toBe(false);
+    selected.next('lan');
+    h.session.state = 'closed';
+    expect(h.ui.isOnline(id)).toBe(false);
+    page.close(); await turn();
+  });
+
   it('keeps the ready page and original cloud after LAN exhausts its pending-ACK budget', async () => {
     const h = harness(), page = h.ui.openConnection(id);
     await page.ready; await h.ui.sendCommand(id, 'power', true);

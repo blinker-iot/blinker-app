@@ -2,6 +2,8 @@ import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@a
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { Capacitor } from '@capacitor/core';
 import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { TipService } from '../../core/services/tip.service';
@@ -17,6 +19,21 @@ import { NoticeService } from '../../core/services/notice.service';
 import { NtfyService } from '../../core/services/ntfy.service';
 import { UserService } from '../../core/services/user.service';
 import { LoginPage } from './login';
+
+vi.mock('@aparajita/capacitor-secure-storage', () => ({
+  SecureStorage: {
+    setKeyPrefix: vi.fn().mockResolvedValue(undefined),
+    get: vi.fn().mockResolvedValue(null),
+    set: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+vi.mock('capacitor-wechat', () => ({
+  Wechat: {
+    isInstalled: async () => ({ value: true }),
+    login: async () => ({ code: 'fixture-code', state: 'fixture-state' }),
+  },
+}));
 
 vi.mock('altcha-lib/v1', () => ({
   solveChallenge: vi.fn(() => ({
@@ -122,6 +139,96 @@ describe('Login code production template and lifecycle', () => {
     await send();
     expect(f.notice.hideLoading).toHaveBeenCalledTimes(2);
     f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  async function startBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render(), auth = TestBed.inject(AuthService);
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const authorize = async () => {
+      await f.settle();
+      f.http.expectOne(API.AUTH.WECHAT_MOBILE_START).flush({ status: 200, data: {
+        login_id: 'fixture-login', app_id: 'fixture-app', state: 'fixture-state',
+        scope: 'snsapi_userinfo', expires_in: 300,
+      } });
+      await f.settle();
+    };
+    if (step === 'bindWechat') {
+      const login = auth.loginWithEmailCode('offline@example.invalid', '123456');
+      f.http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 200, data: {
+        status: 'needs_wechat_bind', pending_ticket: 'fixture-ticket', expires_in: 300,
+      } });
+      await login;
+      await f.settle();
+      expect(f.element.querySelector('.wechat-binding')).toBeTruthy();
+    } else {
+      // The login page marks the view for checking after the native callback.
+      // Calling AuthService directly skips that part of the user interaction.
+      vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+      const login = vi.spyOn(f.page, 'loginWithWechat');
+      f.element.querySelector<HTMLButtonElement>('.wechat-btn')!.click();
+      await authorize();
+      f.http.expectOne(API.AUTH.WECHAT_MOBILE_LOGIN).flush({ errorCode: 'AUTH_WECHAT_NOT_BOUND' },
+        { status: 409, statusText: 'Conflict' });
+      expect(login).toHaveBeenCalledOnce();
+      await login.mock.results[0].value;
+      await f.settle();
+      expect(f.element.querySelector('.email-choice')).toBeTruthy();
+      expect(f.element.querySelector('.welcome-title')?.textContent).toContain('ACCOUNT.BIND_EMAIL');
+      if (step === 'bindEmail') {
+        f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
+        await f.settle();
+        expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+      }
+    }
+    f.page.code = '123456';
+    const binding = vi.spyOn(auth, 'bindWechatForLogin');
+    const submitted = step === 'bindWechat' ? f.page.bindWechatForLogin()
+      : f.page.completeWechatLogin(step === 'skipEmail');
+    if (step === 'bindWechat') await authorize();
+    else await f.settle();
+    const request = f.http.expectOne(step === 'bindWechat' ? API.AUTH.WECHAT_MOBILE_BIND : API.AUTH.WECHAT_MOBILE_COMPLETE);
+    return { ...f, auth, binding, submitted, request };
+  }
+
+  it.each(['bindWechat', 'skipEmail', 'bindEmail'] as const)(
+    'returns to a usable form with a visible save error after %s', async step => {
+      const f = await startBinding(step);
+      vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('storage full'));
+      f.request.flush({ status: 200, data: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' } });
+      await f.submitted;
+      await f.settle();
+      expect(f.auth.isLogin()).toBe(false);
+      expect(f.element.querySelector('.wechat-binding, .email-choice')).toBeNull();
+      expect(f.element.querySelector('form .login-status[role="status"]')?.textContent).toContain('ACCOUNT.SESSION_SAVE_FAILED');
+      expect(f.element.querySelector<HTMLButtonElement>('form .login-btn')?.disabled).toBe(false);
+      expect(f.page.code).toBe('');
+      expect(f.page.choosingEmail).toBe(false);
+      expect(f.page.wechatNeedsBinding || f.page.emailNeedsWechatBinding).toBe(false);
+      expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+      f.http.expectNone(() => true);
+    },
+  );
+
+  it('does not clear a newer identity when an old binding save fails in the background', async () => {
+    const f = await startBinding('bindWechat'), data = TestBed.inject(DataService);
+    const cancel = vi.spyOn(f.auth, 'cancelEmailWechatBinding');
+    vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('storage full'));
+    f.active.next(false);
+    f.request.flush({ status: 200, data: { access_token: 'old', refresh_token: 'old-refresh' } });
+    expect(await f.binding.mock.results[0].value).toBe('failed');
+    expect(data.auth).toBeNull();
+    await data.setAuthData({ accessToken: 'new', refreshToken: 'new-refresh', tokenType: 'bearer' });
+    f.active.next(true);
+    await f.submitted;
+    await f.settle();
+    expect(data.auth?.accessToken).toBe('new');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
   });
 
   it('announces a forced sign-out once on entry without retaining old form details', async () => {

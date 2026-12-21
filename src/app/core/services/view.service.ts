@@ -48,6 +48,7 @@ import {
 })
 
 export class ViewService {
+  private notificationAttempt = 0;
   private activeTheme: AppTheme = "light";
   viewMode = "home";
   swipeEnable = true;
@@ -223,7 +224,38 @@ export class ViewService {
 
   // Route shortcuts, app links and native notification taps through validated inputs.
   checkShortcut() {
-    this.ntfyService.notificationActions$.subscribe(messageId => this.openMessageFromLink(messageId));
+    this.ntfyService.notificationActions$.subscribe(messageId => {
+      const attempt = ++this.notificationAttempt;
+      const sameDetail = () => {
+        const url = this.router.url;
+        if (!url) return true;
+        if (!/^\/message\/?(?:[?#]|$)/.test(url)) return false;
+        const query = url.split('#', 1)[0].split('?')[1] ?? '';
+        return new URLSearchParams(query).get('messageId') === messageId;
+      };
+      const current = 'notificationTapGuard' in this.ntfyService
+        && typeof this.ntfyService.notificationTapGuard === 'function'
+        ? this.ntfyService.notificationTapGuard() : undefined;
+      if (current) this.noticeService.dismissMessageRetry();
+      const opened = this.openMessageFromLink(messageId);
+      if ('trackNotificationNavigation' in this.ntfyService
+        && typeof this.ntfyService.trackNotificationNavigation === 'function') {
+        // iOS can release its reservation and receive another tap.
+        this.ntfyService.trackNotificationNavigation(messageId, opened, sameDetail);
+      } else if (current) {
+        // Android already consumed the tap. Never repeat a cancelled route
+        // automatically or allow an old button to act on a different inbox.
+        const valid = () => attempt === this.notificationAttempt && current() && !sameDetail();
+        void opened.then(success => {
+          if (success || !valid()) return;
+          return this.noticeService.offerMessageRetry(valid, () => {
+            if (!valid()) return;
+            this.notificationAttempt++;
+            void this.openMessageFromLink(messageId);
+          });
+        }).catch(() => undefined);
+      }
+    });
 
     void AndroidShortcuts.addListener("shortcut", (response) => {
       const deviceId = parseShortcutDeviceId(response.data, response.id);
@@ -298,7 +330,7 @@ export class ViewService {
     const message = parseMessageDeepLink(url);
 
     if (message) {
-      this.openMessageFromLink(message.messageId);
+      void this.openMessageFromLink(message.messageId);
 
       return;
     }
@@ -316,13 +348,15 @@ export class ViewService {
     });
   }
 
-  private openMessageFromLink(messageId: string | null): void {
-    this.ngzone.run(() => {
-      void this.router.navigate(["/message"], {
+  private async openMessageFromLink(messageId: string | null): Promise<boolean> {
+    try {
+      return await this.ngzone.run(() => this.router.navigate(["/message"], {
         queryParams: messageId ? { messageId } : undefined,
         replaceUrl: true,
-      });
-    });
+      }));
+    } catch {
+      return false;
+    }
   }
 
   statusBarHeight = 0;

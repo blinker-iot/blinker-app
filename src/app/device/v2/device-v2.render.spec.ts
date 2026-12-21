@@ -114,6 +114,8 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
       ] } } } };
     const records = new BehaviorSubject<typeof record | undefined>(record);
     const linkedLayout = vi.fn(() => records);
+    let finish!: () => void;
+    const refreshLinkedLayout = vi.fn(() => new Promise<void>(resolve => { finish = resolve; }));
     const save = vi.fn(), sendCommand = vi.fn();
     const host = { authenticated: true, sessionVersion: 1 };
     let retrying = false;
@@ -133,7 +135,7 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
       { provide: DeviceConsoleService, useValue: {} },
       { provide: DataService, useValue: { auth: { uuid: 'owner', accessToken: 'fixture' }, sessionEpoch: 1,
         authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<void>() } },
-      { provide: LegacyImportService, useValue: { linkedLayout } },
+      { provide: LegacyImportService, useValue: { linkedLayout, refreshLinkedLayout } },
       { provide: DEVICE_CONSOLE_HOST, useValue: host },
     ] }).compileComponents();
     const fixture = TestBed.createComponent(EmbeddedDeviceHost);
@@ -151,6 +153,16 @@ describe('embedded DeviceV2 asynchronous status rendering', () => {
     expect(openConnection).toHaveBeenCalledOnce();
     expect(root.querySelector('.edit-layout')).toBeNull();
     expect(child.beginPanelEdit()).toBe(false);
+    const refresh = root.querySelector<HTMLButtonElement>('.original-state button')!;
+    refresh.click();
+    fixture.detectChanges();
+    expect(refresh.disabled).toBe(true);
+    expect(refresh.textContent).toContain('读取中');
+    refresh.click();
+    await child.refreshOriginal();
+    expect(refreshLinkedLayout).toHaveBeenCalledExactlyOnceWith('test-device');
+    finish();
+    await vi.waitFor(() => expect(refresh.disabled).toBe(false));
     records.next(record);
     await vi.waitFor(() => expect(root.textContent).not.toContain('本机预览'));
     expect(root.querySelector('.device-page .original-header')).toBeTruthy();

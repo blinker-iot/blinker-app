@@ -1,4 +1,4 @@
-import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
 import { Injectable, NgZone, signal } from '@angular/core';
 import { filter, firstValueFrom, take, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
@@ -27,6 +27,11 @@ interface RequestContext {
 }
 
 class InvalidUnreadSummary extends Error {}
+class InvalidMessageReceipt extends Error {}
+
+function validReceiptTime(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
 
 @Injectable({ providedIn: 'root' })
 export class MessageService {
@@ -39,6 +44,9 @@ export class MessageService {
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
+  // A cold notification can fail after the inbox itself failed to load.
+  // Dismissing the linked detail must leave the first page retry available.
+  private firstPageFailure: string | null = null;
   private firstPageLoading = false;
   private nextPageLoading = false;
   // Retire the retry destination together with its banner. A later list
@@ -124,9 +132,19 @@ export class MessageService {
     return this.currentError?.message ?? null;
   }
 
+  get initialListError(): string | null {
+    this.syncSession();
+    return this.firstPageFailure;
+  }
+
   get retryTarget() {
     this.syncSession();
     return this.currentError?.retry;
+  }
+
+  dismissDetailRetry(messageId: string): void {
+    const target = this.retryTarget;
+    if (target && 'detailId' in target && target.detailId === messageId) this.currentError = null;
   }
 
   get unreadTotal(): number {
@@ -174,6 +192,7 @@ export class MessageService {
     const summaryRequestId = ++this.summaryRequestId;
     this.pageChanges.clear();
     this.firstPageLoading = true;
+    this.firstPageFailure = null;
     this.nextPageLoading = false;
     this.currentError = null;
 
@@ -205,6 +224,7 @@ export class MessageService {
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
       this.currentError = { message: this.errorMessageFor(error) };
+      if (!this.loaded) this.firstPageFailure = this.currentError.message;
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
@@ -296,7 +316,7 @@ export class MessageService {
       return item;
     } catch (error) {
       if (!this.isCurrent(context) || this.pendingDetail !== pending || pending.readAt === null) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
         await this.bestEffortUnreadSummary();
         return null;
@@ -319,9 +339,11 @@ export class MessageService {
       const response = await firstValueFrom(this.http.post<AilyResponse<MessageReadResult>>(
         API.MESSAGE.READ(messageId),
         null,
+        { observe: 'response' },
       ));
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
+      const result = this.confirmReceipt(response, data =>
+        data.id === messageId && validReceiptTime(data.readAt));
       // A confirmed read still belongs to its row, but an older detail must
       // not clear or replace the current notification's retry.
       this.applyRead(messageId, result.readAt);
@@ -329,7 +351,7 @@ export class MessageService {
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
         await this.bestEffortUnreadSummary(owner);
         return null;
@@ -358,10 +380,12 @@ export class MessageService {
         this.http.post<AilyResponse<MessageMarkAllReadResult>>(
           API.MESSAGE.MARK_ALL_READ,
           { beforeCursor },
+          { observe: 'response' },
         ),
       );
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
+      const result = this.confirmReceipt(response, data =>
+        Number.isSafeInteger(data.marked) && data.marked >= 0 && validReceiptTime(data.readAt));
       this.invalidateEarlierStateRequests();
       try {
         if (this.loaded) await this.refresh();
@@ -386,15 +410,17 @@ export class MessageService {
     try {
       const response = await firstValueFrom(this.http.delete<AilyResponse<MessageDeleteResult>>(
         API.MESSAGE.DETAIL(messageId),
+        { observe: 'response' },
       ));
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
+      const result = this.confirmReceipt(response, data =>
+        data.id === messageId && validReceiptTime(data.deletedAt));
       this.removeLocalItem(messageId);
       await this.bestEffortUnreadSummary();
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
         await this.bestEffortUnreadSummary();
         return null;
@@ -420,6 +446,7 @@ export class MessageService {
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
     this.loaded = false;
+    this.firstPageFailure = null;
     this.firstPageLoading = false;
     this.nextPageLoading = false;
     this.currentError = null;
@@ -528,9 +555,7 @@ export class MessageService {
       await firstValueFrom(this.http.get(API.MESSAGE.DETAIL(item.id)).pipe(timeout(15000)));
       return false;
     } catch (error) {
-      const status = error instanceof GatewayHttpError ? error.httpStatus
-        : error instanceof HttpErrorResponse ? error.status : 0;
-      if (status !== 404 || this.errorCode(error) !== 'MESSAGE_NOT_FOUND'
+      if (!this.messageMissing(error)
         || epoch !== this.expirationEpoch || !this.isCurrent(context) || !this.canRefreshInBackground()) return false;
       const listed = this.currentItems().find(row => row.id === item.id);
       if (listed && listed.expiresAt !== item.expiresAt) return false;
@@ -560,8 +585,7 @@ export class MessageService {
 
   private counterUnavailable(error: unknown): boolean {
     if (error instanceof TimeoutError || error instanceof InvalidUnreadSummary) return true;
-    const status = error instanceof GatewayHttpError ? error.httpStatus
-      : error instanceof HttpErrorResponse ? error.status : undefined;
+    const status = this.httpStatus(error);
     return status !== undefined && (status === 0 || status === 408 || status === 429 || status >= 500);
   }
 
@@ -685,6 +709,14 @@ export class MessageService {
     return response.data;
   }
 
+  private confirmReceipt<T>(response: HttpResponse<AilyResponse<T>>, matches: (data: T) => boolean): T {
+    const body = response.body;
+    // A malformed receipt does not tell us whether the write reached the server.
+    if (response.status !== 200 || body?.status !== 200 || body.errorCode != null
+      || !body.data || !matches(body.data)) throw new InvalidMessageReceipt();
+    return body.data;
+  }
+
   private recordChange(id: string, readAt: number | null): void {
     // A late read receipt cannot undo a deletion. Keep unrelated rows and
     // the cursor from the pending push/foreground refresh or next page.
@@ -758,6 +790,15 @@ export class MessageService {
     this.nextPageLoading = false;
   }
 
+  private httpStatus(error: unknown): number | undefined {
+    return error instanceof GatewayHttpError ? error.httpStatus
+      : error instanceof HttpErrorResponse ? error.status : undefined;
+  }
+
+  private messageMissing(error: unknown): boolean {
+    return this.httpStatus(error) === 404 && this.errorCode(error) === 'MESSAGE_NOT_FOUND';
+  }
+
   private errorCode(error: unknown): string | null {
     if (error instanceof GatewayHttpError) return error.code;
     if (!(error instanceof HttpErrorResponse)
@@ -768,15 +809,16 @@ export class MessageService {
   }
 
   private errorMessageFor(error: unknown): string {
+    if (error instanceof InvalidMessageReceipt) return '消息状态待确认，请刷新后核对。';
     const code = this.errorCode(error);
-    const status = error instanceof GatewayHttpError
-      ? error.httpStatus
-      : error instanceof HttpErrorResponse
-        ? error.status
-        : 0;
-    if (status === 401 || status === 403) return '登录状态已失效，请重新登录。';
+    const status = this.httpStatus(error);
+    if (status === 401) return '登录状态已失效，请重新登录。';
+    if (status === 403) return '当前账号暂时无法访问消息，请检查账号权限。';
     if (status === 429) return '请求过于频繁，请稍后重试。';
-    if (status === 0 && error instanceof HttpErrorResponse) {
+    if (error instanceof TimeoutError || (status === 0 && code === 'GATEWAY_TIMEOUT')) {
+      return '消息请求超时，请稍后重试。';
+    }
+    if (status === 0 && (error instanceof HttpErrorResponse || code === 'NETWORK_ERROR' || code === 'HTTP_0')) {
       return '网络连接失败，请检查网络后重试。';
     }
     if (code === 'MESSAGE_INVALID_INPUT'

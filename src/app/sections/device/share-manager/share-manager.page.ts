@@ -28,6 +28,7 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { UserService } from 'src/app/core/services/user.service';
+import { environment } from 'src/environments/environment';
 
 @Component({
   selector: 'app-share-manager',
@@ -181,6 +182,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   openPendingInvitation(invitationId: string): void {
+    if (!environment.deployment.directedSharing) return;
     if (this.invitation.stageDirected(invitationId)) void this.nav.navigateForward('/share-invitation');
   }
 
@@ -195,6 +197,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   async loadPendingInvitations(more = false): Promise<void> {
+    if (!environment.deployment.directedSharing) return;
     if (this.inboxEpoch !== this.dataService.sessionEpoch) this.clearInbox();
     if (!this.dataService.auth?.uuid || (more && (!this.invitationCursor || this.invitationsLoading))) return;
 

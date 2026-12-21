@@ -7,9 +7,15 @@ import {Readable} from 'node:stream';
 import ts from 'typescript';
 import * as rx from 'rxjs';
 import {createRequire} from 'node:module';
+import {resolve} from 'node:path';
+import {fileURLToPath} from 'node:url';
 const require=createRequire(import.meta.url);
-const {normalizeFeedback}=require('../../aily-blinker-services/services/gateway/src/feedback-client.js');
-const {appendFeedbackDiagnostics,parseFeedbackBody}=require('../../aily-blinker-services/services/gateway/src/feedback-diagnostics-upload.js');
+// Keep the Node compatibility checks independent of the Rust loopback test.
+// A standalone App worktree can use an existing checkout of the Node gateway.
+const gateway = process.env.BLINKER_LEGACY_GATEWAY_SRC ||
+  fileURLToPath(new URL('../../aily-blinker-services/services/gateway/src/', import.meta.url));
+const {normalizeFeedback}=require(resolve(gateway, 'feedback-client.js'));
+const {appendFeedbackDiagnostics,parseFeedbackBody}=require(resolve(gateway, 'feedback-diagnostics-upload.js'));
 function fixture({fail=false,hang=false, gateway=false}={}) {
  const listeners={},sent=[];const cache={};
  const context=vm.createContext({setTimeout,clearTimeout,URL,TextEncoder,crypto:webcrypto,

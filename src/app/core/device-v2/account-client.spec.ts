@@ -442,6 +442,22 @@ it('target-level errors do not reconnect the account', async () => {
     await client.stop();
   });
 
+  it('does not postpone an 80% renewal past expiry when the wall clock moves back', async () => {
+    vi.useFakeTimers();
+    const credentials = vi.fn(async () => credential());
+    const client = new DeviceV2AccountClient(credentials, async () => new HelloChannel());
+    try {
+      await client.start();
+      vi.setSystemTime(Date.now() - 240_000);
+      await vi.advanceTimersByTimeAsync(479_999);
+      expect(credentials).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(credentials).toHaveBeenCalledTimes(2);
+    } finally {
+      await client.stop();
+    }
+  });
+
   it('refreshes a 90-day managed session at 80% without overflowing the timer', async () => {
     vi.useFakeTimers();
     const response = credential();
@@ -564,6 +580,38 @@ it('target-level errors do not reconnect the account', async () => {
     await vi.advanceTimersByTimeAsync(120_000); expect(credentials).not.toHaveBeenCalled();
     await client.start(); expect(credentials).toHaveBeenCalledOnce(); expect(factory).toHaveBeenCalledOnce();
     await client.stop();
+  });
+
+  it.each(['stop', 'suspend'] as const)('aborts channel startup on %s and closes a late channel without disturbing its replacement', async action => {
+    vi.useFakeTimers();
+    const stale = new HelloChannel(), active = new HelloChannel();
+    let release!: (channel: HelloChannel) => void;
+    const pending = new Promise<HelloChannel>(resolve => { release = resolve; });
+    const signals: (AbortSignal | undefined)[] = [];
+    const client = new DeviceV2AccountClient(async () => credential(), async (_response, signal?: AbortSignal) => {
+      signals.push(signal);
+      return signals.length === 1 ? pending : active;
+    });
+    const opening = client.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signals).toHaveLength(1);
+    if (action === 'stop') await client.stop();
+    else {
+      await client.setSuspended(true);
+      await client.setSuspended(false);
+    }
+    await client.start();
+    release(stale);
+    await opening;
+    try {
+      expect(signals[0]?.aborted).toBe(true);
+      expect(signals[1]?.aborted).toBe(false);
+      expect(stale.closed).toBe(true);
+      expect(active.closed).toBe(false);
+      expect(client.state).toBe('ready');
+    } finally {
+      await client.stop();
+    }
   });
 
   it('aborts an in-flight credential attempt and fences its late result after release', async () => {

@@ -80,12 +80,15 @@ export class ClientTimingBuffer {
     return { version: 1, capacity: this.capacity, records: copy(this.records().filter(r => !page || r.page === page)) };
   }
   json(page?: TimingPage): string { return JSON.stringify(this.read(page)); }
-  begin(page: TimingPage, operation: TimingOperation): ClientTimingTrace {
-    const started = this.now();
+  begin(page: TimingPage, operation: TimingOperation, startedAt?: number): ClientTimingTrace {
+    // A confirmed BLE action may already have spent part of its budget closing the dialog.
+    // Only the elapsed duration is published, never the monotonic timestamp.
+    const now = this.now();
+    const started = typeof startedAt === 'number' && startedAt >= 0 && startedAt <= now ? startedAt : now;
     let ended = false;
     const record: ClientTimingRecord = { id: ++this.serial, page: page === 'timer' ? 'timer' : 'control',
       operation: operations.includes(operation) ? operation : 'command', outcome: 'running', evidence: 'none',
-      physicalExecution: 'unobserved', elapsedMs: 0,
+      physicalExecution: 'unobserved', elapsedMs: millis(now - started),
       phases: { openMs: null, bootstrapMs: null, journalMs: null, queueMs: null, commandMs: null,
         submissionMs: null, dispatchWaitMs: null, confirmationMs: null, refreshMs: null } };
     const publish = () => {

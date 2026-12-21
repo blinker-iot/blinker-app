@@ -99,7 +99,7 @@ describe('minimal automation view lifecycle', () => {
   it('does not present retirement as settlement of an UNKNOWN target execution', () => {
     const retired = { ...detail.rule, enabled: false, retiredAtMs: 2, status: 'retired' as const, targetOutcomeUnknown: true };
     const before = structuredClone(retired);
-    expect(automationRuleStatus(retired)).toBe('已删除 · 上次执行待确认');
+    expect(automationRuleStatus(retired)).toBe('已删除 · 目标设备有待确认的动作');
     expect(retired).toEqual(before);
     expect(automationExecutionText.outcome_unknown).toBe('结果未知，不自动重发');
   });
@@ -484,8 +484,8 @@ describe('minimal automation view lifecycle', () => {
     f.page.name = '有效名称'; f.alerts.create.mockResolvedValueOnce({ present: async () => undefined, onDidDismiss: async () => ({ role: 'cancel' }) });
     await f.page.save(); expect(f.client.submit).not.toHaveBeenCalled();
     expect(automationRuleStatus(enabled)).toBe('已启用');
-    expect(automationRuleStatus({ ...enabled, targetOutcomeUnknown: true })).toBe('已启用 · 上次执行待确认');
-    expect(automationRuleStatus({ ...enabled, enabled: false, targetOutcomeUnknown: true })).toBe('未启用 · 上次执行待确认');
+    expect(automationRuleStatus({ ...enabled, targetOutcomeUnknown: true })).toBe('已启用 · 目标设备有待确认的动作');
+    expect(automationRuleStatus({ ...enabled, enabled: false, targetOutcomeUnknown: true })).toBe('未启用 · 目标设备有待确认的动作');
     expect(automationRuleStatus({ ...enabled, retiredAtMs: 2 })).toBe('已删除');
     f.service.ngOnDestroy();
   });

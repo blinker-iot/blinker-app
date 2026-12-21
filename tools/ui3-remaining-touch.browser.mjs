@@ -13,7 +13,19 @@ const require = createRequire(import.meta.url);
 const sass = createRequire(require.resolve('@angular/build/package.json'))('sass');
 const driver = process.env.WIDGET_BROWSER_DRIVER;
 if (driver) assert.ok(isAbsolute(driver), 'WIDGET_BROWSER_DRIVER must be absolute');
-const { chromium } = require(driver || 'playwright');
+// --picker80 uses the same pinned runtime and driver as the packaged startup test.
+const picker80 = process.argv.includes('--picker80');
+const { WEBVIEW80_RUNTIME_CHECK, WEBVIEW80_DRIVER } = process.env;
+if (picker80) {
+  assert.ok(WEBVIEW80_RUNTIME_CHECK && WEBVIEW80_DRIVER && isAbsolute(WEBVIEW80_RUNTIME_CHECK) && isAbsolute(WEBVIEW80_DRIVER));
+  assert.ok(!process.env.UI3_TOUCH_SCREENSHOT_DIR, 'Use the modern browser for the full gallery');
+}
+const chromium = picker80 ? require(WEBVIEW80_DRIVER) : require(driver || 'playwright').chromium;
+const ts = picker80 && require('typescript');
+const measure = picker80 && ts.transpileModule(
+  read('src/compat/legacy-panel-measurement.ts').replace('export function', 'function'),
+  { compilerOptions: { target: ts.ScriptTarget.ES2019 } },
+).outputText;
 const compile = path => sass.compile(fileURLToPath(new URL(path, app)), {
   logger: sass.Logger.silent, loadPaths: [fileURLToPath(new URL('node_modules/', app))],
 }).css;
@@ -113,13 +125,123 @@ cases.push(
   // Keep each family's existing narrow specification, not unsupported sizes.
   ...names.map(name => ({ name, span: name === 'levels' ? 2 : 4, rows: name === 'keys' || name === 'levels' ? 1 : name === 'picker' ? 2 : 3, style: 'segment', mode: 'both', showButtons: true, label: `${name}/old-narrow` })),
 );
-for (const item of cases) item.html = fixture(item);
+const testCases = picker80 ? cases.filter(item => item.name === 'picker') : cases;
+assert.ok(testCases.length);
+for (const item of testCases) item.html = fixture(item);
 
-const browser = await chromium.launch({ headless: true, ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}) });
+// Both editors share the same preview stylesheet. A full four-row colour
+// picker can exceed the viewport in landscape, especially before dvh support.
+const editor = 'src/app/sections/device/panel-editor';
+const propertyCss = compile(`${editor}/panel-widget-editor.page.scss`);
+const inlineCss = compile(`${editor}/inline-widget-properties.scss`);
+for (const file of ['panel-widget-editor.page', 'inline-widget-properties']) {
+  assert.match(read(`${editor}/${file}.html`), /class="property-page[^"]*"[\s\S]+class="preview-region"[\s\S]+class="property-scroll"[\s\S]+class="remove-button"/);
+}
+// In WebView 80 the inert attribute alone does not disable widget gestures.
+// Start a real touch on the read-only dial, then check the scroller itself.
+async function panLegacyPreview(page) {
+  const start = await page.evaluate(async () => {
+    const root = document.querySelector('probe-editor').shadowRoot;
+    const viewport = root.querySelector('.preview-region');
+    const picker = root.querySelector('probe-picker').shadowRoot;
+    const dial = picker.querySelector('.cw-box');
+    const area = viewport.getBoundingClientRect(), box = dial.getBoundingClientRect();
+    viewport.scrollTop = Math.max(0, Math.min((box.top + box.bottom - area.top - area.bottom) / 2,
+      viewport.scrollHeight - viewport.clientHeight - 24));
+    // Submit a frame with the new scroll offset and hit-test regions before
+    // injecting a physical touch. The first rAF runs before paint.
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const cell = viewport.querySelector('.cell');
+    const widget = cell.querySelector('app-page-widget');
+    viewport.addEventListener('touchstart', event => {
+      if (event.target === cell) viewport.dataset.touched = '1';
+    }, { once: true, passive: true });
+    const current = dial.getBoundingClientRect();
+    const x = current.left + current.width / 2, y = current.top + current.height / 2;
+    // Coordinates are inside the wheel. A read-only preview must direct
+    // the gesture to its cell, including when native inert is unavailable.
+    return { x, y, initial: viewport.scrollTop,
+      hit: current.height > 0 && current.width > 0 && root.elementFromPoint(x, y) === cell,
+      inert: getComputedStyle(widget).pointerEvents === 'none' };
+  });
+  const cdp = await page.target().createCDPSession();
+  try {
+    // Ask the browser to produce a native swipe, including touch slop and
+    // frame timing, rather than racing synthetic JS pointer callbacks.
+    await cdp.send('Input.synthesizeScrollGesture', {
+      x: start.x, y: start.y, yDistance: -72, speed: 375,
+      preventFling: true, gestureSourceType: 'touch',
+    });
+    const { moved, touched } = await page.evaluate(async initial => {
+      const viewport = document.querySelector('probe-editor').shadowRoot.querySelector('.preview-region');
+      for (let i = 0; i < 10 && viewport.scrollTop <= initial; i++) await new Promise(requestAnimationFrame);
+      return { moved: viewport.scrollTop - initial, touched: viewport.dataset.touched === '1' };
+    }, start.initial);
+    if (!start.hit || !start.inert || !touched || moved <= 0) return { ...start, touched, moved };
+  } finally { await cdp.detach(); }
+}
+
+async function checkPropertyScroll(page, inline, width, height) {
+  if (picker80) await page.setViewport({ width, height, hasTouch: true });
+  else await page.setViewportSize({ width, height });
+  const item = testCases.find(item => item.name === 'picker' && item.span === 4 && item.rows === 4);
+  assert.ok(item, 'expected a declared 4×4 picker');
+  const header = inline ? '<header class="inline-heading"><button>×</button><h2>部件属性</h2><button>应用</button></header>' : '';
+  await page.setContent(`<!doctype html><style>body{margin:0}</style><probe-editor style="${inline ? 'height:90vh' : 'display:block;height:100vh'}"></probe-editor>`);
+  await page.evaluate(({ css, header, item, wrapper, picker }) => {
+    const root = document.querySelector('probe-editor').attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${css}${wrapper.replace(':host', 'app-page-widget')}</style>${header}
+      <div class="property-page">
+        <section class="preview-region"><div class="panel">
+          <div class="cell wide" style="--col:1;--row:1;--span:${item.span};--rows:${item.rows}"><app-page-widget inert><probe-picker></probe-picker></app-page-widget></div>
+        </div></section>
+        <section class="property-scroll"><div class="property-settings">
+          <div style="height:720px">部件设置</div><button class="remove-button">移除部件</button>
+        </div></section>
+      </div>`;
+    root.querySelector('probe-picker').attachShadow({ mode: 'open' }).innerHTML = `<style>${picker}</style>${item.html}`;
+  }, { css: propertyCss + (inline ? inlineCss : ''), header, item: { ...item, html: fixture({ ...item, mode: 'both' }) }, wrapper, picker: styles.picker + iconCss });
+  if (picker80) await page.evaluate(`(() => { ${measure}
+    measureLegacyPanel(document.querySelector('probe-editor').shadowRoot.querySelector('.panel'));
+  })()`);
+  const result = await page.evaluate(() => {
+    const root = document.querySelector('probe-editor').shadowRoot;
+    const preview = root.querySelector('.preview-region'), form = root.querySelector('.property-scroll');
+    const widget = root.querySelector('app-page-widget');
+    const card = widget.getBoundingClientRect();
+    preview.scrollTop = preview.scrollHeight;
+    const previewReachable = getComputedStyle(preview).overflowY === 'auto' && preview.scrollTop > 0
+      && widget.getBoundingClientRect().bottom <= preview.getBoundingClientRect().bottom + 1;
+    preview.scrollTop = 0;
+    const area = form.getBoundingClientRect();
+    form.scrollTop = form.scrollHeight;
+    const last = root.querySelector('.remove-button').getBoundingClientRect();
+    return { preview: preview.clientHeight, previewReachable, form: form.clientHeight, card: card.height, width: card.width,
+      reachable: form.scrollTop > 0 && last.top >= area.top - 1 && last.bottom <= Math.min(innerHeight, area.bottom) + 1 };
+  });
+  checked++;
+  if (result.card < 250 || Math.abs(result.card - result.width) > 1 || result.preview < 48
+    || result.preview > height * 0.42 + 1 || !result.previewReachable || result.form < 96 || !result.reachable) {
+    failures.push(`property/${inline ? 'inline' : 'route'}/${width}×${height}: ${JSON.stringify(result)}`);
+  }
+  if (picker80) {
+    const pan = await panLegacyPreview(page);
+    if (pan) failures.push(`touch/${inline ? 'inline' : 'route'}/${width}×${height}: ${JSON.stringify(pan)}`);
+    checked++;
+  }
+}
+
+const browser = picker80 ? await chromium.launch({
+  executablePath: require(WEBVIEW80_RUNTIME_CHECK).assertRuntime().executable, headless: true,
+  // Toggling touch emulation during the first gesture test reloads the page.
+  defaultViewport: { width: 640, height: 360, hasTouch: true },
+  args: ['--disable-background-networking', '--no-first-run', '--host-resolver-rules=MAP * ~NOTFOUND'],
+}) : await chromium.launch({ headless: true, ...(process.env.WIDGET_BROWSER_EXECUTABLE ? { executablePath: process.env.WIDGET_BROWSER_EXECUTABLE } : {}) });
 const failures = [];
 let checked = 0;
 async function renderCases(page, cases, theme, width, scale = 1) {
-    await page.setViewportSize({ width, height: 900 });
+  if (picker80) await page.setViewport({ width, height: 900, hasTouch: true });
+  else await page.setViewportSize({ width, height: 900 });
     await page.setContent(`<html data-ui-theme="${theme}"><style>${themes}${fonts}*{box-sizing:border-box}body{margin:0;background:var(--ui-bg);color:var(--ui-ink);font-family:var(--ui-font)}probe-panel{display:block}</style><main id="fixtures"></main></html>`);
     await page.evaluate(({ cases, grid, styles, wrapper, iconCss }) => {
       for (const [index, item] of cases.entries()) {
@@ -129,7 +251,13 @@ async function renderCases(page, cases, theme, width, scale = 1) {
         panel.shadowRoot.querySelector('probe-widget').attachShadow({ mode: 'open' }).innerHTML = `<style>${styles[item.name]}${iconCss}</style>${item.html}`;
       }
     }, { cases, grid, styles, wrapper, iconCss });
-    await page.evaluate(() => document.fonts.ready);
+    if (picker80) {
+    // The normal app installs this observer for browsers without container units.
+    await page.evaluate(`(() => { ${measure}
+      for (const host of document.querySelectorAll('probe-panel')) measureLegacyPanel(host.shadowRoot.querySelector('.panel'));
+    })()`);
+  }
+  await page.evaluate(() => document.fonts.ready);
     if (scale !== 1) await page.evaluate(scale => {
       for (const panel of document.querySelectorAll('probe-panel')) {
         const root = panel.shadowRoot.querySelector('probe-widget').shadowRoot;
@@ -145,11 +273,16 @@ async function renderCases(page, cases, theme, width, scale = 1) {
     }, scale);
 }
 try {
-  const page = await browser.newPage({ reducedMotion: 'reduce' });
-  await page.route('**/*', route => route.abort());
+  if (picker80) assert.match(await browser.version(), /^HeadlessChrome\/80\./);
+  const page = picker80 ? await browser.newPage() : await browser.newPage({ reducedMotion: 'reduce' });
+  if (picker80) {
+    await page.setRequestInterception(true);
+    page.on('request', request => request.url().startsWith('data:') ? request.continue() : request.abort());
+    await page.emulateMediaFeatures([{ name: 'prefers-reduced-motion', value: 'reduce' }]);
+  } else await page.route('**/*', route => route.abort());
   for (const theme of ['natural', 'dark', 'electronic']) for (const width of [320, 375, 593, 844]) for (const scale of [1, 1.5]) {
-    await renderCases(page, cases, theme, width, scale);
-    for (const [index, item] of cases.entries()) {
+    await renderCases(page, testCases, theme, width, scale);
+    for (const [index, item] of testCases.entries()) {
       const result = await page.evaluate(({ index, item }) => {
         const panel = document.querySelectorAll('probe-panel')[index];
         const host = panel.shadowRoot.querySelector('probe-widget');
@@ -190,6 +323,10 @@ try {
           }
           if (item.name === 'picker' && item.mode !== 'swatches') {
             const wheel = rect(root.querySelector('.cw-box'));
+            check(rect(root.querySelector('.cw')).height >= 47.9, 'ring collapsed');
+            if (!CSS.supports('width: 1cqmin')) {
+              check(getComputedStyle(root.querySelector('.cw-knob'), '::before').width === '26px', 'legacy knob missing');
+            }
             check(Math.abs(wheel.width - wheel.height) < 0.5, 'hue wheel no longer square');
             check(getComputedStyle(root.querySelector('.cw')).pointerEvents === 'none', 'decorative ring intercepts pointer');
           }
@@ -239,6 +376,17 @@ try {
       if (result) failures.push(`${theme}/${width}/${scale}/${item.label}: ${result}`);
       checked++;
     }
+  }
+  // The keyboard cases leave a focused element and scroll position. Use
+  // a fresh tab for gestures so touches never target those old layers.
+  const properties = picker80 ? await browser.newPage() : page;
+  try {
+    for (const inline of [false, true]) {
+      await checkPropertyScroll(properties, inline, 640, 360);
+      await checkPropertyScroll(properties, inline, 360, 640);
+    }
+  } finally {
+    if (properties !== page) await properties.close();
   }
   const screenshotDirectory = process.env.UI3_TOUCH_SCREENSHOT_DIR;
   if (screenshotDirectory) {

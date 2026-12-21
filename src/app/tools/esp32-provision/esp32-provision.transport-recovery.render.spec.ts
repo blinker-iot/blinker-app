@@ -7,11 +7,12 @@ import { AlertController, NavController, ToastController, provideIonicAngular } 
 import { BehaviorSubject, Subject } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { DeviceUiPort } from '../../core/device-v2/device-ui.port';
-import { AppVisibilityService } from '../../core/services/app-visibility.service';
+import { AppVisibilityService, type AppVisibilityTransition } from '../../core/services/app-visibility.service';
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 import { provisioningJournal, provisioningKey } from '../../core/device-v2/ble-direct/provisioning-journal';
+import { CapacitorWiFiProvAllocationStore } from '../../core/device-v2/provisioning/wifiprov-allocation-store';
 import { WiFiProvCloudBoundary, wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 
 const bridge = vi.hoisted(() => ({
@@ -34,6 +35,7 @@ const headers = { 'Cache-Control': 'private, no-store' };
 async function render(preferredTransport?: string, verify = false, platform: 'android' | 'ios' = 'android', reconfigure = true) {
   vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
   const active = new BehaviorSubject(true);
+  const transitions = new Subject<AppVisibilityTransition>();
   const query = new Map<string, string>(reconfigure ? [['mode', 'reconfigure'], ['logicalDeviceId', id]] : []);
   if (preferredTransport) query.set('preferredTransport', preferredTransport);
   if (verify) query.set('verifySwitch','1');
@@ -41,7 +43,7 @@ async function render(preferredTransport?: string, verify = false, platform: 'an
     provideRouter([]), provideIonicAngular({ animated: false }), provideHttpClient(), provideHttpClientTesting(),
     { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: query } } },
     { provide: DataService, useValue: { auth: { uuid: 'fixture-owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() } },
-    { provide: AppVisibilityService, useValue: { active } },
+    { provide: AppVisibilityService, useValue: { active, transitions } },
     { provide: DeviceUiPort, useValue: {} }, { provide: UserService, useValue: {} },
     { provide: ToastController, useValue: {} }, { provide: AlertController, useValue: {} }, { provide: NavController, useValue: {} },
   ] }).compileComponents();
@@ -62,7 +64,7 @@ async function render(preferredTransport?: string, verify = false, platform: 'an
     fixture.detectChanges();
   };
   fixture.detectChanges();
-  return { active, element, buttons, restart, automatic, read, settle, http, page: fixture.componentInstance };
+  return { active, transitions, element, buttons, restart, automatic, read, settle, http, page: fixture.componentInstance };
 }
 
 describe('same-device BLE and SoftAP recovery on the production page', () => {
@@ -362,6 +364,56 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(bridge.provision).not.toHaveBeenCalled();
   });
 
+  it('restores only the idle first-install form after WLAN settings and confirmed cleanup, with a blank PoP', async () => {
+    vi.spyOn(CapacitorWiFiProvAllocationStore.prototype, 'listUnknown').mockResolvedValue([]);
+    const caps = { platform: 'android', bleProvisioning: true, softApProvisioning: true, softApSystemConnectedReadOnly: true,
+      softApSystemConnectedConfigInfoRead: true, softApSystemConnectedFirstInstall: true, softApSystemConnectedWifiReconfigure: false };
+    bridge.getCapabilities.mockResolvedValueOnce(caps).mockResolvedValueOnce(caps);
+    const f = await render(undefined, false, 'android', false);
+    await f.settle();
+    f.buttons()[1].click();
+    await f.settle();
+    const input = (id: string) => f.element.querySelector<HTMLInputElement>(id)!;
+    const install = () => f.element.querySelector<HTMLButtonElement>('#first-install-connect')!;
+    expect(f.element.querySelector('#system-connected-help')?.textContent).toContain('重新输入配网码');
+    for (const [id, value] of [['#device-name', 'BLINKER_FIXTURE'], ['#provisioning-pop', 'discarded-code']]) {
+      input(id).value = value;
+      input(id).dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    await f.settle();
+    expect(f.page.provisioningPoP).toBe('discarded-code');
+    const initialCloses = bridge.clearState.mock.calls.length;
+    let finish!: () => void;
+    bridge.clearState.mockImplementationOnce(() => new Promise<undefined>(resolve => { finish = () => resolve(undefined); }));
+    f.transitions.next({ reason: 'pause', sequence: 1 }); f.active.next(false);
+    f.transitions.next({ reason: 'stop', sequence: 2 });
+    f.transitions.next({ reason: 'resume', sequence: 3 }); f.active.next(true);
+    await f.settle();
+    expect(install().disabled).toBe(true);
+    expect(input('#provisioning-pop').value).toBe('');
+    expect(bridge.getCapabilities).toHaveBeenCalledTimes(1);
+    finish();
+    await f.settle();
+    expect(input('#device-name').value).toBe('BLINKER_FIXTURE');
+    expect(input('#provisioning-pop').value).toBe('');
+    expect(input('#provisioning-pop').disabled).toBe(false);
+    expect(install().disabled).toBe(false);
+    expect(f.restart()).toBeNull();
+    expect(bridge.getCapabilities).toHaveBeenCalledTimes(2);
+    expect(bridge.clearState).toHaveBeenCalledTimes(initialCloses + 1);
+    f.element.querySelector<HTMLElement>('.first-install-options summary')!.click();
+    install().click();
+    await f.settle();
+    expect(f.element.querySelector('#provisioning-pop-error')?.textContent).toContain('请输入');
+    expect(bridge.requestPermissions).not.toHaveBeenCalled();
+    expect(bridge.startBleScan).not.toHaveBeenCalled();
+    expect(bridge.scanWifiNetworks).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
+    expect(bridge.connect).not.toHaveBeenCalled();
+    expect(bridge.provision).not.toHaveBeenCalled();
+    f.http.expectNone(() => true);
+  });
+
   it('keeps an explicit way back to BLE after switching to the local-only hotspot form on resume', async () => {
     const f = await render();
     (await f.read()).flush({ status: 200, data: context }, { headers });
@@ -408,6 +460,10 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     const f = await render('softap');
     (await f.read()).flush({ status: 200, data: context }, { headers });
     await f.settle();
+    if (id === 'softap-password') {
+      const name = f.element.querySelector<HTMLInputElement>('#device-name')!;
+      name.value = 'BLINKER_FIXTURE'; name.dispatchEvent(new Event('input')); await f.settle();
+    }
     const input = f.element.querySelector<HTMLInputElement>('#' + id)!;
     input.value = value; input.dispatchEvent(new Event('input')); await f.settle();
     const button = f.automatic();
@@ -448,6 +504,29 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(f.automatic().disabled).toBe(false);
     expect(bridge.createDevice).not.toHaveBeenCalled();
     f.http.expectNone(() => true);
+  });
+
+  it.each(['ble', 'softap'] as const)('renders the busy state with the %s timing before requesting permission', async transport => {
+    const f = await render(transport);
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    f.page.deviceName = 'BLINKER_FIXTURE';
+    const main = f.element.querySelector('main')!;
+    expect(main.getAttribute('aria-busy')).toBe('false');
+    // Capture the first change detection, before a later test tick can repair a stale view.
+    let pending: { busy: string | null; timing?: string | null } | undefined;
+    bridge.requestPermissions.mockImplementationOnce(async () => {
+      pending = { busy: main.getAttribute('aria-busy'),
+        timing: main.querySelector('[data-provisioning-local-timings] summary')?.textContent };
+      return { bluetooth: 'granted', location: 'denied', nearbyWifi: 'granted' };
+    });
+    await (transport === 'ble' ? f.page.startBleScan() : f.page.connectSoftAp());
+    await f.settle();
+    expect(pending).toEqual({ busy: 'true', timing: expect.stringContaining('权限 · 进行中') });
+    expect(main.getAttribute('aria-busy')).toBe('false');
+    expect(bridge.requestPermissions).toHaveBeenCalledOnce();
+    expect(bridge.startBleScan).not.toHaveBeenCalled();
+    expect(bridge.createDevice).not.toHaveBeenCalled();
   });
 
   it.each(['permissions', 'scanning'] as const)('keeps BLE %s in control when the hotspot capability fails late', async phase => {

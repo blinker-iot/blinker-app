@@ -31,12 +31,198 @@ describe('panel editor offline and permission boundaries', () => {
     const source = {logicalDeviceId:id, revision:7, uiConfig:{panelMode:'normal'}, layout:null,
       capabilities:{canEditConsole:true, canRead:true, canCommand:true, commandEndpointKeys:null}};
     const consoles = {get:vi.fn(async () => source), save:vi.fn(async () => source)};
+    const contexts = new PanelWidgetEditorContextService();
+    const nav = { navigateForward: vi.fn(async () => true), navigateBack: vi.fn(async () => true) };
     const page = new PanelEditorPage({snapshot:{paramMap:{get:()=>id}}} as never, data as never, {} as never,
-      port as never, {} as never, {} as never, {} as never, {showToast:vi.fn()} as never,
-      {} as never, {markForCheck:vi.fn()} as never, {} as never, new PanelWidgetEditorContextService(), consoles as never);
+      port as never, {} as never, nav as never, {} as never, {showToast:vi.fn()} as never,
+      {} as never, {markForCheck:vi.fn()} as never, {} as never, contexts, consoles as never);
     pages.push(page);
-    return { page, state, source, port, data, device, consoles, connection };
+    return { page, state, source, port, data, device, consoles, connection, nav, contexts };
   }
+
+  it.each(['success', 'UNKNOWN_OUTCOME', 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', 'exit', 'release', 'foreign', 'late-release'])(
+    'settles queued preview values after %s', async outcome => {
+      const { page, port } = setup(online);
+      await page.load(); page.ionViewWillEnter(); await Promise.resolve(); page.setMode('preview');
+      let resolve!: () => void, reject!: (error: Error) => void;
+      port.sendCommand.mockReturnValueOnce(new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
+      const widgetId = page.items[0].widgetId;
+      const card = () => page.cards.get(widgetId)!;
+      const target = { field: { ...card().field }, widgetId, scope: card().controlScope };
+      const hold = outcome === 'release' || outcome === 'foreign' || outcome === 'late-release';
+      const press = () => page.previewAction(card(), { kind: 'toggle', value: true,
+        hold: hold ? { id: 'hold-1', phase: 'press', target } : undefined });
+      const release = () => page.previewAction(card(), { kind: 'toggle', value: false,
+        hold: hold ? { id: outcome === 'foreign' ? 'other' : 'hold-1', phase: 'release', target } : undefined });
+      press();
+      if (outcome !== 'late-release') release();
+      if (outcome === 'release') page.previewAction(card(), { kind: 'toggle', value: true });
+      if (outcome === 'exit') { page.setMode('edit'); page.setMode('preview'); }
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
+      if (outcome === 'success' || outcome === 'exit') resolve();
+      else reject(new Error(hold ? 'UNKNOWN_OUTCOME' : outcome));
+      await Promise.resolve(); await Promise.resolve();
+      if (outcome === 'late-release') { release(); await Promise.resolve(); }
+      const sentRelease = outcome === 'success' || outcome === 'release' || outcome === 'late-release';
+      expect(port.sendCommand.mock.calls.map(call => call[2])).toEqual(sentRelease ? [true, false] : [true]);
+      if (outcome !== 'success' && outcome !== 'exit') expect(card().error).toContain('勿重复操作');
+      if (outcome.startsWith('UNKNOWN') || outcome.startsWith('DEVICE_')) {
+        press();
+        expect(port.sendCommand).toHaveBeenCalledTimes(2);
+        expect(card().error).toBe('');
+      }
+    },
+  );
+
+  it('keeps just the most recent slider value after a confirmed preview', async () => {
+    const snapshot: DeviceUiSnapshot = { ...online, endpoints: [{ ...online.endpoints[0], valueType: 'number' }] };
+    const { page, port } = setup(snapshot);
+    await page.load(); page.ionViewWillEnter(); await Promise.resolve(); page.setMode('preview');
+    let done!: () => void;
+    port.sendCommand.mockReturnValueOnce(new Promise<void>(yes => { done = yes; }));
+    for (const value of [10, 20, 30]) page.previewAction(page.cards.get(page.items[0].widgetId)!, { kind: 'range', value });
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    done(); await Promise.resolve(); await Promise.resolve();
+    expect(port.sendCommand.mock.calls.map(call => call[2])).toEqual([10, 30]);
+  });
+
+  it('blocks preview commands when the current device was replaced under the same id', async () => {
+    const { page, data, port, device } = setup(online);
+    await page.load();
+    page.ionViewWillEnter();
+    await Promise.resolve();
+    page.setMode('preview');
+    const card = page.cards.get(page.items[0].widgetId)!;
+    expect(card.disabled).toBe(false);
+    data.device.dict[id] = { ...device };
+    page.previewAction(card, { kind: 'toggle', value: true });
+    expect(port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reopened property editor when a previous navigation is cancelled late', async () => {
+    const { page, nav, contexts } = setup(online);
+    await page.load();
+    const widgetId = page.items[0].widgetId;
+    let cancel!: () => void;
+    nav.navigateForward.mockReturnValueOnce(new Promise<boolean>(resolve => { cancel = () => resolve(false); }));
+    const first = page.openWidget(widgetId);
+    await page.openWidget(widgetId);
+    const reopened = contexts.get(id, widgetId);
+    expect(reopened).toBeDefined();
+    cancel();
+    await first;
+    expect(contexts.get(id, widgetId)).toBe(reopened);
+    expect(page.error).toBe('');
+  });
+
+  it('keeps a confirmed save when navigating back fails', async () => {
+    const { page, nav, consoles } = setup(online);
+    await page.load();
+    page.updateWidget({ ...page.document!.widgets[0], title: '灯光' });
+    nav.navigateBack.mockRejectedValueOnce(new Error('route unavailable'));
+    expect(await page.save()).toBe(true);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    expect(page.dirty).toBe(false);
+    expect(page.error).toBe('');
+    expect(page.message).toContain('已保存');
+  });
+
+  it.each(['cancel', 'error'])('retries only navigation after a confirmed save and return %s', async outcome => {
+    const { page, nav, consoles } = setup(online);
+    await page.load();
+    page.updateWidget({ ...page.document!.widgets[0], title: '灯光' });
+    if (outcome === 'error') nav.navigateBack.mockRejectedValueOnce(new Error('route unavailable'));
+    else nav.navigateBack.mockResolvedValueOnce(false);
+    expect(await page.save()).toBe(true);
+    expect(page.message).toContain('已保存');
+
+    let finish!: () => void;
+    nav.navigateBack.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = () => resolve(true); }));
+    const retry = page.save();
+    await vi.waitFor(() => expect(nav.navigateBack).toHaveBeenCalledTimes(2));
+    expect(await page.canDeactivate(`/device/${id}`)).toBe(true);
+    expect(await page.canDeactivate('/home')).toBe(false);
+    expect(await page.save()).toBe(false);
+    finish();
+    expect(await retry).toBe(true);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    expect(page.saving).toBe(false);
+  });
+
+  it('returns to the device without rewriting a property already saved through the child page', async () => {
+    const { page, nav, contexts, consoles } = setup(online);
+    await page.load();
+    const widget = page.document!.widgets[0];
+    await page.openWidget(widget.widgetId);
+    const context = contexts.get(id, widget.widgetId)!;
+    expect(await context.save({ ...widget, title: '照明' })).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save(false)).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save()).toBe(true);
+    expect(nav.navigateBack).toHaveBeenCalledExactlyOnceWith(`/device/${id}`);
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the initial save, a real change and a fresh load, and allows retry after rejection', async () => {
+    const { page, consoles, nav } = setup(online);
+    await page.load();
+    expect(await page.save(false)).toBe(true);
+    expect(consoles.save).toHaveBeenCalledOnce();
+    page.updateWidget({ ...page.document!.widgets[0], title: '新标题' });
+    consoles.save.mockRejectedValueOnce({ httpStatus: 400 });
+    expect(await page.save()).toBe(false);
+    expect(page.dirty).toBe(true);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(await page.save(false)).toBe(true);
+    expect(consoles.save).toHaveBeenCalledTimes(3);
+    await page.load();
+    expect(await page.save()).toBe(true);
+    expect(consoles.save).toHaveBeenCalledTimes(4);
+    expect(nav.navigateBack).toHaveBeenCalledOnce();
+  });
+
+  it.each(['device', 'account', 'epoch', 'permission'])('rejects an unchanged return after a %s change', async change => {
+    const { page, consoles, nav, data, device } = setup(online);
+    await page.load();
+    expect(await page.save(false)).toBe(true);
+    if (change === 'device') data.device.dict[id] = { ...device };
+    if (change === 'account') data.auth.uuid = 'other';
+    if (change === 'epoch') data.sessionEpoch++;
+    if (change === 'permission') device.config.canEditConsole = false;
+    expect(await page.save()).toBe(false);
+    expect(nav.navigateBack).not.toHaveBeenCalled();
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it('allows only the confirmed return while the router is still leaving the saved page', async () => {
+    const { page, nav, consoles } = setup(online);
+    await page.load();
+    let finish!: () => void;
+    nav.navigateBack.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = () => resolve(true); }));
+    const first = page.save();
+    await vi.waitFor(() => expect(nav.navigateBack).toHaveBeenCalledOnce());
+    expect(await page.canDeactivate(`/device/${id}`)).toBe(true);
+    expect(await page.canDeactivate('/home')).toBe(false);
+    expect(await page.save(false)).toBe(false);
+    finish();
+    expect(await first).toBe(true);
+    expect(page.saving).toBe(false);
+    expect(consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it('does not let an old property sheet remove a widget from a newly loaded panel', async () => {
+    const { page, contexts, consoles } = setup(online);
+    await page.load();
+    const widgetId = page.items[0].widgetId;
+    await page.openWidget(widgetId);
+    const old = contexts.get(id, widgetId)!;
+    await page.load();
+    const current = page.document;
+    expect(await old.remove()).toBe(false);
+    expect(page.document).toBe(current);
+    expect(consoles.save).not.toHaveBeenCalled();
+  });
 
   it('renders cached controls without sending, then accepts live control and sanitizes errors', async () => {
     const {page, state, port} = setup();

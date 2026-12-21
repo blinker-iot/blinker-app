@@ -9,11 +9,12 @@ import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent,
 import { defer, map, Subscription } from 'rxjs';
 import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy-device-card/legacy-device-card.component';
 import {
-  LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync,
+  LegacyImportIssue, LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource,
   legacyImportPath, legacySource, canUseLegacySource,
 } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
+import { sameSource } from '../../core/services/legacy-layout-preview';
 import { ImportedLayoutComponent } from '../../device/imported-layout/imported-layout';
 import { requestLegacyKey, takeLegacyKeyRequest } from './legacy-key-request';
 
@@ -87,7 +88,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   private generation = 0;
   private observedEpoch: number;
   private observedAccount?: string;
-  private readonly authSubscription: Subscription;
+  private displaySource?: LegacySource;
+  private readonly subscriptions = new Subscription();
 
   constructor(
     private readonly imports: LegacyImportService,
@@ -99,15 +101,41 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   ) {
     this.observedEpoch = data.sessionEpoch;
     this.observedAccount = data.auth?.uuid;
-    this.authSubscription = data.authDataChanged.subscribe(() => {
-      if (!data.auth || data.sessionEpoch !== this.observedEpoch ||
-        (this.observedAccount && data.auth.uuid !== this.observedAccount)) {
+    this.subscriptions.add(data.authDataChanged.subscribe(() => {
+      if (!data.auth?.accessToken || data.sessionEpoch !== this.observedEpoch ||
+        ((this.observedAccount || this.displaySource) && data.auth.uuid !== this.observedAccount)) {
         this.reset();
-        void this.nav.navigateRoot(data.auth ? '/home/device' : '/login');
+        this.changeDetector?.markForCheck();
+        void this.nav.navigateRoot(data.auth?.accessToken ? '/home/device' : '/login');
       }
       this.observedEpoch = data.sessionEpoch;
       this.observedAccount = data.auth?.uuid;
-    });
+    }));
+    this.subscriptions.add(imports.displayInvalidated?.subscribe(source => {
+      if (!this.displaySource || (source && !sameSource(source, this.displaySource))) return;
+      this.clearDisplay('旧设备资料或访问权限已变更，请重新读取。');
+      this.changeDetector?.markForCheck();
+    }));
+    this.subscriptions.add(route.paramMap?.subscribe(params => {
+      if (!this.displaySource || this.matchesRoute(this.displaySource, params)) return;
+      this.clearDisplay();
+      if (params.has('sourceId')) void this.refresh();
+      this.changeDetector?.markForCheck();
+    }));
+  }
+
+  private matchesRoute(source: LegacySource, params = this.route.snapshot.paramMap): boolean {
+    return params.get('sourceId') === source.sourceId && params.get('collection') === source.sourceCollection;
+  }
+
+  // The migration wizard also uses busy and generation. Invalidate only an open detail.
+  private clearDisplay(message = ''): void {
+    this.generation++;
+    this.displaySource = undefined;
+    this.selected = undefined;
+    this.openingAuthorizationCode = false;
+    this.error = message;
+    this.busy = false;
   }
 
   get detail(): boolean { return this.route.snapshot.paramMap.has('sourceId'); }
@@ -118,6 +146,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   async ionViewWillEnter(): Promise<void> {
     if (!this.data.auth?.accessToken) {
+      this.reset();
       await this.nav.navigateRoot('/login');
       return;
     }
@@ -126,23 +155,35 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async refresh(): Promise<void> {
-    const generation = ++this.generation;
-    this.openingAuthorizationCode = false;
-    this.selected = undefined;
+    if (!this.detail || (this.busy && this.displaySource && this.matchesRoute(this.displaySource))) return;
+    this.clearDisplay();
+    if (!this.data.auth?.accessToken) return;
+    const generation = this.generation;
+    const account = this.data.auth.uuid, epoch = this.data.sessionEpoch;
     this.busy = true;
-    this.changeDetector?.markForCheck();
     try {
-      this.error = '';
-      const source = legacySource({
+      const source = this.displaySource = legacySource({
         sourceCollection: this.route.snapshot.paramMap.get('collection'),
         sourceId: this.route.snapshot.paramMap.get('sourceId'),
       });
+      const cached = this.imports.cachedLayout?.(source);
+      if (cached?.previewOnly && sameSource(cached, source) && cached.snapshot.layout?.data != null) {
+        this.selected = cached;
+      }
+      this.changeDetector?.markForCheck();
       const record = await this.imports.detail(source, true);
-      if (generation === this.generation) this.selected = record;
+      if (generation !== this.generation) return;
+      if (!sameSource(record, source)) throw new Error('旧设备资料不匹配，请重新选择');
+      this.selected = record;
     } catch (error) {
-      if (generation === this.generation) this.error = this.message(error);
+      if (generation === this.generation) {
+        this.selected = undefined;
+        this.error = this.message(error);
+      }
     } finally {
       if (generation === this.generation) {
+        if (!this.data.auth?.accessToken || this.data.sessionEpoch !== epoch || this.data.auth.uuid !== account
+          || (this.displaySource && !this.matchesRoute(this.displaySource))) this.clearDisplay();
         this.busy = false;
         this.changeDetector?.markForCheck();
       }
@@ -243,10 +284,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     let info: object | undefined;
     try {
       const source = legacySource(record);
-      const params = this.route.snapshot.paramMap;
-      if (params.get('sourceId') !== source.sourceId || params.get('collection') !== source.sourceCollection) {
-        throw new Error('Source changed');
-      }
+      if (!this.matchesRoute(source)) throw new Error('Source changed');
       info = requestLegacyKey(this.data, record);
       if (await this.nav.navigateForward('/guide/key', { queryParams: { ...source }, info })) return;
     } catch {
@@ -261,7 +299,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async connect(method: 'key' | 'ble'): Promise<void> {
-    if (!this.selected || this.openingAuthorizationCode || (method === 'ble' && !this.allowBle)) return;
+    if (!this.selected || this.busy || !this.data.auth?.accessToken || !this.matchesRoute(this.selected)
+      || this.openingAuthorizationCode || (method === 'ble' && !this.allowBle)) return;
     if (!this.canUse(this.selected, method)) return;
     await this.nav.navigateForward('/guide/' + method, {
       queryParams: {
@@ -339,17 +378,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   reset(): void {
-    this.generation += 1;
-    this.openingAuthorizationCode = false;
+    this.clearDisplay();
     this.password = '';
     this.phone = '';
-    this.selected = undefined;
     this.sheet = undefined;
     this.preview = undefined;
     this.syncResult = undefined;
     this.showPassword = false;
-    this.error = '';
-    this.busy = false;
   }
 
   ionViewWillLeave(): void {
@@ -357,5 +392,5 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     if (this.step === 3) this.sheet = undefined;
     else this.reset();
   }
-  ngOnDestroy(): void { this.reset(); this.authSubscription.unsubscribe(); }
+  ngOnDestroy(): void { this.reset(); this.subscriptions.unsubscribe(); }
 }

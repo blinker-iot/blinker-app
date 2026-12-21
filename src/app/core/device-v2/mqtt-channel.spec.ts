@@ -44,6 +44,7 @@ const connection: MqttConnection = {
 
 describe('MqttDeviceV2Channel', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -165,6 +166,90 @@ describe('MqttDeviceV2Channel', () => {
       expect(connect).not.toHaveBeenCalled();
     },
   );
+
+  it('skips MQTT.js entirely if startup was already aborted', async () => {
+    const abort = new AbortController(), connect = vi.fn();
+    abort.abort(new Error('account stopped'));
+    await expect(openMqttDeviceV2Channel(connection, connect, abort.signal)).rejects.toThrow('account stopped');
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['CONNACK', 'timeout'], ['CONNACK', 'abort'],
+    ['SUBACK', 'timeout'], ['SUBACK', 'abort'], ['SUBACK', 'close'], ['SUBACK', 'error'],
+  ] as const)('ends an interrupted %s wait once on %s even if end never calls back', async (phase, cause) => {
+    vi.useFakeTimers();
+    const abort = new AbortController(), client = new FakeMqttClient();
+    client.end.mockImplementation(() => client);
+    client.subscribe.mockImplementation(() => client);
+    const result = vi.fn();
+    void openMqttDeviceV2Channel(connection, () => client as unknown as MqttClient, abort.signal)
+      .then(() => result('opened'), error => result(error));
+    if (phase === 'SUBACK') {
+      await vi.advanceTimersByTimeAsync(1_000);
+      client.emit('connect');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.subscribe).toHaveBeenCalledOnce();
+    }
+    const reason = new Error('interrupted');
+    if (cause === 'timeout') {
+      await vi.advanceTimersByTimeAsync(9_999);
+      expect(result).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+    } else if (cause === 'abort') abort.abort(reason);
+    else if (cause === 'close') client.emit('close');
+    else client.emit('error', reason);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(result).toHaveBeenCalledOnce();
+    if (cause === 'abort' || cause === 'error') expect(result).toHaveBeenCalledWith(reason);
+    else expect(result.mock.calls[0]![0].message).toMatch(cause === 'close' ? /closed/ : /timed out/);
+    client.emit('connect');
+    client.subscribe.mock.calls[0]?.[2]();
+    client.emit('close');
+    abort.abort();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(client.subscribe).toHaveBeenCalledTimes(phase === 'SUBACK' ? 1 : 0);
+    expect(client.end).toHaveBeenCalledOnce();
+    expect(client.end).toHaveBeenCalledWith(true, {}, expect.any(Function));
+    for (const event of ['message', 'error', 'close', 'connect']) expect(client.listenerCount(event)).toBe(0);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('handles cancellation inside connect on a WebView without reason or throwIfAborted', async () => {
+    const abort = new AbortController(), client = new FakeMqttClient();
+    Object.defineProperties(abort.signal, { reason: { value: undefined }, throwIfAborted: { value: undefined } });
+    const opening = openMqttDeviceV2Channel(connection, () => {
+      abort.abort();
+      return client as unknown as MqttClient;
+    }, abort.signal);
+    await expect(opening).rejects.toThrow('MQTT connection aborted');
+    expect(client.subscribe).not.toHaveBeenCalled();
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it('preserves a synchronous subscribe failure even when teardown throws', async () => {
+    const client = new FakeMqttClient();
+    client.subscribe.mockImplementation(() => { throw new Error('subscribe failed'); });
+    client.end.mockImplementation(() => { throw new Error('teardown failed'); });
+    const opening = openMqttDeviceV2Channel(connection, () => client as unknown as MqttClient);
+    client.emit('connect');
+    await expect(opening).rejects.toThrow('subscribe failed');
+    expect(client.end).toHaveBeenCalledOnce();
+  });
+
+  it('hands ownership to the live channel at SUBACK and keeps normal close graceful', async () => {
+    vi.useFakeTimers();
+    const abort = new AbortController(), client = new FakeMqttClient();
+    const opening = openMqttDeviceV2Channel(connection, () => client as unknown as MqttClient, abort.signal);
+    client.emit('connect');
+    const channel = await opening;
+    abort.abort();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(client.end).not.toHaveBeenCalled();
+    await channel.close();
+    expect(client.end).toHaveBeenCalledOnce();
+    expect(client.end).toHaveBeenCalledWith(false, {}, expect.any(Function));
+  });
 
   it('reports a post-CONNACK error once and still releases the MQTT client', async () => {
     const mqttClient = new FakeMqttClient();

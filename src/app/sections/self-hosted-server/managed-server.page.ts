@@ -270,7 +270,7 @@ export class ManagedServerPage implements OnDestroy {
   }
 
   async confirmMigration(): Promise<void> {
-    if (this.busy || !this.preview || !this.previewTarget) return;
+    if (this.busy || !this.config || !this.preview || !this.previewTarget) return;
     const preview = this.preview;
     const target = this.previewTarget;
     const generation = this.beginOperation();
@@ -290,15 +290,22 @@ export class ManagedServerPage implements OnDestroy {
   }
 
   private async configure(target: MigrationTarget, generation: number): Promise<void> {
+    const epoch = this.data.sessionEpoch;
+    const sameSession = () => this.data.sessionEpoch === epoch && !!this.data.auth?.accessToken;
     const config = target.kind === 'managed'
       ? await this.serverService.clearConfig()
       : await this.serverService.saveConfig(target.serverUrl, target.serverKey);
-    if (!this.current(generation)) return;
-    this.applyConfig(config);
-    this.saved = true;
+    if (!sameSession()) return;
+    if (this.current(generation)) {
+      this.applyConfig(config);
+      this.saved = true;
+      this.refreshError = '';
+    }
+    // A confirmed write changes the active account's connection even if the
+    // user left the form while waiting. Only update a still-visible form.
     try {
       await this.deviceV2.stop();
-      if (this.current(generation)) await this.deviceV2.start();
+      if (sameSession()) await this.deviceV2.start();
     } catch {
       if (this.current(generation)) this.refreshError = '配置已生效，但设备连接尚未恢复，请重试刷新';
     }
@@ -444,10 +451,15 @@ export class ManagedServerPage implements OnDestroy {
   }
 
   async retryRefresh(): Promise<void> {
-    if (!this.visible || this.loading || this.saving || this.refreshing) return;
+    if (!this.visible || this.busy || !this.refreshError) return;
+    // A refresh can change the source configuration. The draft can be edited
+    // again, but neither a migration nor a cleanup may reuse an old preview.
+    this.cancelPreview();
+    this.cleanupPreview = null;
+    const keepDraft = this.serverAddress !== (this.config?.serverUrl ?? '') || !!this.serverKey;
     const generation = this.beginOperation();
-    await this.refreshDevices(generation);
-    this.endOperation(generation);
+    try { await this.refreshDevices(generation, keepDraft); }
+    finally { this.endOperation(generation); }
   }
 
   private isServiceRestored(task: MigrationTask): boolean {
@@ -462,7 +474,7 @@ export class ManagedServerPage implements OnDestroy {
     await this.refreshDevices(generation);
   }
 
-  private async refreshDevices(generation: number): Promise<void> {
+  private async refreshDevices(generation: number, keepDraft = false): Promise<void> {
     if (!this.current(generation)) return;
     this.refreshing = true;
     this.refreshError = '';
@@ -471,7 +483,7 @@ export class ManagedServerPage implements OnDestroy {
     ]);
     if (!this.current(generation)) return;
     this.refreshing = false;
-    if (configuration.status === 'fulfilled') this.applyConfig(configuration.value);
+    if (configuration.status === 'fulfilled') this.applyConfig(configuration.value, keepDraft);
     else this.config = null;
     if (configuration.status === 'rejected' || devices.status === 'rejected') {
       this.refreshError = '服务端任务结果已保留，但配置或设备列表尚未刷新，请重试刷新';
@@ -541,10 +553,12 @@ export class ManagedServerPage implements OnDestroy {
     this.cleanupPreview = null;
   }
 
-  private applyConfig(config: SelfHostedServerConfig): void {
+  private applyConfig(config: SelfHostedServerConfig, keepDraft = false): void {
     this.config = config;
-    this.serverAddress = config.serverUrl ?? '';
-    this.serverKey = '';
+    if (!keepDraft) {
+      this.serverAddress = config.serverUrl ?? '';
+      this.serverKey = '';
+    }
     this.showKey = false;
     this.addressError = '';
     this.keyError = '';

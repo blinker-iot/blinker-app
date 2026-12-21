@@ -152,6 +152,45 @@ describe('task pages production template rendering', () => {
     expect(timer.forget).toHaveBeenCalledWith(timer.journal); expect(timer.write).not.toHaveBeenCalled();
   });
 
+  it.each(['恢复原请求', '启用/同步本机任务授权', '恢复原授权同步'])(
+    'discloses the original cloud route on a BLE page before confirming %s', async label => {
+      const timer = timerState();
+      timer.sourceText = '查询和新操作通过已认证的蓝牙连接完成。';
+      timer.bleDispatch = true;
+      timer.pending = { operation: 'start', requestId: 'cloud-original' };
+      timer.canRetry = label === '恢复原请求';
+      timer.canInitialize = !timer.canRetry;
+      timer.journal = { held: label === '恢复原授权同步', pending: timer.pending };
+      if (timer.journal.held) timer.journal.authority = { operation: 'initialize', requestId: 'cloud-sync' };
+      const f = await render('list', timer);
+      f.alerts.create.mockResolvedValueOnce({ present: async () => undefined, onDidDismiss: async () => ({ role: 'cancel' }) });
+      const panel = f.element.querySelector('[aria-label="未确认请求"]')!;
+      expect(panel.textContent).toContain('原请求来自云端');
+      const buttons = [...f.element.querySelectorAll<HTMLElement>('ion-button')];
+      buttons.find(button => button.textContent?.trim() === label)!.click();
+      await f.fixture.whenStable();
+      expect(f.alerts.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        message: expect.stringContaining(timer.canRetry ? '通过云端重新提交' : '通过云端同步'),
+      }));
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+    });
+
+  it('keeps an original BLE authorization sync distinct from cloud recovery', async () => {
+    const timer = timerState();
+    timer.canInitialize = true;
+    timer.pending = { operation: 'start', requestId: 'ble-original' };
+    timer.journal = { held: true, pending: timer.pending, carrierRecord: { format: 'task-carrier/3' } };
+    const f = await render('list', timer);
+    f.element.querySelector<HTMLElement>('.task-recovery-actions ion-button')!.click();
+    await f.fixture.whenStable();
+    expect(f.alerts.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: expect.stringContaining('通过蓝牙同步'),
+    }));
+    expect(timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'initialize' });
+    expect(timer.retry).not.toHaveBeenCalled();
+  });
+
   it('offers only a read and reviewed stop-tracking for a held BLE task without suggesting resubmission', async () => {
     const timer = timerState();
     timer.pending = { operation: 'start', requestId: 'ble-original' };
@@ -159,6 +198,7 @@ describe('task pages production template rendering', () => {
     const journal = structuredClone(timer.journal), f = await render('list', timer);
     const panel = f.element.querySelector('[aria-label="未确认请求"]')!;
     expect(panel.textContent).toContain('不会重新下发原蓝牙请求');
+    expect(panel.textContent).not.toContain('原请求来自云端');
     expect(panel.textContent).not.toContain('恢复原请求');
     const buttons = [...panel.querySelectorAll<HTMLElement>('ion-button')];
     expect(buttons.map(button => button.textContent?.trim())).toEqual(['查询当前任务', '已核对，停止追踪原请求']);
@@ -181,6 +221,30 @@ describe('task pages production template rendering', () => {
     expect(timer.write).not.toHaveBeenCalled(); expect(timer.retry).not.toHaveBeenCalled();
   });
 
+  it('removes the old cloud task list and pending request details as soon as the device disappears', async () => {
+    const deviceDataLoader = new Subject<boolean>();
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader,
+      device: { dict: { device_a: { config: { mode: 'bbp2' } } } } };
+    const client = { carrierFor: () => 'cloud-v1',
+      inspect: async () => ({ held: false, pending: { operation: 'start', requestId: 'old-cloud-task-request' } }),
+      snapshot: vi.fn(async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+        table: { revision: 2, records: structuredClone([record]) } })), submit: vi.fn() };
+    const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+    try {
+      await timer.open('device_a');
+      const { fixture, element } = await render('list', timer);
+      expect(element.querySelector('.task-main')).not.toBeNull();
+      expect(element.textContent).toContain('old-cloud-task-request');
+      Reflect.deleteProperty(data.device.dict, 'device_a');
+      deviceDataLoader.next(true);
+      fixture.detectChanges();
+      expect(element.querySelector('.task-main, .task-pending, .add-task-button')).toBeNull();
+      expect(element.textContent).not.toContain('old-cloud-task-request');
+      expect(element.textContent).toContain('尚未找到设备');
+      expect(client.snapshot).toHaveBeenCalledOnce();
+      expect(client.submit).not.toHaveBeenCalled();
+    } finally { timer.ngOnDestroy(); }
+  });
   it.each(['full', 'no-target', 'pending'])('disables only creation and explains %s without writing', async mode => {
     const timer = timerState();
     if (mode === 'full') timer.capacity = 1;

@@ -274,7 +274,8 @@ test('ordinary debug and release builds cannot consume leftover private beta ass
   assert.match(gradle, /bc5AssetProfile\(config\) != profile/);
   assert.match(gradle, /config\.plugins\.BlinkerBc5Checkpoint\[profile\] != admission/);
   assert.match(gradle, /bc5AdmissionInput\(null\)/);
-  assert.match(gradle, /bc5ProfileRequested\(\) \|\| \(asset\.isFile\(\) && bc5AssetProfile/);
+  assert.match(gradle, /configs = mainAssets\.srcDirs\.collect/);
+  assert.match(gradle, /bc5ProfileRequested\(\) \|\| configs\.any \{ asset ->\s*asset\.isFile\(\) && bc5AssetProfile/);
 });
 
 test('explicit beta modes share only the checkpoint read; recovery cannot mutate it', () => {

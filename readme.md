@@ -31,6 +31,8 @@ src/app/device/layouter2/       保留的页面布局与组件实现
 
 ## 本地开发
 
+新版 WiFiProv 的 Android 构建依赖补丁版 ESP 配网 SDK。首次准备时可在 App 根目录运行 `node tools/prepare-wifiprov-sdk.mjs --with-plugin`，再按下文构建插件。已有插件只需准备 SDK 时去掉 `--with-plugin`。如 Android Studio 在插件第 53 行停止，请看[版本对应的路径配置与同步步骤](docs/QZL-APP-20261218.md#android-studio-快速开始)。
+
 维护者如需脱离现有node_modules交接Android候选，使用[六仓源码闭包与隔离重建](docs/APP_DEVICE_V2_SOURCE_HANDOFF.md)。保持五个相邻file插件，不复制本机生成的Android路径；源码/依赖构建与实际已安装APK分开验收。
 
 App/页面模板仅使用 `pnpm-lock.yaml` 安装，版本固定为 packageManager 声明的 pnpm 11.19.0；不要在 App 根目录执行 npm install/ci 或重新生成 npm 锁。五个独立插件仍分别按其 npm 锁安装、显式构建，再安装 App。已有 npm run 脚本只执行任务，不解析依赖。

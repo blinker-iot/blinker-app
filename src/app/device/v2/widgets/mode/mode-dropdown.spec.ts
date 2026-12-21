@@ -176,4 +176,23 @@ describe('native dropdown mode presentation', () => {
     expect(fixture.nativeElement.querySelector('h2').textContent).toContain('下拉菜单');
     expect(fixture.componentInstance.specific).toEqual(['style']);
   });
+
+  it.each(['tiles', 'chips', 'segmented'] as const)('discards a pressed %s choice when the card changes', style => {
+    const model = card(2);
+    model.widget.options = { style };
+    const t = create(model);
+    const choice = (): HTMLButtonElement => t.fixture.nativeElement.querySelectorAll('button.mode')[1];
+    const first = choice();
+    first.dispatchEvent(new Event('pointerdown'));
+    t.fixture.componentRef.setInput('card', { ...model, controlScope: 'other-device' });
+    t.fixture.detectChanges();
+    first.dispatchEvent(new MouseEvent('click'));
+    expect(t.act).not.toHaveBeenCalled();
+    const fresh = choice();
+    t.fixture.componentRef.setInput('card', { ...model, controlScope: 'other-device', value: '性能' });
+    t.fixture.detectChanges();
+    expect(choice()).toBe(fresh);
+    fresh.click();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'select', value: '省电' });
+  });
 });

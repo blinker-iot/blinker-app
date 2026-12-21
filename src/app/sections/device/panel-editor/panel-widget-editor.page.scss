@@ -39,11 +39,17 @@ ion-toolbar { --ion-color-contrast: var(--ui-ink); }
   width: 100%;
   max-width: grid.$page-max-width;
   margin-inline: auto;
+  // Keep room for the settings on WebViews without dynamic viewport units.
+  max-height: 42vh;
   max-height: 42dvh;
   overflow-y: auto;
 
   padding: 12px max(16px, var(--ion-safe-area-right, 0px)) 18px max(16px, var(--ion-safe-area-left, 0px));
 }
+
+// Older WebViews ignore inert. Keep swipes over read-only controls on
+// the preview scroller, even if the inner control captures pointers.
+.preview-region app-page-widget[inert] { pointer-events: none; }
 
 .property-scroll {
   flex: 1;

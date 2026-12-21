@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { angularSuites, coreSuites } from './test-access-registration.suites.mjs';
 import { APP_FILES, APP_TREES, PLUGIN_FILES, PLUGINS, REBUILD_CONFIGURATIONS,
   checkLocks, exportSource, inventory, rebuild, rebuildEnvironment, verifySource } from './source-handoff.mjs';
 
@@ -64,9 +65,14 @@ test('six-source closure includes untracked inputs but no caches, signing materi
     'public/custom-panel-runtime/runtime.json', 'public/custom-panel-runtime/atoms.json',
     'public/custom-panel-runtime/template.html']) f.put('blinker-app', file, 'private/generated');
   f.put('capacitor-ntfy', 'dist/plugin.js', 'old dist');
+  f.put('capacitor-wifiprov', 'patches/esp-provisioning-owner-lifecycle.patch', 'SDK patch');
+  f.put('capacitor-wifiprov', 'patches/private.patch', 'unrelated');
   const m = f.create();
   assert.equal(Object.keys(m.provenance).length, 6);
   assert.ok(m.files['blinker-app/src/new-feature.ts']);
+  assert.ok(m.files['blinker-app/tools/prepare-wifiprov-sdk.mjs']);
+  assert.ok(m.files['capacitor-wifiprov/patches/esp-provisioning-owner-lifecycle.patch']);
+  assert.ok(!m.files['capacitor-wifiprov/patches/private.patch']);
   assert.ok(m.files['blinker-app/tests/fixtures/time_sync_golden_vectors.properties']);
   for (const file of ['tools/sync-cloud-beta.mjs', 'tools/cloud-beta.test.mjs',
     'tools/custom-panel/pack.mjs']) {
@@ -80,6 +86,8 @@ test('six-source closure includes untracked inputs but no caches, signing materi
 
 const accessTestTools = [
   'tools/test-access-registration.mjs',
+  'tools/test-access-registration.suites.mjs',
+  'tools/test-wifiprov.tsconfig.json',
   'tools/test-access-registration.tsconfig.json',
   'tools/test-access-registration.vitest.mts',
   'tools/test-access-registration.setup.ts',
@@ -101,10 +109,7 @@ test('independent-access public test entry and sibling native sources survive so
     f.put('blinker-app', file, fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'));
   }
   const inputs = [
-    ['blinker-app', 'src/app/core/device-v2/ble-direct/access-registration-ports.spec.ts'],
-    ['blinker-app', 'src/app/core/services/device-v2-ble-access-registration.spec.ts'],
-    ['blinker-app', 'src/app/core/services/device-v2-ble-registration-presence.spec.ts'],
-    ['blinker-app', 'src/app/sections/guide/ble-device/ble-device-registration.render.spec.ts'],
+    ...[...coreSuites, ...angularSuites].map(name => ['blinker-app', name]),
     ['blinker-app', 'src/test-setup.ts'],
     ['capacitor-wifiprov', 'src/index.ts'],
     ['capacitor-wifiprov', 'src/definitions.ts'],

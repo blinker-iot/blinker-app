@@ -19,6 +19,7 @@
         <p class="hint">控制、自动化和定时共用功能名称。留空恢复默认。面板标题可在「改样式」中单独设置。</p>
       }
       @if (aliasError && !aliases) { <p class="error" role="alert">{{ aliasError }}</p> }
+      @if (!editing && connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
     </section>
     @if (saving && !editing) {
       <p class="save-status" role="status">正在保存组件显示设置…</p>
@@ -27,7 +28,9 @@
     @if (error) {
       <div class="error" role="alert">
         <span>{{ error }}</span>
-        <button type="button" class="retry" [disabled]="saving || loading" (click)="load()">重新读取</button>
+        @if (!snapshot?.accessInvalidated) {
+          <button type="button" class="retry" [disabled]="saving || loading" (click)="load()">重新读取</button>
+        }
       </div>
     }
 
@@ -43,17 +46,24 @@
           <div class="component-item">
             <div class="row">
               <ion-toggle justify="space-between" [checked]="row.visible" [disabled]="saving || !configReady || !writable"
-                (ionChange)="setVisible(row.key, $event)">{{ row.title }}</ion-toggle>
+                [attr.aria-label]="row.baseLabel ? row.title : null"
+                (ionChange)="setVisible(row.key, $event)">{{ row.baseLabel ?? row.title }}</ion-toggle>
               <button type="button" class="style" [disabled]="saving || !configReady || !writable || !row.visible"
                 [attr.aria-label]="'修改' + row.title + '的面板标题与组件样式'"
                 (click)="openStyle(row.key)">改样式</button>
             </div>
-            @if (row.alias; as alias) {
+            @if (row.baseLabel) {
+              <bdi class="field-key" aria-hidden="true">{{ row.key }}</bdi>
+            }
+            @if (styleHint?.key === row.key) {
+            <p #styleMessage class="hint style-message" role="status">{{ styleHint?.message }}</p>
+          }
+          @if (row.alias; as alias) {
               <ng-container *ngTemplateOutlet="aliasFields; context: { $implicit: alias }" />
             }
           </div>
         } @empty {
-          <p class="empty">尚未读取到可配置的设备字段。</p>
+          @if (!error && !connectionHint) { <p class="empty">尚未读取到可配置的设备字段。</p> }
         }
       </section>
       @if (aliases) {
@@ -105,15 +115,15 @@
   }
 </ng-template>
 
-<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving"
+<ion-modal class="component-style-modal" [isOpen]="!!editing" [canDismiss]="!saving" [backdropDismiss]="!editing?.conflicted"
   (didPresent)="watchEditorViewport($event)" (didDismiss)="dismissEditor()" aria-label="组件样式">
   <ng-template>
     <ion-header class="control-page-header">
       <ion-toolbar>
-        <ion-buttons slot="start"><ion-button class="text-action" [disabled]="saving" (click)="editing = undefined">取消</ion-button></ion-buttons>
+        <ion-buttons slot="start"><ion-button class="text-action" [disabled]="saving" (click)="dismissEditor()">{{ editing?.conflicted ? '放弃修改' : '取消' }}</ion-button></ion-buttons>
         <ion-title>组件样式</ion-title>
         <ion-buttons slot="end">
-          <ion-button class="text-action" [disabled]="saving || editing?.invalid" (click)="saveStyle()">{{ saving ? '保存中…' : '保存' }}</ion-button>
+          <ion-button class="text-action" [disabled]="saving || editing?.invalid || editing?.conflicted || !writable" (click)="saveStyle()">{{ saving ? '保存中…' : '保存' }}</ion-button>
         </ion-buttons>
       </ion-toolbar>
     </ion-header>
@@ -128,9 +138,21 @@
         </div>
         <section class="editor-fields" aria-label="组件属性" tabindex="0">
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
+          @if (connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
           @if (saving) { <p class="save-status" role="status">正在保存组件与页面布局…</p> }
           @if (editing?.invalid) { <p class="validation-hint" role="status">请先修正标出的属性，再保存。</p> }
-          @if (editing) {
+          @if (editing?.conflicted) {
+            <section class="style-conflict" aria-label="处理样式冲突" [attr.aria-busy]="editing?.reading">
+              <strong>组件样式有更新</strong>
+              @if (editing?.latest; as latest) {
+                <p class="save-status" role="status">已读取最新样式「{{ latest.widget.title || latest.widget.endpointKey }}」。预览仍是你的草稿。使用最新样式会放弃本次修改。</p>
+                <button class="retry" type="button" (click)="useLatestStyle()">放弃草稿，使用最新样式</button>
+              } @else {
+                <p class="save-status" role="status">{{ editing?.reading ? '正在读取最新样式…' : '重新读取只查看最新版本，不会覆盖草稿。' }}</p>
+              }
+              <button class="retry" type="button" [disabled]="editing?.reading || saving" (click)="reloadStyle()">重新读取</button>
+            </section>
+          } @else if (editing) {
             <app-widget-inspector class="component-settings" [widget]="editing.widget" [field]="previewCards[0]?.field"
               [extraCandidates]="extraCandidates" [disabled]="saving" (widgetChange)="updateStyleWidget($event)"
               (invalidChange)="setStyleInvalid($event)" />

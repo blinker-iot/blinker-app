@@ -51,6 +51,7 @@ export class PanelWidgetEditorPage {
   invalid = false;
   draftVersion = 0;
   error = '';
+  private confirmed?: 'save' | 'remove';
 
   constructor(route: ActivatedRoute, private readonly nav: NavController,
     private readonly contexts: PanelWidgetEditorContextService) {
@@ -68,6 +69,8 @@ export class PanelWidgetEditorPage {
   ionViewWillEnter(): void {
     this.context = this.contexts.get(this.deviceId, this.widgetId);
     this.widget = this.context ? structuredClone(this.context.card.widget) : undefined;
+    this.saving = false;
+    this.confirmed = undefined;
     this.invalid = false;
     this.draftVersion++;
     this.error = '';
@@ -76,53 +79,62 @@ export class PanelWidgetEditorPage {
   }
 
   updateWidget(widget: PageLayoutWidget): void {
-    if (this.saving) return;
+    if (this.saving || this.confirmed === 'remove') return;
 
+    this.confirmed = undefined;
     this.widget = widget;
     this.error = '';
   }
 
   setInvalid(invalid: boolean): void {
-    if (!this.saving) this.invalid = invalid;
+    if (!this.saving && this.confirmed !== 'remove') this.invalid = invalid;
   }
 
   async save(): Promise<void> {
-    if (!this.context || !this.widget || this.saving || this.invalid) return;
-
-    await this.submit(() => this.context!.save(this.widget!));
+    if (this.widget && !this.invalid) await this.submit('save');
   }
 
   async remove(): Promise<void> {
-    if (!this.context || this.saving) return;
-
-    await this.submit(() => this.context!.remove());
+    await this.submit('remove');
   }
 
   async canDeactivate(nextUrl?: string): Promise<boolean> {
+    if (nextUrl?.split('?')[0] === this.editorUrl) return !this.saving || !!this.confirmed;
     if (this.saving) return false;
-    if (nextUrl?.split('?')[0] === this.editorUrl) return true;
 
     return this.context ? this.context.canLeave() : true;
   }
 
-  private async submit(action: () => Promise<boolean>): Promise<void> {
+  private async submit(action: 'save' | 'remove'): Promise<void> {
+    const context = this.context, version = this.draftVersion;
+    if (!context || this.saving) return;
     this.saving = true;
     this.error = '';
 
     try {
-      if (!await action()) {
-        this.error = this.context?.error || '保存失败，请重试。';
-
-        return;
+      // A cancelled return can leave this sheet visible after a successful write.
+      // Retry only the navigation unless the user changed the draft or chose removal.
+      if (action === 'remove' && this.confirmed === 'save') this.confirmed = undefined;
+      if (!this.confirmed) {
+        const accepted = action === 'remove' ? await context.remove() : await context.save(this.widget!);
+        if (version !== this.draftVersion) return;
+        if (accepted !== true) {
+          this.error = context.error || '保存失败，请重试。';
+          return;
+        }
+        this.confirmed = action;
       }
 
-      this.saving = false;
-
-      await this.nav.navigateBack(this.editorUrl);
+      let returned = false;
+      try { returned = await this.nav.navigateBack(this.editorUrl); }
+      catch { /* A router failure does not undo the confirmed change. */ }
+      if (!returned && version === this.draftVersion) {
+        this.error = this.confirmed === 'remove' ? '部件已移除，请点击左上角返回。' : '部件已保存，请点击左上角返回。';
+      }
     } catch {
-      this.error = '保存失败，请重试。';
+      if (version === this.draftVersion) this.error = '保存失败，请重试。';
     } finally {
-      this.saving = false;
+      if (version === this.draftVersion) this.saving = false;
     }
   }
 }

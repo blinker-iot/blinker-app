@@ -1,7 +1,19 @@
 import { BehaviorSubject, Subject } from 'rxjs';
+import { TemplateRef } from '@angular/core';
+import { type ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
+import { ActivatedRoute, provideRouter } from '@angular/router';
+import { IonModal, provideIonicAngular } from '@ionic/angular/standalone';
+import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
+import { DataService } from '../../../core/services/data.service';
+import { DeviceService } from '../../../core/services/device.service';
+import { DeviceConsoleService } from '../../../core/services/device-console.service';
+import { DeviceV2ManagementService } from '../../../core/services/device-v2-management.service';
+import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import type { DeviceDisplayMetadata } from '../../../core/device-v2/display-metadata';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import type { PageLayout } from '../../../core/device-v2/page-layout';
+import { generateAutomaticPageLayout } from '../../../core/device-v2/automatic-page-layout';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceConsole } from '../../../core/services/device-console.service';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
@@ -16,8 +28,9 @@ describe('component settings Console/legacy routing', () => {
 
   function deferred<T>() {
     let resolve!: (value: T) => void;
-    const promise = new Promise<T>(finish => { resolve = finish; });
-    return { promise, resolve };
+    let reject!: (reason: unknown) => void;
+    const promise = new Promise<T>((finish, fail) => { resolve = finish; reject = fail; });
+    return { promise, resolve, reject };
   }
 
   function setup(options: { cloud?: boolean; preview?: boolean; shared?: boolean } = {}) {
@@ -215,6 +228,35 @@ describe('component settings Console/legacy routing', () => {
       expect(f.page.aliases).toBeUndefined();
     });
 
+  it.each(['same', 'subject', 'config', 'shared', 'epoch'] as const)(
+    'completes a pending alias read only for the same active owner after catalog refresh (%s)', async change => {
+      const f = await aliasSetup();
+      f.page.cancelAliases();
+      const read = deferred<DeviceDisplayMetadata>();
+      f.read.mockReturnValueOnce(read.promise);
+      const loading = f.page.loadAliases();
+      const next = { ...f.device };
+      if (change === 'subject') next.subject = new Subject() as typeof next.subject;
+      if (change === 'config') next.config = { ...next.config };
+      if (change === 'shared') next.config.isShared = true;
+      if (change === 'epoch') f.data.sessionEpoch++;
+      f.data.getDevice.mockReturnValue(next);
+      f.data.deviceDataLoader.next(true);
+      read.resolve({ ...f.metadata, revision: 5 });
+      await loading;
+      expect(f.page.aliasBusy).toBe(false);
+      if (change === 'same') {
+        expect(f.page.aliases?.revision).toBe(5);
+        expect(f.row('temperature').displayName).toBe('客厅温度');
+        expect(f.publish).toHaveBeenCalledOnce();
+      } else {
+        expect(f.page.aliases).toBeUndefined();
+        expect(f.publish).not.toHaveBeenCalled();
+      }
+      expect(f.save).not.toHaveBeenCalled();
+    },
+  );
+
   it('keeps local edits through a same-device catalog refresh but discards them on logout', async () => {
     const f = await aliasSetup();
     f.row('temperature').displayName = '未保存';
@@ -307,6 +349,63 @@ describe('component settings Console/legacy routing', () => {
     expect(f.page.editing?.revision).toBe(0);
     expect(f.page.editing?.widget.endpointKey).toBe('temperature');
     f.oldApisUnused();
+  });
+
+  it('edits an empty stored panel as displayed without losing its revision or restoring hidden cards', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [];
+    source.uiConfig.hiddenEndpointKeys = ['voltage'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.openStyle('temperature');
+    const displayed = generateAutomaticPageLayout(f.state.value, 'dark', ['voltage']);
+    expect(f.page.editing?.layout).toEqual({ ...displayed, revision: 7 });
+    expect(f.page.editing?.revision).toBe(7);
+    expect(f.consoles.save).not.toHaveBeenCalled();
+    f.page.updateStyleWidget({ ...f.page.editing!.widget, title: '卧室温度' });
+    await f.page.saveStyle();
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, {
+      layout: { ...displayed, revision: 7, widgets: [{ ...displayed.widgets[0], title: '卧室温度' }] },
+    }, 101);
+    await f.page.openStyle('temperature');
+    expect(f.page.editing?.widget.title).toBe('卧室温度');
+    f.oldApisUnused();
+  });
+
+  it('unhides a field without replacing an automatic panel with a single widget', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [];
+    source.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.setVisible('temperature', f.toggle(true));
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, { uiConfig: { hiddenEndpointKeys: [] } }, 101);
+    expect(f.source().layout?.widgets).toEqual([]);
+  });
+
+  it.each([true, false])('explains why a field has no independent style without creating a widget (extra=%s)', async extra => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [{ ...f.layout.widgets[0], ...(extra ? { extraKeys: ['temperature'] } : {}) }];
+    f.replace(source);
+    await f.page.load();
+    await f.page.openStyle('temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.error).toBe('');
+    expect(f.page.styleHint?.key).toBe('temperature');
+    expect(f.page.styleHint?.message).toContain(extra ? '附属读数' : '面板');
+    expect(f.consoles.save).not.toHaveBeenCalled();
+    expect(f.source().layout).toEqual(source.layout);
+  });
+
+  it('restores an extra reading without duplicating it as a separate card', async () => {
+    const f = setup(), source = f.source();
+    source.layout!.widgets = [{ ...f.layout.widgets[0], extraKeys: ['temperature'] }];
+    source.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(source);
+    await f.page.load();
+    await f.page.setVisible('temperature', f.toggle(true));
+    expect(f.consoles.save).toHaveBeenCalledExactlyOnceWith(f.id, { uiConfig: { hiddenEndpointKeys: [] } }, 101);
+    expect(f.source().layout).toEqual(source.layout);
   });
 
   it('opens and saves cloud style with layout revision 7, preserving other positions, options and order', async () => {
@@ -402,6 +501,211 @@ describe('component settings Console/legacy routing', () => {
     expect(f.page.configReady).toBe(false);
   });
 
+  describe('component settings and style modal', () => {
+    afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
+
+    async function renderPage(f = setup()) {
+      vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+      await TestBed.configureTestingModule({ imports: [DeviceComponentsPage], providers: [
+        provideRouter([]), provideIonicAngular({ animated: false }),
+        { provide: ActivatedRoute, useValue: { snapshot: { paramMap: { get: () => f.id } } } },
+        { provide: DataService, useValue: f.data }, { provide: DeviceService, useValue: f.devices },
+        { provide: DeviceUiPort, useValue: f.port }, { provide: DeviceConsoleService, useValue: f.consoles },
+        { provide: DeviceV2PageLayoutService, useValue: f.layouts }, { provide: DeviceV2ManagementService, useValue: {} },
+      ] }).compileComponents();
+      const fixture = TestBed.createComponent(DeviceComponentsPage);
+      const page = fixture.componentInstance;
+      fixture.detectChanges();
+      await vi.waitFor(() => expect(page.configReady).toBe(true));
+      fixture.detectChanges();
+      return { ...f, fixture, page, root: fixture.nativeElement as HTMLElement };
+    }
+
+    function renderModal(fixture: ComponentFixture<DeviceComponentsPage>) {
+      const modal = fixture.debugElement.query(By.directive(IonModal)).componentInstance;
+      const view = (modal.template as TemplateRef<unknown>).createEmbeddedView({});
+      fixture.componentRef.onDestroy(() => view.destroy());
+      view.detectChanges();
+      const element = document.createElement('div');
+      for (const node of view.rootNodes) element.appendChild(node);
+      return { element, update: () => view.detectChanges() };
+    }
+
+    it('explains cached controls while connecting and offline, then clears the hint on a live manifest', async () => {
+      const f = setup(), pending = deferred<void>(), live = f.state.value;
+      f.port.openConnection.mockReturnValueOnce({ ready: pending.promise, close: f.close });
+      f.state.next({ ...live, fromCache: true, stateFresh: false });
+      const { page, fixture, root } = await renderPage(f);
+      const hint = () => root.querySelector('.connection-hint[role=status]')?.textContent;
+      expect(hint()).toContain('正在连接设备');
+      expect(root.querySelectorAll('.row')).toHaveLength(2);
+      expect(root.querySelector<HTMLButtonElement>('.edit-names')!.disabled).toBe(true);
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(true);
+      pending.reject(new Error('timeout'));
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(hint()).toContain('暂未连上设备，仅可查看缓存');
+      });
+      expect(root.querySelector('.retry, .error, .empty')).toBeNull();
+      await page.setVisible('temperature', f.toggle(false));
+      await page.openStyle('temperature');
+      expect(page.editing).toBeUndefined();
+      expect(f.consoles.save).not.toHaveBeenCalled();
+      f.state.next(live);
+      fixture.detectChanges();
+      expect(hint()).toBeUndefined();
+      expect(root.querySelector<HTMLButtonElement>('.edit-names')!.disabled).toBe(false);
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(false);
+      expect(f.port.openConnection).toHaveBeenCalledOnce();
+      expect(f.consoles.get).toHaveBeenCalledOnce();
+      expect(f.consoles.save).not.toHaveBeenCalled();
+    });
+
+    it('preserves the style draft when only cached capabilities remain, without repeating a save on recovery', async () => {
+      const { state, page, fixture, consoles } = await renderPage();
+      const live = state.value;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '保留草稿' });
+      state.next({ ...live, fromCache: true, stateFresh: false });
+      const { element, update } = renderModal(fixture);
+      const save = element.querySelector<HTMLIonButtonElement>('ion-buttons[slot=end] ion-button')!;
+      expect(element.querySelector('.connection-hint')?.textContent).toContain('暂时无法保存');
+      expect(save.disabled).toBe(true);
+      await page.saveStyle();
+      state.next(live);
+      update();
+      expect(element.querySelector('.connection-hint')).toBeNull();
+      expect(save.disabled).toBe(false);
+      expect(page.editing?.widget.title).toBe('保留草稿');
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+  it.each(['load', 'visibility', 'style'] as const)('discards a late Console %s reply after access is revoked', async operation => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    if (operation !== 'load') await f.page.load();
+    if (operation === 'style') await f.page.openStyle('temperature');
+    const onChange = vi.fn();
+    f.device.subject.subscribe(onChange);
+    const next = f.source();
+    next.revision++;
+    next.uiConfig.hiddenEndpointKeys = ['temperature'];
+    if (operation === 'load') f.consoles.get.mockReturnValueOnce(pending.promise);
+    else f.consoles.save.mockReturnValueOnce(pending.promise);
+    const result = operation === 'load' ? f.page.load()
+      : operation === 'style' ? f.page.saveStyle() : f.page.setVisible('temperature', f.toggle(false));
+    expect(operation === 'load' ? f.consoles.get : f.consoles.save).toHaveBeenCalledOnce();
+    f.state.next({ ...f.state.value, accessInvalidated: true, manifestAccepted: false, endpoints: [] });
+    f.state.complete();
+    pending.resolve(next);
+    await result;
+    expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+    expect(f.page.error).toContain('访问权限已失效');
+    expect(f.page.configReady).toBe(false);
+    expect(f.page.layout).toBeUndefined();
+    expect(f.page.editing).toBeUndefined();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+    it('keeps revoked access distinct from a pending connection and its late rejection', async () => {
+      const f = setup(), pending = deferred<void>();
+      f.port.openConnection.mockReturnValueOnce({ ready: pending.promise, close: f.close });
+      f.state.next({ ...f.state.value, fromCache: true, stateFresh: false });
+      const { fixture, root } = await renderPage(f);
+      f.state.next({ ...f.state.value, manifestAccepted: false, accessInvalidated: true, endpoints: [] });
+      pending.reject(new Error('closed'));
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(root.querySelector('[role=alert]')?.textContent).toContain('访问权限已失效');
+      expect(root.querySelector('.connection-hint, .row, .retry, .empty')).toBeNull();
+    });
+
+    async function conflict() {
+      const f = await renderPage();
+      const { page } = f;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '本次未保存' });
+      f.consoles.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+      await page.saveStyle();
+      const { element, update } = renderModal(f.fixture);
+      const button = (label: string) => Array.from(element.querySelectorAll('button'))
+        .find(item => item.textContent?.includes(label))!;
+      const latest = f.source();
+      latest.revision = 104;
+      latest.layout!.revision = 9;
+      latest.layout!.widgets[0].title = '另一处修改的电压';
+      latest.layout!.widgets[1].title = '最新温度';
+      f.replace(latest);
+      return { ...f, latest, button, element, draft: page.editing!.widget, update };
+    }
+
+    it('disables stale Save and only replaces the draft after an explicit second choice', async () => {
+      const f = await conflict();
+      const save = f.element.querySelector<HTMLIonButtonElement>('ion-buttons[slot=end] ion-button')!;
+      expect(save.disabled).toBe(true);
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      expect(f.page.editing!.widget).toBe(f.draft);
+      expect(f.page.editing!.conflicted).toBe(true);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      f.button('放弃草稿').click(); f.update();
+      expect(f.page.editing!.widget.title).toBe('最新温度');
+      expect(f.page.configReady).toBe(true);
+      expect(save.disabled).toBe(false);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+      await f.page.saveStyle();
+      expect(f.consoles.save).toHaveBeenLastCalledWith(f.id, { layout: expect.objectContaining({
+        revision: 9, widgets: expect.arrayContaining([expect.objectContaining({ title: '另一处修改的电压' })]),
+      }) }, 104);
+      f.oldApisUnused();
+    });
+
+    it('retains the exact draft on read failure and offers another in-modal read without a PUT', async () => {
+      const f = await conflict();
+      f.consoles.get.mockRejectedValueOnce(new Error('internal diagnostic'));
+      expect(f.button('重新读取')).toBeDefined();
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.element.textContent).toContain('读取失败'); });
+      expect(f.element.textContent).not.toContain('internal diagnostic');
+      expect(f.page.editing!.widget).toBe(f.draft);
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      expect(f.consoles.get).toHaveBeenCalledTimes(4);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
+
+    it('keeps a page-level reload action if the user dismisses a staged or pending refresh', async () => {
+      const f = await conflict();
+      f.button('重新读取').click();
+      await vi.waitFor(() => { f.update(); expect(f.button('放弃草稿')).toBeDefined(); });
+      f.page.dismissEditor();
+      expect(f.page.editing).toBeUndefined();
+      expect(f.page.configReady).toBe(false);
+      expect(f.page.error).toContain('重新读取');
+      await f.page.load();
+      expect(f.page.layout?.revision).toBe(9);
+      expect(f.page.configReady).toBe(true);
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
+
+    it.each(['account', 'device', 'leave'] as const)('rejects a delayed refresh after %s changes', async reason => {
+      const f = await conflict(), read = deferred<DeviceConsole>();
+      f.latest.uiConfig.hiddenEndpointKeys = ['voltage'];
+      f.consoles.get.mockReturnValueOnce(read.promise);
+      expect(f.button('重新读取')).toBeDefined();
+      f.button('重新读取').click();
+      expect(f.consoles.get).toHaveBeenCalledTimes(3);
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'device') f.data.getDevice.mockReturnValue({ ...f.device, config: { ...f.device.config } } as BlinkerDevice);
+      if (reason === 'leave') f.page.ionViewDidLeave();
+      read.resolve(f.latest);
+      await Promise.resolve(); await Promise.resolve(); f.update();
+      expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+      expect(f.page.layout?.revision).toBe(7);
+      expect(f.button('放弃草稿')).toBeUndefined();
+      expect(f.consoles.save).toHaveBeenCalledOnce();
+    });
+  });
+
   it('retains the cloud property draft and previous layout after conflict, without automatically retrying', async () => {
     const f = setup(); await f.page.load(); await f.page.openStyle('temperature');
     f.page.updateStyleWidget({ ...f.page.editing!.widget, title: '失败保留草稿' });
@@ -484,7 +788,8 @@ describe('component settings Console/legacy routing', () => {
     const owner = setup(), source = owner.source(); source.capabilities.canEditConsole = false; owner.replace(source);
     await owner.page.load();
     expect(owner.page.configReady).toBe(false);
-    expect(owner.page.error).toBe('读取组件配置失败，请重试。');
+    expect(owner.page.error).toBe('当前账号没有组件配置权限。');
+    expect(owner.page.connectionHint).toBe('');
     owner.oldApisUnused();
   });
 

@@ -117,6 +117,7 @@
       "STATE_checking": "正在检查更新",
       "STATE_waiting": "等待原请求结束",
       "STATE_current": "当前已是最新版本",
+      "STATE_unchanged": "更新服務未要求升級，當前版本未變",
       "STATE_available": "发现更新",
       "STATE_downloading": "正在下载",
       "STATE_ready": "已准备好更新",
@@ -167,6 +168,7 @@
     "FEATURE_PENDING": "功能尚未推出"
   },
   "DEVICE_GUIDE": {
+    "COMPLETE": "完成",
     "BLE_REGISTRATION_TITLE": "Add a Bluetooth card for an existing device",
     "BLE_REGISTRATION_DESCRIPTION": "Keep the Wi-Fi card and its authorization. A separate Bluetooth card uses one additional device slot.",
     "BLE_REGISTRATION_RECORDS": "Previous Bluetooth additions",
@@ -189,7 +191,9 @@
     "BLE_REGISTRATION_CONTEXT_CHANGED": "Device authorization or account context changed. Verify the original device before continuing.",
     "BLE_REGISTRATION_UNSUPPORTED": "This device does not support this registration path. No authorization was replaced.",
     "BLE_REGISTRATION_UNCONFIRMED": "The result is not confirmed. Read the original record; configuration will not be resent automatically.",
-    "BLE_REGISTRATION_REFRESH_FAILED": "Registration is confirmed, but the device list could not refresh. Tap Complete again to refresh.",
+    "BLE_RECOVERY_LOAD_FAILED": "無法讀取未完成的綁定記錄，請重新開啟此頁再試。",
+    "BLE_REGISTRATION_REFRESH_FAILED": "已確認註冊，但未能重新整理裝置清單。請再按一次「完成」。",
+    "BLE_REGISTRATION_OPEN_FAILED": "已確認註冊，但未能開啟裝置卡片。請再按一次下方按鈕。",
     "BLE_REGISTRATION_LOAD_RECORDS": "Existing devices and addition records",
     "BLE_REGISTRATION_CANCEL_OPERATION": "Stop this operation without resubmitting",
     "BLE_REGISTRATION_NOT_FOUND": "No device in Bluetooth Direct mode was found. Check the device firmware and running mode.",

@@ -1,11 +1,5 @@
 {
-  "extends": "../tsconfig.spec.json",
-  "compilerOptions": {
-    "rootDir": "../..",
-    "types": ["vitest/globals", "node"],
-    "paths": { "capacitor-wifiprov": ["../capacitor-wifiprov/src/index.ts"] }
-  },
-  "files": [],
+  "extends": "./test-wifiprov.tsconfig.json",
   "include": [
     "../src/app/core/device-v2/ble-direct/initial-network-run.ts",
     "../src/app/core/device-v2/ble-direct/initial-network-checkpoint.ts",

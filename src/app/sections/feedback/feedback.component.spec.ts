@@ -219,6 +219,53 @@ describe('FeedbackPage', () => {
     expect(feedbackService.newFeedback).toHaveBeenCalledTimes(1);
   });
 
+  for (const result of ['complete', 'unknown', 'rejected'] as const) {
+    it('reattaches the pending preview when storage is temporarily unreadable: ' + result, async () => {
+      page.includeDiagnostics = true;
+      await page.refreshDiagnostics();
+      page.selectType('feature');
+      const preview = page.diagnosticsPreview;
+      const pending = deferred<FeedbackSubmitResult>();
+      feedbackService.newFeedback.mockReturnValueOnce(pending.promise);
+      const first = page.submit();
+      const key = 'blinker_feedback_draft';
+      const originalGet = localStorage.getItem.bind(localStorage);
+      const read = vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+        if (name === key) throw new DOMException('unavailable', 'SecurityError');
+        return originalGet(name);
+      });
+      try { reopen(); } finally { read.mockRestore(); }
+
+      expect(page.isSubmitting).toBe(true);
+      expect(page.feedbackType).toBe('feature');
+      expect(page.content).toBe('设备控制后一直没有任何响应');
+      expect(fixture.nativeElement.querySelector('.diagnostics-preview')?.textContent).toBe(preview);
+      expect(fixture.nativeElement.querySelector('button[type=submit]').disabled).toBe(true);
+      await page.submit();
+
+      if (result === 'complete') {
+        const newer = JSON.stringify({ title: '另一条草稿', content: '这条反馈从另一个页面录入' });
+        localStorage.setItem(key, newer);
+        pending.resolve({ status: 'complete', feedbackId: 5, diagnosticsStatus: 'CONFIRMED' });
+        await first;
+        expect(page.isDone).toBe(true);
+        expect(page.submittedDiagnosticsPreview).toBe(preview);
+        expect(localStorage.getItem(key)).toBe(newer);
+      } else {
+        pending.reject(result === 'unknown' ? new FeedbackOutcomeUnknown()
+          : new GatewayHttpError({ httpStatus: 422, code: 'INVALID_REQUEST', message: 'invalid' }));
+        await first;
+        expect(page.submissionUnknown).toBe(result === 'unknown');
+        expect(page.formLocked).toBe(result === 'unknown');
+        expect(page.errorMessage).toContain(result === 'unknown' ? '尚未确认' : '校验');
+        expect(page.diagnosticsPreview).toBe(preview);
+      }
+      expect(page.isSubmitting).toBe(false);
+      expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+      expect(diagnosticsMock.collect).toHaveBeenCalledOnce();
+    });
+  }
+
   it('persists an unconfirmed receipt even with no mounted page and requires a new draft', async () => {
     page.includeDiagnostics = true;
     await page.refreshDiagnostics();
@@ -343,6 +390,45 @@ describe('FeedbackPage', () => {
     });
   }
 
+  for (const change of ['edit', 'opt-out', 'refresh'] as const) {
+    it('uses the displayed draft after storage silently skipped an autosave: ' + change, async () => {
+      page.includeDiagnostics = true;
+      await page.refreshDiagnostics();
+      const key = 'blinker_feedback_draft';
+      const before = localStorage.getItem(key);
+      const originalSet = localStorage.setItem.bind(localStorage);
+      const write = vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+        if (name !== key) originalSet(name, value);
+      });
+      try {
+        if (change === 'edit') {
+          page.content = '这是在临时无法保存期间新补充的说明';
+          page.onFormChange();
+        } else if (change === 'opt-out') {
+          page.includeDiagnostics = false;
+          page.onDiagnosticsChange();
+        } else {
+          diagnosticsMock.collect.mockResolvedValueOnce(diagnosticFixture('2.0'));
+          await page.refreshDiagnostics();
+        }
+        expect(localStorage.getItem(key)).toBe(before);
+      } finally { write.mockRestore(); }
+      fixture.detectChanges();
+      const preview = fixture.nativeElement.querySelector('.diagnostics-preview')?.textContent ?? '';
+      feedbackService.newFeedback.mockResolvedValueOnce({
+        status: 'complete', feedbackId: 5, diagnosticsStatus: change === 'opt-out' ? 'NOT_INCLUDED' : 'CONFIRMED',
+      });
+      await page.submit();
+      expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+      const [feedback, options] = feedbackService.newFeedback.mock.calls[0];
+      expect(feedback.content).toBe(page.content);
+      if (change === 'opt-out') expect(options.diagnosticsSnapshot).toBeNull();
+      else expect(renderContractSnapshot(options.diagnosticsSnapshot)).toBe(preview);
+      expect(page.isDone).toBe(true);
+      expect(localStorage.getItem(key)).toBeNull();
+    });
+  }
+
   it('rechecks the saved marker after computing the preview digest and before HTTP dispatch', async () => {
     page.includeDiagnostics = true;
     await page.refreshDiagnostics();
@@ -362,6 +448,41 @@ describe('FeedbackPage', () => {
     expect(page.diagnosticsPreview).toBe(preview);
     expect(page.formLocked).toBe(false);
     expect(localStorage.getItem('blinker_feedback_draft')).toBe(newer);
+  });
+
+  it('clears the pending marker when a transient check after digest stopped dispatch and the sender is gone', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    const post = vi.fn();
+    const real = new FeedbackService({ post } as any, TestBed.inject(FeedbackDiagnostics));
+    feedbackService.newFeedback.mockImplementation(real.newFeedback.bind(real));
+    const digest = deferred<ArrayBuffer>();
+    vi.stubGlobal('crypto', { subtle: { digest: () => digest.promise } });
+    try {
+      const first = page.submit();
+      fixture.destroy();
+      const originalGet = localStorage.getItem.bind(localStorage);
+      let failOnce = true;
+      const read = vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+        if (name === 'blinker_feedback_draft' && failOnce) {
+          failOnce = false;
+          throw new DOMException('unavailable', 'SecurityError');
+        }
+        return originalGet(name);
+      });
+      try {
+        digest.resolve(new ArrayBuffer(32));
+        await first;
+      } finally { read.mockRestore(); }
+      expect(failOnce).toBe(false);
+    } finally { vi.unstubAllGlobals(); }
+    expect(post).not.toHaveBeenCalled();
+    reopen();
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(page.content).toBe('设备控制后一直没有任何响应');
+    expect(page.submissionUnknown).toBe(false);
+    expect(page.formLocked).toBe(false);
   });
 
   it('keeps an uncertain submission locked with the exact preview through navigation and reload', async () => {

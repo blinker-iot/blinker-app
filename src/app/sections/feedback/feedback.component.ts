@@ -177,7 +177,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.recordAction('FEEDBACK_OPENED');
     const pending = this.activeSubmission();
     this.loadDraft(pending);
-    if (pending && pending.sender.storedDraft === this.storedDraft) {
+    if (pending && pending.draft === this.storedDraft) {
       pending.pages.add(this);
       this.isSubmitting = true;
       this.submittedDiagnosticsPreview = this.diagnosticsPreview;
@@ -285,7 +285,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
       if (!this.isCurrentSession()) return;
       this.recordAction('FEEDBACK_SUBMIT_FAILED');
       for (const page of pending?.pages ?? [this]) {
-        if (draftError) page.errorMessage = draftError;
+        // The final draft check stopped the POST. If storage recovered, retire
+        // the marker even when all pages have already been destroyed.
+        if (draftError) page.showFailure(draftError);
         else if (error instanceof FeedbackOutcomeUnknown) page.showUncertainSubmission();
         else page.showFailure(page.failureMessage(feedbackHttpStatus(error)));
       }
@@ -445,13 +447,15 @@ export class FeedbackPage implements OnInit, OnDestroy {
     try {
       this.storedDraft = localStorage.getItem(this.draftStorageKey);
     } catch {
-      // The mounted request can still reattach without persistent storage.
+      // Reattach only the same session's in-flight form. The marker must
+      // still match storage before the eventual receipt can change the draft.
       if (!pending) return;
+      this.storedDraft = pending.draft;
     }
     try {
-      const attached = pending && pending.sender.storedDraft === this.storedDraft;
-      const savedDraft = attached ? pending.draft : this.storedDraft;
+      const savedDraft = this.storedDraft;
       if (!savedDraft) return;
+      const attached = pending?.draft === savedDraft;
 
       this.unrecognizedDraft = true;
       const draft = JSON.parse(savedDraft) as Partial<FeedbackDraft>;
@@ -514,7 +518,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.writeDraft(null);
   }
 
-  private checkDraftMarker(marker: string, previous?: string | null): string | undefined {
+  private checkDraftMarker(marker: string | null, previous?: string | null): string | undefined {
     try {
       const saved = localStorage.getItem(this.draftStorageKey);
       if (saved === marker) return;
@@ -544,8 +548,11 @@ export class FeedbackPage implements OnInit, OnDestroy {
       if (next === null) localStorage.removeItem(this.draftStorageKey);
       else localStorage.setItem(this.draftStorageKey, next);
       this.storedDraft = next;
+      // An ignored autosave would otherwise make our own last durable version
+      // look like a competing draft on the next edit or submission.
+      const error = this.checkDraftMarker(next, current);
+      if (error) return error;
       this.unrecognizedDraft = false;
-      if (submitting && next !== null) return this.checkDraftMarker(next, current);
     } catch {
       console.warn('更新反馈草稿失败');
       return DRAFT_UNAVAILABLE;

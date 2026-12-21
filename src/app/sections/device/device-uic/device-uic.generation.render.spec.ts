@@ -96,7 +96,7 @@ describe('QA5 AI component generation original template ownership', () => {
       call.resolve(result(summary)); await Promise.resolve(); await Promise.resolve(); fixture.detectChanges();
     };
     return { fixture, page: fixture.componentInstance, data, appActive, state, calls, writes, generate, click, result, complete,
-      consoles, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
+      consoles, consoleRecord, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
 
   const credits = API.BASE_URL + '/api/v1/credits/me';
@@ -659,6 +659,93 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.generated).toBe(true); expect(t.page.tiles).toEqual(good); expect(apply().disabled).toBe(false);
     expect(t.generate).toHaveBeenCalledOnce(); expect(t.writes.save).toHaveBeenCalledOnce();
   });
+
+  it('retires a conflicting draft when the new Console hides a component without another State update', async () => {
+    const t = await mount(true);
+    const temperature = { ...snapshot.endpoints[0], id: 2, key: 'temperature', writable: false,
+      value: 23.5, valueType: 'number' as const };
+    t.state.next({ ...snapshot, endpoints: [...snapshot.endpoints, temperature] });
+    t.page.prompt = '优先显示温度';
+    await t.complete(t.click());
+    expect(t.page.canApply).toBe(true);
+    t.writes.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+    await t.page.apply(); t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    t.consoles.get.mockResolvedValueOnce({ ...t.consoleRecord(), revision: 151, uiConfig: { hiddenEndpointKeys: ['power'] } });
+    dom.querySelector<HTMLButtonElement>('.generate-feedback button')!.click();
+    await vi.waitFor(() => expect(t.page.consoleRevision).toBe(151));
+    t.fixture.detectChanges();
+    expect(t.page.sourceTiles.map(tile => tile.key)).toEqual(['temperature']);
+    expect(t.page.tiles.map(tile => tile.key)).toEqual(['temperature']);
+    expect(t.page.generated).toBe(false);
+    expect(t.page.canApply).toBe(false);
+    expect(t.page.summary).toBe('');
+    expect(t.page.prompt).toBe('优先显示温度');
+    expect(dom.querySelector('.generate-feedback[role="alert"]')?.textContent).toContain('可见组件已变化');
+    await t.page.apply();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+
+    const toggle = dom.querySelectorAll<HTMLButtonElement>('.component-format button');
+    toggle[1].click(); t.fixture.detectChanges();
+    expect(t.page.originalStudio?.entries.map(entry => entry.widget.key)).toEqual(['temperature']);
+    toggle[0].click(); t.fixture.detectChanges();
+    await t.complete(t.click());
+    expect(t.generate.mock.calls[1][1].map(tile => tile.key)).toEqual(['temperature']);
+    expect(t.page.canApply).toBe(true);
+  });
+
+  it('cancels an in-flight preview when a pending Console read hides its field, including late replies', async () => {
+    const t = await mount(true);
+    let release!: (value: DeviceConsole) => void;
+    t.consoles.get.mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const read = t.page.refreshCapabilities();
+    const call = t.click(), stale = t.result('旧请求结果');
+    call.options.onPreview?.(stale);
+    expect(t.page.previewCount).toBe(1);
+    release({ ...t.consoleRecord(), revision: 102, uiConfig: { hiddenEndpointKeys: ['power'] } });
+    await read;
+    expect(call.options.signal?.aborted).toBe(true);
+    call.options.onPreview?.(stale);
+    call.resolve(stale);
+    await Promise.resolve(); await Promise.resolve(); t.fixture.detectChanges();
+    expect(t.page.generated).toBe(false);
+    expect(t.page.previewCount).toBe(0);
+    expect(t.page.tiles).toEqual([]);
+    expect(t.page.summary).toBe('');
+    await t.page.generate();
+    expect(t.generate).toHaveBeenCalledOnce();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each(['component settings', 'edit permission', 'state access'])(
+    'does not restore a previous draft when %s changes on the same device', async change => {
+      const t = await mount();
+      const model = t.data.device.dict['device-a'];
+      await t.complete(t.click());
+      const call = t.click(), stale = t.result();
+      call.options.onPreview?.(stale);
+      if (change === 'component settings') {
+        model.config.hiddenEndpointKeys = ['power'];
+        model.subject.next({ key: 'hiddenEndpointKeys', value: ['power'] });
+      } else if (change === 'edit permission') {
+        Object.assign(model.config, { isShared: true, canEditConsole: false });
+        t.data.deviceDataLoader.next(true);
+      } else {
+        t.state.next({ ...snapshot, accessInvalidated: true });
+      }
+      expect(call.options.signal?.aborted).toBe(true);
+      call.resolve(stale);
+      await Promise.resolve(); await Promise.resolve(); t.fixture.detectChanges();
+      expect(t.page.generated).toBe(false);
+      expect(t.page.canApply).toBe(false);
+      expect(t.page.tiles).toEqual([]);
+      expect(t.page.summary).toBe('');
+      expect(t.generate).toHaveBeenCalledTimes(2);
+      for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+    });
 
   it('Cloud AI failed save keeps the complete preview without navigation, refresh or automatic retry', async () => {
     const t = await mount(true); await t.complete(t.click()); const good = t.page.tiles;

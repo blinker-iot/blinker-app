@@ -76,6 +76,48 @@ describe('IP-2 original BLE guide explicit product registration', () => {
     expect(f.element.querySelector('.ready')?.textContent).not.toContain(dictionary.DEVICE_GUIDE.BLE_READY_DESCRIPTION);
     expect(f.ble.enroll).not.toHaveBeenCalled();
   });
+  it('keeps the newest local registration result when an older read finishes late', async () => {
+    const f = await render();
+    let done!: (value: unknown[]) => void;
+    f.ble.accessRegistrationCheckpoints.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+    const oldRead = f.page.registration.loadLocal();
+    f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([checkpoint()]);
+    await f.page.registration.loadLocal();
+    done([]);
+    await oldRead;
+    f.fixture.detectChanges();
+    expect(f.element.querySelector('.ble-registration-read')).not.toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.ble-registration-sources button')?.disabled).toBe(true);
+    expect(f.ble.beginAccessRegistration).not.toHaveBeenCalled();
+    expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
+  });
+  it.each(['removed', 'pending', 'read-failed', 'prepared-closed'])(
+    'retires an old Direct pick on explicit registration refresh (%s)', async state => {
+      const prepared = state === 'prepared-closed';
+      const f = await render(prepared ? [checkpoint('prepared')] : []);
+      await f.click(prepared ? '.ble-registration-continue' : '.ble-registration-sources button');
+      const oldButton = f.element.querySelector<HTMLButtonElement>('.ble-registration-targets button')!;
+      expect(oldButton).not.toBeNull();
+      if (state === 'removed') f.ble.accessRegistrationSources.mockResolvedValueOnce([]);
+      if (state === 'pending') f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([checkpoint()]);
+      if (state === 'read-failed') f.ble.accessRegistrationCheckpoints.mockRejectedValueOnce(Error('local unavailable'));
+      if (prepared) f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([]);
+      f.element.querySelector<HTMLButtonElement>('.ble-registration-refresh')!.click();
+      oldButton.click(); // In the same frame, before the old element is detached.
+      await f.fixture.whenStable(); f.fixture.detectChanges();
+      expect(f.ble.beginAccessRegistration).not.toHaveBeenCalled();
+      expect(f.ble.continueAccessRegistration).not.toHaveBeenCalled();
+      expect(f.element.querySelector('.ble-registration-targets')).toBeNull();
+      expect((f.ble.discoverAccessRegistrationTargets.mock.calls as unknown[][])[0][0]).toHaveProperty('aborted', true);
+      expect(f.ble.discoverAccessRegistrationTargets).toHaveBeenCalledOnce();
+      if (state === 'read-failed') {
+        expect(f.element.querySelector('[role="alert"]')).not.toBeNull();
+        expect(f.element.querySelector('.ble-registration-sources button')).toBeNull();
+        await f.click('.ble-registration-refresh');
+        expect(f.element.querySelector('[role="alert"]')).toBeNull();
+        expect(f.element.querySelector('.ble-registration-sources button')).not.toBeNull();
+      }
+    });
   it('lists UNKNOWN locally but reads only on the explicit action and never retries a write', async () => {
     const f = await render([checkpoint()]);
     expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
@@ -93,6 +135,23 @@ describe('IP-2 original BLE guide explicit product registration', () => {
     await f.click('.ble-registration-targets button');
     expect(f.ble.continueAccessRegistration).toHaveBeenCalledExactlyOnceWith(requestId, expect.any(AbortSignal), target);
     expect(f.ble.beginAccessRegistration).not.toHaveBeenCalled();
+  });
+  it('hides a stale prepared action when the local read after a recovery fails', async () => {
+    const f = await render([checkpoint('prepared')]);
+    expect(f.element.querySelector('.ble-registration-continue')).not.toBeNull();
+    f.ble.recoverAccessRegistration.mockResolvedValueOnce({ intent: { state: 'cancelled' } });
+    f.ble.accessRegistrationCheckpoints.mockRejectedValueOnce(Error('local unavailable'));
+    await f.click('.ble-registration-read');
+    expect(f.element.querySelector('[role="alert"]')).not.toBeNull();
+    expect(f.element.querySelector('.ble-registration-continue')).toBeNull();
+    expect(f.element.querySelector('.ble-registration-cancel')).toBeNull();
+    f.ble.accessRegistrationCheckpoints.mockResolvedValueOnce([]);
+    await f.click('.ble-registration-refresh');
+    expect(f.element.querySelector('[role="alert"]')).toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.ble-registration-sources button')?.disabled).toBe(false);
+    expect(f.ble.recoverAccessRegistration).toHaveBeenCalledOnce();
+    expect(f.ble.continueAccessRegistration).not.toHaveBeenCalled();
+    expect(f.ble.cancelAccessRegistration).not.toHaveBeenCalled();
   });
   it('retires candidate selection on background and does no remote work on foreground return', async () => {
     const f = await render(); await f.click('.ble-registration-sources button');
@@ -159,6 +218,52 @@ describe('IP-2 original BLE guide explicit product registration', () => {
     expect(f.ble.recoverAccessRegistration).not.toHaveBeenCalled();
     expect(f.ble.enroll).not.toHaveBeenCalled();
     expect(f.ble.discoverProvisioningDevices).not.toHaveBeenCalled();
+  });
+  it.each(['cancelled', 'rejected'])('retains confirmed registration when opening the card is %s', async outcome => {
+    const f = await render();
+    await f.click('.ble-registration-sources button');
+    await f.click('.ble-registration-targets button');
+    f.users.getAllInfo.mockImplementationOnce(async () => {
+      f.data.device = { list: [targetId], dict: { [targetId]: {
+        id: targetId, cloudEnabled: false, config: { mode: 'bbp2', isShared: false },
+      } } };
+      return true;
+    });
+    if (outcome === 'cancelled') f.nav.navigateRoot.mockResolvedValueOnce(false);
+    else f.nav.navigateRoot.mockRejectedValueOnce(Error('navigation unavailable'));
+    await expect(f.page.finish()).resolves.toBeUndefined();
+    f.fixture.detectChanges();
+    expect(f.page.phase).toBe('ready');
+    expect(f.element.querySelector('[role="alert"]')?.textContent).toContain('未能打开设备卡');
+    expect(f.element.querySelector<HTMLButtonElement>('button.primary-action')?.disabled).toBe(false);
+    await f.click('button.primary-action');
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateRoot).toHaveBeenCalledTimes(2);
+    expect(f.nav.navigateRoot).toHaveBeenLastCalledWith(`/device/${targetId}`);
+    expect(f.element.querySelector('[role="alert"]')).toBeNull();
+    expect(f.ble.beginAccessRegistration).toHaveBeenCalledOnce();
+    expect(f.ble.discoverAccessRegistrationTargets).toHaveBeenCalledOnce();
+  });
+  it('does not reuse a confirmed card after a directory change during failed navigation', async () => {
+    const f = await render();
+    await f.click('.ble-registration-sources button');
+    await f.click('.ble-registration-targets button');
+    f.users.getAllInfo.mockImplementationOnce(async () => {
+      f.data.device = { list: [targetId], dict: { [targetId]: {
+        id: targetId, cloudEnabled: false, config: { mode: 'bbp2', isShared: false },
+      } } };
+      return true;
+    }).mockResolvedValueOnce(false);
+    f.nav.navigateRoot.mockImplementationOnce(async () => {
+      f.data.device = { ...f.data.device };
+      return false;
+    });
+    await f.page.finish();
+    await f.page.finish();
+    expect(f.users.getAllInfo).toHaveBeenCalledTimes(2);
+    expect(f.nav.navigateRoot).toHaveBeenCalledOnce();
+    expect(f.page.error).toBe(dictionary.DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED);
+    expect(f.ble.beginAccessRegistration).toHaveBeenCalledOnce();
   });
   it('retires the selected preserving-root target when explicitly switching to original enrollment recovery', async () => {
     const f = await render(); await f.click('.ble-registration-sources button');

@@ -222,6 +222,16 @@ describe('device list edit interactions (production list template and editor; So
     expect(writes).not.toHaveBeenCalled();
   });
 
+  it('promotes a reachable card in default order without persisting the temporary route', () => {
+    expect(ids()).toEqual(['a', 'b']);
+    online.add('b'); data.deviceDataLoader.next(true); fixture.detectChanges();
+    expect(ids()).toEqual(['b', 'a']);
+    online.delete('b'); data.deviceDataLoader.next(true); fixture.detectChanges();
+    expect(ids()).toEqual(['a', 'b']);
+    expect(data.device.list).toEqual(['a', 'b']);
+    expect(writes).not.toHaveBeenCalled();
+  });
+
   it('saves personal order once and does not reorder saved cards as online evidence changes', () => {
     editor.begin(undefined, ['a', 'b'], 'a'); fixture.detectChanges();
     fixture.nativeElement.querySelectorAll('.device-card-item')[1].dispatchEvent(new KeyboardEvent('keydown', {

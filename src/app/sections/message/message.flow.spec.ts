@@ -4,6 +4,7 @@ import { HttpClient, HttpErrorResponse, HttpEvent, HttpRequest, HttpResponse } f
 import { convertToParamMap } from '@angular/router';
 import { BehaviorSubject, Observable, Subject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
+import { GatewayHttpError } from 'src/app/core/model/response.model';
 import { localCapabilities } from 'src/environments/deployment';
 import { environment } from 'src/environments/environment';
 import { MessageItem } from './message.model';
@@ -147,6 +148,109 @@ describe('MessagePage with MessageService', () => {
     await tick();
     expect(page.detailItem?.unread).toBe(false);
     expect(page.unreadTotal).toBe(0);
+  });
+
+  it.each(['detail', 'read', 'delete'] as const)('keeps the unread row on a misleading %s error', async operation => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    const method = operation === 'detail' ? 'GET' : operation === 'read' ? 'POST' : 'DELETE';
+    const url = operation === 'read' ? api.READ('first') : api.DETAIL('first');
+    f.server.override = req => req.method === method && req.url === url ? throwError(() => operation === 'detail'
+      ? new HttpErrorResponse({ status: 503, error: { errorCode: 'MESSAGE_NOT_FOUND' } })
+      : new GatewayHttpError({ httpStatus: 503, code: 'MESSAGE_NOT_FOUND', message: 'internal details' })) : undefined;
+    if (operation === 'delete') await page.deleteMessage(page.messages[0]);
+    else await page.openMessage(page.messages[0]);
+    expect(page.messages).toMatchObject([{ id: 'first', unread: true }]);
+    expect(page.unreadTotal).toBe(1);
+    expect(operation === 'delete' ? page.listError : page.detailError).toBe('消息服务暂时不可用，请稍后重试。');
+    expect(f.calls.some(c => c.url === api.UNREAD_SUMMARY)).toBe(false);
+  });
+
+  it.each(['HTTP_404', 'MESSAGE_NOT_FOUND'])('requires a message-specific 404 to remove a row (%s)', async code => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.override = req => {
+      if (req.method !== 'DELETE') return undefined;
+      if (code === 'MESSAGE_NOT_FOUND') f.server.items = [];
+      return throwError(() => new GatewayHttpError({ httpStatus: 404, code, message: 'internal details' }));
+    };
+    await page.deleteMessage(page.messages[0]);
+    const missing = code === 'MESSAGE_NOT_FOUND';
+    expect(page.messages).toHaveLength(missing ? 0 : 1);
+    expect(page.unreadTotal).toBe(missing ? 0 : 1);
+    expect(missing ? page.actionError : page.listError).toContain(missing ? '该消息已不可用' : '暂时不可用');
+  });
+
+  it.each([
+    { operation: 'read', reason: 'other id', reply: response({ id: 'other', readAt: 1 }) },
+    { operation: 'read', reason: 'no time', reply: response({ id: 'first' }) },
+    { operation: 'read', reason: 'zero time', reply: response({ id: 'first', readAt: 0 }) },
+    { operation: 'read', reason: 'not final', reply: new HttpResponse({
+      status: 202, body: { status: 200, data: { id: 'first', readAt: 1 } },
+    }) },
+    { operation: 'delete', reason: 'other id', reply: response({ id: 'other', deletedAt: 1 }) },
+    { operation: 'delete', reason: 'bad time', reply: response({ id: 'first', deletedAt: 1.5 }) },
+    { operation: 'delete', reason: 'failed envelope', reply: new HttpResponse({
+      body: { status: 503, data: { id: 'first', deletedAt: 1 } },
+    }) },
+    { operation: 'delete', reason: 'conflicting error', reply: new HttpResponse({
+      body: { status: 200, errorCode: 'MESSAGE_NOT_FOUND', data: { id: 'first', deletedAt: 1 } },
+    }) },
+    { operation: 'all', reason: 'bad count', reply: response({ marked: -1, readAt: 1 }) },
+    { operation: 'all', reason: 'bad time', reply: response({ marked: 1, readAt: '1' }) },
+  ])('keeps state on an unconfirmed $operation receipt ($reason)', async ({ operation, reply }) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    f.server.override = req => req.method === 'GET' ? undefined : of(reply);
+    if (operation === 'read') await page.openMessage(page.messages[0]);
+    else if (operation === 'delete') await page.deleteMessage(page.messages[0]);
+    else await page.markAllRead();
+
+    expect(page.messages).toMatchObject([{ id: 'first', unread: true, readAt: null }]);
+    expect(page.unreadTotal).toBe(1);
+    expect(operation === 'read' ? page.detailError : page.listError).toContain('待确认');
+    expect(f.calls.filter(c => c.url === api.UNREAD_SUMMARY)).toHaveLength(operation === 'all' ? 1 : 0);
+    if (operation === 'read') {
+      expect(page.detailItem?.unread).toBe(true);
+      page.retryDetail();
+      await tick();
+      expect(page.detailError).toContain('待确认');
+      f.server.items = [{ ...item('first'), unread: false, readAt: 123 }];
+      page.retryDetail();
+      await tick();
+      expect(page.detailItem?.readAt).toBe(123);
+      expect(page.unreadTotal).toBe(0);
+    }
+    expect(f.calls.filter(c => c.method !== 'GET')).toHaveLength(1);
+  });
+
+  it.each([
+    ['NETWORK_ERROR', '网络连接失败'], ['HTTP_0', '网络连接失败'], ['GATEWAY_TIMEOUT', '超时'],
+  ])('shows a safe detail hint after the interceptor normalizes %s', async (code, hint) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.override = () => throwError(() => new GatewayHttpError({ httpStatus: 0, code, message: 'internal details' }));
+    await page.openMessage(page.messages[0]);
+    expect(page.detailError).toContain(hint);
+    expect(page.detailError).not.toContain('internal');
+    expect(page.detailItem?.unread).toBe(true);
+  });
+
+  it.each([
+    [403, 'ACCOUNT_UNAVAILABLE', '账号权限'],
+    [401, 'AUTH_REQUIRED', '重新登录'],
+  ] as const)('distinguishes access denial from an expired login (%s)', async (httpStatus, code, hint) => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.calls.length = 0;
+    f.server.override = () => throwError(() => new GatewayHttpError({ httpStatus, code, message: 'internal' }));
+    await page.openMessage(page.messages[0]);
+    expect(page.detailError).toContain(hint);
+    if (httpStatus === 403) expect(page.detailError).not.toContain('重新登录');
+    expect(page.unreadTotal).toBe(1);
+    expect(f.calls.map(c => c.method)).toEqual(['GET']);
   });
 
   it('does not open an earlier account link after an in-flight initial list settles', async () => {
@@ -406,6 +510,27 @@ describe('MessagePage with MessageService', () => {
     expect(f.service.nextCursor).toBe(pull ? 'p2' : null);
   });
 
+  it('retires an offline notification link when a different list item opens and accepts the next tap', async () => {
+    const f = inbox(), page = f.enter();
+    await tick();
+    f.server.online = false;
+    f.routeTo('remote');
+    await tick();
+    expect(page.pageError).toContain('网络');
+    expect(page.detailItem).toBeNull();
+    f.server.online = true;
+    await page.openMessage(page.messages[0]);
+    expect(page.detailItem?.id).toBe('first');
+    f.server.items.push(item('remote'));
+    f.routeTo('remote');
+    await tick();
+    expect(page.detailItem?.id).toBe('remote');
+    expect(f.router.navigate).toHaveBeenCalledExactlyOnceWith([], expect.objectContaining({
+      queryParams: { messageId: null }, replaceUrl: true,
+    }));
+    expect(f.calls.filter(call => call.url === api.READ('remote'))).toHaveLength(1);
+  });
+
   it.each(['network', 'missing', 'read'] as const)('keeps the latest failed link retry when an earlier detail settles late (%s)', async outcome => {
     const f = inbox(), old = new Subject<HttpEvent<unknown>>();
     const page = f.enter();
@@ -506,6 +631,146 @@ describe('MessagePage with MessageService', () => {
     expect(cursors).toEqual([null, 'again', null, null, null]);
     expect(page.detailItem).toBeNull();
     expect(f.calls.filter(call => call.method !== 'GET')).toEqual([]);
+  });
+
+  it('keeps an explicit notification retry after a foreground refresh restores only the first page', async () => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      f.server.online = false;
+      f.routeTo('remote');
+      await tick();
+      expect(page.detailItem).toBeNull();
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.pageError).toContain('网络');
+      f.active.next(false);
+      f.server.items.push(item('remote'));
+      f.server.override = req => req.url === api.COLLECTION
+        ? of(response({ items: f.server.items.slice(0, 1), nextCursor: 'older' })) : undefined;
+      f.server.online = true;
+      f.calls.length = 0;
+      f.active.next(true);
+      await tick();
+      expect(f.calls.map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(page.messages.map(m => m.id)).toEqual(['first']);
+      expect(page.unreadTotal).toBe(2);
+      expect(page.detailItem).toBeNull();
+      expect(page.pageError).toBe('');
+      expect(f.service.retryTarget).toBeUndefined();
+      const failed = page.failedNotification!;
+      expect(failed).toMatchObject({ id: 'remote' });
+      f.calls.length = 0;
+      await page.loadFirst('list');
+      expect(f.calls.map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(page.failedNotification).toBe(failed);
+      f.calls.length = 0;
+      await Promise.all([page.retryNotification(failed), page.retryNotification(failed)]);
+      expect(f.calls.map(c => [c.method, c.url])).toEqual([
+        ['GET', api.DETAIL('remote')], ['POST', api.READ('remote')], ['GET', api.UNREAD_SUMMARY],
+      ]);
+      expect(page.detailItem).toMatchObject({ id: 'remote', unread: false });
+      expect(page.failedNotification).toBeUndefined();
+      expect(page.unreadTotal).toBe(1);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['leave', 'switch', 'cancel', 'replace', 'same-id', 'item', 'destroy'] as const)(
+    'retires a failed notification retry on %s and ignores earlier button events', async reason => {
+      const f = inbox(), page = f.enter();
+      try {
+        await tick();
+        f.server.online = false;
+        f.routeTo('remote');
+        await tick();
+        const old = page.failedNotification!;
+        expect(old?.id).toBe('remote');
+        if (reason === 'leave') { page.ionViewWillLeave(); page.ionViewWillEnter(); }
+        if (reason === 'switch') f.changeAccount();
+        if (reason === 'cancel') f.routeTo('');
+        if (reason === 'replace') f.routeTo('new');
+        if (reason === 'same-id') { f.routeTo(''); f.routeTo('remote'); }
+        if (reason === 'item') await page.openMessage(page.messages[0]);
+        if (reason === 'destroy') page.ngOnDestroy();
+        await tick();
+        f.server.online = true;
+        f.server.items.push(item('remote'));
+        f.calls.length = 0;
+        page.cancelNotification(old);
+        await page.retryNotification(old);
+        expect(f.calls).toEqual([]);
+        expect(page.failedNotification).not.toBe(old);
+        expect(page.failedNotification?.id).toBe(reason === 'replace' ? 'new' : reason === 'same-id' ? 'remote' : undefined);
+      } finally {
+        if (reason !== 'destroy') page.ngOnDestroy();
+        f.service.reset();
+      }
+    });
+
+  it.each([false, true])('cancels an initial failed link without dropping another list retry or marking read (paging=%s)', async paging => {
+    const f = inbox();
+    f.server.items.push(item('remote'));
+    f.server.override = req => {
+      if (req.url === api.COLLECTION && !req.params.has('cursor')) {
+        return of(response({ items: f.server.items.slice(0, 1), nextCursor: 'older' }));
+      }
+      if (req.url === api.DETAIL('remote') || req.params.has('cursor')) {
+        return throwError(() => new HttpErrorResponse({ status: 0 }));
+      }
+    };
+    f.routeTo('remote');
+    const page = f.enter();
+    try {
+      await tick();
+      const failed = page.failedNotification!;
+      expect(failed?.id).toBe('remote');
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.unreadTotal).toBe(2);
+      if (paging) await page.loadMoreMessages();
+      const before = f.calls.length;
+      page.cancelNotification(failed);
+      await page.retryNotification(failed);
+      expect(f.router.navigate).toHaveBeenCalledExactlyOnceWith([], expect.objectContaining({
+        queryParams: { messageId: null }, replaceUrl: true,
+      }));
+      expect(page.failedNotification).toBeUndefined();
+      expect(f.service.retryTarget).toEqual(paging ? { cursor: 'older' } : undefined);
+      expect(!!page.pageError).toBe(paging);
+      expect(f.calls).toHaveLength(before);
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      expect(page.unreadTotal).toBe(2);
+      expect(f.server.items.every(row => row.unread)).toBe(true);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['cancel', 'keep', 'reset'])('retains the first page failure independently of an offline notification (%s)', async action => {
+    const f = inbox();
+    f.server.online = false;
+    f.routeTo('remote');
+    const page = f.enter();
+    try {
+      await tick();
+      const failed = page.failedNotification!;
+      expect(failed?.id).toBe('remote');
+      expect(f.service.hasLoaded).toBe(false);
+      expect(f.service.retryTarget).toEqual({ detailId: 'remote' });
+      expect(page.listError).toBeTruthy();
+      const before = f.calls.length;
+      if (action === 'reset') {
+        f.service.reset();
+        expect(page.listError).toBe('');
+        return;
+      }
+      if (action === 'cancel') page.cancelNotification(failed);
+      expect(page.listError).toBeTruthy();
+      expect(f.calls).toHaveLength(before);
+      f.server.online = true;
+      await page.loadFirst('list');
+      expect(f.calls.slice(before).map(c => c.url)).toEqual([api.COLLECTION, api.UNREAD_SUMMARY]);
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      expect(page.messages[0].unread).toBe(true);
+      expect(page.listError).toBe('');
+      expect(page.failedNotification?.id).toBe(action === 'keep' ? 'remote' : undefined);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
   it('retries a linked message missing from the loaded page after an offline detail failure', async () => {

@@ -12,6 +12,7 @@ describe('Bluetooth task authorization failures', () => {
     ['TASK_BOOTSTRAP_STATUS_UNKNOWN', '授权状态尚未确认'],
     ['TASK_BOOTSTRAP_STATUS_REQUIRED', '当前版本'],
     ['TASK_BOOTSTRAP_PROFILE_MISMATCH', '授权配置'],
+    ['TASK_PAIRED_ORIGINAL_REQUIRED', '请先在原 Wi-Fi 设备上启用或重新绑定定时，再用这张蓝牙卡管理。'],
     ['TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE', '本机没有原操作结果'],
   ])('explains %s without suggesting a fresh submission or revealing protocol details', (code, hint) => {
     const message = taskErrorText(new Error(code));
@@ -35,6 +36,9 @@ describe('task entry describes query eligibility, not cached permission or capac
     [{ config: { mode: 'bbp2', disabled: true } }, '设备已停用'],
     [{ config: { mode: 'json' } }, '未使用 BBP/2'],
     [{ config: { mode: 'bbp2' }, deviceType: 'ble' }, 'BLE 设备'],
+    [{ config: { mode: 'bbp2' }, deviceType: 'ble', cloudEnabled: true }, '网关子设备'],
+    [{ config: { mode: 'bbp2' }, deviceType: 'diy', cloudEnabled: false }, '未启用云端连接'],
+    [{ config: { mode: 'bbp2' }, cloudEnabled: false }, '未启用云端连接'],
     [{ config: { mode: 'bbp2' }, deviceType: 'edge-hub' }, '网关设备'],
     [{ config: { mode: 'bbp2' }, gatewayRouted: true }, '网关子设备'],
     [{ config: { mode: 'bbp2' }, deviceType: 'ble', gatewayRouted: true }, '网关子设备'],
@@ -42,6 +46,21 @@ describe('task entry describes query eligibility, not cached permission or capac
     const state = taskEntryState(device);
     expect(state.available).toBe(false); expect(state.description).toContain(reason);
     expect(state.description).not.toContain('0 条');
+  });
+  it('keeps paired identities separate and admits only the selected direct card shapes', () => {
+    const config = { mode: 'bbp2', disabled: false, isShared: false };
+    const ble = { deviceType: 'ble', cloudEnabled: false, gatewayRouted: false, config };
+    const original = { ...ble, deviceType: 'diy', cloudEnabled: true };
+    expect(taskEntryState(ble).available).toBe(false);
+    expect(taskEntryState(original).description).toContain('云端');
+    for (const card of [ble, original]) {
+      expect(taskEntryState(card, true).available).toBe(true);
+      expect(taskEntryState(card, true).description).toContain('蓝牙');
+      expect(taskEntryState({ ...card, cloudEnabled: !card.cloudEnabled }, true).available).toBe(false);
+      expect(taskEntryState({ ...card, gatewayRouted: true }, true).available).toBe(false);
+      expect(taskEntryState({ ...card, config: { ...config, isShared: true } }, true).available).toBe(false);
+      expect(taskEntryState({ ...card, config: { mode: 'bbp2' } }, true).available).toBe(false);
+    }
   });
   it('allows querying an owned WiFi entry without asserting task support, time readiness or four slots', () => {
     const state = taskEntryState({ config: { mode: 'bbp2' } });

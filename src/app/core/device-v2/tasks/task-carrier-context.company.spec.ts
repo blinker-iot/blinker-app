@@ -41,6 +41,25 @@ describe('company QA timer admission', () => {
     expect(choice.assertCurrent).toThrow('TASK_BLE_CONNECTION_REQUIRED');
   });
 
+  it('confines the paired carrier to its exact account and secondary card, with no Init or Rebind', () => {
+    const paired = { ...row, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing' };
+    expect(() => resolve({ typedBleTaskCarrier: profile(paired) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+    const { enabled, carrier } = resolve(company(paired));
+    expect(enabled).toBe(true);
+    const api = new TypedBleTaskApi({} as never, {} as never, {
+      captureAdminTaskPrivateContext: () => undefined,
+    } as never, carrier, () => account);
+    expect(api.selectCarrier(paired.deviceId, account)).toBe('ble-typed-v3');
+    expect(api.selectCarrier(deviceId, account)).toBe('cloud-v1');
+    expect(api.selectCarrier(paired.deviceId, { ...account, accountId: 'other' })).toBe('cloud-v1');
+    expect(api.captureCarrier(paired.deviceId, account).authorityOperation).toBe('existing');
+    expect(() => api.captureCarrier(paired.deviceId, account).assertCurrent()).toThrow('TASK_BLE_CONNECTION_REQUIRED');
+    for (const invalid of [{ ...paired, authorityOperation: 1 }, { ...paired, authorityOperation: 2 },
+      { ...paired, deviceId }, { ...paired, deviceId: 'ble_AgICAgICAgICAgICAgICAx' }]) {
+      expect(() => resolve({ cloudPhoneBleTaskCarrier: profile(invalid) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+    }
+  });
+
   it('preserves an explicit rebind class and optional warm proof', () => {
     const { enabled, carrier } = resolve(company({ ...row, authorityOperation: 2, offlineAnchor: 'warm' }));
     expect(enabled).toBe(true);

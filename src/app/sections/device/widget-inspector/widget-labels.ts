@@ -1,5 +1,28 @@
 import type { PageWidgetOptionKey, PageWidgetType, PageWidgetVariant } from '../../../core/device-v2/page-widget';
 
+// Run after title resolution and eligibility filtering. Only the displayed
+// choices get a suffix. Never edit a saved title, a shared name or a binding.
+export function distinguishFieldLabels<K extends 'title' | 'label', T extends { key: string } & Record<K, string>>(
+  choices: readonly T[], field: K,
+): (T & { baseLabel?: string })[] {
+  const counts = new Map<string, number>();
+  const visible = (text: string) => text.trim().replace(/\s+/gu, ' ');
+  for (const choice of choices) {
+    const name = visible(choice[field]);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return choices.map(choice => {
+    const name = choice[field];
+    if (counts.get(visible(name)) === 1) return choice;
+    const qualified = name + '（' + choice.key + '）';
+    let label = qualified;
+    // A user-defined title can itself look like a qualified field.
+    for (let n = 2; counts.has(visible(label)); n++) label = qualified + ' · ' + n;
+    counts.set(visible(label), 1);
+    return { ...choice, [field]: label, baseLabel: name };
+  });
+}
+
 export const TYPE_LABELS: Readonly<Record<PageWidgetType, string>> = {
   switch: '开关', button: '按钮', slider: '调节', select: '选择', input: '输入', value: '显示', color: '颜色',
 };

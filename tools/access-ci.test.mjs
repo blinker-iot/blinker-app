@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { inputs, plan, FIXED_PLUGINS, TOOLCHAIN, verifyWorkspace } from './access-ci.mjs';
+import { inputs, plan, FIXED_PLUGINS, TOOLCHAIN, verifyWorkspace, provisioningSdk } from './access-ci.mjs';
 
 const valid = { ACCESS_APP_SHA: '1'.repeat(40), ACCESS_WIFIPROV_SHA: '2'.repeat(40),
   ACCESS_LIBRARY_SHA: '3'.repeat(40), ACCESS_ANDROID: 'false' };
@@ -61,6 +61,41 @@ test('Android opt-in adds exactly the existing cloud-beta sync and native compil
     'gradlew', '--no-daemon', ':capacitor-wifiprov:compileDebugJavaWithJavac',
     ':capacitor-wifiprov:testDebugUnitTest', ':app:assembleBeta',
   ] });
+});
+
+test('only verified source SDK Android builds prepare the SDK before the existing beta tasks', () => {
+  const noAndroid = inputs(valid), android = { ...noAndroid, android: true };
+  assert.deepEqual(plan(noAndroid, 'source').steps, plan(noAndroid, 'maven').steps);
+  const legacy = plan(android, 'maven').steps;
+  const patched = plan(android, 'source').steps;
+  assert.deepEqual(patched.slice(0, -4), legacy.slice(0, -2));
+  assert.deepEqual(patched.slice(-4, -2), [
+    { directory: 'blinker-app', command: 'sdkmanager', args: ['platforms;android-35'] },
+    { directory: 'blinker-app', command: 'node', args: ['tools/prepare-wifiprov-sdk.mjs'] },
+  ]);
+  assert.deepEqual(patched.slice(-2), legacy.slice(-2));
+  assert.throws(() => plan(android, 'other'), /Unknown provisioning SDK/);
+});
+
+test('an unknown SDK or a mixed Maven and source build cannot start preparation', () => {
+  const legacy = "implementation 'com.github.espressif:esp-idf-provisioning-android:lib-2.4.4'";
+  const source = "rootProject.findProject(':wifiprov-esp-provisioning')";
+  const unexpected = () => assert.fail('Should not read a patch');
+  for (const build of [legacy, '// ' + legacy, source, legacy + '\n' + source, legacy.replace('2.4.4', '2.4.5'), '']) {
+    assert.throws(() => provisioningSdk(build, unexpected), /Unreviewed WiFiProv/);
+  }
+});
+
+test('match the checked-out WiFiProv build and its Windows line endings when the plugin is present', t => {
+  const sibling = new URL('../../capacitor-wifiprov/', import.meta.url);
+  const file = new URL('android/build.gradle', sibling);
+  if (!fs.existsSync(file)) return t.skip('standalone App checkout without plugin');
+  const gradle = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+  const expected = gradle.includes(':wifiprov-esp-provisioning') ? 'source' : 'maven';
+  const readPatch = () => fs.readFileSync(new URL('patches/esp-provisioning-owner-lifecycle.patch', sibling), 'utf8');
+  for (const text of [gradle, gradle.replace(/\n/g, '\r\n')]) assert.equal(provisioningSdk(text, readPatch), expected);
+  assert.throws(() => provisioningSdk(gradle + '// different build', readPatch), /Unreviewed WiFiProv/);
+  if (expected === 'source') assert.throws(() => provisioningSdk(gradle, () => 'wrong patch'), /补丁/);
 });
 
 test('workspace refuses commit/repository/dirty drift before lock checks or any installer', () => {

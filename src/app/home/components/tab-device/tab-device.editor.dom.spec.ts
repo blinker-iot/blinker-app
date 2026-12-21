@@ -287,8 +287,9 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     oldDevices.records.next([linked, other, sameTarget]);
     await settled();
     const cards = root.querySelectorAll('a.source');
-    expect(cards).toHaveLength(1);
+    expect(cards).toHaveLength(2);
     expect(cards[0].getAttribute('href')).toContain('/legacy-device-migration/diy_devices/' + migrated.sourceId);
+    expect(cards[1].getAttribute('href')).toContain('/legacy-device-migration/diy_devices/' + sameTarget.sourceId);
     oldDevices.records.next([linked, { ...other, logicalDeviceId: null }]);
     await settled();
     expect(root.querySelector('a.source')?.textContent).toContain('待接入');
