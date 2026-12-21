@@ -11,6 +11,7 @@ import { AppVisibilityService, type AppVisibilityTransition } from '../../core/s
 import { DataService } from '../../core/services/data.service';
 import { UserService } from '../../core/services/user.service';
 import { Esp32ProvisionPage } from './esp32-provision.page';
+import { BleScanCooldown, BleScanFeedback } from './ble-scan-feedback';
 import { provisioningJournal, provisioningKey } from '../../core/device-v2/ble-direct/provisioning-journal';
 import { CapacitorWiFiProvAllocationStore } from '../../core/device-v2/provisioning/wifiprov-allocation-store';
 import { WiFiProvCloudBoundary, wiFiProvCloudBoundary } from '../../core/device-v2/provisioning/wifiprov-cloud-boundary';
@@ -766,6 +767,44 @@ describe('same-device BLE and SoftAP recovery on the production page', () => {
     expect(f.element.textContent).not.toMatch(/QuotaExceeded|private-/);
     expect(f.element.querySelector<HTMLButtonElement>('.provision-button')?.disabled).toBe(false);
     expect(bridge.provision).not.toHaveBeenCalled();
+  });
+
+  it.each([26_000, 31_000])('restores the scan button after %i ms away during a throttle, without restarting discovery', async away => {
+    const f = await render('ble');
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    let now = 0;
+    Object.defineProperty(f.page, 'scanFeedback', { value: new BleScanFeedback(new BleScanCooldown(() => now)) });
+    const scan = () => f.element.querySelector<HTMLButtonElement>('.scan-options button')!;
+    const remaining = () => f.element.querySelector('[data-ble-scan-retry-seconds]')?.getAttribute('data-ble-scan-retry-seconds');
+    bridge.startBleScan.mockRejectedValueOnce(Error('BLE_SCAN_THROTTLED'));
+    scan().click(); await f.settle();
+    expect(remaining()).toBe('30');
+    expect(scan().disabled).toBe(true);
+    f.transitions.next({ reason: 'pause', sequence: 1 }); f.active.next(false);
+    await f.settle();
+    now = away;
+    f.transitions.next({ reason: 'resume', sequence: 2 }); f.active.next(true);
+    await f.settle();
+    expect(bridge.startBleScan).toHaveBeenCalledOnce();
+    expect(f.restart()?.disabled).toBe(false);
+    f.restart()!.click();
+    (await f.read()).flush({ status: 200, data: context }, { headers });
+    await f.settle();
+    if (away < 30_000) {
+      expect(remaining()).toBe('4');
+      expect(scan().disabled).toBe(true);
+      now = 30_000;
+      await vi.waitFor(() => expect(remaining()).toBeUndefined(), { timeout: 2500 });
+    }
+    expect(remaining()).toBeUndefined();
+    expect(scan().disabled).toBe(false);
+    expect(bridge.startBleScan).toHaveBeenCalledOnce();
+    bridge.startBleScan.mockResolvedValueOnce(undefined);
+    scan().click(); await f.settle();
+    expect(bridge.startBleScan).toHaveBeenCalledTimes(2);
+    expect(f.page.isScanning).toBe(true);
+    await f.page.stopBleScan();
   });
 
   it('shows actionable scan and connection failures instead of raw bridge output', async () => {

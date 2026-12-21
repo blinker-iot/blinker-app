@@ -663,6 +663,9 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         this.suspendPage('配网已暂停，请返回后手动重新开始。', true);
         idleDraft = account && { ...account, generation: this.generation };
       } else if (active) {
+        // App resume can keep the same Ionic view. Restore only the countdown
+        // stopped by suspendPage, using the shared scanner's original deadline.
+        if (this.viewActive) this.refreshScanRetry();
         if (this.acquisitionWaiting || this.phase === 'error') this.cdr.detectChanges();
         if (idleDraft && this.current(idleDraft.generation)) void this.restoreFirstInstallForm(idleDraft);
         idleDraft = undefined;
