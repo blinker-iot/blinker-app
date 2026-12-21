@@ -13,6 +13,7 @@ import { API } from '../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY, ServerInterceptor } from '../injectable/server.interceptor';
 import { DeviceblockListComponent } from '../../home/components/deviceblock-list/deviceblock-list';
 import { DataService } from './data.service';
+import { UserService } from './user.service';
 import { DeviceRegistrationDirectoryService } from './device-registration-directory.service';
 
 // Exercise the actual Angular file replacement with
@@ -265,6 +266,57 @@ describe('Honor foreground registration directory', () => {
   }
   if (environment.gatewayBaseUrl !== honor.gatewayBaseUrl || !environment.production) {
     if (API.BASE_URL === 'https://iot.yiyu.pro') {
+      it.each(['missing profile', 'deleted account', 'failed inventory'] as const)(
+        'keeps cached cards but retires their link until a fresh inventory after %s', async failure => {
+          const production = environment.production;
+          environment.production = true;
+          const h = setup(true, true);
+          let recovering = false;
+          const devices = ids.map(id => ({ logicalDeviceId: id, name: id, tenantId: 'same',
+            cloudEnabled: id === cloud, state: 'active' }));
+          const profiles = new Subject<{ data: { id: string } }>();
+          const get = (url: string) => {
+            if (url === API.AUTH.ME) {
+              if (recovering) return profiles;
+              return of({ data: failure === 'missing profile' ? {} : { id: 'fixture-owner' } });
+            }
+            if (url === API.DEVICE_V2.LIST) {
+              if (!recovering && failure === 'deleted account') return throwError(() =>
+                new HttpErrorResponse({ status: 410, error: { errorCode: 'SERVICE_ACCOUNT_DELETED' } }));
+              if (!recovering && failure === 'failed inventory') return throwError(() => Error('offline'));
+              return of({ data: { devices } });
+            }
+            if (url === API.ACCOUNT.REGIONS) return of({ data: { revision: 1, rooms: {}, order: [] } });
+            return of({ data: { devices: [] } });
+          };
+          const user = new UserService({ get } as any, h.data, { hideLoading: vi.fn() } as any);
+          try {
+            await settle();
+            const original = h.view.registeredBle(cloud)!;
+            expect(original?.ble).toBe(ble);
+            await user.getAllInfo();
+            expect(h.view.deviceDataList).toEqual(ids);
+            expect(h.view.registeredBle(cloud)).toBeUndefined();
+            h.view.openRegisteredBle(original, new Event('click'));
+            expect(h.navigate).not.toHaveBeenCalled();
+
+            // Starting recovery resets the error flags before any HTTP reply.
+            recovering = true;
+            const next = user.getAllInfo();
+            h.data.updateDeviceV2DisplayMetadata({ logicalDeviceId: cloud, name: 'Renamed', revision: 2, capabilities: [] });
+            await settle();
+            expect(h.view.deviceDataList).toEqual(ids);
+            expect(h.requests).toHaveLength(2);
+            profiles.next({ data: { id: 'fixture-owner' } });
+            expect(await next).toBe(true);
+            await settle();
+            expect(h.requests).toHaveLength(4);
+            expect(h.view.deviceDataList).toEqual([cloud]);
+            expect(h.view.registeredBle(cloud)?.ble).toBe(ble);
+            expect(h.view.registeredBle(cloud)).not.toBe(original);
+          } finally { profiles.complete(); h.view.ngOnDestroy(); environment.production = production; }
+        });
+
       it('reconciles a room arriving after inventory and never renews a hidden peer', async () => {
         const production = environment.production;
         environment.production = true;
