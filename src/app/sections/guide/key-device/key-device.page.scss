@@ -21,17 +21,6 @@
 }
 .primary-action ion-spinner { width: 20px; height: 20px; flex-shrink: 0; color: currentColor; }
 .copy-action { @include surface.button; }
-.security-card {
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding-inline: 4px;
-  color: var(--blinker-text-secondary);
-}
-.security-card > i { flex-shrink: 0; margin-top: 3px; font-size: 20px; }
-.security-card > div { min-width: 0; }
-.security-card strong { font-size: 0.875rem; line-height: 1.5; color: var(--blinker-text-primary); }
-.security-card p { margin: 4px 0 0; }
 .flow-status {
   h1 { margin: 12px 0 8px; }
   p, small { color: var(--blinker-text-secondary); }

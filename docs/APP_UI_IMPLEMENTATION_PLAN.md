@@ -372,7 +372,7 @@ UI5已列最小范围的软件实施收口。下一源码批次按UI6审阅现�
 ### 10.2 实施与保留边界
 
 - 五个添加／配网页面复用workflow页壳和设置型菜单、卡片／表单。WiFi与BLE准备步骤共享原connection-method样式；仅按真实migrationItems长度隐藏空的旧迁移分组，不改变methodItems或directAccess门控。
-- BLE恢复请求、候选选择、busy、失败及ready身份分别展示。Key创建、揭示失败、RecentAuth／step-up／blocked阶段沿原处理，唯一Key可完整换行且仍默认遮蔽；示例代码只读折叠并局部滚动。输入首尾空格等精确草稿不在UI层trim或重编码。
+- BLE恢复请求、候选选择、busy、失败及ready身份分别展示。设备创建成功后直接显示 DeviceKey，可换行、隐藏和复制。获取失败时保留设备，重试只获取 Key。示例代码只读折叠并局部滚动。输入首尾空格等精确草稿不在UI层trim或重编码。
 - ESP32 BLE／SoftAP保留原两步流程、安全session与canProvision门控；设备／网络长名换行，操作目标48px。原生不可用、原设备重新配网后果和失败恢复不藏入技术说明；仅增加现有选择的aria状态与忙碌／结果呈现，不修改bootstrap、Key或WiFiProv协议。
 - 分享三页统一分类、摘要、成员／邀请行和状态；收到的账号设备与公开收藏分组，接受成功但目录或权限尚待更新不被改成“接受失败”或自动再接受。公开链接风险和原owner／Console部署条件保留；完整链接可换行／选择／复制。
 - 原三个权限／链接弹层显式复用token、内容样式和安全区，控制权与Console编辑权仍独立；isOpen／didDismiss／busy及确认链不变。邀请详情原本即时保存的开关仍即时保存，确认型权限弹层仍显式确认，不把两种行为混成新自动提交。
