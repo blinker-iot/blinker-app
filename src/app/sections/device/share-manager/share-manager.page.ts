@@ -55,8 +55,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   loaded = false;
 
   tab: 'sharing' | 'received' = 'sharing';
-  busyDeviceId = '';
-  private leaveEpoch = -1;
+  private leaveOperation?: { deviceId: string; epoch: number; awaitingReceipt: boolean };
   loadError = '';
   private loadGeneration = 0;
   pendingInvitations: DeviceV2PendingInvitation[] = [];
@@ -74,6 +73,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private authSubscription?: Subscription;
 
   get authenticated(): boolean { return !!this.dataService.auth?.accessToken; }
+
+  get busyDeviceId(): string { return this.leaveOperation?.deviceId ?? ''; }
 
   get deviceDataDict() {
     return this.dataService.device?.dict ?? {};
@@ -113,7 +114,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       this.clearInbox();
       this.loadGeneration++;
       // A token renewal also emits authDataChanged without changing sessions.
-      if (this.leaveEpoch !== this.dataService.sessionEpoch) this.busyDeviceId = '';
+      if (this.leaveOperation?.epoch !== this.dataService.sessionEpoch) this.leaveOperation = undefined;
 
       if (!this.authenticated) this.tab = 'received';
 
@@ -152,7 +153,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.viewEpoch++;
     this.loadGeneration++;
     this.clearInbox();
-    this.busyDeviceId = '';
+    // Ionic can cache this page. Leaving cancels a dialog, not a sent DELETE.
+    if (!this.leaveOperation?.awaitingReceipt) this.leaveOperation = undefined;
   }
 
   private closeDialogs(): void {
@@ -288,8 +290,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       await this.notices.showToast('设备共享已变更，请刷新列表后重新确认');
       return;
     }
-    this.leaveEpoch = epoch;
-    this.busyDeviceId = logicalDeviceId;
+    const operation = { deviceId: logicalDeviceId, epoch, awaitingReceipt: false };
+    this.leaveOperation = operation;
 
     try {
       const dialog = await this.alerts.create({
@@ -310,7 +312,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         return;
       }
 
+      operation.awaitingReceipt = true;
       const result = await this.sharing.leaveShare(logicalDeviceId, shareId);
+      operation.awaitingReceipt = false;
       if (epoch !== this.dataService.sessionEpoch || !this.authenticated
         || account !== this.dataService.auth.uuid || authority !== API.BASE_URL) return;
       if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('退出共享未确认');
@@ -331,10 +335,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     } catch (error) {
       if (current()) await this.notices.showToast(leaveShareFailure(error));
     } finally {
-      if (current()) {
+      if (this.leaveOperation === operation) {
         this.leaveAlert = undefined;
-        this.busyDeviceId = '';
-        this.cd.markForCheck();
+        this.leaveOperation = undefined;
+        if (this.visible) this.cd.markForCheck();
       }
     }
   }

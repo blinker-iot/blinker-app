@@ -73,6 +73,58 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['revoked', 'offline'])('keeps a sent exit busy across a cached return until its receipt (%s)', async state => {
+    const f = fixture(), result = deferred<any>();
+    const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };
+    f.data.share.received = [grant];
+    f.sharing.listReceived.mockResolvedValue([grant]);
+    f.sharing.leaveShare.mockReturnValue(result.promise);
+    f.page.ngOnInit();
+    try {
+      const first = f.page.leaveShare('shared', 'prior');
+      await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledOnce());
+      f.page.ionViewWillLeave();
+      f.page.ionViewWillEnter();
+      await vi.waitFor(() => expect(f.page.loaded).toBe(true));
+      const busy = f.page.busyDeviceId;
+      const repeated = f.page.leaveShare('shared', 'prior');
+      // Allow a duplicate confirmation to run before settling the first request.
+      await new Promise(resolve => setTimeout(resolve, 0));
+      result.resolve(state === 'offline' ? Promise.reject(new Error('offline')) : { share: { shareId: 'prior', state } });
+      await Promise.all([first, repeated]);
+      expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith('shared', 'prior');
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      expect(busy).toBe('shared');
+      expect(f.page.busyDeviceId).toBe('');
+      expect(f.page.receivedDevices).toEqual(state === 'revoked' ? [] : [grant]);
+      expect(f.users.getAllInfo).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+  it('does not let a previous account exit settle the new account confirmation', async () => {
+    const f = fixture(), old = deferred<any>(), next = deferred<any>();
+    const grant = (shareId: string) => ({ logicalDeviceId: 'shared', share: { state: 'active', shareId } });
+    f.data.share.received = [grant('old')];
+    f.sharing.leaveShare.mockReturnValueOnce(old.promise).mockReturnValueOnce(next.promise);
+    f.page.ngOnInit();
+    try {
+      const first = f.page.leaveShare('shared', 'old');
+      await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledOnce());
+      f.data.auth.uuid = 'other-reader';
+      f.data.sessionEpoch++;
+      f.data.share.received = [grant('next')];
+      f.sharing.listReceived.mockResolvedValue(f.data.share.received);
+      f.data.authDataChanged.next();
+      const second = f.page.leaveShare('shared', 'next');
+      await vi.waitFor(() => expect(f.sharing.leaveShare).toHaveBeenCalledTimes(2));
+      old.resolve({ share: { shareId: 'old', state: 'revoked' } }); await first;
+      expect(f.page.busyDeviceId).toBe('shared');
+      expect(f.page.receivedDevices).toEqual([grant('next')]);
+      next.resolve({ share: { shareId: 'next', state: 'revoked' } }); await second;
+      expect(f.page.busyDeviceId).toBe('');
+      expect(f.page.receivedDevices).toEqual([]);
+    } finally { f.page.ngOnDestroy(); }
+  });
   it.each(['cancel', 'account', 'regranted', 'missing', 'closed'])('does not exit on %s while confirming', async change => {
     const f = fixture();
     const grant = { logicalDeviceId: 'shared', share: { state: 'active', shareId: 'prior' } };
