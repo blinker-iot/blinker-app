@@ -1,5 +1,7 @@
 import { ShareManagerPage } from './share-manager.page';
 import { DataService } from '../../../core/services/data.service';
+import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
+import { Subject } from 'rxjs';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { API } from '../../../configs/api.config';
 import { loadDeviceCatalog, removeDeviceCatalog } from '../../../core/device-v2/device-catalog-cache';
@@ -89,6 +91,110 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.notices.showToast).toHaveBeenCalledOnce();
       expect(f.sharing.listReceived).toHaveBeenCalledOnce();
     } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['transition', 'loading'])('keeps an owner hint during %s with the actual watcher and no pending link', async phase => {
+    vi.useFakeTimers();
+    const f = fixture(), first = deferred<any>();
+    const messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, undefined, { messageIds$, inboxRecovered$ } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.device.list = ['owned'];
+    const empty = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.sharing.listDevice.mockReturnValueOnce(first.promise).mockResolvedValue(empty);
+    try {
+      f.page.ngOnInit();
+      f.page.ionViewWillEnter();
+      if (phase === 'transition') messageIds$.next('share-event');
+      f.page.ionViewDidEnter();
+      if (phase === 'loading') inboxRecovered$.next(() => true);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(f.sharing.watchOwnerChanges).toHaveBeenCalledOnce();
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      first.resolve({ ...empty, shares: [{ shareId: 'prior', state: 'active', version: 1 }] });
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      f.page.ionViewWillLeave();
+      messageIds$.next('after-leave');
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('checks other owners behind a pending invitation, retries failures and drops devices no longer owned', async () => {
+    const f = fixture();
+    const grant = { shareId: 's', state: 'active', version: 1 };
+    const row = (logicalDeviceId: string) => ({ logicalDeviceId, shares: [], invitations: [] });
+    f.data.device.list = ['a', 'b', 'c'];
+    f.data.share.byDevice = { a: { ...row('a'), invitations: [{}] }, b: { ...row('b'), shares: [grant] } };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline')).mockImplementation(async id => row(id));
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await expect(check(true, () => true)).rejects.toThrow('offline');
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('a');
+      f.data.device.dict.c = { config: { isShared: true } };
+      await check(false, () => true);
+      expect(f.page.activeShareCount('b')).toBe(0);
+      await check(false, () => true);
+      await check(false, () => true);
+      expect(f.sharing.listDevice.mock.calls).toEqual([['a'], ['b'], ['a']]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('never announces an old version as accepted but allows a new grant and a new account', async () => {
+    const f = fixture();
+    const grant = { shareId: 's', state: 'active', version: 2 };
+    const row = (...shares: unknown[]) => ({ logicalDeviceId: 'owned', invitations: [], shares });
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: row({ ...grant, state: 'revoked' }) };
+    f.sharing.listDevice.mockResolvedValue(row(grant));
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      await f.page.loadShares();
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.sharing.listDevice.mockResolvedValueOnce(row());
+      await check(true, () => true);
+      expect(f.data.share.byDevice.owned.shares).toEqual([]);
+      await check(true, () => true);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      f.sharing.listDevice.mockResolvedValueOnce(row(grant, { ...grant, shareId: 'new' }));
+      await check(true, () => true);
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+      f.data.auth = { uuid: 'owner-two', accessToken: 'other' };
+      f.data.sessionEpoch++;
+      f.data.share.byDevice = {};
+      f.data.authDataChanged.next();
+      await vi.waitFor(() => expect(f.data.share.byDevice.owned).toEqual(row(grant)));
+      f.sharing.listDevice.mockClear();
+      await check(true, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('preserves concurrent received and owner changes and skips a removed device during a full read', async () => {
+    const f = fixture(), delayed = deferred<any[]>();
+    f.data.device.list = ['a', 'b'];
+    f.sharing.listReceived.mockReturnValueOnce(delayed.promise);
+    f.sharing.listDevice.mockImplementation(async logicalDeviceId => ({ logicalDeviceId, shares: [], invitations: [] }));
+    const reading = f.page.loadShares();
+    const updated = { logicalDeviceId: 'a', shares: [{ state: 'active' }], invitations: [] };
+    f.data.share.byDevice.a = updated;
+    f.data.device.list = ['a'];
+    const received = [{ logicalDeviceId: 'fresh' }];
+    f.data.share.received = received;
+    delayed.resolve([]);
+    await reading;
+    expect(f.data.share.byDevice).toEqual({ a: updated });
+    expect(f.page.receivedDevices).toBe(received);
   });
 
   it.each(['pause', 'mutation', 'leave', 'tab', 'account'])('does not apply a stale owner refresh after %s', async change => {

@@ -55,6 +55,32 @@ export function hasNewShareMember(before: DeviceV2OwnerShares | undefined, after
     !before.shares.some(old => old.state === 'active' && old.shareId === member.shareId));
 }
 
+// A full owner list defines membership, but its grants can lag a confirmed
+// permission change. Scope removed versions to one device in the current view.
+export function reconcileOwnerShares(
+  next: DeviceV2OwnerShares,
+  before: DeviceV2OwnerShares | undefined,
+  removed: Map<string, number>,
+): DeviceV2OwnerShares {
+  const previous = new Map(before?.shares.map(grant => [grant.shareId, grant] as const));
+  const shares: DeviceV2ShareGrant[] = [];
+  for (const grant of next.shares) {
+    const old = previous.get(grant.shareId);
+    previous.delete(grant.shareId);
+    const retired = removed.get(grant.shareId);
+    if (retired !== undefined && grant.version <= retired) continue;
+    removed.delete(grant.shareId);
+    const keepOld = old && (old.version > grant.version ||
+      (old.version === grant.version && old.state === 'revoked'));
+    shares.push(keepOld ? old : grant);
+  }
+  for (const { shareId, version } of previous.values()) {
+    removed.set(shareId, Math.max(version, removed.get(shareId) ?? 0));
+  }
+  return shares.length === next.shares.length && shares.every((grant, i) => grant === next.shares[i])
+    ? next : { ...next, shares };
+}
+
 @Injectable({ providedIn: 'root' })
 
 export class DeviceV2SharingService {

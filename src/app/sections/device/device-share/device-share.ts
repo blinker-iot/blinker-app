@@ -20,7 +20,7 @@ import { DatePipe } from '@angular/common';
 import { DeviceV2ShareRole, GatewayHttpError } from 'src/app/core/model/response.model';
 import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-link';
 import { DataService } from 'src/app/core/services/data.service';
-import { DeviceV2SharingService, hasNewShareMember } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -759,26 +759,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   private storeAccess(access: DeviceV2OwnerShares): DeviceV2OwnerShares {
-    // A GET issued *after* a mutation can still contain an older grant.
-    // Membership comes from the full list; never append missing rows. Remember
-    // just their last version for this view so a stale retry cannot revive them.
-    const previous = new Map(this.access?.shares.map(grant => [grant.shareId, grant] as const));
-    const shares: DeviceV2ShareGrant[] = [];
-    for (const grant of access.shares) {
-      const prior = previous.get(grant.shareId);
-      previous.delete(grant.shareId);
-      if (prior && (prior.version > grant.version ||
-        (prior.version === grant.version && prior.state === 'revoked' && grant.state === 'active'))) {
-        shares.push(prior);
-      } else if (grant.version > (this.removedGrantVersions.get(grant.shareId) ?? 0)) {
-        this.removedGrantVersions.delete(grant.shareId);
-        shares.push(grant);
-      }
-    }
-    for (const prior of previous.values()) this.rememberRemoval(prior);
-    if (shares.length !== access.shares.length || shares.some((grant, i) => grant !== access.shares[i])) {
-      access = { ...access, shares };
-    }
+    access = reconcileOwnerShares(access, this.access, this.removedGrantVersions);
     if (this.invitationDetails && !access.invitations.some(item => item.invitationId === this.invitationDetails?.invitationId)) {
       this.retiredInvitationId = this.invitationDetails.invitationId;
     }
