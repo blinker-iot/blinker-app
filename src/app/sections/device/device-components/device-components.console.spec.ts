@@ -55,7 +55,8 @@ describe('component settings Console/legacy routing', () => {
       endpoints: ['voltage', 'temperature'].map((key, i) => ({ id: i + 1, key, role: 'property',
         valueType: 'number', readable: true, writable: false, notifies: true, value: 20 + i })) };
     const state = new BehaviorSubject(snapshot), close = vi.fn();
-    const port = { watchState: vi.fn(() => state), openConnection: vi.fn(() => ({ ready: Promise.resolve(), close })) };
+    const port = { appActive: new BehaviorSubject(true), watchState: vi.fn(() => state),
+      openConnection: vi.fn(() => ({ ready: Promise.resolve(), close })) };
     const data = { auth: { uuid: 'test-account' }, sessionEpoch: 1, getDevice: vi.fn(() => device),
       deviceDataLoader: new BehaviorSubject(true) };
     const devices = { loadDeviceConfig: vi.fn(async () => ({ hiddenEndpointKeys: [] as string[] })),
@@ -685,6 +686,77 @@ describe('component settings Console/legacy routing', () => {
       expect(page.editing?.widget.title).toBe('保留草稿');
       expect(consoles.save).not.toHaveBeenCalled();
     });
+
+    it('reopens just the device connection after pause and ignores the retired attempt settling late', async () => {
+      const f = setup(), first = deferred<void>(), second = deferred<void>();
+      const abort = new AbortController();
+      const old = { ready: first.promise, signal: abort.signal, close: f.close };
+      f.port.openConnection.mockReturnValueOnce(old).mockReturnValueOnce({ ready: second.promise, close: vi.fn() });
+      const { page, fixture, root, port, state, consoles } = await renderPage(f);
+      state.next({ ...state.value, fromCache: true, stateFresh: false });
+      // DeviceUiPort closes its scopes even when Ionic does not leave the route.
+      abort.abort();
+      port.appActive.next(false);
+      expect(port.openConnection).toHaveBeenCalledOnce();
+      port.appActive.next(true);
+      port.appActive.next(true);
+      first.reject(new Error('closed while hidden'));
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(port.openConnection).toHaveBeenCalledTimes(2);
+      expect(port.watchState).toHaveBeenCalledOnce();
+      expect(consoles.get).toHaveBeenCalledOnce();
+      expect(page.connectionHint).toContain('正在连接设备');
+      expect(root.querySelector('.reconnect')).toBeNull();
+      second.resolve();
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(page.connectionHint).toContain('仅可查看缓存');
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(true);
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+    it('lets a failed resume reconnect from the style dialog without replacing or sending the draft', async () => {
+      const { page, fixture, port, state, consoles } = await renderPage();
+      const live = state.value;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '未保存温度' });
+      port.appActive.next(false);
+      state.next({ ...live, fromCache: true, stateFresh: false });
+      port.openConnection.mockReturnValueOnce({ ready: Promise.reject(new Error('offline')), close: vi.fn() });
+      port.appActive.next(true);
+      await Promise.resolve();
+      const { element, update } = renderModal(fixture);
+      const retry = element.querySelector<HTMLButtonElement>('.reconnect')!;
+      expect(retry.textContent).toContain('重新连接');
+      retry.click(); retry.click();
+      expect(port.openConnection).toHaveBeenCalledTimes(3);
+      await Promise.resolve();
+      update();
+      expect(element.querySelector('.reconnect')).toBeNull();
+      expect(element.querySelector('.connection-hint')?.textContent).toContain('暂时无法保存');
+      state.next(live);
+      update();
+      expect(element.querySelector('.connection-hint')).toBeNull();
+      expect(page.editing?.widget.title).toBe('未保存温度');
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+    it.each(['leave', 'disabled', 'revoked', 'account', 'device', 'shared'] as const)(
+      'never reopens a component connection on resume after %s', async reason => {
+        const { page, device, port, state, data } = await renderPage();
+        port.appActive.next(false);
+        if (reason === 'leave') page.ionViewDidLeave();
+        if (reason === 'disabled') device.config.disabled = true;
+        if (reason === 'revoked') state.next({ ...state.value, accessInvalidated: true });
+        if (reason === 'account') data.sessionEpoch++;
+        if (reason === 'device') data.getDevice.mockReturnValue({ ...device } as BlinkerDevice);
+        if (reason === 'shared') device.config.isShared = true;
+        port.appActive.next(true);
+        expect(port.openConnection).toHaveBeenCalledOnce();
+      },
+    );
 
   it.each(['load', 'visibility', 'style'] as const)('discards a late Console %s reply after access is revoked', async operation => {
     const f = setup(), pending = deferred<DeviceConsole>();

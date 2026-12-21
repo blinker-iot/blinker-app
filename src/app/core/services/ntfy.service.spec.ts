@@ -1,6 +1,7 @@
 import '@angular/compiler';
 
 import { environment } from 'src/environments/environment';
+import { installLabScreenGuard } from 'src/compat/lab-screen-guard';
 import { localCapabilities } from 'src/environments/deployment';
 import {
   HttpBackend,
@@ -1749,6 +1750,38 @@ describe('NtfyService backend installation', () => {
     };
     return { router, tap, offers, retry, dismiss };
   }
+
+  it('only wakes the idle test display for a verified notification tap, and re-arms it', async () => {
+    vi.useFakeTimers();
+    const { router, tap } = attachTapRouter();
+    await startWithStoredInstallation();
+    const guard = installLabScreenGuard(document, window, { showTestBadge: false })!;
+    const oldField = document.createElement('input');
+    document.body.appendChild(oldField);
+    oldField.focus();
+    try {
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(guard.state().active).toBe(true);
+      messageListener?.(message('arrival', { sequence_id: 'alarm-1' }));
+      await tap('');
+      expect(router.navigate).not.toHaveBeenCalled();
+      expect(guard.state().active).toBe(true);
+      await tap('alarm-1');
+      expect(router.navigate).toHaveBeenCalledExactlyOnceWith(['/message'], {
+        queryParams: { messageId: 'alarm-1' }, replaceUrl: true,
+      });
+      expect(guard.state().active).toBe(false);
+      expect(document.activeElement).not.toBe(oldField);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(guard.state().active).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(guard.state().active).toBe(true);
+    } finally {
+      guard.dispose();
+      oldField.remove();
+      vi.useRealTimers();
+    }
+  });
 
   it.each(['cold', 'empty sharing filter'] as const)('opens the Rust device alarm from a verified Android tap with %s', async mode => {
     const { router } = attachTapRouter();

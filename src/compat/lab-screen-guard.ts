@@ -1,5 +1,5 @@
 export interface LabScreenGuard {
-  wake(): void;
+  wake(reason?: 'navigation'): void;
   dispose(): void;
   state(): { active: boolean; disposed: boolean; shifts: number; idleMs: number };
 }
@@ -80,12 +80,17 @@ export function installLabScreenGuard(doc: Document, win: Window,
     active = true; root.style.display = 'block'; badge.style.display = 'none'; root.tabIndex = 0;
     measure(); animate(); root.focus({ preventScroll: true });
   };
-  const wake = () => {
+  const wake = (reason?: 'navigation') => {
     if (disposed) return;
     if (doc.visibilityState === 'hidden') { hide(); return; }
     const wasActive = active;
     active = false; root.style.display = 'none'; root.tabIndex = -1;
-    if (wasActive && doc.activeElement === root && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    // A notification opens a different page. Restoring the old input here
+    // can bring its keyboard back over the incoming message.
+    if (reason !== 'navigation' && wasActive && doc.activeElement === root && previousFocus?.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+    previousFocus = null;
     if (showTestBadge) {
       badge.style.display = 'block';
       if (wasActive || motion === undefined) measure();

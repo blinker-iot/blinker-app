@@ -19,7 +19,7 @@
         <p class="hint">控制、自动化和定时共用功能名称。留空恢复默认。面板标题可在「改样式」中单独设置。</p>
       }
       @if (aliasError && !aliases) { <p class="error" role="alert">{{ aliasError }}</p> }
-      @if (!editing && connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
+      @if (!editing && connectionHint) { <ng-container *ngTemplateOutlet="connectionStatus" /> }
     </section>
     @if (saving && !editing) {
       <p class="save-status" role="status">正在保存组件显示设置…</p>
@@ -92,6 +92,13 @@
   </main>
 </ion-content>
 
+<ng-template #connectionStatus>
+  <div class="connection-status">
+    <p class="hint connection-hint" role="status">{{ connectionHint }}</p>
+    @if (canReconnect) { <button type="button" class="reconnect" (click)="reconnect()">重新连接</button> }
+  </div>
+</ng-template>
+
 <ng-template #aliasFields let-alias>
   @let locked = !canEditAliases || aliasBusy || aliasNeedsReload;
   <label class="alias">
@@ -140,7 +147,7 @@
         </div>
         <section class="editor-fields" aria-label="组件属性" tabindex="0">
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
-          @if (connectionHint) { <p class="hint connection-hint" role="status">{{ connectionHint }}</p> }
+          @if (connectionHint) { <ng-container *ngTemplateOutlet="connectionStatus" /> }
           @if (saving) { <p class="save-status" role="status">正在保存组件与页面布局…</p> }
           @if (editing?.invalid) { <p class="validation-hint" role="status">请先修正标出的属性，再保存。</p> }
           @if (editing?.conflicted) {

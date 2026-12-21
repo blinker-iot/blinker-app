@@ -74,7 +74,7 @@ const infoStart = detail.indexOf('<div originalInfo>', layoutStart);
 assert.ok(noticeStart >= 0 && modernStart > noticeStart && layoutStart > modernStart && infoStart > layoutStart);
 const header = (detail.slice(noticeStart, modernStart) + detail.slice(layoutStart, infoStart))
   .replace('[devicePage]="true"', '[devicePage]="model.full()" [endpoints]="model.endpoints()" '
-    + '[allowBlank]="model.create()" [generationActive]="model.create()" generationScope="fixture-accepted" '
+    + '[generationActive]="model.create()" generationScope="fixture-accepted" '
     + '[controlEnabled]="model.enabled()" controlScope="fixture" (control)="model.attempts.push(\'control\')"');
 assert.ok(header.includes('获取此设备授权码') && header.includes('detail-error') && header.includes('model.full()'));
 const fixture = `
@@ -87,6 +87,7 @@ import { Component, ChangeDetectorRef, Renderer2, inject, signal, NO_ERRORS_SCHE
 import { bootstrapApplication } from '@angular/platform-browser';
 import { Subject } from 'rxjs';
 import { DataService } from './src/app/core/services/data.service';
+import { canStartLegacyCanvas } from './src/app/core/model/legacy-import.model';
 import { NativeService } from './src/app/core/services/native.service';
 import { LayouterService } from './src/app/device/layouter.service';
 import { ImportedLayoutComponent } from './src/app/device/imported-layout/imported-layout';
@@ -136,6 +137,7 @@ const fixture = window.layoutFixture = {
 })
 class Fixture {
   model = fixture;
+  canStartCanvas = canStartLegacyCanvas;
   error = '';
   canGetAuthorizationCode(record) { return !record.logicalDeviceId && !record.previewOnly && !record.snapshot.disabled; }
   getAuthorizationCode() {
@@ -690,6 +692,23 @@ try {
     delete window.savedObserver;
   });
   await capture('revealed');
+  // Opening the picker from a pinned toolbar must reveal the picture and
+  // its title even if the WebView missed the scripted scroll notification.
+  await layout.locator('.edit-background').click();
+  await picker.getByLabel('顶部背景 2', {exact:true}).click();
+  await layout.locator('.device-bg img[src="assets/img/bg/2.jpg"]').evaluate(img => img.decode());
+  const headerPreview = await layout.evaluate(host => {
+    const photo = host.querySelector('.device-bg img').getBoundingClientRect();
+    const bar = host.querySelector('.edit-header');
+    return { top: photo.top, bottom: photo.bottom, header: bar.getBoundingClientRect().bottom,
+      popup: host.querySelector('.popup').getBoundingClientRect().top, color: getComputedStyle(bar).color };
+  });
+  assert.ok(headerPreview.top >= -1 && headerPreview.bottom > headerPreview.header &&
+    headerPreview.popup > headerPreview.header, 'header picture should be visible above the picker: ' + JSON.stringify(headerPreview));
+  assert.equal(headerPreview.color, 'rgb(255, 255, 255)', 'preview the selected title style, not the pinned toolbar');
+  await picker.getByText('取消', {exact:true}).click();
+  await picker.waitFor({ state: 'detached' });
+  assert.equal(await layout.locator('.device-bg img').getAttribute('src'), 'assets/img/bg/4.jpg');
   await cancelEditor();
   await page.waitForFunction(() => document.querySelector('gridster-item[data-key="sw0"]').getBoundingClientRect().top > 0);
   assert.deepEqual(await snapshot(), beforeTouch.storage);
@@ -858,6 +877,30 @@ try {
   }
   console.log('palette settings', names.length);
   assert.deepEqual(await snapshot(), before);
+  // A short display can fit the editor toolbar but not the entire board.
+  // Entering a new preview or adopting it starts at the first row.
+  await page.setViewportSize({ width: 320, height: 260 });
+  const scrollEditor = () => page.evaluate(() => {
+    const root = document.querySelector('fixture-root');
+    root.scrollTop = root.scrollHeight;
+    return root.scrollTop;
+  });
+  const boardStartVisible = () => layout.evaluate(host => {
+    const first = host.querySelector('gridster').getBoundingClientRect();
+    const toolbar = host.querySelector('.edit-header').getBoundingClientRect();
+    return first.top >= toolbar.bottom - 1 && first.top < innerHeight;
+  });
+  assert.ok(await scrollEditor() > 60);
+  await layout.locator('.generate-layout').click();
+  await studio.locator('gridster').waitFor();
+  assert.ok(await boardStartVisible(), 'AI previews opened from the pinned header must show the first row');
+  assert.ok(await scrollEditor() > 60);
+  await studio.locator('.primary').click();
+  await studio.waitFor({state:'detached'});
+  await layout.locator('gridster').waitFor();
+  assert.ok(await boardStartVisible(), 'adopting a preview must reveal the first row');
+  assert.equal(await page.evaluate(() => window.layoutFixture.generations), 1);
+  await page.setViewportSize({width:320, height:600});
   await cancelEditor();
   assert.deepEqual(await snapshot(), before);
   await quiet();

@@ -43,7 +43,15 @@ main {
 }
 .edit-names, .cancel-names { flex: 0 0 auto; max-width: 56%; }
 .save-names { width: 100%; }
-.names > p { margin-top: 8px; }
+.names > p, .names > .connection-status { margin-top: 8px; }
+.connection-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  .hint { flex: 1 1 140px; min-width: 0; }
+}
+.reconnect { @include settings.button; min-height: 44px; }
 .alias {
   display: grid;
   min-width: 0;

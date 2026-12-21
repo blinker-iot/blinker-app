@@ -150,6 +150,15 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
   }
 
+  private revealPreview(): void {
+    // A pinned toolbar can open previews from far below the photograph.
+    // Scroll the editor's own container and account for missed WebView
+    // intersection updates after a programmatic jump.
+    if (!this.top) return;
+    this.top.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    if (this.topObserver) this.syncToolbar();
+  }
+
   ngOnDestroy(): void { this.destroyed = true; markOriginalEditing(this); this.topObserver?.disconnect(); }
 
   ngOnChanges(changes: SimpleChanges): void {
@@ -248,7 +257,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   openBackground(): void {
-    if (this.editing && !this.studio && !this.form) this.choosingSkin = this.skin;
+    if (!this.editing || this.studio || this.form || this.choosingSkin) return;
+    this.revealPreview();
+    this.choosingSkin = this.skin;
   }
 
   finishBackground(next?: OriginalSkin): void {
@@ -311,6 +322,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.canGenerate || this.studio) return;
     if (!this.editing && !this.cells.length) this.edit();
     if (!this.editing) return;
+    this.revealPreview();
     this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints() };
     this.status = '';
   }
@@ -332,6 +344,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.status = '生成的组件与当前设备不匹配，请重新生成。';
       return;
     }
+    this.revealPreview();
     this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
     this.generatedScope = request.scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';

@@ -93,6 +93,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
   private pendingAliasRead?: AliasSession;
   private pageActive = true;
+  private appActive = true;
 
   get canEditAliases(): boolean {
     return this.pageActive && !this.destroyed && !this.loading && this.writable && !!this.snapshot?.manifestFingerprint
@@ -236,6 +237,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   private connection?: DeviceUiConnection;
+  private connectionContext?: DeviceV2AccountContext;
   private connectionAttempt?: 'pending' | 'ready' | 'failed';
   private stateSubscription?: Subscription;
   private readonly subscriptions = new Subscription();
@@ -274,6 +276,47 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       : this.connectionAttempt === 'failed' ? '暂未连上设备' : '设备功能尚未同步';
     if (this.editing) return state + '，暂时无法保存。';
     return state + (this.snapshot?.fromCache ? '，仅可查看缓存。' : '。');
+  }
+
+  get canReconnect(): boolean {
+    return this.connectionAttempt === 'failed' && !!this.connectionHint && this.connectionAllowed();
+  }
+
+  reconnect(): void {
+    if (this.canReconnect) this.openConnection();
+  }
+
+  private connectionAllowed(): boolean {
+    const context = this.connectionContext;
+    const device = this.device;
+    if (!context || context.authority !== API.BASE_URL || !this.appActive || !this.pageActive || this.destroyed
+      || this.snapshot?.accessInvalidated || !device || this.data.getDevice(this.id) !== device
+      || device.config.mode !== 'bbp2' || device.config.disabled || device.config.isShared) return false;
+    try { assertDeviceV2AccountContext(this.data, context); return true; }
+    catch { return false; }
+  }
+
+  private openConnection(): void {
+    if (!this.connectionAllowed()) return;
+    if (this.connection && !this.connection.signal?.aborted && this.connectionAttempt !== 'failed') return;
+    this.closeConnection();
+    const connection = this.connection = this.deviceUi.openConnection(this.id);
+    this.connectionAttempt = 'pending';
+    const settle = (state: 'ready' | 'failed') => {
+      if (this.destroyed || this.connection !== connection) return;
+      this.connectionAttempt = state;
+      this.cd.markForCheck();
+    };
+    void connection.ready.then(() => settle('ready'), () => settle('failed'));
+    void connection.closed?.then(() => settle('failed'));
+    this.cd.markForCheck();
+  }
+
+  private closeConnection(): void {
+    const previous = this.connection;
+    this.connection = undefined;
+    this.connectionAttempt = undefined;
+    if (previous && !previous.signal?.aborted) previous.close();
   }
 
   private fieldName(field: DeviceUiEndpoint, title?: string): string {
@@ -367,6 +410,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
+    // DeviceUiPort retires page connections on pause, even if Ionic leaves
+    // this route mounted. Resume only the connection, keeping the draft.
+    this.subscriptions.add(this.deviceUi.appActive?.subscribe(active => {
+      if (this.appActive === active) return;
+      this.appActive = active;
+      if (active) this.openConnection();
+      else this.closeConnection();
+    }));
     this.subscriptions.add(this.data.deviceDataLoader.subscribe(loaded => {
       if (loaded && !this.device) void this.load();
       else if (this.device) {
@@ -423,6 +474,8 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           }
           if (snapshot.accessInvalidated) {
             this.accessGeneration++;
+            this.connectionContext = undefined;
+            this.closeConnection();
             this.consoleRevision = undefined;
             this.consoleContext = undefined;
             this.editing = undefined;
@@ -432,18 +485,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           }
           this.cd.markForCheck();
         });
-        if (!this.accessCurrent(access)) return;
-        const connection = this.connection = this.deviceUi.openConnection(this.id);
-        this.connectionAttempt = 'pending';
-        const settle = (state: 'ready' | 'failed') => {
-          if (this.destroyed || this.connection !== connection) return;
-          this.connectionAttempt = state;
-          this.cd.markForCheck();
-        };
-        void connection.ready.then(() => settle('ready'), () => settle('failed'));
       }
 
       if (!this.accessCurrent(access)) return;
+      this.connectionContext = context;
+      this.openConnection();
       let config: { hiddenEndpointKeys?: string[] } | undefined;
       let record: DeviceV2PageLayoutRecord | null;
       if (cloudConsole(device)) {
@@ -468,6 +514,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         const denied = error instanceof ConsoleEditDenied
           || (error instanceof GatewayHttpError && error.httpStatus === 403)
           || (error instanceof HttpErrorResponse && error.status === 403);
+        if (denied) {
+          this.connectionContext = undefined;
+          this.closeConnection();
+        }
         this.error = denied ? '当前账号没有组件配置权限。' : '读取组件配置失败，请重试。';
       }
     } finally {
@@ -818,6 +868,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   ionViewWillEnter(): void {
     this.pageActive = true;
     if (this.device && !this.loading) void this.load();
+    else if (this.loading) this.openConnection();
   }
 
   ionViewDidLeave(): void {
@@ -825,8 +876,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.openingStyle = undefined;
     if (this.editing?.conflicted) this.editing = { ...this.editing, reading: false, latest: undefined };
     this.resetAliases();
-    this.connection?.close();
-    this.connection = undefined;
+    this.closeConnection();
   }
 
   ngOnDestroy(): void {
@@ -835,6 +885,6 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.releaseEditorViewport?.();
     this.subscriptions.unsubscribe();
     this.stateSubscription?.unsubscribe();
-    this.connection?.close();
+    this.closeConnection();
   }
 }

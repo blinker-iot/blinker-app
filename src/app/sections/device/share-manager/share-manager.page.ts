@@ -177,7 +177,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   changeTab(tab: string): void {
     if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
     this.tab = tab;
-    this.ownerWake = undefined;
+    // Keep unprocessed devices, but invalidate reads from the prior tab visit
+    // even when the user switches back before a request finishes.
+    if (this.ownerWake) this.ownerWake = { ...this.ownerWake, remaining: new Set(this.ownerWake.remaining) };
     this.resetReceivedRefresh();
     // An entry read already includes both the received list and the inbox.
     if (tab === 'received' && !this.loading) void this.refreshReceived();
@@ -218,10 +220,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
-    if (this.tab === 'received') {
-      if (hint) await this.refreshReceived(active);
-      return;
-    }
+    if (this.tab === 'received' && !hint) return;
     const current = this.scope();
     if (!current() || !active() || !this.authenticated) return;
     const ids = this.shareableDeviceList;
@@ -234,6 +233,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       for (const id of pending) remaining.add(id);
       for (const id of ids) remaining.add(id);
       this.ownerWake = { current: () => current() && active(), remaining };
+    }
+    // The same hint may describe an owner change while viewing received shares.
+    // Queue it above, then defer owner reads until the sharing tab is visible.
+    if (this.tab === 'received') {
+      await this.refreshReceived(active);
+      return;
     }
     const wake = this.ownerWake;
     const generation = this.loadGeneration;

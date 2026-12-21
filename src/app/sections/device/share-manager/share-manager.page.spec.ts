@@ -249,6 +249,65 @@ describe('ShareManagerPage input and inventory', () => {
     f.page.ngOnDestroy();
   });
 
+  it.each(['joined', 'left'])('rechecks an owner without pending links after a member %s on the receiving tab', async change => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, undefined, { messageIds$, inboxRecovered$ } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.device.list = ['owned'];
+    const row = (active: boolean) => ({ logicalDeviceId: 'owned', invitations: [],
+      shares: active ? [{ shareId: 'member', state: 'active', version: 1 }] : [] });
+    const joined = change === 'joined';
+    f.sharing.listDevice.mockResolvedValueOnce(row(!joined)).mockResolvedValue(row(joined));
+    try {
+      f.page.ngOnInit();
+      f.page.tab = 'received';
+      f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      await vi.advanceTimersByTimeAsync(1);
+      messageIds$.next('share-event');
+      await vi.advanceTimersByTimeAsync(500);
+      inboxRecovered$.next(() => true);
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.activeShareCount('owned')).toBe(joined ? 0 : 1);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+
+      f.page.changeTab('sharing');
+      await vi.advanceTimersByTimeAsync(15000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.activeShareCount('owned')).toBe(joined ? 1 : 0);
+      expect(f.notices.showToast).toHaveBeenCalledTimes(joined ? 1 : 0);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('resumes the unfinished owners after a tab switch without accepting a read from the previous tab visit', async () => {
+    const f = fixture(), delayed = deferred<any>();
+    const row = (logicalDeviceId: string) => ({ logicalDeviceId, invitations: [], shares: [] });
+    f.data.device.list = ['a', 'b', 'c'];
+    f.data.share.byDevice = { a: row('a'), b: row('b'), c: row('c') };
+    f.sharing.listDevice.mockResolvedValueOnce(row('a')).mockReturnValueOnce(delayed.promise)
+      .mockImplementation(async id => row(id));
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await check(true, () => true);
+      const read = check(false, () => true);
+      f.page.changeTab('received');
+      f.page.changeTab('sharing');
+      delayed.resolve({ ...row('b'), shares: [{ shareId: 'stale', state: 'active', version: 1 }] });
+      await read;
+      expect(f.page.activeShareCount('b')).toBe(0);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      await check(false, () => true);
+      expect(f.sharing.listDevice.mock.calls).toEqual([['a'], ['b'], ['b']]);
+      await check(false, () => true);
+      await check(false, () => true);
+      expect(f.sharing.listDevice.mock.calls).toEqual([['a'], ['b'], ['b'], ['c']]);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('coalesces receiving hints during the initial read and rechecks just once after it finishes', async () => {
     const f = fixture(), first = deferred<any[]>();
     f.sharing.listReceived.mockReturnValueOnce(first.promise).mockResolvedValueOnce([]);
