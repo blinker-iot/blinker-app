@@ -2,7 +2,7 @@ import '@angular/compiler';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceTrendsPage } from './device-trends.page';
 import { GatewayHttpError } from '../../../core/model/response.model';
-import { PeriodicHistoryDetail, PeriodicHistoryQuery } from '../../../core/device-v2/periodic-history';
+import { parsePeriodicHistoryPage, PeriodicHistoryDetail, PeriodicHistoryQuery } from '../../../core/device-v2/periodic-history';
 
 const id = 'device_a', hash = 'a'.repeat(64), now = 1700000000000;
 function detail(): PeriodicHistoryDetail {
@@ -30,8 +30,9 @@ function setup() {
   const history = { detail: vi.fn(async () => detail()), read: vi.fn(async (_id: string, query: PeriodicHistoryQuery, _signal: AbortSignal) => page(query)),
     save: vi.fn(async (_id: string, input: any, _signal: AbortSignal) => ({ ...detail(), policy: { ...input,
       revision: input.expectedRevision + 1, updatedAt: now, intervalMs: 60000 as const }, runtime: { phase: 'waiting' as const, failures: 0 } })) };
-  const instance = new DeviceTrendsPage({ snapshot: { paramMap: { get: () => id } } } as any, data as any, history as any, visibility as any);
-  return { instance, data, visibility, history, device };
+  const route = { snapshot: { paramMap: { get: (): string => id } } };
+  const instance = new DeviceTrendsPage(route as any, data as any, history as any, visibility as any);
+  return { instance, data, visibility, history, device, route };
 }
 async function settled(instance: DeviceTrendsPage) { await vi.waitFor(() => expect(instance.state().busy).toBe(false)); }
 async function opened() { const f = setup(); f.instance.ionViewWillEnter(); await settled(f.instance); return f; }
@@ -230,6 +231,28 @@ describe('Online trends page lifecycle and save confirmation', () => {
     expect(f.instance.state().draftKeys).toEqual([]); expect(f.instance.state().ready).toBe(false);
     if (reason !== 'destroy') f.instance.ngOnDestroy();
   });
+  it.each(['account', 'session', 'device', 'same'])('scopes uncertain-save notices when reopening the page (%s)', async change => {
+    const f = await opened();
+    try {
+      draft(f); f.history.save.mockRejectedValueOnce(Error('timeout'));
+      await f.instance.save(); expect(f.instance.state().writeBlocked).toBe(true);
+      f.instance.ionViewWillLeave();
+      if (change === 'account') f.data.auth.uuid = 'other';
+      if (change === 'session') ++f.data.sessionEpoch;
+      if (change === 'device') {
+        f.route.snapshot.paramMap.get = () => 'device_b';
+        Object.assign(f.data.device.dict, { device_b: f.device });
+        f.history.detail.mockResolvedValueOnce({ ...detail(), logicalDeviceId: 'device_b' });
+        f.history.read.mockImplementationOnce(async (logicalDeviceId, query) => ({ ...page(query), logicalDeviceId }));
+      }
+      f.data.authDataChanged.next();
+      f.instance.ionViewWillEnter(); await settled(f.instance);
+      expect(f.history.save).toHaveBeenCalledTimes(1); expect(f.history.read).toHaveBeenCalledTimes(2);
+      expect(f.instance.state()).toMatchObject({ ready: true, writeBlocked: false, draftKeys: [], error: '' });
+      if (change === 'same') expect(f.instance.state().notice).toContain('不会自动重发');
+      else expect(f.instance.state().notice).toBe('');
+    } finally { f.instance.ngOnDestroy(); }
+  });
   it('aborts an uncertain save on background, then only reads and never resends on foreground', async () => {
     const f = await opened(), pending = deferred<any>(); draft(f); f.history.save.mockReturnValueOnce(pending.promise);
     const saved = f.instance.save(); const signal = f.history.save.mock.calls[0][2];
@@ -239,6 +262,44 @@ describe('Online trends page lifecycle and save confirmation', () => {
     pending.resolve({ ...detail(), policy: { revision: 1, enabled: true, manifestFingerprint: hash, keys: ['reading'], intervalMs: 60000, updatedAt: now } });
     await saved; expect(f.instance.state().detail!.policy).toBeNull(); f.instance.ngOnDestroy();
   });
+  for (const last of ['more', 'terminal', 'exact', 'invalid-tail']) {
+    it(`keeps the server cursor limit after a short page and checks the whole ${last} response`, async () => {
+      const f = setup(), counts = [50, 40, 50, 50, last === 'exact' ? 10 : 38];
+      let index = 0, record = 500;
+      f.history.read.mockImplementation(async (_id, query) => {
+        const rows = Array.from({ length: counts[index] }, () => row(query, record--));
+        if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
+        const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
+        ++index;
+        const response = page(query, rows, cursor);
+        parsePeriodicHistoryPage(response, id, query);
+        return response;
+      });
+      try {
+        f.instance.ionViewWillEnter(); await settled(f.instance);
+        for (let n = 1; n < counts.length; n++) await f.instance.loadMore();
+        const state = f.instance.state();
+        expect(f.history.read.mock.calls.map(([, q]) => [q.limit, q.before])).toEqual(
+          counts.map((_, n) => [50, n ? btoa(`p0${n - 1}`) : undefined]));
+        if (last === 'invalid-tail') {
+          expect(state.error).not.toBe('');
+          expect(state.rows).toEqual([]);
+          return;
+        }
+        expect(state.error).toBe('');
+        expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
+        expect(f.instance.bounded).toBe(last !== 'exact');
+        expect(f.instance.canLoadMore).toBe(false);
+        expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
+        await f.instance.loadMore();
+        expect(f.history.read).toHaveBeenCalledTimes(5);
+        f.history.read.mockImplementationOnce(async (_id, query) => page(query, []));
+        await f.instance.refresh();
+        expect(f.instance.bounded).toBe(false);
+        expect(f.instance.state().rows).toEqual([]);
+      } finally { f.instance.ngOnDestroy(); }
+    });
+  }
   it('caps rows to 200 across frozen range pagination, preserving exact historical field filters', async () => {
     const f = setup(); f.history.read.mockImplementation(async (_id, query) => {
       const start = 1000 - (f.history.read.mock.calls.length - 1) * 50;

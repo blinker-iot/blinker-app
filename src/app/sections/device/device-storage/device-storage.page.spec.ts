@@ -2,7 +2,7 @@ import '@angular/compiler';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceStoragePage } from './device-storage.page';
 import { GatewayHttpError } from '../../../core/model/response.model';
-import { StateHistoryItem, StateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
+import { parseStateHistoryPage, StateHistoryItem, StateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
   STATE_HISTORY_RECORDED_TYPES } from '../../../core/device-v2/state-history';
 
 const id = 'device_a', now = 1700000000000;
@@ -141,6 +141,44 @@ describe('State history page existing account/read lifecycle', () => {
     expect(f.history.read.mock.calls[3][1]).toEqual({ from: now + 30000 - 3600000, to: now + 30000, limit: 50, key: ' power ' });
     f.page.ngOnDestroy();
   });
+  for (const last of ['more', 'terminal', 'exact', 'invalid-tail']) {
+    it(`keeps the server cursor limit after a short page and checks the whole ${last} response`, async () => {
+      const f = setup(), counts = [50, 40, 50, 50, last === 'exact' ? 10 : 38];
+      let index = 0, record = 500;
+      f.history.read.mockImplementation(async (_id, query) => {
+        const rows = Array.from({ length: counts[index] }, () => item(query, String(record--)));
+        if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
+        const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
+        ++index;
+        const response = result(query, rows, cursor);
+        parseStateHistoryPage(response, id, query);
+        return response;
+      });
+      try {
+        f.page.ionViewWillEnter(); await settled(f.page);
+        for (let n = 1; n < counts.length; n++) await f.page.loadMore();
+        const state = f.page.state();
+        expect(f.history.read.mock.calls.map(([, q]) => [q.limit, q.before])).toEqual(
+          counts.map((_, n) => [50, n ? btoa(`p0${n - 1}`) : undefined]));
+        if (last === 'invalid-tail') {
+          expect(state.error).not.toBe('');
+          expect(state.rows).toEqual([]);
+          return;
+        }
+        expect(state.error).toBe('');
+        expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
+        expect(f.page.bounded).toBe(last !== 'exact');
+        expect(f.page.canLoadMore).toBe(false);
+        expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
+        await f.page.loadMore();
+        expect(f.history.read).toHaveBeenCalledTimes(5);
+        f.history.read.mockImplementationOnce(async (_id, query) => result(query, []));
+        await f.page.refresh();
+        expect(f.page.bounded).toBe(false);
+        expect(f.page.state().rows).toEqual([]);
+      } finally { f.page.ngOnDestroy(); }
+    });
+  }
   it('freezes range and key across id-desc pagination and caps accumulated real rows at 200', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now), f = setup();
     f.history.read.mockImplementation(async (_id, query) => {
