@@ -15,6 +15,24 @@ node tools/build-webview80.mjs --configuration production,local-device
 - 编辑页使用锁定版本和源文件摘要的 @dnd-kit/dom 0.5.0。旧构建在内存里适配拖动定位，生成独立模块，不修改已安装依赖。只有缺少原生动画枚举的内核使用静态几何检测。无法确认测量稳定时取消手势，保留编辑功能。上游升级后须先复核变更和回归用例，不能只替换摘要。
 - 旧环境默认以主应用配置中选择的服务为准。手机投递另需确认原生通道、签名、当前版本及目标包的启动通知，不能将未核验候选直接当作 OTA。
 
+## 公司 Android 内测包
+
+公司内测包默认兼容 WebView 80。需要同步到 Android 工程时，在应用根目录运行
+
+~~~sh
+pnpm run sync:cloud-phone-qa
+~~~
+
+这条命令先运行 `pnpm run build:cloud-phone-qa`。只需生成网页资源时，可以单独运行后者。构建复用同一套拖动模块、设备模板、自定义面板和主应用编译流程，仍使用公司环境与测试手机的屏幕保护入口。无需额外运行 `prebuild`。不要与其他使用 `dist/webview80-stage` 的构建并行执行。
+
+构建脚本只对 `production,cloud-phone-qa` 接受 `--cloud-phone-sync`。该选项使用 Angular 项目配置输出 `www/index.html`，并将最终语法审计报告写到 `dist/webview80-stage/cloud-phone-syntax-audit.json`。任一步失败都会阻止后续的原生同步。同步命令不会安装 APK 或向手机推送更新。
+
+需要独立检查兼容包且保留现有 `www` 时，使用下列命令。它仍输出 `dist/webview80-candidate/browser`。正式发布和 `build:cloud-beta` 的构建流程保持原样。
+
+~~~sh
+node tools/build-webview80.mjs --configuration production,cloud-phone-qa
+~~~
+
 ## 复核
 
 ~~~sh

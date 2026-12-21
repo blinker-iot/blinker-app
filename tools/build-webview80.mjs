@@ -65,10 +65,14 @@ export function buildPlan(args = [], parent = process.env) {
   if (args.filter(arg => arg === '--configuration').length > 1) throw new Error('Duplicate Angular configuration');
   const stage = resolve(projectRoot, 'dist/webview80-stage');
   let checkOnly = false;
+  let cloudPhoneSync = false;
   for (let i = 0; i < args.length; i++) {
     const option = args[i];
     if (option === '--check-targets') checkOnly = true;
-    else if (option === '--configuration') {
+    else if (option === '--cloud-phone-sync') {
+      if (cloudPhoneSync) throw new Error('Duplicate --cloud-phone-sync');
+      cloudPhoneSync = true;
+    } else if (option === '--configuration') {
       const value = args[++i];
       if (!value || value.startsWith('--')) throw new Error(`Missing value for ${option}`);
       if (!/^[\w-]+(?:,[\w-]+)*$/.test(value)) throw new Error('Invalid Angular configuration');
@@ -81,14 +85,20 @@ export function buildPlan(args = [], parent = process.env) {
   // with another environment or append a hardware pilot to a regular build.
   // Keep the company endpoint and its screen guard separate from the LAN profiles.
   const cloudPhone = configuration === 'production,cloud-phone-qa';
-  if (!cloudPhone && configuration.split(',').includes('cloud-phone-qa')) {
+  if (!cloudPhone && (cloudPhoneSync || configuration.split(',').includes('cloud-phone-qa'))) {
     throw new Error('Use production,cloud-phone-qa without additional profiles');
   }
   const phone = /^production,phone-qa-(redmi|honor|honor-timer|oppo|redmi-8266|redmi-8266-lab195)$/.exec(configuration)?.[1];
   if (!phone && configuration.split(',').some(name => name.startsWith('phone-qa-'))) {
     throw new Error('Choose exactly one production,phone-qa- profile (redmi, honor, honor-timer, oppo, redmi-8266 or redmi-8266-lab195)');
   }
-  const outputPath = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
+  const candidate = phone ? resolve(projectRoot, 'dist/phone-qa', phone) : resolve(projectRoot, 'dist/webview80-candidate');
+  // A string --output-path replaces angular.json's { base: 'www', browser: '' }
+  // and nests index.html under browser/. Keep the flat webDir for Capacitor.
+  const outputArgs = cloudPhoneSync ? [] : ['--output-path', candidate];
+  const auditArgs = cloudPhoneSync
+    ? [resolve(projectRoot, 'www'), resolve(stage, 'cloud-phone-syntax-audit.json')]
+    : [resolve(candidate, 'browser'), resolve(candidate, 'webview80-syntax-audit.json')];
   configuration = phone ? 'production,webview80,phone-qa-' + phone
     : [...configuration.split(',').filter(name => name !== 'webview80'), 'webview80'].join(',');
   const cli = resolve(dirname(require.resolve('@angular/cli/package.json')), 'bin/ng.js');
@@ -114,11 +124,10 @@ export function buildPlan(args = [], parent = process.env) {
       { name: 'app chrome80', cwd: projectRoot,
         // webview80 supplies legacy assets and polyfills. The app entry is
         // main.phone-qa.ts, so use the tsconfig that compiles both together.
-        args: [cli, 'build', 'app', '--configuration', configuration, '--output-path', outputPath,
+        args: [cli, 'build', 'app', '--configuration', configuration, ...outputArgs,
           ...(cloudPhone ? ['--ts-config', 'tsconfig.phone-qa.json'] : [])] },
       { name: 'final syntax audit', cwd: projectRoot,
-        args: [resolve(projectRoot, 'tools/audit-webview80-syntax.cjs'), resolve(outputPath, 'browser'),
-          resolve(outputPath, 'webview80-syntax-audit.json')] },
+        args: [resolve(projectRoot, 'tools/audit-webview80-syntax.cjs'), ...auditArgs] },
       ...(phone ? [{ name: 'phone QA environment and file digest', cwd: projectRoot,
         args: [resolve(projectRoot, 'tools/verify-phone-qa.mjs'), phone] }] : []),
     ],

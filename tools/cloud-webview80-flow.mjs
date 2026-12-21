@@ -1,0 +1,235 @@
+// Offline smoke test for the unmodified cloud app in Chromium 80.
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory]
+// A temporary blank profile, no backend, no existing sessions, no real devices.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const require = createRequire(import.meta.url);
+const [cacheArg, bundleArg = 'angular-out/browser'] = process.argv.slice(2);
+const cache = path.resolve(cacheArg);
+assert.match(cache, /^[A-Z]:\\blinker\\\.asl-build-[0-9a-f]{32}$/i);
+const within = (root, child) => {
+  const relative = path.relative(root, child);
+  return relative.length > 0 && !path.isAbsolute(relative) && !relative.startsWith('..');
+};
+function checked(file) {
+  assert.equal(fs.realpathSync.native(file).toLowerCase(), file.toLowerCase());
+  return file;
+}
+checked(cache);
+const bundle = checked(path.resolve(cache, bundleArg));
+assert.ok(within(cache, bundle) && fs.statSync(checked(path.join(bundle, 'index.html'))).isFile());
+const runtime = path.join(process.env.USERPROFILE, '.cache/codex-browser-runtimes/chromium-win64-722234');
+const executablePath = checked(path.join(runtime, 'extracted/chrome-win/chrome.exe'));
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+assert.equal(digest(fs.readFileSync(executablePath)), 'a07b7ead16cbe747e552e8a367e6fb501b602f4b13ffd0c6a31457c150783105');
+assert.equal(digest(fs.readFileSync(checked(path.join(path.dirname(executablePath), 'chrome.dll')))),
+  'd7373b4fa1c237118d11f15e1013cd8e40a027324d196f78701f95f76dfe79a6');
+const driver = path.join(runtime, 'driver/node_modules/puppeteer-core');
+assert.equal(require(path.join(driver, 'package.json')).version, '2.1.1');
+const puppeteer = require(driver);
+
+const origin = 'http://localhost';
+const gateway = 'https://iot.yiyu.pro';
+const email = 'sensor-demo@example.invalid';
+const code = '010203';
+const id = 'device_00000000-0000-4000-8000-000000000015';
+const name = '演示传感器';
+const tenantId = 'demo-tenant';
+const api = '/api/v2/devices/' + id;
+const device = { logicalDeviceId: id, name, tenantId, cloudEnabled: true, credentialVersion: 1,
+  locator: null, deviceType: 'bbp2', state: 'active', createdAt: 1000, updatedAt: 1000 };
+// Reuse the synthetic three-field manifest in verify-offline-transport.cjs.
+const fingerprint = '3bac3cd66508c58386577665d6ec808427bc1052be1c0b4534d57b291fe95fac';
+const manifest = { logicalDeviceId: id, tenantId, revision: 1, fingerprint, updatedAt: 1000,
+  fields: [
+    { id: 1, key: 'pm25', kind: 0, type: 1, access: 1, constraints: { unit: 'µg/m³' } },
+    { id: 2, key: 'temperature', kind: 0, type: 1, access: 1, constraints: { unit: '°C' } },
+    { id: 3, key: 'position', kind: 0, type: 7, access: 1, constraints: { maxLength: 8 }, telemetryMinimumIntervalMs: 1000 },
+  ] };
+const panel = {
+  logicalDeviceId: id, name, deviceType: 'bbp2', revision: 12,
+  layout: { schemaVersion: 1, columns: 8, revision: 7, manifestFingerprint: fingerprint, style: 'natural',
+    widgets: ['pm25', 'temperature'].map((key, index) => ({
+      widgetId: 'sensor-' + key, type: 'value', variant: 'number', endpointKey: key,
+      title: index ? '室温' : '颗粒物', grid: { x: index * 2, y: 0, width: 2, height: 2 }, options: { decimals: 0 },
+    })) },
+  uiConfig: { panelMode: 'normal', hiddenEndpointKeys: [] }, defaultMode: 'normal', availableModes: ['normal'],
+  capabilities: { canRead: true, canCommand: false, commandEndpointKeys: [], canEditConsole: false, canManageSharing: false },
+};
+const fixtures = new Map([
+  ['/api/v1/auth/me', { id: 'synthetic-owner', nickname: '本机演示', email, phone: null, avatar: null, permissions: [],
+    rbac_permissions: [], subscription_plan: null, entitlements: { 'iot.devices': 1 } }],
+  ['/api/v2/devices', { devices: [device] }],
+  ['/api/v2/shares/received', { devices: [] }],
+  ['/api/v2/account/regions', { regions: [], revision: 0 }],
+  ['/api/v2/messages/unread-summary', { total: 0, categories: {}, beforeCursor: null }],
+  ['/api/v2/account/legacy-imports', { items: [], nextCursor: null }],
+  ['/api/v2/messages', { items: [], nextCursor: null }],
+  ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
+  [api + '/console', panel],
+  [api + '/manifest', manifest],
+  [api + '/ui-config', { revision: 0 }],
+]);
+const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
+const result = { passed: false, profileRemoved: false, errors: [], rejected: [], reads: [], loginCount: 0, snapshots: [] };
+const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
+  "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
+async function intercept(request) {
+  const url = new URL(request.url());
+  const name = decodeURIComponent(url.pathname);
+  const method = request.method();
+  const deny = () => {
+    result.rejected.push([method, url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
+    return request.abort();
+  };
+  if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
+    const file = path.resolve(bundle, request.isNavigationRequest() ? 'index.html' : '.' + name);
+    const type = types[path.extname(file)];
+    if (!type || !within(bundle, file) || !fs.existsSync(file) || !fs.statSync(checked(file)).isFile()) return deny();
+    const body = fs.readFileSync(file);
+    if (path.basename(file).startsWith('main-') && type === 'text/javascript') {
+      result.main = path.basename(file);
+      result.mainHash = digest(body);
+    }
+    return request.respond({ status: 200, body, headers: { 'Content-Type': type, 'Cache-Control': 'no-store',
+      'Content-Security-Policy': csp } });
+  }
+  if (url.origin !== gateway || !name.startsWith('/api/')) return deny();
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': 'GET,OPTIONS,POST',
+    'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
+  if (method === 'OPTIONS') return request.respond({ status: 204, headers });
+  // No broker, real or simulated. The app must render the layout without inventing live readings.
+  if (name === '/api/v2/account/connection' && method === 'GET') {
+    result.offline = true;
+    return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
+  }
+  const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (method === 'POST' && name === '/api/v1/auth/email/login' && !result.loginCount) {
+    const body = JSON.parse(request.postData());
+    if (body.email !== email || body.code !== code) return deny();
+    result.loginCount++;
+    return ok({ access_token: 'fixture-only', refresh_token: 'fixture-refresh', token_type: 'bearer' });
+  }
+  if (method !== 'GET' || !fixtures.has(name)) return deny();
+  result.reads.push(name);
+  return ok(fixtures.get(name));
+}
+
+const profile = checked(fs.mkdtempSync(path.join(cache, 'webview80-flow-')));
+let browser, page;
+async function waitVisible(selector) {
+  await page.waitForFunction(s => Array.from(document.querySelectorAll(s)).some(e =>
+    e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
+}
+async function tap(selector) {
+  await waitVisible(selector);
+  const handle = await page.waitForFunction(s => Array.from(document.querySelectorAll(s)).find(e =>
+    e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
+  const element = handle.asElement();
+  await element.evaluate(e => e.scrollIntoView({ block: 'center' }));
+  await page.waitForFunction(e => {
+    const r = e.getBoundingClientRect();
+    return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  }, {}, element);
+  await element.tap();
+  await element.dispose();
+}
+async function capture(label) {
+  await sleep(450);
+  const state = await page.evaluate(() => {
+    const visible = el => el.offsetWidth && el.offsetHeight && !el.closest('.ion-page-hidden');
+    const list = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
+    return {
+      path: location.pathname,
+      cards: list('.device-card-item[role="link"]').map(e => e.innerText.trim()),
+      headings: list('app-device ion-title').map(e => e.innerText.trim()),
+      offlineBanner: document.body.innerText.includes('当前面板仅供查看'),
+      cells: list('app-device app-page-layout-panel .cell').map(e => e.innerText.trim()),
+      errors: document.body.innerText.match(/\b(?:HTTP_|DEVICE_|BBP_|ERR_|NETWORK_)[A-Z0-9_]+/g) || [],
+    };
+  });
+  result.snapshots.push({ label, ...state, screenHash: digest(await page.screenshot()) });
+  return state;
+}
+try {
+  const args = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-quic',
+    '--no-first-run', '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND',
+    '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>'];
+  browser = await puppeteer.launch({ executablePath, userDataDir: profile, headless: true, pipe: true,
+    env: { ...process.env, TEMP: profile, TMP: profile }, args });
+  result.engine = await browser.version();
+  assert.match(result.engine, /^HeadlessChrome\/80\./);
+  page = await browser.newPage();
+  await page.setViewport({ width: 360, height: 720, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(9000);
+  await page.setRequestInterception(true);
+  const cdp = await page.target().createCDPSession();
+  await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+  page.on('pageerror', e => result.errors.push(e.message.slice(0, 132)));
+  page.on('request', request => intercept(request).catch(async e => {
+    result.errors.push(e.message.slice(0, 132));
+    await request.abort().catch(() => {});
+  }));
+  await page.evaluateOnNewDocument(() => {
+    window.WebSocket = class { constructor() { throw Error('offline fixture'); } };
+    window.open = () => null;
+  });
+  result.step = 'login';
+  await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+  await waitVisible('form .login-btn');
+  if (await page.$('input[name=phone]')) await tap('button.email-login-link');
+  await waitVisible('input[name=email]');
+  await page.type('input[name=email]', email);
+  await page.type('input[name=code]', code);
+  await tap('form .login-btn');
+  result.step = 'home';
+  const card = '.device-card-item[role="link"]';
+  await waitVisible(card);
+  const home = await capture('home');
+  assert.equal(home.cards.length, 1);
+  assert.ok(home.cards[0].includes(name));
+  result.step = 'device';
+  await tap(card);
+  await waitVisible('app-device app-page-layout-panel .cell');
+  const detail = await capture('device');
+  assert.equal(detail.path, '/device/' + id);
+  assert.ok(detail.headings.some(t => t.includes(name)));
+  assert.equal(detail.cells.length, 2);
+  assert.ok(detail.offlineBanner && result.offline);
+  assert.deepEqual(detail.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
+  result.step = 'back';
+  await tap('app-device ion-back-button');
+  await waitVisible(card);
+  const back = await capture('back');
+  assert.equal(back.path, home.path);
+  assert.equal(back.cards.length, 1);
+  assert.ok(back.cards[0].includes(name));
+  assert.ok(result.mainHash);
+  assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
+  assert.ok(result.snapshots.every(s => !s.errors.length));
+  assert.equal(result.loginCount, 1);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.rejected, []);
+  result.passed = true;
+} catch (error) {
+  process.exitCode = 1;
+  result.failure = error.message.slice(0, 180);
+  if (page && !page.isClosed()) {
+    result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
+  }
+} finally {
+  if (browser) await browser.close();
+  assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
+  fs.rmSync(checked(profile), { recursive: true, force: false, maxRetries: 4, retryDelay: 180 });
+  result.profileRemoved = !fs.existsSync(profile);
+  console.log(JSON.stringify(result));
+}

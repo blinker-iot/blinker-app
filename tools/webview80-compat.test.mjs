@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createRequire } from 'node:module';
 import test from 'node:test';
-import { buildPlan, inspectTargets, projectRoot } from './build-webview80.mjs';
+import { buildPlan, executePlan, inspectTargets, projectRoot } from './build-webview80.mjs';
 import { originalHashes, patchSource } from './prepare-webview80-dnd.mjs';
 
 const require = createRequire(import.meta.url);
@@ -34,6 +34,9 @@ test('legacy profile targets Chrome 80 without changing parent or normal build o
 test('the company phone build keeps its screen guard, region and WebView 80 compatibility', () => {
   const plan = buildPlan(['--configuration', 'production,cloud-phone-qa']);
   const step = plan.steps.find(s => s.name === 'app chrome80');
+  const candidate = join(projectRoot, 'dist', 'webview80-candidate');
+  assert.equal(step.args[step.args.indexOf('--output-path') + 1], candidate);
+  assert.equal(plan.steps.at(-1).args[1], join(candidate, 'browser'));
   const angular = require('../angular.json').projects.app.architect.build.configurations;
   const configs = step.args[step.args.indexOf('--configuration') + 1].split(',');
   assert.deepEqual(configs, ['production', 'cloud-phone-qa', 'webview80']);
@@ -46,6 +49,44 @@ test('the company phone build keeps its screen guard, region and WebView 80 comp
   assert.equal(tsconfig.extends, './tsconfig.webview80.json');
   assert.equal(plan.steps.some(s => s.name.startsWith('phone QA environment')), false);
   assert.throws(() => buildPlan(['--configuration', 'production,local,cloud-phone-qa']), /cloud-phone-qa/);
+});
+
+test('the normal phone sync builds Chrome 80 sub-apps once and audits the flat Capacitor webDir', () => {
+  const command = require('../package.json').scripts['build:cloud-phone-qa'].split(' ');
+  const plan = buildPlan(command.slice(2));
+  const candidate = buildPlan(['--configuration', 'production,cloud-phone-qa']);
+  assert.deepEqual(plan.steps.map(s => s.name), [
+    'pinned dnd compatibility', 'template types', 'template chrome80', 'template runtime APIs',
+    'panel chrome80', 'panel pack chrome80', 'app chrome80', 'final syntax audit',
+  ]);
+  assert.deepEqual(plan.steps.slice(0, -2), candidate.steps.slice(0, -2));
+  assert.equal(plan.env.BLINKER_WEBVIEW80_BUILD, '1');
+  assert.equal(plan.env.BROWSERSLIST_CONFIG, candidate.env.BROWSERSLIST_CONFIG);
+  const app = plan.steps.at(-2);
+  assert.deepEqual(app.args.slice(1), ['build', 'app', '--configuration',
+    'production,cloud-phone-qa,webview80', '--ts-config', 'tsconfig.phone-qa.json']);
+  const angular = require('../angular.json').projects.app.architect.build;
+  const merged = Object.assign({}, angular.options, ...app.args[4].split(',').map(name => angular.configurations[name]));
+  assert.deepEqual(merged.outputPath, {base: 'www', browser: ''});
+  assert.deepEqual(plan.steps.at(-1).args, [
+    join(projectRoot, 'tools', 'audit-webview80-syntax.cjs'), join(projectRoot, 'www'),
+    join(projectRoot, 'dist', 'webview80-stage', 'cloud-phone-syntax-audit.json'),
+  ]);
+  const invoked = [];
+  assert.equal(executePlan(plan, (_, args) => {
+    invoked.push(args);
+    return { status: args === plan.steps.at(-1).args ? 1 : 0 };
+  }), 1, 'a failed final audit must fail the web build before native sync');
+  assert.deepEqual(invoked, plan.steps.map(step => step.args));
+});
+
+test('only the explicit company phone profile can opt into writing the native webDir', () => {
+  const flag = '--cloud-phone-sync';
+  assert.throws(() => buildPlan([flag]), /cloud-phone-qa/);
+  for (const profile of ['production,cloud-beta', 'production,phone-qa-redmi', 'production,local,cloud-phone-qa']) {
+    assert.throws(() => buildPlan(['--configuration', profile, flag]), /cloud-phone-qa/);
+  }
+  assert.throws(() => buildPlan(['--configuration', 'production,cloud-phone-qa', flag, flag]), /Duplicate/);
 });
 
 test('pinned drag code rejects an unexpected dependency before patching', () => {

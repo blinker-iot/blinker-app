@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
@@ -13,6 +15,9 @@ import { MessageService } from '../../../sections/message/message.service';
 import { TabProfileComponent } from './tab-profile';
 import { environment } from 'src/environments/environment';
 import { localCapabilities } from 'src/environments/deployment';
+
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
+afterEach(() => vi.restoreAllMocks());
 
 describe('profile entitlement production template', () => {
   const originalDeployment = environment.deployment;
@@ -141,6 +146,25 @@ describe('profile entitlement production template', () => {
     expect(migration.textContent).toContain('原点灯设备迁入');
     migration.click();
     expect(h.navigation.navigateForward).toHaveBeenCalledWith('/legacy-device-migration');
+  });
+
+  it.each([
+    ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.1-beta', '测试3.0.1'],
+    ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.123-beta', '测试3.0.123'],
+    ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', '3.0.2', '3.0.2'],
+    ['tech.diandeng.iot.beta', '点灯 测试3.0.1', '3.0.1-beta', 'legacy-beta', 'legacy-beta'],
+    ['tech.diandeng.iot.beta', '点灯 测试3.0.1', 'legacy-beta', '3.0.1-beta', '3.0.1-beta'],
+    ['tech.diandeng.iot.beta', 'Blinker 3.0 内测', '1.0-beta', '3.0.1-beta', '3.0.1-beta'],
+    ['tech.diandeng.iot', '点灯 测试3.0.1', '3.0.1-beta', '3.0.1-beta', '3.0.1-beta'],
+  ])('formats only a numbered beta on %s / %s / %s running %s', async (id, name, version, active, expected) => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.mocked(App.getInfo).mockResolvedValue({ id, name, version, build: '123' });
+    const h = await render('Free', 2, 1, active);
+    h.fixture.detectChanges();
+    const about = h.element.querySelector('.profile-menu-group:last-of-type .menu-row:last-child .menu-value');
+    expect(about?.textContent?.trim()).toBe(`版本 ${expected}`);
+    expect(h.update.currentVersion).toBe(active);
   });
 
   it('groups feedback and about with the installed version and keeps logout separate', async () => {

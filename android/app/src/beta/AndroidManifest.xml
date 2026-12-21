@@ -5,9 +5,9 @@
         android:networkSecurityConfig="@xml/wifiprov_network_security_config"
         android:fullBackupContent="@xml/bc5_backup_rules"
         android:dataExtractionRules="@xml/bc5_data_extraction_rules"
-        android:label="Blinker 3.0 内测"
+        android:label="@string/blinker_beta_label"
         tools:replace="android:usesCleartextTraffic,android:networkSecurityConfig,android:label">
         <activity android:name="tech.diandeng.iot.MainActivity"
-            android:label="Blinker 3.0 内测" tools:replace="android:label" />
+            android:label="@string/blinker_beta_label" tools:replace="android:label" />
     </application>
 </manifest>

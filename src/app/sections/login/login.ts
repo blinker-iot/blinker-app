@@ -1,5 +1,5 @@
 import { Capacitor } from '@capacitor/core';
-import { App } from '@capacitor/app';
+import { installedBetaApp } from '../../core/services/app-version-label';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -139,13 +139,10 @@ export class LoginPage implements OnDestroy {
   // Two Android test packages can handle the same registered callback. Use
   // the actual launcher label without enumerating other apps or delaying login.
   private async loadGithubReturnName(): Promise<void> {
-    try {
-      if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== 'android') return;
-      const info = await App.getInfo();
-      if (this.destroyed || info.id !== 'tech.diandeng.iot.beta' || info.name !== 'Blinker 3.0 内测') return;
-      this.githubReturnName = info.name;
-      this.cd.markForCheck();
-    } catch { /* Optional help. The native browser flow is independent. */ }
+    const app = await installedBetaApp();
+    if (!app || this.destroyed) return;
+    this.githubReturnName = app.name;
+    this.cd.markForCheck();
   }
 
   ionViewWillEnter(): void {

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import ts from 'typescript';
 import { appOtaProfile } from './app-ota-profile.mjs';
-import { bc5Profile, cloudBetaEnvironment } from './sync-cloud-beta.mjs';
+import { androidBetaName, bc5Profile, cloudBetaEnvironment } from './sync-cloud-beta.mjs';
 
 const pub = bits => generateKeyPairSync('rsa', { modulusLength: bits })
   .publicKey.export({ type: 'pkcs1', format: 'pem' });
@@ -20,7 +20,7 @@ test('production and company beta both require the explicit OTA pair at native c
     const sandbox = { exports: {}, process: { env }, require: name => {
       if (name === './tools/app-ota-profile.mjs') return { appOtaProfile };
       assert.equal(name, './tools/sync-cloud-beta.mjs');
-      return { bc5Profile };
+      return { androidBetaName, bc5Profile };
     }};
     vm.runInNewContext(compiled, sandbox);
     return sandbox.exports.default;

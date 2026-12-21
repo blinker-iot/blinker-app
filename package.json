@@ -1,6 +1,7 @@
 {
   "name": "diandeng-app",
   "version": "3.0.0",
+  "blinkerBetaPatch": 1,
   "author": "Ionic Framework",
   "homepage": "https://ionicframework.com/",
   "workspaces": [
@@ -16,8 +17,7 @@
     "build:local": "ng build app --configuration local",
     "build:local-device": "ng build app --configuration local,local-device",
     "build:cloud-beta": "ng build app --configuration production,cloud-beta",
-    "prebuild:cloud-phone-qa": "pnpm run prebuild",
-    "build:cloud-phone-qa": "ng build app --configuration production,cloud-phone-qa",
+    "build:cloud-phone-qa": "node tools/build-webview80.mjs --configuration production,cloud-phone-qa --cloud-phone-sync",
     "sync:cloud-phone-qa": "pnpm run build:cloud-phone-qa && node tools/sync-cloud-beta.mjs",
     "sync:cloud-beta": "pnpm run build:cloud-beta && node tools/sync-cloud-beta.mjs",
     "prewatch": "pnpm run device-template:build && pnpm run custom-panel:build",
