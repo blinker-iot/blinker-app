@@ -20,7 +20,7 @@
     <div class="map-area" [hidden]="!mapActive">
       <app-location-map #gisMap [active]="mapActive" [markers]="markers" [heatmapDataset]="heatmapDataset"
         [heatmapMetric]="heatmapMetric" [heatmapEnabled]="heatmapEnabled"
-        [selectedMarkerId]="selectedMarkerId" [phonePoint]="phonePoint" (markerSelect)="selectMarker($event)" />
+        [selectedMarkerId]="selectedDevice?.id ?? null" [phonePoint]="phonePoint" (markerSelect)="selectMarker($event)" />
     </div>
 
     <section class="gis-panel">

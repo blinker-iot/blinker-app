@@ -1,6 +1,6 @@
 # 地理视图与热力图
 
-从设备首页点地图图标进入 `/view/gis`。可以按安装位置或设备最近一次有效定位找设备，点图标展开聚合，再选设备看读数。底图暂不可用时，仍可用「查看设备」进入详情或位置设置。列表仅显示当前账号有权查看且有有效位置的设备。
+从设备首页点地图图标进入 `/view/gis`。可以按安装位置或设备最近一次有效定位找设备，点图标展开聚合，再选设备看读数。底图暂不可用时，用「查看设备」选择一台设备，就能在经纬网上核对它的位置，也可进入详情或位置设置。经纬网不含道路和地名。切换或取消选择会同步更新预览，账号无权访问时不显示坐标。列表仅显示当前账号有权查看且有有效位置的设备。
 
 ## 位置和读数
 
@@ -12,7 +12,7 @@
 
 ## 隔离复核
 
-在 APP 根目录使用锁定依赖。浏览器测试使用合成设备、瓦片和定位，不连接实际账号。可将 `WIDGET_BROWSER_DRIVER` 指向已安装的 Playwright 包，`GIS_EVIDENCE` 指向构建目录以外的报告目录。默认报告目录随下一次构建重建。
+在 APP 根目录使用锁定依赖。浏览器测试使用合成设备、瓦片和定位，不连接实际账号。可将 `WIDGET_BROWSER_DRIVER` 指向已安装的 Playwright 包，用 `WIDGET_BROWSER_EXECUTABLE` 指定本机 Chromium 可执行文件的绝对路径，`GIS_EVIDENCE` 指向构建目录以外的报告目录。默认报告目录随下一次构建重建。
 
 ```powershell
 node node_modules/@angular/cli/bin/ng.js build app --configuration local --output-path .gis-build --source-map=false --progress=false

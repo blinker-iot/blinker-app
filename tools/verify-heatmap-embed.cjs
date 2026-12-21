@@ -54,7 +54,9 @@ async function verify() {
       entryPoints: [path.join(app, 'src/app/core/maps/device-heatmap.ts')],
       bundle: true, write: false, platform: 'browser', format: 'iife', globalName: 'HeatmapEmbed', logLevel: 'silent',
     }).outputFiles[0].text;
-    browser = await chromium.launch({ headless: true, args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] });
+    const executablePath = process.env.WIDGET_BROWSER_EXECUTABLE;
+    if (executablePath) assert.ok(path.isAbsolute(executablePath), 'Browser executable path must be absolute');
+    browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}), args: ['--disable-background-networking', '--host-resolver-rules=MAP * ~NOTFOUND'] });
     const page = await browser.newPage({ viewport: { width: 760, height: 590 } });
     await page.route('**/*', route => { report.externalRequests++; return route.abort(); });
     await page.setContent('<style>body{margin:0;background:#e7ebe8}#map{width:760px;height:590px;background:#edf1ed}</style><div id="map"></div>');
