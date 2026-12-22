@@ -36,6 +36,9 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
+// The SMS template in docs/blinker-phone-login-plan.md specifies five minutes.
+// Older email responses contain no duration. Do not infer it from the cooldown.
+const SMS_VALIDITY_SECONDS = 300;
 type CodeMethod = 'phone' | 'email';
 type LoginRequest = {
   provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore';
@@ -63,6 +66,12 @@ type LoginRequest = {
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
   githubReturnName = '';
+  readonly registrationMethods = ['phone', 'email'] as const;
+  registering = false;
+  registrationAgreed = false;
+  private codeValidUntil = 0;
+  codeDuration = 0;
+  codeHint = 'ACCOUNT.VERIFY_CODE';
 
   phoneAvailable = getServiceRegion() === 'China';
   private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
@@ -83,6 +92,7 @@ export class LoginPage implements OnDestroy {
   private resetRecipientCode(): void {
     this.cancelCodePreparation();
     this.code = '';
+    this.clearCodeHint();
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
   }
 
@@ -108,7 +118,8 @@ export class LoginPage implements OnDestroy {
   get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
   get title(): string {
     if (this.emailNeedsWechatBinding) return 'ACCOUNT.BIND_WECHAT';
-    return this.wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL' : 'ACCOUNT.LOGIN';
+    if (this.wechatNeedsBinding) return 'ACCOUNT.BIND_EMAIL';
+    return this.registering ? 'ACCOUNT.REGISTER' : 'ACCOUNT.LOGIN';
   }
   socialMessage = '';
   loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED'
@@ -149,6 +160,8 @@ export class LoginPage implements OnDestroy {
     const phoneAvailable = getServiceRegion() === 'China';
     if (this.phoneAvailable !== phoneAvailable) {
       this.phoneAvailable = phoneAvailable;
+      this.registrationAgreed = false;
+      this.clearCodeHint();
       this.selectedMethod = phoneAvailable ? 'phone' : 'email';
       this.phone = this.email = this.code = '';
       this.choosingEmail = false;
@@ -164,6 +177,8 @@ export class LoginPage implements OnDestroy {
 
   private showExpiryIfNeeded(): void {
     if (!this.dataService.takeSessionExpiryNotice()) return;
+    this.registering = this.registrationAgreed = false;
+    this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
     this.countdownUntil.clear();
     this.phone = this.email = this.code = '';
@@ -199,10 +214,23 @@ export class LoginPage implements OnDestroy {
     void returnAfterLogin(this.navCtrl, this.route.snapshot.queryParamMap, this.shareInvitation.hasPending);
   }
 
+  setRegistration(active: boolean): void {
+    if (this.socialPending || this.wechatNeedsBinding || this.emailNeedsWechatBinding || this.registering === active) return;
+    this.cancelCodePreparation();
+    this.registering = active;
+    this.registrationAgreed = false;
+    this.socialMessage = '';
+    this.loginStatus = '';
+    this.code = '';
+    this.syncCountdown();
+  }
+
   selectMethod(method: CodeMethod): void {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
     this.selectedMethod = method;
+    this.clearCodeHint();
+    this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
     this.code = '';
     this.syncCountdown();
@@ -227,6 +255,7 @@ export class LoginPage implements OnDestroy {
 
     const method = this.method;
     const recipient = method === 'phone' ? this.phone : this.email;
+    let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
@@ -241,6 +270,7 @@ export class LoginPage implements OnDestroy {
       const guard = {
         signal: task.signal,
         canSend: () => current() && this.canPresent && !this.socialPending,
+        onCodeLifetime: (seconds: number) => { validity = seconds; },
         onSending: () => {
           this.codePreparation = undefined;
           this.sendingCode = true;
@@ -252,7 +282,17 @@ export class LoginPage implements OnDestroy {
       // A hidden page retains the deadline for an accepted POST, without a timer.
       if (!current()) return;
       if (result !== false) {
-        if (result === true) this.resetRecipientCode();
+        if (result === true) {
+          this.resetRecipientCode();
+          if (validity) {
+            this.codeValidUntil = Date.now() + validity * 1000;
+            const minutes = validity % 60 === 0;
+            this.codeDuration = minutes ? validity / 60 : validity;
+            this.codeHint = minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS';
+          } else {
+            this.codeHint = 'ACCOUNT.CODE_EMAIL_HINT';
+          }
+        }
         this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
       }
       if (this.canPresent && !this.loginRequest) {
@@ -285,6 +325,12 @@ export class LoginPage implements OnDestroy {
     this.syncCountdown();
   }
 
+  private clearCodeHint(): void {
+    this.codeValidUntil = 0;
+    this.codeDuration = 0;
+    this.codeHint = 'ACCOUNT.VERIFY_CODE';
+  }
+
   private syncCountdown(): void {
     if (!this.canPresent) {
       this.stopCountdownTimer();
@@ -292,8 +338,9 @@ export class LoginPage implements OnDestroy {
     }
     const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
     this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
-    if (this.countdown === 0) {
-      this.countdownUntil.delete(this.countdownKey);
+    if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
+    if (this.codeValidUntil && Date.now() >= this.codeValidUntil) this.clearCodeHint();
+    if (this.countdown === 0 && !this.codeValidUntil) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
@@ -312,6 +359,7 @@ export class LoginPage implements OnDestroy {
       || (this.wechatNeedsBinding && !this.choosingEmail)) return;
     if (!this.validRecipient()) return;
 
+    if (this.registering && !this.registrationAgreed) return;
     const sms = this.method === 'phone';
     if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
       this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');
@@ -342,6 +390,7 @@ export class LoginPage implements OnDestroy {
 
   async loginWithGithub(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (this.registering) return;
     if (!this.authService.githubLoginSupported) {
       this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
       this.cd.markForCheck();
@@ -352,6 +401,7 @@ export class LoginPage implements OnDestroy {
 
   async loginWithWechat(): Promise<void> {
     if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (this.registering) return;
     await this.submitLogin('wechat');
   }
 
@@ -364,6 +414,7 @@ export class LoginPage implements OnDestroy {
     if (this.socialPending || !this.wechatNeedsBinding) return;
     this.cancelCodePreparation();
     this.choosingEmail = choosing;
+    this.clearCodeHint();
     this.code = '';
     this.syncCountdown();
   }
@@ -376,6 +427,7 @@ export class LoginPage implements OnDestroy {
   private resetBinding(): void {
     this.cancelCodePreparation();
     this.authService.cancelEmailWechatBinding();
+    this.clearCodeHint();
     this.choosingEmail = false;
     this.code = '';
     this.syncCountdown();
@@ -514,6 +566,8 @@ export class LoginPage implements OnDestroy {
           if (result === 'review_required') {
             await this.noticeService.showToast('phoneAccountReviewRequired');
           } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+            this.registering = this.registrationAgreed = false;
+            this.clearCodeHint();
             this.choosingEmail = false;
             this.code = '';
           } else if (provider === 'wechat') {
@@ -528,6 +582,8 @@ export class LoginPage implements OnDestroy {
       }
 
       if (current(true)) {
+        this.registering = this.registrationAgreed = false;
+        this.clearCodeHint();
         this.choosingEmail = false;
         this.code = '';
         await this.userService.getAllInfo();

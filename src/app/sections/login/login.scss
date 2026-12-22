@@ -181,8 +181,10 @@ i {
       background: rgba(var(--ion-color-primary-rgb), 0.12);
       border: 1px solid rgba(var(--ion-color-primary-rgb), 0.3);
       border-radius: 8px;
-      white-space: nowrap;
-      min-width: 88px;
+      overflow-wrap: anywhere;
+      line-height: 1.25;
+      max-width: 46%;
+      min-width: 62px;
       transition: all 0.25s;
 
       &:active {
@@ -265,27 +267,64 @@ i {
   line-height: 1.6;
 }
 
-.account-tip {
-  display: grid;
-  align-content: center;
-  min-height: 48px;
-  margin-top: 20px;
-  padding: 0;
-  font-size: 14px;
-  line-height: 24px;
-  color: $text-secondary;
+.registration-switch {
+  min-height: 44px;
+  padding: 10px 14px;
+  color: $accent;
+  background: transparent;
+  font: inherit;
+  font-size: 15px;
+  font-weight: 500;
 }
 
-.email-login-link {
-  margin: -10px 0;
-  margin-inline-start: 4px;
-  padding: 10px 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-decoration: underline;
-  text-underline-offset: 2px;
+.registration-intro {
+  width: 100%;
+  text-align: center;
+  margin: 0 0 20px;
+  color: $text-secondary;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.registration-methods {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  background: rgba(var(--ion-color-primary-rgb), 0.07);
+  border-radius: 14px;
+  margin-bottom: 18px;
+  padding: 3px;
+  gap: 4px;
+
+  button {
+    border: 1px solid transparent;
+    border-radius: 11px;
+    background: transparent;
+    color: $text-secondary;
+    min-height: 44px;
+    padding: 6px;
+    font-size: 15px;
+    overflow-wrap: anywhere;
+    &[aria-pressed='true'] {
+      color: $text-primary;
+      font-weight: 600;
+      border-color: $border-color;
+      background: $bg-card;
+    }
+  }
+}
+
+.registration-consent {
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  vertical-align: middle;
+  color: $text-secondary;
+
+  input { width: 18px; height: 18px; margin: 0; accent-color: $accent; }
 }
 
 .back-to-email-btn {
@@ -344,8 +383,8 @@ i {
 
 // Social login
 .social-login {
-  margin-top: 48px;
-  padding: 0 32px;
+  margin-top: 14px;
+  padding: 0 1.5rem;
   position: relative;
   z-index: 1;
 
@@ -353,7 +392,7 @@ i {
     display: flex;
     align-items: center;
     text-align: center;
-    margin-bottom: 22px;
+    margin-bottom: 12px;
 
     &::before,
     &::after {
@@ -379,29 +418,51 @@ i {
     overflow-wrap: anywhere;
   }
 
+  > p {
+    overflow-wrap: anywhere;
+    color: $text-secondary;
+    line-height: 1.5;
+    font-size: 14px;
+  }
+
   .social-buttons {
-    display: flex;
-    justify-content: center;
-    gap: 22px;
+    background: $bg-card;
+    border: 1px solid $border-color;
+    border-radius: 16px;
+    overflow: hidden;
+  }
 
-    .social-btn {
-      width: 54px;
-      height: 54px;
-      border-radius: 50%;
-      border: 1px solid $border-color;
-      background: $bg-card;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 24px;
-      cursor: pointer;
-      transition: all 0.25s;
+  .social-btn {
+    color: $text-primary;
+    background: transparent;
+    width: 100%;
+    min-height: 60px;
+    display: grid;
+    align-items: center;
+    grid-template-columns: 32px minmax(0, 1fr);
+    gap: 12px;
+    padding: 10px 14px;
+    text-align: start;
+    font-size: 15px;
+    line-height: 1.35;
+    font-weight: 600;
+    cursor: pointer;
+    overflow-wrap: anywhere;
 
-      &:active {
-        transform: scale(0.94);
-        border-color: rgba(var(--ion-color-primary-rgb), 0.4);
-        background: rgba(var(--ion-color-primary-rgb), 0.1);
-      }
+    + .social-btn { border-top: 1px solid $border-color; }
+    &:active { background: rgba(var(--ion-color-primary-rgb), .08); }
+    &:focus-visible { outline: 2px solid $accent; outline-offset: -3px; }
+
+    i { font-size: 23px; text-align: center; color: $accent; }
+    &.github-btn i { color: $text-primary; }
+    &.wechat-btn i { color: #07b45b; }
+    small {
+      display: block;
+      color: $text-secondary;
+      font-size: 13px;
+      font-weight: 400;
+      line-height: 1.45;
+      margin-top: 2px;
     }
   }
 }
@@ -416,8 +477,7 @@ i {
   color: $text-muted;
 
   .link-text {
-    margin: -8px 0;
-    padding: 8px 0;
+    padding: 6px 0;
     background: transparent;
     font: inherit;
     color: $text-secondary;
@@ -437,7 +497,7 @@ i {
   justify-content: center;
   gap: 8px;
   min-height: 44px;
-  margin: 36px auto 0;
+  margin: 12px auto 0;
   padding: 0 12px;
   border: 0;
   background: transparent;
@@ -449,10 +509,20 @@ i {
   .logo-box .welcome-title { margin-bottom: 20px; }
   .login-btn[type="submit"] { margin-top: 10px; }
   .login-consent { margin-top: 12px; }
-  .account-tip { margin-top: 10px; }
-  .social-login { margin-top: 20px; }
-  .social-login .social-divider { margin-bottom: 16px; }
-  .console-link-entry { margin-top: 16px; }
+  .social-login { margin-top: 4px; }
+  .social-login .social-divider { margin-bottom: 8px; }
+  .social-login .social-btn { padding-block: 7px; min-height: 54px; }
+  .console-link-entry { margin-top: 6px; }
+}
+
+@media (max-width: 380px) {
+  .form-box, .social-login { padding-inline: 16px; }
+  .form-box .code-box {
+    padding-inline: 8px;
+    .item-img { margin-inline: 0 8px; }
+    .send-code-btn, .cancel-code-btn { padding-inline: 8px; }
+    input::placeholder { font-size: 14px; }
+  }
 }
 
 @media (max-height: 620px) {

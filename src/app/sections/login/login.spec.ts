@@ -335,24 +335,116 @@ describe('Login code production template and lifecycle', () => {
     expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
   });
 
-  it('switches to email from the Aily account hint without submitting the form', async () => {
+  it('offers one labelled row per provider without a second overlapping email action', async () => {
     const f = await render('China');
-    const tip = f.element.querySelector('.login-btn + .login-consent + .account-tip')!;
     const methods = f.element.querySelector('.social-buttons')!;
+    expect(f.element.querySelector('.account-tip')).toBeNull();
+    expect(f.element.querySelectorAll('.email-login-link')).toHaveLength(1);
     expect(methods.children[0].matches('button[value="email"]')).toBe(true);
     expect(methods.children[1].matches('.github-btn')).toBe(true);
     expect(methods.children[2].matches('.wechat-btn')).toBe(true);
+    expect(methods.children[1].textContent).toContain('ACCOUNT.GITHUB_OPTIONS');
+    expect(methods.children[2].textContent).toContain('ACCOUNT.WECHAT_QUICK');
     expect(f.element.querySelector('.social-login + .console-link-entry')).toBeTruthy();
-    expect(tip.textContent).not.toContain('ACCOUNT.PHONE_LOGIN_TIP');
-    expect(tip.textContent).toContain('ACCOUNT.HAVE_AILY_ACCOUNT');
-    const link = tip.querySelector<HTMLButtonElement>('button')!;
+    const link = methods.querySelector<HTMLButtonElement>('button.email-login-link')!;
     expect(link.textContent).toContain('ACCOUNT.USE_EMAIL_LOGIN');
+    expect(link.textContent).toContain('ACCOUNT.EMAIL_BENEFITS');
     expect(link.type).toBe('button');
     link.click(); await f.settle();
     expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
     expect(methods.children[0].matches('button[value="phone"]')).toBe(true);
-    expect(f.element.querySelector('.login-tip')).toBeNull();
+    expect(f.element.querySelector('.email-login-link')).toBeNull();
     expect(f.notice.showToast).not.toHaveBeenCalled();
+  });
+
+  it.each(['China', 'Global'] as const)('registers via the existing code flow with explicit consent in %s', async region => {
+    const f = await render(region);
+    const phone = region === 'China';
+    const endpoint = phone ? API.AUTH.PHONE_LOGIN : API.AUTH.EMAIL_LOGIN;
+    f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click(); await f.settle();
+    expect(f.page.title).toBe('ACCOUNT.REGISTER');
+    expect(f.element.querySelector('.social-buttons')).toBeNull();
+    expect(f.element.querySelectorAll('.registration-methods button')).toHaveLength(phone ? 2 : 0);
+    expect(f.element.querySelector('input[type=password]')).toBeNull();
+    if (phone) f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    const submit = f.element.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.disabled).toBe(true);
+    await f.page.login();
+    f.http.expectNone(endpoint);
+    f.element.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await f.settle();
+    expect(submit.disabled).toBe(false);
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(endpoint);
+    expect(request.request.method).toBe('POST');
+    expect(request.request.body.code).toBe('012345');
+    expect(request.request.body.password).toBeUndefined();
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: true } });
+    await login;
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('retires an unsent registration challenge on return without carrying consent or a code', async () => {
+    const f = await render('China');
+    f.page.setRegistration(true); await f.settle();
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    f.page.registrationAgreed = true;
+    f.button.click(); await f.settle();
+    const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+    f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click(); await f.settle();
+    expect(challenge.cancelled).toBe(true);
+    expect(f.page.code).toBe('');
+    expect(f.page.registrationAgreed).toBe(false);
+    expect(f.page.title).toBe('ACCOUNT.LOGIN');
+    f.http.expectNone(API.AUTH.PHONE_CODE);
+  });
+
+  it('uses the SMS validity after acceptance, independent of cooldown and only for this recipient', async () => {
+    const f = await render('China');
+    const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    const tr = TestBed.inject(TranslateService);
+    tr.setTranslation('zh_cn', { ACCOUNT: { CODE_MINUTES: '验证码{{duration}}分钟有效', VERIFY_CODE: '验证码' } });
+    tr.use('zh_cn'); await f.settle();
+    f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    expect(code.placeholder).toBe('验证码');
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_CODE).flush({ status: 200, data: null }); await f.settle();
+    expect(code.placeholder).toBe('验证码5分钟有效');
+    expect(code.getAttribute('aria-label')).toBe(code.placeholder);
+    f.active.next(false);
+    vi.setSystemTime(Date.now() + 61_000);
+    f.active.next(true); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    expect(code.placeholder).toBe('验证码5分钟有效');
+    f.enter('phone', '13800000001'); await f.settle();
+    expect(code.placeholder).toBe('验证码');
+  });
+
+  it.each([
+    [600, 'ACCOUNT.CODE_MINUTES', 10], [90, 'ACCOUNT.CODE_SECONDS', 90],
+    [null, 'ACCOUNT.CODE_EMAIL_HINT', 0], [-1, 'ACCOUNT.CODE_EMAIL_HINT', 0],
+  ] as const)('uses accepted email lifetime %s without guessing from the resend cooldown', async (seconds, hint, duration) => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: seconds } }); await f.settle();
+    const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    expect(f.page.codeDuration).toBe(duration);
+    expect(code.placeholder).toBe(hint);
+    expect(f.page.countdown).toBe(60);
+    if (duration > 0) {
+      f.page.ionViewWillLeave();
+      vi.setSystemTime(Date.now() + 601_000);
+      f.page.ionViewWillEnter(); await f.settle();
+      expect(code.placeholder).toBe('ACCOUNT.VERIFY_CODE');
+      expect(vi.getTimerCount()).toBe(0);
+    }
+    f.enter('email', 'different@example.invalid'); await f.settle();
+    expect(code.placeholder).toBe('ACCOUNT.VERIFY_CODE');
   });
 
   it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
@@ -376,6 +468,7 @@ describe('Login code production template and lifecycle', () => {
     await f.settle();
     expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
     expect(f.button.textContent?.trim()).toBe('3600s');
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
     (await send('13800000001')).flush({ status: 200 }); await f.settle();
     expect(f.page.countdown).toBe(60);
     f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click(); await f.settle();

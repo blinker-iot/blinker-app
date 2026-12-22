@@ -31,6 +31,8 @@ export interface EmailCodeGuard {
   readonly signal: AbortSignal;
   readonly canSend: () => boolean;
   readonly onSending: () => void;
+  /** Optional validity supplied by the code endpoint, independent of resend limits. */
+  readonly onCodeLifetime?: (seconds: number) => void;
 }
 
 export interface LoginGuard {
@@ -716,11 +718,16 @@ export class AuthService {
       guard?.onSending();
       if (!isAuthSessionScopeCurrent(scope)) return false;
       const response = await firstValueFrom('phone' in recipient
-        ? this.http.post<AilyResponse<null>>(API.AUTH.PHONE_CODE, {
+        ? this.http.post<AilyResponse<{ expires_in?: number } | null>>(API.AUTH.PHONE_CODE, {
           ...recipient, altcha, device_id: this.dataService.getInstallationId(),
         })
-        : this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
-      return response?.status === 200;
+        : this.http.post<AilyResponse<{ expires_in?: number } | null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
+      if (response?.status !== 200) return false;
+      const lifetime = response.data?.expires_in;
+      if (typeof lifetime === 'number' && Number.isSafeInteger(lifetime) && lifetime > 0 && lifetime <= 86400) {
+        guard?.onCodeLifetime?.(lifetime);
+      }
+      return true;
     } catch (error) {
       if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
         && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
