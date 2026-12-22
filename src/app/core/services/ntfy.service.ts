@@ -18,6 +18,7 @@ import { AppVisibilityService } from './app-visibility.service';
 import { AuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import { DataService } from './data.service';
 import { normalizeMessageId } from './message-deep-link';
+import { recoverAndroidAlarm } from './android-alarm-recovery';
 import { androidMessageAlerts } from './android-message-alerts';
 
 type InstallationState =
@@ -123,6 +124,7 @@ export class NtfyService {
   private interruptedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
   private opening: { revision: number; epoch: number; credentials: NtfyCredentials; ids: Set<string>; recheck: boolean; wasLive: boolean } | null = null;
   private readonly tapReads = new Set<{ revision: number }>();
+  private alarmCheckRevision?: number;
   private tapReadSequence = 0;
   private lastDeliveredTap = 0;
   private storedInstallation: StoredInstallation | null = null;
@@ -261,8 +263,12 @@ export class NtfyService {
     const epoch = this.dataService.sessionEpoch;
     // Token renewal and user-data refresh can both fire during the same
     // native open. Keep its buffered IDs and one-shot tap in that case.
+    // A consumed recovery window cannot be reacquired on a same-account
+    // refresh. Coalesce that read without blocking the foreground on HTTP.
+    const verifying = this.alarmCheckRevision === this.statusRevision
+      || Array.from(this.tapReads).some(tap => tap.revision === this.statusRevision);
     const reading = this.opening?.revision === this.statusRevision ? this.opening :
-      Array.from(this.tapReads).some(tap => tap.revision === this.statusRevision) ? this.verifiedStream : null;
+      verifying ? this.verifiedStream : null;
     if (reading && reading.epoch === epoch && this.storedInstallation?.ntfy === reading.credentials
       && this.storedInstallation.ownerAccountId === accountId && this.matchesScope(this.storedInstallation)) return;
     if (!accountId) { this.invalidateStatus(); this.pending.set(true); return; }
@@ -491,7 +497,28 @@ export class NtfyService {
         if (!current()) return;
         this.emitMessageId(id);
       }
+      const lastTap = this.lastDeliveredTap;
       if (current()) await this.consumeNotificationAction();
+      // A gap can start and end while the WebView is paused. Only the
+      // subscription worker has proof of that interval. Consult it on a
+      // verified resume too, but never synthesize a gap on initial login.
+      const serverInstallationId = record.serverInstallationId;
+      const installationId = record.installationId;
+      if (serverInstallationId && snapshot?.notificationPermission === 'granted'
+        && NTFY_CONFIG.showNotifications && !record.manualReviewRequired && this.isAndroid()) {
+        const authorized = () => current() && this.dataService.isAuthCommitted
+          && this.verifiedStream?.credentials === credentials && this.verifiedStream.epoch === epoch
+          && this.lastDeliveredTap === lastTap && !record.manualReviewRequired
+          && !Array.from(this.tapReads).some(tap => tap.revision === opening.revision)
+          && record.serverInstallationId === serverInstallationId && record.installationId === installationId;
+        if (!authorized()) return;
+        this.alarmCheckRevision = opening.revision;
+        void recoverAndroidAlarm(this.http, {
+          baseUrl: credentials.baseUrl, topic: credentials.topic, installationId, serverInstallationId,
+        }, authorized, id => this.seenMessageIds.has(id)).finally(() => {
+          if (this.alarmCheckRevision === opening.revision) this.alarmCheckRevision = undefined;
+        });
+      }
     } catch { /* Keep pending until another native event or foreground. */ }
     finally {
       if (this.opening === opening) this.opening = null;

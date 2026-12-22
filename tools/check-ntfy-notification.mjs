@@ -1,4 +1,4 @@
-// node tools/check-ntfy-notification.mjs <Android beta build root> [--require-tag | --require-sequence]
+// node tools/check-ntfy-notification.mjs <Android beta build root> [--require-tag | --require-sequence | --require-recovery]
 // Read the actual plugin dependency selected by assembleBeta. This checks the
 // pre-DEX binding, not Android notification permission or physical delivery.
 import assert from 'node:assert/strict';
@@ -7,11 +7,12 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const requireSequence = args.includes('--require-sequence');
+const requireRecovery = args.includes('--require-recovery');
+const requireSequence = requireRecovery || args.includes('--require-sequence');
 const requireTag = requireSequence || args.includes('--require-tag');
-const paths = args.filter(arg => arg !== '--require-tag' && arg !== '--require-sequence');
+const paths = args.filter(arg => arg !== '--require-tag' && arg !== '--require-sequence' && arg !== '--require-recovery');
 assert.ok(paths.length === 1 && !paths[0].startsWith('--') && args.length === 1 + Number(requireTag),
-  'Supply a beta build root containing beta-assets and deps, optionally with --require-tag or --require-sequence');
+  'Supply a beta build root containing beta-assets and deps, optionally with --require-tag, --require-sequence or --require-recovery');
 const root = resolve(paths[0]);
 const registry = JSON.parse(readFileSync(join(root, 'beta-assets/capacitor.plugins.json'), 'utf8'));
 const plugin = registry.find(entry => entry.pkg === 'capacitor-ntfy');
@@ -59,6 +60,13 @@ for (const key of ['title', 'message']) {
 }
 ordered(parse, 'String raw', 'JSONObject.toString', 'JSONObject.put');
 const service = bytecode('NtfyForegroundService');
+if (requireRecovery) {
+  const bridge = bytecode('NtfyPlugin');
+  ordered(bridge('takeAlarmRecoveryWindow'), 'recoveryConfig', 'NtfyAlarmRecovery.take');
+  ordered(bridge('showRecoveredAlarm'), 'recoveryConfig', 'NtfyAlarmRecovery.show');
+  ordered(bridge('consumeNotificationAction'), 'NtfyStore.recoveredAlarmTap');
+  console.log('Verified Android alarm gap, scoped display and recovered tap bridge.');
+}
 ordered(service('handleMessage'), 'NtfyMessageJson.fromRaw', 'NtfyEventBus.messageReceived',
   'NtfyConfig.getShowNotifications', 'showMessageNotification');
 const display = service('showMessageNotification');

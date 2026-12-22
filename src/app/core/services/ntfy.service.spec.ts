@@ -61,6 +61,8 @@ vi.mock('capacitor-ntfy', () => ({
     getMessages: vi.fn(),
     clearMessages: vi.fn(),
     consumeNotificationAction: vi.fn(),
+    takeAlarmRecoveryWindow: vi.fn(),
+    showRecoveredAlarm: vi.fn(),
   },
 }));
 
@@ -183,6 +185,158 @@ describe('NtfyService backend installation', () => {
       key === NTFY_CONFIG.secureStorageKey ? current as Record<string, unknown> : null);
     vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
   }
+
+  describe('Android alarm recovery for an existing installation', () => {
+    const installation = '0168e44a-4310-4c78-97f6-e70952cbbbcc';
+    const topic = 'blinker_' + '1a'.repeat(16);
+    const stream = { ...running, topics: [topic] };
+    const ticket = { id: 'f1'.repeat(16), startedAgoMs: 7000, endedAgoMs: 15 };
+    const alarm = { messageId: '74e910c4-8cb7-4d73-9636-7c2a82a923ec', providerMessageId: 'transport-1' };
+    const path = API.NOTIFICATION_INSTALLATIONS.DETAIL(installation) + '/missed-alarm';
+    const headers = { 'Cache-Control': 'private, no-store' };
+    const bridge = Ntfy as typeof Ntfy & {
+      takeAlarmRecoveryWindow: ReturnType<typeof vi.fn>;
+      showRecoveredAlarm: ReturnType<typeof vi.fn>;
+    };
+
+    async function connect() {
+      const record = storedActiveInstallation();
+      inherit(storedState({ ...record, serverInstallationId: installation, ntfy: { ...credentials, topic } }, []));
+      vi.mocked(Ntfy.getStatus).mockResolvedValue(stream);
+      bridge.takeAlarmRecoveryWindow.mockResolvedValue({ window: null });
+      bridge.showRecoveredAlarm.mockResolvedValue({ shown: true });
+      await service.init();
+      await settle();
+      httpTesting.expectNone(path);
+    }
+
+    async function reconnect() {
+      bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+      statusListener?.({ ...disconnected, topics: [topic] });
+      statusListener?.(stream);
+      statusListener?.(stream);
+      await settle();
+      return httpTesting.expectOne(path);
+    }
+
+    it('checks the original installation once and posts just the two confirmed IDs without marking read', async () => {
+      await connect();
+      const ids = vi.fn();
+      service.messageIds$.subscribe(ids);
+      const request = await reconnect();
+      expect(request.request.method).toBe('POST');
+      expect(request.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+      expect(request.request.body).toEqual({
+        installationId: 'client-installation', topic, startedAgoMs: 7000, endedAgoMs: 15,
+      });
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledWith({
+        baseUrl: credentials.baseUrl, topic, windowId: ticket.id, ...alarm,
+      });
+      expect(ids).not.toHaveBeenCalled();
+      expect(service.confirmationPending()).toBe(false);
+      assertUntouched();
+    });
+
+    it.each(['logout', 'switch', 'pause', 'disconnect', 'live', 'uncommitted', 'channel'] as const)(
+      'drops a late alarm check on %s', async mode => {
+        await connect();
+        const request = await reconnect();
+        if (mode === 'logout') dataService.auth = null;
+        if (mode === 'switch') dataService.sessionEpoch++;
+        if (mode === 'uncommitted') dataService.isAuthCommitted = false;
+        if (mode === 'pause') active.next(false);
+        if (mode === 'disconnect') statusListener?.({ ...disconnected, topics: [topic] });
+        if (mode === 'channel') vi.spyOn(androidMessageAlerts, 'blocked').mockResolvedValue(true);
+        if (mode === 'live') messageListener?.({ ...message('live', { sequence_id: alarm.messageId }), topic });
+        request.flush({ status: 200, data: { alarm } }, { headers });
+        await settle();
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        httpTesting.expectNone(() => true);
+      },
+    );
+
+    it.each(['old gateway', 'cacheable', 'no candidate', 'bad ID', 'payload'] as const)(
+      'keeps normal inbox recovery without a card for %s', async mode => {
+        await connect();
+        const inbox = vi.fn();
+        service.inboxRecovered$.subscribe(inbox);
+        const request = await reconnect();
+        if (mode === 'old gateway') request.flush({}, { status: 404, statusText: 'Not Found' });
+        else {
+          const value = mode === 'no candidate' ? null : mode === 'bad ID' ? { ...alarm, providerMessageId: '../bad' }
+            : mode === 'payload' ? { ...alarm, title: 'untrusted' } : alarm;
+          request.flush({ status: 200, data: { alarm: value } }, mode === 'cacheable' ? {} : { headers });
+        }
+        await settle();
+        expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+        expect(inbox).toHaveBeenCalledTimes(1);
+        expect(service.confirmationPending()).toBe(false);
+        assertUntouched();
+      },
+    );
+
+    it('keeps the one-shot lookup across a same-session account refresh', async () => {
+      await connect();
+      const request = await reconnect();
+      const count = bridge.takeAlarmRecoveryWindow.mock.calls.length;
+      dataService.userDataLoader.next(true);
+      await settle();
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.takeAlarmRecoveryWindow).toHaveBeenCalledTimes(count);
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves an incoming notification tap in charge while its native read is pending', async () => {
+      await connect();
+      const request = await reconnect();
+      const taps = vi.fn();
+      service.notificationActions$.subscribe(taps);
+      let finish!: () => void;
+      vi.mocked(Ntfy.consumeNotificationAction).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve({ message: { ...message('tap', { sequence_id: alarm.messageId }), topic } });
+      }));
+      actionListener?.();
+      await settle();
+      request.flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      finish();
+      await settle();
+      expect(taps).toHaveBeenCalledWith(alarm.messageId);
+      expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+    });
+
+    it('uses a native window from the background on foreground verification even without an interruption event', async () => {
+      await connect();
+      active.next(false);
+      await settle();
+      bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window: ticket });
+      active.next(true);
+      await settle();
+      httpTesting.expectOne(path).flush({ status: 200, data: { alarm } }, { headers });
+      await settle();
+      expect(bridge.showRecoveredAlarm).toHaveBeenCalledTimes(1);
+      assertUntouched();
+    });
+
+    it('does not send stale, reversed or unproven windows, or retry an unsupported bridge', async () => {
+      await connect();
+      for (const window of [{ ...ticket, startedAgoMs: 900001 }, { ...ticket, endedAgoMs: 7000 },
+        { ...ticket, id: '' }, { ...ticket, endedAgoMs: -1 }, { ...ticket, startedAgoMs: 99.7 }, null]) {
+        if (window) bridge.takeAlarmRecoveryWindow.mockResolvedValueOnce({ window });
+        else bridge.takeAlarmRecoveryWindow.mockRejectedValueOnce(new Error('not implemented'));
+        statusListener?.({ ...disconnected, topics: [topic] });
+        statusListener?.(stream);
+        await settle();
+        expect(service.confirmationPending()).toBe(false);
+        assertUntouched();
+      }
+      expect(bridge.showRecoveredAlarm).not.toHaveBeenCalled();
+    });
+  });
 
   function assertUntouched() {
     for (const call of [Ntfy.start, Ntfy.stop, Ntfy.clearMessages, Ntfy.requestNotificationPermission,
