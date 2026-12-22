@@ -1,4 +1,4 @@
-// node tools/check-ntfy-notification.mjs <Android beta build root>
+// node tools/check-ntfy-notification.mjs <Android beta build root> [--require-tag]
 // Read the actual plugin dependency selected by assembleBeta. This checks the
 // pre-DEX binding, not Android notification permission or physical delivery.
 import assert from 'node:assert/strict';
@@ -6,8 +6,12 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-assert.ok(process.argv[2], 'Supply the beta build root containing beta-assets and deps');
-const root = resolve(process.argv[2]);
+const args = process.argv.slice(2);
+const requireTag = args.includes('--require-tag');
+const paths = args.filter(arg => arg !== '--require-tag');
+assert.ok(paths.length === 1 && !paths[0].startsWith('--') && args.length === 1 + Number(requireTag),
+  'Supply a beta build root containing beta-assets and deps, optionally with --require-tag');
+const root = resolve(paths[0]);
 const registry = JSON.parse(readFileSync(join(root, 'beta-assets/capacitor.plugins.json'), 'utf8'));
 const plugin = registry.find(entry => entry.pkg === 'capacitor-ntfy');
 const namespace = 'io.github.coloz.capacitor.ntfy';
@@ -19,7 +23,7 @@ const javap = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, 'bin', binary)
 function bytecode(name) {
   const lines = execFileSync(javap, ['-classpath', classes, '-p', '-c', namespace + '.' + name],
     { encoding: 'utf8', windowsHide: true }).split(/\r?\n/);
-  return method => {
+  return (method, withDescriptors = false) => {
     const start = lines.findIndex(line => line.startsWith('  ') && line.endsWith(');') && line.includes(' ' + method + '('));
     assert.notEqual(start, -1, name + '.' + method);
     const instructions = [];
@@ -27,7 +31,11 @@ function bytecode(name) {
       if (!line.trim()) break;
       const comment = line.split('// ')[1];
       if (comment?.startsWith('String ')) instructions.push(comment);
-      if (comment?.startsWith('Method ')) instructions.push(comment.slice(7).split(':')[0].split('/').pop());
+      if (comment?.startsWith('Method ')) {
+        const [qualified, descriptor] = comment.slice(7).split(':');
+        const target = qualified.split('/').pop();
+        instructions.push(withDescriptors ? target + ':' + descriptor : target);
+      }
     }
     return instructions;
   };
@@ -53,12 +61,29 @@ const service = bytecode('NtfyForegroundService');
 ordered(service('handleMessage'), 'NtfyMessageJson.fromRaw', 'NtfyEventBus.messageReceived',
   'NtfyConfig.getShowNotifications', 'showMessageNotification');
 const display = service('showMessageNotification');
-ordered(display, 'String title', 'JSONObject.optString', 'NotificationCompat$Builder.setContentTitle',
+const copy = ['String title', 'JSONObject.optString', 'NotificationCompat$Builder.setContentTitle',
   'String message', 'JSONObject.optString', 'NotificationCompat$Builder.setContentText',
-  'String message', 'JSONObject.optString', 'NotificationCompat$BigTextStyle.bigText',
-  'NtfyConfig.getSignature', 'String topic', 'String id', 'NtfyNotificationTap$Companion.uri',
-  'appPendingIntent', 'NotificationCompat$Builder.setContentIntent', 'NotificationManagerCompat.notify');
+  'String message', 'JSONObject.optString', 'NotificationCompat$BigTextStyle.bigText'];
+const tap = ['appPendingIntent', 'NotificationCompat$Builder.setContentIntent'];
+const tagged = display.includes('NtfyNotificationTap$Companion.notificationTag');
+if (requireTag || tagged) {
+  // The same scoped reference is created before the builder, then reused as
+  // the message tag. Check the overload as a plain notify(int, ...) can collide.
+  ordered(display, 'String id', 'JSONObject.optString', 'NtfyConfig.getSignature', 'String topic',
+    'JSONObject.optString', 'NtfyNotificationTap$Companion.uri', ...copy, ...tap,
+    'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationTap$Companion.notificationTag',
+    'NotificationManagerCompat.notify');
+  const calls = service('showMessageNotification', true);
+  assert.deepEqual(calls.filter(call => call.startsWith('NotificationManagerCompat.notify:')),
+    ['NotificationManagerCompat.notify:(Ljava/lang/String;ILandroid/app/Notification;)V'],
+    'Expected a single tagged Android message notification');
+} else {
+  // Retain the original contract for archived, untagged builds only.
+  ordered(display, ...copy, 'NtfyConfig.getSignature', 'String topic', 'String id',
+    'NtfyNotificationTap$Companion.uri', ...tap, 'NotificationManagerCompat.notify');
+}
 assert.ok(!display.includes('String click'), 'A push click URL must not select the tap target');
 assert.ok(!display.includes('NotificationCompat$Builder.setVisibility'),
   'Review any change to the default notification privacy policy');
 console.log('Android ntfy pre-DEX contract verified: title, text, expanded text, scoped tap and default visibility.');
+if (tagged) console.log('Verified the tagged Android notification overload.');
