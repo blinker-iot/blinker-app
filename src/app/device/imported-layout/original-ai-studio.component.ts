@@ -14,6 +14,10 @@ import type { DraftEntry } from './original-draft';
 import { OriginalBoardComponent, cell, type Cell } from './original-board';
 import { checkedOriginalSkin, isOriginalImagePath, originalSkin, type OriginalSkin } from './imported-document';
 
+// Keep the anonymous component request aligned with the gateway's default.
+// Deployments can impose a lower limit, so a local match never implies acceptance.
+const maxComponentRequestBytes = 32 * 1024;
+
 const interrupted = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
 
 @Component({
@@ -181,7 +185,8 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     this.confirmingReplacement = undefined;
     this.clearCopy();
     const prompt = this.prompt.trim() || '保留所有组件，开关和操作放在前面，相关读数排在一起，使用简短的中文标题。';
-    if (prompt.length > 1200 || new TextEncoder().encode(JSON.stringify(componentRequest(prompt, this.source, 'natural'))).length > 4096) {
+    if (prompt.length > 1200 ||
+      new TextEncoder().encode(JSON.stringify(componentRequest(prompt, this.source, 'natural'))).length > maxComponentRequestBytes) {
       this.message = '组件和描述超出上限，请缩短描述或减少可见功能。当前预览已保留。';
       return;
     }
@@ -194,7 +199,15 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       this.entries = originalAiArrangement(this.endpoints, result.tiles);
     } catch (error) {
       if (this.request === controller && this.owner === this.identity()) {
-        this.message = interfaceGenerationErrorMessage(error) + (this.generated ? '当前显示上一次生成的布局。' : '');
+        const failure = error as { httpStatus?: number; status?: number; code?: string } | undefined;
+        const status = failure?.httpStatus ?? failure?.status;
+        // The gateway uses INVALID_REQUEST both for a configured body limit
+        // and for invalid component fields. Don't assume a particular cause.
+        const message = status === 413 ? '生成请求过大，请缩短描述或减少可见功能。'
+          : status === 400 && failure?.code === 'INVALID_REQUEST'
+            ? '生成请求未通过校验，请检查组件或缩短描述。'
+            : interfaceGenerationErrorMessage(error);
+        this.message = message + (this.generated ? '当前显示上一次生成的布局。' : '');
       }
     } finally {
       if (this.request === controller) {

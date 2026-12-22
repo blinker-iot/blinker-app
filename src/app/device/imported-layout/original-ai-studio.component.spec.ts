@@ -8,6 +8,7 @@ import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
 import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
 import { DataService } from '../../core/services/data.service';
+import { componentRequest, InterfaceGenerationService } from '../../sections/device/device-uic/interface-generation.service';
 import { readOriginalDocument } from './imported-document';
 import type { DraftEntry } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -462,14 +463,73 @@ describe('original layout generation from visible capabilities', () => {
     t.http.expectNone(API.INTERFACE_GENERATE);
   });
 
+  it.each([45, 64])('generates %i original Chinese readouts beyond the previous 4 KiB limit', async count => {
+    const t = await mount();
+    const endpoints = Array.from({ length: count }, (_, i) => ({ ...num, key: 'private-sensor-' + i, id: i + 1 }));
+    t.set('endpoints', endpoints);
+    t.page.prompt = count === 45 ? '🌱'.repeat(600) : '温度优先'.repeat(300);
+    expect(t.page.prompt.length).toBe(1200);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    const wire = JSON.stringify(request.request.body);
+    expect(new TextEncoder().encode(wire).length).toBeGreaterThan(4096);
+    expect(wire).not.toContain('private-sensor-');
+    expect(request.request.body.widgets).toHaveLength(count);
+    const widgets = endpoints.map((_, i) => ({
+      id: 'original-' + (i + 1), title: '温室土壤湿度 ' + (i + 1), width: 4, emphasized: false,
+    })).reverse();
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets } }));
+    await pending;
+    expect(t.page.generated).toBe(true);
+    expect(t.page.entries.map(entry => entry.widget.key)).toEqual(endpoints.map(e => e.key).reverse());
+    expect(t.page.entries[0].widget).toMatchObject({ type: 'num', t0: '温室土壤湿度 ' + count, uni: '°C' });
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('counts serialized UTF-8 bytes at the inclusive 32 KiB limit and keeps the last preview', async () => {
+    const t = await mount();
+    t.page.prompt = '灯光';
+    // Real titles are capped separately. Pad the anonymous test source only
+    // to exercise the request boundary without weakening the endpoint limits.
+    const source = t.page['source'];
+    const byteLength = () => new TextEncoder().encode(JSON.stringify(componentRequest(t.page.prompt, source, 'natural'))).length;
+    source[0].title += 'x'.repeat(32768 - byteLength());
+    expect(byteLength()).toBe(32768);
+    await generateOnce(t);
+    const previous = t.page.entries;
+    source[0].title += 'x';
+    expect(byteLength()).toBe(32769);
+    await t.page.generate();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain('超出上限');
+  });
+
+  it.each([400, 413])('keeps the previous proposal if a deployment rejects the request with %i', async httpStatus => {
+    const t = await mount();
+    await generateOnce(t);
+    const previous = t.page.entries;
+    const send = vi.spyOn(TestBed.inject(InterfaceGenerationService), 'generate').mockRejectedValueOnce({
+      httpStatus, code: httpStatus === 400 ? 'INVALID_REQUEST' : 'REQUEST_TOO_LARGE',
+    });
+    await t.page.generate();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(t.page.entries).toBe(previous);
+    expect(t.page.message).toContain('缩短描述');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.page.message).not.toMatch(/权限|额度|INVALID_REQUEST|REQUEST_TOO_LARGE/);
+  });
+
   it('keeps the basic preview on oversized requests and invalid proposals', async () => {
     const t = await mount();
     t.set('endpoints', Array.from({ length: 45 }, (_, i) => ({ ...num, key: 'x' + i, id: i + 1 })));
-    t.page.prompt = '🌱'.repeat(600);
+    t.page.prompt = '🌱'.repeat(600) + '中';
+    expect(t.page.prompt.length).toBe(1201);
     await t.page.generate();
     t.http.expectNone(API.INTERFACE_GENERATE);
     expect(t.page.message).toContain('超出上限');
     t.set('endpoints', [sw]);
+    t.page.prompt = '';
     const pending = t.page.generate();
     t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
     await pending;
