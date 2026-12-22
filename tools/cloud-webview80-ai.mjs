@@ -19,8 +19,8 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     const source = old ? input.widgets : input.manifest;
     assert.ok(source.length >= 2);
     const call = ++counts[old ? 'generate' : 'workflow'];
-    assert.ok(call <= (old ? 2 : 4));
-    const prefix = old ? '旧读数' : call === 3 ? '尾包读数' : call === 4 ? '迟到读数' : '新读数';
+    assert.ok(call <= (old ? 3 : 4));
+    const prefix = old ? (call === 3 ? '改写读数' : '旧读数') : call === 3 ? '尾包读数' : call === 4 ? '迟到读数' : '新读数';
     const widgets = source.map(({ id }, i) => ({
       id, title: prefix + (i + 1), width: 4,
       ...(old ? { emphasized: false } : { type: 'value', variant: 'number', appearance: 'default' }),
@@ -29,9 +29,14 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     const proposal = { summary: '离线验证', widgets };
     let body = old ? JSON.stringify({ type: 'complete', data: proposal }) :
       ['draft', 'complete'].map(type => JSON.stringify({ type, round: 1, data: { proposal } })).join('\n');
+    if (old && call !== 2) {
+      const first = { ...widgets[0] };
+      if (call === 3) first.title = '预览读数';
+      body = JSON.stringify({ type: 'preview', data: { summary: '', widgets: [first] } }) + '\n' + body;
+    }
     // A response can contain a valid-looking proposal followed by an illegal
     // record after completion. Neither the draft nor the final may replace it.
-    if (call === 3) body += '\n' + JSON.stringify({ type: 'draft', round: 1, data: { proposal } });
+    if (!old && call === 3) body += '\n' + JSON.stringify({ type: 'draft', round: 1, data: { proposal } });
     if (call === 4) {
       await gate;
       // Chromium can already have dropped the intercepted request on abort.
@@ -97,6 +102,12 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     await tap(old + ' .ai');
     await has(old + ' .notice', '上一次生成');
     await has(old + ' app-original-board', '旧读数1');
+    result.step = 'a conflicting final title must not replace the accepted 2.0 preview';
+    await tap(old + ' .ai');
+    await page.waitForFunction(s => document.querySelector(s + ' .notice')?.innerText.includes('上一次生成')
+      && !document.querySelector(s + ' .ai')?.disabled, {}, old);
+    await has(old + ' app-original-board', '旧读数1');
+    assert.doesNotMatch(await page.$eval(old + ' app-original-board', el => el.innerText), /预览读数|改写读数/);
     result.step = 'cancel local apply and check preview';
     await tap('.original-apply .start');
     await waitVisible('.original-apply .confirm');
@@ -108,7 +119,7 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     result.step = 'verify local 2.0 layout';
     await has('app-device app-original-board', '旧读数1');
     assert.deepEqual(await savedDraft(), [true]);
-    assert.deepEqual(counts, { workflow: 4, generate: 2 });
+    assert.deepEqual(counts, { workflow: 4, generate: 3 });
     const editor = 'app-device app-imported-layout';
     const inline = editor + ' .draft-paste app-original-layout-paste';
     const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temperature¨¨t0¨¨待确认温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';

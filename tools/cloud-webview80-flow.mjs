@@ -245,6 +245,10 @@ async function intercept(request) {
   }
   if (testSharing && name === api + '/shares' && method === 'GET') {
     result.ownerReads = (result.ownerReads ?? 0) + 1;
+    if (simulateAccepted && !testRevoked && !result.ownerReadInterrupted) {
+      result.ownerReadInterrupted = true;
+      return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
+    }
     // A stale directory can still call a past-deadline link pending. Its
     // disappearance alone must never count as a new member.
     return ok({ logicalDeviceId: id, invitations: [
@@ -446,7 +450,7 @@ try {
       const events = JSON.parse(text.slice(text.indexOf('{'))).events;
       const codes = events.filter(e => e.kind === 'ai').map(e => e.code);
       return { codes, overflow: el.closest('main').scrollWidth > innerWidth,
-        leaked: /旧读数|新读数|待确认温度|尾包读数|离线验证|undeclared-widget/.test(text) };
+        leaked: /旧读数|新读数|待确认温度|尾包读数|预览读数|改写读数|离线验证|undeclared-widget/.test(text) };
     });
     assert.deepEqual(await inspect(), { codes: [], overflow: false, leaked: false });
     result.step = 'include only AI outcome codes after the gateway advertises support';
@@ -455,10 +459,10 @@ try {
     result.generationFeedback = await inspect();
     assert.deepEqual(result.generationFeedback, { codes: [
       'AI_WORKFLOW_SUCCESS', 'AI_WORKFLOW_INVALID_RESPONSE', 'AI_WORKFLOW_INVALID_RESPONSE',
-      'AI_WORKFLOW_CANCELLED', 'AI_GENERATE_SUCCESS', 'AI_GENERATE_INVALID_RESPONSE',
+      'AI_WORKFLOW_CANCELLED', 'AI_GENERATE_SUCCESS', 'AI_GENERATE_INVALID_RESPONSE', 'AI_GENERATE_INVALID_RESPONSE',
     ], overflow: false, leaked: false });
     assert.equal(screenQueries, 2);
-    assert.deepEqual(result.ai, { workflow: 4, generate: 2, confirmedOnly: true, preservedDraft: true });
+    assert.deepEqual(result.ai, { workflow: 4, generate: 3, confirmedOnly: true, preservedDraft: true });
     await tap('input[name=includeDiagnostics]');
     assert.equal(await page.$('.generation-summary, .diagnostics-preview'), null);
   }
@@ -748,6 +752,30 @@ try {
       await tap('app-device ion-back-button');
       await waitText(linked, title);
       result.cachedLayout = true;
+      result.step = 'open the saved pending garden canvas read-only after an offline cold start';
+      await tap(garden);
+      await page.waitForFunction(s => {
+        const root = document.querySelector(s);
+        const state = root && root.querySelector('.original-state');
+        return root && (root.querySelector('.notice[role=alert]') || (state && state.innerText.includes('离线预览')));
+      }, {}, detail);
+      assert.equal(await page.$eval(detail, el => {
+        const error = el.querySelector('.notice[role=alert]');
+        return error ? error.innerText : '';
+      }), '');
+      await waitText(oldBoard, '花园温度');
+      assert.equal(await page.$$eval(oldBoard + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
+      assert.equal(await page.$(detail + ' .get-key'), null);
+      await tap(detail + ' button.more');
+      await waitText(detail + ' .original-menu', '设备资料');
+      assert.equal(await page.$eval(detail + ' .original-menu', el => el.querySelectorAll('.edit-layout,.original-action').length), 0);
+      await tap(detail + ' .original-menu button:last-child');
+      await waitVisible(info + ' .close-info');
+      assert.equal(await page.$(info + ' app-original-layout-paste'), null);
+      await tap(info + ' .close-info');
+      await tap(detail + ' ion-back-button');
+      await waitText(garden, second.snapshot.displayName);
+      result.pendingCanvasOffline = true;
     }
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
     result.migration = stats;
@@ -899,7 +927,19 @@ try {
     result.step = 'owner refresh';
     const beforeReads = result.ownerReads;
     simulateAccepted = true;
+    if (!testRevoked) {
+      result.step = 'show the last confirmed owner state and a retry during the outage';
+      const warning = 'app-share-manager .error-notice[role=alert]';
+      await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('暂未刷新'), { timeout: 14000 }, warning);
+      assert.equal(result.ownerReadInterrupted, true);
+      assert.equal(await page.$eval(warning + ' button', el => !el.disabled && el.innerText.includes('重试')), true);
+      assert.equal(await page.$eval(row, el => el.innerText.includes('1 条邀请待接受')
+        && !!el.querySelector('.fa-triangle-exclamation') && el.scrollWidth <= el.clientWidth), true);
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('有人已接受')), false);
+      result.step = 'recover the accepted member automatically without reopening the page';
+    }
     await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 位成员'), {timeout: 14000}, row);
+    assert.equal(await page.$('app-share-manager .error-notice[role=alert]'), null);
     assert.equal(await page.$eval(row, el => el.innerText.includes('待接受')), false);
     await page.waitForFunction(() => document.body.innerText.includes('有人已接受'), {timeout: 4000});
     assert.ok(result.ownerReads > beforeReads);
