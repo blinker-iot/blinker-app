@@ -1,6 +1,7 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
-// A temporary blank profile, no backend, no existing sessions, no real devices.
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Blank profiles only, no existing sessions or real devices. The --sharing-pair
+// case uses a disposable loopback gateway for sharing and inbox routes.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -19,6 +20,8 @@ if (testPair) args.pop();
 const testSeries = args.at(-1) === '--original-series';
 const testHistory = testSeries || args.at(-1) === '--original-history';
 const testFirst = testHistory || args.at(-1) === '--first-device';
+const browserPair = args.at(-1) === '--sharing-pair';
+if (browserPair) args.pop();
 const testExisting = args.at(-1) === '--sharing-existing';
 const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
 const consolePaste = args.at(-1) === '--sharing-paste-console';
@@ -88,9 +91,10 @@ const puppeteer = require(driver);
 const origin = 'http://localhost';
 const gateway = 'https://iot.yiyu.pro';
 const email = 'sensor-demo@example.invalid';
+const guestEmail = 'guest@example.invalid';
 const code = '010203';
-const id = 'device_00000000-0000-4000-8000-000000000015';
-const name = '演示传感器';
+const id = browserPair ? 'device_22222222-2222-4222-8222-222222222222' : 'device_00000000-0000-4000-8000-000000000015';
+const name = browserPair ? 'Cloud Lab🌱' : '演示传感器';
 // The text is the simulated H reading from WiFiAlarmQuickStart. This fixture
 // exercises the production WebView, not server delivery or Android permissions.
 const now = Date.now();
@@ -153,7 +157,7 @@ const fixtures = new Map([
   ['/api/v2/messages', { items: [], nextCursor: null }],
   ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
   [api + '/console', panel],
-  ...(testSharing ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
+  ...(testSharing || browserPair ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
@@ -214,12 +218,14 @@ const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/htm
 const result = { passed: false, profileRemoved: false, errors: [], rejected: [], translationRequests: [], reads: [], loginCount: 0, snapshots: [] };
 const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
   "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
-async function intercept(request) {
+let pairPeer;
+async function intercept(request, who) {
   const url = new URL(request.url());
   const name = decodeURIComponent(url.pathname);
   const method = request.method();
   const deny = () => {
-    result.rejected.push([method, url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
+    result.rejected.push([method, pairPeer ? 'unexpected-pair-route' :
+      url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
     return request.abort();
   };
   if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
@@ -242,7 +248,7 @@ async function intercept(request) {
   if (url.origin !== gateway || !name.startsWith('/api/')) return deny();
   const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
     'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
-    'Access-Control-Allow-Methods': 'GET,OPTIONS,POST',
+    'Access-Control-Allow-Methods': pairPeer ? 'GET,OPTIONS,POST,DELETE' : 'GET,OPTIONS,POST',
     'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
   if (method === 'OPTIONS') return request.respond({ status: 204, headers });
   if (offlineGateway) {
@@ -292,6 +298,13 @@ async function intercept(request) {
       retention: { maxAgeMs: 2592000000, maxRecords: 10000 },
       timeBasis: 'serverAcceptedAt', source: 'broker-state', recordedTypes: [0, 1, 2, 3, 4, 5] };
     return request.respond({ status: 200, headers, body: JSON.stringify({ message: 1000, detail }) });
+  }
+  if (pairPeer) {
+    if (await pairPeer.api(request, who, headers)) return;
+    if (who === 'guest' && method === 'GET' && name === '/api/v2/devices') return ok({ devices: [] });
+    if (who === 'guest' && method === 'GET' && name === '/api/v1/auth/me') {
+      return ok({ ...fixtures.get(name), id: 'synthetic-guest', nickname: '小明', email: guestEmail });
+    }
   }
   if (testFirst && method === 'POST' && (name === '/api/v2/devices' || name === newPath + '/device-key:reveal')) {
     const input = JSON.parse(request.postData());
@@ -407,10 +420,11 @@ async function intercept(request) {
     ] });
   }
   const firstLogin = result.loginCount === 0 && request.frame() === page.mainFrame();
-  const otherLogin = result.loginCount === 1 && ai && request.frame() === otherTab?.mainFrame();
+  const otherLogin = result.loginCount === 1 && (ai || browserPair) && request.frame() === otherTab?.mainFrame();
   if (method === 'POST' && name === '/api/v1/auth/email/login' && (firstLogin || otherLogin)) {
     const body = JSON.parse(request.postData());
-    if (body.email !== email || body.code !== code) return deny();
+    const expectedEmail = browserPair && otherLogin ? guestEmail : email;
+    if (body.email !== expectedEmail || body.code !== code) return deny();
     result.loginCount++;
     return ok({ access_token: 'fixture-only', refresh_token: 'fixture-refresh', token_type: 'bearer' });
   }
@@ -456,15 +470,15 @@ async function capture(label) {
   result.snapshots.push({ label, ...state, screenHash: digest(await page.screenshot()) });
   return state;
 }
-async function openIsolatedTab() {
-  const page = await browser.newPage();
+async function openIsolatedTab(context = browser, who = 'owner') {
+  const page = await context.newPage();
   await page.setViewport({ width: smallRecovery ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(9000);
   await page.setRequestInterception(true);
   const cdp = await page.target().createCDPSession();
   await cdp.send('Network.setBypassServiceWorker', { bypass: true });
   page.on('pageerror', e => result.errors.push(e.message.slice(0, 132)));
-  page.on('request', request => intercept(request).catch(async e => {
+  page.on('request', request => intercept(request, who).catch(async e => {
     result.errors.push(e.message.slice(0, 132));
     await request.abort().catch(() => {});
   }));
@@ -494,6 +508,10 @@ try {
     env: { ...process.env, TEMP: profile, TMP: profile }, args });
   result.engine = await browser.version();
   assert.match(result.engine, /^HeadlessChrome\/80\./);
+  if (browserPair) {
+    const { startSharePair } = await import('./cloud-webview80-sharing-pair.mjs');
+    pairPeer = await startSharePair();
+  }
   page = await openIsolatedTab();
   result.step = 'login';
   const navigation = page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
@@ -1248,6 +1266,11 @@ try {
     assert.equal(result.receipts, 1);
     result.alarm = 'reopened-before-receipt-marked-once';
   }
+  if (browserPair) {
+    const { runSharingPair } = await import('./cloud-webview80-sharing-pair.mjs');
+    otherTab = await openIsolatedTab(await browser.createIncognitoBrowserContext(), 'guest');
+    await runSharingPair({ owner: page, guest: otherTab, pair: pairPeer, result, tap, waitVisible, origin, email: guestEmail, code });
+  }
   if (testSharing) {
     if (testRevoked) {
       fixtures.set('/api/v2/shares/received', { devices: [] });
@@ -1402,20 +1425,31 @@ try {
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
   assert.ok(result.snapshots.every(s => !s.errors.length));
-  assert.equal(result.loginCount, ai && !manyWidgets ? 2 : 1);
+  assert.equal(result.loginCount, browserPair || (ai && !manyWidgets) ? 2 : 1);
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.rejected, []);
+  if (pairPeer) await pairPeer.verify();
   result.passed = true;
 } catch (error) {
   process.exitCode = 1;
   result.failure = error.message.slice(0, 180);
-  if (page && !page.isClosed()) {
+  if (pairPeer) {
+    result.pair = { ...pairPeer.counts };
+    for (const side of [page, otherTab]) {
+      if (side && !side.isClosed()) result.snapshots.push(await side.evaluate(() => ({
+        path: location.pathname.split('/')[1], alert: !!document.querySelector('ion-alert'),
+        controls: Array.from(document.querySelectorAll('ion-page, .ion-page:not(.ion-page-hidden)')).map(e => e.tagName).slice(0, 6),
+        buttons: Array.from(document.querySelectorAll('button,ion-button')).filter(b => b.offsetWidth).map(b => b.className).slice(0, 10),
+      })).catch(() => ({})));
+    }
+  } else if (page && !page.isClosed()) {
     result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
   }
 } finally {
   finishRefresh();
   confirmAlarm();
   if (browser) await browser.close();
+  if (pairPeer) await pairPeer.close();
   assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
   fs.rmSync(checked(profile), { recursive: true, force: false, maxRetries: 4, retryDelay: 180 });
   result.profileRemoved = !fs.existsSync(profile);
