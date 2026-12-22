@@ -83,5 +83,6 @@ test('message presentation retains every existing action, retry and deployment g
  assert.match(readDetail,/inSession \?\? \{ epoch \};\s*this\.readAttempts\.set\(item\.id, attempt\);/);
  assert.equal(readDetail.match(/this\.messageService\.markRead\(/g)?.length, 1);
  assert.match(readDetail,/attempt\.pending \?\?= this\.messageService\.markRead\(item\.id\);\s*const result = await attempt\.pending;/);
+ assert.match(readDetail,/this\.readAttempts\.set\(item\.id, attempt\);[\s\S]*?attempt\.pending \?\?= this\.messageService\.markRead\(item\.id\);\s*const result = await attempt\.pending;/);
  assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

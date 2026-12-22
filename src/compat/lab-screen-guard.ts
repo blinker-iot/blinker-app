@@ -1,5 +1,5 @@
 export interface LabScreenGuard {
-  wake(reason?: 'navigation'): void;
+  wake(): void;
   dispose(): void;
   state(): { active: boolean; disposed: boolean; shifts: number; idleMs: number };
 }
@@ -126,9 +126,11 @@ export function installLabScreenGuard(doc: Document, win: Window,
   // show() focuses the guard itself, which can move focus out of an iframe.
   // Only a subsequent user gesture should dismiss that surface.
   const resume = () => { if (!active) wake(); };
+  const notificationTap = () => wake('navigation');
   const events = ['pointerdown', 'pointermove', 'touchstart', 'touchmove', 'click', 'keydown', 'input', 'wheel'];
   for (const name of events) doc.addEventListener(name, activity, { capture: true, passive: false });
   doc.addEventListener('visibilitychange', visible);
+  win.addEventListener('blinker-notification-tap', notificationTap);
   win.addEventListener('resize', measure); win.addEventListener('focus', resume); win.addEventListener('blur', suspend);
   const motionPreference = () => {
     win.clearInterval(motion); motion = undefined;
@@ -143,6 +145,7 @@ export function installLabScreenGuard(doc: Document, win: Window,
       disposed = true; hide();
       for (const name of events) doc.removeEventListener(name, activity, true);
       doc.removeEventListener('visibilitychange', visible);
+      win.removeEventListener('blinker-notification-tap', notificationTap);
       win.removeEventListener('resize', measure); win.removeEventListener('focus', resume); win.removeEventListener('blur', suspend);
       reducedMotion?.removeListener(motionPreference);
       root.remove(); badge.remove();
