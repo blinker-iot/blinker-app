@@ -25,7 +25,7 @@ import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/mod
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -64,6 +64,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   protected loading = false;
   private memberWatch?: Subscription;
   private memberCursor = 0;
+  private readonly pollRetries = new OwnerPollRetries();
   private ownerWake?: { current: () => boolean; remaining: Set<string> };
   private readonly removedVersions = new Map<string, Map<string, number>>();
   private receivedRead?: object;
@@ -170,6 +171,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (!active) {
         this.inboxPause++;
         this.inboxWake = undefined;
+        this.pollRetries.clear();
       }
       this.scheduleInvitationExpiry();
       if (active && this.visible) this.cd.markForCheck();
@@ -271,6 +273,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.memberCursor = 0;
+    this.pollRetries.clear();
     this.ownerWake = undefined;
     this.staleOwners.clear();
     this.receivedError = '';
@@ -321,10 +324,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (wake) for (const id of wake.remaining) if (!visible.has(id)) wake.remaining.delete(id);
       for (const id of this.staleOwners) if (!visible.has(id)) {
         this.staleOwners.delete(id);
+        this.pollRetries.clear(id);
         this.cd.markForCheck();
       }
     }
-    const id = wake?.remaining.values().next().value ?? (pending.length ? pending[this.memberCursor++ % pending.length] : undefined);
+    const polling = new Set(pending);
+    const candidates = ids.filter(id => polling.has(id) || this.pollRetries.due(id));
+    const id = wake?.remaining.values().next().value ??
+      (candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
     if (!id) return;
     const before = this.shareData.byDevice[id];
     const applicable = () => ready() && this.ownerWake === wake && this.shareData.byDevice[id] === before
@@ -336,6 +343,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (!applicable()) return;
       // Retain the failed check for the watcher's backoff, behind other devices.
       if (wake?.remaining.delete(id)) wake.remaining.add(id);
+      else this.pollRetries.failed(id, polling.has(id), () => current() && active() && this.shareData.byDevice[id] === before);
       this.staleOwners.add(id);
       this.cd.markForCheck();
       throw error;
@@ -350,10 +358,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.dataService.share = { ...this.shareData, byDevice: { ...this.shareData.byDevice, [id]: access } };
     this.scheduleInvitationExpiry();
     this.cd.markForCheck();
-    if (hasNewShareMember(before, access)) {
-      const name = this.deviceDataDict[id]?.config?.customName || this.text('DEVICE');
-      void this.notices.showToast(this.text('ACCEPTED', { name }));
-    }
+    if (hasNewShareMember(before, access)) this.announceMember(id);
+  }
+
+  private announceMember(id: string): void {
+    const name = this.deviceDataDict[id]?.config?.customName || this.text('DEVICE');
+    void this.notices.showToast(this.text('ACCEPTED', { name }));
   }
 
   private resetReceivedRefresh(): void {
@@ -714,19 +724,22 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
     const removed = this.removedVersions.get(next.logicalDeviceId) ?? new Map<string, number>();
     const snapshot = reconcileOwnerShares(next, before, removed);
+    this.pollRetries.clear(next.logicalDeviceId);
     if (removed.size) this.removedVersions.set(next.logicalDeviceId, removed);
     else this.removedVersions.delete(next.logicalDeviceId);
     return snapshot;
   }
 
-  retryShares(): void {
-    if (!this.loading && this.visible && this.authenticated) void this.loadShares();
+  async retryShares(): Promise<void> {
+    if (!this.loading && this.visible && this.authenticated) await this.loadShares(this.tab === 'sharing');
   }
 
-  async loadShares(): Promise<void> {
+  async loadShares(manual = false): Promise<void> {
     this.resetReceivedRefresh();
     const generation = ++this.loadGeneration, epoch = this.dataService.sessionEpoch;
-    const current = this.scopeSession();
+    const sameSession = this.scopeSession(), pause = this.inboxPause;
+    const current = () => sameSession() && (!manual || (this.visible && this.inboxPause === pause &&
+      this.visibility?.active.value !== false));
 
     if (!this.authenticated) {
       this.loading = false;
@@ -757,6 +770,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       const visible = new Set(this.shareableDeviceList);
       for (const id of this.staleOwners) if (!visible.has(id)) this.staleOwners.delete(id);
       const byDevice = { ...this.shareData.byDevice };
+      let joined: string | undefined;
       ownerShares.forEach((result, i) => {
         const id = owners[i];
         if (!visible.has(id) || initial[id] !== byDevice[id]) return;
@@ -765,12 +779,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
           return;
         }
         byDevice[id] = this.ownerSnapshot(result.value, initial[id]);
+        if (manual && !joined && hasNewShareMember(initial[id], byDevice[id])) joined = id;
         this.staleOwners.delete(id);
         // A newer push replaces the sweep and must still get its own read.
         if (wake && this.ownerWake === wake) wake.remaining.delete(id);
       });
       if (wake && this.ownerWake === wake && !wake.remaining.size) this.ownerWake = undefined;
       this.dataService.share = { ...this.shareData, byDevice };
+      if (joined && this.tab === 'sharing') this.announceMember(joined);
       if (received.status === 'fulfilled') received.value();
       this.receivedError = received.status === 'rejected' ? this.text('PARTIAL') : '';
     } finally {

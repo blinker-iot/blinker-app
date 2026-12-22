@@ -23,7 +23,7 @@ import { shareInvitationLink } from 'src/app/core/device-v2/sharing/invitation-l
 import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { DataService } from 'src/app/core/services/data.service';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2SharingService, hasNewShareMember, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, OwnerPollRetries, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2BleService } from 'src/app/core/services/device-v2-ble.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { environment } from 'src/environments/environment';
@@ -128,6 +128,8 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private entered = false;
   private memberWatch?: Subscription;
   private pendingMemberHint?: () => boolean;
+  private readonly pollRetries = new OwnerPollRetries();
+  private foregroundEpoch = 0;
   private readonly removedGrantVersions = new Map<string, number>();
   private loadSubscription?: Subscription;
   private sessionSubscription?: Subscription;
@@ -186,6 +188,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   ngOnInit(): void {
     this.bindDevice();
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      if (!active) {
+        this.foregroundEpoch++;
+        this.pollRetries.clear();
+      }
       this.scheduleInvitationExpiry();
       if (active && this.ownerView) this.cd.markForCheck();
     });
@@ -297,12 +303,15 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const ready = () => current() && active() && generation === this.readGeneration && this.access === before
       && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen
       && (!this.alert || this.alert === this.invitationCopyAlert);
-    if (!ready() || (!pending?.() && !this.pendingShares.length && !this.invitationLink)) return;
+    if (!ready()) return;
+    const waiting = !!this.pendingShares.length || !!this.invitationLink;
+    if (!pending?.() && !waiting && !this.pollRetries.due(this.id)) return;
     let access: DeviceV2OwnerShares;
     try {
       access = await this.sharing.listDevice(this.id);
     } catch (error) {
       if (ready()) {
+        if (!pending?.()) this.pollRetries.failed(this.id, waiting, () => current() && active() && this.access === before);
         this.membersError = '共享成员暂未刷新，请重试。';
         this.cd.markForCheck();
       }
@@ -311,10 +320,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
     if (!ready()) return;
     if (this.pendingMemberHint === pending) this.pendingMemberHint = undefined;
-    const stored = this.storeAccess(access);
+    this.storeAccess(access, true);
     this.membersError = '';
     this.cd.markForCheck();
-    if (hasNewShareMember(before, stored)) void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
   }
 
   ionViewWillLeave(): void {
@@ -328,6 +336,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.pendingMemberHint = undefined;
+    this.pollRetries.clear();
     this.removedGrantVersions.clear();
     this.pageEpoch++;
     this.readGeneration++;
@@ -486,7 +495,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   }
 
   async retryMembers(): Promise<void> {
-    if (!this.busyId && !this.membersLoading) await this.refresh();
+    if (!this.busyId && !this.membersLoading) await this.refresh(true);
   }
 
   async refreshLink(): Promise<void> {
@@ -843,8 +852,10 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     }
   }
 
-  private storeAccess(access: DeviceV2OwnerShares): DeviceV2OwnerShares {
-    access = reconcileOwnerShares(access, this.access, this.removedGrantVersions);
+  private storeAccess(access: DeviceV2OwnerShares, notify = false): DeviceV2OwnerShares {
+    const before = this.access;
+    access = reconcileOwnerShares(access, before, this.removedGrantVersions);
+    this.pollRetries.clear(this.id);
     // A consumed or cancelled invitation cannot become pending again. Some
     // directories retain terminal rows, and a later read may lag a DELETE.
     for (const item of access.invitations) {
@@ -862,6 +873,9 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       byDevice: { ...this.dataService.share.byDevice, [this.id]: access },
     };
     this.scheduleInvitationExpiry();
+    if (notify && this.entered && hasNewShareMember(before, access)) {
+      void this.notices.showToast('有人已接受分享邀请，成员列表已更新');
+    }
     return access;
   }
 
@@ -882,22 +896,24 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       previous.shareId === id && previous.version <= grant.version ? { ...previous, ...grant } : previous) });
   }
 
-  private async refresh(): Promise<DeviceV2OwnerShares | undefined> {
+  private async refresh(manual = false): Promise<DeviceV2OwnerShares | undefined> {
     if (!this.ownerView) return;
 
     const current = this.scope(), before = this.access;
-    const generation = ++this.readGeneration;
+    const generation = ++this.readGeneration, foreground = this.foregroundEpoch;
+    const applicable = () => current() && generation === this.readGeneration && this.access === before
+      && (!manual || (foreground === this.foregroundEpoch && this.visibility?.active.value !== false));
     this.membersLoading = true;
     this.membersError = '';
 
     try {
       const access = await this.sharing.listDevice(this.id);
 
-      if (!current() || generation !== this.readGeneration || this.access !== before) return;
+      if (!applicable()) return;
 
-      return this.storeAccess(access);
+      return this.storeAccess(access, manual);
     } catch {
-      if (current() && generation === this.readGeneration && this.access === before) {
+      if (applicable()) {
         this.membersError = '共享成员暂不可用，请重试。';
       }
     } finally {

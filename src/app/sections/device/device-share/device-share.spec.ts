@@ -270,6 +270,66 @@ describe('DeviceSharePage sharing contract', () => {
       } finally { f.page.ngOnDestroy(); }
     });
 
+  it.each(['accepted', 'revoked', 'offline'])('finishes a missed fallback poll across local expiry (%s)', async result => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.share.byDevice = { 'device-one': ownerList({ ...pending, expiresAt: Date.now() + 9000 }) };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+    if (result === 'offline') f.sharing.listDevice.mockRejectedValue(Error('offline'));
+    else f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: result === 'accepted' ? [member] : [] });
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(14999);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.membersError).toContain('重试');
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.activeShares).toEqual(result === 'accepted' ? [member] : []);
+      expect(!!f.page.membersError).toBe(result === 'offline');
+      await vi.advanceTimersByTimeAsync(180000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(result === 'offline' ? 3 : 2);
+      expect(f.notices.showToast).toHaveBeenCalledTimes(result === 'accepted' ? 1 : 0);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['retry', 'pause', 'account'])('publishes a manual retry only for the original foreground owner (%s)', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), push = new Subject<string>();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+      { messageIds$: push, inboxRecovered$: new Subject() } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    let finish!: (value: unknown) => void;
+    const active = { ...ownerList(), shares: [member] };
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'))
+      .mockReturnValueOnce(new Promise(done => { finish = done; })).mockResolvedValue(active);
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.page.membersError).toContain('重试');
+      const retry = f.page.retryMembers();
+      push.next('member');
+      if (mode === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+      if (mode === 'pause') { f.active.next(false); f.active.next(true); }
+      finish(active);
+      await retry;
+      if (mode === 'retry') {
+        expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+        await vi.advanceTimersByTimeAsync(15000);
+        expect(f.page.activeShares).toEqual([member]);
+        expect(f.notices.showToast).toHaveBeenCalledOnce();
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(3);
+      } else {
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+        expect(f.page.activeShares).toEqual([]);
+      }
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('indicates a stale member list on a failed live check and clears it only on recovery', async () => {
     const f = fixture();
     f.data.share.byDevice = { 'device-one': ownerList(pending) };

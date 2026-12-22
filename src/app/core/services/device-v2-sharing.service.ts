@@ -63,6 +63,31 @@ export function hasNewShareMember(before: DeviceV2OwnerShares | undefined, after
     !before.shares.some(old => old.state === 'active' && old.shareId === member.shareId));
 }
 
+// A failed poll can span the local invitation deadline. The recipient may
+// already have accepted, so keep two more chances on the watcher's existing
+// backoff. Expiry by itself never starts reads and cannot establish a grant.
+export class OwnerPollRetries {
+  private readonly checks = new Map<string, { remaining: number; current: () => boolean }>();
+
+  due(id: string): boolean {
+    const check = this.checks.get(id);
+    if (check?.current()) return true;
+    this.checks.delete(id);
+    return false;
+  }
+
+  failed(id: string, wasPending: boolean, current: () => boolean): void {
+    const remaining = wasPending ? 2 : (this.checks.get(id)?.remaining ?? 0) - 1;
+    if (remaining > 0) this.checks.set(id, { remaining, current });
+    else this.checks.delete(id);
+  }
+
+  clear(id?: string): void {
+    if (id === undefined) this.checks.clear();
+    else this.checks.delete(id);
+  }
+}
+
 // A full owner list defines membership, but its grants can lag a confirmed
 // permission change. Scope removed versions to one device in the current view.
 export function reconcileOwnerShares(
