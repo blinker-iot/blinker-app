@@ -688,6 +688,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
 
     const epoch = this.dataService.sessionEpoch, deviceId = this.id, pageEpoch = this.pageEpoch;
 
+    const current = this.scope();
     this.busyId = 'create-invitation';
 
     if (this.pendingInvitation?.canEditConsole !== canEditConsole || this.pendingInvitation?.role !== role
@@ -730,6 +731,14 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       const latest = directory
         ? directory.invitations.find(item => item.invitationId === invitation.invitationId)
         : invitation;
+      // A directed invite has no copied link to drive polling. If its first
+      // owner read failed or lagged behind the POST, allow two read-only
+      // checks on the existing foreground watcher. Never synthesize a member.
+      if (recipientAccount && invitation.targeted && invitation.replayed === false && (!directory || !latest)
+        && !this.retiredInvitationIds.has(invitation.invitationId) && !invitationPastDeadline(invitation)) {
+        const before = this.access;
+        this.pollRetries.failed(deviceId, true, () => current() && this.access === before);
+      }
       if (!latest || latest.state !== 'pending') {
         await this.notices.showToast('该邀请已不在待接受列表，请核对共享成员');
         return;

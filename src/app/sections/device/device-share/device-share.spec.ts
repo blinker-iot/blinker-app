@@ -984,6 +984,60 @@ describe('DeviceSharePage sharing contract', () => {
     expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
   });
 
+  it.each(['accepted', 'omitted', 'offline'])(
+    'rechecks a fresh directed invitation without a push when the first list misses it (%s)', async mode => {
+      vi.useFakeTimers();
+      const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+      f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+      f.data.share.byDevice = { 'device-one': ownerList() };
+      f.sharing.createInvitation.mockResolvedValue({ ...pending, targeted: true, replayed: false });
+      if (mode === 'omitted') f.sharing.listDevice.mockResolvedValueOnce(ownerList());
+      else f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+      if (mode === 'offline') f.sharing.listDevice.mockRejectedValue(Error('offline'));
+      else f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: [member] });
+      f.page.ionViewDidEnter();
+      try {
+        await f.page.addShare('reader@example.com');
+        await f.page.savePermissions();
+        expect(f.page.invitationLink).toBe('');
+        expect(f.page.pendingShares).toEqual([]);
+        expect(f.page.activeShares).toEqual([]);
+        if (mode === 'omitted') expect(f.notices.showToast).not.toHaveBeenCalledWith(expect.stringContaining('邀请已创建'));
+        f.notices.showToast.mockClear();
+        await vi.advanceTimersByTimeAsync(4999);
+        expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+        expect(f.page.activeShares).toEqual(mode === 'offline' ? [] : [member]);
+        expect(!!f.page.membersError).toBe(mode === 'offline');
+        await vi.advanceTimersByTimeAsync(180000);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'offline' ? 3 : 2);
+        expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+        if (mode === 'offline') expect(f.notices.showToast).not.toHaveBeenCalled();
+        else expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+      } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+    });
+
+  it.each(['account', 'device', 'leave', 'replay'])(
+    'never carries a directed invitation recheck across %s', async reason => {
+      const f = fixture();
+      f.data.share.byDevice = { 'device-one': ownerList() };
+      f.sharing.createInvitation.mockResolvedValue({ ...pending, targeted: true, replayed: reason === 'replay' });
+      f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+      f.page.ionViewDidEnter();
+      try {
+        const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+        await f.page.addShare('reader@example.com');
+        await f.page.savePermissions();
+        if (reason === 'account') f.data.auth = { uuid: 'other' };
+        if (reason === 'device') f.page.id = 'device-two';
+        if (reason === 'leave') f.page.ionViewWillLeave();
+        await check(false, () => true);
+        expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+        expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+      } finally { f.page.ngOnDestroy(); }
+    });
+
   it('never reports a directed invitation as delivered when the pending directory omits it', async () => {
     const f = fixture();
     f.sharing.createInvitation.mockResolvedValue({ ...pending, targeted: true, replayed: true });
