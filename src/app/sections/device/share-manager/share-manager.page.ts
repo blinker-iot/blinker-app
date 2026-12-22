@@ -65,7 +65,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private memberWatch?: Subscription;
   private memberCursor = 0;
   private readonly pollRetries = new OwnerPollRetries();
-  private ownerWake?: { current: () => boolean; remaining: Set<string> };
+  private ownerWake?: { current: () => boolean; remaining: Set<string>; loadGeneration: number };
   private readonly removedVersions = new Map<string, Map<string, number>>();
   private receivedRead?: object;
   private receivedWake?: () => boolean;
@@ -220,8 +220,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     // even when the user switches back before a request finishes.
     if (this.ownerWake) this.ownerWake = { ...this.ownerWake, remaining: new Set(this.ownerWake.remaining) };
     this.resetReceivedRefresh();
-    // An entry read already includes both the received list and the inbox.
-    if (tab === 'received' && !this.loading) void this.refreshReceived();
+    // The entry read includes both tabs, but a push received since it started
+    // can invalidate its recipient snapshot even before the user switches tabs.
+    if (tab === 'received') {
+      if (!this.loading) void this.refreshReceived();
+      else if (this.ownerWake?.loadGeneration === this.loadGeneration) void this.refreshReceived(this.ownerWake.current);
+    }
   }
 
   ionViewWillEnter(): void {
@@ -295,14 +299,16 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     const now = Date.now();
     const pending = ids.filter(id => this.shareData.byDevice[id]?.invitations?.some(
       item => item.state === 'pending' && !invitationPastDeadline(item, now)));
+    const polling = new Set(pending);
     // A hint carries no device ID. Keep a single bounded sweep through visible
     // owners, including those without an invitation. Repeated hints coalesce.
     if (this.ownerWake && !this.ownerWake.current()) this.ownerWake = undefined;
     if (hint) {
-      const remaining = this.ownerWake?.remaining ?? new Set<string>();
-      for (const id of pending) remaining.add(id);
-      for (const id of ids) remaining.add(id);
-      this.ownerWake = { current: () => current() && active(), remaining };
+      // Revisit pending links before unrelated devices on a new hint. Keep
+      // unvisited pending devices ahead of those checked on the last tick.
+      const queued = [...(this.ownerWake?.remaining ?? [])];
+      const remaining = new Set([...queued.filter(id => polling.has(id)), ...pending, ...queued, ...ids]);
+      this.ownerWake = { current: () => current() && active(), remaining, loadGeneration: this.loadGeneration };
     }
     // The same hint may describe an owner change while viewing received shares.
     // Queue it above, then defer owner reads until the sharing tab is visible.
@@ -328,7 +334,6 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         this.cd.markForCheck();
       }
     }
-    const polling = new Set(pending);
     const candidates = ids.filter(id => polling.has(id) || this.pollRetries.due(id));
     const id = wake?.remaining.values().next().value ??
       (candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
@@ -341,9 +346,12 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       result = await this.sharing.listDevice(id);
     } catch (error) {
       if (!applicable()) return;
-      // Retain the failed check for the watcher's backoff, behind other devices.
-      if (wake?.remaining.delete(id)) wake.remaining.add(id);
-      else this.pollRetries.failed(id, polling.has(id), () => current() && active() && this.shareData.byDevice[id] === before);
+      // A failed device must not own the sweep forever. Give it the same two
+      // follow-ups as an expiring invitation, interleaved with ordinary polls.
+      const fromHint = wake?.remaining.delete(id);
+      if (wake && !wake.remaining.size) this.ownerWake = undefined;
+      this.pollRetries.failed(id, !!fromHint || polling.has(id),
+        () => current() && active() && this.shareData.byDevice[id] === before);
       this.staleOwners.add(id);
       this.cd.markForCheck();
       throw error;
@@ -787,7 +795,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (wake && this.ownerWake === wake && !wake.remaining.size) this.ownerWake = undefined;
       this.dataService.share = { ...this.shareData, byDevice };
       if (joined && this.tab === 'sharing') this.announceMember(joined);
-      if (received.status === 'fulfilled') received.value();
+      if (received.status === 'fulfilled' && !this.receivedWake?.()) received.value();
       this.receivedError = received.status === 'rejected' ? this.text('PARTIAL') : '';
     } finally {
       if (generation === this.loadGeneration && epoch === this.dataService.sessionEpoch) {
