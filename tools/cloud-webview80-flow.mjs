@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -11,6 +11,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 // --ai-preview covers both generations of the layout designer with fixture replies only.
+const testInputs = args.at(-1) === '--widget-inputs';
+if (testInputs) args.pop();
 const bleFirst = args.at(-1) === '--paired-ble-first';
 const testPair = bleFirst || args.at(-1) === '--paired-directory';
 if (testPair) args.pop();
@@ -1160,6 +1162,51 @@ try {
       assert.ok(result.directoryReads >= 2);
     }
     result.sharing = 'paste-cancel-refreshed-notified-returned';
+  }
+  if (testInputs) {
+    // Operate the actual preview cards. There is deliberately no live device.
+    result.step = 'numeric keyboard, step validation and dropdown preview';
+    const manager = origin + '/device-manager/' + id;
+    await page.goto(manager + '/component-preview', { waitUntil: 'domcontentloaded' });
+    const box = '.tx-in[aria-label="数值键盘输入"]', menu = '.mode-dropdown select[aria-label="下拉菜单"]';
+    await waitVisible(box);
+    await waitVisible(menu);
+    assert.deepEqual(await page.$eval(box, e => [e.type, e.inputMode, e.step]), ['number', 'decimal', '0.5']);
+    const typeValue = async (value, disabled) => {
+      await page.$eval(box, (e, value) => {
+        e.focus();
+        e.value = value;
+        e.dispatchEvent(new Event('input', { bubbles: true }));
+      }, value);
+      await page.waitForFunction((s, state) =>
+        document.querySelector(s)?.closest('app-text-widget')?.querySelector('.tx-send')?.disabled === state,
+        {}, box, disabled);
+    };
+    await typeValue('22.25', true);
+    assert.match(await page.$eval(box, e => e.closest('app-text-widget').innerText), /步长 0\.5/);
+    await typeValue('23.5', false);
+    await page.$eval(box, e => e.closest('app-text-widget').querySelector('.tx-send').click());
+    await page.waitForFunction(s => document.querySelector(s)?.closest('app-text-widget')?.innerText.includes('当前 23.5'), {}, box);
+    await page.select(menu, '省电');
+    await page.$eval(box, e => { e.blur(); e.scrollIntoView({ block: 'center' }); });
+    await capture('input-widgets');
+    assert.equal(await page.$eval(menu, e => e.value), '省电');
+    result.step = 'show both temperature widgets but keep cached settings read-only';
+    panel.capabilities.canEditConsole = true;
+    panel.layout.widgets.push({ ...panel.layout.widgets[1], title: '客厅温度', widgetId: 'sensor-second',
+      grid: { x: 4, y: 0, width: 2, height: 2 } });
+    await page.goto(manager + '/components', { waitUntil: 'domcontentloaded' });
+    await waitText('.style-targets', '客厅温度');
+    await waitText('.connection-status', '仅可查看缓存');
+    const rows = await page.$$eval('.style-target', rows => rows.map(row => {
+      const button = row.querySelector('button'), r = button.getBoundingClientRect();
+      return { label: row.innerText.trim(), top: r.top, bottom: r.bottom, disabled: button.disabled,
+        fits: r.right <= innerWidth && row.querySelector('span').getBoundingClientRect().right <= r.left };
+    }));
+    assert.equal(rows.length, 2);
+    assert.ok(rows[0].label.startsWith('1. 室温') && rows[1].label.startsWith('2. 客厅温度'));
+    assert.ok(rows.every(row => row.disabled && row.fits) && rows[0].bottom + 4 <= rows[1].top);
+    await capture('separate-widgets');
   }
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));

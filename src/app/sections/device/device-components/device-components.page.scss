@@ -132,17 +132,21 @@ main {
   color: var(--blinker-text-secondary);
 }
 
-.style-targets { padding: 0 8px 8px 16px; }
+.style-targets {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 4px 8px 10px 16px;
+}
 .style-target {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
   min-height: 48px;
   color: var(--blinker-text-secondary);
   font-size: 0.875rem;
   line-height: 1.4;
-  span { min-width: 0; overflow-wrap: anywhere; }
+  span { min-width: 0; overflow-wrap: anywhere; margin-inline-end: 8px; }
 }
 
 .style {
