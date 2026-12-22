@@ -94,13 +94,7 @@ ion-popover.device-add-popover {
     background: transparent;
 
     color: var(--blinker-text-primary);
-
-    display: grid;
-
-    grid-template-columns: 38px minmax(0, 1fr);
-
-    align-items: center;
-    gap: 10px;
+    display: block;
     text-align: left;
 
     transition: background-color 160ms cubic-bezier(.2, 0, 0, 1);
@@ -116,6 +110,15 @@ ion-popover.device-add-popover {
     }
 
     @include settings.focus-ring;
+  }
+
+  // Older Android WebViews ignore grid on the button itself.
+  .menu-row {
+    display: grid;
+    grid-template-columns: 38px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    width: 100%;
   }
 
   .menu-icon {

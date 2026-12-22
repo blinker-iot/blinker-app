@@ -1,12 +1,13 @@
 import { SimpleChange } from '@angular/core';
-import { BehaviorSubject, Subject, TimeoutError } from 'rxjs';
+import { BehaviorSubject, of, Subject, TimeoutError } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
-import type { LegacyBinding } from '../../../core/device-v2/legacy-panel';
+import { readLegacyPanel, type LegacyBinding } from '../../../core/device-v2/legacy-panel';
 import type { PanelDocument } from '../../../core/device-v2/panel-document';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import { type DeviceConsole, installConsole, installedConsoleRevision } from '../../../core/services/device-console.service';
-import type { DevicePanelRecord } from '../../../core/services/device-panel.service';
+import { DevicePanelService, type DevicePanelRecord } from '../../../core/services/device-panel.service';
+import { LegacyPanelComponent } from '../../../device/legacy-panel/legacy-panel.component';
 import type { DeviceV2PageLayoutRecord } from '../../../core/services/device-v2-page-layout.service';
 import type { EmbeddedPanelSession } from './embedded-panel-session';
 import { PanelEditorPage } from './panel-editor.page';
@@ -518,6 +519,105 @@ describe('inline panel editor borrowed-session boundary', () => {
     expect(f.saved.mock.calls[0][0]).toMatchObject({ legacyRecord: { revision: 8 } });
     expect(f.consoles.save).not.toHaveBeenCalled(); expect(f.layouts.saveCandidate).not.toHaveBeenCalled();
     expect(f.devices.sendData).not.toHaveBeenCalled(); f.noOwnedConnection();
+  });
+
+  it('round-trips a legacy edit through the panel API and reopens it in a new host with no installed cache', async () => {
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>('node:crypto');
+    const reference = { protocol: 'mqtt', source: 'legacy-source', key: 'legacy-key' };
+    // SHA-256 of ["mqtt","legacy-source","legacy-key"], independently of the route's device id.
+    const panelId = '10aa20318e802fc3876271c1d160de92214445519870634793b46d8ed2a56411';
+    const dashboard = [
+      { type: 'btn', key: 'power', mode: 1, t0: '电源', x: 0, y: 0 },
+      { type: 'num', key: 'voltage', t0: '电压', uni: 'V', x: 4, y: 8 },
+    ];
+    const device = (): BlinkerDevice => ({
+      id: 'legacy-route', deviceName: reference.key, data: {}, storage: {}, subject: new Subject(),
+      config: { mode: reference.protocol, broker: reference.source, customName: '旧设备', component: 'Layouter2Component',
+        layouter: JSON.stringify({ dashboard, config: { interfaceStyle: 'electronic' } }) },
+    });
+    const { document, bindings } = readLegacyPanel(device());
+    const customPanel = { version: 1, theme: 'dark', html: '<main>保留的自定义界面</main>' };
+    // Only serialized gateway data survives leaving the first editor.
+    let stored = JSON.stringify({ panelId, revision: 7, createdAt: 1, updatedAt: 2,
+      panel: { device: reference, document, bindings, view: 'normal', panelMode: 'normal', customPanel } });
+    const http = {
+      get: vi.fn((_url: string) => of({ data: JSON.parse(stored) })),
+      put: vi.fn((_url: string, body: { expectedRevision: number; panel: DevicePanelRecord['panel'] }) => {
+        const prior: DevicePanelRecord = JSON.parse(stored);
+        if (body.expectedRevision !== prior.revision) throw new Error('unexpected revision');
+        stored = JSON.stringify({ ...prior, panel: body.panel, revision: prior.revision + 1, updatedAt: 3 });
+        return of({ data: JSON.parse(stored) });
+      }),
+    };
+    const devices = { islocalDevice: () => false, sendData: vi.fn(), saveDeviceConfig: vi.fn() };
+    const port = { appActive: new BehaviorSubject(true), openConnection: vi.fn(), sendCommand: vi.fn() };
+    let host: LegacyPanelComponent | undefined, editor: PanelEditorPage | undefined;
+    const close = () => {
+      editor?.ionViewDidLeave(); editor?.ngOnDestroy(); host?.ngOnDestroy();
+      host = undefined; editor = undefined;
+    };
+    const open = async () => {
+      const current = device(), id = current.id!;
+      const panels = new DevicePanelService(http as never);
+      const parent = host = new LegacyPanelComponent(devices as never, panels);
+      parent.device = current;
+      parent.ngOnChanges({ device: new SimpleChange(undefined, current, true) });
+      await vi.waitFor(() => expect(parent.panelRecord).toBeDefined());
+      expect(parent.error).toBe('');
+      expect(parent.beginPanelEdit()).toBe(true);
+      const data = { auth: { uuid: 'inline-owner' }, user: { id: 'inline-owner' }, sessionEpoch: 1, device: { dict: { [id]: current } } };
+      const page = editor = new PanelEditorPage({ snapshot: { paramMap: { get: () => id } } } as never,
+        data as never, devices as never, port as never, {} as never, {} as never, {} as never,
+        { showToast: vi.fn() } as never, { theme: 'light' } as never, { markForCheck: vi.fn(), detectChanges: vi.fn() } as never,
+        panels, new PanelWidgetEditorContextService(), {} as never);
+      page.embeddedSession = parent.panelEditSession;
+      page.hostRevision = parent.panelRecord!.revision;
+      page.saved.subscribe(saved => parent.acceptPanelEdit(saved));
+      page.ngOnInit();
+      expect(page.editingAllowed).toBe(true);
+      return { page, parent, current, panels };
+    };
+    vi.stubGlobal('crypto', webcrypto);
+    try {
+      const first = await open();
+      first.page.updateWidget({ ...first.page.document!.widgets[1], title: '电池电压' });
+      first.page.startDrag();
+      first.page.moveDrag({ from: 'legacy-1', to: 'legacy-0' });
+      first.page.finishDrag(false);
+      const edited = structuredClone(first.page.document!);
+      expect(edited.widgets[0]).toMatchObject({ title: '电池电压', endpointKey: 'voltage', grid: { x: 0, y: 0 } });
+      expect(await first.page.save(false)).toBe(true);
+      expect(first.parent.panelEditSession).toBeUndefined();
+      expect(first.parent.panelRecord?.revision).toBe(8);
+      close();
+
+      const next = await open();
+      expect(http.get.mock.calls).toEqual([[API.DEVICE_PANEL(panelId)], [API.DEVICE_PANEL(panelId)]]);
+      expect(http.put).toHaveBeenCalledExactlyOnceWith(API.DEVICE_PANEL(panelId), { expectedRevision: 7,
+        panel: { device: reference, document: edited, bindings, view: 'normal', panelMode: 'normal', customPanel } });
+      expect(next.page.hostRevision).toBe(8);
+      expect(next.page.document).toEqual(edited);
+      expect(next.page.document).not.toBe(first.page.document);
+      expect(next.page.embeddedSession?.bindings).toEqual(bindings);
+      expect(next.current.config.customPanel).toEqual(customPanel);
+      expect(JSON.parse(next.current.config.layouter!).dashboard).toEqual(dashboard);
+      expect(next.page.dirty || next.page.canUndo).toBe(false);
+      next.current.data.voltage = 12.5;
+      next.current.subject.next({ key: 'voltage' });
+      expect(next.page.cards.get('legacy-1')?.value).toBe(12.5);
+      expect(devices.sendData).not.toHaveBeenCalled();
+      expect(devices.saveDeviceConfig).not.toHaveBeenCalled();
+      expect(port.openConnection).not.toHaveBeenCalled();
+      expect(port.sendCommand).not.toHaveBeenCalled();
+
+      const other = JSON.parse(stored);
+      other.panel.device.source = 'different-source';
+      http.get.mockReturnValueOnce(of({ data: other }));
+      await expect(next.panels.get(next.current)).rejects.toThrow('Invalid component panel response');
+    } finally {
+      close();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('allows only the existing local legacy preview to edit anonymously without a remote layout save or device command', async () => {

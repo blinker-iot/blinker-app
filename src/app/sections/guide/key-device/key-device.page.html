@@ -69,8 +69,10 @@
       </span>
       <h1>{{ 'DEVICE_GUIDE.KEY_REVEAL_BLOCKED_TITLE' | translate }}</h1>
       <p>{{ keyError }}</p>
-      <button type="button" class="primary-action" (click)="finishKeySetup()">
-        {{ 'DEVICE_GUIDE.KEY_OPEN_DEVICE' | translate }}
+      @if (finishError) { <p class="form-error">{{ finishError }}</p> }
+      <button type="button" class="primary-action" [disabled]="finishing" (click)="finishKeySetup()">
+        @if (finishing) { <ion-spinner name="crescent"></ion-spinner> }
+        {{ (finishError ? 'DEVICE_GUIDE.COMPLETE' : 'DEVICE_GUIDE.KEY_OPEN_DEVICE') | translate }}
       </button>
     </section>
     } @else if (phase === 'create-blocked') {
@@ -118,9 +120,11 @@
           <pre tabindex="0"><code>{{ arduinoExample }}</code></pre>
       </details>
 
-      <button type="button" class="primary-action complete-action" (click)="finishKeySetup()">
+      @if (finishError) { <p class="form-error" role="alert">{{ finishError }}</p> }
+      <button type="button" class="primary-action complete-action" [disabled]="finishing" (click)="finishKeySetup()">
         {{ 'DEVICE_GUIDE.COMPLETE' | translate }}
-        <i class="fa-light fa-arrow-right" aria-hidden="true"></i>
+        @if (finishing) { <ion-spinner name="crescent"></ion-spinner> }
+        @else { <i class="fa-light fa-arrow-right" aria-hidden="true"></i> }
       </button>
     </section>
     }

@@ -27,13 +27,18 @@ export function cloudPhoneTimerProfile(text: unknown, origin: string,
     check(profile.contract === 'admin-ble-tasks/3' && profile.sealed === true
       && Array.isArray(profile.bindings) && profile.bindings.length === 1);
     const row = profile.bindings[0], warm = Object.prototype.hasOwnProperty.call(row, 'offlineAnchor');
-    check(Object.keys(row).sort().join() === 'accountId,authority,authorityOperation,deviceId,'
+    const paced = Object.prototype.hasOwnProperty.call(row, 'att20Pacing');
+    check(Object.keys(row).sort().join() === 'accountId,' + (paced ? 'att20Pacing,' : '') + 'authority,authorityOperation,deviceId,'
       + (warm ? 'offlineAnchor,' : '') + 'snapshotBudget');
     check(!warm || row.offlineAnchor === 'warm');
     check(origin.startsWith('https://') && new URL(origin).origin === origin && row.authority === origin);
     check(typeof row.accountId === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(row.accountId));
     check(cloudTimerTarget(row.deviceId, row.authorityOperation));
     const budget = row.snapshotBudget;
+    // A local first-install profile must never opt a secondary card in by
+    // accident. This marker is for a reviewed, already paired NimBLE peer.
+    check(!paced || (row.authorityOperation === 'existing'
+      && row.att20Pacing === 'esp32-nimble-paired-ack' && budget.maxRecords === 4));
     check(Object.keys(budget).sort().join() === 'maxRecords,maxTargets'
       && Number.isSafeInteger(budget.maxRecords) && budget.maxRecords >= 1 && budget.maxRecords <= 10
       && Number.isSafeInteger(budget.maxTargets) && budget.maxTargets >= 1

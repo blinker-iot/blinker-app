@@ -2,6 +2,7 @@ import { Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { NativeService } from '../../core/services/native.service';
+import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/device-v2';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
 import type { OriginalWidget } from './imported-document';
@@ -158,6 +159,110 @@ describe('imported original Blinker tiles', () => {
     t.set('widget', { ...t.widget, mode: 2, cus: 'legacy custom action' });
     t.host.querySelector<HTMLButtonElement>('button.face')!.click();
     expect(t.command).toHaveBeenCalledTimes(1);
+  });
+
+  it('updates a disabled editor preview in place as the key and limits change', () => {
+    const t = render('ran', { min: 0, max: 100, step: 1 }, 20);
+    const preview = t.host.querySelector('widget-range')!;
+    const slider = t.host.querySelector<HTMLInputElement>('input[type=range]')!;
+    t.set('widget', { ...t.widget, key: 'level', max: 50 });
+    expect(t.host.querySelector('widget-range')).toBe(preview);
+    expect(t.host.querySelector('input[type=range]')).toBe(slider);
+    expect(slider.max).toBe('50');
+    expect(slider.disabled).toBe(true);
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  const level = { id: 1, key: 'lamp', role: 'property', valueType: 'number', readable: true, writable: true,
+    manifestKind: DeviceV2EndpointKind.Property, manifestType: DeviceV2ValueType.Float64,
+    minimum: 0, maximum: 100, step: 1 };
+
+  it.each(['ran', 'inp'])('keeps the active %s draft through a new reading until a single explicit commit', type => {
+    const t = render(type, { inputMode: 'number' }, 20, true);
+    t.set('endpoint', level);
+    const selector = type === 'ran' ? 'input[type=range]' : 'input[type=number]';
+    const input = t.host.querySelector<HTMLInputElement>(selector)!;
+    input.focus();
+    input.value = '75';
+    input.dispatchEvent(new Event('input'));
+    t.fixture.detectChanges();
+    t.set('value', 23);
+    expect(t.host.querySelector(selector)).toBe(input);
+    expect(document.activeElement).toBe(input);
+    expect(input.value).toBe('75');
+    if (type === 'ran') expect(t.host.querySelector('widget-range .textbox')?.textContent).toContain('75');
+    expect(t.command).not.toHaveBeenCalled();
+    input.dispatchEvent(new Event('change'));
+    input.blur();
+    t.fixture.detectChanges();
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(75);
+    expect(input.value).toBe('23');
+    t.set('value', 48);
+    expect(input.value).toBe('48');
+  });
+
+  it.each([['ran', 'pointercancel'], ['inp', 'blur'], ['inp', 'change']])(
+    'restores the latest reading on %s %s without submitting a cancelled or invalid draft', (type, event) => {
+      const t = render(type, { inputMode: 'number' }, 20, true);
+      t.set('endpoint', level);
+      const selector = type === 'ran' ? 'input[type=range]' : 'input[type=number]';
+      const input = t.host.querySelector<HTMLInputElement>(selector)!;
+      input.value = type === 'ran' ? '0' : '';
+      input.dispatchEvent(new Event('input'));
+      t.set('value', 23);
+      expect(input.value).toBe(type === 'ran' ? '0' : '');
+      input.dispatchEvent(new Event(event));
+      t.fixture.detectChanges();
+      expect(input.value).toBe('23');
+      t.set('value', 47);
+      expect(input.value).toBe('47');
+      expect(t.command).not.toHaveBeenCalled();
+    });
+
+  it.each(['ran', 'inp'])('retires a pending %s draft on a control handoff and ignores a late change', type => {
+    const t = render(type, { inputMode: 'number' }, 20, true);
+    t.set('endpoint', level);
+    t.set('controlScope', 'cloud');
+    const selector = type === 'ran' ? 'input[type=range]' : 'input[type=number]';
+    const stale = t.host.querySelector<HTMLInputElement>(selector)!;
+    stale.value = '75';
+    stale.dispatchEvent(new Event('input'));
+    t.fixture.detectChanges();
+    t.set('controlScope', 'ble');
+    const active = t.host.querySelector<HTMLInputElement>(selector)!;
+    expect(active).not.toBe(stale);
+    expect(active.value).toBe('20');
+    stale.dispatchEvent(new Event('change'));
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
+  it.each(['ran', 'inp'])('rejects a synchronous %s commit during removal of the previous control', type => {
+    const t = render(type, { inputMode: 'number' }, 20, true);
+    t.set('endpoint', level);
+    t.set('controlScope', 'cloud');
+    const stale = t.host.querySelector<HTMLInputElement>('input')!;
+    const fieldset = stale.closest('fieldset')!;
+    stale.focus();
+    stale.value = '75';
+    stale.dispatchEvent(new Event('input'));
+    const remove = fieldset.remove.bind(fieldset);
+    let duringRemoval = false;
+    // Chromium may commit the focused control as removal starts,
+    // before Angular has disposed its listeners. jsdom omits this step.
+    const spy = vi.spyOn(fieldset, 'remove').mockImplementation(() => {
+      duringRemoval = stale.isConnected;
+      stale.dispatchEvent(new Event('change'));
+      stale.dispatchEvent(new Event('blur'));
+      remove();
+    });
+    try { t.set('controlScope', 'ble'); } finally { spy.mockRestore(); }
+    expect(duringRemoval).toBe(true);
+    expect(t.command).not.toHaveBeenCalled();
+    const next = t.host.querySelector<HTMLInputElement>('input')!;
+    expect(next).not.toBe(stale);
+    next.value = '42';
+    next.dispatchEvent(new Event('change'));
+    expect(t.command).toHaveBeenCalledExactlyOnceWith(42);
   });
 
   it('sends the chosen range value only at commit and rejects out-of-range or nonfinite values', () => {

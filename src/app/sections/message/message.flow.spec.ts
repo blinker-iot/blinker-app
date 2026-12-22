@@ -74,6 +74,35 @@ function inbox() {
 }
 
 describe('MessagePage with MessageService', () => {
+  it('keeps a revoked share in the authenticated inbox with its actor and device, never as a device link', async () => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      const revoked = {
+        ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
+        title: '设备共享已撤销', body: '小林已撤销对“客厅温湿度计”的共享。',
+        // Stale invitation metadata must not turn a revocation into an action.
+        action: { type: 'share_invitation' as const, invitationId: 'A'.repeat(22) },
+      };
+      f.server.items.unshift(revoked);
+      f.messageIds$.next(revoked.id);
+      await tick();
+      expect(page.messages[0]).toMatchObject({ id: revoked.id, body: revoked.body, unread: true });
+      expect(f.calls.filter(c => c.method !== 'GET')).toEqual([]);
+      f.routeTo(revoked.id);
+      await tick();
+      expect(page.detailItem).toMatchObject({
+        id: revoked.id, type: 'share.revoked', body: revoked.body, action: null, unread: false,
+      });
+      await page.openInvitation();
+      expect(f.router.navigate).not.toHaveBeenCalled();
+      expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id)]);
+    } finally {
+      page.ngOnDestroy();
+      f.service.reset();
+    }
+  });
+
   it('retires an expired detail, keeps the other message and sends no read receipt during the check', async () => {
     vi.useFakeTimers();
     const f = inbox();
@@ -435,6 +464,66 @@ describe('MessagePage with MessageService', () => {
     expect(f.calls.filter(c => c.url === api.MARK_ALL_READ)).toEqual([]);
     expect(page.actionError).toBe('');
     expect(page.unreadTotal).toBe(0);
+  });
+
+  it.each([
+    { from: 'device_sharing', to: 'device_alarm', label: '设备报警', empty: true },
+    { from: 'device_alarm', to: 'device_sharing', label: '分享', empty: false },
+    { from: 'device_alarm', to: undefined, label: '全部', empty: false },
+  ] as const)('retries the requested category after going offline ($from → $label)', async ({ from, to, label, empty }) => {
+    const f = inbox(), categories: (string | null)[] = [];
+    f.server.override = req => {
+      if (req.url !== api.COLLECTION) return;
+      const category = req.params.get('category');
+      categories.push(category);
+      if (!f.server.online) return;
+      const items = empty && category === from ? [] : [{ ...item(category ?? 'all'), category: category ?? 'system' }];
+      return of(response({ items, nextCursor: category === from && !empty ? 'old-cursor' : null }));
+    };
+    const page = f.enter();
+    try {
+      await tick();
+      await page.selectCategory(from);
+      const rows = page.messages;
+      f.server.online = false;
+      await page.selectCategory(to);
+      expect(page.listError).toContain(label);
+      expect(page.listError).toContain('网络');
+      expect(f.service.categoryFilter).toBe(from);
+      expect(page.messages).toBe(rows);
+      // A queued infinite-scroll event must not consume the old cursor.
+      expect(f.service.nextCursor).toBe(empty ? null : 'old-cursor');
+      const complete = vi.fn();
+      await page.loadMoreMessages({ target: { complete } } as never);
+      await f.service.loadMore();
+      expect(complete).toHaveBeenCalledOnce();
+      expect(categories).toEqual([null, from, to ?? null]);
+      f.server.online = true;
+      await page.loadFirst('list');
+      expect(categories).toEqual([null, from, to ?? null, to ?? null]);
+      expect(f.service.categoryFilter).toBe(to);
+      expect(page.messages.map(m => m.id)).toEqual([to ?? 'all']);
+      expect(page.listError).toBe('');
+      expect(f.service.retryTarget).toBeUndefined();
+      expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each(['switch', 'refresh'] as const)('retires a failed alarm filter on account change or list refresh (%s)', async reason => {
+    const f = inbox(), page = f.enter();
+    try {
+      await tick();
+      f.server.online = false;
+      await page.selectCategory('device_alarm');
+      expect(f.service.retryTarget).toEqual({ filters: { limit: 15, category: 'device_alarm' } });
+      f.server.online = true;
+      if (reason === 'switch') f.changeAccount();
+      else await f.service.refresh();
+      expect(f.service.retryTarget).toBeUndefined();
+      await page.loadFirst('list');
+      expect(f.service.categoryFilter).toBeUndefined();
+      expect(page.messages[0].id).toBe(reason === 'switch' ? 'other' : 'first');
+    } finally { page.ngOnDestroy(); f.service.reset(); }
   });
 
   it.each([false, true])('retries the failed page without losing rows or reading a previous link (link=%s)', async linked => {

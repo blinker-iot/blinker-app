@@ -31,11 +31,7 @@ import { ImageService } from './core/services/image.service';
 import { HammerGesturesPlugin } from './core/injectable/hammer-gestures.plugin';
 import { routes } from './app.routes';
 import { provideMarkdown } from 'ngx-markdown';
-import {
-  provideTranslateLoader,
-  provideTranslateService,
-} from '@ngx-translate/core';
-import { StaticTranslationLoader } from './core/services/translation.loader';
+import { provideAppTranslations } from './core/services/translation.startup';
 
 export const appConfig: ApplicationConfig = {
   providers: [
@@ -49,9 +45,7 @@ export const appConfig: ApplicationConfig = {
     }),
     provideHttpClient(withXhr(), withInterceptorsFromDi()),
     provideMarkdown(),
-    provideTranslateService({
-      loader: provideTranslateLoader(StaticTranslationLoader),
-    }),
+    provideAppTranslations(),
     {
       provide: EVENT_MANAGER_PLUGINS,
       useClass: HammerGesturesPlugin,

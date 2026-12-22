@@ -202,6 +202,70 @@ describe('foreground Android lab registration directory', () => {
       expect(h.get).not.toHaveBeenCalled();
     } finally { h.directory.ngOnDestroy(); }
   });
+  it.each(['invalidate', 'delete'])('does not revive an old pair on a name-only inventory event after %s', async action => {
+    const h = await presenceFixture();
+    try {
+      if (action === 'invalidate') await h.store.invalidateRootReferences(h.rootBindingId);
+      else await h.store.removeDeletedRegistration(ble);
+      h.data.updateDeviceV2DisplayMetadata({ logicalDeviceId: cloud, name: 'Renamed', revision: 2, capabilities: [] });
+      // The card component refreshes on deviceDataLoader even for a rename.
+      await h.refresh();
+      expect(h.data.device.dict[cloud].name).toBe('Renamed');
+      expect(h.directory.project(ids)).toEqual(ids);
+      expect(h.get).not.toHaveBeenCalled();
+      // A full inventory replaces card objects even when the same IDs reappear.
+      h.data.loadGatewayData({ id: 'owner' } as any, ids.map(id => ({ logicalDeviceId: id,
+        tenantId: 'same', state: 'active', name: id, cloudEnabled: id === cloud })) as any);
+      await h.refresh();
+      expect(h.get).toHaveBeenCalledTimes(2);
+      expect(h.directory.project(ids)).toEqual([cloud]);
+      expect(h.directory.alternate(cloud)).not.toBe(h.old);
+    } finally { h.directory.ngOnDestroy(); }
+  });
+  it.each(['invalidate', 'delete'])('%s one registration without splitting an independent pair', async action => {
+    const h = await presenceFixture();
+    const otherCloud = 'device_22222222-2222-4222-8222-222222222222';
+    const otherBle = 'ble_' + base64UrlEncode(new Uint8Array(16).fill(3));
+    const list = [...ids, otherBle, otherCloud];
+    h.data.device = { list, dict: { ...h.data.device.dict,
+      [otherBle]: card(otherBle), [otherCloud]: { ...card(otherCloud), cloudEnabled: true } } };
+    const originalRead = h.get.getMockImplementation()!;
+    h.get.mockImplementation(url => {
+      const id = url.split('/').at(-2)!;
+      if (ids.includes(id)) return originalRead(url);
+      return of(response(id, {
+        rootBindingId: base64UrlEncode(new Uint8Array(16).fill(4)), materialOwnerLogicalDeviceId: otherCloud,
+        sourceLogicalDeviceId: otherCloud, targetLogicalDeviceId: otherBle,
+        sourceProduct: 'cloud', targetProduct: 'ble_direct',
+      }));
+    });
+    try {
+      await h.refresh();
+      expect(h.directory.project(list)).toEqual([cloud, otherCloud]);
+      const unaffected = h.directory.alternate(otherCloud);
+      h.get.mockClear();
+      if (action === 'invalidate') await h.store.invalidateRootReferences(h.rootBindingId);
+      else await h.store.removeDeletedRegistration(ble);
+      expect(h.directory.alternate(cloud)).toBeUndefined();
+      expect(h.directory.project(list)).toEqual([...ids, otherCloud]);
+      expect(h.directory.alternate(otherCloud)).toBe(unaffected);
+      expect(h.get).not.toHaveBeenCalled();
+      // The old response is still available. Do not revive it on renewal.
+      expect(await h.data.replaceAuthData(h.data.auth!, {
+        accessToken: 'renewed', refreshToken: 'new-refresh', tokenType: 'Bearer',
+      })).toBe(true);
+      await vi.waitFor(() => expect(h.directory.project(list)).toEqual([...ids, otherCloud]));
+      expect(h.get.mock.calls.map(([url]) => url.split('/').at(-2)).sort()).toEqual([otherBle, otherCloud].sort());
+      expect(h.directory.alternate(otherCloud)).not.toBe(unaffected);
+      h.get.mockClear();
+      h.data.updateDeviceV2DisplayMetadata({ logicalDeviceId: otherCloud, name: 'Renamed', revision: 2, capabilities: [] });
+      await h.refresh();
+      expect(h.directory.project(list)).toEqual([...ids, otherCloud]);
+      expect(h.get.mock.calls.map(([url]) => url.split('/').at(-2)).sort()).toEqual([otherBle, otherCloud].sort());
+      h.active.next(false);
+      expect(h.directory.project(list)).toEqual(list);
+    } finally { h.directory.ngOnDestroy(); }
+  });
   afterEach(() => {
     for (const [key, descriptor] of original) {
       if (descriptor) Object.defineProperty(environment, key, descriptor);

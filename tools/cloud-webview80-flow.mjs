@@ -1,0 +1,924 @@
+// Offline smoke test for the unmodified cloud app in Chromium 80.
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// A temporary blank profile, no backend, no existing sessions, no real devices.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import fs from 'node:fs';
+import path from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+const require = createRequire(import.meta.url);
+const args = process.argv.slice(2);
+// --ai-preview covers both generations of the layout designer with fixture replies only.
+const testAI = args.at(-1) === '--ai-preview';
+if (testAI) args.pop();
+const smallRecovery = args.at(-1) === '--feedback-recovery-small';
+const testRecovery = smallRecovery || args.at(-1) === '--feedback-recovery';
+const testRefresh = testRecovery || args.at(-1) === '--feedback-refresh';
+if (testRefresh) args.pop();
+let screenQueries = 0;
+let finishRefresh;
+const refreshGate = new Promise(resolve => { finishRefresh = resolve; });
+const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes(args.at(-1));
+const reopenOffline = ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
+const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
+let offlineGateway = false;
+let failedReceived = false;
+const testCatalog = args.at(-1) === '--catalog-offline';
+if (testCatalog) args.pop();
+if (testMigration) args.pop();
+const testAlarmScroll = args.at(-1) === '--alarm-scroll';
+const testAlarmRetry = args.at(-1) === '--alarm-retry';
+const testAlarm = testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
+let rejectAlarmSwitch = testAlarmRetry;
+if (testAlarm) args.pop();
+const testRevoked = args.at(-1) === '--sharing-revoked';
+const withSharedCard = testRevoked || testCatalog;
+const testSharing = testRevoked || args.at(-1) === '--sharing';
+if (testSharing) args.pop();
+let simulateAccepted = false;
+const slowStart = args.at(-1) === '--slow-start';
+if (slowStart) args.pop();
+const [cacheArg, bundleArg = 'angular-out/browser'] = args;
+let release;
+const gate = new Promise(resolve => { release = resolve; });
+const delayed = new Set();
+const cache = path.resolve(cacheArg);
+assert.match(cache, /^[A-Z]:\\blinker\\\.asl-build-[0-9a-f]{32}$/i);
+const within = (root, child) => {
+  const relative = path.relative(root, child);
+  return relative.length > 0 && !path.isAbsolute(relative) && !relative.startsWith('..');
+};
+function checked(file) {
+  assert.equal(fs.realpathSync.native(file).toLowerCase(), file.toLowerCase());
+  return file;
+}
+checked(cache);
+const bundle = checked(path.resolve(cache, bundleArg));
+assert.ok(within(cache, bundle) && fs.statSync(checked(path.join(bundle, 'index.html'))).isFile());
+const runtime = path.join(process.env.USERPROFILE, '.cache/codex-browser-runtimes/chromium-win64-722234');
+const executablePath = checked(path.join(runtime, 'extracted/chrome-win/chrome.exe'));
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+assert.equal(digest(fs.readFileSync(executablePath)), 'a07b7ead16cbe747e552e8a367e6fb501b602f4b13ffd0c6a31457c150783105');
+assert.equal(digest(fs.readFileSync(checked(path.join(path.dirname(executablePath), 'chrome.dll')))),
+  'd7373b4fa1c237118d11f15e1013cd8e40a027324d196f78701f95f76dfe79a6');
+const driver = path.join(runtime, 'driver/node_modules/puppeteer-core');
+assert.equal(require(path.join(driver, 'package.json')).version, '2.1.1');
+const puppeteer = require(driver);
+
+const origin = 'http://localhost';
+const gateway = 'https://iot.yiyu.pro';
+const email = 'sensor-demo@example.invalid';
+const code = '010203';
+const id = 'device_00000000-0000-4000-8000-000000000015';
+const name = '演示传感器';
+// The text is the simulated H reading from WiFiAlarmQuickStart. This fixture
+// exercises the production WebView, not server delivery or Android permissions.
+const now = Date.now();
+const alarm = { id: '00000000-0000-4000-8000-000000000030', category: 'device_alarm',
+  type: 'device.alarm', title: '设备报警', body: name + '：Temperature reached 30 C',
+  createdAt: now, visibleAt: now, expiresAt: now + 86400000, unread: true, readAt: null };
+// Place an unread message well below the first screen. A long body remains
+// scrollable even after the list is replaced with the detail.
+const alarmHistory = testAlarmScroll ? Array.from({ length: 11 }, (_, i) => ({
+  ...alarm, id: '00000000-0000-4000-8000-' + String(300 + i).padStart(12, '0'),
+  title: '温度记录 ' + (i + 1), createdAt: now + 11 - i, unread: false, readAt: now,
+})) : [];
+if (testAlarmScroll) alarm.body += '\n' + '温室传感器已达到温度上限，请及时检查通风设备。\n'.repeat(18).trim();
+let confirmAlarm;
+const alarmReceipt = new Promise(resolve => { confirmAlarm = resolve; });
+const tenantId = 'demo-tenant';
+const api = '/api/v2/devices/' + id;
+const device = { logicalDeviceId: id, name, tenantId, cloudEnabled: true, credentialVersion: 1,
+  locator: null, deviceType: 'bbp2', state: 'active', createdAt: 1000, updatedAt: 1000 };
+// Reuse the synthetic three-field manifest in verify-offline-transport.cjs.
+const fingerprint = '3bac3cd66508c58386577665d6ec808427bc1052be1c0b4534d57b291fe95fac';
+const manifest = { logicalDeviceId: id, tenantId, revision: 1, fingerprint, updatedAt: 1000,
+  fields: [
+    { id: 1, key: 'pm25', kind: 0, type: 1, access: 1, constraints: { unit: 'µg/m³' } },
+    { id: 2, key: 'temperature', kind: 0, type: 1, access: 1, constraints: { unit: '°C' } },
+    { id: 3, key: 'position', kind: 0, type: 7, access: 1, constraints: { maxLength: 8 }, telemetryMinimumIntervalMs: 1000 },
+  ] };
+const panel = {
+  logicalDeviceId: id, name, deviceType: 'bbp2', revision: 12,
+  layout: { schemaVersion: 1, columns: 8, revision: 7, manifestFingerprint: fingerprint, style: 'natural',
+    widgets: ['pm25', 'temperature'].map((key, index) => ({
+      widgetId: 'sensor-' + key, type: 'value', variant: 'number', endpointKey: key,
+      title: index ? '室温' : '颗粒物', grid: { x: index * 2, y: 0, width: 2, height: 2 }, options: { decimals: 0 },
+    })) },
+  uiConfig: { panelMode: 'normal', hiddenEndpointKeys: [] }, defaultMode: 'normal', availableModes: ['normal'],
+  capabilities: { canRead: true, canCommand: false, commandEndpointKeys: [], canEditConsole: false, canManageSharing: false },
+};
+const fixtures = new Map([
+  ['/api/v1/auth/me', { id: 'synthetic-owner', nickname: '本机演示', email, phone: null, avatar: null, permissions: [],
+    rbac_permissions: [], subscription_plan: null, entitlements: { 'iot.devices': 1 } }],
+  ['/api/v2/devices', { devices: [device] }],
+  ['/api/v2/shares/received', { devices: [] }],
+  ['/api/v2/account/regions', { order: [], rooms: {}, revision: 0 }],
+  ['/api/v2/messages/unread-summary', { total: 0, categories: {}, beforeCursor: null }],
+  ...(testRefresh ? [['/api/v2/shares/summary', { ownedSharedDeviceCount: 0 }]] : []),
+  ['/api/v2/account/legacy-imports', { items: [], nextCursor: null }],
+  ['/api/v2/messages', { items: [], nextCursor: null }],
+  ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
+  [api + '/console', panel],
+  ...(testSharing ? [[api + '/console-link', { publicAccessEnabled: false, link: null }]] : []),
+  [api + '/manifest', manifest],
+  [api + '/ui-config', { revision: 0 }],
+]);
+const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api }) : null;
+const migration = testMigration
+  ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
+  : undefined;
+if (migrateBlank) migration.first.snapshot.layout = { format: 'none' };
+const guestId = 'device_00000000-0000-4000-8000-000000000023';
+if (withSharedCard) {
+  fixtures.set('/api/v2/shares/received', { devices: [{
+    ...device, logicalDeviceId: guestId, name: '接收端样例',
+    cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null,
+    manifestFingerprint: null, manifestUpdatedAt: null,
+    share: { state: 'active', shareId: 'viewer-example', version: 1, role: 'viewer', createdAt: now, updatedAt: now },
+  }] });
+  fixtures.set('/api/v2/devices/' + guestId + '/ui-config', {revision: 0});
+  fixtures.set('/api/v2/devices/' + guestId + '/console', { ...panel, logicalDeviceId: guestId, name: '接收端样例' });
+  fixtures.set('/api/v2/devices/' + guestId + '/manifest', { ...manifest, logicalDeviceId: guestId });
+}
+const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
+  '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
+const result = { passed: false, profileRemoved: false, errors: [], rejected: [], translationRequests: [], reads: [], loginCount: 0, snapshots: [] };
+const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
+  "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
+async function intercept(request) {
+  const url = new URL(request.url());
+  const name = decodeURIComponent(url.pathname);
+  const method = request.method();
+  const deny = () => {
+    result.rejected.push([method, url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
+    return request.abort();
+  };
+  if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
+    const file = path.resolve(bundle, request.isNavigationRequest() ? 'index.html' : '.' + name);
+    const type = types[path.extname(file)];
+    if (!type || !within(bundle, file) || !fs.existsSync(file) || !fs.statSync(checked(file)).isFile()) return deny();
+    if (name.startsWith('/i18n/') && name.endsWith('.json')) result.translationRequests.push(name);
+    const body = fs.readFileSync(file);
+    if (path.basename(file).startsWith('main-') && type === 'text/javascript') {
+      result.main = path.basename(file);
+      result.mainHash = digest(body);
+    }
+    if (slowStart && (result.main === path.basename(file) || name.endsWith('/fontawesome6/css/all.min.css'))) {
+      delayed.add(type);
+      await gate;
+    }
+    return request.respond({ status: 200, body, headers: { 'Content-Type': type, 'Cache-Control': 'no-store',
+      'Content-Security-Policy': csp } });
+  }
+  if (url.origin !== gateway || !name.startsWith('/api/')) return deny();
+  const headers = { 'Content-Type': 'application/json', 'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': origin, 'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': 'GET,OPTIONS,POST',
+    'Access-Control-Allow-Headers': request.headers()['access-control-request-headers'] || 'authorization,content-type' };
+  if (method === 'OPTIONS') return request.respond({ status: 204, headers });
+  if (offlineGateway) {
+    if (method !== 'GET') return deny();
+    result.offlineGets.push(name);
+    return request.abort('internetdisconnected');
+  }
+  if (failedReceived && name === '/api/v2/shares/received' && method === 'GET') {
+    result.receivedFailures++;
+    return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
+  }
+  // No broker, real or simulated. The app must render the layout without inventing live readings.
+  if (name === '/api/v2/account/connection' && method === 'GET') {
+    result.offline = true;
+    return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
+  }
+  const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (ai && method === 'POST' && name.startsWith('/api/v1/interface/')) {
+    return ai.reply(request, name, headers);
+  }
+  if (testRefresh && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
+    assert.equal(request.headers().authorization, undefined);
+    screenQueries++;
+    if (testRecovery && screenQueries === 1) {
+      // Leave the first lookup pending until the App's own timeout.
+      await refreshGate;
+      return;
+    }
+    if (screenQueries === 2) await refreshGate;
+    return ok({ screen: true });
+  }
+  const migrated = migration?.handle({ name, method, request, ok, deny, url });
+  if (migrated) return migrated;
+  if (testAlarm && name.startsWith('/api/v2/messages')) {
+    const details = '/api/v2/messages/' + alarm.id;
+    if (name === details + ':read' && method === 'POST') {
+      result.receipts = (result.receipts ?? 0) + 1;
+      await alarmReceipt;
+      alarm.unread = false;
+      alarm.readAt = Date.now();
+      return ok({ id: alarm.id, readAt: alarm.readAt });
+    }
+    if (method !== 'GET') return deny();
+    if (name === details) {
+      result.detailReads = (result.detailReads ?? 0) + 1;
+      return ok(alarm);
+    }
+    if (name === '/api/v2/messages/unread-summary') {
+      return ok(alarm.unread ? { total: 1, categories: { device_alarm: 1 }, beforeCursor: 'test-alarm' }
+        : { total: 0, categories: {}, beforeCursor: null });
+    }
+    if (name === '/api/v2/messages') {
+      const filter = url.searchParams.get('category');
+      if (testAlarmRetry && filter) {
+        (result.categoryRetry ??= []).push(filter);
+        if (rejectAlarmSwitch && filter === alarm.category) {
+          return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503 }) });
+        }
+      }
+      if (filter === alarm.category) result.filtered = true;
+      return ok({ items: !filter || filter === alarm.category ? [...alarmHistory, alarm] : [], nextCursor: null });
+    }
+    return deny();
+  }
+  if (testSharing && name === api + '/shares' && method === 'GET') {
+    result.ownerReads = (result.ownerReads ?? 0) + 1;
+    // A stale directory can still call a past-deadline link pending. Its
+    // disappearance alone must never count as a new member.
+    return ok({ logicalDeviceId: id, invitations: [
+      { invitationId: 'elapsed-demo', state: 'pending', role: 'viewer', expiresAt: now - 1 },
+      ...(simulateAccepted ? [] : [
+        { invitationId: 'pending-demo', state: 'pending', role: 'viewer', expiresAt: Date.now() + 60000 },
+      ]),
+    ], shares: !simulateAccepted ? [] : [
+      { shareId: 'accepted-demo', state: 'active', role: 'viewer', version: 1,
+        createdAt: Date.now(), updatedAt: Date.now() }
+    ] });
+  }
+  const firstLogin = result.loginCount === 0 && request.frame() === page.mainFrame();
+  const otherLogin = result.loginCount === 1 && ai && request.frame() === otherTab?.mainFrame();
+  if (method === 'POST' && name === '/api/v1/auth/email/login' && (firstLogin || otherLogin)) {
+    const body = JSON.parse(request.postData());
+    if (body.email !== email || body.code !== code) return deny();
+    result.loginCount++;
+    return ok({ access_token: 'fixture-only', refresh_token: 'fixture-refresh', token_type: 'bearer' });
+  }
+  if (method !== 'GET' || !fixtures.has(name)) return deny();
+  result.reads.push(name);
+  return ok(fixtures.get(name));
+}
+
+const profile = checked(fs.mkdtempSync(path.join(cache, 'webview80-flow-')));
+let browser, page, otherTab;
+async function waitVisible(selector, target = page) {
+  await target.waitForFunction(s => Array.from(document.querySelectorAll(s)).some(e =>
+    e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
+}
+async function tap(selector, target = page) {
+  await waitVisible(selector, target);
+  const handle = await target.waitForFunction(s => Array.from(document.querySelectorAll(s)).find(e =>
+    e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
+  const element = handle.asElement();
+  await element.evaluate(e => e.scrollIntoView({ block: 'center' }));
+  await target.waitForFunction(e => {
+    const r = e.getBoundingClientRect();
+    return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+  }, {}, element);
+  await element.tap();
+  await element.dispose();
+}
+async function capture(label) {
+  await sleep(450);
+  const state = await page.evaluate(() => {
+    const visible = el => el.offsetWidth && el.offsetHeight && !el.closest('.ion-page-hidden');
+    const list = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
+    return {
+      path: location.pathname,
+      cards: list('.device-card-item[role="link"]').map(e => e.innerText.trim()),
+      headings: list('app-device ion-title').map(e => e.innerText.trim()),
+      offlineBanner: document.body.innerText.includes('当前面板仅供查看'),
+      savedBanner: document.body.innerText.includes('正在显示上次同步的布局，仅供查看。'),
+      cells: list('app-device app-page-layout-panel .cell').map(e => e.innerText.trim()),
+      errors: document.body.innerText.match(/\b(?:HTTP_|DEVICE_|BBP_|ERR_|NETWORK_)[A-Z0-9_]+/g) || [],
+    };
+  });
+  result.snapshots.push({ label, ...state, screenHash: digest(await page.screenshot()) });
+  return state;
+}
+async function openIsolatedTab() {
+  const page = await browser.newPage();
+  await page.setViewport({ width: smallRecovery ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
+  page.setDefaultTimeout(9000);
+  await page.setRequestInterception(true);
+  const cdp = await page.target().createCDPSession();
+  await cdp.send('Network.setBypassServiceWorker', { bypass: true });
+  page.on('pageerror', e => result.errors.push(e.message.slice(0, 132)));
+  page.on('request', request => intercept(request).catch(async e => {
+    result.errors.push(e.message.slice(0, 132));
+    await request.abort().catch(() => {});
+  }));
+  await page.evaluateOnNewDocument(() => {
+    window.WebSocket = class { constructor() { throw Error('offline fixture'); } };
+    window.open = () => null;
+    if (location.origin === 'http://localhost') {
+      localStorage.setItem('language', 'zh_cn');
+      window.firstTabLabels = [];
+      function observe() {
+        const labels = Array.from(document.querySelectorAll('ion-tab-button ion-label'))
+          .filter(n => n.offsetHeight && n.offsetWidth).map(n => n.innerText.trim());
+        if (labels.length === 4 && labels.every(Boolean)) window.firstTabLabels = labels;
+        else requestAnimationFrame(observe);
+      }
+      requestAnimationFrame(observe);
+    }
+  });
+  return page;
+}
+
+try {
+  const args = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-quic',
+    '--no-first-run', '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND',
+    '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>'];
+  browser = await puppeteer.launch({ executablePath, userDataDir: profile, headless: true, pipe: true,
+    env: { ...process.env, TEMP: profile, TMP: profile }, args });
+  result.engine = await browser.version();
+  assert.match(result.engine, /^HeadlessChrome\/80\./);
+  page = await openIsolatedTab();
+  result.step = 'login';
+  const navigation = page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+  if (slowStart) {
+    // Prove the first paint is independent of Angular and the icon stylesheet.
+    try {
+      await page.waitForFunction(() => {
+        const startup = document.getElementById('blinker-startup');
+        return startup && startup.offsetHeight && document.querySelector('app-root') &&
+          performance.getEntriesByName('first-contentful-paint').length;
+      }, { timeout: 8000 });
+      result.startup = await page.evaluate(() => ({
+        text: document.querySelector('#blinker-startup [role=status]').innerText,
+        empty: !document.querySelector('app-root').childElementCount,
+        firstPaintMs: Math.round(performance.getEntriesByName('first-contentful-paint')[0].startTime),
+      }));
+      assert.equal(result.startup.text, '正在启动点灯…');
+      assert.equal(result.startup.empty, true);
+      assert.deepEqual([...delayed].sort(), ['text/css', 'text/javascript']);
+    } finally {
+      release();
+      await navigation;
+    }
+  } else await navigation;
+  await waitVisible('form .login-btn');
+  await page.waitForFunction(() => !document.getElementById('blinker-startup'));
+  if (slowStart) await page.waitForFunction(() => {
+    const css = document.querySelector('link[href$="fontawesome6/css/all.min.css"]');
+    return css && css.sheet && css.media === 'all';
+  });
+  await page.evaluate(() => document.fonts.ready.then(() => true));
+  if (await page.$('input[name=phone]')) await tap('button.email-login-link');
+  await waitVisible('input[name=email]');
+  const deferred = await page.evaluate(() => {
+    const meta = document.head.querySelector('meta[name="blinker-device-modules"]');
+    return meta ? meta.content.split(' ') : [];
+  });
+  if (deferred.length) {
+    assert.ok(await page.evaluate(names => names.every(n =>
+      !document.head.querySelector('link[rel="modulepreload"][href="' + n + '"]') &&
+      !performance.getEntriesByName(new URL(n, document.baseURI).href).length), deferred));
+  }
+  await page.type('input[name=email]', email);
+  await page.type('input[name=code]', code);
+  await tap('form .login-btn');
+  result.step = 'home';
+  const card = '.device-card-item[role="link"]';
+  await waitVisible(card);
+  assert.equal(await page.evaluate(() => /\b(?:HOME|NAVIGATION)\.[A-Z_]+/.test(document.body.innerText)), false);
+  await page.waitForFunction(() => window.firstTabLabels.length === 4);
+  result.initialLabels = await page.evaluate(() => window.firstTabLabels);
+  assert.deepEqual(result.initialLabels, ['设备', '发现', '工具', '我的']);
+  assert.deepEqual(result.translationRequests, []);
+  if (deferred.length) {
+    assert.ok(await page.evaluate(names => !document.head.querySelector('meta[name="blinker-device-modules"]') &&
+      names.every(n => document.head.querySelectorAll('link[rel="modulepreload"][href="' + n + '"]').length === 1), deferred));
+    result.deferredDeviceModules = deferred.length;
+  }
+  const home = await capture('home');
+  assert.equal(home.cards.length, withSharedCard ? 2 : 1);
+  assert.ok(home.cards.some(t => t.includes(name)));
+  if (withSharedCard) assert.ok(home.cards.some(t => t.includes('接收端样例')));
+  result.step = 'device';
+  await tap(withSharedCard ? card + '[data-id="' + id + '"]' : card);
+  await waitVisible('app-device app-page-layout-panel .cell');
+  const detail = await capture('device');
+  assert.equal(detail.path, '/device/' + id);
+  assert.ok(detail.headings.some(t => t.includes(name)));
+  assert.equal(detail.cells.length, 2);
+  assert.ok(detail.offlineBanner && result.offline);
+  assert.deepEqual(detail.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
+  if (ai) await ai.exercise({ page, result, tap, waitVisible, origin, card, openEditorTab: async () => {
+    otherTab = await openIsolatedTab();
+    await otherTab.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await waitVisible('form .login-btn', otherTab);
+    if (await otherTab.$('input[name=phone]')) await tap('button.email-login-link', otherTab);
+    await waitVisible('input[name=email]', otherTab);
+    await otherTab.type('input[name=email]', email);
+    await otherTab.type('input[name=code]', code);
+    await tap('form .login-btn', otherTab);
+    return otherTab;
+  } });
+  result.step = 'back';
+  await tap('app-device ion-back-button');
+  await waitVisible(card);
+  const back = await capture('back');
+  assert.equal(back.path, home.path);
+  assert.equal(back.cards.length, withSharedCard ? 2 : 1);
+  assert.ok(back.cards.some(t => t.includes(name)));
+  if (testRefresh) {
+    result.step = 'refresh diagnostics without moving the viewport';
+    await tap('ion-tab-button[tab=profile]');
+    await tap('.feedback-shortcut');
+    await waitVisible('.diagnostics-preview');
+    const selector = '.diagnostics-section .diagnostics-refresh';
+    await waitVisible(selector);
+    await page.$eval(selector, button => button.scrollIntoView({ block: 'start' }));
+    await sleep(350);
+    const measure = () => page.$eval(selector, async button => {
+      const scroll = await button.closest('ion-content').getScrollElement();
+      return { y: button.getBoundingClientRect().top, offset: scroll.scrollTop,
+        attached: Boolean(document.querySelector('.screen-summary, .diagnostics-preview')) };
+    });
+    const before = await measure();
+    assert.ok(before.offset > 150 && before.attached);
+    if (testRecovery) {
+      assert.match(await page.$eval('.screen-coverage', node => node.innerText), /检查超时/);
+      assert.equal(await page.$eval('.diagnostics-preview', node => node.innerText.includes('"screen":')), false);
+    }
+    await page.tap(selector);
+    await page.waitForFunction(() => document.querySelector('.diagnostics-refresh')?.disabled &&
+      !document.querySelector('.diagnostics-preview'), { timeout: 1500 });
+    await sleep(120);
+    const pending = await measure();
+    finishRefresh();
+    await waitVisible('.diagnostics-preview');
+    const after = await measure();
+    result.refresh = { before, pending, after, screenQueries };
+    assert.equal(await page.$eval('.screen-coverage', node => node.innerText.trim()), '日志包含上方屏幕参数。');
+    assert.equal(await page.$eval('.diagnostics-preview', node => node.innerText.includes('"screen":')), true);
+    assert.equal(screenQueries, 2);
+    assert.ok(!pending.attached && after.attached);
+    for (const sample of [pending, after]) {
+      assert.ok(Math.abs(sample.y - before.y) <= 1 && Math.abs(sample.offset - before.offset) <= 1);
+    }
+  }
+  if (testCatalog) {
+    const owner = card + '[data-id="' + id + '"]';
+    result.step = 'owner inventory succeeds while received shares fail';
+    result.receivedFailures = 0;
+    failedReceived = true;
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.innerText.includes('部分区域或共享信息未能更新'));
+    await waitVisible(owner);
+    const partial = await capture('owner-only');
+    assert.ok(result.receivedFailures > 0);
+    assert.equal(partial.cards.length, 1);
+    assert.ok(partial.cards[0].includes(name));
+    result.catalog = { initial: home.cards.length, partial: partial.cards.length };
+    result.step = 'offline restart after a partial directory refresh';
+    result.offlineGets = [];
+    offlineGateway = true;
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(s => document.querySelector(s)?.offsetWidth > 0, {timeout: 10000}, owner);
+    const restored = await capture('owner-offline');
+    result.catalog.restored = restored.cards.length;
+    assert.ok(result.offlineGets.includes('/api/v2/devices'));
+    assert.equal(restored.cards.length, 1);
+    assert.ok(restored.cards[0].includes(name));
+    await tap(owner);
+    await waitVisible('app-device app-page-layout-panel .cell');
+    const cold = await capture('owner-panel-offline');
+    assert.ok(cold.savedBanner);
+    assert.deepEqual(cold.errors, []);
+    assert.deepEqual(cold.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
+    result.catalog.readOnlyPanel = true;
+    await tap('app-device ion-back-button');
+    await waitVisible(owner);
+  }
+  if (migration) {
+    const { first, second, targetId, stats } = migration;
+    const source = 'app-legacy-import-cards a.source';
+    const detail = 'app-legacy-device-migration:not(.ion-page-hidden)';
+    const info = detail + ' .device-info:not([hidden])';
+    const title = first.snapshot.displayName;
+    const picked = 'ion-modal .sheet a.source';
+    const oldBoard = detail + ' app-original-board';
+    const waitText = (selector, part) => page.waitForFunction((s, p) =>
+      Array.from(document.querySelectorAll(s)).some(e =>
+        e.offsetHeight && !e.closest('.ion-page-hidden') && e.innerText.includes(p)), {}, selector, part);
+    result.step = 'migration profile';
+    await tap('ion-tab-button[tab=profile]');
+    await tap('.profile-menu-group button .fa-file-import');
+    await waitVisible('.wizard input[name=phone]');
+    await waitText('.migration-title', '点灯2.0旧版设备迁入');
+    await page.type('.wizard input[name=phone]', '10000000000');
+    await page.type('.wizard input[name=password]', 'fixture-only');
+    await tap('.wizard button[type=submit]');
+    result.step = 'choose one of two synced sources';
+    await waitText('.wizard h1', '已保存');
+    await tap('.wizard button.primary');
+    await waitText(picked, title);
+    assert.equal((await page.$$(picked)).length, 2);
+    await tap(picked + '[href$="' + first.sourceId + '"]');
+    await waitVisible('.theme-options');
+    await page.waitForFunction(() => !document.querySelector('ion-modal .sheet'));
+    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'legacy');
+    assert.equal(await page.$eval('.steps li:nth-child(4)', el => el.getAttribute('aria-current')), 'step');
+    await tap('.theme-options label:nth-of-type(2)');
+    assert.equal(await page.$eval('.theme-options input:checked', el => el.value), 'modern');
+    await tap('.theme-options label:first-of-type');
+    await tap('.wizard button.primary');
+    result.step = 'original layout from wizard';
+    const waitForOriginal = () => migrateBlank
+      ? waitText(detail + ' .device-box', '这里还没有组件') : waitText(oldBoard, '旧版温度');
+    await waitForOriginal();
+    assert.equal(stats.create, 0);
+    await tap(detail + ' button.more');
+    await waitText(detail + ' .original-menu', '获取网络接入授权码');
+    await tap(detail + ' .original-menu button:last-child');
+    await waitText(info, '设备资料');
+    result.step = 'paste, cancel and preview a ZIPSON layout inside device info';
+    const paste = info + ' app-original-layout-paste';
+    const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    await tap(paste + ' summary');
+    await page.type(paste + ' .paste-source', draft);
+    await tap(paste + ' .parse-paste');
+    await waitText(paste + ' ul', '当前温度');
+    await tap(paste + ' .cancel-paste');
+    assert.equal(await page.$(paste + ' .confirm-paste'), null);
+    assert.equal(await page.$eval(paste + ' .paste-source', el => el.value), draft);
+    await tap(paste + ' .parse-paste');
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '当前温度');
+    await tap(detail + ' .cancel-layout');
+    await waitForOriginal();
+    await tap(detail + ' button.more');
+    await tap(detail + ' .original-menu button:last-child');
+    await tap(paste + ' summary');
+    await page.type(paste + ' .paste-source', draft);
+    await tap(paste + ' .parse-paste');
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '当前温度');
+    result.step = 'protect a second layout when save is pressed before paste confirmation';
+    const inline = detail + ' .draft-paste app-original-layout-paste';
+    await tap(inline + ' summary');
+    const replacement = draft.replace('当前温度', '待确认温度');
+    await page.type(inline + ' .paste-source', replacement);
+    await tap(inline + ' .parse-paste');
+    await waitText(inline + ' ul', '待确认温度');
+    await tap(inline + ' summary');
+    await tap(detail + ' .save-layout');
+    await waitText(inline + ' .paste-warning', '尚未保存');
+    await waitVisible(inline + ' .confirm-paste');
+    assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), replacement);
+    await waitText(oldBoard, '当前温度');
+    await tap(inline + ' .discard-paste');
+    assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), '');
+    await waitText(oldBoard, '当前温度');
+    result.pasteGuard = true;
+    result.step = 'save the current custom URL without previewing an older image';
+    await tap(detail + ' .edit-background');
+    const picker = detail + ' app-original-background-picker';
+    const image = origin + '/img/legacy-import/account.webp';
+    await waitVisible(picker + ' input');
+    await page.waitForFunction(s => {
+      const form = document.querySelector(s + ' .custom-picture');
+      if (!form) return false;
+      const input = form.querySelector('input').getBoundingClientRect();
+      const button = form.querySelector('button').getBoundingClientRect();
+      return input.width > 100 && input.right + 4 <= button.left && button.right <= innerWidth;
+    }, {}, picker);
+    await page.type(picker + ' input', image);
+    await tap(picker + ' .actions button:last-child');
+    const loaded = async (img, full) => {
+      await page.waitForFunction((s, src) => {
+        const e = document.querySelector(s + ' .device-bg img');
+        return e && e.src === src && e.complete && e.naturalWidth > 0;
+      }, {}, detail, img);
+      const box = await page.$eval(detail + ' .device-bg img', e => {
+        const b = e.getBoundingClientRect();
+        return { width: b.width, height: b.height, top: b.top, viewport: innerWidth };
+      });
+      assert.ok(box.width >= box.viewport - 1 && box.width <= box.viewport + 1, JSON.stringify(box));
+      assert.ok(full ? box.height >= 719 : box.height > 80 && box.height < 240, JSON.stringify(box));
+      return box;
+    };
+    const custom = await loaded(image, true);
+    await tap(detail + ' .save-layout');
+    await waitVisible(detail + ' .get-key');
+    await waitText(oldBoard, '当前温度');
+    await tap(detail + ' ion-back-button');
+    result.step = 'return home after picking a theme';
+    await waitText('.wizard h1', '已保存');
+    await tap(detail + ' ion-back-button');
+    await tap('ion-tab-button[tab=device]');
+    await waitText(source, title);
+    await waitText(source, second.snapshot.displayName);
+    await waitText('.device-count', '共 3 个设备');
+    const ordered = () => page.evaluate((card, source) => {
+      const visible = s => Array.from(document.querySelectorAll(s))
+        .filter(n => n.offsetHeight && !n.closest('.ion-page-hidden'));
+      const active = visible(card), pending = visible(source);
+      const count = visible('.device-count')[0];
+      const boxes = rows => rows.map(el => el.getBoundingClientRect());
+      return { active: active.length, pending: pending.length,
+        after: boxes(active).every(a => boxes(pending).every(b => a.bottom <= b.top + 1)),
+        footer: boxes(pending).every(b => b.bottom <= count.getBoundingClientRect().top + 1) };
+    }, card, source);
+    assert.deepEqual(await ordered(), { active: 1, pending: 2, after: true, footer: true });
+    result.step = 'paste a local ZIPSON canvas for a pending import with no layout';
+    const garden = source + '[href$="' + second.sourceId + '"]';
+    await tap(garden);
+    await waitText(detail + ' .device-box', '这里还没有组件');
+    await tap(detail + ' button.more');
+    await tap(detail + ' .original-menu button:last-child');
+    await tap(paste + ' summary');
+    await page.type(paste + ' .paste-source', draft.replace('当前温度', '花园温度'));
+    await tap(paste + ' .parse-paste');
+    await tap(paste + ' .confirm-paste');
+    await waitText(oldBoard, '花园温度');
+    await tap(detail + ' .save-layout');
+    await waitVisible(detail + ' .get-key');
+    await tap(detail + ' ion-back-button');
+    await waitText(garden, second.snapshot.displayName);
+    await tap(garden);
+    await waitText(oldBoard, '花园温度');
+    assert.equal(stats.create, 0);
+    result.pendingCanvasReopened = true;
+    await tap(detail + ' ion-back-button');
+    await waitText(source, title);
+    await tap(source + '[href$="' + first.sourceId + '"]');
+    await waitText(oldBoard, '当前温度');
+    const reopened = await loaded(image, true);
+    await tap(detail + ' button.more');
+    await tap(detail + ' button.edit-layout');
+    await tap(detail + ' .edit-background');
+    await tap(picker + ' .item[aria-label="顶部背景 1"]');
+    await tap(picker + ' .actions button:last-child');
+    const builtIn = await loaded(origin + '/assets/img/bg/1.jpg', false);
+    await tap(detail + ' .cancel-layout');
+    await loaded(image, true);
+    result.background = { custom, reopened, builtIn };
+    result.step = 'one network enrollment from original card';
+    await tap(detail + ' button.get-key');
+    await waitVisible('.key-result .complete-action');
+    assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
+    await tap('.key-result .complete-action');
+    await page.waitForFunction(id => location.pathname === '/device/' + id, {}, targetId);
+    if (migrateBlank) {
+      result.step = 'verify the same pending canvas after enrollment';
+      await waitText('app-device:not(.ion-page-hidden) app-original-board', '当前温度');
+      result.linkedCanvasVisible = true;
+    }
+    await tap('app-device ion-back-button');
+    await waitText('.device-count', '共 3 个设备');
+    await waitText(source, second.snapshot.displayName);
+    await waitText(card, title);
+    assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+    if (reopenOffline) {
+      result.step = 'confirm linked legacy draft before offline restart';
+      const linked = card + '[data-id="' + targetId + '"]';
+      const board = 'app-device:not(.ion-page-hidden) app-original-board';
+      await tap(linked);
+      await waitText(board, '当前温度');
+      await tap('app-device ion-back-button');
+      await waitText(linked, title);
+      result.step = 'offline cold start with a linked import';
+      result.offlineGets = [];
+      offlineGateway = true;
+      await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+      await waitText(linked, title);
+      await waitText(source, second.snapshot.displayName);
+      await waitText('.device-count', '共 3 个设备');
+      assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+      result.step = 'open cached legacy layout without enabling control';
+      await tap(linked);
+      await waitText(board, '当前温度');
+      await waitText('app-device .original-state', '本机预览');
+      assert.equal(await page.$$eval(board + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
+      assert.ok(result.offlineGets.includes('/api/v2/account/legacy-imports'));
+      await tap('app-device button.more');
+      await waitText('app-device .original-menu', '设备资料');
+      assert.equal(await page.$('app-device .original-menu .edit-layout'), null);
+      await tap('app-device .original-menu button:last-child');
+      await waitVisible('app-device .device-info .close-info');
+      assert.equal(await page.$('app-device .device-info app-original-layout-paste'), null);
+      await tap('app-device .device-info .close-info');
+      await waitText(board, '当前温度');
+      await tap('app-device ion-back-button');
+      await waitText(linked, title);
+      result.cachedLayout = true;
+    }
+    assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
+    result.migration = stats;
+  }
+  if (testAlarm) {
+    result.step = 'alarm list';
+    await tap('ion-button.notice-button');
+    if (testAlarmRetry) {
+      result.step = 'retry the failed category without losing the current filter';
+      await tap('.message-filters button:nth-child(2)');
+      await waitVisible('.message-filters button:nth-child(2)[aria-pressed=true]');
+      await waitVisible('[data-testid="message-empty"]');
+    }
+    await tap('.message-filters button:nth-child(3)');
+    if (testAlarmRetry) {
+      await waitVisible('[data-testid="message-error"] button');
+      assert.equal(await page.$eval('.message-filters button:nth-child(2)', el => el.getAttribute('aria-pressed')), 'true');
+      const failedBanner = await page.$eval('[data-testid="message-error"]', el => el.innerText);
+      rejectAlarmSwitch = false;
+      await tap('[data-testid="message-error"] button');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="message-error"]') &&
+        !!document.querySelector('[data-testid="message-empty"], .message-item .message-open'));
+      assert.deepEqual(result.categoryRetry, ['device_sharing', 'device_alarm', 'device_alarm']);
+      assert.match(failedBanner, /设备报警/);
+    }
+    await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
+    await waitVisible('.message-item.is-unread .message-open');
+    assert.equal(result.filtered, true);
+    const row = '.message-item:last-child .message-open';
+    const position = () => page.evaluate(async () => {
+      const scroll = await document.querySelector('app-message ion-content').getScrollElement();
+      const bounds = scroll.getBoundingClientRect();
+      const focus = document.querySelector('.message-detail-card h1, .message-item:last-child .message-open');
+      return { scroll: Math.round(scroll.scrollTop), top: Math.round(focus.getBoundingClientRect().top - bounds.top),
+        height: Math.round(bounds.height) };
+    });
+    if (testAlarmScroll) {
+      await page.$eval(row, el => el.scrollIntoView({ block: 'center' }));
+      await sleep(200);
+      result.positions = { list: await position() };
+      assert.ok(result.positions.list.scroll > result.positions.list.height);
+    }
+    result.step = 'alarm detail before read receipt';
+    await tap(row);
+    const displayed = async status => page.waitForFunction((body, status) => {
+      const article = document.querySelector('.message-detail-card');
+      return article?.querySelector('p')?.innerText.trim() === body
+        && article.querySelector('.detail-status')?.innerText.trim() === status;
+    }, { timeout: 5500 }, alarm.body, status);
+    await displayed('正在同步已读状态…');
+    assert.equal(result.receipts, 1);
+    if (testAlarmScroll) {
+      await sleep(250);
+      result.positions.detail = await position();
+    }
+    assert.equal(await page.$('[data-testid=message-invitation-action]'), null);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    await sleep(350);
+    const picture = await page.screenshot({type:'png'});
+    result.alarmPreview = 'alarm-sample-' + digest(picture).slice(0, 16) + '.png';
+    const saved = path.join(cache, result.alarmPreview);
+    if (!fs.existsSync(saved)) fs.writeFileSync(saved, picture, {flag:'wx'});
+    assert.equal(digest(fs.readFileSync(checked(saved))), digest(picture));
+    result.step = 'reopen the alarm before its pending receipt completes';
+    await tap('app-message ion-button.header-back');
+    if (testAlarmScroll) {
+      await waitVisible(row);
+      await sleep(300);
+      result.positions.back = await position();
+      const { list, detail, back } = result.positions;
+      assert.ok(detail.scroll <= 1 && detail.top >= 0 && detail.top < detail.height, 'detail headline must be visible');
+      assert.ok(Math.abs(list.top - back.top) < 4, 'back returns to the opened row');
+    }
+    await tap('.message-item.is-unread .message-open');
+    await displayed('正在同步已读状态…');
+    assert.equal(result.detailReads, 2);
+    assert.equal(result.receipts, 1);
+    confirmAlarm();
+    await displayed('已读');
+    result.step = 'return to filtered inbox';
+    await tap('app-message ion-button.header-back');
+    await waitVisible('.message-item:last-child:not(.is-unread) .message-open');
+    if (testAlarmScroll) {
+      await sleep(300);
+      result.positions.readBack = await position();
+      assert.ok(Math.abs(result.positions.list.top - result.positions.readBack.top) < 4);
+    }
+    assert.equal(result.receipts, 1);
+    result.alarm = 'reopened-before-receipt-marked-once';
+  }
+  if (testSharing) {
+    if (testRevoked) {
+      fixtures.set('/api/v2/shares/received', { devices: [] });
+      result.beforeRemoval = result.reads.filter(p => p === '/api/v2/shares/received').length;
+    }
+    result.step = 'receive from home';
+    await tap('#device-add-menu-trigger');
+    await waitVisible('.device-add-menu button:nth-child(3)');
+    // Old Android WebView lays out a button's children in an anonymous box.
+    // Verify the rendered rows, including the last tap target, on a narrow screen.
+    result.menu = await page.$$eval('.device-add-menu button', buttons => buttons.map(button => {
+      const rect = button.getBoundingClientRect();
+      const icon = button.querySelector('.menu-icon').getBoundingClientRect();
+      const copy = button.querySelector('.menu-copy').getBoundingClientRect();
+      return {
+        gap: Math.round(copy.left - icon.right),
+        aligned: Math.abs((icon.top + icon.bottom) - (copy.top + copy.bottom)) < 4,
+        height: Math.round(rect.height),
+        inside: copy.right <= rect.right + 1 && rect.bottom <= innerHeight && rect.left >= 0,
+      };
+    }));
+    assert.equal(result.menu.length, 3);
+    assert.ok(result.menu.every(row => row.gap >= 8 && row.aligned && row.inside && row.height >= 44));
+    assert.deepEqual(await page.evaluate(() =>
+      Array.from(document.querySelectorAll('.device-add-menu strong'), n => n.innerText.trim())),
+      ['添加设备', '添加区域', '接收分享']);
+    await tap('.device-add-menu button:nth-child(3)');
+    await waitVisible('ion-alert input');
+    assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
+    assert.equal(await page.evaluate(() => document.querySelector('ion-alert input').value), '');
+    assert.equal(await page.evaluate(() => document.querySelectorAll('ion-alert').length), 1);
+    await tap('ion-alert .alert-button-role-cancel');
+    await page.waitForFunction(() => !document.querySelector('ion-alert'));
+    await waitVisible('app-share-manager .share-categories button:nth-child(2)[aria-pressed=true]');
+    result.step = 'sharing controls on narrow screens';
+    await waitVisible('app-share-manager #local-bookmarks-title span');
+    result.shareSpacing = await page.$eval('app-share-manager .sharing-page', main => {
+      const tabs = main.querySelector('.share-categories');
+      const [mine, received] = Array.from(tabs.querySelectorAll('button'), el => el.getBoundingClientRect());
+      const title = main.querySelector('#local-bookmarks-title');
+      const label = document.createRange();
+      label.selectNodeContents(title.firstChild);
+      return {
+        tabs: Math.round(received.left - mine.right),
+        section: Math.round(tabs.nextElementSibling.getBoundingClientRect().top - tabs.getBoundingClientRect().bottom),
+        caption: Math.round(title.querySelector('span').getBoundingClientRect().left - label.getBoundingClientRect().right),
+        tappable: Math.min(mine.height, received.height) >= 48,
+      };
+    });
+    assert.deepEqual(result.shareSpacing, { tabs: 8, section: 16, caption: 8, tappable: true });
+    await tap('app-share-manager .share-categories button:first-child');
+    const row = 'app-share-manager .device-list .device-row';
+    await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 条邀请待接受'), {}, row);
+    assert.equal(await page.$eval(row, el => el.innerText.includes('1 位成员')), false);
+    assert.equal(await page.$eval(row, el => {
+      const [image, text, arrow] = Array.from(el.children, child => child.getBoundingClientRect());
+      return text.left - image.right >= 8 && arrow.left - text.right >= 8 && el.scrollWidth <= el.clientWidth;
+    }), true, 'the device image, label and navigation arrow need separate space');
+    result.step = 'owner refresh';
+    const beforeReads = result.ownerReads;
+    simulateAccepted = true;
+    await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 位成员'), {timeout: 14000}, row);
+    assert.equal(await page.$eval(row, el => el.innerText.includes('待接受')), false);
+    await page.waitForFunction(() => document.body.innerText.includes('有人已接受'), {timeout: 4000});
+    assert.ok(result.ownerReads > beforeReads);
+    assert.equal(await page.evaluate(() => location.pathname), '/share-manager');
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    result.step = 'member details on narrow screens';
+    await tap(row);
+    await waitVisible('device-share .member-copy');
+    assert.equal(await page.$('device-share .invitation-entry'), null);
+    assert.equal(await page.$eval('device-share #sharing-members-title', el => el.innerText.trim()), '1 位成员');
+    assert.equal(await page.$eval('device-share .member-row', el => {
+      const [icon, copy, edit, remove] = Array.from(el.children, child => child.getBoundingClientRect());
+      return copy.left - icon.right >= 8 && remove.left - edit.right >= 8
+        && edit.height >= 48 && remove.height >= 48 && el.scrollWidth <= el.clientWidth;
+    }), true, 'member name and permission/removal targets must remain separate');
+    await tap('device-share ion-back-button');
+    await waitVisible(row);
+    await tap('app-share-manager ion-back-button');
+    await waitVisible(card);
+    assert.equal(await page.evaluate(() => location.pathname), home.path);
+    assert.equal(await page.evaluate(() => document.querySelectorAll('ion-alert').length), 0);
+    if (testRevoked) {
+      result.step = 'revoked device removed from home without removing the owner card';
+      const after = await capture('after-revocation');
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('部分区域或共享信息未能更新')), false);
+      result.directoryReads = result.reads.filter(p => p === '/api/v2/shares/received').length - result.beforeRemoval;
+      assert.equal(after.cards.length, 1);
+      assert.ok(after.cards[0].includes(name));
+      assert.ok(result.directoryReads >= 2);
+    }
+    result.sharing = 'paste-cancel-refreshed-notified-returned';
+  }
+  assert.ok(result.mainHash);
+  assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
+  assert.ok(result.snapshots.every(s => !s.errors.length));
+  assert.equal(result.loginCount, ai ? 2 : 1);
+  assert.deepEqual(result.errors, []);
+  assert.deepEqual(result.rejected, []);
+  result.passed = true;
+} catch (error) {
+  process.exitCode = 1;
+  result.failure = error.message.slice(0, 180);
+  if (page && !page.isClosed()) {
+    result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
+  }
+} finally {
+  finishRefresh();
+  confirmAlarm();
+  if (browser) await browser.close();
+  assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
+  fs.rmSync(checked(profile), { recursive: true, force: false, maxRetries: 4, retryDelay: 180 });
+  result.profileRemoved = !fs.existsSync(profile);
+  console.log(JSON.stringify(result));
+}

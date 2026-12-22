@@ -111,7 +111,7 @@ export interface Stage2FixtureOptions {
  physicalState?:'Empty'|'Bound'|'Fault'|'Retired';
  nativeClose?:()=>Promise<void>;
  normalNativeAcquisition?:boolean;genericSnapshotBudget?:boolean;mtu?:23|247;
- att20Pacing?:'esp32-nimble-ack';
+ att20Pacing?:'esp32-nimble-ack'|'esp32-nimble-paired-ack';
  database?:ReturnType<typeof createControlledIntentDatabase>;
 }
 // Reusable controlled port harness. The optional issuerTransport can point at a
@@ -395,8 +395,9 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(f.physical.writes).toBe(0);
   }finally{await f.close();}
  },20000);
- it('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline',async()=>{
-  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,att20Pacing:'esp32-nimble-ack'});
+ it.each([false,true])('reads a full two-page snapshot over ATT20 with acknowledged writes inside the original page deadline (paired=%s)',async pairedCard=>{
+  const f=await createNormalTimerBleFixture({normalNativeAcquisition:true,mtu:23,count:4,wideRecords:true,pairedCard,
+   att20Pacing:pairedCard?'esp32-nimble-paired-ack':'esp32-nimble-ack'});
   try{
    await f.timer.open(f.deviceId);
    expect(f.timer.ready,JSON.stringify({error:f.timer.error,timings:f.timer.timings,pages:f.listPages,signatures:f.trace.signatures,fragments:f.nativePortStats})).toBe(true);
@@ -483,6 +484,36 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   }finally{await f.close();}
  });
 
+ it.each(['cancel','deadline'] as const)('bounds the paired BLE create form final journal read on %s',async mode=>{
+  const f=await createNormalTimerBleFixture({pairedCard:true,count:0,normalNativeAcquisition:true,mtu:247});
+  let resume!:()=>void;
+  const hold=new Promise<void>(resolve=>{resume=resolve;});
+  try{
+   const control=new AbortController(),inspect=f.client.inspect.bind(f.client);
+   const journal=vi.spyOn(f.client,'inspect').mockImplementationOnce(async id=>{
+    await hold;
+    return inspect(id);
+   });
+   const deadline=performance.now()+3000;
+   let failure:unknown;
+   const pending=f.client.creationSnapshot(f.deviceId,control.signal,undefined,deadline)
+    .catch(error=>{failure=error;});
+   await vi.waitFor(()=>expect(journal).toHaveBeenCalledOnce(),{timeout:3100});
+   expect(f.listPages).toBe(1);
+   const frames=f.trace.ble.length,requests=f.trace.http.length;
+   if(mode==='cancel')control.abort();
+   await vi.waitFor(()=>expect(failure).toMatchObject({message:mode==='cancel'?'TASK_CANCELLED':'TASK_DEADLINE_EXPIRED'}),
+    {timeout:mode==='cancel'?500:Math.max(500,deadline-performance.now()+500)});
+   await pending;
+   if(mode==='deadline')expect(performance.now()).toBeGreaterThanOrEqual(deadline-1);
+   resume();
+   await new Promise(resolve=>setTimeout(resolve,0));
+   expect(f.trace.ble).toHaveLength(frames);
+   expect(f.trace.http).toHaveLength(requests);
+   expect(f.physical.writes).toBe(0);
+   expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
+  }finally{resume();await f.close();}
+ },10000);
  it('manages an already activated paired BLE card without creating authority requests or new pending entries',async()=>{
   const f=await createNormalTimerBleFixture({pairedCard:true,count:0,normalNativeAcquisition:true,mtu:247});
   try{
@@ -499,6 +530,12 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
    expect(await f.timer.write({operation:'remove',expectedRevision:f.timer.revision,taskId:f.timer.records[0].taskId})).toBe(true);
    await vi.waitFor(()=>expect(f.timer.ready).toBe(true),{timeout:12000});
    expect(f.timer.records).toHaveLength(0);
+   const pages=f.listPages,frames=f.trace.ble.length;
+   await f.timer.refresh();
+   expect(f.timer.ready,f.timer.error).toBe(true);
+   expect(f.timer.records).toHaveLength(0);
+   expect(f.listPages).toBe(pages+1);
+   expect(f.trace.ble.slice(frames).filter(r=>r.op!==3).map(r=>r.tag)).toEqual([10,12,8,10]);
    expect(f.trace.http.length).toBeGreaterThan(0);
    expect(f.trace.http.every(r=>r.operationClass>2)).toBe(true);
    expect((await f.client.inspect(f.deviceId)).pending).toBeUndefined();
@@ -562,6 +599,31 @@ describe('normal Timer typed BLE stage2 actual composed source',()=>{
   const f=await createNormalTimerBleFixture({count:0,loseComplete:true});try{const request={operation:'create' as const,expectedRevision:1,definition:{schedule:{kind:'countdown' as const,durationMillis:1000},enabled:false,key:'power',valueType:'boolean' as const,value:false}};
    await expect(f.client.submit(f.deviceId,request)).rejects.toThrow();const count=f.trace.ble.length;expect((await f.client.inspect(f.deviceId)).pending).toBeDefined();
    const response=await f.client.retry(f.deviceId);expect(response.result?.kind).toBe('mutation');expect(f.trace.http.at(-1)?.action).toBe('receipt');expect(f.trace.ble).toHaveLength(count);
+  }finally{await f.close();}
+ });
+ it.each([['wall',10000],['monotonic',10000],['wall',1500],['monotonic',1500]] as const)(
+ 'does not retire a valid session when the %s clock passes the original deadline (issuer window %i ms)',async (clock,beginRemainingMs)=>{
+  const f=await createNormalTimerBleFixture({count:0,loseComplete:true,beginRemainingMs});
+  try{
+   const deadline=performance.now()+3000;
+   await expect(f.client.submit(f.deviceId,{operation:'create',expectedRevision:1,
+    definition:{schedule:{kind:'countdown',durationMillis:1000},enabled:false,key:'power',valueType:'boolean',value:false}},
+    undefined,undefined,undefined,deadline)).rejects.toThrow();
+   const before=await f.client.inspect(f.deviceId), writes=f.trace.ble.length;
+   expect(before.carrierRecord?.checkpoints.pending?.phase).toBe('result-observed');
+   expect(f.nativeRetirement.attempts).toBe(0);
+   // A suspended WebView can resume on a receipt query before an overdue
+   // cleanup timer. The old lease must not be asked to publish expired data.
+   const now=clock==='wall'?Date.now.bind(Date):performance.now.bind(performance);
+   const jump=clock==='wall'?vi.spyOn(Date,'now'):vi.spyOn(performance,'now');
+   jump.mockImplementation(()=>now()+Math.min(beginRemainingMs,3000)+100);
+   const outcome=await f.client.retry(f.deviceId).catch(error=>error);
+   expect(f.trace.http.at(-1)?.action).toBe('receipt');
+   expect(f.trace.ble).toHaveLength(writes);
+   expect(f.nativeRetirement.attempts).toBe(0);
+   expect(outcome).toMatchObject({message:'TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE'});
+   expect(await f.client.inspect(f.deviceId)).toEqual(before);
+   expect(f.service.captureAdminTaskPrivateContext(f.deviceId)).toBeDefined();
   }finally{await f.close();}
  });
  it('restart without RAM Result never promotes DIGEST_VERIFIED to a TaskResponse',async()=>{

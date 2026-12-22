@@ -90,7 +90,7 @@ function device(): BlinkerDevice {
   };
 }
 
-function previewContext() {
+function previewContext(drawing?: ReturnType<typeof generateDefaultPageLayout>) {
   const owner = device();
   Object.assign(owner.config, { mode: 'bbp2', isShared: false });
   owner.cloudEnabled = true;
@@ -99,6 +99,7 @@ function previewContext() {
   const grant = { scope: {}, allowed: true };
   const previews = new SessionLayoutPreviews({
     changes$: changes, canDisplay: () => grant.allowed, scope: () => grant.scope,
+    setOwnerDisplay: vi.fn(), ownerDisplay: () => drawing, forgetOwnerDisplay: vi.fn(),
   } as never, { sessionEpoch: 7, getDevice: () => owner } as never);
   return { owner, host, previews, changes, grant };
 }
@@ -205,6 +206,110 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('forwards the original editor exit decision without overriding cancellation', async () => {
+    const { page } = harness();
+    const canDeactivate = vi.fn().mockResolvedValue(false);
+    (page as any).originalEditor = { canDeactivate };
+    try {
+      expect(await page.canDeactivate()).toBe(false);
+      canDeactivate.mockResolvedValue(true);
+      expect(await page.canDeactivate()).toBe(true);
+      expect(canDeactivate).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('never edits or falls back to native original storage for a disabled linked source', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', disabled: true, layout: { format: 'none' } } };
+    const save = vi.fn(() => true), saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { save, saveNative };
+    page.legacyRecord = record; page.hasOriginal = true; page.useModern = false;
+    const edit = vi.fn(); (page as any).originalEditor = { edit };
+    try {
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalContext).toBe(record);
+      expect(page.originalGenerationScope).toBe('');
+      // The active native card may still edit its modern layout if ready;
+      // only the disabled source's original editor must remain inaccessible.
+      page.beginPanelEdit();
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(edit).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled(); expect(saveNative).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+  it('opens a native V2 blank original without inventing a migration record and keeps modern layout intact', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { saveNative };
+    try {
+      const modern = page.layout;
+      expect(page.legacyRecord).toBeUndefined();
+      expect(page.originalThemeAvailable).toBe(true);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(page.originalContext).toMatchObject({ kind: 'native-device', logicalDeviceId });
+      expect(page.originalContext).not.toHaveProperty('sourceId');
+      expect(page.originalContext).not.toHaveProperty('sourceCollection');
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'modern');
+      expect(page.layout).toBe(modern); expect(page.legacyRecord).toBeUndefined();
+      page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('switches the same registered source between independent original and modern layouts without discarding either', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    const save = vi.fn(() => true);
+    (page as any).legacyThemes = { save };
+    page.legacyRecord = record;
+    try {
+      const layout = page.layout;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(save).toHaveBeenLastCalledWith(record, 'modern');
+      expect(page.layout).toBe(layout); expect(page.legacyRecord).toBe(record);
+      page.editingOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+      page.editingOriginal = false; page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each([true, false])('displays a saved empty-source canvas without an edit grant (cached=%s)', cached => {
+    const context = previewContext();
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    try {
+      page.device.config.canEditConsole = false;
+      page.legacyRecord = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices',
+        previewOnly: cached ? true : undefined, snapshot: { disabled: cached, displayName: 'lamp', layout: { format: 'none' } } };
+      page.hasOriginal = false;
+      (page as any).linkedSession = context.host.sessionVersion;
+      (page as any).legacyThemes = { read: () => 'legacy', hasLinkedCanvas: () => true };
+      (page as any).restoreOriginalTheme();
+      expect(page.showOriginal).toBe(true);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.savedCanvasReadOnly).toBe(true);
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isShared = true;
+      expect(page.showOriginal).toBe(false);
+      page.device.config.isShared = false;
+      context.host.sessionVersion++;
+      expect(page.showOriginal).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
     const context = previewContext();
     const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
@@ -212,9 +317,17 @@ describe('DeviceV2Page UI port lifecycle', () => {
       snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
     try {
       page.legacyRecord = record;
+      // Model the linked-layout subscription's complete projection, rather than
+      // borrowing the native card's current render mode after injecting a record.
+      page.hasOriginal = false;
+      page.creatingOriginal = false;
+      page.useModern = true;
+      const save = vi.fn(() => true);
+      (page as any).legacyThemes = { save };
       expect(page.showOriginal).toBe(false);
       expect(page.canOpenBlankOriginal).toBe(true);
-      page.creatingOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
       expect(page.showOriginal).toBe(true);
       const scope = page.originalGenerationScope;
       expect(scope).toContain(logicalDeviceId);
@@ -1230,6 +1343,34 @@ describe('DeviceV2Page UI port lifecycle', () => {
       expect(page.error).toBe('操作结果尚未确认');
       expect(consoles.get).toHaveBeenCalledTimes(5);
       expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('uses a cold owner drawing only for display and lets the next server layout win regardless of revision', async () => {
+    vi.useFakeTimers();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const drawing = generateDefaultPageLayout(cached);
+    drawing.revision = 10;
+    drawing.widgets[0].title = '上次的灯';
+    const synced = generateDefaultPageLayout(cached);
+    synced.widgets[0].title = '已同步的灯';
+    const get = vi.fn().mockRejectedValueOnce({ httpStatus: 503 }).mockResolvedValue({
+      logicalDeviceId, revision: 1, layout: synced, uiConfig: { panelMode: 'normal' },
+      capabilities: { canRead: true, canEditConsole: true, canCommand: true },
+    });
+    const context = previewContext(drawing);
+    const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      expect(installedConsoleRevision(context.owner)).toBeUndefined();
+      expect(page.canControl).toBe(false);
+      expect(page.beginPanelEdit()).toBe(false);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('已同步的灯');
+      expect(installedConsoleRevision(context.owner)).toBe(1);
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 

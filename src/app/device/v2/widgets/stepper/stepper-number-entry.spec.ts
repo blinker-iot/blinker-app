@@ -58,6 +58,47 @@ describe('stepper native numeric entry', () => {
     expect(t.input.value).toBe('63'); expect(t.component.numberEditing).toBe(false);
   });
 
+  it.each([1, 2])('does not present the lower limit as an offline reading in %i rows', rows => {
+    const t = create('property', rows);
+    const display = () => t.fixture.nativeElement.querySelector('.ns-digits').textContent.trim();
+    t.update({ ...t.model, field: { ...t.model.field, minimum: -20 }, value: undefined, controlAvailable: false });
+    expect(display()).toBe('—');
+    expect(t.input.value).toBe('');
+    expect(t.input.hasAttribute('aria-valuenow')).toBe(false);
+    expect(t.input.disabled).toBe(true);
+    t.update({ ...t.model, value: 0 });
+    expect(display()).toBe('0%');
+    expect(t.input.value).toBe('0');
+    expect(t.input.getAttribute('aria-valuenow')).toBe('0');
+    expect(t.act).not.toHaveBeenCalled();
+  });
+
+  it.each([0, -20])('sends an explicit first value equal to the lower limit %i after reconnect', minimum => {
+    const t = create();
+    t.update({ ...t.model, field: { ...t.model.field, minimum }, value: undefined, controlAvailable: false });
+    t.update({ ...t.model, controlAvailable: true });
+    t.focus(); t.blur();
+    expect(t.act).not.toHaveBeenCalled();
+    t.focus(); t.type(String(minimum)); t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: minimum });
+    expect(t.input.value).toBe(String(minimum));
+    vi.advanceTimersByTime(1600); t.fixture.detectChanges();
+    expect(t.input.value).toBe('');
+    expect(t.fixture.nativeElement.querySelector('.ns-digits').textContent.trim()).toBe('—');
+    t.update({ ...t.model, value: minimum });
+    expect(t.input.value).toBe(String(minimum));
+    t.focus(); t.key('Enter'); t.blur();
+    expect(t.act).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the explicit send default on a stateless action', () => {
+    const t = create('action');
+    t.update({ ...t.model, value: undefined });
+    expect(t.input.value).toBe('0');
+    t.send();
+    expect(t.act).toHaveBeenCalledExactlyOnceWith({ kind: 'range', value: 0 });
+  });
+
   it('retires an open number input if the live manifest revokes write access', () => {
     const t = create(); t.focus(); t.type('60');
     t.update({ ...t.model, field: { ...t.model.field, writable: false } });

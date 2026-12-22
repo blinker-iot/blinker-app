@@ -43,6 +43,24 @@ ion-title { font-size: 16px; font-weight: 600; }
     box-shadow: 0 1px 4px #0001;
   }
 }
+.original-apply {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  p { flex-basis: 100%; margin: 0; font-size: 14px; line-height: 1.5; color: var(--studio-muted); }
+  button {
+    flex: 1;
+    min-height: 46px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    color: var(--studio-on-accent);
+    background: var(--studio-accent);
+    font-weight: 600;
+  }
+  .cancel { color: var(--studio-accent); background: var(--blinker-surface); }
+  button:disabled { opacity: .5; }
+}
 .refresh-original {
   color: var(--studio-accent);
   background: transparent;
@@ -83,13 +101,7 @@ ion-title { font-size: 16px; font-weight: 600; }
 
 .method-item {
   --method-accent: var(--studio-accent);
-  display: grid;
-
-  grid-template-columns: 42px minmax(0, 1fr) 12px;
-
-  align-items: center;
-  gap: 14px;
-
+  display: block;
   width: 100%;
   padding: 12px 20px;
   border: 0;
@@ -99,6 +111,15 @@ ion-title { font-size: 16px; font-weight: 600; }
   + .method-item { border-top: 1px solid var(--blinker-divider); }
   &:hover:not(:disabled), &:active:not(:disabled) { background: var(--blinker-surface-muted); }
   &:focus-visible { outline-offset: -3px; }
+}
+
+// WebView 80 ignores grid on native buttons. Lay out the inner row instead.
+.method-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 12px;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
 }
 
 .method-item--ai { --method-accent: var(--studio-ai); }

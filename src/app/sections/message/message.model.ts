@@ -1,3 +1,6 @@
+export const DEVICE_ALARM_MESSAGE_TYPE = 'device.alarm';
+export const DEVICE_ALARM_MESSAGE_CATEGORY = 'device_alarm';
+
 import { parseShareInvitationId } from '../../core/device-v2/sharing/invitation-link';
 
 export interface MessageInvitationAction {

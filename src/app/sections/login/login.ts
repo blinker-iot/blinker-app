@@ -1,4 +1,5 @@
 import { Capacitor } from '@capacitor/core';
+import { installedBetaApp } from '../../core/services/app-version-label';
 import { wechatAvailability } from './social-login-availability';
 import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
@@ -61,6 +62,7 @@ type LoginRequest = {
 
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
+  githubReturnName = '';
 
   phoneAvailable = getServiceRegion() === 'China';
   private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
@@ -126,10 +128,20 @@ export class LoginPage implements OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
   ) {
+    void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
       this.syncCountdown();
       if (active) this.loginRequest?.resume?.();
     });
+  }
+
+  // Two Android test packages can handle the same registered callback. Use
+  // the actual launcher label without enumerating other apps or delaying login.
+  private async loadGithubReturnName(): Promise<void> {
+    const app = await installedBetaApp();
+    if (!app || this.destroyed) return;
+    this.githubReturnName = app.name;
+    this.cd.markForCheck();
   }
 
   ionViewWillEnter(): void {

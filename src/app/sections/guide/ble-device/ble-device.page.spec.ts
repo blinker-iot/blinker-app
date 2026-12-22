@@ -1,4 +1,5 @@
 import { GatewayHttpError } from '../../../core/model/response.model';
+import { HttpResponse } from '@angular/common/http';
 import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
 import { API } from '../../../configs/api.config';
 import { DataService } from '../../../core/services/data.service';
@@ -235,10 +236,16 @@ describe('BleDeviceGuidePage', () => {
           if (state === 'directory') return failed();
           const devices = state === 'missing' || state === 'shared' ? [] : [{ ...device,
             cloudEnabled: state === 'cloud', state: state === 'disabled' ? 'deleted' : 'active' }];
-          return of({ data: { devices } });
+          return of(new HttpResponse({ body: { status: 200, data: { devices } } }));
         }
-        if (url === API.DEVICE_V2.RECEIVED_SHARES) return of({ data: { devices: state === 'shared'
-          ? [{ ...device, share: { state: 'active', shareId: 'fixture', role: 'viewer' } }] : [] } });
+        if (url === API.DEVICE_V2.RECEIVED_SHARES) return of(new HttpResponse({ body: {
+          status: 200, data: { devices: state === 'shared' ? [{
+            ...device, tenantId: 'lab', cloudReachable: null, cloudLastSeenAt: null,
+            manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+            share: { state: 'active', shareId: 'fixture', role: 'viewer', version: 1,
+              createdAt: 1, updatedAt: 1, commandEndpointKeys: null },
+          }] : [] },
+        } }));
         if (url === API.ACCOUNT.REGIONS) return failed(); // Optional, independent of the owned card.
         throw Error('Unexpected request');
       } };

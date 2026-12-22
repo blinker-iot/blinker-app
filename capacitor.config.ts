@@ -1,6 +1,6 @@
 import { CapacitorConfig } from '@capacitor/cli';
 import { appOtaProfile } from './tools/app-ota-profile.mjs';
-import { bc5Profile, readBc5Admission, readInitialNetworkAdmission } from './tools/sync-cloud-beta.mjs';
+import { androidBetaName, bc5Profile, readBc5Admission, readInitialNetworkAdmission } from './tools/sync-cloud-beta.mjs';
 
 // Production keeps an HTTPS WebView origin so insecure API/MQTT endpoints are
 // rejected by the browser. Local hardware tests may opt in explicitly because
@@ -41,7 +41,7 @@ if (cloudBeta && (localCleartext || process.env['BLINKER_DEBUG_NETWORK_CONFIG_DI
 
 const config: CapacitorConfig = {
   appId: cloudBeta ? 'tech.diandeng.iot.beta' : 'tech.diandeng.iot',
-  appName: cloudBeta ? 'Blinker 内测' : '点灯·blinker',
+  appName: cloudBeta ? androidBetaName() : '点灯·blinker',
   webDir: 'www',
   // Capacitor's debug bridge logs complete plugin arguments and return values.
   // SecureStorage carries DeviceKey/controller credentials, so bridge logging

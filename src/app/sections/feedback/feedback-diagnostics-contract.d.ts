@@ -8,6 +8,12 @@ export interface FeedbackDiagnosticEvent {
   readonly errorName: string | null; readonly asset: string | null;
   readonly line: number | null; readonly column: number | null;
 }
+export interface FeedbackScreen {
+  readonly width: number; readonly height: number;
+  readonly pixelWidth: number | null; readonly pixelHeight: number | null;
+  readonly insetTop: number; readonly insetRight: number;
+  readonly insetBottom: number; readonly insetLeft: number;
+}
 export interface FeedbackDiagnosticSnapshot {
   readonly schema: 'app-feedback-diagnostics/2'; readonly capturedAt: string;
   readonly appVersion: string; readonly appBuild: string; readonly native: boolean;
@@ -16,7 +22,7 @@ export interface FeedbackDiagnosticSnapshot {
   readonly browser: 'Chrome' | 'Safari' | 'other'; readonly browserMajor: number | null;
   readonly language: 'zh' | 'en' | 'other'; readonly route: FeedbackRoute;
   readonly online: boolean | null; readonly visibility: 'visible' | 'hidden' | 'unknown';
-  readonly viewport: Readonly<{ width: number; height: number; pixelRatio: number }>;
+  readonly viewport: Readonly<{ width: number; height: number; pixelRatio: number; screen?: FeedbackScreen }>;
   readonly windowMinutes: 15; readonly maxEvents: 100; readonly truncated: boolean;
   readonly events: readonly FeedbackDiagnosticEvent[];
 }

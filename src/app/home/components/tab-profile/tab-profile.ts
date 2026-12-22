@@ -17,6 +17,7 @@ import { AppVisibilityService } from '../../../core/services/app-visibility.serv
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2SharingService } from '../../../core/services/device-v2-sharing.service';
 import { UpdateService } from '../../../core/services/update.service';
+import { createVersionLabel } from '../../../core/services/app-version-label';
 import { AuthService } from '../../../core/services/auth.service';
 import { UserService } from '../../../core/services/user.service';
 import { MessageService } from '../../../sections/message/message.service';
@@ -40,6 +41,7 @@ import { profileReceivedDeviceCount } from './profile-sharing';
 })
 export class TabProfileComponent implements OnInit, OnDestroy {
   readonly messagesAvailable = environment.deployment.messages;
+  private readonly versionLabel = createVersionLabel();
   refreshingAccount = false;
   private failedAccountEpoch: number | null = null;
   private readonly ownedSharedDeviceCount = signal<number | null>(null);
@@ -112,7 +114,7 @@ export class TabProfileComponent implements OnInit, OnDestroy {
   }
 
   get currentVersion() {
-    return this.updateService.currentVersion || '—';
+    return this.versionLabel(this.updateService.currentVersion || '—');
   }
 
   get unreadMessageCount(): number {

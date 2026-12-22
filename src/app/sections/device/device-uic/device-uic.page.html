@@ -32,9 +32,11 @@
 
             @for (method of group.methods; track method.id) {
               <button type="button" [class]="'method-item method-item--' + method.id" [disabled]="saving || !canEdit" (click)="selectMethod(method.id)">
-                <span class="method-icon"><i [class]="'fa-light ' + method.icon" aria-hidden="true"></i></span>
-                <span class="method-copy"><strong>{{ method.title }}</strong><span>{{ method.subtitle }}</span></span>
-                <i class="fa-light fa-chevron-right method-arrow" aria-hidden="true"></i>
+                <span class="method-row">
+                  <span class="method-icon"><i [class]="'fa-light ' + method.icon" aria-hidden="true"></i></span>
+                  <span class="method-copy"><strong>{{ method.title }}</strong><span>{{ method.subtitle }}</span></span>
+                  <i class="fa-light fa-chevron-right method-arrow" aria-hidden="true"></i>
+                </span>
               </button>
             }
           </div>
@@ -50,22 +52,47 @@
       @if (selected === 'ai' && isV2) {
         <div class="component-format" role="group" aria-label="组件版本">
           <button type="button" [attr.aria-pressed]="!originalMode" [disabled]="saving || generating || !!originalStudio?.busy"
-            (click)="originalMode = false">新版组件</button>
+            (click)="chooseOriginal(false)">新版组件</button>
           <button type="button" [attr.aria-pressed]="originalMode" [disabled]="saving || generating"
-            (click)="originalMode = true">旧版组件</button>
+            (click)="chooseOriginal(true)">旧版组件</button>
         </div>
       }
-      @if (showingOriginal) {
-        <app-original-ai-studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
+      @if (showingOriginal || originalOpened) {
+        <section [hidden]="!showingOriginal">
+        <app-original-ai-studio #studio [endpoints]="originalEndpoints" [deviceName]="device.config.customName || device.deviceName || ''" [scopeKey]="originalScope"
           [active]="generationActive && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
+              [backgrounded]="originalBackgrounded && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
+              [offline]="originalOffline" [skin]="originalPreviewSkin"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
-          (closed)="originalMode = false" />
+          [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
+        @if (studio.entries.length && !device.config.isShared && !device.config.isPreview) {
+          <section class="original-apply" aria-label="应用旧版布局">
+            @if (originalCheck; as check) {
+              @if (check.application; as application) {
+                <p>{{ application.replacing ? '将替换本机旧版布局中的组件，保留背景。' : '将为这台设备保存本机旧版布局。' }}新版布局不受影响。</p>
+                <button type="button" class="confirm" [disabled]="!canApplyOriginal || studio.busy || studio.entries !== check.entries"
+                  (click)="confirmOriginalApply()">确认应用</button>
+              } @else {
+                <p role="status">正在核对已有布局…</p>
+              }
+              <button type="button" class="cancel" (click)="cancelOriginalApply()">取消</button>
+            } @else if (device.config.panelMode === 'custom') {
+              <p>当前使用自定义 HTML。请先在设备页切回组件模式，再应用旧版布局。</p>
+            } @else if (canApplyOriginal) {
+              <button type="button" class="start" [disabled]="studio.busy" (click)="prepareOriginalApply()">应用到旧版 2.0</button>
+            }
+            @if (originalApplyMessage) { <p role="status">{{ originalApplyMessage }}</p> }
+          </section>
+        }
         @if (!originalEndpoints.length && canEdit) {
           <button type="button" class="refresh-original" [disabled]="loading" (click)="refreshCapabilities()">
             {{ loading ? '读取中…' : '刷新设备能力' }}
           </button>
         }
-      } @else {
+        </section>
+      }
+      @if (!showingOriginal) {
+      @let refreshRequired = consoleRefreshRequired || aiConsoleChanged;
       <div class="workspace">
         <section class="workspace-controls" [class.generation-form]="selected === 'ai'">
             @if (selected === 'ai') {
@@ -97,7 +124,7 @@
               @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
               @if (waitingForLegacyPanel && loading) {
                 <p class="generate-requirement" role="status">正在读取已保存的组件面板…</p>
-              } @else if (!sourceTiles.length && !error && !consoleRefreshRequired) {
+              } @else if (!sourceTiles.length && !error && !refreshRequired) {
                 <p class="generate-requirement" role="status">{{ missingCapabilityMessage }}@if (!isV2 || !loading) { <button type="button" (click)="isV2 ? refreshCapabilities() : selectMethod('classic')">{{ isV2 ? '重新读取' : '打开编辑页面' }}</button> }</p>
               }
             }
@@ -110,11 +137,11 @@
             <app-generation-duration [running]="generating">预览不会发送设备指令</app-generation-duration>
           </div>
 
-          @if (selected === 'ai' && (error || (consoleRefreshRequired && !loading && !generating))) {
+          @if (selected === 'ai' && (error || (refreshRequired && !loading && !generating))) {
             <p class="generate-feedback" role="alert">
-              {{ error || '需要重新读取已保存的面板，核对后才能应用。' }}
-              @if (!loading && (consoleRefreshRequired || !sourceTiles.length)) {
-                @if (isV2 || consoleRefreshRequired) {
+              {{ error || (aiConsoleChanged ? '界面已在其他位置更新，请重新读取后确认。' : '需要重新读取已保存的面板，核对后才能应用。') }}
+              @if (!loading && (refreshRequired || !sourceTiles.length)) {
+                @if (isV2 || refreshRequired) {
                   <button type="button" [disabled]="saving || generating" (click)="refreshCapabilities()">重新读取</button>
                 } @else {
                   <button type="button" [disabled]="saving || generating" (click)="selectMethod('classic')">打开编辑页面</button>
@@ -123,6 +150,7 @@
             </p>
           }
           @if (liveError) { <p class="preview-caption" role="status">{{ liveError }}</p> }
+          @if (generationNotice) { <p class="preview-caption" role="status">{{ generationNotice }}</p> }
 
           <div class="preview-canvas" [attr.data-ui-theme]="previewStyle">
             <div class="preview-content">
@@ -143,7 +171,7 @@
                   <ion-spinner name="crescent" aria-hidden="true" />
                   <span>{{ progressMessage || '正在准备界面…' }}</span>
                 </div>
-                <button type="button" (click)="cancelGeneration()">取消生成</button>
+                <button type="button" (click)="cancelGeneration(true)">取消生成</button>
               </div>
             }
           </div>

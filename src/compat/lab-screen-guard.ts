@@ -80,12 +80,17 @@ export function installLabScreenGuard(doc: Document, win: Window,
     active = true; root.style.display = 'block'; badge.style.display = 'none'; root.tabIndex = 0;
     measure(); animate(); root.focus({ preventScroll: true });
   };
-  const wake = () => {
+  const wake = (reason?: 'navigation') => {
     if (disposed) return;
     if (doc.visibilityState === 'hidden') { hide(); return; }
     const wasActive = active;
     active = false; root.style.display = 'none'; root.tabIndex = -1;
-    if (wasActive && doc.activeElement === root && previousFocus?.isConnected) previousFocus.focus({ preventScroll: true });
+    // A notification opens a different page. Restoring the old input here
+    // can bring its keyboard back over the incoming message.
+    if (reason !== 'navigation' && wasActive && doc.activeElement === root && previousFocus?.isConnected) {
+      previousFocus.focus({ preventScroll: true });
+    }
+    previousFocus = null;
     if (showTestBadge) {
       badge.style.display = 'block';
       if (wasActive || motion === undefined) measure();
@@ -121,9 +126,11 @@ export function installLabScreenGuard(doc: Document, win: Window,
   // show() focuses the guard itself, which can move focus out of an iframe.
   // Only a subsequent user gesture should dismiss that surface.
   const resume = () => { if (!active) wake(); };
+  const notificationTap = () => wake('navigation');
   const events = ['pointerdown', 'pointermove', 'touchstart', 'touchmove', 'click', 'keydown', 'input', 'wheel'];
   for (const name of events) doc.addEventListener(name, activity, { capture: true, passive: false });
   doc.addEventListener('visibilitychange', visible);
+  win.addEventListener('blinker-notification-tap', notificationTap);
   win.addEventListener('resize', measure); win.addEventListener('focus', resume); win.addEventListener('blur', suspend);
   const motionPreference = () => {
     win.clearInterval(motion); motion = undefined;
@@ -138,6 +145,7 @@ export function installLabScreenGuard(doc: Document, win: Window,
       disposed = true; hide();
       for (const name of events) doc.removeEventListener(name, activity, true);
       doc.removeEventListener('visibilitychange', visible);
+      win.removeEventListener('blinker-notification-tap', notificationTap);
       win.removeEventListener('resize', measure); win.removeEventListener('focus', resume); win.removeEventListener('blur', suspend);
       reducedMotion?.removeListener(motionPreference);
       root.remove(); badge.remove();

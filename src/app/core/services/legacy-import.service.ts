@@ -9,8 +9,9 @@ import { DataService } from './data.service';
 import { GatewayHttpError } from '../model/response.model';
 import {
   directoryCards, forgetDirectoryCards, keepListedPreviews, previewKey, previews,
-  rememberPreview, sameSource, saveDirectoryCards,
+  rememberBlankLink, rememberPreview, sameSource, saveDirectoryCards,
 } from './legacy-layout-preview';
+import { originalDraftKey, originalLinkedBlankDraftKey } from '../../device/imported-layout/original-draft';
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
 type EnrollmentCover = Readonly<{ name: string; icon: string }>;
@@ -240,6 +241,10 @@ export class LegacyImportService {
         return { ...record, snapshot: { ...record.snapshot, disabled: true } };
       }
       rememberPreview(cache, key, record);
+      if (record.logicalDeviceId && listed?.logicalDeviceId === record.logicalDeviceId
+        && !this.records.value.some(row => !sameSource(row, key) && row.logicalDeviceId === record.logicalDeviceId)) {
+        rememberBlankLink(cache, record);
+      }
       return record;
     } catch (error) {
       this.assertSession(epoch, cache);
@@ -293,11 +298,12 @@ export class LegacyImportService {
     this.inventoryRevision++;
     this.loadTask = undefined;
     this.loadedEpoch = undefined;
-    forgetDirectoryCards(attempt.cache, [attempt.source]);
     const current = this.records.value;
     const matches = current.filter(row => sameSource(row, attempt.source));
     if (matches.length !== 1) return; // never guess or resurrect a removed source
     const [row] = matches;
+    if (row.logicalDeviceId === logicalDeviceId) return;
+    forgetDirectoryCards(attempt.cache, [{ ...attempt.source, logicalDeviceId }]);
     if (row.logicalDeviceId || current.some(other => other.logicalDeviceId === logicalDeviceId)) return;
     if (row.previewOnly) {
       // A failed list refresh may have replaced the summary while the server
@@ -309,6 +315,7 @@ export class LegacyImportService {
     // Replace only this source's unbound display cache with the sanitized
     // projection of the authenticated detail. Never write raw enrollment data.
     rememberPreview(attempt.cache, attempt.source, { ...record, logicalDeviceId });
+    rememberBlankLink(attempt.cache, { ...record, logicalDeviceId });
     if (row.previewOnly && attempt.cover) {
       this.receiptCovers.set(logicalDeviceId, { source: attempt.source, cover: attempt.cover });
     }
@@ -396,7 +403,12 @@ export class LegacyImportService {
     for (const key of scan.denied) records.delete(key);
     const result = [...records.values()];
     this.reconcileDisplays(cache, result, records);
-    saveDirectoryCards(cache, result.filter(row => !scan.retired.has(sourceKeyOf(row))));
+    saveDirectoryCards(cache, result.filter(row => !scan.retired.has(sourceKeyOf(row))), row => {
+      try {
+        const base = originalDraftKey(row, this.data.auth);
+        return !!base && !!row.logicalDeviceId && localStorage.getItem(originalLinkedBlankDraftKey(base, row.logicalDeviceId)) !== null;
+      } catch { return false; }
+    });
     keepListedPreviews(cache, result);
     this.loadedEpoch = epoch;
     this.records.next(result);

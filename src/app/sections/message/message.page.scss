@@ -16,6 +16,9 @@ ion-content::part(scroll) { top: var(--transparent-page-content-top); scroll-pad
 main::before { display: none !important; }
 .message-content {
   @include settings.page;
+  // WebView 80 supports grid gaps, but ignores them on flex containers.
+  gap: 0;
+  > * + * { margin-top: 16px; }
   --section-main-display: flex;
   --section-main-padding-inline: 16px;
   --section-main-padding-bottom: 32px;
@@ -27,12 +30,11 @@ main::before { display: none !important; }
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 12px;
   color: var(--blinker-text-secondary);
   font-size: .875rem;
   line-height: 1.6;
-  > i { flex: 0 0 20px; color: var(--ion-color-primary); font-size: 20px; }
-  > span { flex: 1 1 8rem; min-width: 0; overflow-wrap: anywhere; }
+  > i { flex: 0 0 20px; margin-right: 12px; color: var(--ion-color-primary); font-size: 20px; }
+  > span { flex: 1 1 8rem; min-width: 0; padding-right: 12px; overflow-wrap: anywhere; }
   button { @include settings.button; margin-inline-start: auto; }
 }
 .status-banner--error > i { color: var(--ion-color-danger); }
@@ -42,7 +44,7 @@ main::before { display: none !important; }
   flex-wrap: wrap;
   justify-content: flex-end;
   // WebView 80 supports flex wrapping but ignores flex gap.
-  margin: -4px;
+  margin: 4px -4px -4px;
   button { max-width: calc(100% - 8px); margin: 4px; white-space: normal; }
   .cancel-review { background: var(--blinker-surface); color: var(--blinker-text-primary); }
 }
@@ -51,13 +53,12 @@ main::before { display: none !important; }
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
   color: var(--blinker-text-secondary);
   font-size: .8125rem;
   line-height: 1.6;
   strong { color: var(--blinker-text-primary); font-weight: 600; }
 }
-.category-unread-badge { padding: 4px 8px; border-radius: 8px; background: var(--blinker-surface); color: var(--blinker-text-primary); font-size: .8125rem; }
+.category-unread-badge { margin-right: 12px; padding: 4px 8px; border-radius: 8px; background: var(--blinker-surface); color: var(--blinker-text-primary); font-size: .8125rem; }
 .message-list { @include settings.card; padding: 0; }
 .message-item {
   display: grid;
@@ -95,7 +96,13 @@ main::before { display: none !important; }
   font-size: 20px;
   &[data-category='sharing'] { color: var(--ion-color-primary); }
 }
-.message-copy { display: flex; flex-direction: column; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.message-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  > * + * { margin-top: 4px; }
+}
 .message-category { color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.5; }
 .message-title { font-size: .9375rem; font-weight: 600; line-height: 1.5; }
 // This is a preview, not the detail body: keep a bounded two-line excerpt.
@@ -114,14 +121,13 @@ main::before { display: none !important; }
   grid-column: 2;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
   min-width: 0;
   color: var(--blinker-text-secondary);
   font-size: .75rem;
   line-height: 1.6;
   time { overflow-wrap: anywhere; }
 }
-.unread-dot { flex: 0 0 6px; width: 6px; height: 6px; border-radius: 50%; background: var(--ion-color-primary); }
+.unread-dot { flex: 0 0 6px; margin-left: 8px; width: 6px; height: 6px; border-radius: 50%; background: var(--ion-color-primary); }
 .delete-action {
   @include settings.icon-button;
   align-self: start;
@@ -129,17 +135,17 @@ main::before { display: none !important; }
   color: var(--ion-color-danger);
   ion-spinner { width: 20px; height: 20px; }
 }
-.inbox-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.6; }
+.inbox-hint { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.6; }
 // Ionic needs a nonzero scroll target before the first loading event.
 ion-infinite-scroll .inbox-hint { min-height: 48px; }
-.inbox-hint ion-spinner { width: 20px; height: 20px; }
+.inbox-hint ion-spinner { margin-right: 8px; width: 20px; height: 20px; }
 .message-state {
   @include settings.card;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 16px;
+  > * + * { margin-top: 16px; }
   min-height: 240px;
   color: var(--blinker-text-secondary);
   text-align: center;
@@ -174,3 +180,37 @@ ion-infinite-scroll .inbox-hint { min-height: 48px; }
 }
 .detail-status { display: flex; justify-content: flex-end; margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--blinker-divider); color: var(--blinker-text-secondary); font-size: .8125rem; line-height: 1.6; }
 .detail-status .is-unread { color: var(--ion-color-primary); font-weight: 600; }
+
+.message-filters {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.6fr);
+  grid-gap: 8px;
+  button {
+    @include settings.interaction;
+    min-width: 0;
+    min-height: 48px;
+    padding: 8px 4px;
+    border: 1px solid var(--blinker-border);
+    border-radius: 12px;
+    background: var(--blinker-surface);
+    color: var(--blinker-text-primary);
+    font: inherit;
+    font-size: .875rem;
+    line-height: 1.45;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  button[aria-pressed='true'], button[aria-pressed='true']:active:not(:disabled) {
+    // The legacy primary palettes lack enough contrast against small white text.
+    background: #096bd8;
+    color: #fff;
+    @supports (color: light-dark(black, white)) {
+      background: var(--ion-color-primary);
+      color: var(--ion-color-primary-contrast);
+    }
+    border-color: transparent;
+    font-weight: 600;
+  }
+  button span { display: inline-block; margin-left: 4px; max-width: 100%; }
+}
+.message-icon[data-category='alarm'], .detail-icon[data-category='alarm'] { color: var(--ion-color-danger); }

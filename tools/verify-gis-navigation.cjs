@@ -110,7 +110,9 @@ async function run(){
    await page.evaluateOnNewDocument(()=>{window.WebSocket=class {constructor(){throw new Error('No network transport in fixture');}};});
  }else{
    const {chromium}=require(process.env.WIDGET_BROWSER_DRIVER || 'playwright');
-   browser=await chromium.launch({headless:true,args});
+   const executablePath=process.env.WIDGET_BROWSER_EXECUTABLE;
+   if(executablePath)assert.ok(path.isAbsolute(executablePath),'Browser executable path must be absolute');
+   browser=await chromium.launch({headless:true,args,...(executablePath?{executablePath}:{})});
    page=await browser.newPage({viewport:{width:414,height:896},serviceWorkers:'block'});
  }
  const context=legacy?null:page.context();
@@ -257,8 +259,39 @@ async function run(){
  assert.equal(await live.locator('.gis-device-details').isEnabled(),true);
  // Leaflet leaves the host's CSS class in place after map.remove().
  assert.equal(await live.locator('.leaflet-map-pane, .leaflet-tile, canvas.heatmap-canvas, .blinker-location-pin').count(),0);
- assert.equal(await live.locator('.map-message').isVisible(),true);
+ const preview=live.locator('.coordinate-preview');
+ await page.setViewportSize({width:320,height:685});
+ await preview.getByText('所选设备 · 坐标预览',{exact:true}).waitFor();
+ assert.ok((await preview.getByRole('status').innerText()).includes('地图服务暂不可用'));
+ assert.deepEqual(await preview.locator('dd').allTextContents(),['1.1°','1.1°']);
+ assert.equal(await preview.locator('.coordinate-pin').isVisible(),true);
+ assert.equal(await preview.getByRole('button',{name:'重试底图'}).isEnabled(),true);
+ assert.equal(await page.evaluate(()=>window.__gisGeolocationRequests),2);
+ await live.locator('.gis-device-picker select').selectOption(ids[2]);
+ await live.locator('#gis-selected-device').filter({hasText:names[2]}).waitFor();
+ assert.deepEqual(await preview.locator('dd').allTextContents(),['1.13°','1.12°']);
+ await preview.scrollIntoViewIfNeeded();
+ const fits=await preview.evaluate(panel=>{
+   const box=panel.getBoundingClientRect();
+   return box.left>=-1 && box.right<=innerWidth+1 && panel.scrollWidth<=panel.clientWidth+1
+     && [...panel.querySelectorAll('dd,button,.coordinate-pin')].every(child=>{
+       const rect=child.getBoundingClientRect();
+       return rect.width>0 && rect.height>0 && rect.top>=box.top-1 && rect.bottom<=box.bottom+1
+         && rect.left>=box.left-1 && rect.right<=box.right+1;
+     });
+ });
+ assert.ok(fits,'the coordinate pair, pin and retry button must fit the narrow preview');
+ report.checks.coordinatePreviewFits320=true;
+ if(captureVisuals){
+   report.screenshots.push(path.join(evidence,'gis-no-tiles-320.png'));
+   await page.screenshot({path:report.screenshots.at(-1)});
+ }
+ await live.locator('.gis-device-picker select').selectOption('');
+ await live.locator('.map-message').waitFor();
+ assert.equal(await preview.count(),0);
  report.checks.deviceGnssPickerWithoutTiles=true;
+ report.checks.previewTracksDeviceWithoutPhoneLocation=true;
+ await page.setViewportSize({width:1024,height:768});
  phase='normal';
  await live.getByRole('button',{name:'安装位置',exact:true}).click();
  await live.locator('.map-message button').click();

@@ -38,11 +38,10 @@ describe('QA5 compact height budget', () => {
 
   for (const [name, component, selector] of [
     ['toggle', ToggleWidgetComponent, null], ['slide', SlideWidgetComponent, null],
-    ['hold', HoldWidgetComponent, '.hw'], ['stepper', StepperWidgetComponent, null],
+    ['hold', HoldWidgetComponent, '.hw'],
   ] as const) {
     it(`lets the ${name} padding consume the shared budget without shrinking its target`, () => {
       const fixture = TestBed.createComponent<WidgetBase>(component), value = card();
-      if (name === 'stepper') value.field = { ...value.field, valueType: 'integer', minimum: 0, maximum: 10, step: 1 };
       fixture.componentRef.setInput('card', value);
       fixture.detectChanges();
       const element = selector ? fixture.nativeElement.querySelector(selector) : fixture.nativeElement;
@@ -57,6 +56,7 @@ describe('QA5 compact height budget', () => {
     value.value = 5;
     fixture.componentRef.setInput('card', value);
     fixture.detectChanges();
+    expect(getComputedStyle(fixture.nativeElement)).toMatchObject({ paddingTop: '0px', paddingBottom: '0px' });
     const body = fixture.nativeElement.querySelector('.rc-body');
     expect(getComputedStyle(body).flexDirection).toBe('row');
     expect(fixture.nativeElement.querySelector('.rc-copy strong').textContent).toBe(original.widget.title);

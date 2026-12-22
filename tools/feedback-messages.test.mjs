@@ -75,7 +75,7 @@ test('message presentation retains every existing action, retry and deployment g
  assert.match(source,/await this\.coordinateDetailRead\(detail, requestId, epoch\)/);
  const readDetail = source.slice(source.indexOf('private async coordinateDetailRead('));
  assert.match(readDetail,/this\.detailItem !== item \|\| !item\.unread/);
- assert.match(readDetail,/if \(!this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
- assert.match(readDetail,/this\.readAttempts\.set\(item\.id, epoch\);[\s\S]*?await this\.messageService\.markRead\(item\.id\)/);
+ assert.match(readDetail,/if \(!inSession && !this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
+ assert.match(readDetail,/this\.readAttempts\.set\(item\.id, attempt\);[\s\S]*?attempt\.pending \?\?= this\.messageService\.markRead\(item\.id\);\s*const result = await attempt\.pending;/);
  assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

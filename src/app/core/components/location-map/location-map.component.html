@@ -9,6 +9,8 @@
     <div class="coordinate-preview">
       @if (reportedPreview) {
         <strong>{{ reportedPreview === 'recent' ? '设备上报 · 最近位置' : '设备上报 · 上次位置' }}</strong>
+      } @else if (selectedMarkerId && !installationPreview) {
+        <strong>所选设备 · 坐标预览</strong>
       } @else {
         <strong>{{ installationPreview === 'saved' ? '已保存的坐标' : '坐标预览' }}</strong>
       }

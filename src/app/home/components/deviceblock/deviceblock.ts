@@ -329,18 +329,22 @@ export class Deviceblock implements AfterViewInit {
   get stale(): boolean { return !this.canControl; }
 
   get dataHint(): { status: string; cached: boolean } | null {
-    if (!this.stale) return null;
+    // A touch card cannot rely on the icon's tooltip. Keep the selected
+    // route visible beside a nearby badge even after readings synchronize.
+    const stale = this.stale;
+    const nearby = !this.editing && this.showBleNearby;
+    if (!stale && !nearby) return null;
     const { visible, hasMore } = this.row;
-    const cached = visible.some(metric => metric.mode !== 'action' && metric.display !== '—');
+    const cached = stale && visible.some(metric => metric.mode !== 'action' && metric.display !== '—');
     // Empty cards already show status in the footer. Populated cards need a
     // visible cue even when the retained Manifest has no readings to display.
     const { activeTransport, cloudSessionState } = this.connectivity;
     if (!this.editing && visible.length && activeTransport === 'ble') {
       return { status: this.pendingBleText(true), cached };
     }
-    if (!this.editing && (visible.length || hasMore) && activeTransport === 'cloud'
-      && (this.status === 'offline' || cloudSessionState === 'retrying'
-        || cloudSessionState === 'connecting' || cloudSessionState === 'stopped')) {
+    const pendingCloud = activeTransport === 'cloud' && (this.status === 'offline'
+      || cloudSessionState === 'retrying' || cloudSessionState === 'connecting' || cloudSessionState === 'stopped');
+    if (!this.editing && (visible.length || hasMore) && (pendingCloud || nearby)) {
       return { status: this.statusText, cached };
     }
     return cached ? { status: '', cached } : null;

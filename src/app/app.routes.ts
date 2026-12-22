@@ -58,7 +58,8 @@ export const routes: Routes = [
   { path: 'login', loadComponent: () => import('./sections/login/login').then(m => m.LoginPage) },
   { path: 'view/gis', loadComponent: () => import('./sections/gis/gis.page').then(m => m.GisPage) },
   { path: 'legacy-device-migration', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage) },
-  { path: 'legacy-device-migration/:collection/:sourceId', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage) },
+  { path: 'legacy-device-migration/:collection/:sourceId', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),
+    canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()] },
   { path: 'settings', loadComponent: () => import('./sections/settings/settings.page').then(m => m.SettingsPage) },
   {
     path: 'self-hosted-server',

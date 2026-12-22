@@ -1,7 +1,7 @@
 <ion-header class="message-header control-page-header">
   <ion-toolbar>
     <ion-buttons slot="start">
-      @if (detailItem) {
+      @if (detailItem || openingLinkedDetail) {
       <ion-button class="header-back" aria-label="返回消息列表" (click)="closeDetail()">
         <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
       </ion-button>
@@ -10,9 +10,9 @@
       }
 
     </ion-buttons>
-    <ion-title>{{ detailItem ? '消息详情' : '消息中心' }}</ion-title>
+    <ion-title>{{ detailItem || openingLinkedDetail ? '消息详情' : '消息中心' }}</ion-title>
 
-    @if (!detailItem) {
+    @if (!detailItem && !openingLinkedDetail) {
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
@@ -29,7 +29,7 @@
 
       </ion-button>
     </ion-buttons>
-    } @else {
+    } @else if (detailItem) {
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
@@ -72,13 +72,28 @@
     </div>
     }
 
-    @if (detailItem) {
-      @if (detailLoading) {
+    @if (!detailItem && !openingLinkedDetail && (messages.length || messageService.hasLoaded)) {
+      @if (!messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
+      <div class="message-summary" aria-live="polite">
+        @if (sharingUnreadCount > 0) {
+          <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
+        }
+        <strong>{{ unreadTotal }} 条未读</strong>
+      </div>
+      }
+      <nav class="message-filters" aria-label="消息分类">
+        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
+      </nav>
+    }
+
+    @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
       <div class="message-state" role="status" data-testid="message-detail-loading">
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <strong>正在加载消息详情</strong>
       </div>
-      } @else {
+    } @else if (detailItem) {
         @if (detailError) {
         <div class="status-banner status-banner--error" role="alert">
           <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
@@ -101,21 +116,20 @@
         <time [attr.datetime]="detailItem.createdAt">
           {{ detailItem.createdAt | date:'yyyy-MM-dd HH:mm' }}
         </time>
-        <p>{{ detailItem.body }}</p>
+        <p>{{ detailBody }}</p>
 
         @if (detailItem.action?.type === 'share_invitation' && !detailError) {
-        <ion-button [disabled]="openingInvitation" (click)="openInvitation()" data-testid="message-invitation-action">
+        <ion-button [disabled]="openingInvitation || confirmingRead" (click)="openInvitation()" data-testid="message-invitation-action">
           {{ openingInvitation ? '正在核对邀请' : '查看设备分享邀请' }}
         </ion-button>
         }
 
         <div class="detail-status">
           <span [class.is-unread]="detailItem.unread">
-            {{ detailItem.unread ? '未读' : '已读' }}
+            {{ confirmingRead ? '正在同步已读状态…' : detailItem.unread ? '未读' : '已读' }}
           </span>
         </div>
       </article>
-      }
     } @else if (initialLoading) {
     <div class="message-state" role="status" data-testid="message-loading">
       <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
@@ -136,7 +150,7 @@
     } @else if (messageService.hasLoaded && messages.length === 0) {
     <div class="message-state" role="status" data-testid="message-empty">
       <i class="fa-light fa-inbox" aria-hidden="true"></i>
-      <strong>暂无消息</strong>
+      <strong>{{ messageService.categoryFilter === 'device_sharing' ? '暂无分享消息' : messageService.categoryFilter === 'device_alarm' ? '暂无设备报警' : '暂无消息' }}</strong>
     </div>
     } @else if (messages.length > 0) {
       @if (listError || messageService.unreadUnavailable) {
@@ -147,15 +161,7 @@
       </div>
       }
 
-    @if (!messageService.unreadUnavailable) {
-    <div class="message-summary" aria-live="polite">
-      @if (sharingUnreadCount > 0) {
-        <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
-      }
-      <strong>{{ unreadTotal }} 条未读</strong>
-    </div>
-    }
-    <section class="message-list" aria-label="消息列表">
+    <section #inbox class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
         <button
@@ -214,7 +220,7 @@
 
   </main>
 
-  @if (!detailItem) {
+  @if (!detailItem && !openingLinkedDetail) {
   <ion-refresher slot="fixed" (ionRefresh)="refreshMessages($event)">
     <ion-refresher-content
       pullingText="下拉刷新"

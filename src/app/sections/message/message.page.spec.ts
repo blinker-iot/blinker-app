@@ -2,6 +2,7 @@ import 'zone.js';
 
 import { provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import {
   ActivatedRoute,
   convertToParamMap,
@@ -9,7 +10,7 @@ import {
   provideRouter,
   Router,
 } from '@angular/router';
-import { provideIonicAngular } from '@ionic/angular/standalone';
+import { IonContent, Platform, provideIonicAngular } from '@ionic/angular/standalone';
 import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
@@ -59,6 +60,342 @@ describe('MessagePage', () => {
     beforeDetect?.();
     fixture.detectChanges();
   }
+
+  it('displays server alarm text and keeps unknown and sharing categories compatible', () => {
+    const alarm = message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', body: '温室设备：温度过高' });
+    service.items = [alarm];
+    createFixture();
+    expect(page.categoryLabel(alarm)).toBe('设备报警');
+    expect(page.categoryTone(alarm)).toBe('alarm');
+    expect(fixture.nativeElement.textContent).toContain(alarm.body);
+    expect(page.categoryTone(message())).toBe('sharing');
+    expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
+  });
+
+  it.each(['insert', 'remove', 'replace', 'switch', 'leave'])(
+    'restores only the original inbox row or its successor on return (%s)', async change => {
+      const viewed = message({ id: 'viewed', unread: false });
+      const next = message({ id: 'next', unread: false });
+      const older = message({ id: 'older', unread: false });
+      service.items = [viewed, next, older];
+      service.getMessage.mockResolvedValueOnce(viewed);
+      createFixture();
+      const content = fixture.debugElement.query(By.directive(IonContent)).injector.get(IonContent);
+      const scroll = document.createElement('div');
+      vi.spyOn(content, 'getScrollElement').mockResolvedValue(scroll);
+      const rows = () => Array.from<HTMLElement>(fixture.nativeElement.querySelectorAll('.message-item'));
+      vi.spyOn(rows()[0], 'getBoundingClientRect').mockReturnValue({ top: 204 } as DOMRect);
+      await page.openMessage(viewed);
+      fixture.detectChanges();
+      expect(rows()).toHaveLength(0);
+      const fresh = message({ id: 'fresh' });
+      if (change === 'insert') service.items = [fresh, { ...viewed }, next, older];
+      if (change === 'remove') service.items = [next, older];
+      if (change === 'replace') service.items = [fresh, older];
+      page.closeDetail();
+      fixture.detectChanges();
+      rows().forEach((row, i) => vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: 650 + i * 120 } as DOMRect));
+      if (change === 'switch') service.sessionEpoch++;
+      if (change === 'leave') page.ionViewWillLeave();
+      await Promise.resolve();
+      expect(scroll.scrollTop).toBe(change === 'insert' ? 566 : change === 'remove' ? 446 : 0);
+      expect(service.markRead).not.toHaveBeenCalled();
+    },
+  );
+
+  it('requests alarm and sharing filters without inventing device actions', async () => {
+    createFixture();
+    await page.selectCategory('device_alarm');
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_alarm' });
+    await page.selectCategory('device_sharing');
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_sharing' });
+    await page.selectCategory();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
+  });
+
+  it('closes an inline detail before Android pops the inbox, without marking a late GET read', async () => {
+    const item = message();
+    service.items = [item];
+    let finish!: () => void;
+    service.getMessage.mockReturnValueOnce(new Promise<void>(resolve => finish = resolve).then(() => item));
+    const spy = vi.spyOn(TestBed.inject(Platform).backButton, 'subscribeWithPriority');
+    createFixture();
+    const call = spy.mock.calls.findIndex(([priority]) => priority === 2);
+    expect(call).toBeGreaterThanOrEqual(0);
+    const back = spy.mock.calls[call][1];
+    const listener = spy.mock.results[call].value;
+    spy.mockRestore();
+    const next = vi.fn();
+    const opening = page.openMessage(item);
+    back(next);
+    expect(next).not.toHaveBeenCalled();
+    finish();
+    await opening;
+    expect(page.detailItem).toBeNull();
+    expect(service.markRead).not.toHaveBeenCalled();
+    back(next);
+    expect(next).toHaveBeenCalledOnce();
+    page.detailItem = item;
+    page.ionViewWillLeave();
+    back(next);
+    expect(next).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+    expect(listener.closed).toBe(true);
+  });
+
+  it.each([true, false])('shows one retryable category error, including an empty inbox (empty=%s)', async empty => {
+    service.items = empty ? [] : [message()];
+    service.loadFirst.mockImplementationOnce(async () => {
+      service.errorMessage = '网络连接失败';
+      throw new Error('offline');
+    });
+    createFixture();
+    await page.selectCategory('device_alarm');
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent?.match(/网络连接失败/g)).toHaveLength(1);
+    expect(root.querySelector<HTMLButtonElement>('[role="alert"] button')?.disabled).toBe(false);
+    expect(page.actionError).toBe('');
+  });
+
+  it.each([true, false])('retries a failed alarm switch from the visible error button (empty=%s)', async empty => {
+    service.items = empty ? [] : [message()];
+    service.errorMessage = '网络连接失败';
+    const filters = { limit: 15, category: 'device_alarm' };
+    service.retryTarget = { filters };
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const banner = root.querySelector('[role="alert"]')!;
+    expect(banner.textContent).toContain('设备报警');
+    banner.querySelector('button')!.click();
+    expect(service.loadFirst).toHaveBeenCalledWith(filters);
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it.each(['fetching', 'confirming'] as const)(
+    'frees the new account’s filters when the old detail is still %s', async phase => {
+      const old = message({ title: '原账号的消息' });
+      service.items = [old];
+      let finish!: () => void;
+      const wait = new Promise<void>(resolve => { finish = resolve; });
+      service.getMessage.mockResolvedValue(old);
+      if (phase === 'fetching') service.getMessage.mockReturnValueOnce(wait.then(() => old));
+      else service.markRead.mockReturnValueOnce(wait.then(() => ({ id: old.id, readAt: 123 })));
+      createFixture();
+      const opening = page.openMessage(old);
+      await Promise.resolve();
+      expect(page.confirmingRead).toBe(phase === 'confirming');
+      expect(page.retryBusy).toBe(true);
+      service.sessionEpoch++;
+      service.items = [];
+      fixture.detectChanges();
+      expect(page.detailItem).toBeNull();
+      expect(page.detailLoading).toBe(false);
+      const alarm = (fixture.nativeElement as HTMLElement).querySelectorAll<HTMLButtonElement>('.message-filters button')[2];
+      expect(alarm.disabled).toBe(false);
+      alarm.click();
+      expect(service.loadFirst).toHaveBeenCalledWith({ limit: 15, category: 'device_alarm' });
+      finish();
+      await opening;
+      expect(service.markRead).toHaveBeenCalledTimes(phase === 'confirming' ? 1 : 0);
+      expect(page.detailItem).toBeNull();
+      expect(page.retryBusy).toBe(false);
+    },
+  );
+
+  it('keeps a new notification queued before the previous account’s detail is retired', async () => {
+    const old = message({ unread: false, readAt: 2 });
+    const next = message({ id: 'incoming-alarm', category: 'device_alarm', unread: false, readAt: 3 });
+    service.items = [old];
+    service.getMessage.mockResolvedValueOnce(old).mockResolvedValueOnce(next);
+    createFixture();
+    await page.openMessage(old);
+    service.sessionEpoch++;
+    service.items = [];
+    queryParamMap.next(convertToParamMap({ messageId: next.id }));
+    fixture.detectChanges();
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(next.id));
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it.each(['device_alarm', 'device_sharing'] as const)('keeps all categories reachable after an empty %s result', filter => {
+    Object.assign(service, { categoryFilter: filter });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const buttons = root.querySelectorAll<HTMLButtonElement>('.message-filters button');
+    const alarm = filter === 'device_alarm';
+    expect(root.querySelector('[data-testid="message-empty"]')?.textContent).toContain(alarm ? '暂无设备报警' : '暂无分享消息');
+    expect(buttons).toHaveLength(3);
+    expect(buttons[alarm ? 2 : 1].getAttribute('aria-pressed')).toBe('true');
+    buttons[alarm ? 1 : 2].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: alarm ? 'device_sharing' : 'device_alarm' });
+    buttons[0].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
+  });
+
+  it('shows detail loading for an uncached alarm and returns to an empty sharing filter with working controls', async () => {
+    const alarm = message({ id: 'alarm-notification', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null, unread: false, readAt: 123 });
+    Object.assign(service, { categoryFilter: 'device_sharing' });
+    let finish!: (item: MessageItem) => void;
+    service.getMessage.mockReturnValueOnce(new Promise<MessageItem>(resolve => { finish = resolve; }));
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(service.getMessage).toHaveBeenCalledWith(alarm.id));
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).not.toBeNull();
+    expect(root.querySelector('[data-testid="message-empty"], .message-filters, [aria-label="删除当前消息"]')).toBeNull();
+    finish(alarm);
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(alarm.id));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    // Ionic moves aria-label onto the native button inside the shadow root.
+    const back = root.querySelector<HTMLElement>('ion-button.header-back')!;
+    expect(back.getAttribute('aria-label') ?? back.shadowRoot?.querySelector('button')?.getAttribute('aria-label'))
+      .toBe('返回消息列表');
+    back.click();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-empty"]')?.textContent).toContain('暂无分享消息');
+    root.querySelectorAll<HTMLButtonElement>('.message-filters button')[2].click();
+    expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_alarm' });
+  });
+
+  it('opens an alarm notification through its authenticated message detail without a sharing action', async () => {
+    const alarm = message({ id: 'alarm-notification', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null });
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    service.getMessage.mockResolvedValue(alarm);
+    service.markRead.mockResolvedValue({ id: alarm.id, readAt: 123 });
+    createFixture();
+    await vi.waitFor(() => expect(page.detailItem?.id).toBe(alarm.id));
+    await vi.waitFor(() => expect(page.detailItem?.unread).toBe(false));
+    fixture.detectChanges();
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id);
+    expect(service.getMessage).toHaveBeenCalledWith(alarm.id);
+    expect(fixture.nativeElement.textContent).toContain(alarm.body);
+    expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+  });
+
+  it.each(['confirmed', 'interrupted'])('shows authenticated alarm text while its read receipt is pending (%s)', async result => {
+    const alarm = message({ id: 'alarm-unread', type: 'device.alarm', category: 'device_alarm',
+      title: '设备报警', body: '温室设备：温度过高', action: null });
+    let finish!: () => void;
+    service.getMessage.mockResolvedValue(alarm);
+    service.markRead.mockImplementation(() => new Promise((resolve, reject) => {
+      finish = () => result === 'confirmed' ? resolve({ id: alarm.id, readAt: 123 }) : reject(new Error('offline'));
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: alarm.id }));
+    createFixture();
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id));
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).toBeNull();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    expect(root.querySelector('.detail-status')?.textContent).toContain('正在同步已读状态');
+    expect(page.detailItem?.unread).toBe(true);
+    active.next(false); active.next(true);
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(alarm.body);
+    expect(root.querySelector('.detail-status')?.textContent?.trim()).toBe(result === 'confirmed' ? '已读' : '未读');
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(alarm.id);
+  });
+
+  it.each(['confirmed', 'interrupted'])('follows one delayed receipt when reopening an alarm from the list (%s)', async outcome => {
+    const first = message({ type: 'device.alarm', category: 'device_alarm', body: '首次查看' });
+    const reopened = { ...first, body: '重新获取的详情' };
+    service.items = [first];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValue(reopened);
+    let finish!: () => void;
+    service.markRead.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'confirmed' ? resolve({ id: first.id, readAt: 123 }) : reject(new Error('offline'));
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: first.id }));
+    vi.spyOn(TestBed.inject(Router), 'navigate').mockResolvedValue(true);
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    fixture.detectChanges();
+    root.querySelector<HTMLElement>('ion-button.header-back')!.click();
+    queryParamMap.next(convertToParamMap({}));
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.message-open')!.click();
+    await vi.waitFor(() => expect(page.detailItem?.body).toBe(reopened.body));
+    expect(page.confirmingRead).toBe(true);
+    expect(page.detailError).toBe('');
+    active.next(false); active.next(true);
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    expect(service.getMessage).toHaveBeenCalledTimes(2);
+    expect(page.detailItem?.body).toBe(reopened.body);
+    if (outcome === 'interrupted') {
+      expect(page.detailError).toContain('待确认');
+      expect(page.detailItem?.unread).toBe(true);
+      service.getMessage.mockResolvedValue({ ...reopened, unread: false, readAt: 123 });
+      page.retryDetail();
+      await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+      expect(service.getMessage).toHaveBeenCalledTimes(3);
+    }
+    expect(page.detailError).toBe('');
+    expect(page.detailItem).toMatchObject({ body: reopened.body, unread: false, readAt: 123 });
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
+
+  it('does not share an in-flight read with another account opening the same message id', async () => {
+    const first = message(), next = { ...first, body: '新账号消息' };
+    service.items = [first];
+    service.getMessage.mockResolvedValueOnce(first).mockResolvedValueOnce(next);
+    let finish!: () => void;
+    service.markRead.mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ id: first.id, readAt: 123 });
+    })).mockResolvedValueOnce({ id: next.id, readAt: 456 });
+    createFixture();
+    const opening = page.openMessage(first);
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    service.sessionEpoch++;
+    service.items = [next];
+    fixture.detectChanges();
+    queryParamMap.next(convertToParamMap({ messageId: next.id }));
+    await vi.waitFor(() => expect(page.detailItem?.readAt).toBe(456));
+    finish();
+    await opening;
+    expect(page.detailItem).toMatchObject({ body: next.body, unread: false, readAt: 456 });
+    expect(service.markRead).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a subsequent notification behind its own GET when the previous receipt settles late', async () => {
+    const first = message({ id: 'first-alarm', type: 'device.alarm', category: 'device_alarm', body: '第一条报警' });
+    const second = message({ ...first, id: 'next-alarm', body: '第二条报警', unread: false, readAt: 123 });
+    service.items = [{ ...second, body: '列表摘要' }];
+    let finishRead!: () => void, finishDetail!: () => void;
+    service.getMessage.mockResolvedValueOnce(first).mockImplementationOnce(() => new Promise(resolve => {
+      finishDetail = () => resolve(second);
+    }));
+    service.markRead.mockImplementation(() => new Promise(resolve => {
+      finishRead = () => resolve({ id: first.id, readAt: 123 });
+    }));
+    queryParamMap.next(convertToParamMap({ messageId: first.id }));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await vi.waitFor(() => expect(page.confirmingRead).toBe(true));
+    queryParamMap.next(convertToParamMap({ messageId: second.id }));
+    await vi.waitFor(() => expect(service.getMessage).toHaveBeenLastCalledWith(second.id));
+    finishRead();
+    await Promise.resolve(); await Promise.resolve();
+    fixture.detectChanges();
+    expect(root.querySelector('[data-testid="message-detail-loading"]')).not.toBeNull();
+    expect(root.querySelector('.message-detail-card')).toBeNull();
+    finishDetail();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(second.body);
+    expect(service.markRead).toHaveBeenCalledExactlyOnceWith(first.id);
+  });
 
   it('shows the empty inbox without notification setup or permission prompts', () => {
     createFixture();
@@ -383,6 +720,73 @@ describe('MessagePage', () => {
     expect(page.markingAllRead).toBe(false);
   });
 
+  it('explains a notification with no invitation action through read confirmation without changing the list', async () => {
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', action: null,
+      body: '你收到一条设备分享邀请。请核对设备和权限后选择接受或拒绝。' });
+    service.items = [item];
+    queryParamMap.next(convertToParamMap({ messageId: item.id }));
+    service.getMessage.mockResolvedValue(item);
+    let finish!: () => void;
+    service.markRead.mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ id: item.id, readAt: 123 });
+    }));
+    createFixture();
+    await vi.waitFor(() => expect(service.markRead).toHaveBeenCalledExactlyOnceWith(item.id));
+    const root = fixture.nativeElement as HTMLElement;
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent)
+      .toBe('此邀请当前无法操作。可在“分享给我”查看共享状态。');
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+    finish();
+    await vi.waitFor(() => expect(page.detailLoading).toBe(false));
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-status')?.textContent?.trim()).toBe('已读');
+    expect(root.querySelector('.message-detail-card p')?.textContent).toContain('当前无法操作');
+    expect(root.textContent).not.toContain('接受或拒绝');
+    expect(page.detailItem?.body).toBe(item.body);
+    expect(service.items[0].body).toContain('接受或拒绝');
+    await page.openInvitation();
+    expect(service.getMessage).toHaveBeenCalledOnce();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+  });
+
+  it('does not infer a closed invitation from a list or a failed detail GET', async () => {
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', body: '小明邀请你查看温室。', action: null });
+    service.items = [item];
+    service.getMessage.mockRejectedValueOnce(new Error('offline'));
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('.message-preview')?.textContent).toBe(item.body);
+    await page.openMessage(item);
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(item.body);
+    expect(root.textContent).not.toContain('当前无法操作');
+    expect(root.textContent).toContain('加载失败');
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
+  it('keeps inviter and device names when the invitation disappears during revalidation', async () => {
+    const context = '「小明」邀请你查看「温室」。';
+    const item = message({ type: 'share.invitation', title: '设备分享邀请', unread: false, readAt: 123,
+      body: context + '请核对设备和权限后选择接受或拒绝。',
+      action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+    service.items = [item];
+    service.getMessage.mockResolvedValueOnce(item).mockResolvedValueOnce({ ...item, action: null });
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    await page.openMessage(item);
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toBe(item.body);
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).not.toBeNull();
+    await page.openInvitation();
+    fixture.detectChanges();
+    expect(root.querySelector('.message-detail-card p')?.textContent).toContain(context);
+    expect(root.textContent).toContain('当前无法操作');
+    expect(root.textContent).not.toContain('接受或拒绝');
+    expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+  });
+
   it('revalidates the authenticated message action and enters the sole confirmation flow without accepting', async () => {
     const invitationId = 'A'.repeat(22);
     const item = message({ type: 'share.invitation', unread: false, readAt: 100,
@@ -683,6 +1087,38 @@ describe('MessagePage', () => {
     expect(element.textContent).toContain(service.errorMessage);
   });
 
+  it.each(['markAll', 'delete'] as const)(
+    'keeps the current account’s %s busy when the previous account finishes late', async kind => {
+      const item = message();
+      service.items = [item];
+      service.unreadTotal = 1;
+      const write = kind === 'markAll' ? service.markAllRead : service.deleteMessage;
+      const act = () => kind === 'markAll' ? page.markAllRead() : page.deleteMessage(service.items[0]);
+      const busy = () => kind === 'markAll' ? page.markingAllRead : page.isDeleting(service.items[0]);
+      let previous!: () => void, current!: () => void;
+      write.mockReturnValueOnce(new Promise<void>(resolve => { previous = resolve; }))
+        .mockReturnValueOnce(new Promise<void>(resolve => { current = resolve; }));
+      createFixture();
+      const first = act();
+      expect(busy()).toBe(true);
+      page.actionError = '上一账号的提示';
+      service.sessionEpoch++;
+      service.items = [{ ...item }];
+      fixture.detectChanges();
+      expect(busy()).toBe(false);
+      expect(page.actionError).toBe('');
+      const second = act();
+      previous();
+      await first;
+      expect(busy()).toBe(true);
+      await act();
+      expect(write).toHaveBeenCalledTimes(2);
+      current();
+      await second;
+      expect(busy()).toBe(false);
+    },
+  );
+
   it('shows a delete failure inside an open detail', async () => {
     const item = message({ id: 'detail-message' });
     service.items = [item];
@@ -769,7 +1205,7 @@ function createMessageService() {
     loadingMore: false,
     initialListError: null as string | null,
     errorMessage: null as string | null,
-    retryTarget: undefined as { detailId: string } | undefined,
+    retryTarget: undefined as MessageService['retryTarget'],
     dismissDetailRetry: vi.fn(),
     init: vi.fn().mockResolvedValue(undefined),
     loadFirst: vi.fn().mockResolvedValue(undefined),

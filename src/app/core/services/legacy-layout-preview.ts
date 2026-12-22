@@ -1,11 +1,13 @@
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
-import { legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { canStartLegacyCanvas, legacySource, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
+import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 import { legacyDeviceImage } from '../model/legacy-device-image';
 import { originalSkin, readOriginalDocument } from '../../device/imported-layout/imported-document';
 
 const MAX_LENGTH = 256 * 1024;
 const MAX_RECORDS = 12;
 const CARD_SUFFIX = 'cards:1';
+const LINK_SUFFIX = 'blank-links:1';
 const MAX_CARD_LENGTH = 16 * 1024;
 const visual = ['type', 'key', 'x', 'y', 'cols', 'rows', 'layerIndex', 'lstyle', 't0', 't1', 't2', 't3', 't4',
   'ico', 'ico1', 'ico2', 'ico3', 'ico4', 'bg', 'clr', 'clr1', 'clr2', 'size', 'align', 'uni', 'min', 'max',
@@ -84,37 +86,73 @@ function homeCard(row: LegacyImportRecord): LegacyImportRecord {
   if (!summary.displayName.trim() || /\/\/|(?:^|\s)(?:data|blob|file|javascript):/i.test(summary.displayName)) {
     summary.displayName = '旧设备';
   }
-  return { ...legacySource(row), logicalDeviceId: null, previewOnly: true,
+  return { ...legacySource(row), logicalDeviceId: row.logicalDeviceId ?? null, previewOnly: true,
     snapshot: { ...summary, layout: { format: 'none' } } };
 }
 
-export function directoryCards(key?: string): LegacyImportRecord[] {
-  if (!key) return [];
+function readCards(key: string, linked: boolean): LegacyImportRecord[] {
   try {
-    const raw = localStorage.getItem(key + CARD_SUFFIX);
+    const raw = localStorage.getItem(key + (linked ? LINK_SUFFIX : CARD_SUFFIX));
     if (!raw || raw.length > MAX_CARD_LENGTH) return [];
     const rows = JSON.parse(raw);
     if (!Array.isArray(rows) || rows.length > MAX_RECORDS) return [];
-    return rows.filter(row => row?.previewOnly === true && row.logicalDeviceId === null
+    return rows.filter(row => row?.previewOnly === true && (linked
+        ? isLogicalDeviceReferenceId(row.logicalDeviceId) && row.snapshot?.layout?.format === 'none'
+          && row.snapshot.layout.data == null : row.logicalDeviceId === null)
       && row.snapshot?.disabled === true && typeof row.snapshot.displayName === 'string').map(homeCard);
   } catch { return []; }
 }
 
-export function saveDirectoryCards(key: string | undefined, inventory: LegacyImportRecord[]): void {
-  if (!key) return;
-  const cards: LegacyImportRecord[] = [];
-  for (const row of inventory) {
-    if (row.logicalDeviceId != null || row.previewOnly || row.snapshot.disabled) continue;
-    cards.push(homeCard(row));
-    if (cards.length === MAX_RECORDS) break;
-  }
-  write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);
+export function directoryCards(key?: string): LegacyImportRecord[] {
+  return key ? [...readCards(key, false), ...readCards(key, true)] : [];
 }
 
-export function forgetDirectoryCards(key: string | undefined, sources?: LegacySource[]): void {
+function eligibleLink(row: LegacyImportRecord): boolean {
+  return isLogicalDeviceReferenceId(row.logicalDeviceId) && row.snapshot.layout?.format === 'none'
+    && canStartLegacyCanvas(row);
+}
+
+// Use a separate bounded list so a large migrated inventory cannot evict
+// pending cards. The device page independently validates the owner's draft.
+export function saveDirectoryCards(key: string | undefined, inventory: LegacyImportRecord[],
+  saved: (record: LegacyImportRecord) => boolean): void {
   if (!key) return;
-  const kept = sources ? directoryCards(key).filter(row => !sources.some(source => sameSource(source, row))) : [];
-  write(key + CARD_SUFFIX, kept, MAX_CARD_LENGTH);
+  const cards: LegacyImportRecord[] = [];
+  const links: LegacyImportRecord[] = [];
+  // A linked source with no server layout can have an owner-saved local
+  // board. Retain only its display identity, never a copy of that board.
+  const ids = new Set<string>();
+  const ambiguous = new Set<string>();
+  for (const { logicalDeviceId: id } of inventory) {
+    if (!id) continue;
+    if (ids.has(id)) ambiguous.add(id);
+    ids.add(id);
+  }
+  for (const row of inventory) {
+    if (row.previewOnly || row.snapshot.disabled) continue;
+    if (row.logicalDeviceId == null) {
+      if (cards.length < MAX_RECORDS) cards.push(homeCard(row));
+    } else if (eligibleLink(row) && !ambiguous.has(row.logicalDeviceId)) links.push(row);
+  }
+  write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);
+  const preferred = links.length > MAX_RECORDS ? links.filter(saved) : links;
+  write(key + LINK_SUFFIX, preferred.slice(0, MAX_RECORDS).map(homeCard), MAX_CARD_LENGTH);
+}
+
+export function rememberBlankLink(key: string | undefined, record: LegacyImportRecord): void {
+  if (!key || !eligibleLink(record)) return;
+  const others = readCards(key, true).filter(row => !sameSource(row, record)
+    && row.logicalDeviceId !== record.logicalDeviceId);
+  write(key + LINK_SUFFIX, [homeCard(record), ...others].slice(0, MAX_RECORDS), MAX_CARD_LENGTH);
+}
+
+export function forgetDirectoryCards(key: string | undefined, sources?: (LegacySource & { logicalDeviceId?: string | null })[]): void {
+  if (!key) return;
+  for (const linked of [false, true]) {
+    const kept = sources ? readCards(key, linked).filter(row => !sources.some(source => sameSource(source, row)
+      || (linked && row.logicalDeviceId === source.logicalDeviceId))) : [];
+    write(key + (linked ? LINK_SUFFIX : CARD_SUFFIX), kept, MAX_CARD_LENGTH);
+  }
 }
 
 export function rememberPreview(key: string | undefined, source: LegacySource, detail?: LegacyImportRecord): void {

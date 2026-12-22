@@ -336,6 +336,58 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('蓝牙已连接，数据待同步');
   });
 
+  it.each([
+    ['cloud', null, true, '状态未知', 'fa-wifi'],
+    ['cloud', true, false, '云端在线', 'fa-wifi'],
+    ['lan', false, true, '局域网已连接', 'fa-network-wired'],
+  ] as const)('keeps the selected %s route visible beside BLE proximity (cloud presence=%s)', (activeTransport, cloudReachable, alias, label, icon) => {
+    fixture.componentRef.setInput('device', { ...source(), data: { cloudReachable } });
+    fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);
+    const fresh = state.value;
+    state.next({ ...fresh, stateFresh: false, fromCache: true, stateRevision: null,
+      endpoints: fresh.endpoints.map(field => ({ ...field, value: undefined })) });
+    connectivity.next({ ...connectivity.value, activeTransport, bleAccess: !alias, bleNearby: !alias, bleNearbyOnly: alias });
+    fixture.detectChanges();
+
+    const hint = () => card().querySelector('.device-data-hint');
+    expect(card().querySelector('.device-nearby')?.textContent?.trim()).toBe('附近');
+    expect(card().querySelector(`.device-status .${icon}`)).not.toBeNull();
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe(label);
+    expect(hint()?.textContent?.trim()).toBe(label);
+    expect(card().querySelector('.cache-label')).toBeNull();
+    expect(fixture.componentInstance.canControl).toBe(false);
+
+    state.next({ ...fresh, stateFresh: false });
+    fixture.detectChanges();
+    expect(Array.from(hint()!.children, child => child.textContent)).toEqual([label, '缓存']);
+    connectivity.next({ ...connectivity.value, bleNearby: false, bleNearbyOnly: false });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-nearby')).toBeNull();
+    expect(hint()?.textContent?.trim()).toBe('缓存');
+  });
+
+  it.each([
+    ['cloud', true, false, '云端已同步'],
+    ['lan', false, true, '局域网已同步'],
+  ] as const)('shows the synced %s route in the metric footer while Bluetooth is nearby', (activeTransport, cloudReachable, alias, label) => {
+    fixture.componentRef.setInput('device', { ...source(), data: { cloudReachable } });
+    fixture.componentRef.setInput('bindings', [{ key: 'temperature', kind: 0, type: 3 }]);
+    connectivity.next({ ...connectivity.value, activeTransport, bleAccess: !alias, bleNearby: !alias, bleNearbyOnly: alias });
+    fixture.detectChanges();
+
+    const hint = () => card().querySelector('.device-metrics .device-data-hint');
+    expect(card().querySelector('.device-nearby')?.textContent?.trim()).toBe('附近');
+    expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe(label);
+    expect(card().querySelector('.device-metric strong')?.textContent).toBe('0');
+    expect(hint()?.textContent?.trim()).toBe(label);
+    expect(card().querySelector('.cache-label')).toBeNull();
+    expect(fixture.componentInstance.canControl).toBe(true);
+    connectivity.next({ ...connectivity.value, bleNearby: false, bleNearbyOnly: false });
+    fixture.detectChanges();
+    expect(hint()).toBeNull();
+    expect(card().querySelector('.device-metric strong')?.textContent).toBe('0');
+  });
+
   it('keeps LAN primary through Cloud presence loss until the selected route falls back', async () => {
     fixture.autoDetectChanges();
     connectivity.next({ ...connectivity.value, activeTransport: 'lan', bleAccess: false, bleNearbyOnly: true });
@@ -723,6 +775,10 @@ describe('device card production template (state/connectivity/image doubles)', (
     expect(card().querySelector('.device-status')?.getAttribute('aria-label')).toBe('云端在线');
     expect(card().querySelector('.device-data-hint')).not.toBeNull();
     state.next({ ...state.value, stateFresh: true });
+    fixture.detectChanges();
+    expect(card().querySelector('.device-data-hint')?.textContent).toBe('云端已同步');
+    expect(card().querySelector('.cache-label')).toBeNull();
+    connectivity.next({ ...connectivity.value, bleNearby: false });
     fixture.detectChanges();
     expect(card().querySelector('.device-data-hint')).toBeNull();
     expect(card().querySelector('input[type=range]')).not.toBeNull();

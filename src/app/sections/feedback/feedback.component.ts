@@ -29,6 +29,7 @@ import {
 } from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
+import { previewWithDisplay, readFeedbackDisplay, type DisplayReading } from './feedback-display';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -129,6 +130,10 @@ export class FeedbackPage implements OnInit, OnDestroy {
   email = '';
   includeDiagnostics = true;
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
+  // Keep fallback measurements out of saved drafts and the feedback body.
+  private localScreen?: DisplayReading;
+  get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen?.screen; }
+  get screenLimitation() { return this.localScreen?.limitation; }
   diagnosticsPreview = '';
   diagnosticsLoading = false;
   diagnosticsNotice = '';
@@ -138,6 +143,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   submissionStatus?: 'complete' | 'partial';
   diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
   private diagnosticsCollection?: Promise<void>;
+  holdPreviewHeight = false;
   private captureGeneration = 0;
   private destroyed = false;
   isSubmitting = false;
@@ -349,6 +355,8 @@ export class FeedbackPage implements OnInit, OnDestroy {
   onDiagnosticsChange(): void {
     if (this.formLocked) return;
     if (!this.includeDiagnostics) {
+      this.holdPreviewHeight = false;
+      this.localScreen = undefined;
       ++this.captureGeneration;
       this.diagnosticsCollection = undefined;
       this.diagnosticsLoading = false;
@@ -360,11 +368,17 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.diagnosticsCollection) void this.refreshDiagnostics();
   }
 
-  refreshDiagnostics(): Promise<void> {
+  refreshDiagnostics(mode: 'initial' | 'manual' = 'initial', section?: HTMLElement): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
+    // Keep the scroll range stable while removing the previous attachment immediately.
+    if (mode === 'manual' && section && this.diagnosticsSnapshot) {
+      section.style.setProperty('--preview-height', `${section.offsetHeight}px`);
+      this.holdPreviewHeight = true;
+    }
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
+    this.localScreen = undefined;
     if (this.diagnosticsSnapshot) {
       this.diagnosticsSnapshot = null;
       this.diagnosticsPreview = '';
@@ -375,13 +389,17 @@ export class FeedbackPage implements OnInit, OnDestroy {
       try {
         // The native metadata timer is independent of UI stability. Retire it in
         // the same outer zone, then publish the preview on the Angular side.
-        const snapshot = await this.zone.runOutsideAngular(() => Promise.race([
-          Promise.resolve().then(() => this.diagnostics.collect()),
-          new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
-        ]).finally(() => clearTimeout(timer)));
+        const [snapshot, display] = await this.zone.runOutsideAngular(() => Promise.all([
+          Promise.race([
+            Promise.resolve().then(() => this.diagnostics.collect()),
+            new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
+          ]).finally(() => clearTimeout(timer)),
+          readFeedbackDisplay(mode),
+        ]));
         if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
-        const owned = validateFeedbackDiagnosticSnapshot(snapshot);
+        const owned = previewWithDisplay(validateFeedbackDiagnosticSnapshot(snapshot), display);
+        this.localScreen = display?.include ? undefined : display;
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);
@@ -395,6 +413,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         }
       } finally {
         if (generation === this.captureGeneration) {
+          this.holdPreviewHeight = false;
           this.diagnosticsCollection = undefined;
           this.diagnosticsLoading = false;
           if (!this.destroyed) this.changes.markForCheck();
@@ -476,7 +495,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         this.submissionStatus = draft.submissionStatus === 'partial' ? 'partial' : 'complete';
         this.diagnosticsReceipt = ['CONFIRMED','UNCONFIRMED','NOT_INCLUDED'].includes(draft.diagnosticsReceipt ?? '') ? draft.diagnosticsReceipt : 'UNCONFIRMED';
       }
-      if (this.includeDiagnostics && draft.diagnosticsSnapshot) {
+      if (draft.diagnosticsSnapshot && this.keepDraftSnapshot(draft.submissionUnknown === true)) {
         try {
           const validated = validateFeedbackDiagnosticSnapshot(draft.diagnosticsSnapshot);
           this.diagnosticsPreview = this.diagnostics.render(validated);
@@ -493,6 +512,13 @@ export class FeedbackPage implements OnInit, OnDestroy {
     }
   }
 
+  // Opening an empty form also collects a preview. Don't carry that visit's
+  // events into a future report, including empty drafts saved by older builds.
+  private keepDraftSnapshot(submissionUnknown: boolean): boolean {
+    return this.includeDiagnostics && (this.submissionRecorded || submissionUnknown
+      || !!(this.title.trim() || this.content.trim() || this.email.trim()));
+  }
+
   private serializeDraft(submissionUnknown = this.submissionUnknown): string {
     const draft: FeedbackDraft = {
       ownerId: this.ownerId,
@@ -501,7 +527,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
       content: this.content,
       email: this.email,
       includeDiagnostics: this.includeDiagnostics,
-      diagnosticsSnapshot: this.includeDiagnostics ? this.diagnosticsSnapshot : null,
+      diagnosticsSnapshot: this.keepDraftSnapshot(submissionUnknown) ? this.diagnosticsSnapshot : null,
       submissionRecorded: this.submissionRecorded,
       submissionUnknown: submissionUnknown || undefined,
       submissionStatus: this.submissionStatus,

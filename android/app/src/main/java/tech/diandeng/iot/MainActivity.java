@@ -18,6 +18,7 @@ public class MainActivity extends BridgeActivity {
         registerPlugin(BlinkerLocalWebSocketPlugin.class);
         registerPlugin(BlinkerSignedOtaPlugin.class);
         registerPlugin(BlinkerMessageAlerts.class);
+        registerPlugin(BlinkerDisplayInfo.class);
         if (BlinkerBc5CheckpointPlugin.enabled(this)) registerPlugin(BlinkerBc5CheckpointPlugin.class);
         if (BlinkerWiFiProvAllocationPlugin.available(this)) registerPlugin(BlinkerWiFiProvAllocationPlugin.class);
         super.onCreate(savedInstanceState);

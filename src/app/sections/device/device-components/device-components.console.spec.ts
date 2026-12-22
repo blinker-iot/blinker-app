@@ -55,7 +55,8 @@ describe('component settings Console/legacy routing', () => {
       endpoints: ['voltage', 'temperature'].map((key, i) => ({ id: i + 1, key, role: 'property',
         valueType: 'number', readable: true, writable: false, notifies: true, value: 20 + i })) };
     const state = new BehaviorSubject(snapshot), close = vi.fn();
-    const port = { watchState: vi.fn(() => state), openConnection: vi.fn(() => ({ ready: Promise.resolve(), close })) };
+    const port = { appActive: new BehaviorSubject(true), watchState: vi.fn(() => state),
+      openConnection: vi.fn(() => ({ ready: Promise.resolve(), close })) };
     const data = { auth: { uuid: 'test-account' }, sessionEpoch: 1, getDevice: vi.fn(() => device),
       deviceDataLoader: new BehaviorSubject(true) };
     const devices = { loadDeviceConfig: vi.fn(async () => ({ hiddenEndpointKeys: [] as string[] })),
@@ -408,6 +409,81 @@ describe('component settings Console/legacy routing', () => {
     expect(f.source().layout).toEqual(source.layout);
   });
 
+  it('does not let the first style read open a different field after the user switches rows', async () => {
+    const f = setup(), first = deferred<DeviceConsole>(), second = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const temperature = f.page.openStyle('temperature');
+    const voltage = f.page.openStyle('voltage');
+    first.resolve(f.source());
+    await temperature;
+    expect(f.page.editing).toBeUndefined();
+    second.resolve(f.source());
+    await voltage;
+    expect(f.page.previewCards[0].field.key).toBe('voltage');
+    f.page.updateStyleWidget({ ...f.page.editing!.widget, title: '输入电压' });
+    await f.page.saveStyle();
+    expect(f.source().layout!.widgets.map(item => item.title)).toEqual(['输入电压', '温度']);
+    expect(f.consoles.save).toHaveBeenCalledOnce();
+  });
+
+  it.each(['closed', 'failed'] as const)('ignores a superseded style read after the current preview opens (%s)', async outcome => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(pending.promise);
+    const temperature = f.page.openStyle('temperature');
+    await f.page.openStyle('voltage');
+    if (outcome === 'closed') {
+      f.page.dismissEditor();
+      const late = f.source();
+      late.uiConfig.hiddenEndpointKeys = ['voltage'];
+      late.revision++;
+      pending.resolve(late);
+    } else pending.reject(new Error('timeout'));
+    await temperature;
+    expect(f.page.error).toBe('');
+    expect(f.page.editing?.widget.endpointKey).toBe(outcome === 'closed' ? undefined : 'voltage');
+    expect(f.device.config.hiddenEndpointKeys).toEqual([]);
+  });
+
+  it.each(['leave', 'cache', 'manifest', 'visibility'] as const)('retires an outstanding style read on %s', async reason => {
+    const f = setup(), pending = deferred<DeviceConsole>();
+    await f.page.load();
+    f.consoles.get.mockReturnValueOnce(pending.promise);
+    const open = f.page.openStyle('temperature');
+    const live = f.state.value;
+    if (reason === 'leave') {
+      f.page.ionViewDidLeave();
+      f.page.ionViewWillEnter();
+      await vi.waitFor(() => expect(f.page.configReady).toBe(true));
+    } else if (reason === 'cache') {
+      f.state.next({ ...live, fromCache: true });
+      f.state.next(live);
+    } else if (reason === 'manifest') {
+      f.state.next({ ...live, manifestFingerprint: 'cd'.repeat(32) });
+    } else await f.page.setVisible('temperature', f.toggle(false));
+    const late = f.source();
+    late.revision++;
+    late.uiConfig.hiddenEndpointKeys = ['voltage'];
+    pending.resolve(late);
+    await open;
+    expect(f.page.editing).toBeUndefined();
+    expect(f.device.config.hiddenEndpointKeys).toEqual(reason === 'visibility' ? ['temperature'] : []);
+    expect(f.page.error).toBe('');
+  });
+
+  it('does not open a hidden widget when the Console refresh discovers it was hidden elsewhere', async () => {
+    const f = setup();
+    await f.page.load();
+    const changed = f.source(); changed.revision++; changed.uiConfig.hiddenEndpointKeys = ['temperature'];
+    f.replace(changed);
+    await f.page.openStyle('temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.rows.find(row => row.key === 'temperature')?.visible).toBe(false);
+    expect(f.page.styleHint?.message).toContain('隐藏');
+    expect(f.consoles.save).not.toHaveBeenCalled();
+  });
+
   it('opens and saves cloud style with layout revision 7, preserving other positions, options and order', async () => {
     const f = setup(); await f.page.load(); await f.page.openStyle('temperature');
     expect(f.page.editing?.revision).toBe(7);
@@ -531,6 +607,37 @@ describe('component settings Console/legacy routing', () => {
       return { element, update: () => view.detectChanges() };
     }
 
+    it('keeps touches on the preview scroller when a WebView ignores inert', async () => {
+      const { page, fixture, root } = await renderPage();
+      await page.openStyle('temperature');
+      const { element } = renderModal(fixture);
+      root.appendChild(element);
+      const preview = element.querySelector<HTMLElement>('.preview-area .editor-preview')!;
+      expect(preview.querySelector('.panel[inert]')).not.toBeNull();
+      expect(getComputedStyle(preview).pointerEvents).toBe('none');
+      expect(getComputedStyle(preview.closest('.preview-area')!).pointerEvents).not.toBe('none');
+      expect(getComputedStyle(element.querySelector('.editor-fields')!).pointerEvents).not.toBe('none');
+    });
+
+    it('marks just the tapped style button busy, ignoring repeated taps until the same read settles', async () => {
+      const { root, page, fixture, consoles, source } = await renderPage();
+      const pending = deferred<DeviceConsole>();
+      consoles.get.mockReturnValueOnce(pending.promise);
+      const [first, other] = root.querySelectorAll<HTMLButtonElement>('button.style');
+      first.click();
+      first.click();
+      fixture.detectChanges();
+      expect(consoles.get).toHaveBeenCalledTimes(2); // The page load and one style read.
+      expect(first.disabled).toBe(true);
+      expect(first.getAttribute('aria-busy')).toBe('true');
+      expect(other.disabled).toBe(false);
+      pending.resolve(source());
+      await vi.waitFor(() => expect(page.editing).toBeDefined());
+      page.dismissEditor();
+      fixture.detectChanges();
+      expect(first.disabled).toBe(false);
+    });
+
     it('explains cached controls while connecting and offline, then clears the hint on a live manifest', async () => {
       const f = setup(), pending = deferred<void>(), live = f.state.value;
       f.port.openConnection.mockReturnValueOnce({ ready: pending.promise, close: f.close });
@@ -579,6 +686,77 @@ describe('component settings Console/legacy routing', () => {
       expect(page.editing?.widget.title).toBe('保留草稿');
       expect(consoles.save).not.toHaveBeenCalled();
     });
+
+    it('reopens just the device connection after pause and ignores the retired attempt settling late', async () => {
+      const f = setup(), first = deferred<void>(), second = deferred<void>();
+      const abort = new AbortController();
+      const old = { ready: first.promise, signal: abort.signal, close: f.close };
+      f.port.openConnection.mockReturnValueOnce(old).mockReturnValueOnce({ ready: second.promise, close: vi.fn() });
+      const { page, fixture, root, port, state, consoles } = await renderPage(f);
+      state.next({ ...state.value, fromCache: true, stateFresh: false });
+      // DeviceUiPort closes its scopes even when Ionic does not leave the route.
+      abort.abort();
+      port.appActive.next(false);
+      expect(port.openConnection).toHaveBeenCalledOnce();
+      port.appActive.next(true);
+      port.appActive.next(true);
+      first.reject(new Error('closed while hidden'));
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(port.openConnection).toHaveBeenCalledTimes(2);
+      expect(port.watchState).toHaveBeenCalledOnce();
+      expect(consoles.get).toHaveBeenCalledOnce();
+      expect(page.connectionHint).toContain('正在连接设备');
+      expect(root.querySelector('.reconnect')).toBeNull();
+      second.resolve();
+      await Promise.resolve();
+      fixture.detectChanges();
+      expect(page.connectionHint).toContain('仅可查看缓存');
+      expect(root.querySelector<HTMLButtonElement>('.style')!.disabled).toBe(true);
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+    it('lets a failed resume reconnect from the style dialog without replacing or sending the draft', async () => {
+      const { page, fixture, port, state, consoles } = await renderPage();
+      const live = state.value;
+      await page.openStyle('temperature');
+      page.updateStyleWidget({ ...page.editing!.widget, title: '未保存温度' });
+      port.appActive.next(false);
+      state.next({ ...live, fromCache: true, stateFresh: false });
+      port.openConnection.mockReturnValueOnce({ ready: Promise.reject(new Error('offline')), close: vi.fn() });
+      port.appActive.next(true);
+      await Promise.resolve();
+      const { element, update } = renderModal(fixture);
+      const retry = element.querySelector<HTMLButtonElement>('.reconnect')!;
+      expect(retry.textContent).toContain('重新连接');
+      retry.click(); retry.click();
+      expect(port.openConnection).toHaveBeenCalledTimes(3);
+      await Promise.resolve();
+      update();
+      expect(element.querySelector('.reconnect')).toBeNull();
+      expect(element.querySelector('.connection-hint')?.textContent).toContain('暂时无法保存');
+      state.next(live);
+      update();
+      expect(element.querySelector('.connection-hint')).toBeNull();
+      expect(page.editing?.widget.title).toBe('未保存温度');
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(consoles.save).not.toHaveBeenCalled();
+    });
+
+    it.each(['leave', 'disabled', 'revoked', 'account', 'device', 'shared'] as const)(
+      'never reopens a component connection on resume after %s', async reason => {
+        const { page, device, port, state, data } = await renderPage();
+        port.appActive.next(false);
+        if (reason === 'leave') page.ionViewDidLeave();
+        if (reason === 'disabled') device.config.disabled = true;
+        if (reason === 'revoked') state.next({ ...state.value, accessInvalidated: true });
+        if (reason === 'account') data.sessionEpoch++;
+        if (reason === 'device') data.getDevice.mockReturnValue({ ...device } as BlinkerDevice);
+        if (reason === 'shared') device.config.isShared = true;
+        port.appActive.next(true);
+        expect(port.openConnection).toHaveBeenCalledOnce();
+      },
+    );
 
   it.each(['load', 'visibility', 'style'] as const)('discards a late Console %s reply after access is revoked', async operation => {
     const f = setup(), pending = deferred<DeviceConsole>();

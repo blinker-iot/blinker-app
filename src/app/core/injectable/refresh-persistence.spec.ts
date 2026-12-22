@@ -70,7 +70,7 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
     requests.me.flush({ data: { id: old.uuid, nickname: 'Owner' } });
     requests.list.flush({ data: { devices: [{ logicalDeviceId: 'ble_one', name: 'Sensor',
       deviceType: 'ble', cloudEnabled: true, state: 'active' }] } });
-    requests.shares.flush({ data: { devices: [] } });
+    requests.shares.flush({ status: 200, data: { devices: [] } });
     requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
   }
 
@@ -120,7 +120,7 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
     const retry = inventory();
     retry.me.flush({ data: { id: old.uuid } });
     retry.list.flush({ data: { devices: [] } });
-    retry.shares.flush({ data: { devices: [] } });
+    retry.shares.flush({ status: 200, data: { devices: [] } });
     retry.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
     await expect(loading).resolves.toBe(true);
     expect(data.device.list).toEqual([]);
@@ -157,7 +157,7 @@ describe('Native refresh persistence across HTTP requests and cold starts', () =
     const initial = inventory();
     initial.me.flush({ data: { id: old.uuid } });
     initial.list.flush({}, unauthorized);
-    initial.shares.flush({ data: { devices: [] } });
+    initial.shares.flush({ status: 200, data: { devices: [] } });
     const renewal = backend.expectOne(API.AUTH.REFRESH);
     await vi.advanceTimersByTimeAsync(8_000);
     expect(initial.regions.cancelled).toBe(true);

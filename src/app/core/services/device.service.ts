@@ -791,7 +791,9 @@ export class DeviceService {
     if (cloudConsole(device) && device.config.isShared) {
       const epoch = this.dataService.sessionEpoch;
       return this.consoles.get(device.deviceName).then(record => {
-        if (epoch !== this.dataService.sessionEpoch) return undefined;
+        // A later inventory may reuse this config but revoke its edit rights.
+        // Only the exact card that started the lookup may apply its receipt.
+        if (epoch !== this.dataService.sessionEpoch || this.deviceDataDict[device.deviceName] !== device) return undefined;
         installConsole(device, record);
         return { ...record.uiConfig, component: 'DeviceV2' };
       }).catch(() => undefined);
@@ -918,7 +920,7 @@ export class DeviceService {
         if (!device || device.config.isPreview) return;
 
         const config = await this.loadDeviceConfig(device);
-        if (!this.isRecord(config)) return;
+        if (!this.isRecord(config) || (device.config.isShared && this.deviceDataDict[deviceName] !== device)) return;
 
         const previousComponent = device.config.component;
         const transportConfig = {

@@ -116,6 +116,26 @@ test('a separate cloud snapshot may coexist with explicit rebind and warm suppor
   }
 });
 
+test('acknowledged ATT20 is opt-in for one existing four-record NimBLE peer in a phone QA build', t => {
+  const row = { ...diy, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing',
+    att20Pacing: 'esp32-nimble-paired-ack' };
+  for (const binding of [row, { ...row, offlineAnchor: 'warm' }]) {
+    const env = pinned(t, bleText([binding]));
+    const { args } = timerBuildArgs(company, env);
+    assert.deepEqual(compileEnvironment(company, args).cloudPhoneBleTaskCarrier.bindings, [binding]);
+    assert.equal(compileEnvironment('prod', args).cloudPhoneBleTaskCarrier, undefined);
+    assert.throws(() => timerBuildArgs('phone-qa-honor', env));
+  }
+  for (const bad of [{ ...diy, att20Pacing: row.att20Pacing }, { ...row, att20Pacing: true },
+    { ...row, att20Pacing: 'esp32-nimble-ack' }, { ...row, snapshotBudget: { maxTargets: 1, maxRecords: 5 } },
+    { ...row, snapshotBudget: { maxTargets: 25, maxRecords: 4 }, offlineAnchor: 'warm' }]) {
+    const text = bleText([bad]);
+    assert.throws(() => timerBuildArgs(company, pinned(t, text)));
+    assert.throws(() => compileEnvironment(company,
+      ['--define=BLINKER_CLOUD_BLE_TIMER=' + JSON.stringify(text)]), /CLOUD_PHONE_TIMER_PROFILE_INVALID/);
+  }
+});
+
 test('only the company QA build can select an existing paired BLE card without an authority operation', t => {
   const paired = { ...diy, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing', offlineAnchor: 'warm' };
   const selection = pinned(t, bleText([paired]));

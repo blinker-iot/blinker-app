@@ -2,13 +2,39 @@ import { API } from '../../configs/api.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../../core/device-v2/account-scope';
 import type { LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { legacySource } from '../../core/model/legacy-import.model';
+import { getServiceRegion } from '../../configs/service-region.config';
+export interface NativeOriginalContext {
+  kind: 'native-device';
+  logicalDeviceId: string;
+  snapshot: LegacyImportRecord['snapshot'];
+  previewOnly?: never;
+}
+export type OriginalLayoutContext = LegacyImportRecord | NativeOriginalContext;
 import { checkedOriginalSkin, isOriginalImagePath, originalSkin, readOriginalDocument,
   type OriginalDocument, type OriginalSkin, type OriginalWidget } from './imported-document';
 
-export function originalDraftKey(record: LegacyImportRecord, auth: { uuid?: string } | null): string | undefined {
+export function originalPendingDraftKey(base: string): string {
+  return base + ':pending-blank';
+}
+
+export function originalLinkedBlankDraftKey(base: string, logicalDeviceId: string): string {
+  return base + ':blank:' + logicalDeviceId;
+}
+
+export function originalDraftKey(record: OriginalLayoutContext, auth: { uuid?: string } | null): string | undefined {
+  if ('kind' in record && record.kind === 'native-device') {
+    const scope = deviceV2AccountCacheScope({ auth }, API.BASE_URL);
+    if (!scope || !record.logicalDeviceId.trim()) return undefined;
+    // No default region when storage is inaccessible: guessing could select
+    // another region's draft, and an absent key keeps the editor unsavable.
+    let region: ReturnType<typeof getServiceRegion>;
+    try { region = getServiceRegion(); } catch { return undefined; }
+    return deviceV2AccountStoragePrefix('blinker:native-original-layout:1:', scope)
+      + region + ':' + encodeURIComponent(record.logicalDeviceId);
+  }
   const scope = deviceV2AccountCacheScope({ auth }, API.ACCOUNT.LEGACY_IMPORTS);
   if (!scope) return undefined;
-  const source = legacySource(record);
+  const source = legacySource(record as LegacyImportRecord);
   return deviceV2AccountStoragePrefix('blinker:original-layout:1:', scope)
     + source.sourceCollection + ':' + source.sourceId;
 }
@@ -95,7 +121,11 @@ function savedItem(doc: OriginalDocument, { index, widget }: DraftEntry) {
   return { index, props, images: images?.some(url => url !== null) ? images : undefined };
 }
 
-export function storeOriginalDraft(key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin): void {
+// Passing null requires an absent draft. Omit expected only for unconditional
+// writes. A conflict returns undefined; storage and validation errors still throw.
+export function storeOriginalDraft(
+  key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin, expected?: string | null,
+): string | undefined {
   const appearance = checkedOriginalSkin(skin);
   if (skin !== undefined && !appearance) throw new Error('Invalid background');
   const items = entries.map(entry => savedItem(doc, entry));
@@ -104,7 +134,9 @@ export function storeOriginalDraft(key: string, doc: OriginalDocument, entries: 
   const inherited = appearance && JSON.stringify(appearance) === JSON.stringify(originalSkin(doc));
   const encoded = JSON.stringify({ identity: identity(doc), items, skin: inherited ? null : appearance });
   if (!restoreOriginalDraft(encoded, doc)) throw new Error('Invalid edit');
+  if (expected !== undefined && localStorage.getItem(key) !== expected) return undefined;
   localStorage.setItem(key, encoded);
+  return encoded;
 }
 
 function readDraft(raw: string, doc: OriginalDocument): { entries: DraftEntry[]; skin?: OriginalSkin } | undefined {

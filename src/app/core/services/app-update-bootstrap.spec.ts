@@ -1,4 +1,8 @@
 import { acknowledgeRenderedApp, renderedRoute } from './app-update-bootstrap';
+import { App } from '@capacitor/app';
+import { Capacitor } from '@capacitor/core';
+
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
 
 describe('Native startup acknowledgement', () => {
   const active = { id: 'b1', version: '3.0.85', status: 'pending' };
@@ -17,8 +21,135 @@ describe('Native startup acknowledgement', () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.mocked(App.getInfo).mockReset();
     delete document.documentElement.dataset['otaStatus'];
     delete document.documentElement.dataset['otaVersion'];
+  });
+
+  const beta = { id: 'tech.diandeng.iot.beta', name: '点灯 测试3.0.2', version: '3.0.2-beta', build: '3000002' };
+  function installed(info = beta, platform = 'android') {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(platform !== 'web');
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
+    return vi.mocked(App.getInfo).mockResolvedValue(info);
+  }
+
+  it('accepts a slow beta launch only after the actual page paints, ignoring both startup overlays', async () => {
+    vi.useFakeTimers();
+    installed();
+    const native = fixture();
+    const host = document.createElement('div');
+    host.innerHTML = '<div id="blinker-startup"><span>正在启动点灯…</span></div><div id="blinker-lab-screen-guard"></div>';
+    document.body.append(host);
+    try {
+      await vi.advanceTimersByTimeAsync(7000);
+      const ready = acknowledgeRenderedApp(native);
+      await vi.advanceTimersByTimeAsync(31114);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      host.innerHTML = '<ion-app><ion-router-outlet><section class="ion-page"><main><p></p></main></section></ion-router-outlet></ion-app>';
+      visibleBox(host.querySelector('main')!);
+      await vi.advanceTimersByTimeAsync(16);
+      expect(native.notifyAppReady).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(48);
+      expect(await ready).toBe(true);
+      expect(native.notifyAppReady).toHaveBeenCalledOnce();
+      expect(document.documentElement.dataset['otaVersion']).toBe(confirmed.version);
+    } finally { host.remove(); }
+  });
+
+  it.each([
+    ['old beta', { name: '点灯 测试3.0.1', version: '3.0.1-beta', build: '3000001' }, 'android'],
+    ['release', { id: 'tech.diandeng.iot' }, 'android'],
+    ['wrong version', { version: '3.0.3-beta' }, 'android'],
+    ['wrong label', { name: 'Blinker 3.0 内测' }, 'android'],
+    ['wrong build', { build: '3000001' }, 'android'],
+    ['noncanonical patch', { name: '点灯 测试3.0.02', version: '3.0.02-beta' }, 'android'],
+    ['out of range', { name: '点灯 测试3.0.1000000', version: '3.0.1000000-beta', build: '4000000' }, 'android'],
+    ['iOS', {}, 'ios'],
+    ['web', {}, 'web'],
+  ] as const)('preserves the original 25 s deadline for %s even with a newer web bundle', async (_, fields, platform) => {
+    vi.useFakeTimers();
+    installed({ ...beta, ...fields }, platform);
+    await vi.advanceTimersByTimeAsync(12000);
+    const native = fixture();
+    native.current.mockReset().mockImplementationOnce(() => new Promise(() => {}));
+    const ready = acknowledgeRenderedApp(native);
+    await vi.advanceTimersByTimeAsync(24999);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await ready).toBe(false);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not wait for package metadata, extend a retired attempt, or require native metadata to acknowledge', async () => {
+    vi.useFakeTimers();
+    let late!: () => void;
+    const info = installed().mockImplementationOnce(() => new Promise(resolve => {
+      late = () => resolve(beta);
+    }));
+    const native = fixture();
+    native.current.mockReset().mockImplementationOnce(() => new Promise(() => {}));
+    const ready = acknowledgeRenderedApp(native);
+    expect(native.current).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(25000);
+    expect(await ready).toBe(false);
+    late();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+    info.mockImplementationOnce(() => new Promise(() => {}));
+    expect(await acknowledgeRenderedApp(fixture(), page, () => route)).toBe(true);
+    info.mockRejectedValueOnce(Error('unavailable'));
+    expect(await acknowledgeRenderedApp(fixture(), page, () => route)).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('counts parsing and late package metadata against the same 55 s beta navigation deadline', async () => {
+    vi.useFakeTimers();
+    const later = { ...beta, name: '点灯 测试3.0.10', version: '3.0.10-beta', build: '3000010' };
+    installed(later).mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(later), 12000)));
+    await vi.advanceTimersByTimeAsync(8000);
+    const native = fixture();
+    native.current.mockReset().mockImplementationOnce(() => new Promise(() => {}));
+    const ready = acknowledgeRenderedApp(native);
+    await vi.advanceTimersByTimeAsync(46999);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await ready).toBe(false);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('does not allow a fresh beta timer after the navigation deadline has already elapsed', async () => {
+    vi.useFakeTimers();
+    installed();
+    await vi.advanceTimersByTimeAsync(55100);
+    const native = fixture();
+    const ready = acknowledgeRenderedApp(native, page, () => route);
+    expect(await ready).toBe(false);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps the beta foreground window separate from background time and rejects stale bundles', async () => {
+    vi.useFakeTimers();
+    installed();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    const native = fixture();
+    native.current.mockReset().mockResolvedValueOnce({ bundle: active })
+      .mockResolvedValueOnce({ bundle: { ...active, id: 'replaced' } });
+    let show!: () => void;
+    const paint = () => new Promise<Element>(resolve => { show = () => resolve(route); });
+    const ready = acknowledgeRenderedApp(native, paint, () => route);
+    await vi.advanceTimersByTimeAsync(90000);
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(40000);
+    show();
+    expect(await ready).toBe(false);
+    expect(native.current).toHaveBeenCalledTimes(2);
+    expect(native.notifyAppReady).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('waits for two fresh visible frames after a long background reload', async () => {

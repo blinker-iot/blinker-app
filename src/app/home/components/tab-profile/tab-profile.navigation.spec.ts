@@ -42,6 +42,7 @@ describe('owner share count in the Ionic Profile route', () => {
       user: { id: 'owner', username: 'Owner', subscriptionPlan: null, entitlements: {} },
       ownedDeviceCount: 1,
       share: { received: [] },
+      userDataLoader: new BehaviorSubject(true),
       userLoadError: new BehaviorSubject(null),
       deviceLoadError: new BehaviorSubject(null),
       configLoadError: new BehaviorSubject(null),

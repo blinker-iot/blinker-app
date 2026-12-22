@@ -43,7 +43,15 @@ main {
 }
 .edit-names, .cancel-names { flex: 0 0 auto; max-width: 56%; }
 .save-names { width: 100%; }
-.names > p { margin-top: 8px; }
+.names > p, .names > .connection-status { margin-top: 8px; }
+.connection-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  .hint { flex: 1 1 140px; min-width: 0; }
+}
+.reconnect { @include settings.button; min-height: 44px; }
 .alias {
   display: grid;
   min-width: 0;
@@ -276,7 +284,13 @@ ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) io
   .hint { margin: 2px 0 0; font-size: 0.8125rem; line-height: 1.3; }
   strong { color: var(--ui-ink); margin-right: 8px; }
 }
-.editor-preview { display: block; min-width: 0; }
+.editor-preview {
+  display: block;
+  min-width: 0;
+  // WebView 80 ignores inert. A swipe starting on a read-only dial or
+  // colour wheel must scroll the preview even if its control uses touch-action: none.
+  pointer-events: none;
+}
 
 // In the compact four-column grid a two-column card uses only the left half.
 // Use the other half for the safety note without shrinking the touch targets.

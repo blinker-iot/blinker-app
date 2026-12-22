@@ -29,8 +29,16 @@ interface DirectoryView {
   awaitingPresence: boolean;
 }
 
+// Room lists share the same card objects. Renames, failed refreshes and
+// removing an unrelated share reuse them. Only a new gateway inventory
+// replaces them, even when IDs and the UI configuration stay the same.
+const retiredCards = new WeakSet<BlinkerDevice>();
+function retireCard(card?: BlinkerDevice): void {
+  if (card && typeof card === 'object') retiredCards.add(card);
+}
+
 function ownedCard(id: string, d?: BlinkerDevice): boolean {
-  return isLogicalDeviceReferenceId(id) && d?.id === id && d.config?.mode === 'bbp2'
+  return isLogicalDeviceReferenceId(id) && d?.id === id && !retiredCards.has(d) && d.config?.mode === 'bbp2'
     && d.config.isShared === false && !d.config.disabled && !d.config.isPreview
     && !isGatewayRoutedDevice(d) && d.deviceType !== 'edge-hub' && typeof d.cloudEnabled === 'boolean'
     && typeof d.tenantId === 'string' && !!d.tenantId.trim();
@@ -64,11 +72,33 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
     }));
     // A fresh inventory can reuse the same IDs, role and tenant after re-binding.
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => this.clear()));
-    this.subscriptions.add(data.deviceLoadError.subscribe(error => { if (error) this.clear(); }));
+    for (const failure of [data.userLoadError, data.deviceLoadError]) {
+      this.subscriptions.add(failure.subscribe(error => {
+        if (!error) return;
+        // A retry clears its error before the account and inventory arrive.
+        // Leave cached cards visible, without their previous pair projection.
+        for (const id of data.device.list) retireCard(data.device.dict[id]);
+        this.clear();
+      }));
+    }
     this.subscriptions.add(bleDirectoryCredentialChanges.subscribe(change => {
       const scope = this.scope();
       if (!scope || scope.authority !== change.authority || scope.accountId !== change.accountId) return;
       const view = this.view;
+      const snapshot = this.presented();
+      if (change.reason) retireCard(data.device.dict[change.logicalDeviceId]);
+      // A settled directory can retire a known root without splitting other
+      // devices. Never use a partial read to decide which pair to keep.
+      if (change.reason && snapshot?.routes.size && view && !this.pending && this.sameView(view)) {
+        const members = this.groups.members(change.logicalDeviceId, scope);
+        for (const id of members) retireCard(view.inventory.dict[id]);
+        if (this.groups.invalidate(change.logicalDeviceId)) {
+          const routes = new Map(snapshot.routes);
+          routes.delete(members[0]);
+          this.presented.set({ ...snapshot, routes });
+        }
+        return;
+      }
       this.clear();
       // Nearby keys rotate in the background without an inventory reload. Retire
       // both proofs, but preserve the visible list through this particular write.
@@ -88,7 +118,7 @@ export class DeviceRegistrationDirectoryService implements OnDestroy {
 
   private scope(): RegistrationDeviceScope | undefined {
     if (this.destroyed || !this.visibility.active.value || !registrationDirectoryEnabled()
-      || !this.data.auth?.accessToken || this.data.deviceLoadError.value) return;
+      || !this.data.auth?.accessToken || this.data.userLoadError.value || this.data.deviceLoadError.value) return;
     const binding = getAuthSessionBinding(this.data.auth);
     const scope = deviceV2AccountCacheScope(this.data, API.BASE_URL);
     if (!scope || !binding || !binding.isCurrent() || !isAuthSessionScopeCurrent(binding.scope)) return;

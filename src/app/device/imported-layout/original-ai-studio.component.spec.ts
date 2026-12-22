@@ -25,7 +25,7 @@ const proposed = { type: 'complete', data: { summary: '', widgets: [
 
 describe('original layout generation from visible capabilities', () => {
   async function mount(signedIn = true) {
-    const data = { sessionEpoch: 4, authDataChanged: new Subject<void>(), isAuthCommitted: signedIn,
+    const data = { sessionEpoch: 4, authDataChanged: new Subject<void>(), authTokensRenewed: new Subject<void>(), isAuthCommitted: signedIn,
       user: { id: 'author' }, auth: { uuid: 'author', accessToken: 'local-fixture' } };
     bindAuthSessionScope(data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
     const copyText = vi.fn(async (_text: string) => {});
@@ -45,6 +45,242 @@ describe('original layout generation from visible capabilities', () => {
   }
   afterEach(() => TestBed.resetTestingModule());
 
+  function background(t: Awaited<ReturnType<typeof mount>>, paused: boolean) {
+    t.fixture.componentRef.setInput('backgrounded', paused);
+    t.set('active', !paused);
+  }
+
+  async function generateOnce(t: Awaited<ReturnType<typeof mount>>) {
+    const first = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
+    await first;
+    t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+  }
+
+  function startRenewal(t: Awaited<ReturnType<typeof mount>>) {
+    const previous = t.data.auth;
+    t.data.isAuthCommitted = false;
+    t.data.auth = { ...previous, accessToken: 'rotated-fixture' };
+    bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+    t.data.authDataChanged.next();
+    t.fixture.detectChanges();
+    return previous;
+  }
+
+  it.each(['commit', 'rollback', 'background'])('holds a finished layout through same-session renewal (%s)', async mode => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.page.prompt = '温度放在上面';
+    await generateOnce(t);
+    const prior = t.page.entries;
+    const previous = startRenewal(t);
+    expect(t.fixture.nativeElement.textContent).toContain('正在更新登录状态');
+    expect(t.page.entries).toHaveLength(0);
+    expect(t.page.creditScope).toBeUndefined();
+    await t.page.generate();
+    await t.page.copy();
+    t.page.adopt();
+    expect(t.copyText).not.toHaveBeenCalled();
+    expect(t.adopt).not.toHaveBeenCalled();
+    if (mode === 'background') background(t, true);
+    t.set('endpoints', [sw, { ...num, value: 31 }, txt]);
+    t.data.isAuthCommitted = true;
+    if (mode === 'rollback') {
+      t.data.auth = previous;
+      t.data.authDataChanged.next();
+    } else {
+      t.data.authTokensRenewed.next();
+    }
+    if (mode === 'background') {
+      expect(t.page.entries).toHaveLength(0);
+      background(t, false);
+    }
+    t.fixture.detectChanges();
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.entries).not.toBe(prior);
+    expect(t.page.prompt).toBe('温度放在上面');
+    expect(t.page.values.get(num.key)).toBe(31);
+    expect(t.page.creditScope).toBeTruthy();
+    expect(t.page.message).toBe('');
+    t.page.adopt();
+    expect(t.adopt).toHaveBeenCalledWith(prior);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['session', 'subject', 'binding', 'capability'])('retires a held layout on a %s change during renewal', async change => {
+    const t = await mount();
+    t.page.prompt = '不应恢复';
+    await generateOnce(t);
+    const previous = startRenewal(t);
+    if (change === 'session') t.data.sessionEpoch++;
+    if (change === 'subject') t.data.auth.uuid = 'different';
+    if (change === 'binding') {
+      bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => false);
+    }
+    if (change === 'capability') t.set('endpoints', [{ ...sw, writable: false }, num, txt]);
+    t.data.authDataChanged.next();
+    t.data.auth = previous;
+    t.data.isAuthCommitted = true;
+    t.data.authDataChanged.next();
+    t.set('endpoints', [sw, num, txt]);
+    expect(t.page.generated).toBe(false);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.entries).toHaveLength(3);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['cancel', 'renewal'])('ignores an already resolved second proposal after %s', async reason => {
+    const t = await mount();
+    t.set('offerApply', true);
+    await generateOnce(t);
+    const prior = t.page.entries;
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify({ type: 'complete', data: {
+      summary: '', widgets: [proposed.data.widgets[1]],
+    } }));
+    // The HTTP response is complete but the component continuation is still queued.
+    if (reason === 'cancel') t.page.cancel();
+    else {
+      startRenewal(t);
+      t.data.isAuthCommitted = true;
+      t.data.authTokensRenewed.next();
+    }
+    await pending;
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.message).toContain('仍可能消耗额度');
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    expect(t.adopt).toHaveBeenCalledWith(prior);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('keeps the previous proposal and network warning across copies and backgrounding', async () => {
+    const t = await mount();
+    await generateOnce(t);
+    const prior = t.page.entries;
+    let complete!: () => void;
+    t.copyText.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+    const copying = t.page.copy();
+    t.page.prompt = '改成只看灯';
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    await pending;
+    complete();
+    await copying;
+    t.fixture.detectChanges();
+    expect(t.page.entries).toBe(prior);
+    expect(t.page.message).toContain('请勿重复生成');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.fixture.nativeElement.textContent).not.toContain('已复制');
+    await t.page.copy();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('已复制');
+    expect(t.fixture.nativeElement.textContent).toContain('请勿重复生成');
+    background(t, true);
+    background(t, false);
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.prompt).toBe('改成只看灯');
+    expect(t.page.message).toContain('请勿重复生成');
+    expect(t.fixture.nativeElement.textContent).not.toContain('已复制');
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('never carries a pending replacement across a reset, failed regeneration or interruption', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.set('replacementWarning', '将覆盖组件草稿');
+    await generateOnce(t);
+    t.page.adopt();
+    t.page.reset();
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    await pending;
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    background(t, true);
+    background(t, false);
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    t.page.adopt(true);
+    expect(t.adopt).toHaveBeenCalledExactlyOnceWith(t.page.entries);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['prompt', 'complete', 'regenerating'])('resumes only a finished draft and prompt after app background (%s)', async state => {
+    const t = await mount();
+    t.page.prompt = '温度放在开关上面';
+    if (state !== 'prompt') await generateOnce(t);
+    const last = t.page.entries;
+    const outstanding = state === 'regenerating' ? t.page.generate() : undefined;
+    const request = outstanding && t.http.expectOne(API.INTERFACE_GENERATE);
+    background(t, true);
+    if (request) {
+      expect(request.cancelled).toBe(true);
+      await outstanding;
+    }
+    expect(t.page.busy).toBe(false);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.entries).toHaveLength(0);
+    expect(t.fixture.nativeElement.querySelector('app-original-board')).toBeNull();
+    await t.page.generate();
+    await t.page.copy();
+    expect(t.copyText).not.toHaveBeenCalled();
+    t.set('endpoints', [sw, { ...num, value: 31 }, txt]);
+    t.data.authDataChanged.next();
+    background(t, false);
+    expect(t.page.prompt).toBe('温度放在开关上面');
+    expect(t.page.generated).toBe(state !== 'prompt');
+    expect(t.page.entries).toEqual(last);
+    expect(t.page.entries).not.toBe(last);
+    expect(t.page.values.get(num.key)).toBe(31);
+    if (request) expect(t.page.message).toContain('已停止等待');
+    t.page.reset();
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.adopt).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'session', 'permission', 'device', 'capability', 'exit'])(
+    'discards the paused proposal and prompt permanently on %s change', async change => {
+      const t = await mount();
+      t.page.prompt = '这份草稿不应恢复';
+      await generateOnce(t);
+      background(t, true);
+      if (change === 'account') {
+        t.data.auth.uuid = 'other';
+        t.data.authDataChanged.next();
+        t.data.auth.uuid = 'author';
+      } else if (change === 'session') {
+        t.data.sessionEpoch++;
+        t.data.authDataChanged.next();
+      } else if (change === 'permission') {
+        t.set('allowAi', false);
+        t.set('allowAi', true);
+      } else if (change === 'device') {
+        t.set('scopeKey', 'other');
+        t.set('scopeKey', 'private-device');
+      } else if (change === 'capability') {
+        t.set('endpoints', [{ ...sw, writable: false }, num, txt]);
+        t.set('endpoints', [sw, num, txt]);
+      } else {
+        // The cached Ionic page leaves while the app is still in the background.
+        t.set('backgrounded', false);
+      }
+      background(t, false);
+      expect(t.page.prompt).toBe('');
+      expect(t.page.generated).toBe(false);
+      expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+      t.http.expectNone(API.INTERFACE_GENERATE);
+      expect(t.adopt).not.toHaveBeenCalled();
+    },
+  );
+
   it('renders live read-only original widgets without logging in, requesting AI, sending commands or saving', async () => {
     const t = await mount(false);
     t.http.expectNone(() => true);
@@ -63,6 +299,25 @@ describe('original layout generation from visible capabilities', () => {
     expect(readOriginalDocument({ format: 'layouter', data: layout })?.dashboard.map(w => w.key)).toEqual([sw.key, num.key, txt.key]);
     t.set('endpoints', []);
     expect(dom.querySelector('app-original-tile')).toBeNull();
+  });
+
+  it('keeps a chosen custom background on the phone without copying its URL or query into ZIPSON', async () => {
+    const t = await mount(false);
+    const skin = { headerColor: 'transparent', headerStyle: 'dark',
+      background: { img: 'https://images.example.invalid/private-photo.jpg?link=sample', isFull: true } };
+    t.set('skin', skin);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelector('button.copy')?.textContent).toContain('仅复制组件');
+    expect(dom.textContent).toContain('复制时会移除自定义背景网址');
+    await t.page.copy();
+    const encoded = t.copyText.mock.calls[0][0];
+    expect(encoded).not.toMatch(/example\.invalid|private-photo|link=sample/);
+    const document = readOriginalDocument({ format: 'layouter', data: encoded })!;
+    expect(document.config).toMatchObject({ background: { img: '', isFull: false } });
+    expect(document.dashboard).toHaveLength(3);
+    expect(t.page.skin).toEqual(skin);
+    expect(t.page.copyMessage).toContain('不含自定义背景网址');
+    expect(t.adopt).not.toHaveBeenCalled();
   });
 
   it('uses the component route once and binds the final validated proposal against local fields', async () => {
@@ -196,6 +451,7 @@ describe('original layout generation from visible capabilities', () => {
     else if (reason === 'destroy') {
       t.fixture.destroy();
       expect(t.data.authDataChanged.observed).toBe(false);
+      expect(t.data.authTokensRenewed.observed).toBe(false);
     }
     else t.set(reason, reason === 'scopeKey' ? 'other' : reason === 'endpoints' ? [txt, num, sw] : false);
     expect(request.cancelled).toBe(true);

@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, signal } from '@angular/core';
 import { ActivatedRoute } from '@angular/router';
 import { AsyncPipe } from '@angular/common';
 import { UpdateService } from '../../core/services/update.service';
+import { createVersionLabel } from '../../core/services/app-version-label';
 import {
   IonBackButton,
   IonButtons,
@@ -48,6 +49,7 @@ export class SettingsPage {
   readonly languageList: readonly LanguageOption[];
   readonly defaultBackHref: string;
   readonly serviceRegions = SERVICE_REGIONS;
+  readonly versionLabel = createVersionLabel();
 
   languageSaveFailed = false;
   regionChangeFailed = false;

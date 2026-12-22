@@ -70,10 +70,13 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(WiFiProv.provision).not.toHaveBeenCalled();
   });
 
-  it.each(['saved', 'restored', 'forgotten', 'failed-opt-out'])(
+  it.each(['saved', 'restored', 'forgotten', 'failed-opt-out', 'failed-save', 'unsaved-choice', 'same-name-open'])(
     'never sends the %s network password to a different target or replaces stored Wi-Fi', async source => {
       const { page } = setup();
-      if (source === 'saved') page.toggleRemember();
+      if (source === 'failed-save') setItemSpy.mockImplementationOnce(() => { throw Error('unavailable'); });
+      if (source === 'same-name-open') page.ssid = network.ssid;
+      if (source === 'unsaved-choice') page.selectNetwork({ ...network, ssid: 'another-network' });
+      else if (source === 'saved' || source === 'failed-save' || source === 'same-name-open') page.toggleRemember();
       else {
         vi.spyOn(localStorage, 'getItem').mockReturnValue(JSON.stringify({
           remember: true, ssid: 'previous-network', password: 'previous-password',
@@ -83,9 +86,9 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
       if (source === 'failed-opt-out') removeItemSpy.mockImplementationOnce(() => { throw Error('private detail'); });
       if (source === 'forgotten' || source === 'failed-opt-out') page.toggleRemember();
       setItemSpy.mockClear(); removeItemSpy.mockClear();
-      page.selectNetwork({ ...network, security: 0 });
+      page.selectNetwork(source === 'failed-save' || source === 'unsaved-choice' ? network : { ...network, security: 0 });
       expect(page.rememberNetwork).toBe(false);
-      expect(page.networkClearPending).toBe(source !== 'forgotten');
+      expect(page.networkClearPending).toBe(source !== 'forgotten' && source !== 'unsaved-choice');
       if (source === 'failed-opt-out') expect(page.networkStorageNotice).toContain('未能清除');
       vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
         (page as any).confirmedIdentityContext = {
@@ -99,6 +102,19 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
       expect(setItemSpy).not.toHaveBeenCalled();
       expect(removeItemSpy).not.toHaveBeenCalled();
     });
+
+  it('retains an unsaved password across a rescan of the same secured name but not an open iOS result', () => {
+    const { page } = setup();
+    page.selectNetwork(network);
+    page.editTargetPassword('draft-for-current-router');
+    page.selectNetwork({ ...network, security: 'wifiAuthWpa2Psk', rssi: -49 });
+    expect(page.password).toBe('draft-for-current-router');
+    page.selectNetwork({ ...network, security: 'wifiAuthOpen' });
+    expect(page.password).toBe('');
+    expect(setItemSpy).not.toHaveBeenCalled();
+    expect(removeItemSpy).not.toHaveBeenCalled();
+    expect(WiFiProv.provision).not.toHaveBeenCalled();
+  });
 
   it('requires an explicit choice to replace an existing Wi-Fi record with the new pair', () => {
     const { page } = setup();

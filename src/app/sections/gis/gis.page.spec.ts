@@ -21,6 +21,7 @@ import { AppVisibilityService, AppVisibilityTransition } from '../../core/servic
 import { DataService } from '../../core/services/data.service';
 import { DeviceV2LocationTelemetryService } from '../../core/services/device-v2-location-telemetry.service';
 import { DeviceV2LocationService } from '../../core/services/device-v2-location.service';
+import { MapTileClientService } from '../../core/services/map-tile-client.service';
 import { PhoneLocationError, PhoneLocationFix, PhoneLocationService } from '../../core/services/phone-location.service';
 import { gisNavigationUrls } from './gis-navigation';
 import { GisPage } from './gis.page';
@@ -74,7 +75,7 @@ describe('GIS owner location and accepted state', () => {
   let page: GisPage;
   let http: HttpTestingController;
 
-  function mount(render = false) {
+  function mount(render: boolean | 'no-tiles' = false) {
     const localOwner = { state: 'active', config: { mode: 'bbp2', isShared: false } };
     const devices: Record<string, typeof localOwner> = {
       [north]: structuredClone(localOwner), [south]: structuredClone(localOwner),
@@ -122,12 +123,15 @@ describe('GIS owner location and accepted state', () => {
           { provide: PhoneLocationService, useValue: phone },
           { provide: NavController, useValue: nav },
           { provide: ActionSheetController, useValue: actionSheet },
+          { provide: MapTileClientService, useValue: {
+            createSession: () => ({ current: () => true, loadConfig: async () => ({ enabled: false }), close: vi.fn() }),
+          } },
         ] : []),
       ],
     });
     if (render) TestBed.overrideComponent(GisPage, {
-      remove: { imports: [LocationMapComponent, BDeviceImgComponent] },
-      add: { imports: [GisMapStubComponent, GisDeviceImageStubComponent] },
+      remove: { imports: render === 'no-tiles' ? [BDeviceImgComponent] : [LocationMapComponent, BDeviceImgComponent] },
+      add: { imports: render === 'no-tiles' ? [GisDeviceImageStubComponent] : [GisMapStubComponent, GisDeviceImageStubComponent] },
     });
     http = TestBed.inject(HttpTestingController);
     const fixture = render ? TestBed.createComponent(GisPage) : undefined;
@@ -269,6 +273,23 @@ describe('GIS owner location and accepted state', () => {
     expect(page.selectedDevice).toBeUndefined();
     expect(page.markers.map(marker => marker.id)).toEqual([south]);
     expect(page.heatmapDataset?.samples.map(sample => sample.reported?.logicalDeviceId)).toEqual([south]);
+    expect(states.get(north)!.observers).toHaveLength(0);
+    http.expectNone(() => true);
+  });
+
+  it('retires a GNSS position that expired before device selection even when the timer is delayed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    const { states } = mount();
+    await roster();
+    page.selectSource('device');
+    await roster({ logicalDeviceId: north }, { logicalDeviceId: south });
+    reportedPosition(north, DEVICE_LOCATION_FRESH_MS - 2);
+    reportedPosition(south, 0, 1210000000);
+    await settle();
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 3);
+    page.selectMarker(north);
+    expect(page.selectedDevice).toBeUndefined();
+    expect(page.markers.map(marker => marker.id)).toEqual([south]);
     expect(states.get(north)!.observers).toHaveLength(0);
     http.expectNone(() => true);
   });
@@ -672,22 +693,73 @@ describe('GIS owner location and accepted state', () => {
     expect(readBrokerSnapshot).toHaveBeenCalledTimes(2);
   });
 
-  it('can select an owned device without tiles, and removes it immediately on revocation', async () => {
-    const { fixture, states, nav } = mount(true);
-    await roster({ logicalDeviceId: north }); position(north); await settle();
+  it('can preview the selected owner position without tiles and clears it on deselection, revocation or logout', async () => {
+    const { fixture, states, nav, data, phone } = mount('no-tiles');
+    await roster({ logicalDeviceId: north }, { logicalDeviceId: south });
+    position(north); position(south, 0); await settle();
     fixture!.detectChanges();
     const root: HTMLElement = fixture!.nativeElement;
+    const coordinates = () => Array.from(root.querySelectorAll('.coordinate-preview dd'), item => item.textContent);
     const picker = root.querySelector<HTMLSelectElement>('.gis-device-picker select')!;
     expect(picker.value).toBe('');
+    const choose = (id: string) => {
+      picker.value = id;
+      picker.dispatchEvent(new Event('change'));
+      fixture!.detectChanges();
+    };
+    expect(coordinates()).toEqual([]);
+    choose(north);
+    expect(root.querySelector('.selected-device h2')?.textContent).toBe(north);
+    expect(coordinates()).toEqual(['120°', '30°']);
+    expect(root.querySelector('.coordinate-preview')?.textContent).toContain('非地理底图');
+    choose('');
+    expect(coordinates()).toEqual([]);
+    choose(south);
+    expect(coordinates()).toEqual(['0°', '30°']);
+    choose(north);
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    expect(phone.current).not.toHaveBeenCalled();
+    states.get(north)!.next({ ...snapshot(0), accessInvalidated: true });
+    fixture!.detectChanges();
+    expect(coordinates()).toEqual([]);
+    expect(root.querySelector('.selected-device')).toBeNull();
+    choose(south);
+    expect(coordinates()).toEqual(['0°', '30°']);
+    data.auth.accessToken = '';
+    data.authDataChanged.next();
+    fixture!.detectChanges();
+    expect(coordinates()).toEqual([]);
+    expect(root.querySelector('.gis-device-picker, .selected-device')).toBeNull();
+    expect(page.heatmapDataset).toBeNull();
+    http.expectNone(() => true);
+  });
+
+  it('retires the previous coordinate preview during refresh and on an account switch', async () => {
+    const { fixture, data } = mount('no-tiles');
+    const root: HTMLElement = fixture!.nativeElement;
+    const longitude = () => root.querySelector('.coordinate-preview dd')?.textContent;
+    await roster({ logicalDeviceId: north });
+    position(north); await settle();
+    fixture!.detectChanges();
+    const picker = root.querySelector<HTMLSelectElement>('.gis-device-picker select')!;
     picker.value = north;
     picker.dispatchEvent(new Event('change'));
     fixture!.detectChanges();
-    expect(root.querySelector('.selected-device h2')?.textContent).toBe(north);
-    expect(nav.navigateForward).not.toHaveBeenCalled();
-    states.get(north)!.next({ ...snapshot(0), accessInvalidated: true });
+    expect(longitude()).toBe('120°');
+    const refreshed = page.refresh();
     fixture!.detectChanges();
-    expect(root.querySelector('.gis-device-picker, .selected-device')).toBeNull();
-    expect(page.heatmapDataset).toBeNull();
+    expect(longitude()).toBeUndefined();
+    await roster({ logicalDeviceId: north });
+    position(north, -72); await refreshed;
+    fixture!.detectChanges();
+    expect(longitude()).toBe('-72°');
+    data.auth.uuid = 'another-owner';
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+    fixture!.detectChanges();
+    expect(longitude()).toBeUndefined();
+    expect(page.markers).toEqual([]);
+    http.expectNone(() => true);
   });
 
   it('builds two fixed WGS84 map targets and rejects invalid coordinates', () => {

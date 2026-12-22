@@ -1,5 +1,12 @@
 apply plugin: 'com.android.application'
 
+// The release manager increments only package.json's blinkerBetaPatch.
+def betaPatch = new groovy.json.JsonSlurper().parse(rootProject.file('../package.json')).blinkerBetaPatch
+if (!(betaPatch instanceof Integer) || betaPatch < 1 || betaPatch > 999999) {
+    throw new GradleException("blinkerBetaPatch must be an integer from 1 to 999999")
+}
+def betaVersion = "3.0.${betaPatch}"
+
 android {
     namespace = "tech.diandeng.iot"
     compileSdk = rootProject.ext.compileSdkVersion
@@ -24,12 +31,22 @@ android {
         beta {
             initWith debug
             applicationIdSuffix ".beta"
-            versionNameSuffix "-beta"
+            resValue "string", "blinker_beta_label", "点灯 测试${betaVersion}"
             matchingFallbacks = ['debug']
         }
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+// Keep the updater's machine-readable versions separate from Android's label.
+androidComponents {
+    onVariants(selector().withBuildType("beta")) { variant ->
+        variant.outputs.each { output ->
+            output.versionName.set("${betaVersion}-beta".toString())
+            output.versionCode.set(3000000 + betaPatch)
         }
     }
 }
@@ -126,6 +143,12 @@ tasks.register('verifyCloudBetaConfig') {
             config.server?.cleartext != false || config.server?.containsKey('url') || config.loggingBehavior != 'none' ||
             !registry.any { it.pkg == '@aparajita/capacitor-secure-storage' && it.classpath }) {
             throw new GradleException('Run pnpm run sync:cloud-beta before assembling beta')
+        }
+        // A patch bump can reuse assets synced for a different native startup deadline.
+        def expectedReadyTimeout = betaPatch >= 2 ? 60000 : 30000
+        def readyTimeout = config.plugins?.CapacitorUpdater?.appReadyTimeout
+        if (!(readyTimeout instanceof Integer) || readyTimeout != expectedReadyTimeout) {
+            throw new GradleException("Re-sync cloud beta for ${betaVersion}: CapacitorUpdater.appReadyTimeout must be ${expectedReadyTimeout} ms")
         }
         def profile = bc5ProfileRequested()
         def admission = bc5AdmissionInput(profile)

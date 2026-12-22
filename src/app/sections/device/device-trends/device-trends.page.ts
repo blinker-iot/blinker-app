@@ -5,7 +5,7 @@ import { ActivatedRoute, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
-import { historyReading } from '../../../core/device-v2/state-history';
+import { historyReading, STATE_HISTORY_PAGE_LIMIT } from '../../../core/device-v2/state-history';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
 import { HistoryWindow, historyEndInput, historyLocalText, historyWindow, parseHistoryEnd, shiftHistoryWindow } from '../../../core/device-v2/history-window';
@@ -43,7 +43,7 @@ export class DeviceTrendsPage implements OnDestroy {
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, detail: null as PeriodicHistoryDetail | null,
-    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null,
+    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false,
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
@@ -55,7 +55,7 @@ export class DeviceTrendsPage implements OnDestroy {
   private readonly foreground = signal(true);
   // This is only an uncertainty guard, not a replay queue. No request body or
   // account data is persisted; recovery always reads the authoritative policy.
-  private needsConfirmation = false;
+  private pendingSave?: DeviceV2AccountContext & { deviceId: string };
   // Read failures require a user action; uncertain saves still recover by reading.
   private readFailed = false;
   private metadataDenied = false;
@@ -64,7 +64,8 @@ export class DeviceTrendsPage implements OnDestroy {
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
     private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
-      if (this.account && !this.accountCurrent()) { this.close(); this.needsConfirmation = false; }
+      this.discardUnrelatedSave();
+      if (this.account && !this.accountCurrent()) this.close();
     }));
     this.subscriptions.add(visibility.active.subscribe(active => {
       // Notify the template before the independent read-failure/UNKNOWN gates.
@@ -93,7 +94,7 @@ export class DeviceTrendsPage implements OnDestroy {
   get canConfigure(): boolean { return this.canQuery && !!this.state().detail?.canConfigure && !this.data.device?.dict?.[this.id]?.config.isShared; }
   get canSave(): boolean { return this.canConfigure && !this.state().busy && !this.state().writeBlocked && !!this.input(); }
   get canLoadMore(): boolean { const s = this.state(); return this.canQuery && s.ready && !s.busy && !!s.nextCursor && s.rows.length < this.viewLimit; }
-  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && !!s.nextCursor; }
+  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage); }
   get windowPending(): boolean { const s = this.state(); return !!s.to && parseHistoryEnd(s.endInput, s.to) !== s.to; }
   get windowError(): string {
     const s = this.state(); if (!s.to) return '';
@@ -143,6 +144,7 @@ export class DeviceTrendsPage implements OnDestroy {
       if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('PERIODIC_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
+      this.discardUnrelatedSave();
       if (!this.available) { this.metadataDenied = true; throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE'); }
       if (this.canQuery) void this.refresh();
     } catch {
@@ -161,8 +163,8 @@ export class DeviceTrendsPage implements OnDestroy {
     // Only a pause within the same access context may retain a field or a local time draft.
     if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
     this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
-      busy: false, ready: false, detail: null, rows: [], nextCursor: null,
-      draftKeys: [], draftEnabled: false, writeBlocked: this.needsConfirmation,
+      busy: false, ready: false, detail: null, rows: [], nextCursor: null, truncatedPage: false,
+      draftKeys: [], draftEnabled: false, writeBlocked: !!this.account && !!this.pendingSave,
       error: preserveFilter && this.readFailed ? s.error : '', notice: '' }));
   }
   selectField(key: string, selected: boolean): void {
@@ -185,17 +187,17 @@ export class DeviceTrendsPage implements OnDestroy {
     if (!baseline.to) this.appliedEndInput = endInput;
     const { key } = baseline;
     const request = this.begin();
-    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, writeBlocked: true, ...window,
+    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true, ...window,
       endInput }));
     try {
       const [detail, page] = await Promise.all([
         this.history.detail(this.id, request.controller.signal).catch(readFailure),
-        this.history.read(this.id, { ...window, limit: 50, ...(key ? { key } : {}) }, request.controller.signal).catch(readFailure),
+        this.history.read(this.id, { ...window, limit: STATE_HISTORY_PAGE_LIMIT, ...(key ? { key } : {}) }, request.controller.signal).catch(readFailure),
       ]);
       this.assertCurrent(request);
       if (!detail || !page) throw Error('PERIODIC_HISTORY_READ_INCOMPLETE');
       this.metadataDenied = false;
-      const recovered = this.needsConfirmation; this.needsConfirmation = false;
+      const recovered = !!this.pendingSave; this.pendingSave = undefined;
       // History queries do not discard edits or rebase them onto a new policy.
       // An uncertain save must always recover the authoritative server settings.
       const previous = baseline.detail;
@@ -218,15 +220,18 @@ export class DeviceTrendsPage implements OnDestroy {
     if (!this.canLoadMore) return;
     const baseline = this.state(), request = this.begin();
     try {
-      const page = await this.history.read(this.id, { from: baseline.from, to: baseline.to, limit: 50,
+      const page = await this.history.read(this.id, { from: baseline.from, to: baseline.to, limit: STATE_HISTORY_PAGE_LIMIT,
         ...(baseline.key ? { key: baseline.key } : {}), before: baseline.nextCursor! }, request.controller.signal);
       this.assertCurrent(request);
       const rows = [...baseline.rows, ...page.items];
-      if (rows.length > this.viewLimit || new Set(rows.map(row => row.id)).size !== rows.length
+      if (page.items.length > STATE_HISTORY_PAGE_LIMIT || new Set(rows.map(row => row.id)).size !== rows.length
         || page.items.length && baseline.rows.length && BigInt(page.items[0].id) >= BigInt(baseline.rows.at(-1)!.id)) {
         throw Error('PERIODIC_HISTORY_RESPONSE_INVALID');
       }
-      this.state.update(s => ({ ...s, rows, nextCursor: page.nextCursor }));
+      // The response byte cap can shorten any page. Cursors bind the request
+      // limit, so validate the whole batch before clipping only the display.
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit),
+        truncatedPage: rows.length > this.viewLimit, nextCursor: page.nextCursor }));
     } catch (error) { this.fail(request, error); }
     finally { this.finish(request); }
   }
@@ -269,12 +274,12 @@ export class DeviceTrendsPage implements OnDestroy {
     this.state.update(s => ({ ...s, key })); void this.refresh();
   }
   async save(): Promise<void> {
-    const input = this.input(); if (!this.canSave || !input) return;
-    const request = this.begin(); this.needsConfirmation = true;
+    const input = this.input(); if (!this.account || !this.canSave || !input) return;
+    const request = this.begin(); this.pendingSave = { ...this.account, deviceId: this.id };
     this.state.update(s => ({ ...s, writeBlocked: true, notice: '', error: '' }));
     try {
       const detail = await this.history.save(this.id, input, request.controller.signal);
-      this.assertCurrent(request); this.needsConfirmation = false;
+      this.assertCurrent(request); this.pendingSave = undefined;
       this.state.update(s => ({ ...s, detail, draftEnabled: detail.policy!.enabled, draftKeys: this.editableKeys(detail),
         writeBlocked: false, notice: '服务器已确认记录设置。此确认不保证每个样本都已送达或持久化。' }));
       // No list refresh on save: the accepted result is immediately visible,
@@ -327,13 +332,20 @@ export class DeviceTrendsPage implements OnDestroy {
     const denied = accessDenied(error);
     if (denied) { this.metadataDenied = true; this.clear(); }
     this.readFailed = true;
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, writeBlocked: true,
+    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true,
       error: denied ? '设备不存在或访问权限已变化，请返回设备列表。'
-        : this.needsConfirmation ? '尚未取得有效在线趋势，记录设置仍需核对。请手动只读刷新，不会自动重发保存。'
+        : this.pendingSave ? '尚未取得有效在线趋势，记录设置仍需核对。请手动只读刷新，不会自动重发保存。'
         : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));
   }
-  private accountCurrent(): boolean {
-    try { if (!this.account || !this.data.auth?.uuid) return false; assertDeviceV2AccountContext(this.data, this.account); return true; }
+  // Ionic can keep a hidden page alive across an account or device change.
+  private discardUnrelatedSave(): void {
+    const pending = this.pendingSave;
+    if (pending && (pending.deviceId !== this.id || pending.authority !== API.BASE_URL || !this.accountCurrent(pending))) {
+      this.pendingSave = undefined;
+    }
+  }
+  private accountCurrent(account = this.account): boolean {
+    try { if (!account || !this.data.auth?.uuid) return false; assertDeviceV2AccountContext(this.data, account); return true; }
     catch { return false; }
   }
 }

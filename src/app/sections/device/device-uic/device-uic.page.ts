@@ -1,8 +1,11 @@
-import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole } from '../../../core/services/device-console.service';
+import { DeviceConsoleService, cloudConsole, canEditConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision } from '../../../core/services/device-console.service';
 import { CustomPanelEditorComponent } from './custom-panel-editor.component';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
+import { originalSkin, type OriginalSkin } from '../../../device/imported-layout/imported-document';
+import { OriginalLayoutApplyService, type OriginalLayoutApplication } from './original-layout-apply.service';
+import { isOriginalEditing } from './original-layout-editing';
 import { originalReadings } from '../../../device/imported-layout/original-binding';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
 import type { PanelMode } from '../../../core/device-v2/custom-panel';
@@ -43,6 +46,7 @@ import { UI_THEMES, UiTheme } from '../../../core/device-v2/ui-theme';
 import { legacyPreviewCards } from './legacy-preview-cards';
 
 type Method = 'automatic' | 'ai' | 'classic' | 'custom';
+type OriginalApproval = { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
 const PREVIEW_HISTORY_LIMIT = 240;
 
 @Component({
@@ -105,6 +109,23 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   device?: BlinkerDevice;
   selected: Method | null = null;
   originalMode = false;
+  originalOpened = false;
+  originalApplyMessage = '';
+  private readonly plainOriginalSkin = originalSkin();
+  private appearanceRead = 0;
+  private originalAppearance?: { scope: string; skin: OriginalSkin };
+  get originalPreviewSkin(): OriginalSkin {
+    if (!this.canApplyOriginal) return this.plainOriginalSkin;
+    return this.originalCheck?.application?.skin
+      ?? (this.originalAppearance?.scope === this.originalScope ? this.originalAppearance.skin : this.plainOriginalSkin);
+  }
+  get originalOffline(): boolean {
+    return !this.connectionReady || !this.snapshot?.stateFresh || !!this.snapshot.fromCache;
+  }
+  get originalBackgrounded(): boolean {
+    return !this.destroyed && this.pageVisible && !this.appActive;
+  }
+  originalCheck?: OriginalApproval;
   get showingOriginal(): boolean { return this.selected === 'ai' && this.isV2 && this.originalMode; }
   get originalScope(): string { return this.generationOwner; }
   get originalEndpoints(): readonly DeviceUiEndpoint[] {
@@ -129,6 +150,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   previewCount = 0;
   progressMessage = '';
   generationWarning?: string;
+  generationNotice = '';
   private generationController?: AbortController;
   private previousDraft?: { tiles: InterfaceTile[]; summary: string; generated: boolean; warning?: string };
   snapshot?: DeviceUiSnapshot;
@@ -195,7 +217,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     private readonly devices: DeviceService, private readonly notice: NoticeService,
     private readonly deviceUi: DeviceUiPort, private readonly pageLayouts: DeviceV2PageLayoutService,
     private readonly generation: InterfaceGenerationService, private readonly cd: ChangeDetectorRef,
-    private readonly panels: DevicePanelService, private readonly consoles: DeviceConsoleService) {
+    private readonly panels: DevicePanelService, private readonly consoles: DeviceConsoleService,
+    private readonly originalLayouts?: OriginalLayoutApplyService) {
     this.id = route.snapshot.paramMap.get('id') || '';
     this.returnToDevice = route.snapshot.data['returnToDevice'] === true;
     this.backHref = this.id ? `/device-manager/${encodeURIComponent(this.id)}` : '/home/device';
@@ -209,6 +232,97 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   get isV2(): boolean { return this.device?.config.mode === 'bbp2'; }
 
+  chooseOriginal(original: boolean): void {
+    if (this.saving || this.generating || this.originalStudio?.busy) return;
+    this.cancelOriginalApply();
+    this.originalMode = original;
+    this.originalOpened ||= original;
+    void this.readOriginalAppearance();
+  }
+
+  private async readOriginalAppearance(): Promise<void> {
+    const version = ++this.appearanceRead;
+    this.originalAppearance = undefined;
+    if (!this.canApplyOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
+    const device = this.device!, scope = this.originalScope;
+    try {
+      // Only retain the display values. Confirmation always checks the latest
+      // source, local edits and permissions again, even for a cached preview.
+      const preview = await this.originalLayouts.prepare(device);
+      if (version !== this.appearanceRead || !preview?.skin || device !== this.device
+        || !this.canApplyOriginal || this.originalScope !== scope || this.originalCheck) return;
+      this.originalAppearance = { scope, skin: preview.skin };
+      this.render();
+    } catch { /* A missing appearance cannot block the basic layout. */ }
+  }
+
+  get canApplyOriginal(): boolean {
+    const device = this.device;
+    return this.showingOriginal && this.generationActive && !this.saving && !this.generating
+      && !!this.data.auth?.uuid && !!this.data.auth?.accessToken && this.data.isAuthCommitted
+      && this.deviceSession === this.data.sessionEpoch && !!device && this.data.device.dict[this.id] === device
+      && !device.config.isShared && !device.config.isPreview && !device.config.disabled
+      && device.config.canEditConsole !== false && device.config.panelMode !== 'custom'
+      && !!this.snapshot?.manifestAccepted && !!this.snapshot.manifestFingerprint && !this.snapshot.accessInvalidated;
+  }
+
+  cancelOriginalApply(): void {
+    this.originalCheck = undefined;
+    this.originalApplyMessage = '';
+  }
+
+  private currentOriginalApproval(check: OriginalApproval, fields = this.originalEndpoints): boolean {
+    const studio = this.originalStudio;
+    return this.canApplyOriginal && this.originalScope === check.scope && studio?.entries === check.entries
+      && !studio.busy && studio.matchesPreview(check.scope, fields);
+  }
+
+  async prepareOriginalApply(): Promise<void> {
+    const studio = this.originalStudio;
+    if (!studio?.entries.length || this.originalCheck || !this.originalLayouts) return;
+    const check = { entries: studio.entries, scope: this.originalScope };
+    if (!this.currentOriginalApproval(check)) return;
+    if (isOriginalEditing(this.id)) {
+      this.originalApplyMessage = '设备页正在编辑旧版布局，请先保存或退出编辑。';
+      return;
+    }
+    this.originalCheck = check;
+    this.appearanceRead++;
+    this.originalApplyMessage = '';
+    let application: OriginalLayoutApplication | undefined;
+    try {
+      application = await this.originalLayouts.prepare(this.device!);
+    } catch { /* The preview stays intact on a failed read. */ }
+    if (this.originalCheck !== check) return;
+    if (application && this.currentOriginalApproval(check)) {
+      this.originalCheck = { ...check, application };
+      if (application.skin) this.originalAppearance = { scope: check.scope, skin: application.skin };
+    } else {
+      this.originalCheck = undefined;
+      this.originalApplyMessage = '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
+    }
+    this.render();
+  }
+
+  async confirmOriginalApply(): Promise<void> {
+    const check = this.originalCheck;
+    if (!check?.application) return;
+    this.originalCheck = undefined;
+    let saved = false;
+    try {
+      const fields = this.originalEndpoints;
+      if (this.currentOriginalApproval(check, fields)) saved = check.application.confirm(check.entries, fields);
+    } catch { /* Never discard a proposal on storage failure. */ }
+    if (!saved) {
+      this.originalApplyMessage = '未能应用，预览已保留。请检查设备资料、编辑状态和本机可用空间后重试。';
+      return;
+    }
+    this.originalApplyMessage = '已在本机保存旧版 2.0 布局。';
+    try {
+      await this.nav.navigateRoot('/device/' + encodeURIComponent(this.id));
+    } catch { /* The layout is saved even if the device page cannot open. */ }
+  }
+
   backToDevice(): void {
     void this.nav.navigateBack(`/device/${encodeURIComponent(this.id)}`);
   }
@@ -221,8 +335,31 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       : '尚未识别到设备能力，请连接设备并重新读取。';
   }
 
+  // Live readings can change during a save. Account, editor visit, authority
+  // and visible controls must still belong to the submitted AI draft.
+  private aiApplyScope(): string {
+    const device = this.device, auth = this.data.auth;
+    if (!this.generationActive || this.selected !== 'ai' || this.showingOriginal || !this.generated
+      || !auth?.accessToken || this.data.isAuthCommitted === false || !device || !this.canEdit
+      || this.deviceSession !== this.data.sessionEpoch || device !== this.data.device?.dict?.[this.id]
+      || device.config.isPreview || device.config.disabled || device.config.canEditConsole === false) return '';
+    const account = auth.uuid ? generationCreditScope(this.data) : undefined;
+    if (auth.uuid && !account) return '';
+    const bindings = this.isV2 ? this.visibleBindings() : undefined;
+    if (this.isV2 && (!bindings || this.aiBindings !== bindings)) return '';
+    return JSON.stringify([this.epoch, account, device.tenantId, device.config.mode, !!device.config.isShared,
+      cloudConsole(device), this.style, bindings]);
+  }
+
+  // Another screen can install a new Console without changing the visible
+  // fields. Keep this draft, but never submit its obsolete revision.
+  get aiConsoleChanged(): boolean {
+    return this.selected === 'ai' && !!this.device && cloudConsole(this.device)
+      && this.consoleRevision !== undefined && installedConsoleRevision(this.device) !== this.consoleRevision;
+  }
+
   get canApply(): boolean {
-    if (this.selected === 'ai' && this.isV2 && this.aiBindings !== this.visibleBindings()) return false;
+    if (this.selected === 'ai' && (this.aiConsoleChanged || !this.aiApplyScope())) return false;
     return !this.showingOriginal && this.generationActive && !!this.selected && !!this.device && this.canEdit && !this.saving && !this.generating
       && (this.selected === 'classic' || (!!this.tiles.length && this.layoutReady
         && (!cloudConsole(this.device) || this.consoleRevision !== undefined && this.consoleSession === this.data.sessionEpoch)
@@ -266,11 +403,18 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     // generation then, not only when the new account finishes loading.
     this.subscriptions.add(this.data.userDataLoader.subscribe(() => { this.bindDevice(); this.render(); }));
     this.subscriptions.add(this.data.authDataChanged?.subscribe(() => { this.bindDevice(); this.render(); }));
+    this.subscriptions.add(this.data.authTokensRenewed?.subscribe(() => this.render()));
     this.subscriptions.add(this.data.deviceDataLoader?.subscribe(() => this.bindDevice()));
 
     this.subscriptions.add(this.deviceUi.appActive.subscribe(active => {
+      const resumed = !this.appActive && active;
       this.appActive = active;
-      if (!active) this.cancelGeneration();
+      if (!active) this.cancelOriginalApply();
+      if (!active || resumed) void this.readOriginalAppearance();
+      if (!active) {
+        if (this.saving && this.selected === 'ai') this.epoch++;
+        this.cancelGeneration(true);
+      }
 
       this.refreshPreviewTelemetry();
       this.render();
@@ -278,10 +422,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   }
 
   ionViewWillEnter(): void {
+    const returning = !this.pageVisible;
     this.pageVisible = true;
     this.render();
 
     this.bindDevice();
+    if (returning && this.showingOriginal) void this.readOriginalAppearance();
 
     if (this.selected && this.selected !== 'classic' && this.isV2 && !this.connection) void this.refreshCapabilities();
     if (this.selected === 'ai' && this.waitingForLegacyPanel && !this.loading && !this.consoleRefreshRequired) {
@@ -291,9 +437,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ionViewDidLeave(): void {
     this.pageVisible = false;
+    this.appearanceRead++;
+    this.originalAppearance = undefined;
+    this.cancelOriginalApply();
 
     this.releasePreviewTelemetry();
-    this.cancelGeneration();
+    this.cancelGeneration(true);
     this.customEditor?.cancel();
     this.epoch++;
     this.refreshVersion++;
@@ -309,6 +458,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   ngOnDestroy(): void {
     this.pageVisible = false;
+    this.cancelOriginalApply();
     this.cancelGeneration();
 
     this.destroyed = true;
@@ -340,6 +490,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.style = style;
     this.generated = false;
     this.generationWarning = undefined;
+    this.generationNotice = '';
     this.summary = '';
     this.error = '';
     this.tiles = arrangeTiles(this.sourceTiles, style);
@@ -456,6 +607,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     const controller = new AbortController();
 
     this.generationController = controller;
+    this.generationNotice = '';
     this.previousDraft = { tiles: this.tiles, summary: this.summary, generated: this.generated, warning: this.generationWarning };
     this.previewCount = 0;
     this.progressMessage = '';
@@ -470,7 +622,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.scrollToPreview();
 
     const current = () => {
-      if (epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return false;
+      if (this.generationController !== controller || epoch !== this.epoch || !this.generationActive || owner !== this.generationOwner) return false;
       this.syncAiInputs();
       return epoch === this.epoch;
     };
@@ -521,13 +673,15 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       if (epoch === this.epoch) {
         this.generating = false;
         this.generationController = undefined;
+        this.progressMessage = '';
+        this.previewCount = 0;
         this.generationChanged(false);
         this.render();
       }
     }
   }
 
-  cancelGeneration(): void {
+  cancelGeneration(notify = false): void {
     if (!this.generating) return;
 
     this.epoch++;
@@ -537,8 +691,11 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.generating = false;
     this.generationChanged(false);
     this.previewCount = 0;
+    this.progressMessage = '';
 
     this.restoreDraft();
+    if (notify) this.generationNotice = '已停止等待，' + (this.generated ? '上一次预览已保留。' : '已恢复基础预览。')
+      + '已发出的请求仍可能消耗额度。';
     this.render();
   }
 
@@ -577,8 +734,19 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     const device = this.device;
 
     const session = this.data.sessionEpoch, owner = this.generationOwner, operation = ++this.saveEpoch;
-    const current = () => operation === this.saveEpoch && !this.destroyed && this.device === device
+    const account = this.data.auth?.uuid;
+    const scope = this.selected === 'ai' ? this.aiApplyScope() : undefined;
+    const sameOperation = () => operation === this.saveEpoch && !this.destroyed && this.device === device
       && session === this.data.sessionEpoch && owner === this.generationOwner;
+    // A submitted write still settles. Once detached it cannot reinstall a
+    // stale Console, activate the theme or navigate on a later visit.
+    let detached = false;
+    const current = () => {
+      if (!sameOperation() || detached) return false;
+      if (scope !== undefined && (scope !== this.aiApplyScope()
+        || (cloudConsole(device) && installedConsoleRevision(device) !== this.consoleRevision))) detached = true;
+      return !detached;
+    };
     this.saving = true;
     this.error = '';
 
@@ -607,6 +775,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
           if (epoch !== this.data.sessionEpoch || !current()) return;
 
+          if (scope !== undefined && (source.revision <= this.consoleRevision!
+            || source.layout?.manifestFingerprint !== candidate.manifestFingerprint
+            || !source.capabilities.canEditConsole)) {
+            detached = true;
+            return;
+          }
           installConsole(device, source);
           this.revision = source.layout?.revision || 0;
           this.consoleRevision = source.revision;
@@ -636,8 +810,16 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       if (!saved) throw new Error('config-save-failed');
 
       Object.assign(device.config, config);
+      let switched = true;
+      if (this.selected === 'ai' && this.isV2 && account && this.originalLayouts
+        && !device.config.isShared && !device.config.isPreview) {
+        const sameOwner = () => current() && this.data.auth?.uuid === account && !this.snapshot?.accessInvalidated;
+        if (!sameOwner()) return;
+        switched = await this.originalLayouts.selectModern(device, sameOwner);
+        if (!sameOwner()) return;
+      }
       device.subject.next({ key: 'component', value: component, source: 'device-uic' });
-      await this.notice.showToast('新界面已应用');
+      await this.notice.showToast(switched ? '新界面已应用' : '新版布局已保存，请在设备主题中切换到新版。');
       if (!current()) return;
       await this.nav.navigateRoot(`/device/${encodeURIComponent(this.id)}`);
     } catch (error) {
@@ -655,7 +837,19 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         this.consoleRefreshRequired = true;
         this.error = '界面已在其他位置更新，请重新读取后确认。当前预览已保留。';
       } else this.error = layoutSaved ? '布局已保存，但界面切换失败，请重试应用。' : '保存失败，当前界面未切换。请重试应用。';
-    } finally { if (current()) { this.saving = false; this.render(); } }
+    } finally {
+      if (sameOperation()) {
+        this.saving = false;
+        if (detached) {
+          this.syncAiInputs();
+          this.consoleRevision = undefined;
+          this.layoutReady = false;
+          this.consoleRefreshRequired = true;
+          this.error = '页面、权限或组件已变化，保存结果需重新读取确认。';
+        }
+        this.render();
+      }
+    }
   }
 
   private bindDevice(): void {
@@ -698,8 +892,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previewHistory.clear();
 
     this.device = device;
+    this.appearanceRead++;
+    this.originalAppearance = undefined;
+    this.cancelOriginalApply();
     if (!keepDraft) {
       this.originalMode = false;
+      this.originalOpened = false;
       this.prompt = '';
       this.adjustment = '';
       this.style = 'natural';
@@ -712,6 +910,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.previousDraft = undefined;
     this.legacyRecord = undefined;
     this.progressMessage = '';
+    this.generationNotice = '';
     this.previewCount = 0;
     this.snapshot = undefined;
     this.error = '';
@@ -750,6 +949,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     if (device && this.isV2) this.deviceSubscriptions.add(this.deviceUi.watchState(device.deviceName).subscribe({
       next: snapshot => {
+        const firstSnapshot = !this.snapshot;
+        const accessChanged = !!this.snapshot?.accessInvalidated !== !!snapshot.accessInvalidated;
         this.snapshot = snapshot;
 
         const fingerprint = snapshot.manifestAccepted ? snapshot.manifestFingerprint || '' : '';
@@ -758,12 +959,14 @@ export class DeviceUicPage implements OnInit, OnDestroy {
         this.fingerprint = fingerprint;
 
         if (changed) {
+          this.cancelOriginalApply();
           this.saveEpoch++;
           this.saving = false;
           this.cancelGeneration();
           this.previewHistory.clear();
 
           this.generated = false; this.summary = ''; this.generationWarning = undefined; this.layoutReady = false;
+          this.generationNotice = '';
 
           if (fingerprint && this.selected && this.connection) void this.readLayout();
         }
@@ -773,6 +976,11 @@ export class DeviceUicPage implements OnInit, OnDestroy {
           this.sourceTiles = capabilityTiles(device, snapshot, this.selected === 'custom');
           this.tiles = arrangeTiles(this.sourceTiles, this.previewStyle || undefined);
         }
+
+        // An inventory refresh may replace the device without changing the manifest.
+        // Re-read its appearance once on rebind, never on each sensor update.
+        if (accessChanged) this.cancelOriginalApply();
+        if (this.showingOriginal && (firstSnapshot || changed || accessChanged)) void this.readOriginalAppearance();
 
         if (this.pageVisible && this.appActive) {
           for (const field of snapshot.endpoints) {
@@ -803,9 +1011,21 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   private syncAiInputs(updateReadings = false): void {
     if (this.selected !== 'ai' || !this.device || !this.isV2 || !this.snapshot) return;
+    // A range, unit, permission or session transition can retire the original
+    // confirmation without changing the modern editor's visible field list.
+    if (this.originalCheck && !this.currentOriginalApproval(this.originalCheck)) {
+      this.cancelOriginalApply();
+      this.render();
+    }
     const bindings = this.visibleBindings();
     const changed = bindings !== this.aiBindings;
     if (!changed && !updateReadings) return;
+    // The original studio rebuilds its proposal when visible bindings change.
+    // Discard the pending approval before it can lock the replacement preview.
+    if (changed) {
+      this.cancelOriginalApply();
+      this.generationNotice = '';
+    }
     this.aiBindings = bindings;
     this.sourceTiles = bindings ? capabilityTiles(this.device, this.snapshot) : [];
     if (changed && (this.generated || this.generating)) {

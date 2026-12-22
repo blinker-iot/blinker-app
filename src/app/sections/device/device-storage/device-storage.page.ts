@@ -51,7 +51,7 @@ export class DeviceStoragePage implements OnDestroy {
     { value: 7 * DAY, label: '最近 7 天' }];
   readonly viewLimit = STATE_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, error: '', rows: [] as StateHistoryItem[],
-    ...DEFAULT_QUERY, nextCursor: null as string | null, policyConfirmed: false });
+    ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false, policyConfirmed: false });
   private readonly subscriptions = new Subscription();
   private visible = false;
   private destroyed = false;
@@ -96,7 +96,10 @@ export class DeviceStoragePage implements OnDestroy {
     && this.available && this.accountCurrent(); }
   get canLoadMore(): boolean { return this.canQuery && this.state().ready && !this.state().busy
     && !!this.state().nextCursor && this.state().rows.length < this.viewLimit; }
-  get bounded(): boolean { return this.state().ready && this.state().rows.length >= this.viewLimit && !!this.state().nextCursor; }
+  get bounded(): boolean {
+    const s = this.state();
+    return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage);
+  }
   get keyOptions(): { key: string; label: string }[] {
     if (!this.showMetadata) return [];
     const fields = new Map<string, { key: string; kind: number; type: number }>();
@@ -153,7 +156,7 @@ export class DeviceStoragePage implements OnDestroy {
   }
   private cancelAndClear(): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
-    this.state.update(s => ({ ...s, busy: false, ready: false, rows: [], nextCursor: null, policyConfirmed: false }));
+    this.state.update(s => ({ ...s, busy: false, ready: false, rows: [], nextCursor: null, truncatedPage: false, policyConfirmed: false }));
   }
   changeRange(rangeMs: number): void {
     if (!this.ranges.some(range => range.value === rangeMs) || !this.canQuery) return;
@@ -181,18 +184,21 @@ export class DeviceStoragePage implements OnDestroy {
       const page = await this.history.read(id, query, controller.signal);
       this.assertCurrent(id, generation, controller);
       const rows = append ? [...baseline.rows, ...page.items] : page.items;
-      if (rows.length > this.viewLimit || new Set(rows.map(row => row.id)).size !== rows.length
+      if (page.items.length > query.limit || new Set(rows.map(row => row.id)).size !== rows.length
         || (append && page.items.length && BigInt(page.items[0].id) >= BigInt(baseline.rows.at(-1)!.id))) {
         throw Error('STATE_HISTORY_RESPONSE_INVALID');
       }
       this.metadataDenied = false;
-      this.state.update(s => ({ ...s, rows, nextCursor: page.nextCursor, ready: true, policyConfirmed: true }));
+      // The response byte cap can shorten any page. Cursors bind the request
+      // limit, so validate the whole batch before clipping only the display.
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit), truncatedPage: rows.length > this.viewLimit,
+        nextCursor: page.nextCursor, ready: true, policyConfirmed: true }));
     } catch (error) {
       if (!this.current(id, generation, controller)) return;
       const denied = this.accessDenied(error);
       if (denied) this.metadataDenied = true;
       this.state.update(s => ({ ...s, ready: false, ...(denied ? DEFAULT_QUERY : {}),
-        rows: [], nextCursor: null, policyConfirmed: false, error: this.errorText(error) }));
+        rows: [], nextCursor: null, truncatedPage: false, policyConfirmed: false, error: this.errorText(error) }));
     } finally { if (this.current(id, generation, controller)) this.state.update(s => ({ ...s, busy: false })); }
   }
   private accountCurrent(): boolean {

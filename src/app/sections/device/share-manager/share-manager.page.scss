@@ -7,24 +7,23 @@ button, a { -webkit-tap-highlight-color: transparent; }
 button { border: 0; background: transparent; cursor: pointer; }
 a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -3px; border-radius: 12px; }
 
+.sharing-page { @include workflow.stacked-sections; }
 .share-categories {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
   button {
     @include surface.button;
     display: flex;
-    flex: 1;
     align-items: center;
     justify-content: center;
-    gap: 8px;
     color: var(--blinker-text-secondary);
     background: var(--blinker-surface);
     font-size: 0.9375rem;
     &.selected { color: var(--ion-color-primary); box-shadow: inset 0 0 0 2px currentColor; }
   }
 }
-.invitation-count { font-size: 0.8125rem; font-weight: 600; }
+.invitation-count { margin-inline-start: 8px; font-size: 0.8125rem; font-weight: 600; }
 .share-section { display: grid; gap: 8px; min-width: 0; }
 .section-heading {
   display: flex;
@@ -33,8 +32,8 @@ a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -
   flex-wrap: wrap;
   gap: 8px;
   padding-inline: 4px;
-  h2 { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0; }
-  h2 span { color: var(--blinker-text-secondary); font-size: 0.8125rem; font-weight: 400; }
+  h2 { display: flex; flex-wrap: wrap; align-items: baseline; margin: 0; }
+  h2 span { margin-inline-start: 8px; color: var(--blinker-text-secondary); font-size: 0.8125rem; font-weight: 400; }
 }
 .section-note { margin: 0 4px; color: var(--blinker-text-secondary); }
 .device-list {
@@ -46,6 +45,9 @@ a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -
 .device-row {
   @include surface.row;
   @include surface.interaction;
+  min-width: 0;
+  gap: 0;
+  > * + * { margin-inline-start: 12px; }
   min-height: 80px;
   padding: 16px;
   text-decoration: none;
@@ -91,7 +93,7 @@ a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 12px;
+  > * + * { margin-inline-start: 12px; }
   padding: 24px 16px;
   color: var(--blinker-text-secondary);
   font-size: 0.875rem;
@@ -112,6 +114,6 @@ a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -
 }
 
 @media (max-width: 360px) {
-  .device-row { gap: 8px; padding: 12px; }
+  .device-row { padding: 12px; > * + * { margin-inline-start: 8px; } }
   .invitation-action { display: none; }
 }

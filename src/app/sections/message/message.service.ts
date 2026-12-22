@@ -51,7 +51,10 @@ export class MessageService {
   private nextPageLoading = false;
   // Retire the retry destination together with its banner. A later list
   // failure must never reopen (and mark read) an unrelated notification.
-  private currentError: { message: string; retry?: { cursor: string } | { detailId: string } } | null = null;
+  private currentError: {
+    message: string;
+    retry?: { cursor: string } | { detailId: string } | { filters: Readonly<MessageListFilters> };
+  } | null = null;
 
   private observedSessionEpoch: number;
   private generation = 0;
@@ -72,7 +75,8 @@ export class MessageService {
   private readonly expirationAttempts = new WeakSet<MessageItem>();
   private initialized = false;
   private restoredEpoch?: number | null;
-  private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean };
+  private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean; deferred?: boolean };
+  private foregroundListId?: number;
 
   constructor(
     private readonly http: HttpClient,
@@ -105,6 +109,11 @@ export class MessageService {
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
     return this.currentSummary();
+  }
+
+  get categoryFilter(): string | undefined {
+    this.syncSession();
+    return this.currentFilters.category;
   }
 
   get nextCursor(): string | null {
@@ -157,7 +166,10 @@ export class MessageService {
   }
 
   get hasMore(): boolean {
-    return this.nextCursor !== null;
+    // The visible rows still belong to the last successful category. Infinite
+    // scroll must not replace a switch retry with that category's next page.
+    const retry = this.retryTarget;
+    return this.nextCursor !== null && !(retry && 'filters' in retry);
   }
 
   async init(): Promise<void> {
@@ -189,6 +201,10 @@ export class MessageService {
     const normalizedFilters = this.normalizeFilters(filters);
     const context = this.requestContext();
     const listRequestId = ++this.listRequestId;
+    // This first-page request covers all earlier hints. Subsequent deliveries
+    // share one follow-up instead of invalidating a successful page mid-flight.
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = this.appVisibility.active.value ? listRequestId : undefined;
     const summaryRequestId = ++this.summaryRequestId;
     this.pageChanges.clear();
     this.firstPageLoading = true;
@@ -223,13 +239,21 @@ export class MessageService {
       this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
-      this.currentError = { message: this.errorMessageFor(error) };
+      // Commit the new selection only when its first page succeeds. Keep the
+      // requested filters, including the absence of a category for “全部”.
+      this.currentError = {
+        message: this.errorMessageFor(error),
+        ...(normalizedFilters.category !== this.currentFilters.category
+          ? { retry: { filters: normalizedFilters } } : {}),
+      };
       if (!this.loaded) this.firstPageFailure = this.currentError.message;
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
         this.pageChanges.clear();
         this.firstPageLoading = false;
+        this.foregroundListId = undefined;
+        if (this.lifecycleRefreshQueued) queueMicrotask(() => this.flushLifecycleRefresh());
       }
     }
   }
@@ -237,7 +261,7 @@ export class MessageService {
   async loadMore(): Promise<void> {
     this.syncSession();
     const cursor = this.currentNextCursor;
-    if (!this.available || !this.dataService.auth || !cursor || this.firstPageLoading
+    if (!this.available || !this.dataService.auth || !cursor || !this.hasMore || this.firstPageLoading
       || this.nextPageLoading) return;
 
     const context = this.requestContext();
@@ -386,9 +410,12 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       const result = this.confirmReceipt(response, data =>
         Number.isSafeInteger(data.marked) && data.marked >= 0 && validReceiptTime(data.readAt));
+      // A detail receipt can enable mark-all before the first page arrives.
+      // Its retired request cannot apply that page or service any queued push.
+      const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
       this.invalidateEarlierStateRequests();
       try {
-        if (this.loaded) await this.refresh();
+        if (refreshList) await this.refresh();
         else await this.refreshUnreadSummary();
       } catch {
         // The mutation succeeded. Keep its result and expose the refresh error in state.
@@ -432,6 +459,8 @@ export class MessageService {
 
   reset(): void {
     this.generation += 1;
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = undefined;
     this.stopExpiration();
     this.expirationChecks.clear();
     this.lastExpiration = undefined;
@@ -464,6 +493,9 @@ export class MessageService {
     });
     this.appVisibility.active.subscribe(active => {
       if (!active) {
+        // The next foreground must not wait for a read on the old network.
+        this.lifecycleRefreshQueued = undefined;
+        this.foregroundListId = undefined;
         this.stopExpiration();
         this.expirationEpoch++;
         this.expirationChecks.clear();
@@ -569,18 +601,23 @@ export class MessageService {
     if (!this.initialized) return;
     this.syncSession();
     const pending = this.lifecycleRefreshQueued;
-    // A buffered ID shares its recovery's GET and its ownership check. A new
-    // foreground or session can replace an obsolete request before dispatch.
-    if (pending && this.isCurrent(pending.context) && (!pending.current || pending.current())) return;
-    const queued = { context: this.requestContext(), current };
-    this.lifecycleRefreshQueued = queued;
-    queueMicrotask(() => {
-      if (this.lifecycleRefreshQueued !== queued) return;
-      this.lifecycleRefreshQueued = undefined;
-      if (!this.isCurrent(queued.context) || (queued.current && !queued.current()) || !this.canRefreshInBackground()) return;
-      const refresh = this.refresh();
-      void refresh.catch(() => undefined);
-    });
+    // The buffered IDs emitted with a recovery share its ownership check.
+    // A later delivery must not depend on that stream remaining connected.
+    if (pending && this.isCurrent(pending.context) && (!pending.current || (!pending.deferred && pending.current()))) return;
+    this.lifecycleRefreshQueued = { context: this.requestContext(), current };
+    queueMicrotask(() => this.flushLifecycleRefresh());
+  }
+
+  private flushLifecycleRefresh(): void {
+    const queued = this.lifecycleRefreshQueued;
+    if (!queued) return;
+    if (this.foregroundListId === this.listRequestId) {
+      queued.deferred = true;
+      return;
+    }
+    this.lifecycleRefreshQueued = undefined;
+    if (!this.isCurrent(queued.context) || (queued.current && !queued.current()) || !this.canRefreshInBackground()) return;
+    void this.refresh().catch(() => undefined);
   }
 
   private counterUnavailable(error: unknown): boolean {
@@ -784,6 +821,8 @@ export class MessageService {
 
   private invalidateEarlierStateRequests(): void {
     this.pageChanges.clear();
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = undefined;
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.firstPageLoading = false;

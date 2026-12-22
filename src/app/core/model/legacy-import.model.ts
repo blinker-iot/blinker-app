@@ -3,6 +3,9 @@ export interface LegacySource {
   sourceId: string;
 }
 
+/** Local display preference only. It never changes the imported snapshot or enrollment. */
+export type LegacyDeviceTheme = 'legacy' | 'modern';
+
 export interface LegacyImportIssue {
   path?: string;
   code: string;
@@ -78,4 +81,12 @@ export function hasLegacyLayout(record: LegacyImportRecord): boolean {
   return (!!record.snapshot.layout && record.snapshot.layout.format !== 'none')
     || (Array.isArray(record.snapshot.issues) && record.snapshot.issues.some(issue =>
       typeof issue?.path === 'string' && /^(?:config\.)?(?:layout|layouter|dashboard|elements)(?:\.|\[|$)/i.test(issue.path)));
+}
+
+/** A damaged or withheld original must never be mistaken for a new canvas. */
+export function canStartLegacyCanvas(record: LegacyImportRecord): boolean {
+  if (record.previewOnly || record.snapshot.disabled || hasLegacyLayout(record)) return false;
+  const { layout, issues } = record.snapshot;
+  return (layout == null || (layout.format === 'none' && layout.data == null))
+    && (issues === undefined || (Array.isArray(issues) && !issues.length));
 }

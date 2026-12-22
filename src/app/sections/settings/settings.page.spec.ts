@@ -1,3 +1,5 @@
+import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
@@ -10,6 +12,9 @@ import { setServiceRegion } from '../../configs/service-region.config';
 import { SettingsPage } from './settings.page';
 import { BehaviorSubject } from 'rxjs';
 import { AppUpdateState, UpdateService } from '../../core/services/update.service';
+
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
+afterEach(() => vi.restoreAllMocks());
 
 function deferred() {
   let resolve!: () => void;
@@ -113,6 +118,26 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(f.updates.setAutomatic).toHaveBeenCalledWith(true);
     expect(f.updates.checkUpdate).toHaveBeenCalledWith(true);
     expect(f.auth.logout).not.toHaveBeenCalled();
+  });
+
+  it('formats the active and offered beta independently without changing raw OTA identities', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.mocked(App.getInfo).mockResolvedValue({
+      id: 'tech.diandeng.iot.beta', name: '点灯 测试3.0.12', version: '3.0.12-beta', build: '123',
+    });
+    const f = await render();
+    const state = f.updates.state$;
+    state.next({ ...state.value, currentVersion: '3.0.12-beta', availableVersion: '3.0.13-beta', phase: 'available' });
+    f.fixture.detectChanges();
+    const panel = f.element.querySelector('section[aria-labelledby="app-update-heading"]')!;
+    expect(panel.querySelector('summary .row-value')?.textContent).toBe('测试3.0.12');
+    expect(panel.querySelector('[role=status]')?.textContent).toContain('测试3.0.13');
+    expect(state.value).toMatchObject({ currentVersion: '3.0.12-beta', availableVersion: '3.0.13-beta' });
+    state.next({ ...state.value, currentVersion: '3.0.13-beta', availableVersion: '3.0.14-rc1' });
+    f.fixture.detectChanges();
+    expect(panel.querySelector('summary .row-value')?.textContent).toBe('测试3.0.13');
+    expect(panel.querySelector('[role=status]')?.textContent).toContain('3.0.14-rc1');
   });
 
   it('shows the installed version without offering checks on an unconfigured package', async () => {

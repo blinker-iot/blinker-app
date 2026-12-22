@@ -190,7 +190,12 @@ export class GisPage implements OnDestroy {
   }
 
   get selectedDevice(): LocatedDevice | undefined {
-    return this.mapActive && this.selectedMarkerId ? this.positions.get(this.selectedMarkerId) : undefined;
+    const device = this.mapActive && this.selectedMarkerId ? this.positions.get(this.selectedMarkerId) : undefined;
+    return device && !this.positionExpired(device) ? device : undefined;
+  }
+
+  private positionExpired(device: LocatedDevice): boolean {
+    return !!device.reported && !locationTelemetryFreshness(device.reported, performance.now() - (device.reportedAt ?? NaN)).fresh;
   }
 
   get selectedMetricValue(): number | null {
@@ -254,6 +259,9 @@ export class GisPage implements OnDestroy {
 
   selectMarker(id: string | null): void {
     if (id !== this.selectedMarkerId) this.dismissMapNavigation();
+    // A delayed expiry timer must not make an old GNSS fix selectable.
+    const device = id && this.positions.get(id);
+    if (device && this.request && this.positionExpired(device)) this.publish(this.request);
     this.selectedMarkerId = id && this.mapActive && this.positions.has(id) ? id : null;
   }
 

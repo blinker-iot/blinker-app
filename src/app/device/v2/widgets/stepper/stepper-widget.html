@@ -22,10 +22,10 @@
   <span class="ns-v ns-number num" [class.ns-sm]="compact" [class.entry-active]="numberEditing">
     <span class="ns-digits" aria-hidden="true"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
     <input #numberInput class="ns-input" type="number" inputmode="decimal" enterkeyhint="done"
-      [attr.aria-label]="unit ? title + ' (' + unit + ')' : title" [attr.aria-valuenow]="numberEditing ? null : value"
+      [attr.aria-label]="unit ? title + ' (' + unit + ')' : title" [attr.aria-valuenow]="numberEditing ? null : (entryValue || null)"
       [attr.aria-invalid]="numberInvalid ? 'true' : null"
       [min]="min" [max]="max" [step]="step" [readOnly]="readOnly" [disabled]="inputBlocked"
-      [value]="numberEditing ? numberDraft : value" (focus)="beginNumber(numberInput)" (input)="updateNumber(numberInput)"
+      [value]="numberEditing ? numberDraft : entryValue" (focus)="beginNumber(numberInput)" (input)="updateNumber(numberInput)"
       (blur)="finishNumber(numberInput)" (keydown)="numberKey($event, numberInput)"
       (compositionstart)="numberComposing = true" (compositionend)="numberComposing = false; updateNumber(numberInput)" />
   </span>

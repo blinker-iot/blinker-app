@@ -98,6 +98,48 @@ describe('LocationMapComponent managed map and controlled selection', () => {
     expect(f.sessions[0].close).toHaveBeenCalledOnce(); expect(f.changed).not.toHaveBeenCalled();
   });
 
+  it.each(['auth', 'forbidden', 'busy', 'limit'] as const)(
+    'previews only a valid current GIS selection and respects %s', async kind => {
+      const f = fixture();
+      f.loadConfig.mockRejectedValueOnce(new ManagedMapError(kind));
+      f.component.markers = [{ id: 'a', name: '设备a', point: { longitude: 0, latitude: 0 } }];
+      f.component.phonePoint = { longitude: 30, latitude: 20 };
+      f.component.selectedMarkerId = 'a';
+      await f.start();
+      const allowed = kind !== 'auth' && kind !== 'forbidden';
+      expect(f.component.previewingCoordinates).toBe(allowed);
+      expect(f.component.previewPoint).toEqual(allowed ? { longitude: 0, latitude: 0 } : null);
+      f.visibility.active.next(false);
+      expect(f.component.previewPoint).toBeNull();
+      f.visibility.active.next(true);
+      f.component.markers = [{ id: 'a', name: '设备a', point: { longitude: 90, latitude: -30 } }];
+      expect(f.component.previewPoint).toEqual(allowed ? { longitude: 90, latitude: -30 } : null);
+      f.component.markers = [{ id: 'a', name: '设备a', point: { longitude: NaN, latitude: -30 } }];
+      expect(f.component.previewPoint).toBeNull();
+      f.component.markers = [];
+      expect(f.component.previewingCoordinates).toBe(false);
+      expect(f.getTile).not.toHaveBeenCalled();
+      expect(f.createSession).toHaveBeenCalledOnce();
+    });
+
+  it('brings a selected offscreen marker into view once without following ordinary refreshes', async () => {
+    const f = fixture();
+    f.component.markers = [{ id: 'a', name: '设备a', point: { longitude: 120, latitude: 30 } }];
+    await f.start();
+    const map = f.map()!;
+    map.setView([31, 121], 12, { animate: false });
+    expect(map.getBounds().contains([30, 120])).toBe(false);
+    f.component.selectedMarkerId = 'a';
+    f.component.ngOnChanges({ selectedMarkerId: new SimpleChange(null, 'a', false) });
+    expect(map.getBounds().contains([30, 120])).toBe(true);
+    expect(map.getZoom()).toBe(12);
+    map.setView([31, 121], 12, { animate: false });
+    f.component.ngOnChanges({ markers: new SimpleChange([], f.component.markers, false) });
+    expect(map.getBounds().contains([30, 120])).toBe(false);
+    expect(f.changed).not.toHaveBeenCalled();
+    expect(f.createSession).toHaveBeenCalledOnce();
+  });
+
   it('preserves zero/read-only selection and controlled updates without changing the saved point', async () => {
     const f = fixture(); f.component.point = { longitude: 0, latitude: 0 }; await f.start();
     expect(f.marker()!.getLatLng()).toEqual(L.latLng(0, 0)); expect(f.marker()!.dragging!.enabled()).toBe(false);

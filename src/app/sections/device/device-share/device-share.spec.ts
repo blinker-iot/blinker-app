@@ -1,6 +1,7 @@
 import { DeviceSharePage } from './device-share';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { GatewayHttpError } from 'src/app/core/model/response.model';
+import { DeviceV2SharingService } from 'src/app/core/services/device-v2-sharing.service';
 
 import { environment } from 'src/environments/environment';
 import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deployment';
@@ -30,7 +31,7 @@ describe('DeviceSharePage sharing contract', () => {
       authRestoreCompleted: new BehaviorSubject(true), initCompleted: new BehaviorSubject(true),
       authDataChanged: new Subject<void>(), deviceDataLoader: new BehaviorSubject(true),
       getDevice: vi.fn(() => device) };
-    const sharing = { createInvitation: vi.fn(), revokeInvitation: vi.fn(), updateShare: vi.fn(), revokeShare: vi.fn(),
+    const sharing = { watchOwnerChanges: vi.fn(), createInvitation: vi.fn(), revokeInvitation: vi.fn(), updateShare: vi.fn(), revokeShare: vi.fn(),
       listDevice: vi.fn().mockResolvedValue({ logicalDeviceId: 'device-one', shares: [], invitations: [] }) };
     const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
       onDidDismiss: () => new Promise(() => {}) }) };
@@ -38,10 +39,11 @@ describe('DeviceSharePage sharing contract', () => {
     const ble = { canManagePresenceCredential: vi.fn(async () => false), syncPresenceCredential: vi.fn(async () => {}) };
     const host = { get sessionVersion() { return data.sessionEpoch; }, sessionChanges: data.authDataChanged, copyText: vi.fn() };
     const consoles = { getLink: vi.fn(), revokeLink: vi.fn() };
+    const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
     const page = new DeviceSharePage({ snapshot: { params: { id: 'device-one' } } } as any, data as any, sharing as any,
-      ble as any, alerts as any, notices as any, consoles as any, host as any, { markForCheck: vi.fn() } as any);
+      ble as any, alerts as any, notices as any, consoles as any, host as any, cd as any, { active } as any);
     page.id = 'device-one'; page.device = device;
-    return { page, sharing, alerts, notices, data, ble, host, consoles, device };
+    return { page, sharing, alerts, notices, data, ble, host, consoles, device, active, cd };
   }
 
   const member = { shareId: 's', role: 'operator', commandEndpointKeys: null, state: 'active',
@@ -51,6 +53,488 @@ describe('DeviceSharePage sharing contract', () => {
     commandEndpointKeys: null, targeted: false, expiresAt: Date.now() + 86_400_000 } as const;
   const ownerList = (...invitations: unknown[]) => ({ logicalDeviceId: 'device-one', shares: [], invitations });
   const open = { ...pending, invitationCode: 'A'.repeat(43) };
+
+  it.each(['pending', 'offline'])('stops copying and editing at the exact deadline when the directory is %s', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), expiresAt = Date.now() + 1000;
+    const row = { ...pending, expiresAt };
+    const updateInvitation = vi.fn();
+    Object.assign(f.sharing, { updateInvitation });
+    f.data.share.byDevice = { 'device-one': ownerList(row) };
+    f.page.invitationDetails = { ...open, expiresAt };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.page.invitationLink).toContain(open.invitationCode);
+      expect(f.page.pendingShares).toEqual([row]);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.cd.markForCheck).toHaveBeenCalled();
+      expect(f.page.invitationExpired).toBe(true);
+      expect(f.page.invitationLink).toBe('');
+      expect(f.page.pendingShares).toEqual([]);
+      await check(false, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      if (mode === 'offline') {
+        f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+        await expect(check(true, () => true)).rejects.toThrow('offline');
+      } else {
+        f.sharing.listDevice.mockResolvedValueOnce(ownerList(row));
+        await check(true, () => true);
+      }
+      await f.page.copyInvitation();
+      await f.page.updateInvitationPermission('control', true);
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      expect(updateInvitation).not.toHaveBeenCalled();
+      expect(f.page.access?.invitations).toEqual([row]);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rechecks a suspended link on resume and cancels the next deadline on leaving', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), expiresAt = Date.now() + 1000;
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      f.page.invitationDetails = { ...open, expiresAt };
+      f.active.next(false);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1001);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      f.active.next(true);
+      expect(f.cd.markForCheck).toHaveBeenCalled();
+      await f.page.copyInvitation();
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      f.page.invitationDetails = { ...open, invitationId: 'other', expiresAt: Date.now() + 1000 };
+      expect(f.page.invitationUnavailable).toBe(false);
+      f.page.ionViewWillLeave();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['waiting', 'shown'])('prevents manual copying at expiry while the fallback is %s', async phase => {
+    vi.useFakeTimers();
+    const f = fixture(), dismiss = vi.fn(async () => true);
+    let reject!: (error: Error) => void;
+    f.host.copyText.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }));
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    f.page.ionViewDidEnter();
+    try {
+      f.page.invitationDetails = { ...open, expiresAt: Date.now() + 1000 };
+      const copying = f.page.copyInvitation();
+      if (phase === 'waiting') await vi.advanceTimersByTimeAsync(1000);
+      reject(Error('clipboard'));
+      await copying;
+      if (phase === 'shown') {
+        expect(f.alerts.create).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(dismiss).toHaveBeenCalledOnce();
+      } else expect(f.alerts.create).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['accepted', 'revoked'])('retires a manually copied link once the owner confirms it is %s', async state => {
+    vi.useFakeTimers();
+    const f = fixture(), messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, undefined, { messageIds$, inboxRecovered$ } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const dismiss = vi.fn(async () => true);
+    f.host.copyText.mockRejectedValueOnce(Error('clipboard unavailable'));
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.page.invitationDetails = open;
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline')).mockResolvedValueOnce(
+      state === 'accepted' ? { ...ownerList(), shares: [member] } : ownerList({ ...pending, state }));
+    f.page.ionViewDidEnter();
+    try {
+      await f.page.copyInvitation();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      messageIds$.next('sharing-change');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.membersError).toContain('重试');
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+
+      inboxRecovered$.next(() => true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(dismiss).toHaveBeenCalledOnce();
+      expect(f.page.invitationLink).toBe('');
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.activeShares).toEqual(state === 'accepted' ? [member] : []);
+      if (state === 'accepted') expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+      else expect(f.notices.showToast).not.toHaveBeenCalled();
+      await f.page.copyInvitation();
+      expect(f.host.copyText).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('defers the same member hint while the owner is typing an invitation address', async () => {
+    const f = fixture(), dismiss = vi.fn(async () => true);
+    let dismissed!: () => void;
+    const closed = new Promise<void>(resolve => { dismissed = resolve; });
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => closed });
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await f.page.inviteAccount();
+      await check(true, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(dismiss).not.toHaveBeenCalled();
+      dismissed();
+      await closed;
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each([false, true])('rejects a pending row already past its deadline after creation (directed=%s)', async directed => {
+    const f = fixture();
+    f.sharing.createInvitation.mockResolvedValue({ ...open, targeted: directed, replayed: true });
+    f.sharing.listDevice.mockResolvedValue(ownerList({ ...pending, targeted: directed, expiresAt: Date.now() - 1 }));
+    await f.page.addShare(directed ? 'reader@example.com' : undefined);
+    await f.page.savePermissions();
+    expect(f.page.invitationDetails).toBeNull();
+    expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已到期'));
+    expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
+    f.page.ngOnDestroy();
+  });
+
+  it('counts active grants separately from pending links and directed invitations', () => {
+    const f = fixture();
+    const directed = { ...pending, invitationId: 'directed', targeted: true };
+    f.data.share.byDevice = { 'device-one': {
+      ...ownerList(pending, directed, { ...pending, invitationId: 'done', state: 'accepted' },
+        { ...pending, invitationId: 'old', state: 'expired' }, { ...pending, invitationId: 'removed', state: 'revoked' }),
+      shares: [member, { ...member, shareId: 'former', state: 'revoked' }],
+    } };
+    expect(f.page.sharedUserCount).toBe(1);
+    expect(f.page.pendingShares).toEqual([pending, directed]);
+  });
+
+  it('refreshes membership without closing the copied link sheet and stops offering the spent invitation', async () => {
+    const f = fixture();
+    const before = ownerList(pending);
+    const next = { ...ownerList(), shares: [member] };
+    f.data.share.byDevice = { 'device-one': before };
+    f.page.invitationDetails = open;
+    f.sharing.listDevice.mockResolvedValue(next);
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await check(true, () => true);
+      expect(f.page.activeShares).toEqual([member]);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.invitationDetails).toBe(open);
+      expect(f.page.invitationUnavailable).toBe(true);
+      expect(f.page.invitationLink).toBe('');
+      await f.page.copyInvitation();
+      expect(f.host.copyText).not.toHaveBeenCalled();
+      expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('已接受'));
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      await check(true, () => true);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['accepted', 'revoked', 'expired', 'declined'])(
+    'retires the open link when the owner list still contains its %s row', async state => {
+      const f = fixture();
+      f.data.share.byDevice = { 'device-one': ownerList(pending) };
+      f.page.invitationDetails = open;
+      f.sharing.listDevice.mockResolvedValue(ownerList({ ...pending, state }));
+      f.page.ionViewDidEnter();
+      try {
+        const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+        await check(true, () => true);
+        expect(f.page.invitationUnavailable).toBe(true);
+        expect(f.page.invitationLink).toBe('');
+        expect(f.page.pendingShares).toEqual([]);
+        await f.page.copyInvitation();
+        await check(false, () => true);
+        expect(f.host.copyText).not.toHaveBeenCalled();
+        expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+        expect(f.notices.showToast).not.toHaveBeenCalled();
+      } finally { f.page.ngOnDestroy(); }
+    });
+
+  it('indicates a stale member list on a failed live check and clears it only on recovery', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValueOnce({ ...ownerList(), shares: [member] });
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await expect(check(true, () => true)).rejects.toThrow('offline');
+      expect(f.page.membersError).toContain('重试');
+      expect(f.page.pendingShares).toEqual([pending]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      await check(false, () => true);
+      expect(f.page.membersError).toBe('');
+      expect(f.page.activeShares).toEqual([member]);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('ignores an old live error after a successful manual refresh', async () => {
+    const f = fixture();
+    let reject!: (error: Error) => void;
+    f.sharing.listDevice.mockReturnValueOnce(new Promise((_, fail) => { reject = fail; }))
+      .mockResolvedValueOnce({ ...ownerList(), shares: [member] });
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const old = check(true, () => true);
+      await f.page.retryMembers();
+      reject(Error('timeout'));
+      await expect(old).rejects.toThrow('timeout');
+      expect(f.page.membersError).toBe('');
+      expect(f.page.activeShares).toEqual([member]);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('defers live reads during editing and does not confuse expiry with an acceptance', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.page.permissionsOpen = true;
+      await check(true, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      f.page.permissionsOpen = false;
+      await check(false, () => true);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('cannot apply a late member result when editing begins in flight', async () => {
+    const f = fixture();
+    const before = ownerList(pending);
+    f.data.share.byDevice = { 'device-one': before };
+    let settle!: (value: unknown) => void;
+    f.sharing.listDevice.mockReturnValue(new Promise(resolve => settle = resolve));
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const updating = check(false, () => true);
+      f.page.permissionsOpen = true;
+      settle({ ...ownerList(), shares: [member] });
+      await updating;
+      expect(f.page.access).toBe(before);
+      expect(f.page.permissionsOpen).toBe(true);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['message', 'recovery'])('captures %s during the first GET before Ionic DidEnter with the real watcher', async signal => {
+    vi.useFakeTimers();
+    const f = fixture();
+    const messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, undefined, { messageIds$, inboxRecovered$ } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    let settle!: (value: unknown) => void;
+    f.sharing.listDevice.mockReturnValueOnce(new Promise(done => { settle = done; }));
+    try {
+      f.page.ngOnInit();
+      const opening = f.page.ionViewWillEnter();
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      if (signal === 'message') messageIds$.next('member-removed');
+      else inboxRecovered$.next(() => true);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      f.page.ionViewDidEnter();
+      expect(f.sharing.watchOwnerChanges).toHaveBeenCalledOnce();
+      settle({ ...ownerList(), shares: [member] });
+      await opening;
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.activeShares).toEqual([]);
+      f.page.ionViewWillLeave();
+      messageIds$.next('later');
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['opening', 'editing', 'offline'])('rechecks a member hint lost while %s even without a pending link', async reason => {
+    const f = fixture();
+    const before = { ...ownerList(), shares: [member] };
+    f.data.share.byDevice = { 'device-one': before };
+    f.sharing.listDevice.mockResolvedValue(ownerList());
+    let settle!: (value: unknown) => void;
+    if (reason === 'opening') f.sharing.listDevice.mockReturnValueOnce(new Promise(done => { settle = done; }));
+    if (reason === 'offline') f.sharing.listDevice.mockRejectedValueOnce(Error('offline'));
+    const opening = reason === 'opening' ? f.page.ionViewWillEnter() : undefined;
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      if (reason === 'editing') f.page.editPermissions(member);
+      if (reason === 'offline') await expect(check(true, () => true)).rejects.toThrow('offline');
+      else await check(true, () => true);
+      if (reason === 'opening') { settle(before); await opening; }
+      if (reason === 'editing') {
+        expect(f.sharing.listDevice).not.toHaveBeenCalled();
+        expect(f.page.permissionsOpen).toBe(true);
+        f.page.permissionsOpen = false;
+      }
+      expect(f.page.activeShares).toEqual([member]);
+      f.sharing.listDevice.mockClear();
+      await check(false, () => true);
+      expect(f.page.activeShares).toEqual([]);
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+      expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+      expect(f.sharing.updateShare).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['pause', 'account', 'leave'])('discards the deferred member hint after %s', async reason => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': ownerList() };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      let active = true;
+      f.page.permissionsOpen = true;
+      await check(true, () => active);
+      f.page.permissionsOpen = false;
+      if (reason === 'pause') active = false;
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'leave') {
+        f.page.ionViewWillLeave();
+        await f.page.ionViewWillEnter();
+        f.page.ionViewDidEnter();
+        f.sharing.listDevice.mockClear();
+      }
+      await f.sharing.watchOwnerChanges.mock.calls.at(-1)![0](false, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('does not restore a retired grant from a delayed initial read over a newer owner snapshot', async () => {
+    const f = fixture();
+    const before = { ...ownerList(), shares: [member] };
+    const fresh = { ...ownerList(), shares: [{ ...member, version: 2, state: 'revoked' }] };
+    f.data.share.byDevice = { 'device-one': before };
+    let settle!: (value: unknown) => void;
+    f.sharing.listDevice.mockReturnValueOnce(new Promise(done => { settle = done; }));
+    const opening = f.page.ionViewWillEnter();
+    expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+    f.data.share.byDevice = { 'device-one': fresh };
+    settle(before);
+    await opening;
+    expect(f.page.access).toBe(fresh);
+    expect(f.page.activeShares).toEqual([]);
+    expect(f.page.membersLoading).toBe(false);
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
+  it.each([1, 2])('does not restore or announce an active v%i after a confirmed v2 revocation', async version => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    const stale = { ...ownerList(), shares: [{ ...member, version }] };
+    f.sharing.revokeShare.mockResolvedValue({ share: { ...member, state: 'revoked', version: 2 } });
+    f.sharing.listDevice.mockResolvedValue(stale);
+    f.page.ionViewDidEnter();
+    try {
+      await f.page.removeShare(member.shareId);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.page.access?.shares[0]).toMatchObject({ state: 'revoked', version: 2 });
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.notices.showToast.mockClear();
+      await check(true, () => true);
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      const other = { ...member, shareId: 'another-grant' };
+      f.sharing.listDevice.mockResolvedValueOnce({ ...ownerList(pending), shares: [...stale.shares, other] });
+      await check(true, () => true);
+      expect(f.page.activeShares).toEqual([other]);
+      expect(f.page.pendingShares).toEqual([pending]);
+      expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('remembers the acknowledged revocation version when the opening read already removed the row', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    let finish!: (result: unknown) => void;
+    f.sharing.revokeShare.mockReturnValueOnce(new Promise(done => { finish = done; }));
+    f.sharing.listDevice.mockResolvedValueOnce(ownerList()).mockResolvedValueOnce({
+      ...ownerList(), shares: [{ ...member, version: 2 }],
+    });
+    try {
+      const opening = f.page.ionViewWillEnter();
+      const removal = f.page.removeShare(member.shareId);
+      await opening;
+      expect(f.page.access?.shares).toEqual([]);
+      finish({ share: { ...member, state: 'revoked', version: 2 } });
+      await removal;
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.access?.shares).toEqual([]);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('does not undo a concurrent revocation when an equal-version edit response arrives late', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.page.editPermissions(member);
+    f.page.permissionRole = 'viewer';
+    const edited = { ...member, role: 'viewer', version: 2 };
+    f.sharing.updateShare.mockResolvedValue({ share: edited });
+    f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: [edited] });
+    const save = f.page.savePermissions();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [{ ...member, state: 'revoked', version: 2 }] } };
+    await save;
+    expect(f.page.activeShares).toEqual([]);
+    expect(f.sharing.updateShare).toHaveBeenCalledOnce();
+  });
+
+  it('honors removals, allows higher grant versions, and forgets removed versions on account switch', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [{ ...member, state: 'revoked', version: 2 }] } };
+    f.page.ngOnInit();
+    try {
+      await f.page.ionViewWillEnter();
+      expect(f.page.access?.shares).toEqual([]);
+      f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: [member] });
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([]);
+      const newer = { ...member, version: 3 };
+      f.sharing.listDevice.mockResolvedValueOnce({ ...ownerList(), shares: [newer] });
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([newer]);
+      await f.page.retryMembers();
+      expect(f.page.activeShares).toEqual([newer]);
+      f.sharing.listDevice.mockResolvedValueOnce(ownerList());
+      await f.page.retryMembers();
+      expect(f.page.access?.shares).toEqual([]);
+      f.data.sessionEpoch++;
+      f.data.auth = { uuid: 'other' };
+      f.data.share.byDevice = {};
+      f.data.authDataChanged.next();
+      f.data.deviceDataLoader.next(true);
+      await f.page.ionViewWillEnter();
+      expect(f.page.activeShares).toEqual([member]);
+    } finally { f.page.ngOnDestroy(); }
+  });
 
   it('closes unchanged member permissions silently but still saves a Console-only change', async () => {
     const f = fixture();
@@ -536,6 +1020,23 @@ describe('DeviceSharePage sharing contract', () => {
     expect(f.sharing.createInvitation).toHaveBeenCalledTimes(1);
     expect(f.sharing.createInvitation.mock.calls[0][4]).toBe('reader@example.com');
     expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('邮箱邀请服务暂不可用'));
+  });
+
+  it.each(['accepted', 'revoked'])('does not restore a confirmed %s invitation from a lagging owner list', async state => {
+    const f = fixture();
+    const other = { ...pending, invitationId: 'b'.repeat(22) };
+    f.data.share.byDevice = { 'device-one': ownerList(pending, other) };
+    f.sharing.revokeInvitation.mockResolvedValue({ ...pending, state });
+    const stale = ownerList(pending, other);
+    f.sharing.listDevice.mockResolvedValue(stale);
+    await f.page.cancelInvitation(pending.invitationId);
+    expect(f.page.pendingShares).toEqual([other]);
+    await f.page.retryMembers();
+    expect(f.page.pendingShares).toEqual([other]);
+    expect(f.sharing.revokeInvitation).toHaveBeenCalledOnce();
+    expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+    expect(stale.invitations).toEqual([pending, other]);
+    f.page.ngOnDestroy();
   });
 
   it('distinguishes cancelling a consumed invitation from removing its member', async () => {

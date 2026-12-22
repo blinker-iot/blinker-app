@@ -3,6 +3,12 @@ import { closeSync, fstatSync, lstatSync, openSync, readFileSync, readSync } fro
 import { isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+export function androidBetaName(patch = JSON.parse(
+  readFileSync(new URL('../package.json', import.meta.url), 'utf8')).blinkerBetaPatch) {
+  if (!Number.isInteger(patch) || patch < 1 || patch > 999999) throw new Error('Invalid blinkerBetaPatch');
+  return '点灯 测试3.0.' + patch;
+}
+
 const admissionKeys = ['origin', 'ownerUserId', 'tenantId', 'region', 'intentId', 'sourceLogicalDeviceId', 'expiresAt'];
 const admissionError = () => new Error('BC-5 requires an exact non-secret admission in an explicit local file');
 const maxAdmissionBytes = 2048;

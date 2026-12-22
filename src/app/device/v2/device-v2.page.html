@@ -60,11 +60,11 @@
     @if (legacyRecord && !showOriginal && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
       <section class="notice">
         @if (hasOriginal) {
-          <ion-button size="small" fill="clear" [disabled]="editingOriginal" (click)="useModern = !useModern">
+          <ion-button size="small" fill="clear" [disabled]="editingOriginal || !originalThemeAvailable" (click)="useModern ? selectOriginalTheme() : selectModernTheme()">
             {{ useModern ? '查看旧界面' : '切换新版界面' }}
           </ion-button>
         } @else if (canOpenBlankOriginal) {
-          <ion-button size="small" fill="clear" (click)="creatingOriginal = true; useModern = false; editingOriginal = false">
+          <ion-button size="small" fill="clear" (click)="selectOriginalTheme()">
             打开旧界面编辑器
           </ion-button>
         } @else {
@@ -93,30 +93,33 @@
         <p>{{ offlineHint }}</p>
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
-    } @else if (showOriginal && legacyRecord) {
-      <app-imported-layout [record]="legacyRecord" [devicePage]="true" [connected]="connectionReady && !legacyRecord.previewOnly"
+    } @else if (showOriginal && originalContext) {
+      <app-imported-layout [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
         [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
-        [endpoints]="legacyRecord.previewOnly ? [] : originalEndpoints"
-        [editable]="!legacyRecord.previewOnly && canEdit && device.config.canEditConsole !== false"
-        [controlEnabled]="!legacyRecord.previewOnly && canControl"
+        [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
+        [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
+        [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
         [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
         [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
         <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
         <div originalState class="original-state">
-          @if (legacyRecord.previewOnly) {
+          @if (legacyRecord?.previewOnly) {
             <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
               {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
             </button>
+          } @else if (savedCanvasReadOnly) {
+            本机预览 · 仅查看
           } @else if (showOriginalReconnect) {
             <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
           } @else { ({{ stateLabel }}) }
         </div>
-        <button originalActions class="original-action" type="button" (click)="useModern = true">切换新版界面</button>
-        <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">设备设置</a>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">切换新版界面</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="themePickerRequested.emit()">设备主题</button>
+        <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
         <div originalInfo class="original-links">
           <p>{{ device.config.customName }} · {{ stateLabel }}</p>
-          <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
+          @if (legacyRecord) { <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a> }
         </div>
       </app-imported-layout>
     } @else if (customPanel) {

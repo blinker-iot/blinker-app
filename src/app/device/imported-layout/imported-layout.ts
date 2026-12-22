@@ -1,20 +1,27 @@
-import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { originalStyles } from './original-editor-styles';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
-import { hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
+import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
 import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
-import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry } from './original-draft';
+import {
+  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
+} from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
+import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
+import { AlertController } from '@ionic/angular';
+import type { OriginalLayoutPaste } from './original-layout-paste';
 
-type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
+type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[]; replacementWarning: string };
 
 // The original Blinker listbar uses iconfont for its first-party symbols.
 const symbols: Record<string, string> = {
@@ -27,13 +34,66 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '�
 @Component({
   standalone: true,
   selector: 'app-imported-layout',
-  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent],
+  imports: [HorizontalDragScrollDirective, OriginalBoardComponent, OriginalAiStudioComponent, OriginalWidgetEditorComponent, OriginalBackgroundPickerComponent, OriginalLayoutPasteComponent],
   templateUrl: './imported-layout.html',
   styleUrls: ['./imported-layout.scss'],
 })
 export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly data = inject(DataService);
-  @Input({ required: true }) record!: LegacyImportRecord;
+  private readonly exitAlerts = inject(AlertController, { optional: true });
+  private readonly changeDetector = inject(ChangeDetectorRef, { optional: true });
+  // Session changes can arrive without a new record input or user interaction.
+  // Re-evaluate the paste box owner before exposing any text to the next user.
+  private readonly accountChanges = this.data.authDataChanged?.subscribe(() => this.changeDetector?.markForCheck());
+  // The info and editor paste boxes are mutually exclusive. Keep the input
+  // in its view, never in the saved layout or the navigation state.
+  @ViewChild(OriginalLayoutPasteComponent) private paste?: OriginalLayoutPasteComponent;
+  private exitConfirmation?: Promise<boolean>;
+  private destroyed = false;
+  private get pendingPaste(): OriginalLayoutPasteComponent | undefined {
+    return this.paste?.pendingInput && (this.canPasteFromInfo || this.canPasteInEditor) ? this.paste : undefined;
+  }
+  private get hasComponentEdits(): boolean {
+    return JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved);
+  }
+  get hasUnsavedChanges(): boolean {
+    if (this.pendingPaste) return true;
+    return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
+      || this.hasComponentEdits
+      || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
+  }
+  canDeactivate(): boolean | Promise<boolean> {
+    if (!this.hasUnsavedChanges) return true;
+    if (!this.exitConfirmation) {
+      this.exitConfirmation = this.confirmExit().finally(() => { this.exitConfirmation = undefined; });
+    }
+    return this.exitConfirmation;
+  }
+  private async confirmExit(): Promise<boolean> {
+    if (!this.exitAlerts) return false;
+    const record = this.record, epoch = this.data.sessionEpoch, key = this.storageKey;
+    const session = this.editSession, paste = this.pendingPaste, source = paste?.source;
+    try {
+      const alert = await this.exitAlerts.create({ header: '放弃尚未保存的修改？',
+        buttons: [{ text: '继续编辑', role: 'cancel' }, { text: '放弃修改', role: 'discard' }] });
+      await alert.present();
+      const result = await alert.onDidDismiss();
+      if (result.role !== 'discard' || this.destroyed || this.record !== record || this.data.sessionEpoch !== epoch
+        || this.storageKey !== key || !this.sameOwner() || this.editSession !== session
+        || this.pendingPaste !== paste || paste?.source !== source) return false;
+      if (this.infoOpen) {
+        this.infoOpen = false;
+        this.changeDetector?.markForCheck();
+      } else this.cancel();
+      return true;
+    } catch { return false; }
+  }
+  closeInfo(): void {
+    if (!this.infoOpen) return;
+    if (this.pendingPaste) void this.canDeactivate();
+    else this.infoOpen = false;
+  }
+  @Input({ required: true }) record!: OriginalLayoutContext;
   @Input() devicePage = false;
   @Input() connected = false;
   @Input() allowReconnect = false;
@@ -81,14 +141,22 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   selected?: Cell;
   form?: OriginalWidget;
   relocationFor?: OriginalWidget;
-  status = '';
+  editSession = 0;
+  private feedback = '';
+  saveError = '';
+  get status(): string { return this.saveError || this.feedback; }
+  set status(text: string) { this.saveError = ''; this.feedback = text; }
   studio?: StudioSession;
   private generatedScope?: string;
   private storageKey?: string;
+  // Only advance alongside the displayed document or our own successful write.
+  // null means no saved draft. undefined means we could not read the baseline.
+  private loadedRaw?: string | null;
   private epoch = -1;
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
   private top?: HTMLElement;
+  @ViewChild('layoutTop') private layoutTop?: ElementRef<HTMLElement>;
   private topObserver?: IntersectionObserver;
 
   // Keep the original photograph under the toolbar at the top. Once it
@@ -114,7 +182,21 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     marker.classList.toggle('scrolled', marker.getBoundingClientRect().top < header.getBoundingClientRect().top - .5);
   }
 
-  ngOnDestroy(): void { this.topObserver?.disconnect(); }
+  private revealPreview(): void {
+    // A pinned toolbar can open previews from far below the photograph.
+    // Scroll the editor's own container and account for missed WebView
+    // intersection updates after a programmatic jump.
+    if (!this.top) return;
+    this.top.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+    if (this.topObserver) this.syncToolbar();
+  }
+
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    this.accountChanges?.unsubscribe();
+    markOriginalEditing(this);
+    this.topObserver?.disconnect();
+  }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {
@@ -123,15 +205,23 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.customized = false;
       this.epoch = this.data.sessionEpoch;
       this.storageKey = this.draftKey();
+      this.loadedRaw = undefined;
       this.original = readOriginalDocument(this.record.snapshot.layout);
-      if (this.allowBlank && this.devicePage && this.record.logicalDeviceId && !hasLegacyLayout(this.record)) {
+      if (this.allowBlank && this.devicePage && (this.record.logicalDeviceId
+        ? 'kind' in this.record || !hasLegacyLayout(this.record as LegacyImportRecord)
+        : !('kind' in this.record) && canStartLegacyCanvas(this.record))) {
         this.original = { dashboard: [], config: {} };
       }
       this.savedSkin = originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
         try {
-          const raw = localStorage.getItem(this.storageKey);
+          let raw = localStorage.getItem(this.storageKey);
+          if (raw === null && this.allowBlank && this.devicePage && this.editable && this.record.logicalDeviceId
+            && !('kind' in this.record) && canStartLegacyCanvas(this.record) && this.sameOwner()) {
+            raw = this.adoptPendingDraft(this.storageKey);
+          }
+          this.loadedRaw = raw;
           if (raw) {
             const local = restoreOriginalDraft(raw, this.original);
             if (local) {
@@ -165,11 +255,13 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.skin = this.savedSkin;
     this.showKeys = false;
     this.editing = editing;
+    markOriginalEditing(this, editing ? this.record.logicalDeviceId ?? undefined : undefined);
   }
 
   edit(): void {
     this.menuOpen = this.infoOpen = false;
     if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
+    this.editSession++;
     this.resetBoard(true);
     this.status = '';
     this.editingChange.emit(true);
@@ -182,8 +274,36 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.editingChange.emit(false);
   }
 
+  get canPasteFromInfo(): boolean {
+    return this.devicePage && this.infoOpen && !this.editing && !!this.original && this.editable
+      && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
+  }
+
+  get canPasteInEditor(): boolean {
+    return this.editing && this.editable && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
+  }
+
+  pasteFromInfo(paste: OriginalLayoutPaste): void {
+    if (!this.canPasteFromInfo) return;
+    this.layoutTop?.nativeElement.scrollIntoView?.({ block: 'start' });
+    this.edit();
+    this.applyPastedLayout(paste);
+  }
+
+  applyPastedLayout(paste: OriginalLayoutPaste, session = this.editSession): void {
+    if (session !== this.editSession || !this.original || !this.canPasteInEditor
+      || this.form || this.studio || this.choosingSkin) return;
+    // Treat pasted widgets as new local edits. Original device metadata and
+    // command payloads are never replaced; saving uses the existing projection.
+    this.cells = paste.document.dashboard.map(widget => cell({ index: -1, widget: { ...widget } }));
+    this.generatedScope = undefined;
+    this.status = '已替换组件草稿，尚未保存；取消编辑可恢复原布局。';
+  }
+
   openBackground(): void {
-    if (this.editing && !this.studio && !this.form) this.choosingSkin = this.skin;
+    if (!this.editing || this.studio || this.form || this.choosingSkin) return;
+    this.revealPreview();
+    this.choosingSkin = this.skin;
   }
 
   finishBackground(next?: OriginalSkin): void {
@@ -194,10 +314,27 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   private draftKey(): string | undefined {
     const key = originalDraftKey(this.record, this.data.auth);
+    if ('kind' in this.record && this.record.kind === 'native-device') return key;
     // A missing original has no dashboard identity. Keep this board separate
     // from a previous import and from future associations of the source.
-    return key && this.allowBlank && this.record.logicalDeviceId
-      ? key + ':blank:' + this.record.logicalDeviceId : key;
+    if (!key || !this.allowBlank) return key;
+    return this.record.logicalDeviceId ? originalLinkedBlankDraftKey(key, this.record.logicalDeviceId) : originalPendingDraftKey(key);
+  }
+
+  /** Carry an owner's saved local canvas through the first confirmed link only. */
+  private adoptPendingDraft(target: string): string | null {
+    const source = originalDraftKey(this.record, this.data.auth);
+    if (!source || !this.original) return null;
+    const pending = originalPendingDraftKey(source);
+    const raw = localStorage.getItem(pending);
+    if (!raw) return null;
+    const entries = restoreOriginalDraft(raw, this.original);
+    if (!entries) return null;
+    const skin = restoreOriginalSkin(raw, this.original);
+    const written = storeOriginalDraft(target, this.original, entries, skin, null);
+    const saved = localStorage.getItem(target);
+    if (written !== undefined && saved === written && localStorage.getItem(pending) === raw) localStorage.removeItem(pending);
+    return saved;
   }
 
   private sameOwner(): boolean {
@@ -229,7 +366,12 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.canGenerate || this.studio) return;
     if (!this.editing && !this.cells.length) this.edit();
     if (!this.editing) return;
-    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints() };
+    this.revealPreview();
+    // The suspended editor keeps its draft until the user confirms replacing it.
+    const replacementWarning = this.pendingPaste
+      ? '替换后会清空尚未确认的粘贴内容，并覆盖编辑中的组件。'
+      : this.hasComponentEdits ? '替换后会丢失尚未保存的组件修改。' : '';
+    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints(), replacementWarning };
     this.status = '';
   }
 
@@ -250,20 +392,39 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.status = '生成的组件与当前设备不匹配，请重新生成。';
       return;
     }
+    this.revealPreview();
     this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
+    this.editSession++; // A pending paste belonged to the board that was just replaced.
     this.generatedScope = request.scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';
   }
 
   save(): void {
     if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
-    if (!this.sameOwner()) { this.status = '账号尚未就绪，请重新打开旧界面。'; return; }
+    if (!this.sameOwner()) { this.saveError = '账号尚未就绪，请重新打开旧界面。'; return; }
     if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
+    // Saving closes the editor. Do not silently persist the old board and
+    // destroy unconfirmed input, even if the user collapsed the paste panel.
+    const pending = this.pendingPaste;
+    if (pending) {
+      this.status = '';
+      pending.reviewBeforeSave();
+      return;
+    }
+    if (this.loadedRaw === undefined) {
+      this.saveError = '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
+      return;
+    }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
-      storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);
+      const written = storeOriginalDraft(this.storageKey!, this.original, entries, this.skin, this.loadedRaw);
+      if (written === undefined) {
+        this.saveError = '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
+        return;
+      }
+      this.loadedRaw = written;
     } catch {
-      this.status = '未能保存到本机，请检查可用空间后重试。';
+      this.saveError = '未能保存到本机，请检查存储权限和可用空间后重试。';
       return;
     }
     this.savedSkin = this.skin;

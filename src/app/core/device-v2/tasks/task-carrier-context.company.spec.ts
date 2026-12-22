@@ -60,6 +60,24 @@ describe('company QA timer admission', () => {
     }
   });
 
+  it('keeps the paired ATT20 selector scoped to a single existing four-record peer', () => {
+    const paired = { ...row, deviceId: 'ble_AgICAgICAgICAgICAgICAg', authorityOperation: 'existing',
+      att20Pacing: 'esp32-nimble-paired-ack' };
+    const { enabled, carrier } = resolve(company(paired));
+    expect(enabled).toBe(true);
+    expect(carrier.bindings).toEqual([paired]);
+    expect(snapshotNonceBudget(carrier.bindings[0])).toBe(11);
+    expect(() => resolve({ typedBleTaskCarrier: profile(paired) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+    for (const invalid of [{ ...row, att20Pacing: paired.att20Pacing },
+      { ...paired, authorityOperation: 1 }, { ...paired, authorityOperation: 2 },
+      { ...paired, att20Pacing: 'esp32-nimble-ack' }, { ...paired, att20Pacing: true },
+      { ...paired, snapshotBudget: { maxTargets: 1, maxRecords: 5 } }]) {
+      expect(() => resolve({ cloudPhoneBleTaskCarrier: profile(invalid) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+    }
+    const unsafe = { ...paired, get att20Pacing(): string { throw Error('getter must not run'); } };
+    expect(() => resolve({ cloudPhoneBleTaskCarrier: profile(unsafe) })).toThrow('CLOUD_PHONE_TIMER_PROFILE_INVALID');
+  });
+
   it('preserves an explicit rebind class and optional warm proof', () => {
     const { enabled, carrier } = resolve(company({ ...row, authorityOperation: 2, offlineAnchor: 'warm' }));
     expect(enabled).toBe(true);

@@ -42,7 +42,11 @@ export class ModeWidgetComponent extends WidgetBase implements OnChanges, AfterV
   get current(): string { return typeof this.card.value === 'string' ? this.card.value : ''; }
   get showIcons(): boolean { return this.options.showIcons !== false; }
   get dropdownValue(): string { return this.card.field.choices?.includes(this.current) ? this.current : ''; }
-  get dropdownPlaceholder(): string { return !this.choices.length ? '暂无选项' : this.current ? `当前：${this.current}` : '请选择'; }
+  get dropdownPlaceholder(): string {
+    if (!this.choices.length) return '暂无选项';
+    if (this.current) return `当前：${this.current}`;
+    return this.inputBlocked ? '暂无读数' : '请选择';
+  }
 
   ngAfterViewChecked(): void {
     // Native selects can auto-pick a new option when their option list changes.

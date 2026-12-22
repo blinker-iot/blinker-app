@@ -1,7 +1,7 @@
 import { parseConsoleLink } from '../../../core/services/device-console.service';
 import { ServiceRegion } from '../../../configs/service-region.config';
-import { ChangeDetectorRef, Component, OnDestroy, OnInit } from '@angular/core';
-import { RouterModule } from '@angular/router';
+import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
+import { Router, RouterModule } from '@angular/router';
 
 import {
   AlertController,
@@ -16,14 +16,16 @@ import {
   IonToolbar,
   NavController,
 } from '@ionic/angular/standalone';
-import { TranslatePipe } from '@ngx-translate/core';
+import { TranslatePipe, TranslateService } from '@ngx-translate/core';
 import { skip, Subscription } from 'rxjs';
 import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-device-img.component';
+import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
 import { ShareDate } from 'src/app/core/model/data.model';
-import { DeviceV2PendingInvitation } from 'src/app/core/model/response.model';
+import { DeviceV2OwnerShares, DeviceV2PendingInvitation } from 'src/app/core/model/response.model';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
-import { DeviceV2SharingService, leaveShareFailure } from 'src/app/core/services/device-v2-sharing.service';
+import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -55,17 +57,44 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   loaded = false;
 
   tab: 'sharing' | 'received' = 'sharing';
-  busyDeviceId = '';
-  private leaveEpoch = -1;
+  private leaveOperation?: { deviceId: string; epoch: number; awaitingReceipt: boolean };
   loadError = '';
   private loadGeneration = 0;
-  pendingInvitations: DeviceV2PendingInvitation[] = [];
+  private loading = false;
+  private memberWatch?: Subscription;
+  private memberCursor = 0;
+  private ownerWake?: { current: () => boolean; remaining: Set<string> };
+  private readonly removedVersions = new Map<string, Map<string, number>>();
+  private receivedRead?: object;
+  private receivedWake?: () => boolean;
+  private receivedRetry?: { current: () => boolean; remaining: number };
+  private retiringReceivedCards = false;
+  private receiveOnEntry = false;
+  private pasteOpening = false;
+  private fromHome = false;
+  private lastNavigationId?: number;
+  private inboxItems: DeviceV2PendingInvitation[] = [];
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private visibilitySubscription?: Subscription;
+
+  get pendingInvitations(): DeviceV2PendingInvitation[] {
+    const now = Date.now();
+    return this.inboxItems.filter(item => !invitationPastDeadline(item, now));
+  }
+
+  set pendingInvitations(items: DeviceV2PendingInvitation[]) {
+    this.inboxEpoch = this.dataService.sessionEpoch;
+    this.inboxItems = items;
+    this.scheduleInvitationExpiry();
+  }
 
   invitationCursor: string | null = null;
   invitationsLoading = false;
   invitationError = '';
   private inboxGeneration = 0;
   private inboxEpoch = -1;
+  private inboxPause = 0;
+  private inboxWake?: () => boolean;
   private viewEpoch = 0;
   private visible = true;
   private pasteAlert?: HTMLIonAlertElement;
@@ -74,6 +103,13 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private authSubscription?: Subscription;
 
   get authenticated(): boolean { return !!this.dataService.auth?.accessToken; }
+
+  get defaultBackHref(): string {
+    if (!this.authenticated) return '/login';
+    return this.fromHome ? '/home/device' : '/home/profile';
+  }
+
+  get busyDeviceId(): string { return this.leaveOperation?.deviceId ?? ''; }
 
   get deviceDataDict() {
     return this.dataService.device?.dict ?? {};
@@ -103,17 +139,51 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     private readonly nav: NavController,
     readonly bookmarks: PublicConsoleBookmarksService,
     private readonly cd: ChangeDetectorRef,
-  ) {}
+    private readonly translate: TranslateService,
+    private readonly router?: Router,
+    private readonly visibility?: AppVisibilityService,
+    private readonly zone?: NgZone,
+  ) {
+    this.readEntry();
+  }
+
+  private readEntry(): void {
+    const nav = this.router?.currentNavigation?.() ?? this.router?.getCurrentNavigation?.()
+      ?? this.router?.lastSuccessfulNavigation?.();
+    if (!nav || nav.id === this.lastNavigationId || nav.trigger !== 'imperative') return;
+    this.lastNavigationId = nav.id;
+    const state = nav.extras.state;
+    if (state?.['receiveShare'] !== true || state['backHref'] !== '/home/device') return;
+    this.fromHome = true;
+    this.receiveOnEntry = true;
+    this.tab = 'received';
+  }
 
   ngOnInit(): void {
     if (!this.authenticated) this.tab = 'received';
+    this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      if (!active) {
+        this.inboxPause++;
+        this.inboxWake = undefined;
+      }
+      this.scheduleInvitationExpiry();
+      if (active && this.visible) this.cd.markForCheck();
+    });
 
+    let sameSession = this.scopeSession();
     this.authSubscription = this.dataService.authDataChanged.subscribe(() => {
-      this.closeDialogs();
-      this.clearInbox();
+      if (!sameSession()) {
+        const watching = !!this.memberWatch;
+        this.stopMemberWatch();
+        if (watching && this.visible) this.watchMembers();
+        this.receiveOnEntry = false;
+        this.closeDialogs();
+        this.clearInbox();
+        sameSession = this.scopeSession();
+      }
       this.loadGeneration++;
       // A token renewal also emits authDataChanged without changing sessions.
-      if (this.leaveEpoch !== this.dataService.sessionEpoch) this.busyDeviceId = '';
+      if (this.leaveOperation?.epoch !== this.dataService.sessionEpoch) this.leaveOperation = undefined;
 
       if (!this.authenticated) this.tab = 'received';
 
@@ -124,35 +194,267 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     // The current value is a snapshot; the view entry owns the initial read.
     // Later catalog-load notifications still refresh the existing page.
     this.deviceSubscription = this.dataService.deviceDataLoader.pipe(skip(1)).subscribe((loaded) => {
-      if (loaded && this.visible) void this.loadShares();
+      if (loaded && this.visible && !this.retiringReceivedCards) void this.loadShares();
     });
   }
 
   ngOnDestroy(): void {
     this.ionViewWillLeave();
+    this.visibilitySubscription?.unsubscribe();
     this.deviceSubscription?.unsubscribe();
     this.authSubscription?.unsubscribe();
   }
 
   changeTab(tab: string): void {
-    if (tab === 'sharing' || tab === 'received') this.tab = tab;
+    if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
+    this.tab = tab;
+    this.scheduleInvitationExpiry();
+    // Keep unprocessed devices, but invalidate reads from the prior tab visit
+    // even when the user switches back before a request finishes.
+    if (this.ownerWake) this.ownerWake = { ...this.ownerWake, remaining: new Set(this.ownerWake.remaining) };
+    this.resetReceivedRefresh();
+    // An entry read already includes both the received list and the inbox.
+    if (tab === 'received' && !this.loading) void this.refreshReceived();
   }
 
   ionViewWillEnter(): void {
     this.visible = true;
+    this.readEntry();
     if (!this.authenticated) this.tab = 'received';
+    this.scheduleInvitationExpiry();
 
+    // Push and recovery notifications are not replayed after the transition.
+    this.watchMembers();
     void this.bookmarks.load();
     void this.loadShares();
   }
 
+  ionViewDidEnter(): void {
+    if (!this.visible) return;
+    this.watchMembers();
+    if (!this.receiveOnEntry) return;
+    this.receiveOnEntry = false;
+    void this.showAcceptInvitation();
+  }
+
+  // Both tabs show the inbox badge. Only the sharing tab shows owner counts.
+  // Repaint at the nearest deadline without refreshing or resetting pagination.
+  private scheduleInvitationExpiry(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    if (!this.visible || !this.authenticated || this.visibility?.active.value === false) return;
+    const rows = this.tab === 'sharing'
+      ? this.shareableDeviceList.flatMap(id => this.shareData.byDevice[id]?.invitations ?? []).concat(this.inboxItems)
+      : this.inboxItems;
+    const delay = nextInvitationExpiryDelay(rows);
+    if (delay === undefined) return;
+    const arm = () => setTimeout(() => {
+      this.scheduleInvitationExpiry();
+      this.cd.markForCheck();
+    }, delay);
+    this.expiryTimer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+  }
+
+  private watchMembers(): void {
+    if (this.memberWatch) return;
+    const current = this.scope();
+    this.memberWatch = this.sharing.watchOwnerChanges((hint, active) =>
+      this.refreshMembers(hint, () => current() && active()));
+  }
+
+  private stopMemberWatch(): void {
+    this.memberWatch?.unsubscribe();
+    this.memberWatch = undefined;
+    this.memberCursor = 0;
+    this.ownerWake = undefined;
+    this.removedVersions.clear();
+  }
+
+  private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+    if (this.tab === 'received' && !hint) {
+      // Retry a failed hint on the existing foreground ticks, with no idle polling.
+      const retry = this.receivedRetry;
+      if (retry?.current() && active() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
+        await this.refreshReceived(active, retry.remaining);
+      }
+      return;
+    }
+    const current = this.scope();
+    if (!current() || !active() || !this.authenticated) return;
+    const ids = this.shareableDeviceList;
+    const now = Date.now();
+    const pending = ids.filter(id => this.shareData.byDevice[id]?.invitations?.some(
+      item => item.state === 'pending' && !invitationPastDeadline(item, now)));
+    // A hint carries no device ID. Keep a single bounded sweep through visible
+    // owners, including those without an invitation. Repeated hints coalesce.
+    if (this.ownerWake && !this.ownerWake.current()) this.ownerWake = undefined;
+    if (hint) {
+      const remaining = this.ownerWake?.remaining ?? new Set<string>();
+      for (const id of pending) remaining.add(id);
+      for (const id of ids) remaining.add(id);
+      this.ownerWake = { current: () => current() && active(), remaining };
+    }
+    // The same hint may describe an owner change while viewing received shares.
+    // Queue it above, then defer owner reads until the sharing tab is visible.
+    if (this.tab === 'received') {
+      await this.refreshReceived(active);
+      return;
+    }
+    // The inbox badge is visible even without owned devices. A hint, never
+    // an ordinary owner tick, warrants a fresh inbox without reading grants.
+    if (hint) void this.loadPendingInvitations(false, () => current() && active());
+    const wake = this.ownerWake;
+    const generation = this.loadGeneration;
+    const ready = () => current() && active() && generation === this.loadGeneration && this.authenticated
+      && this.tab === 'sharing' && !this.loading && !this.busyDeviceId && !this.pasteOpening && !this.pasteAlert;
+    if (!ready()) return;
+    // One owner read per tick, even for an account with hundreds of devices.
+    if (wake) {
+      const visible = new Set(ids);
+      for (const id of wake.remaining) if (!visible.has(id)) wake.remaining.delete(id);
+    }
+    const id = wake?.remaining.values().next().value ?? (pending.length ? pending[this.memberCursor++ % pending.length] : undefined);
+    if (!id) return;
+    const before = this.shareData.byDevice[id];
+    let result: DeviceV2OwnerShares;
+    try {
+      result = await this.sharing.listDevice(id);
+    } catch (error) {
+      // Retain the failed check for the watcher's backoff, behind other devices.
+      if (wake?.remaining.delete(id)) wake.remaining.add(id);
+      throw error;
+    }
+    if (!ready() || this.ownerWake !== wake) return;
+    if (wake) {
+      wake.remaining.delete(id);
+      if (!wake.remaining.size) this.ownerWake = undefined;
+    }
+    if (this.shareData.byDevice[id] !== before || !this.shareableDeviceList.includes(id)) return;
+    const access = this.ownerSnapshot(result, before);
+    this.dataService.share = { ...this.shareData, byDevice: { ...this.shareData.byDevice, [id]: access } };
+    this.scheduleInvitationExpiry();
+    this.cd.markForCheck();
+    if (hasNewShareMember(before, access)) {
+      const name = this.deviceDataDict[id]?.config?.customName || this.text('DEVICE');
+      void this.notices.showToast(this.text('ACCEPTED', { name }));
+    }
+  }
+
+  private resetReceivedRefresh(): void {
+    this.receivedRead = undefined;
+    this.receivedWake = undefined;
+    this.receivedRetry = undefined;
+  }
+
+  private resumeReceivedRefresh(): void {
+    if (!this.receivedWake || this.loading || this.invitationsLoading || this.receivedRead || this.busyDeviceId) return;
+    const active = this.receivedWake;
+    this.receivedWake = undefined;
+    if (active()) void this.refreshReceived(active);
+  }
+
+  private currentReceived(rows: ShareDate['received']): ShareDate['received'] {
+    return rows.filter(item => item.share?.state !== 'revoked' &&
+      !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
+  }
+
+  // The gateway can omit a grant that changed while presence was read. Confirm
+  // missing home cards once against a second full directory. Keep the original
+  // view on either failure and never turn an omission into a permanent leave.
+  private async prepareReceivedUpdate(current: () => boolean): Promise<() => void> {
+    const inventory = this.dataService.device;
+    const before = this.receivedDevices;
+    const cards = new Map<string, string>();
+    for (const id of inventory.list) {
+      const card = inventory.dict[id];
+      if (card?.config?.isShared && card.data?.shareId) cards.set(id, card.data.shareId);
+    }
+    const valid = () => current() && inventory === this.dataService.device && before === this.receivedDevices;
+    const excludeVisible = (rows: ShareDate['received']) => {
+      for (const row of rows) {
+        const id = row.logicalDeviceId;
+        if (row.share?.state !== 'revoked' || row.share.shareId !== cards.get(id)) {
+          cards.delete(id);
+        }
+      }
+    };
+    let rows = await this.sharing.listReceived();
+    if (!valid()) return () => {};
+    excludeVisible(rows);
+    if (cards.size) {
+      if (this.receivedWake || this.visibility?.active.value === false) return () => {};
+      rows = await this.sharing.listReceived();
+      excludeVisible(rows);
+    }
+    // A full page read can still be waiting on its owner requests at this point.
+    return () => {
+      if (!valid()) return;
+      this.dataService.share = { ...this.shareData, received: this.currentReceived(rows) };
+      if (!cards.size || this.receivedWake || this.visibility?.active.value === false) return;
+      this.retiringReceivedCards = true;
+      try {
+        for (const [id, shareId] of cards) {
+          if (!current()) break;
+          const card = this.deviceDataDict[id];
+          if (card?.config?.isShared && card.data?.shareId === shareId) {
+            this.dataService.removeReceivedShareCard(id, shareId);
+          }
+        }
+      } finally { this.retiringReceivedCards = false; }
+    };
+  }
+
+  // A push is a hint only. Re-read both recipient endpoints without reloading
+  // every owned device or replacing a newer inventory with a delayed response.
+  private async refreshReceived(active: () => boolean = () => true, retries = 2): Promise<void> {
+    const current = this.scope();
+    const ready = () => current() && active() && this.authenticated && this.tab === 'received';
+    if (!ready()) return;
+    if (this.loading || this.invitationsLoading || this.receivedRead || this.busyDeviceId) {
+      this.receivedWake = ready;
+      return;
+    }
+    this.receivedRetry = undefined;
+    const request = this.receivedRead = {};
+    const valid = () => this.receivedRead === request && ready();
+    const invitations = this.loadPendingInvitations(false, valid);
+    const error = this.text('RECEIVED_FAILED');
+    let failed = false;
+    try {
+      const apply = await this.prepareReceivedUpdate(valid);
+      if (!valid()) return;
+      apply();
+      if (this.loadError === error) this.loadError = '';
+      this.cd.markForCheck();
+    } catch {
+      failed = true;
+      if (valid() && !this.loadError) {
+        this.loadError = error;
+        this.cd.markForCheck();
+      }
+    } finally {
+      await invitations;
+      if (this.receivedRead === request) {
+        if (ready() && retries > 0 && (failed || this.invitationError)) {
+          this.receivedRetry = { current: ready, remaining: retries - 1 };
+        }
+        this.receivedRead = undefined;
+        this.resumeReceivedRefresh();
+      }
+    }
+  }
+
   ionViewWillLeave(): void {
     this.visible = false;
+    this.resetReceivedRefresh();
+    this.stopMemberWatch();
+    this.receiveOnEntry = false;
     this.closeDialogs();
     this.viewEpoch++;
     this.loadGeneration++;
     this.clearInbox();
-    this.busyDeviceId = '';
+    // Ionic can cache this page. Leaving cancels a dialog, not a sent DELETE.
+    if (!this.leaveOperation?.awaitingReceipt) this.leaveOperation = undefined;
   }
 
   private closeDialogs(): void {
@@ -162,11 +464,16 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.pasteAlert = undefined;
   }
 
+  private scopeSession(): () => boolean {
+    const epoch = this.dataService.sessionEpoch, account = this.dataService.auth?.uuid, authority = API.BASE_URL;
+    const authenticated = this.authenticated;
+    return () => this.dataService.sessionEpoch === epoch && account === this.dataService.auth?.uuid
+      && authority === API.BASE_URL && authenticated === this.authenticated;
+  }
+
   private scope(): () => boolean {
-    const epoch = this.dataService.sessionEpoch, view = this.viewEpoch;
-    const account = this.dataService.auth?.uuid, authority = API.BASE_URL;
-    return () => this.visible && this.viewEpoch === view && this.dataService.sessionEpoch === epoch
-      && account === this.dataService.auth?.uuid && authority === API.BASE_URL;
+    const view = this.viewEpoch, sameSession = this.scopeSession();
+    return () => this.visible && this.viewEpoch === view && sameSession();
   }
 
   login(): void {
@@ -177,31 +484,39 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     try {
       await this.bookmarks.remove(deviceId, region);
     } catch {
-      await this.notices.showToast('未能移除本机设备，请重试');
+      await this.notices.showToast(this.text('REMOVE_FAILED'));
     }
   }
 
   openPendingInvitation(invitationId: string): void {
-    if (!environment.deployment.directedSharing) return;
+    if (!environment.deployment.directedSharing || !this.visible || !this.authenticated
+      || this.inboxEpoch !== this.dataService.sessionEpoch
+      || !this.pendingInvitations.some(item => item.invitationId === invitationId)) return;
     if (this.invitation.stageDirected(invitationId)) void this.nav.navigateForward('/share-invitation');
   }
 
   private clearInbox(): void {
     this.inboxGeneration++;
-
-    this.inboxEpoch = this.dataService.sessionEpoch;
+    this.inboxWake = undefined;
     this.pendingInvitations = [];
     this.invitationCursor = null;
     this.invitationError = '';
     this.invitationsLoading = false;
   }
 
-  async loadPendingInvitations(more = false): Promise<void> {
-    if (!environment.deployment.directedSharing) return;
+  async loadPendingInvitations(more = false, current = this.scope()): Promise<void> {
+    if (!environment.deployment.directedSharing || this.visibility?.active.value === false || !current()) return;
     if (this.inboxEpoch !== this.dataService.sessionEpoch) this.clearInbox();
     if (!this.dataService.auth?.uuid || (more && (!this.invitationCursor || this.invitationsLoading))) return;
+    if (this.invitationsLoading) {
+      this.inboxWake = current;
+      return;
+    }
 
     const epoch = this.dataService.sessionEpoch, generation = ++this.inboxGeneration;
+    const pause = this.inboxPause;
+    const valid = () => current() && epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration
+      && pause === this.inboxPause && !this.inboxWake?.() && !this.receivedWake?.();
     const cursor = more ? this.invitationCursor! : undefined;
 
     this.invitationsLoading = true; this.invitationError = '';
@@ -209,22 +524,27 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     try {
       const page = await this.sharing.listPendingInvitations(cursor);
 
-      if (epoch !== this.dataService.sessionEpoch || generation !== this.inboxGeneration) return;
+      if (!valid()) return;
 
       this.pendingInvitations = more
-        ? [...new Map([...this.pendingInvitations, ...page.items].map(item => [item.invitationId, item])).values()]
+        ? [...new Map([...this.inboxItems, ...page.items].map(item => [item.invitationId, item])).values()]
         : page.items;
 
       this.invitationCursor = page.nextCursor;
     } catch {
-      if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
-        this.invitationError = '待处理邀请暂未刷新，请重试';
+      if (valid()) {
+        this.invitationError = this.text('INVITES_FAILED');
       }
     } finally {
       if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
         this.invitationsLoading = false;
-
+        // Coalesce overlapping hints. A queued recipient refresh already
+        // fetches the same first page when switching tabs.
+        const wake = this.inboxWake;
+        this.inboxWake = undefined;
         this.cd.markForCheck();
+        if (wake?.() && !this.receivedWake?.()) void this.loadPendingInvitations(false, wake);
+        this.resumeReceivedRefresh();
       }
     }
   }
@@ -235,20 +555,41 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     ).length ?? 0;
   }
 
+  pendingShareCount(deviceId: string): number {
+    const now = Date.now();
+    return this.shareData.byDevice[deviceId]?.invitations?.filter(
+      (item) => item.state === 'pending' && !invitationPastDeadline(item, now),
+    ).length ?? 0;
+  }
+
+  private text(key: string, params?: Record<string, string>): string {
+    return this.translate.instant('SHARE_OVERVIEW.' + key, params);
+  }
+
   roleLabel(role: 'viewer' | 'operator'): string {
-    return role === 'operator' ? '可控制' : '仅查看';
+    return role === 'operator' ? this.text('CONTROL') : this.text('READ_ONLY');
   }
 
   async showAcceptInvitation(): Promise<void> {
+    if (!this.visible || this.pasteAlert || this.pasteOpening) return;
+    this.pasteOpening = true;
+    try {
+      await this.presentInvitationDialog();
+    } finally {
+      this.pasteOpening = false;
+    }
+  }
+
+  private async presentInvitationDialog(): Promise<void> {
     const current = this.scope();
     const alert = await this.alerts.create({
-      header: '粘贴分享链接',
-      message: '控制台链接可直接查看；成员邀请需核对权限后接受。',
-      inputs: [{ name: 'code', type: 'text', placeholder: '分享链接或邀请码' }],
+      header: this.text('PASTE'),
+      message: this.text('PERMISSIONS'),
+      inputs: [{ name: 'code', type: 'text', placeholder: this.text('PLACEHOLDER') }],
       buttons: [
-        { text: '取消', role: 'cancel' },
+        { text: this.text('CANCEL'), role: 'cancel' },
         {
-          text: '打开',
+          text: this.text('OPEN'),
           handler: (data: { code?: string }) => {
             if (!current()) return;
             const consoleToken = parseConsoleLink(data.code);
@@ -256,7 +597,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
             if (consoleToken) { void this.nav.navigateForward('/s/' + consoleToken); return true; }
 
             if (!this.invitation.stage(data.code ?? '')) {
-              void this.notices.showToast('分享链接或邀请码格式无效');
+              void this.notices.showToast(this.text('INVALID'));
 
               return false;
             }
@@ -285,18 +626,18 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       && item.share?.shareId === shareId && item.share.state === 'active');
     const item = matching();
     if (!shareId || !item) {
-      await this.notices.showToast('设备共享已变更，请刷新列表后重新确认');
+      await this.notices.showToast(this.text('CHANGED'));
       return;
     }
-    this.leaveEpoch = epoch;
-    this.busyDeviceId = logicalDeviceId;
+    const operation = { deviceId: logicalDeviceId, epoch, awaitingReceipt: false };
+    this.leaveOperation = operation;
 
     try {
       const dialog = await this.alerts.create({
-        header: '确认退出分享',
+        header: this.text('LEAVE_TITLE'),
         subHeader: item.name,
-        message: '退出后，你将失去该设备的分享权限',
-        buttons: [{ text: '取消', role: 'cancel' }, { text: '退出分享', role: 'confirm' }],
+        message: this.text('LEAVE_MESSAGE'),
+        buttons: [{ text: this.text('CANCEL'), role: 'cancel' }, { text: this.text('LEAVE_CONFIRM'), role: 'confirm' }],
       });
       if (!current()) { dialog.remove(); return; }
       this.leaveAlert = dialog;
@@ -306,43 +647,62 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       if (this.leaveAlert !== dialog || !current() || !this.authenticated || role !== 'confirm') return;
       this.leaveAlert = undefined;
       if (!matching()) {
-        await this.notices.showToast('设备共享已变更，请刷新列表后重新确认');
+        await this.notices.showToast(this.text('CHANGED'));
         return;
       }
 
+      operation.awaitingReceipt = true;
       const result = await this.sharing.leaveShare(logicalDeviceId, shareId);
+      operation.awaitingReceipt = false;
       if (epoch !== this.dataService.sessionEpoch || !this.authenticated
         || account !== this.dataService.auth.uuid || authority !== API.BASE_URL) return;
-      if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('退出共享未确认');
+      if (result.share.state !== 'revoked' || result.share.shareId !== shareId) throw new Error('share-leave-unconfirmed');
 
       // The server has already removed this grant. An earlier list must
       // not restore it, and a failed refresh must not prompt another DELETE.
       const stillDisplayed = matching();
-      if (current() && stillDisplayed) this.loadGeneration++;
+      if (current() && stillDisplayed) {
+        this.loadGeneration++;
+        this.loading = false;
+      }
       this.dataService.forgetReceivedShare(logicalDeviceId, shareId);
       if (!current() || !stillDisplayed) return;
       this.cd.markForCheck();
       const refreshed = await this.userService.getAllInfo().catch(() => false);
       if (!current()) return;
 
-      const message = result.realtimeRefreshPending ? '已退出分享，通信权限同步中' : '已退出分享';
-      await this.notices.showToast(refreshed && !this.dataService.deviceLoadError?.value
-        ? message : message + '，设备列表暂未刷新');
+      const stale = !refreshed || !!this.dataService.deviceLoadError?.value;
+      const key = result.realtimeRefreshPending
+        ? (stale ? 'LEFT_PENDING_STALE' : 'LEFT_PENDING')
+        : (stale ? 'LEFT_STALE' : 'LEFT');
+      await this.notices.showToast(this.text(key));
     } catch (error) {
-      if (current()) await this.notices.showToast(leaveShareFailure(error));
+      if (current()) await this.notices.showToast(this.text(leaveShareFailureReason(error)));
     } finally {
-      if (current()) {
+      if (this.leaveOperation === operation) {
         this.leaveAlert = undefined;
-        this.busyDeviceId = '';
-        this.cd.markForCheck();
+        this.leaveOperation = undefined;
+        this.resumeReceivedRefresh();
+        if (this.visible) this.cd.markForCheck();
       }
     }
   }
 
+  private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
+    const removed = this.removedVersions.get(next.logicalDeviceId) ?? new Map<string, number>();
+    const snapshot = reconcileOwnerShares(next, before, removed);
+    if (removed.size) this.removedVersions.set(next.logicalDeviceId, removed);
+    else this.removedVersions.delete(next.logicalDeviceId);
+    return snapshot;
+  }
+
   async loadShares(): Promise<void> {
+    this.resetReceivedRefresh();
     const generation = ++this.loadGeneration, epoch = this.dataService.sessionEpoch;
+    const current = this.scopeSession();
 
     if (!this.authenticated) {
+      this.loading = false;
       this.loaded = true;
       this.loadError = '';
 
@@ -351,35 +711,43 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       return;
     }
 
+    this.loading = true;
     void this.loadPendingInvitations();
 
     this.loadError = '';
-    const initial = this.shareData.byDevice;
+    const initial = { ...this.shareData.byDevice };
+    const owners = this.shareableDeviceList;
 
     try {
       const [received, ...ownerShares] = await Promise.allSettled([
-        this.sharing.listReceived(),
-        ...this.shareableDeviceList.map((deviceId) => this.sharing.listDevice(deviceId)),
+        this.prepareReceivedUpdate(() => generation === this.loadGeneration && current()),
+        ...owners.map((deviceId) => this.sharing.listDevice(deviceId)),
       ]);
 
-      if (generation !== this.loadGeneration || epoch !== this.dataService.sessionEpoch) return;
+      if (generation !== this.loadGeneration || !current()) return;
 
-      this.dataService.share = {
-        received: received.status === 'fulfilled' ? received.value.filter(item => item.share?.state !== 'revoked' &&
-          !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId)) : this.shareData.received,
-        byDevice: { ...this.shareData.byDevice, ...Object.fromEntries(ownerShares.flatMap(result =>
-          result.status === 'fulfilled' && initial[result.value.logicalDeviceId] === this.shareData.byDevice[result.value.logicalDeviceId]
-            ? [[result.value.logicalDeviceId, result.value]] : [])) },
-      };
+      const visible = new Set(this.shareableDeviceList);
+      const byDevice = { ...this.shareData.byDevice };
+      ownerShares.forEach((result, i) => {
+        const id = owners[i];
+        if (result.status === 'fulfilled' && visible.has(id) && initial[id] === byDevice[id]) {
+          byDevice[id] = this.ownerSnapshot(result.value, initial[id]);
+        }
+      });
+      this.dataService.share = { ...this.shareData, byDevice };
+      if (received.status === 'fulfilled') received.value();
 
       if ([received, ...ownerShares].some(result => result.status === 'rejected')) {
-        this.loadError = '部分分享信息暂未刷新，请重试';
+        this.loadError = this.text('PARTIAL');
       }
     } finally {
       if (generation === this.loadGeneration && epoch === this.dataService.sessionEpoch) {
+        this.loading = false;
         this.loaded = true;
+        this.scheduleInvitationExpiry();
 
         this.cd.markForCheck();
+        this.resumeReceivedRefresh();
       }
     }
   }

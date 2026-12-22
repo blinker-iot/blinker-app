@@ -4,7 +4,7 @@ import { takeUntilDestroyed, toSignal } from '@angular/core/rxjs-interop';
 import { NavigationEnd, Router, RouterModule } from '@angular/router';
 import { combineLatest, filter, map, startWith } from 'rxjs';
 import { LegacyDeviceCard, LegacyDeviceGrid } from '../../../core/components/legacy-device-card/legacy-device-card.component';
-import { legacyImportPath } from '../../../core/model/legacy-import.model';
+import { legacyImportPath, type LegacyImportRecord } from '../../../core/model/legacy-import.model';
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 
@@ -35,9 +35,10 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
     :host { display: block; }
     app-legacy-device-grid { margin: 0 -7px 12px; padding-top: 10px; }
     .import-notice button { color: var(--ion-color-primary); }
-    .import-notice { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    .import-notice { display: flex; align-items: center; justify-content: space-between; padding-inline: 10px;
       margin: 0 0 12px; min-height: 44px; color: var(--blinker-text-secondary); font-size: 14px; }
-    .import-notice button { flex: none; min-width: 44px; min-height: 44px; background: transparent; }
+    p.import-notice { justify-content: center; font-size: 13px; }
+    .import-notice button { flex: none; margin-inline-start: 8px; min-width: 44px; min-height: 44px; background: transparent; }
   `],
 })
 export class LegacyImportCards implements OnInit {
@@ -53,8 +54,15 @@ export class LegacyImportCards implements OnInit {
     for (const { logicalDeviceId: id } of bySource.values()) {
       if (id) links.set(id, (links.get(id) ?? 0) + 1);
     }
-    return [...bySource.values()].filter(({ logicalDeviceId: id }) =>
-      !id || !represented.has(id) || links.get(id) !== 1);
+    // Registration may arrive before the directory. Keep those sources ahead
+    // of unconnected imports without modifying the sync or card editor order.
+    const linked: LegacyImportRecord[] = [], pending: LegacyImportRecord[] = [];
+    for (const record of bySource.values()) {
+      const id = record.logicalDeviceId;
+      if (!id) pending.push(record);
+      else if (!represented.has(id) || links.get(id) !== 1) linked.push(record);
+    }
+    return linked.concat(pending);
   })), { requireSync: true });
   readonly empty = computed(() => this.state() === 'ready' && !this.cards().length);
   private loading?: { epoch: number; account?: string };

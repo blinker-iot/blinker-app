@@ -93,6 +93,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   private aliasEditor?: { session: AliasSession; original: DeviceDisplayMetadata };
   private pendingAliasRead?: AliasSession;
   private pageActive = true;
+  private appActive = true;
 
   get canEditAliases(): boolean {
     return this.pageActive && !this.destroyed && !this.loading && this.writable && !!this.snapshot?.manifestFingerprint
@@ -226,6 +227,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
   editing?: StyleDraft;
+  openingStyle?: { key: string };
   styleHint?: { key: string; message: string };
 
   @ViewChild('styleMessage')
@@ -235,6 +237,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   private connection?: DeviceUiConnection;
+  private connectionContext?: DeviceV2AccountContext;
   private connectionAttempt?: 'pending' | 'ready' | 'failed';
   private stateSubscription?: Subscription;
   private readonly subscriptions = new Subscription();
@@ -273,6 +276,47 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       : this.connectionAttempt === 'failed' ? '暂未连上设备' : '设备功能尚未同步';
     if (this.editing) return state + '，暂时无法保存。';
     return state + (this.snapshot?.fromCache ? '，仅可查看缓存。' : '。');
+  }
+
+  get canReconnect(): boolean {
+    return this.connectionAttempt === 'failed' && !!this.connectionHint && this.connectionAllowed();
+  }
+
+  reconnect(): void {
+    if (this.canReconnect) this.openConnection();
+  }
+
+  private connectionAllowed(): boolean {
+    const context = this.connectionContext;
+    const device = this.device;
+    if (!context || context.authority !== API.BASE_URL || !this.appActive || !this.pageActive || this.destroyed
+      || this.snapshot?.accessInvalidated || !device || this.data.getDevice(this.id) !== device
+      || device.config.mode !== 'bbp2' || device.config.disabled || device.config.isShared) return false;
+    try { assertDeviceV2AccountContext(this.data, context); return true; }
+    catch { return false; }
+  }
+
+  private openConnection(): void {
+    if (!this.connectionAllowed()) return;
+    if (this.connection && !this.connection.signal?.aborted && this.connectionAttempt !== 'failed') return;
+    this.closeConnection();
+    const connection = this.connection = this.deviceUi.openConnection(this.id);
+    this.connectionAttempt = 'pending';
+    const settle = (state: 'ready' | 'failed') => {
+      if (this.destroyed || this.connection !== connection) return;
+      this.connectionAttempt = state;
+      this.cd.markForCheck();
+    };
+    void connection.ready.then(() => settle('ready'), () => settle('failed'));
+    void connection.closed?.then(() => settle('failed'));
+    this.cd.markForCheck();
+  }
+
+  private closeConnection(): void {
+    const previous = this.connection;
+    this.connection = undefined;
+    this.connectionAttempt = undefined;
+    if (previous && !previous.signal?.aborted) previous.close();
   }
 
   private fieldName(field: DeviceUiEndpoint, title?: string): string {
@@ -366,6 +410,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   ngOnInit(): void {
+    // DeviceUiPort retires page connections on pause, even if Ionic leaves
+    // this route mounted. Resume only the connection, keeping the draft.
+    this.subscriptions.add(this.deviceUi.appActive?.subscribe(active => {
+      if (this.appActive === active) return;
+      this.appActive = active;
+      if (active) this.openConnection();
+      else this.closeConnection();
+    }));
     this.subscriptions.add(this.data.deviceDataLoader.subscribe(loaded => {
       if (loaded && !this.device) void this.load();
       else if (this.device) {
@@ -392,6 +444,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async load(): Promise<void> {
+    this.openingStyle = undefined;
     this.styleHint = undefined;
     const device = this.data.getDevice(this.id) as BlinkerDevice | undefined;
     if (!device || device.config.mode !== 'bbp2' || device.config.isShared) {
@@ -415,11 +468,14 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           const changed = this.snapshot?.manifestFingerprint !== snapshot.manifestFingerprint;
           this.snapshot = snapshot;
           if (changed || !this.writable) {
+            this.openingStyle = undefined;
             this.styleHint = undefined;
             this.resetAliases();
           }
           if (snapshot.accessInvalidated) {
             this.accessGeneration++;
+            this.connectionContext = undefined;
+            this.closeConnection();
             this.consoleRevision = undefined;
             this.consoleContext = undefined;
             this.editing = undefined;
@@ -429,18 +485,11 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
           }
           this.cd.markForCheck();
         });
-        if (!this.accessCurrent(access)) return;
-        const connection = this.connection = this.deviceUi.openConnection(this.id);
-        this.connectionAttempt = 'pending';
-        const settle = (state: 'ready' | 'failed') => {
-          if (this.destroyed || this.connection !== connection) return;
-          this.connectionAttempt = state;
-          this.cd.markForCheck();
-        };
-        void connection.ready.then(() => settle('ready'), () => settle('failed'));
       }
 
       if (!this.accessCurrent(access)) return;
+      this.connectionContext = context;
+      this.openConnection();
       let config: { hiddenEndpointKeys?: string[] } | undefined;
       let record: DeviceV2PageLayoutRecord | null;
       if (cloudConsole(device)) {
@@ -465,6 +514,10 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         const denied = error instanceof ConsoleEditDenied
           || (error instanceof GatewayHttpError && error.httpStatus === 403)
           || (error instanceof HttpErrorResponse && error.status === 403);
+        if (denied) {
+          this.connectionContext = undefined;
+          this.closeConnection();
+        }
         this.error = denied ? '当前账号没有组件配置权限。' : '读取组件配置失败，请重试。';
       }
     } finally {
@@ -481,6 +534,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     const previouslyVisible = !hidden.has(key);
     const consoleRevision = this.consoleRevision;
     if (visible === previouslyVisible) return;
+    this.openingStyle = undefined;
     this.styleHint = undefined;
 
     this.saving = true;
@@ -497,7 +551,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         // refresh which would silently replace this operation's CAS base.
         const record = cloudConsole(device)
           ? this.layout ? { layout: this.layout, revision: this.layout.revision, manifestFingerprint: this.layout.manifestFingerprint } : null
-          : await this.readLayout();
+          : await this.layouts.get(this.id);
         assertDeviceV2AccountContext(this.data, context);
         if (!this.accessCurrent(access)) return;
         // Empty layouts render automatically. Persisting just the unhidden
@@ -588,16 +642,36 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   async openStyle(key: string): Promise<void> {
-    if (this.editing || this.saving || !this.writable || !this.pageActive || this.destroyed) return;
+    const device = this.device;
+    if (!device || this.editing || this.saving || this.loading || !this.configReady || !this.writable
+      || !this.pageActive || this.destroyed || this.openingStyle?.key === key) return;
+    // The user can select another row (even A → B → A) before this read returns.
+    // Check the request itself before installing its Console or showing a draft.
+    const pending = this.openingStyle = { key };
     this.styleHint = undefined;
     this.error = '';
     const access = this.accessGeneration;
     try {
       const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-      const { layout, revision } = await this.editableLayout();
+      let record: DeviceV2PageLayoutRecord | null;
+      let source: DeviceConsole | undefined;
+      if (cloudConsole(device)) {
+        source = await this.consoles.get(this.id);
+        record = consoleLayout(source);
+      } else {
+        record = await this.layouts.get(this.id);
+      }
+      if (this.openingStyle !== pending || !this.accessCurrent(access) || !this.pageActive || !this.writable
+        || this.data.getDevice(this.id) !== device || this.device !== device) return;
       assertDeviceV2AccountContext(this.data, context);
+      if (source) this.acceptCloudConsole(device, source, context);
+      this.layout = record?.layout;
+      if (device.config.hiddenEndpointKeys?.includes(key)) {
+        this.styleHint = { key, message: '该字段已隐藏，重新显示后可修改样式。' };
+        return;
+      }
+      const { layout, revision } = this.editableLayout(record);
       const widget = layout.widgets.find(item => item.endpointKey === key);
-      if (!this.accessCurrent(access) || !this.pageActive || this.editing || !this.writable) return;
       if (!widget) {
         this.styleHint = {
           key,
@@ -609,8 +683,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       }
       this.editing = { widget, layout, revision, consoleRevision: this.consoleRevision, context };
     } catch {
-      if (this.accessCurrent(access)) this.error = '读取组件布局失败，请重试。';
+      if (this.openingStyle === pending && this.accessCurrent(access)) this.error = '读取组件布局失败，请重试。';
     } finally {
+      if (this.openingStyle === pending) this.openingStyle = undefined;
       if (!this.destroyed) this.cd.markForCheck();
     }
   }
@@ -730,9 +805,8 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   // The stored layout for the current Manifest, or a fresh default one.
-  private async editableLayout(): Promise<{ layout: PageLayout; revision: number }> {
+  private editableLayout(record: DeviceV2PageLayoutRecord | null): { layout: PageLayout; revision: number } {
     const snapshot = this.snapshot!;
-    const record = await this.readLayout();
     if (!record?.layout.widgets.length) {
       const layout = generateAutomaticPageLayout(snapshot, record?.layout.style ?? 'natural', this.device?.config.hiddenEndpointKeys);
       return { layout: { ...layout, revision: record?.revision ?? 1 }, revision: record?.revision ?? 0 };
@@ -741,12 +815,6 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       ? record.layout
       : migratePageLayout(record.layout, snapshot);
     return { layout: { ...layout, widgets: [...layout.widgets] }, revision: record.revision };
-  }
-
-  private async readLayout(): Promise<DeviceV2PageLayoutRecord | null> {
-    if (!cloudConsole(this.device)) return this.layouts.get(this.id);
-    const context = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-    return consoleLayout(await this.readCloudConsole(context));
   }
 
   private async readCloudConsole(context: DeviceV2AccountContext): Promise<DeviceConsole> {
@@ -800,14 +868,15 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   ionViewWillEnter(): void {
     this.pageActive = true;
     if (this.device && !this.loading) void this.load();
+    else if (this.loading) this.openConnection();
   }
 
   ionViewDidLeave(): void {
     this.pageActive = false;
+    this.openingStyle = undefined;
     if (this.editing?.conflicted) this.editing = { ...this.editing, reading: false, latest: undefined };
     this.resetAliases();
-    this.connection?.close();
-    this.connection = undefined;
+    this.closeConnection();
   }
 
   ngOnDestroy(): void {
@@ -816,6 +885,6 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
     this.releaseEditorViewport?.();
     this.subscriptions.unsubscribe();
     this.stateSubscription?.unsubscribe();
-    this.connection?.close();
+    this.closeConnection();
   }
 }

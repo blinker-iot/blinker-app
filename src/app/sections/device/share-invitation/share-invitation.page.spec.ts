@@ -1,5 +1,6 @@
 import { signal } from '@angular/core';
-import { of, throwError } from 'rxjs';
+import { HttpResponse } from '@angular/common/http';
+import { BehaviorSubject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
@@ -9,7 +10,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
   function fixture() {
     const result = { logicalDeviceId: 'device-one', share: { state: 'active', shareId: 'grant-a', version: 2 }, realtimeRefreshPending: true };
     const flow = { state: signal<any>({ phase: 'preview' }), refresh: vi.fn(), clear: vi.fn(),
-      stage: vi.fn().mockReturnValue(true), code: null,
+      stage: vi.fn().mockReturnValue(true), decline: vi.fn(), code: null,
       accept: vi.fn(async () => { flow.state.set({ phase: 'accepted', result }); }) };
     const data: any = { sessionEpoch: 1, deviceLoadError: { value: null },
       share: { received: [{ logicalDeviceId: 'device-one', share: { ...result.share } }] },
@@ -18,9 +19,59 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     const nav = { navigateForward: vi.fn().mockResolvedValue(true), navigateBack: vi.fn() };
     const route = { snapshot: { paramMap: { get: vi.fn().mockReturnValue(null) } } };
     const router = { url: '/home/device' };
-    const page = new ShareInvitationPage(flow as any, users as any, data, nav as any, route as any, router as any);
-    return { page, flow, result, data, users, nav, route, router };
+    const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
+    const page = new ShareInvitationPage(flow as any, users as any, data, nav as any, route as any, router as any,
+      { active } as any, cd as any);
+    return { page, flow, result, data, users, nav, route, router, active, cd };
   }
+  it.each([true, false])('retires an expired pending preview before either action (targeted=%s)', async targeted => {
+    vi.useFakeTimers();
+    const f = fixture(), preview = { state: 'pending', targeted, expiresAt: Date.now() + 1000 };
+    try {
+      f.flow.state.set({ phase: 'preview', preview });
+      f.page.ngOnInit();
+      f.page.ngDoCheck();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.page.previewExpired).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      expect(f.page.previewExpired).toBe(true);
+      await f.page.accept();
+      if (targeted) await f.page.decline();
+      expect(f.flow.accept).not.toHaveBeenCalled();
+      expect(f.flow.decline).not.toHaveBeenCalled();
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      f.flow.state.set({ phase: 'preview', preview: { ...preview, state: 'accepted', currentShare: f.result.share } });
+      expect(f.page.previewExpired).toBe(false);
+      await f.page.accept();
+      expect(f.flow.accept).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rechecks a suspended invitation before the next tap and cancels timers on exit', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), preview = { state: 'pending', targeted: true, expiresAt: Date.now() + 1000 };
+    try {
+      f.flow.state.set({ phase: 'preview', preview });
+      f.page.ngOnInit();
+      f.page.ngDoCheck();
+      f.active.next(false);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      f.active.next(true);
+      await f.page.decline();
+      expect(f.flow.decline).not.toHaveBeenCalled();
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      f.flow.state.set({ phase: 'preview', preview: { ...preview, expiresAt: Date.now() + 1000 } });
+      f.page.ngDoCheck();
+      f.page.ionViewWillLeave();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
   it('opens the existing device page after directory refresh and does not put proof in the route', async () => {
     const f = fixture(); await f.page.accept();
     expect(f.users.getAllInfo).toHaveBeenCalledOnce();
@@ -34,20 +85,26 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     await f.page.openDevice(); expect(f.flow.accept).toHaveBeenCalledOnce();
     expect(f.nav.navigateForward).toHaveBeenCalledOnce();
   });
-  it('does not enter a cached card when the profile loads but the device directory fails', async () => {
+  it.each(['unavailable', 'empty', 'confirmed'])('does not enter a cached card when the owner directory fails (shares %s)', async shares => {
     const f = fixture();
     const data = new DataService();
     vi.spyOn(data, 'auth', 'get').mockReturnValue({ uuid: 'receiver', accessToken: 'test' } as any);
+    const entry = { ...f.data.share.received[0], name: 'Lamp', tenantId: 'lab', deviceType: 'ble', cloudEnabled: true,
+      cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+      share: { ...f.result.share, role: 'viewer', commandEndpointKeys: null, createdAt: 1, updatedAt: 2 } };
     const http = { get: (url: string) => {
       if (url === API.AUTH.ME) return of({ data: { id: 'receiver' } });
       if (url === API.DEVICE_V2.LIST) return throwError(() => new Error('directory unavailable'));
-      return of({ data: { devices: [] } });
+      if (url === API.ACCOUNT.REGIONS) return of({ data: { revision: 0, order: [], rooms: {} } });
+      if (shares === 'unavailable') return throwError(() => new Error('shares unavailable'));
+      return of(new HttpResponse({ body: { status: 200, data: { devices: shares === 'confirmed' ? [entry] : [] } } }));
     } };
     const users = new UserService(http as any, data, { hideLoading: vi.fn() } as any);
-    data.loadGatewayData({ id: 'receiver' } as any, [], f.data.share.received, false);
+    data.loadGatewayData({ id: 'receiver' } as any, [], [entry], false);
     const page = new ShareInvitationPage(f.flow as any, users, data, f.nav as any, f.route as any, f.router as any);
     await page.accept();
-    expect(data.getDevice('device-one')?.data.shareId).toBe('grant-a');
+    if (shares === 'empty') expect(data.device.list).toEqual([]);
+    else expect(data.getDevice('device-one')?.data.shareId).toBe('grant-a');
     expect(data.deviceLoadError.value).toBeInstanceOf(Error);
     expect(f.nav.navigateForward).not.toHaveBeenCalled();
     expect(page.openError).toContain('未刷新');
@@ -110,6 +167,45 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     const task = f.page.openDevice(); f.data.sessionEpoch++; resolve(true); await task;
     expect(f.nav.navigateForward).not.toHaveBeenCalled();
   });
+  it('does not reopen the device if acceptance finishes during the back transition', async () => {
+    const f = fixture();
+    let resolve!: () => void;
+    f.flow.accept.mockImplementationOnce(async () => {
+      await new Promise<void>(done => { resolve = done; });
+      f.flow.state.set({ phase: 'accepted', result: f.result });
+    });
+    f.page.ionViewWillEnter();
+    const pending = f.page.accept();
+    f.page.ionViewWillLeave();
+    resolve();
+    await pending;
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    f.page.ionViewDidLeave();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+  });
+
+  it('ignores the directory response during page exit, then allows a fresh entry', async () => {
+    const f = fixture();
+    let resolve!: (value: boolean) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    f.flow.state.set({ phase: 'accepted', result: f.result });
+    f.page.ionViewWillEnter();
+    const read = f.page.openDevice();
+    f.page.ionViewWillLeave();
+    resolve(true);
+    await read;
+    await f.page.openDevice();
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.page.opening).toBe(false);
+    f.page.ionViewWillEnter();
+    await f.page.openDevice();
+    expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+  });
+
   it('preserves pending input for login, but clears it when otherwise leaving the confirmation page', () => {
     const f = fixture(); f.page.login(); f.page.ionViewDidLeave();
     expect(f.flow.clear).not.toHaveBeenCalled();

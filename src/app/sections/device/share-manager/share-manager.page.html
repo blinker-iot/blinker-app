@@ -1,11 +1,11 @@
 <ion-header>
   <ion-toolbar>
     <ion-buttons slot="start">
-      <ion-back-button text="" [defaultHref]="authenticated ? '/home/profile' : '/login'" />
+      <ion-back-button text="" [defaultHref]="defaultBackHref" />
     </ion-buttons>
     <ion-title>{{ 'MENU.DEVICE_SHARING' | translate }}</ion-title>
     <ion-buttons slot="end">
-      <ion-button aria-label="打开分享链接" title="打开分享链接" (click)="showAcceptInvitation()">
+      <ion-button [attr.aria-label]="'SHARE_OVERVIEW.OPEN_LINK' | translate" [attr.title]="'SHARE_OVERVIEW.OPEN_LINK' | translate" (click)="showAcceptInvitation()">
         <i class="fa-light fa-plus" aria-hidden="true"></i>
       </ion-button>
     </ion-buttons>
@@ -14,16 +14,17 @@
 
 <ion-content [fullscreen]="true">
   <main class="sharing-page">
+    @let invitations = pendingInvitations;
     @if (authenticated) {
-      <div class="share-categories" role="group" aria-label="设备共享分类">
+      <div class="share-categories" role="group" [attr.aria-label]="'SHARE_OVERVIEW.TABS' | translate">
         <button type="button" [class.selected]="tab === 'sharing'"
-          [attr.aria-pressed]="tab === 'sharing'" (click)="changeTab('sharing')">我的设备</button>
+          [attr.aria-pressed]="tab === 'sharing'" (click)="changeTab('sharing')">{{ 'SHARE_OVERVIEW.MINE' | translate }}</button>
         <button type="button" [class.selected]="tab === 'received'"
           [attr.aria-pressed]="tab === 'received'" (click)="changeTab('received')">
-          分享给我
-          @if (pendingInvitations.length) {
-            <span class="invitation-count" [attr.aria-label]="pendingInvitations.length + ' 条待处理邀请'">
-              {{ pendingInvitations.length }}{{ invitationCursor ? '+' : '' }}
+          {{ 'SHARE_OVERVIEW.RECEIVED' | translate }}
+          @if (invitations.length) {
+            <span class="invitation-count" [attr.aria-label]="'SHARING.PENDING_COUNT' | translate: { count: invitations.length }">
+              {{ invitations.length }}{{ invitationCursor ? '+' : '' }}
             </span>
           }
         </button>
@@ -32,67 +33,77 @@
 
     @if (loadError) {
       <p class="error-notice" role="alert">
-        {{ loadError }} <button type="button" class="text-action" (click)="loadShares()">重试</button>
+        {{ loadError }} <button type="button" class="text-action" (click)="loadShares()">{{ 'SHARE_OVERVIEW.RETRY' | translate }}</button>
       </p>
     }
 
     @if (loaded) {
       @if (authenticated && tab === 'sharing') {
         @if (shareableDeviceList.length) {
-          <section class="device-list" aria-label="我的设备">
+          <section class="device-list" [attr.aria-label]="'SHARE_OVERVIEW.MINE' | translate">
             @for (deviceId of shareableDeviceList; track deviceId) {
               @let memberCount = activeShareCount(deviceId);
+              @let pendingCount = pendingShareCount(deviceId);
               <a class="device-row" [routerLink]="['/share-manager', deviceId]">
                 <span class="device-image"><b-device-img [deviceId]="deviceId" /></span>
                 <span class="device-copy">
                   <strong>{{ deviceDataDict[deviceId]?.config?.customName }}</strong>
-                  <small [class.has-members]="memberCount">{{ memberCount ? memberCount + ' 位成员' : '未添加成员' }}</small>
+                  <small [class.has-members]="memberCount">
+                    @if (memberCount || pendingCount) {
+                      {{ 'SHARING.MEMBER_COUNT' | translate: { count: memberCount } }}
+                      @if (pendingCount) {
+                        {{ ' · ' }}{{ 'SHARING.PENDING_COUNT' | translate: { count: pendingCount } }}
+                      }
+                    } @else {
+                      {{ 'SHARING.NO_MEMBERS' | translate }}
+                    }
+                  </small>
                 </span>
                 <i class="fa-light fa-chevron-right row-arrow" aria-hidden="true"></i>
               </a>
             }
           </section>
         } @else {
-          <div class="empty-state"><p>暂无可共享设备</p><small>绑定设备后可在这里管理共享</small></div>
+          <div class="empty-state"><p>{{ 'SHARE_OVERVIEW.NO_DEVICES' | translate }}</p><small>{{ 'SHARE_OVERVIEW.ADD_FIRST' | translate }}</small></div>
         }
       } @else {
         @if (authenticated) {
-          @if (pendingInvitations.length || invitationsLoading || invitationError) {
+          @if (invitations.length || invitationCursor || invitationsLoading || invitationError) {
             <section class="share-section pending-invitations" aria-labelledby="pending-invitations-title">
-              <div class="section-heading"><h2 id="pending-invitations-title">待处理邀请</h2></div>
+              <div class="section-heading"><h2 id="pending-invitations-title">{{ 'SHARE_OVERVIEW.INVITATIONS' | translate }}</h2></div>
 
               @if (invitationError) {
                 <p class="error-notice" role="alert">
-                  {{ invitationError }} <button type="button" class="text-action" (click)="loadPendingInvitations()">重试</button>
+                  {{ invitationError }} <button type="button" class="text-action" (click)="loadPendingInvitations()">{{ 'SHARE_OVERVIEW.RETRY' | translate }}</button>
                 </p>
               }
 
-              @if (pendingInvitations.length) {
+              @if (invitations.length) {
                 <div class="device-list">
-                  @for (item of pendingInvitations; track item.invitationId) {
+                  @for (item of invitations; track item.invitationId) {
                     <button type="button" class="device-row" (click)="openPendingInvitation(item.invitationId)">
                       <span class="device-image invitation-icon"><i class="fa-light fa-envelope" aria-hidden="true"></i></span>
                       <span class="device-copy">
                         <strong>{{ item.deviceName }}</strong>
-                        <small>{{ roleLabel(item.role) }}{{ item.canEditConsole ? ' · 可编辑' : '' }}</small>
+                        <small>{{ roleLabel(item.role) }}{{ item.canEditConsole ? ' · ' + ('SHARE_OVERVIEW.EDITABLE' | translate) : '' }}</small>
                       </span>
-                      <span class="invitation-action">查看</span>
+                      <span class="invitation-action">{{ 'SHARE_OVERVIEW.VIEW' | translate }}</span>
                       <i class="fa-light fa-chevron-right row-arrow" aria-hidden="true"></i>
                     </button>
                   }
                 </div>
               }
 
-              @if (invitationsLoading) { <div class="inline-loading" role="status" aria-label="正在加载邀请"><ion-spinner name="crescent" /></div> }
+              @if (invitationsLoading) { <div class="inline-loading" role="status" [attr.aria-label]="'SHARE_OVERVIEW.LOADING_INVITES' | translate"><ion-spinner name="crescent" /></div> }
               @if (invitationCursor) {
                 <button type="button" class="text-action load-more" [disabled]="invitationsLoading"
-                  (click)="loadPendingInvitations(true)">加载更多</button>
+                  (click)="loadPendingInvitations(true)">{{ 'SHARE_OVERVIEW.MORE' | translate }}</button>
               }
             </section>
           }
 
           <section class="share-section received-devices" aria-labelledby="received-devices-title">
-            <div class="section-heading"><h2 id="received-devices-title">已接收设备</h2></div>
+            <div class="section-heading"><h2 id="received-devices-title">{{ 'SHARE_OVERVIEW.JOINED' | translate }}</h2></div>
             @if (receivedDevices.length) {
               <div class="device-list">
                 @for (item of receivedDevices; track item.logicalDeviceId) {
@@ -101,55 +112,55 @@
                       <span class="device-image"><b-device-img [deviceId]="item.logicalDeviceId" /></span>
                       <span class="device-copy">
                         <strong>{{ item.name }}</strong>
-                        <small>{{ roleLabel(item.share.role) }}{{ item.share.canEditConsole ? ' · 可编辑' : '' }}</small>
+                        <small>{{ roleLabel(item.share.role) }}{{ item.share.canEditConsole ? ' · ' + ('SHARE_OVERVIEW.EDITABLE' | translate) : '' }}</small>
                       </span>
                     </a>
                     <button type="button" class="text-action leave-action" [disabled]="!!busyDeviceId"
-                      [attr.aria-label]="'退出 ' + item.name + ' 的共享'" (click)="leaveShare(item.logicalDeviceId, item.share.shareId)">退出</button>
+                      [attr.aria-label]="'SHARE_OVERVIEW.LEAVE_LABEL' | translate: { name: item.name }" (click)="leaveShare(item.logicalDeviceId, item.share.shareId)">{{ 'SHARE_OVERVIEW.LEAVE' | translate }}</button>
                   </div>
                 }
               </div>
             } @else {
-              <div class="empty-state"><p>暂无接收的设备</p><small>点击右上角 + 打开分享链接</small></div>
+              <div class="empty-state"><p>{{ 'SHARE_OVERVIEW.NO_RECEIVED' | translate }}</p><small>{{ 'SHARE_OVERVIEW.PLUS_HINT' | translate }}</small></div>
             }
           </section>
         }
 
         <section class="share-section local-bookmarks" aria-labelledby="local-bookmarks-title">
           <div class="section-heading">
-            <h2 id="local-bookmarks-title">本机收藏 <span>仅保存在本机</span></h2>
-            @if (!authenticated) { <button type="button" class="text-action" (click)="login()">登录</button> }
+            <h2 id="local-bookmarks-title">{{ 'SHARE_OVERVIEW.BOOKMARKS' | translate }} <span>{{ 'SHARE_OVERVIEW.LOCAL_ONLY' | translate }}</span></h2>
+            @if (!authenticated) { <button type="button" class="text-action" (click)="login()">{{ 'SHARE_OVERVIEW.LOGIN' | translate }}</button> }
           </div>
-          <p class="section-note">公开设备的只读入口，不代表已加入账号共享。</p>
+          <p class="section-note">{{ 'SHARE_OVERVIEW.PUBLIC_HINT' | translate }}</p>
 
           @if (bookmarks.error()) {
             <p class="error-notice" role="alert">
-              {{ bookmarks.error() }} <button type="button" class="text-action" (click)="bookmarks.load()">重试</button>
+              {{ 'SHARE_OVERVIEW.BOOKMARKS_FAILED' | translate }} <button type="button" class="text-action" (click)="bookmarks.load()">{{ 'SHARE_OVERVIEW.RETRY' | translate }}</button>
             </p>
           } @else if (bookmarks.loading()) {
-            <div class="inline-loading" role="status" aria-label="正在加载收藏"><ion-spinner name="crescent" /></div>
+            <div class="inline-loading" role="status" [attr.aria-label]="'SHARE_OVERVIEW.LOADING_BOOKMARKS' | translate"><ion-spinner name="crescent" /></div>
           } @else if (bookmarks.items().length) {
             <div class="device-list">
               @for (item of bookmarks.items(); track item.region + ':' + item.logicalDeviceId) {
                 <div class="device-entry">
                   <a class="device-row" [routerLink]="['/s', item.token]" [queryParams]="{ region: item.region }">
                     <span class="device-image"><i class="fa-light fa-bookmark" aria-hidden="true"></i></span>
-                    <span class="device-copy"><strong>{{ item.name }}</strong><small>{{ item.region }} · 公开设备 · 仅查看</small></span>
+                    <span class="device-copy"><strong>{{ item.name }}</strong><small>{{ item.region }} · {{ 'SHARE_OVERVIEW.PUBLIC' | translate }} · {{ 'SHARE_OVERVIEW.READ_ONLY' | translate }}</small></span>
                   </a>
                   <button type="button" class="remove-action" (click)="removePublicDevice(item.logicalDeviceId, item.region)"
-                    [attr.aria-label]="'移除 ' + item.region + ' ' + item.name + ' 的本机收藏'">
+                    [attr.aria-label]="'SHARE_OVERVIEW.REMOVE_LABEL' | translate: { region: item.region, name: item.name }">
                     <i class="fa-light fa-xmark" aria-hidden="true"></i>
                   </button>
                 </div>
               }
             </div>
           } @else {
-            <div class="empty-state"><p>暂无收藏</p></div>
+            <div class="empty-state"><p>{{ 'SHARE_OVERVIEW.NO_BOOKMARKS' | translate }}</p></div>
           }
         </section>
       }
     } @else {
-      <div class="loading-state" role="status"><ion-spinner name="crescent" /><span>正在加载…</span></div>
+      <div class="loading-state" role="status"><ion-spinner name="crescent" /><span>{{ 'SHARE_OVERVIEW.LOADING' | translate }}</span></div>
     }
   </main>
 </ion-content>

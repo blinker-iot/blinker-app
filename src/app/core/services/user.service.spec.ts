@@ -57,9 +57,77 @@ describe('UserService API contracts', () => {
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ data: { devices: present ? [{ logicalDeviceId: 'ble_one', name: 'Sensor',
       deviceType: 'ble', cloudEnabled: true, state: 'active' }] : [] } });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
   }
+
+  const owner = { logicalDeviceId: 'owned', name: 'Sensor', deviceType: 'ble', cloudEnabled: true, state: 'active' };
+  const guest = { ...owner, logicalDeviceId: 'guest', tenantId: 'lab', cloudReachable: null,
+    cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+    share: { shareId: 'grant', role: 'operator', version: 1, createdAt: 1, updatedAt: 1,
+      state: 'active', commandEndpointKeys: null, canEditConsole: true } };
+
+  function respondToProfile(requests: ReturnType<typeof inventoryRequests>) {
+    requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
+  }
+
+  it.each(['partial', 'truncated', 'unavailable'])('retains only verified owned cards for %s shared inventory', async kind => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [], [guest] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    if (kind === 'unavailable') requests.shared.flush({}, { status: 503, statusText: 'Unavailable' });
+    else if (kind === 'partial') requests.shared.flush({ status: 200, data: { devices: [guest] } },
+      { status: 206, statusText: 'Partial Content' });
+    else requests.shared.flush({ status: 200, data: { devices: [guest], nextCursor: 'another' } });
+    await expect(loading).resolves.toBe(true);
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.share.received).toEqual([]);
+    expect(dataService.ownedDeviceCount).toBe(1);
+    expect(dataService.configLoadError.value).toBeTruthy();
+    expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
+      row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+  it('keeps a previous owned card and quota on incomplete owner lookup', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [owner] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.shared.flush({ status: 200, data: { devices: [] } });
+    requests.owned.flush({ status: 200, data: { devices: [], pagination: { totalCount: 1 } } });
+    await loading;
+    expect(dataService.deviceLoadError.value).toBeTruthy();
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.ownedDeviceCount).toBe(1);
+  });
+
+  it('applies verified share removals even during an owner outage without replacing the live owner', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [owner] as any, [guest] as any);
+    const existing = dataService.getDevice('owned');
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({}, { status: 503, statusText: 'Unavailable' });
+    requests.shared.flush({ status: 200, data: { devices: [{ ...guest, logicalDeviceId: 'other' }] } });
+    await loading;
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.getDevice('owned')).toBe(existing);
+    expect(dataService.ownedDeviceCount).toBe(1);
+    expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
+      row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+  it('does not reintroduce a removed grant while the owner lookup is still pending', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [], [guest] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.shared.flush({ status: 200, data: { devices: [guest] } });
+    dataService.removeReceivedShareCard('guest', 'grant');
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    await loading;
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.share.received).toEqual([]);
+  });
 
   it.each(['logout', 'account-switch'])('does not refill a successor after a late inventory %s', async action => {
     const loading = service.getAllInfo(), requests = inventoryRequests();
@@ -106,7 +174,7 @@ describe('UserService API contracts', () => {
     requests.regions.flush({ message: 'Unavailable' }, { status: 503, statusText: 'Unavailable' });
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ data: { devices: [] } });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.configLoadError.value).toMatchObject({ status: 503 });
     expect(dataService.auth?.uuid).toBe('legacy-uuid');
@@ -119,7 +187,7 @@ describe('UserService API contracts', () => {
     const loading = service.getAllInfo(), requests = inventoryRequests();
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ message: 'Unavailable' }, { status: 503, statusText: 'Unavailable' });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.deviceLoadError.value).toMatchObject({ status: 503 });
@@ -172,6 +240,7 @@ describe('UserService API contracts', () => {
       status: 200,
       data: { devices: [{
         logicalDeviceId: 'device_shared',
+        cloudEnabled: true,
         tenantId: 'tenant-shared',
         name: 'Shared lamp',
         deviceType: 'diy',

@@ -1,7 +1,15 @@
 <section aria-label="旧版组件预览">
   @if (entries.length) {
-    <div class="canvas" [class.standalone]="!offerApply">
+    <div class="canvas" [class.standalone]="!offerApply"
+         [class.with-image]="!offerApply && !!skin.background.img && skin.headerStyle === 'dark'">
       @if (!offerApply) {
+        @if (skin.background.img) {
+          <div class="preview-frame" aria-hidden="true">
+            <div class="preview-background" [class.full]="skin.background.isFull" [class.offline]="offline">
+              <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+            </div>
+          </div>
+        }
         <div class="preview-heading">
           <strong>{{ deviceName || '旧版界面' }}</strong>
           <span>（预览）</span>
@@ -32,26 +40,40 @@
         <p>基础布局免费。使用 AI 会消耗额度。</p>
       </div>
     }
+  } @else if (renewing) {
+    <p role="status">正在更新登录状态，暂时保留当前预览。</p>
   } @else if (active && !message) {
     <p>暂时没有可显示的设备能力。读取到开关、数值或文字后，这里会自动生成组件。</p>
   }
   @if (message) { <p class="notice" role="status">{{ message }}</p> }
+  @if (copyMessage) { <p class="notice" role="status">{{ copyMessage }}</p> }
+  @if (copyWithoutPhoto && entries.length && !copyMessage && layoutRows <= copyMaxRows) {
+    <p class="notice">复制时会移除自定义背景网址。当前预览和采用后的背景不变。</p>
+  }
   @if (layoutRows > copyMaxRows) {
     <p class="notice copy-warning" role="status">
       当前布局占 {{ layoutRows }} 行，原版点灯 App 最多支持 {{ copyMaxRows }} 行，请减少组件后再复制。
       @if (offerApply) { 新版 App 的旧版界面支持 200 行，仍可采用当前布局。 }
     </p>
   }
-  <div class="actions">
-    @if (offerApply) {
-      <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
-    }
-    @if (entries.length) {
-      <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">复制旧版配置</button>
+  @if (offerApply && confirmingReplacement) {
+    <p class="notice" role="alert">{{ replacementWarning }}背景会保留，点保存才会写入本机。</p>
+    <div class="actions">
+      <button type="button" class="primary confirm-replace" (click)="adopt(true)">确认替换</button>
+      <button type="button" class="cancel-replace" (click)="confirmingReplacement = undefined">取消</button>
+    </div>
+  } @else {
+    <div class="actions">
       @if (offerApply) {
-        <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
+        <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
       }
-    }
-  </div>
-  @if (offerApply && entries.length) { <p>采用后会替换编辑中的组件，点保存才会写入本机。</p> }
+      @if (entries.length) {
+        <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">{{ copyWithoutPhoto ? '仅复制组件' : '复制旧版配置' }}</button>
+        @if (offerApply) {
+          <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
+        }
+      }
+    </div>
+    @if (offerApply && entries.length) { <p>采用后会替换编辑中的组件，点保存才会写入本机。</p> }
+  }
 </section>

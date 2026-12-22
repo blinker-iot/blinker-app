@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import vm from 'node:vm';
-import { appOtaProfile } from './app-ota-profile.mjs';
-import { bc5Profile, cloudBetaEnvironment, verifyNativeInputs } from './sync-cloud-beta.mjs';
+import { appOtaProfile, nativeReadyTimeout } from './app-ota-profile.mjs';
+import { androidBetaName, bc5Profile, cloudBetaEnvironment, verifyNativeInputs } from './sync-cloud-beta.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -23,8 +23,8 @@ test('company test phones boot the idle guard without changing the regular beta 
   const build = JSON.parse(read('angular.json')).projects.app.architect.build;
   const profile = build.configurations['cloud-phone-qa'];
   const scripts = JSON.parse(read('package.json')).scripts;
-  assert.equal(scripts['build:cloud-phone-qa'], 'ng build app --configuration production,cloud-phone-qa');
-  assert.equal(scripts['prebuild:cloud-phone-qa'], 'pnpm run prebuild');
+  assert.equal(scripts['build:cloud-phone-qa'], 'node tools/build-webview80.mjs --configuration production,cloud-phone-qa --cloud-phone-sync');
+  assert.equal(scripts['prebuild:cloud-phone-qa'], undefined, 'the compatibility plan already builds both sub-apps');
   assert.equal(scripts['sync:cloud-phone-qa'], 'pnpm run build:cloud-phone-qa && node tools/sync-cloud-beta.mjs');
   assert.equal(profile.browser, 'src/main.phone-qa.ts');
   assert.match(read(profile.browser), /import '\.\/compat\/phone-qa-screen'/);
@@ -94,7 +94,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
     const sandbox = { exports: {}, process: { env }, require: name => {
       if (name === './tools/app-ota-profile.mjs') return { appOtaProfile };
       assert.equal(name, './tools/sync-cloud-beta.mjs');
-      return { bc5Profile };
+      return { androidBetaName, bc5Profile };
     } };
     vm.runInNewContext(compiled, sandbox);
     return sandbox.exports.default;
@@ -129,7 +129,7 @@ test('actual Capacitor config selects a parallel package with HTTPS and no argum
   assert.throws(() => verifyNativeInputs(sealed, plugins));
   assert.throws(() => config({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1' }));
   assert.throws(() => cloudBetaEnvironment({ BLINKER_WIFIPROV_SEALED_FIRST_INSTALL: '1', BLINKER_BC5_CANDIDATE: '1' }));
-  assert.equal(selected.appName, 'Blinker 内测');
+  assert.equal(selected.appName, androidBetaName());
   assert.throws(() => config({ BLINKER_APP_PROFILE: 'cloud-beta', BLINKER_LOCAL_CLEARTEXT: '1' }));
   assert.throws(() => config({ BLINKER_APP_PROFILE: 'unknown' }));
 });
@@ -159,6 +159,23 @@ test('Android beta stays separate from debug local trust and has a guarded nativ
   assert.doesNotMatch(gradle, /file\('src\/main\/assets/);
   assert.doesNotMatch(gradle, /android\.sourceSets\.beta/);
   assert.match(read('android/app/src/beta/AndroidManifest.xml'), /usesCleartextTraffic="false"/);
+});
+
+test('only the beta packaging gate checks the synced updater deadline against the native patch', () => {
+  const gradle = read('android/app/build.gradle');
+  const gate = gradle.match(/tasks\.register\('verifyCloudBetaConfig'\) \{[\s\S]*?\r?\n\}/)?.[0];
+  assert.ok(gate);
+  const policy = gate.match(/def expectedReadyTimeout = betaPatch >= (\d+) \? (\d+) : (\d+)/);
+  assert.ok(policy);
+  const [threshold, current, original] = policy.slice(1).map(Number);
+  for (const patch of [1, 2, 3, 999999]) {
+    const deadline = patch >= threshold ? current : original;
+    assert.equal(deadline, patch === 1 ? 30000 : 60000);
+    assert.equal(deadline, nativeReadyTimeout('cloud-beta', patch));
+  }
+  assert.match(gate, /def readyTimeout = config\.plugins\?\.CapacitorUpdater\?\.appReadyTimeout/);
+  assert.match(gate, /if \(!\(readyTimeout instanceof Integer\) \|\| readyTimeout != expectedReadyTimeout\) \{\s*throw new GradleException/);
+  assert.doesNotMatch(gradle.replace(gate, ''), /appReadyTimeout/);
 });
 
 test('beta references the fixed provisioning-only network policy without enabling global cleartext', () => {
@@ -212,4 +229,36 @@ test('system one-shot uses the existing owner without Google acquisition or anot
   const adapter = read('android/geolocation/src/main/kotlin/com/capacitorjs/plugins/geolocation/SystemLocationProvider.kt');
   assert.doesNotMatch(adapter, /FusedLocationProviderClient|LocationServices|postDelayed/);
   assert.match(adapter, /LocationRequestCompat\.Builder\(1000\)/);
+});
+
+test('the beta naming scheme increments only the patch and rejects ambiguous patch numbers', () => {
+  assert.equal(androidBetaName(), '点灯 测试3.0.' + JSON.parse(read('package.json')).blinkerBetaPatch);
+  assert.equal(androidBetaName(1), '点灯 测试3.0.1');
+  assert.equal(androidBetaName(10), '点灯 测试3.0.10');
+  for (const patch of [0, -1, 1.5, '01', null, 1000000]) assert.throws(() => androidBetaName(patch));
+});
+
+test('Android beta identifies itself in the GitHub chooser shared with older installations', () => {
+  const betaManifest = read('android/app/src/beta/AndroidManifest.xml');
+  const android = read('android/app/src/main/AndroidManifest.xml');
+  const label = (tag) => tag?.match(/android:label="([^"]+)"/)?.[1];
+  const application = betaManifest.match(/<application\b[^>]*>/)?.[0];
+  const activity = betaManifest.match(/<activity\b[^>]*android:name="tech\.diandeng\.iot\.MainActivity"[^>]*>/)?.[0];
+  assert.notEqual(label(activity), 'Blinker 内测', 'The previous package has this exact chooser label');
+  assert.equal(label(activity), '@string/blinker_beta_label');
+  const gradle = read('android/app/build.gradle');
+  assert.match(gradle, /onVariants\(selector\(\)\.withBuildType\("beta"\)\)/);
+  assert.match(gradle, /output\.versionCode\.set\(3000000 \+ betaPatch\)/);
+  assert.ok(gradle.includes('output.versionName.set("${betaVersion}-beta"'));
+  assert.ok(gradle.includes('resValue "string", "blinker_beta_label", "点灯 测试${betaVersion}"'));
+  assert.equal(label(application), label(activity));
+  // Android dispatches a registered public redirect. The client cannot
+  // invent a per-build callback without a corresponding provider change.
+  const github = android.match(/<data\b[^>]*android:path="\/github"[^>]*\/>/)?.[0];
+  const scheme = github?.match(/android:scheme="([^"]+)"/)?.[1];
+  const host = github?.match(/android:host="([^"]+)"/)?.[1];
+  assert.equal(scheme + '://' + host + '/github', 'tech.diandeng.iot://auth/github');
+  assert.match(read('src/app/core/services/auth.service.ts'),
+    /GITHUB_CALLBACK_URL = 'tech\.diandeng\.iot:\/\/auth\/github'/);
+  assert.doesNotMatch(betaManifest, /android:path="\/github"/);
 });

@@ -37,6 +37,28 @@ function createHarness() {
 }
 
 describe('DeviceService bbp2 DeviceUiPort adapter', () => {
+  it.each([false, true])('only restores shared access on the current card (replaced=%s)', async replaced => {
+    const card = { id: logicalDeviceId, deviceName: logicalDeviceId, cloudEnabled: true, data: { canCommand: false },
+      config: { mode: 'bbp2', isShared: true, canEditConsole: false, customName: 'Current' } };
+    const dict = { [logicalDeviceId]: card };
+    const { service } = createHarness();
+    Object.assign(service, {
+      dataService: { device: { dict }, sessionEpoch: 1 },
+      consoles: { get: vi.fn().mockResolvedValue({
+        logicalDeviceId, name: 'Response', revision: 7, uiConfig: {},
+        capabilities: { canCommand: true, canEditConsole: true, commandEndpointKeys: ['power'] },
+      }) },
+    });
+    const pending = service.loadDeviceConfig(card);
+    // Same grant and role, newly restricted permissions, shared config reference.
+    if (replaced) dict[logicalDeviceId] = { ...card, data: { canCommand: false } };
+    const result = await pending;
+    expect(card.config.canEditConsole).toBe(!replaced);
+    expect(card.config.customName).toBe(replaced ? 'Current' : 'Response');
+    expect(dict[logicalDeviceId].data.canCommand).toBe(!replaced);
+    expect(result).toEqual(replaced ? undefined : { component: 'DeviceV2' });
+  });
+
   it('does not queue a mixed read and Action behind connection preparation', async () => {
     const { deviceUi, service } = createHarness();
     deviceUi.connect.mockImplementation(() => new Promise(() => undefined));

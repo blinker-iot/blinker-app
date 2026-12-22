@@ -123,12 +123,50 @@
       </section>
 
       @let reviewing = submissionRecorded || submissionUnknown;
-      <div class="diagnostics-section">
+      <div class="diagnostics-section" #diagnosticsSection [class.hold-preview-height]="holdPreviewHeight">
         <div class="diagnostics-controls">
           <label class="diagnostics-choice"><input type="checkbox" name="includeDiagnostics" [(ngModel)]="includeDiagnostics" (ngModelChange)="onDiagnosticsChange()" [disabled]="formLocked" /><span>同步提交诊断日志</span></label>
-          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics()" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>刷新</button> }
+          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics('manual', diagnosticsSection)" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>{{ diagnosticsLoading ? '刷新中…' : '刷新' }}</button> }
         </div>
         @if (includeDiagnostics) {
+        @if (diagnosticsSnapshot?.viewport; as view) {
+        <section class="screen-summary" aria-label="屏幕参数">
+          <div class="screen-heading">
+            <strong>屏幕参数</strong>
+            @if (screenPreview; as screen) {
+              <span>{{ screen.width === screen.height ? '方屏' : screen.width > screen.height ? '横屏' : '竖屏' }}</span>
+            }
+          </div>
+          <dl>
+            @if (screenPreview; as screen) {
+              @if (screen.pixelWidth && screen.pixelHeight) {
+                <div><dt>屏幕分辨率</dt><dd>{{ screen.pixelWidth }} × {{ screen.pixelHeight }} px</dd></div>
+              }
+              <div><dt>逻辑屏幕</dt><dd>{{ screen.width }} × {{ screen.height }} CSS px</dd></div>
+            }
+            <div><dt>应用窗口</dt><dd>{{ view.width }} × {{ view.height }} CSS px</dd></div>
+            <div><dt>像素比</dt><dd>{{ view.pixelRatio }}×</dd></div>
+            @if (screenPreview; as screen) {
+              <div><dt>安全区边距</dt><dd>上 {{ screen.insetTop }}　右 {{ screen.insetRight }}　下 {{ screen.insetBottom }}　左 {{ screen.insetLeft }} </dd></div>
+            }
+          </dl>
+          <p class="screen-coverage">
+            @if (view.screen) {
+              日志包含上方屏幕参数。
+            } @else {
+              仅包含窗口尺寸和像素比。@if (screenPreview) { 其他参数仅在本机显示。 }
+              @if (!reviewing) {
+                @switch (screenLimitation) {
+                  @case ('timeout') { 检查超时，可刷新重试。 }
+                  @case ('unsupported') { 服务暂不支持详细参数。 }
+                  @case ('unavailable') { 暂时无法确认，可稍后刷新。 }
+                  @default { 可点“刷新”重新检查。 }
+                }
+              }
+            }
+          </p>
+        </section>
+        }
         <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>
         @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" [attr.aria-label]="reviewing ? '上次提交的诊断日志' : '将发送的诊断日志'">{{ diagnosticsPreview }}</pre> }
         }

@@ -225,6 +225,9 @@ export class ViewService {
   // Route shortcuts, app links and native notification taps through validated inputs.
   checkShortcut() {
     this.ntfyService.notificationActions$.subscribe(messageId => {
+      // The native tap is explicit user input outside the WebView. Background
+      // deliveries and inbox refreshes must leave the idle screen alone.
+      window.dispatchEvent(new Event('blinker-notification-tap'));
       const attempt = ++this.notificationAttempt;
       const sameDetail = () => {
         const url = this.router.url;

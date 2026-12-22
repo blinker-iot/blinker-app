@@ -101,12 +101,18 @@
 
         @for (theme of deviceThemes; track theme.id) {
         <button type="button" class="theme-option"
-          [attr.aria-pressed]="deviceTheme === theme.id" (click)="selectDeviceTheme(theme.id)">
+          [attr.aria-pressed]="!originalThemeSelected && deviceTheme === theme.id" (click)="selectDeviceTheme(theme.id)">
           <span class="theme-swatch" [attr.data-ui-theme]="theme.id" aria-hidden="true"><span></span><span></span><span></span></span>
           <span class="theme-copy"><strong>{{theme.name}}</strong><small>{{theme.caption}}</small></span>
-          <span class="theme-check" aria-hidden="true">{{deviceTheme === theme.id ? '✓' : ''}}</span>
+          <span class="theme-check" aria-hidden="true">{{!originalThemeSelected && deviceTheme === theme.id ? '✓' : ''}}</span>
         </button>
         }
+        <button type="button" class="theme-option" [disabled]="!originalThemeAvailable || panelEditing"
+          [attr.aria-pressed]="originalThemeSelected" (click)="selectOriginalTheme()">
+          <span class="theme-swatch" data-ui-theme="natural" aria-hidden="true"><span></span><span></span><span></span></span>
+          <span class="theme-copy"><strong>旧版2.0</strong><small>原版布局 · 独立保留</small></span>
+          <span class="theme-check" aria-hidden="true">{{originalThemeSelected ? '✓' : ''}}</span>
+        </button>
 
       </div>
       <p class="theme-save-hint" role="status">{{themeSaved ? '仅此设备' : '仅此设备 · 当前浏览器无法保存偏好'}}</p>

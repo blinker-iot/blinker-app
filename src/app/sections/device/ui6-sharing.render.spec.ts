@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { ChangeDetectorRef, Component, Input, TemplateRef, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { ActivatedRoute, provideRouter } from '@angular/router';
 import { AlertController, IonModal, NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { provideTranslateService } from '@ngx-translate/core';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { Subject } from 'rxjs';
 import { BDeviceImgComponent } from '../../core/components/b-device-img/b-device-img.component';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
@@ -25,6 +27,7 @@ import { ShareManagerPage } from './share-manager/share-manager.page';
 class DeviceImageStub { @Input() deviceId?: string; }
 
 const ID = 'ui6-owned-device', TOKEN = 'A'.repeat(43);
+const dictionary = JSON.parse(readFileSync(resolve('public/i18n/zh_cn/zh_cn.json'), 'utf8'));
 const originalDeployment = environment.deployment;
 const modalViews: { destroy(): void }[] = [];
 
@@ -34,7 +37,8 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
     hasLeftShare: () => false,
     authDataChanged: new Subject<void>(), deviceDataLoader: new Subject<boolean>(),
     device: { list: [ID], dict: { [ID]: device } }, share: { byDevice: {}, received: [] }, getDevice: vi.fn(() => device) };
-  const sharing = { listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
+  const sharing = { watchOwnerChanges: vi.fn(() => ({ unsubscribe: vi.fn() })),
+    listReceived: vi.fn(async () => []), listPendingInvitations: vi.fn(async () => ({ items: [], nextCursor: null })),
     listDevice: vi.fn(async () => ({ logicalDeviceId: ID, shares: [], invitations: [] })), createInvitation: vi.fn(),
     revokeShare: vi.fn(), leaveShare: vi.fn(), updateShare: vi.fn(), revokeInvitation: vi.fn(), getInvitation: vi.fn() };
   const invitation = { state: signal<any>({ phase: 'empty' }), refresh: vi.fn(), accept: vi.fn(), decline: vi.fn(),
@@ -55,6 +59,9 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
     { provide: DEVICE_CONSOLE_HOST, useValue: host }, { provide: AlertController, useValue: { create: vi.fn() } }] });
   if (kind === 'manager') module.overrideComponent(ShareManagerPage, { remove: { imports: [BDeviceImgComponent] }, add: { imports: [DeviceImageStub] } });
   await module.compileComponents();
+  const translate = TestBed.inject(TranslateService);
+  translate.setTranslation('zh_cn', dictionary);
+  translate.use('zh_cn');
   const fixture = TestBed.createComponent(type as typeof ShareManagerPage);
   const page = fixture.componentInstance as any;
   if (kind === 'manager') page.loaded = true;
@@ -80,8 +87,107 @@ async function update(f: Awaited<ReturnType<typeof render>>) {
 }
 
 describe('UI6 production sharing grouping and permission boundaries', () => {
+  // Ionic checks the viewport when presenting the share sheet. The test DOM
+  // has no media-query implementation, unlike the WebView on the phone.
+  beforeAll(() => {
+    if (!window.matchMedia) vi.stubGlobal('matchMedia', vi.fn(() => ({
+      matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn(),
+    })));
+  });
+  afterAll(() => vi.unstubAllGlobals());
   beforeEach(() => { environment.deployment = localCapabilities; });
   afterEach(() => { modalViews.splice(0).forEach(view => view.destroy()); TestBed.resetTestingModule(); environment.deployment = originalDeployment; });
+
+  it('uses the active language for both sharing tabs, the link dialog and the received list', async () => {
+    const f = await render('manager');
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', JSON.parse(readFileSync(resolve('public/i18n/en/en.json'), 'utf8')));
+    translate.use('en');
+    await update(f);
+    const tabs = Array.from(f.element.querySelectorAll<HTMLButtonElement>('.share-categories button'));
+    expect(tabs.map(tab => tab.textContent?.trim())).toEqual(['My devices', 'Shared with me']);
+    expect(f.element.querySelector('ion-button[aria-label="Open sharing link"]')).not.toBeNull();
+    f.page.ionViewWillEnter();
+    await update(f);
+    const create = vi.mocked(TestBed.inject(AlertController).create);
+    create.mockResolvedValueOnce({ present: vi.fn(), onDidDismiss: async () => ({ role: 'cancel' }) } as any);
+    await f.page.showAcceptInvitation();
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({
+      header: 'Paste a sharing link',
+      inputs: [expect.objectContaining({ placeholder: 'Sharing link or invitation code' })],
+    }));
+    tabs[1].click();
+    await update(f);
+    expect(f.element.querySelector('.received-devices')?.textContent).toContain('No shared devices yet');
+    expect(f.element.querySelector('.local-bookmarks')?.textContent).toContain('Bookmarks');
+    expect(f.element.textContent).not.toMatch(/SHARE_OVERVIEW\.|分享给我|本机收藏|待处理邀请/);
+    translate.use('zh_cn');
+    await update(f);
+    expect(tabs[1].textContent?.trim()).toBe('分享给我');
+    expect(f.element.querySelector('.received-devices')?.textContent).toContain('暂无接收的设备');
+  });
+
+  it('provides matching labels and interpolation variables for every supported language', () => {
+    const languages = JSON.parse(readFileSync(resolve('public/i18n/i18n.json'), 'utf8')) as { code: string }[];
+    const variables = (label: string) => (label.match(/{{\s*\w+\s*}}/g) ?? []).sort();
+    for (const { code } of languages) {
+      const labels = JSON.parse(readFileSync(resolve('public/i18n', code, code + '.json'), 'utf8')).SHARE_OVERVIEW;
+      expect(Object.keys(labels).sort(), code).toEqual(Object.keys(dictionary.SHARE_OVERVIEW).sort());
+      for (const key of Object.keys(labels)) {
+        expect(labels[key].trim(), code + '.' + key).toBeTruthy();
+        expect(variables(labels[key]), code + '.' + key).toEqual(variables(dictionary.SHARE_OVERVIEW[key]));
+      }
+    }
+  });
+
+  it('replaces a pending invitation with a member when the link is accepted on the open list', async () => {
+    const f = await render('manager');
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('未添加成员');
+    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [{ invitationId: 'open', state: 'pending' }] };
+    let check!: (hint: boolean, current: () => boolean) => Promise<void>;
+    Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
+    f.page.ionViewDidEnter();
+    await update(f);
+    const before = f.element.querySelector('.device-copy small')?.textContent;
+    expect(before).toContain('0 位成员');
+    expect(before).toContain('1 条邀请待接受');
+    expect(before).not.toContain('未添加成员');
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
+      shares: [{ shareId: 'grant', state: 'active' }] } as any);
+    await check(true, () => true);
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.device-copy small')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('.device-copy small')?.textContent).not.toContain('待接受');
+    expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending link sheet open but removes spent links and permission toggles', async () => {
+    const f = await render('device');
+    const invitation = { invitationId: 'open', invitationCode: TOKEN, state: 'pending', role: 'viewer' };
+    f.data.share.byDevice[ID] = { logicalDeviceId: ID, shares: [], invitations: [invitation] };
+    await update(f);
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('0 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 条邀请待接受');
+    expect(f.element.querySelector('.empty-members')).toBeNull();
+    f.page.invitationDetails = invitation;
+    const opened = modal(f, 0);
+    expect(opened.element.querySelector('.invitation-link')).not.toBeNull();
+    let check!: (hint: boolean, current: () => boolean) => Promise<void>;
+    Object.assign(f.sharing, { watchOwnerChanges: (read: typeof check) => { check = read; } });
+    f.page.ionViewDidEnter();
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: ID, invitations: [],
+      shares: [{ shareId: 'grant', state: 'active', role: 'viewer' }] } as any);
+    await check(true, () => true);
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).not.toContain('待接受');
+    opened.update();
+    expect(opened.element.querySelector('[role=status]')?.textContent).toContain('已不在待接受列表');
+    expect(opened.element.querySelector('.invitation-link, .toggle')).toBeNull();
+    expect(f.page.invitationDetails).toBe(invitation);
+    expect(f.sharing.updateShare).not.toHaveBeenCalled();
+  });
 
   it('does not report an empty member list while the first read is loading or failed', async () => {
     const f = await render('device');
@@ -95,13 +201,44 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.sharing.revokeShare).not.toHaveBeenCalled();
   });
 
-  it('keeps owned inventory separate from received shares and does not read or accept on category changes', async () => {
+  it.each([true, false])('refreshes only recipient lists on tab entry without changing grants (directed=%s)', async directed => {
+    environment.deployment = directed ? localCapabilities : cloudBetaCapabilities;
     const f = await render('manager');
+    const extra = { acceptInvitation: vi.fn(), declineInvitation: vi.fn(), updateInvitation: vi.fn(), previewInvitation: vi.fn() };
+    Object.assign(f.sharing, extra);
+    const owned = f.data.share.byDevice;
+    f.sharing.listReceived.mockResolvedValue([{ logicalDeviceId: 'received', name: '已共享设备',
+      share: { shareId: 'active-share', state: 'active', role: 'viewer' } }]);
+    f.sharing.listPendingInvitations.mockResolvedValue({ items: [
+      { invitationId: 'pending', deviceName: '待接受设备', role: 'viewer' },
+    ], nextCursor: null });
     expect(f.element.querySelector('.device-copy strong')?.textContent).toBe(f.device.config.customName);
     expect(f.element.querySelector('.received-devices')).toBeNull();
-    f.element.querySelectorAll<HTMLButtonElement>('.share-categories button')[1].click(); await f.fixture.whenStable();
+    expect(f.sharing.listReceived).not.toHaveBeenCalled();
+    expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
+    const tabs = f.element.querySelectorAll<HTMLButtonElement>('.share-categories button');
+    tabs[1].click();
+    await f.fixture.whenStable();
     expect(f.element.querySelector('.received-devices h2')?.textContent).toBe('已接收设备');
-    expect(f.sharing.listReceived).not.toHaveBeenCalled(); expect(f.invitation.accept).not.toHaveBeenCalled();
+    expect(f.element.querySelector('.received-devices strong')?.textContent).toBe('已共享设备');
+    expect(f.element.querySelector('.pending-invitations strong')?.textContent).toBe(directed ? '待接受设备' : undefined);
+    expect(f.element.querySelector('[aria-label="我的设备"]')).toBeNull();
+    tabs[1].click();
+    tabs[0].click();
+    await f.fixture.whenStable();
+    expect(f.element.querySelector('.device-copy strong')?.textContent).toBe(f.device.config.customName);
+    expect(f.element.querySelector('.received-devices, .pending-invitations')).toBeNull();
+    expect(f.data.share.byDevice).toBe(owned);
+    expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+    expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(directed ? 1 : 0);
+    expect(f.sharing.listDevice).not.toHaveBeenCalled();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.invitation.accept).not.toHaveBeenCalled();
+    for (const action of [f.invitation.stage, f.invitation.stageDirected, f.invitation.decline, f.invitation.refresh,
+      f.sharing.createInvitation, f.sharing.getInvitation, f.sharing.revokeInvitation, f.sharing.revokeShare,
+      f.sharing.leaveShare, f.sharing.updateShare, f.nav.navigateForward, ...Object.values(extra)]) {
+      expect(action).not.toHaveBeenCalled();
+    }
   });
 
   it('separates pending invitations, account shares and local public bookmarks, retaining exact actions', async () => {
@@ -150,7 +287,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   it('removes cached member names and grant controls when an owner device becomes shared', async () => {
     const f = await render('device');
     f.data.share.byDevice[ID] = { shares: [{ shareId: 's', memberRef: '旧成员', state: 'active', role: 'operator' }],
-      invitations: [{ invitationId: 'i', role: 'viewer', expiresAt: Date.now() + 1000 }] };
+      invitations: [{ invitationId: 'i', state: 'pending', role: 'viewer', expiresAt: Date.now() + 1000 }] };
     await update(f);
     expect(f.element.querySelectorAll('.member-row')).toHaveLength(2);
     f.device.config.isShared = true; f.data.deviceDataLoader.next(true); await update(f);
@@ -185,9 +322,11 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
   it('distinguishes active members and pending directed invitations with busy action gates intact', async () => {
     const f = await render('device');
     f.data.share.byDevice[ID] = { shares: [{ shareId: 'active', state: 'active', role: 'viewer', memberRef: '当前成员' }],
-      invitations: [{ invitationId: 'targeted', targeted: true, role: 'operator', expiresAt: Date.now() + 1000 },
-        { invitationId: 'open', targeted: false, role: 'viewer', expiresAt: Date.now() + 1000 }] };
+      invitations: [{ invitationId: 'targeted', state: 'pending', targeted: true, role: 'operator', expiresAt: Date.now() + 1000 },
+        { invitationId: 'open', state: 'pending', targeted: false, role: 'viewer', expiresAt: Date.now() + 1000 }] };
     await update(f);
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('1 位成员');
+    expect(f.element.querySelector('#sharing-members-title')?.textContent).toContain('2 条邀请待接受');
     const entries = f.element.querySelectorAll<HTMLButtonElement>('.invitation-entry');
     expect(entries[0].disabled).toBe(true); expect(entries[1].disabled).toBe(false);
     expect(entries[0].textContent).toContain('定向邀请'); expect(entries[0].textContent).toContain('待接受');

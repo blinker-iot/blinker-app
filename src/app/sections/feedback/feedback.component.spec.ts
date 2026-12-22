@@ -88,6 +88,43 @@ describe('FeedbackPage', () => {
     fixture.detectChanges();
   }
 
+  it('shows the dimensions of the previewed draft and removes them on opt out', async () => {
+    const screen = { width: 360, height: 760, pixelWidth: 720, pixelHeight: 1520,
+      insetTop: 24, insetRight: 0, insetBottom: 12, insetLeft: 0 };
+    const data = diagnosticFixture();
+    diagnosticsMock.collect.mockResolvedValue({ ...data, viewport: { ...data.viewport, screen } });
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const summary = () => fixture.nativeElement.querySelector('.screen-summary')?.textContent;
+    expect(summary()).toContain('720 × 1520 px');
+    expect(summary()).toContain('360 × 760 CSS px');
+    expect(summary()).toContain('375 × 812 CSS px');
+    expect(summary()).toContain('日志包含上方屏幕参数');
+    expect(page.diagnosticsPreview).toContain('"pixelWidth": 720');
+    expect(page.content).not.toContain('720');
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    fixture.detectChanges();
+    expect(summary()).toBeUndefined();
+    expect(page.screenPreview).toBeUndefined();
+    expect(page.diagnosticsPreview).toBe('');
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it('labels the exact saved screen fields without inventing a server refusal after reopening', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const status = () => fixture.nativeElement.querySelector('.screen-coverage')?.textContent;
+    expect(status()).toContain('仅包含窗口尺寸和像素比');
+    reopen();
+    expect(status()).toContain('重新检查');
+    expect(status()).not.toContain('不支持详细参数');
+    expect(status()).not.toContain('仅在本机显示');
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
   it('preserves typed text when leaving during collection and does not post afterwards', async () => {
     const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
     diagnosticsMock.collect.mockReturnValue(collecting.promise);
@@ -102,6 +139,36 @@ describe('FeedbackPage', () => {
     });
     collecting.resolve(diagnosticFixture());
     await first;
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it.each(['success', 'unavailable', 'opt out'])('holds only the measured height during manual refresh until %s', async result => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const section = fixture.nativeElement.querySelector('.diagnostics-section') as HTMLElement;
+    Object.defineProperty(section, 'offsetHeight', { value: 387, configurable: true });
+    const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValueOnce(collecting.promise);
+    section.querySelector<HTMLButtonElement>('.diagnostics-refresh')!.click();
+    const pending = page.refreshDiagnostics(); // Joins the click, without collecting again.
+    fixture.detectChanges();
+    expect(section.classList.contains('hold-preview-height')).toBe(true);
+    expect(section.style.getPropertyValue('--preview-height')).toBe('387px');
+    expect(section.querySelector('.screen-summary, .diagnostics-preview')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+    if (result === 'opt out') {
+      page.includeDiagnostics = false;
+      page.onDiagnosticsChange();
+      fixture.detectChanges();
+      expect(section.classList.contains('hold-preview-height')).toBe(false);
+    }
+    if (result === 'unavailable') collecting.reject(new Error('unavailable'));
+    else collecting.resolve(diagnosticFixture('2.0'));
+    await pending;
+    fixture.detectChanges();
+    expect(section.classList.contains('hold-preview-height')).toBe(false);
+    expect(page.diagnosticsSnapshot?.appVersion).toBe(result === 'success' ? '2.0' : undefined);
     expect(feedbackService.newFeedback).not.toHaveBeenCalled();
   });
 
@@ -184,6 +251,65 @@ describe('FeedbackPage', () => {
     expect(page.diagnosticsPreview).toBe('');
     expect(page.isDone).toBe(true);
     expect(localStorage.getItem('blinker_feedback_draft')).toBeNull();
+  });
+
+  it('collects the current error when reopening feedback after an empty visit', async () => {
+    fixture.destroy();
+    localStorage.removeItem('blinker_feedback_draft');
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsSnapshot?.appVersion).toBe('1.0'));
+    fixture.destroy();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+
+    const current = {
+      ...diagnosticFixture('2.0'), capturedAt: '2026-11-28T12:00:00.000Z',
+      events: [{ sequence: 1, at: '2026-11-28T11:59:58.000Z', kind: 'http', code: 'HTTP_ERROR',
+        route: 'device', endpoint: 'devices', method: 'GET', status: 503, durationMs: 60,
+        errorName: null, asset: null, line: null, column: null }],
+    };
+    diagnosticsMock.collect.mockResolvedValueOnce(current);
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsLoading).toBe(false));
+    fixture.detectChanges();
+    expect(page.diagnosticsSnapshot?.appVersion).toBe('2.0');
+    expect(fixture.nativeElement.querySelector('.diagnostics-preview').textContent).toContain('HTTP_ERROR');
+    page.title = '无法获取设备';
+    page.content = '打开设备列表后加载失败';
+    page.onFormChange();
+    feedbackService.newFeedback.mockResolvedValueOnce({ status: 'complete', feedbackId: 5, diagnosticsStatus: 'CONFIRMED' });
+    await page.submit();
+    expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
+    expect(feedbackService.newFeedback.mock.calls[0][1].diagnosticsSnapshot).toEqual(current);
+  });
+
+  it('discards only the stale preview on an older blank draft and respects opt-out', async () => {
+    fixture.destroy();
+    const key = 'blinker_feedback_draft';
+    const old = { title: ' ', content: '', email: '', feedbackType: 'account', diagnosticsSnapshot: diagnosticFixture('1.0') };
+    localStorage.setItem(key, JSON.stringify(old));
+    diagnosticsMock.collect.mockResolvedValueOnce(diagnosticFixture('2.0'));
+    reopen();
+    await vi.waitFor(() => expect(page.diagnosticsLoading).toBe(false));
+    expect(page.feedbackType).toBe('account');
+    expect(page.diagnosticsSnapshot?.appVersion).toBe('2.0');
+    page.includeDiagnostics = false;
+    page.onDiagnosticsChange();
+    reopen();
+    await fixture.whenStable();
+    expect(page.includeDiagnostics).toBe(false);
+    expect(page.diagnosticsPreview).toBe('');
+    expect(diagnosticsMock.collect).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a real unsent draft bound to its original preview across visits', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    const preview = page.diagnosticsPreview;
+    diagnosticsMock.collect.mockResolvedValueOnce(diagnosticFixture('2.0'));
+    reopen();
+    await fixture.whenStable();
+    expect(page.diagnosticsPreview).toBe(preview);
+    expect(diagnosticsMock.collect).toHaveBeenCalledOnce();
   });
 
   it('keeps an unscoped legacy draft untouched when a logged-in user opens and leaves an empty form', async () => {

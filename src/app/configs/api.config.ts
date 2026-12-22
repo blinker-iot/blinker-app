@@ -153,6 +153,7 @@ export const API = {
     SAVE_CONFIG: API_V1_URL + '/user/device/config/save',
   },
   FEEDBACK: {
+    DIAGNOSTICS_CAPABILITIES: API_V1_URL + '/feedback/diagnostics-capabilities',
     SUBMIT: API_V1_URL + '/feedback/submit',
     UPLOAD_IMAGE: API_V1_URL + '/feedback/upload-image',
   },

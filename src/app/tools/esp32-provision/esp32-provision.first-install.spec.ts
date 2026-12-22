@@ -585,6 +585,49 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled(); expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled(); noGenericWrites();
   });
 
+  it.each(['cloud', 'local'] as const)('keeps an explicit cancellation at the %s handoff after the original work settles', async stage => {
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    if (stage === 'local') {
+      f.page.continueHandoff();
+      await vi.waitFor(() => expect(f.state()).toBe('await-local'));
+    }
+    expect(f.page.handoffWaiting).toBe(stage);
+    const record = f.record();
+    f.page.cancelHandoff();
+    expect(f.page.statusMessage).toContain('本次配网已取消');
+    const notice = f.page.statusMessage;
+    await work; await turn();
+    expect(f.page.statusMessage).toBe(notice);
+    expect(f.page.handoffWaiting).toBeUndefined();
+    expect(f.page.isProvisioning).toBe(false);
+    expect(f.page.canProvision).toBe(false);
+    f.page.continueHandoff(); await f.page.provision();
+    expect(f.record()).toBe(record);
+    expect(f.management.createDeviceKeyV2).toHaveBeenCalledTimes(stage === 'cloud' ? 0 : 1);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it('keeps an unconfirmed close after cancelling a handoff until the user explicitly restarts', async () => {
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    vi.mocked(WiFiProv.stopBleScan).mockRejectedValueOnce(Error('close unconfirmed'));
+    f.page.cancelHandoff(); await work; await turn();
+    expect(f.page.statusMessage).toContain('关闭尚未确认');
+    expect(f.page.canOperate).toBe(false);
+    await f.page.startOver();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.canOperate).toBe(true);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it('waits for exact owner death and explicit Cloud/Local phases before one Bootstrap and one WiFi', async () => {
     const f = await setup(); await f.connect(); const death = deferred<void>();
     const previousReads = vi.mocked(WiFiProv.readBlinkerConfigInfo).mock.calls.length;

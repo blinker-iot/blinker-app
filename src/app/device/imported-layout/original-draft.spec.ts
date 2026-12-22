@@ -1,8 +1,23 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from './imported-document';
-import { entriesOf, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft } from './original-draft';
+import { entriesOf, originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type NativeOriginalContext } from './original-draft';
 
 const key = 'blinker-test-original-draft';
+describe('native original draft region storage', () => {
+  it('returns no draft identity when storage is denied, without a fallback region or write', () => {
+    const record: NativeOriginalContext = { kind: 'native-device', logicalDeviceId: 'native-device',
+      snapshot: { layout: { format: 'dashboard', data: { dashboard: [], config: {} } } } as NativeOriginalContext['snapshot'] };
+    const read = vi.spyOn(localStorage, 'getItem').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError'); });
+    const write = vi.spyOn(localStorage, 'setItem');
+    try {
+      expect(() => originalDraftKey(record, { uuid: 'owner-a' })).not.toThrow();
+      expect(originalDraftKey(record, { uuid: 'owner-a' })).toBeUndefined();
+      expect(originalDraftKey(record, { uuid: 'owner-b' })).toBeUndefined();
+      expect(read).toHaveBeenCalledWith('service-region');
+      expect(write).not.toHaveBeenCalled();
+    } finally { read.mockRestore(); write.mockRestore(); }
+  });
+});
 const skin: OriginalSkin = {
   headerColor: 'transparent', headerStyle: 'dark',
   background: { img: 'assets/img/bg/f3.jpg', isFull: true },
@@ -22,6 +37,25 @@ const source = () => readOriginalDocument({ format: 'layouter', data: {
 
 describe('local layouter2 appearance and per-widget settings', () => {
   afterEach(() => localStorage.removeItem(key));
+
+  it('checks the whole expected draft, including background-only changes and deletion, before writing', () => {
+    const doc = source(), entries = entriesOf(doc);
+    const first = storeOriginalDraft(key, doc, entries, originalSkin(), null);
+    expect(first).toBe(localStorage.getItem(key));
+    const changed = storeOriginalDraft(key, doc, entries, skin, first);
+    expect(changed).toBe(localStorage.getItem(key));
+    expect(changed).not.toBe(first);
+    const write = vi.spyOn(localStorage, 'setItem');
+    try {
+      expect(storeOriginalDraft(key, doc, entries, originalSkin(), null)).toBeUndefined();
+      expect(storeOriginalDraft(key, doc, entries, originalSkin(), first)).toBeUndefined();
+      expect(localStorage.getItem(key)).toBe(changed);
+      localStorage.removeItem(key);
+      expect(storeOriginalDraft(key, doc, entries, skin, changed)).toBeUndefined();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(write).not.toHaveBeenCalled();
+    } finally { write.mockRestore(); }
+  });
 
   it('restores edits to each series, toggle, tab and stream without duplicating external media or commands', () => {
     const doc = source();
@@ -143,7 +177,7 @@ describe('local layouter2 appearance and per-widget settings', () => {
     saved.items[5].props.cus = 'new command';
     saved.items[6].props.list = [{ url: 'private url' }];
     saved.items[1].props.rt = 'false';
-    saved.skin.background.img = 'https://private.invalid/img';
+    saved.skin.background.img = 'javascript:alert(1)';
     expect(restoreOriginalSkin(JSON.stringify(saved), doc)).toBeUndefined();
     expect(restoreOriginalDraft(JSON.stringify(saved), doc)).toEqual(entries);
     expect(() => storeOriginalDraft(key, doc, entries, saved.skin)).toThrow('Invalid background');

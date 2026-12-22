@@ -10,6 +10,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
+import { OriginalLayoutApplyService } from './original-layout-apply.service';
 import { InterfaceGenerationService, type InterfaceGenerationOptions } from './interface-generation.service';
 import { availableCredits } from './generation-credits.component';
 import type { InterfaceTile } from './interface-draft';
@@ -18,9 +19,10 @@ import { DataService } from '../../../core/services/data.service';
 import { DeviceService } from '../../../core/services/device.service';
 import { NoticeService } from '../../../core/services/notice.service';
 import { DeviceUiPort, type DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../../core/protocol/device-v2/types';
 import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import { DevicePanelService, type DevicePanelRecord } from '../../../core/services/device-panel.service';
-import { DeviceConsoleService, type DeviceConsole } from '../../../core/services/device-console.service';
+import { DeviceConsoleService, installConsole, type DeviceConsole } from '../../../core/services/device-console.service';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 
 describe('QA5 AI component generation original template ownership', () => {
@@ -37,7 +39,7 @@ describe('QA5 AI component generation original template ownership', () => {
 
   async function mount(cloud = false, legacyRead?: () => Promise<DevicePanelRecord | null>, method = 'ai', signedIn = false) {
     const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
-      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1,
+      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), authTokensRenewed: new Subject<void>(), sessionEpoch: 1,
       auth: { accessToken: 'fixture' } };
     model.cloudEnabled = cloud;
     if (signedIn) {
@@ -57,6 +59,9 @@ describe('QA5 AI component generation original template ownership', () => {
     writes.save.mockImplementation(async (_id, change) => ({ ...consoleRecord(), revision: consoleRevision += 2,
       layout: change.layout ? { ...change.layout, revision: 1 } : null }));
     const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn(), navigateBack: vi.fn() };
+    const confirm = vi.fn().mockReturnValue(true);
+    const prepare = vi.fn().mockResolvedValue({ replacing: true, confirm });
+    const selectModern = vi.fn().mockResolvedValue(true);
     const calls: { options: InterfaceGenerationOptions; resolve: (result: { summary: string; tiles: InterfaceTile[]; warning?: string }) => void;
       reject: (error: unknown) => void }[] = [];
     const generate = vi.fn((_prompt: string, _tiles: InterfaceTile[], _style: string, options: InterfaceGenerationOptions) =>
@@ -71,6 +76,7 @@ describe('QA5 AI component generation original template ownership', () => {
       { provide: DEVICE_CONSOLE_HOST, useValue: { authenticated: signedIn, sessionVersion: 1,
         activeChanges: appActive, sessionChanges: data.authDataChanged } },
       { provide: NavController, useValue: nav },
+      { provide: OriginalLayoutApplyService, useValue: { prepare, selectModern } },
       { provide: DataService, useValue: data }, { provide: DeviceService, useValue: writes },
       { provide: NoticeService, useValue: { showToast: vi.fn() } },
       { provide: DeviceUiPort, useValue: { appActive, watchState: () => state, watchConnection: () => new BehaviorSubject('ready'),
@@ -96,7 +102,7 @@ describe('QA5 AI component generation original template ownership', () => {
       call.resolve(result(summary)); await Promise.resolve(); await Promise.resolve(); fixture.detectChanges();
     };
     return { fixture, page: fixture.componentInstance, data, appActive, state, calls, writes, generate, click, result, complete,
-      consoles, consoleRecord, nav, setConsoleRevision: (value: number) => { consoleRevision = value; } };
+      consoles, consoleRecord, nav, prepare, confirm, selectModern, setConsoleRevision: (value: number) => { consoleRevision = value; } };
   }
 
   const credits = API.BASE_URL + '/api/v1/credits/me';
@@ -157,6 +163,302 @@ describe('QA5 AI component generation original template ownership', () => {
     toggle[0].click();
     t.fixture.detectChanges();
     expect(dom.querySelector('.apply-bar')).toBeTruthy();
+  });
+
+  it('previews the saved appearance and rechecks it at confirmation without granting edit access', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const skin = { headerStyle: 'dark', headerColor: 'transparent', background: { img: 'assets/img/bg/2.jpg', isFull: false } };
+    const full = { ...skin, background: { img: 'https://example.invalid/greenhouse.jpg', isFull: true } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin, confirm: t.confirm });
+    t.page.chooseOriginal(true);
+    const img = () => dom.querySelector<HTMLImageElement>('.canvas.standalone.with-image .preview-background img');
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(img()?.getAttribute('src')).toBe(skin.background.img); });
+    expect(img()?.parentElement?.classList.contains('full')).toBe(false);
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin: full, confirm: t.confirm });
+    await t.page.prepareOriginalApply();
+    t.fixture.detectChanges();
+    expect(img()?.getAttribute('src')).toBe(full.background.img);
+    expect(img()?.getAttribute('referrerpolicy')).toBe('no-referrer');
+    expect(img()?.parentElement?.classList.contains('full')).toBe(true);
+    expect(t.page.originalStudio!.skin).toEqual(full);
+    t.page.cancelOriginalApply();
+    t.state.next({ ...snapshot, fromCache: true });
+    t.fixture.detectChanges();
+    expect(img()?.parentElement?.classList.contains('offline')).toBe(true);
+    t.state.next({ ...snapshot, accessInvalidated: true });
+    t.fixture.detectChanges();
+    expect(img()).toBeNull();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('refreshes the original background once on an owner rebind with an unchanged manifest', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const old = t.data.device.dict['device-a'];
+    old.tenantId = 'fixture-tenant';
+    old.config.isShared = false;
+    const skin = { headerStyle: 'dark', headerColor: 'transparent', background: { img: 'assets/img/bg/2.jpg', isFull: true } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin, confirm: t.confirm });
+    t.page.chooseOriginal(true);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.originalStudio!.skin).toEqual(skin); });
+    const updated = { ...skin, background: { ...skin.background, isFull: false } };
+    t.prepare.mockResolvedValueOnce({ replacing: true, skin: updated, confirm: t.confirm });
+    t.data.device.dict['device-a'] = { ...old };
+    t.data.deviceDataLoader.next(true);
+    await vi.waitFor(() => { t.fixture.detectChanges(); expect(t.page.originalStudio!.skin).toEqual(updated); });
+    t.state.next({ ...snapshot });
+    t.state.next({ ...snapshot });
+    expect(t.prepare).toHaveBeenCalledTimes(2);
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it('resumes an approved account’s previous proposal after a pause but never its pending confirmation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    studio.prompt = '显示温室开关';
+    studio.entries = studio.entries.map(entry => ({ index: -1, widget: { ...entry.widget, t0: '我的温室' } }));
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    t.appActive.next(false);
+    t.fixture.detectChanges();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(studio.entries).toHaveLength(0);
+    t.appActive.next(true);
+    t.fixture.detectChanges();
+    expect(studio.entries[0]?.widget['t0']).toBe('我的温室');
+    expect(studio.prompt).toBe('显示温室开关');
+    expect(studio.generated).toBe(true);
+    expect(t.page.originalCheck).toBeUndefined();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    t.page.ionViewDidLeave();
+    t.fixture.detectChanges();
+    expect(studio.entries).toHaveLength(0);
+    expect(studio.prompt).toBe('');
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it('ignores a previous appearance read that completes after the owner leaves', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    let resolve!: (value: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    t.page.chooseOriginal(false);
+    resolve({ skin: { headerStyle: 'dark', background: { img: 'assets/img/bg/2.jpg', isFull: false } } });
+    await Promise.resolve();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('.preview-background')).toBeNull();
+    expect(t.page.originalStudio?.skin.background.img).toBe('');
+    expect(t.confirm).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original proposal on format switch, cancel and failure, applying only on explicit confirmation', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const toggle = dom.querySelectorAll<HTMLButtonElement>('.component-format button');
+    toggle[1].click(); t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    studio.entries = studio.entries.map(entry => ({ index: -1, widget: { ...entry.widget, t0: '我的灯' } }));
+    const proposal = studio.entries;
+    toggle[0].click(); t.fixture.detectChanges();
+    toggle[1].click(); t.fixture.detectChanges();
+    expect(t.page.originalStudio?.entries).toBe(proposal);
+    const begin = async () => {
+      dom.querySelector<HTMLButtonElement>('.original-apply .start')!.click();
+      await vi.waitFor(() => { t.fixture.detectChanges(); expect(dom.querySelector('.original-apply .confirm')).toBeTruthy(); });
+    };
+    await begin();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('保留背景');
+    dom.querySelector<HTMLButtonElement>('.original-apply .cancel')!.click();
+    t.fixture.detectChanges();
+    expect(t.confirm).not.toHaveBeenCalled();
+    t.confirm.mockReturnValueOnce(false);
+    await begin();
+    dom.querySelector<HTMLButtonElement>('.original-apply .confirm')!.click();
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('预览已保留');
+    expect(t.page.originalStudio?.entries).toBe(proposal);
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    await begin();
+    await t.page.confirmOriginalApply();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledTimes(2);
+    expect(t.confirm).toHaveBeenLastCalledWith(proposal, t.page.originalEndpoints);
+    expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('ignores a cancelled directory read and refuses approval after a capability change', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    let resolve!: (value: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise(done => { resolve = done; }));
+    const pending = t.page.prepareOriginalApply();
+    t.page.cancelOriginalApply();
+    resolve({ replacing: true, confirm: t.confirm });
+    await pending;
+    expect(t.page.originalCheck).toBeUndefined();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    t.state.next({ ...snapshot, manifestFingerprint: 'b'.repeat(64) });
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('keeps original approval across readings but unlocks the preview after hiding and restoring components', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const model = t.data.device.dict['device-a'];
+    const hide = (keys: string[]) => {
+      model.config.hiddenEndpointKeys = keys;
+      model.subject.next({ key: 'hiddenEndpointKeys', value: keys });
+      t.fixture.detectChanges();
+    };
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    await t.page.prepareOriginalApply();
+    t.state.next({ ...snapshot, stateRevision: 2, endpoints: [{ ...snapshot.endpoints[0], value: true }] });
+    t.fixture.detectChanges();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .confirm')?.disabled).toBe(false);
+    expect(dom.querySelector('app-original-ai-studio')?.hasAttribute('inert')).toBe(true);
+    hide(['power']);
+    expect(dom.querySelector('.original-apply')).toBeNull();
+    hide([]);
+    expect(dom.querySelector('app-original-ai-studio')?.hasAttribute('inert')).toBe(false);
+    expect(dom.querySelector('.original-apply .confirm')).toBeNull();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .start')?.disabled).toBe(false);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  async function mixedOriginal() {
+    const t = await mount(false, undefined, 'ai', true);
+    const power = { ...snapshot.endpoints[0], manifestKind: Kind.Property, manifestType: Type.Boolean };
+    const speed = { ...power, id: 2, key: 'speed', manifestType: Type.Float32, valueType: 'number' as const,
+      minimum: 0, maximum: 100, step: 10, value: 30 };
+    const level = { ...speed, id: 3, key: 'level', writable: false, unit: 'V', value: 15 };
+    const update = () => t.state.next({ ...snapshot, endpoints: [power, speed, level] });
+    update();
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    expect(studio.entries.map(row => row.widget.type)).toEqual(['btn', 'ran', 'num']);
+    return { ...t, speed, level, update, studio };
+  }
+
+  it.each(['pending', 'ready', 'without State'])('checks the actual slider ticks before applying the old preview (%s)', async phase => {
+    const t = await mixedOriginal();
+    let finish!: (value: unknown) => void;
+    if (phase === 'pending') t.prepare.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const approval = t.page.prepareOriginalApply();
+    if (phase !== 'pending') await approval;
+    expect(t.page.originalCheck).toBeDefined();
+    // The manifest fingerprint and field identities stay unchanged. Even
+    // mutable endpoints must not update the accepted preview retroactively.
+    Object.assign(t.speed, { minimum: 200, maximum: 500, step: 50 });
+    if (phase !== 'without State') {
+      t.update();
+      expect(t.page.originalCheck).toBeUndefined();
+    }
+    if (phase === 'pending') {
+      finish({ replacing: true, confirm: t.confirm });
+      await approval;
+    }
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck).toBeUndefined();
+    t.update();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('app-original-ai-studio').hasAttribute('inert')).toBe(false);
+    expect(t.studio.entries[1].widget).toMatchObject({ min: 200, max: 500, step: 50 });
+    await t.page.prepareOriginalApply();
+    const preview = t.studio.entries;
+    t.speed.value = 350;
+    t.level.value = 27;
+    t.update();
+    t.fixture.detectChanges();
+    expect(t.studio.entries).toBe(preview);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledExactlyOnceWith(preview, t.page.originalEndpoints);
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it.each(['renewal', 'permission'])('unlocks the original draft but never reuses approval after %s', async reason => {
+    const t = await mixedOriginal();
+    t.studio.prompt = '保留这份布局';
+    t.studio.entries = t.studio.entries.map(row => ({ ...row, widget: { ...row.widget, t0: '表盘' } }));
+    const proposal = t.studio.entries;
+    await t.page.prepareOriginalApply();
+    t.data.authDataChanged.next();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    if (reason === 'renewal') {
+      t.data.auth = { ...t.data.auth, accessToken: 'renewed-fixture' };
+      bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+      Object.assign(t.data, { isAuthCommitted: false });
+      t.data.authDataChanged.next();
+      Object.assign(t.data, { isAuthCommitted: true });
+      t.data.authTokensRenewed.next();
+    } else {
+      const device = t.data.device.dict['device-a'];
+      device.config.canEditConsole = false;
+      t.data.deviceDataLoader.next(true);
+      device.config.canEditConsole = true;
+      t.data.deviceDataLoader.next(true);
+    }
+    t.fixture.detectChanges();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(t.studio.entries).toEqual(proposal);
+    expect(t.studio.prompt).toBe('保留这份布局');
+    expect(t.fixture.nativeElement.querySelector('app-original-ai-studio').hasAttribute('inert')).toBe(false);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it('does not offer to apply an empty original proposal and recovers when the component limit is met', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const endpoints = Array.from({ length: 65 }, (_, i) => ({ ...snapshot.endpoints[0], id: i + 1, key: 'power' + i }));
+    t.state.next({ ...snapshot, endpoints });
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    expect(dom.querySelector('app-original-ai-studio')?.textContent).toContain('最多生成 64 个组件');
+    expect(dom.querySelector('.original-apply .start')).toBeNull();
+    // Entering the studio reads the existing appearance once. An empty
+    // proposal cannot start a separate confirmation or write a draft.
+    expect(t.prepare).toHaveBeenCalledOnce();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(t.confirm).not.toHaveBeenCalled();
+    t.state.next(snapshot);
+    t.fixture.detectChanges();
+    expect(dom.querySelector<HTMLButtonElement>('.original-apply .start')?.disabled).toBe(false);
+    expect(t.prepare).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])('selects the modern preference only after an accepted AI save (success %s)', async success => {
+    const t = await mount(true, undefined, 'ai', true);
+    await t.complete(t.click());
+    if (!success) t.writes.save.mockRejectedValueOnce({ code: 'DEVICE_CONSOLE_CONFLICT' });
+    await t.page.apply();
+    expect(t.writes.save).toHaveBeenCalledOnce();
+    expect(t.selectModern).toHaveBeenCalledTimes(success ? 1 : 0);
+    expect(t.prepare).not.toHaveBeenCalled();
+    expect(t.confirm).not.toHaveBeenCalled();
   });
 
   const snapshotOf = (available: unknown) => ({ status: 200,
@@ -566,6 +868,9 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.generated).toBe(true);
     expect(t.page.prompt).toBe('保留我的输入');
     expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.page.canApply).toBe(false);
+    await t.page.apply();
+    expect(t.writes.saveCandidate).not.toHaveBeenCalled();
   });
 
   it('allows an authenticated member with console editing permission to generate a component draft', async () => {
@@ -630,6 +935,120 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.nav.navigateRoot).not.toHaveBeenCalled();
   });
 
+  it('restores the last confirmed preview on manual cancellation and closes both stream callbacks on failure', async () => {
+    const t = await mount(true);
+    await t.complete(t.click(), '已生成的预览');
+    const good = t.page.tiles;
+    t.page.adjustment = '改成两列';
+    const next = t.click();
+    next.options.onProgress?.('排版中');
+    next.options.onPreview?.({ summary: '', tiles: [] });
+    t.fixture.detectChanges();
+    t.fixture.nativeElement.querySelector('.preview-loading button').click();
+    t.fixture.detectChanges();
+    expect(next.options.signal?.aborted).toBe(true);
+    expect(t.fixture.nativeElement.textContent).toContain('仍可能消耗额度');
+    expect(t.page.adjustment).toBe('改成两列');
+    await t.complete(next, '迟到的结果');
+    expect(t.page.tiles).toEqual(good);
+    expect(t.page.summary).toBe('已生成的预览');
+    expect(t.page.canApply).toBe(true);
+    const retry = t.click();
+    expect(t.fixture.nativeElement.textContent).not.toContain('仍可能消耗额度');
+    retry.options.onPreview?.(t.result());
+    retry.reject({ code: 'NETWORK_ERROR' });
+    await vi.waitFor(() => expect(t.page.generating).toBe(false));
+    retry.options.onProgress?.('迟到的进度');
+    retry.options.onPreview?.({ summary: '', tiles: [] });
+    expect(t.page.error).toContain('上一次预览已保留');
+    expect(t.page.progressMessage).toBe('');
+    expect(t.page.previewCount).toBe(0);
+    expect(t.page.tiles).toEqual(good);
+    expect(t.page.canApply).toBe(true);
+    expect(t.generate).toHaveBeenCalledTimes(3);
+    expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['hidden', 'permission', 'access', 'disabled', 'reenter', 'resume', 'other account', 'readings'])(
+    'rechecks the owning visit and permissions before installing an AI save after %s', async change => {
+      const t = await mount(true, undefined, 'ai', true);
+      const model = t.data.device.dict['device-a'];
+      if (change === 'permission') model.config.isShared = true;
+      await t.complete(t.click());
+      let finish!: (record: DeviceConsole) => void;
+      t.writes.save.mockReturnValueOnce(new Promise<DeviceConsole>(resolve => { finish = resolve; }));
+      const saving = t.page.apply();
+      expect(t.page.saving).toBe(true);
+      const submitted = t.writes.save.mock.calls[0][1].layout;
+      if (change === 'hidden') {
+        model.config.hiddenEndpointKeys = ['power'];
+        model.subject.next({ key: 'hiddenEndpointKeys', value: ['power'] });
+      } else if (change === 'permission') {
+        model.config.canEditConsole = false;
+        t.data.deviceDataLoader.next(true);
+      } else if (change === 'access') {
+        t.state.next({ ...snapshot, accessInvalidated: true });
+        t.state.next(snapshot);
+      } else if (change === 'disabled') {
+        model.config.disabled = true; // No State event between invalidation and the reply.
+      } else if (change === 'reenter') {
+        t.page.ionViewDidLeave();
+        t.page.ionViewWillEnter();
+      } else if (change === 'resume') {
+        t.appActive.next(false);
+        t.appActive.next(true);
+      } else if (change === 'other account') {
+        Object.assign(t.data.auth, { uuid: 'another' });
+      } else {
+        t.state.next({ ...snapshot, stateRevision: 2, endpoints: [{ ...snapshot.endpoints[0], value: true }] });
+      }
+      await t.page.apply();
+      expect(t.writes.save).toHaveBeenCalledOnce();
+      finish({ ...t.consoleRecord(), revision: 103, layout: { ...submitted, revision: 1 },
+        uiConfig: { panelMode: 'normal' } });
+      await saving;
+      t.fixture.detectChanges();
+      expect(t.page.saving).toBe(false);
+      expect(t.writes.save).toHaveBeenCalledOnce();
+      expect(t.generate).toHaveBeenCalledOnce();
+      expect(t.writes.sendCommand).not.toHaveBeenCalled();
+      if (change === 'readings') {
+        expect(t.page.consoleRevision).toBe(103);
+        expect(t.selectModern).toHaveBeenCalledOnce();
+        expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+        return;
+      }
+      expect(t.selectModern).not.toHaveBeenCalled();
+      expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+      expect(t.page.canApply).toBe(false);
+      expect(t.page.consoleRefreshRequired).toBe(true);
+      expect(t.page.error).toContain('重新读取确认');
+      if (change === 'hidden') expect(model.config.hiddenEndpointKeys).toEqual(['power']);
+      if (change === 'permission') expect(model.config.canEditConsole).toBe(false);
+      if (change === 'reenter' || change === 'resume') {
+        expect(t.page.generated).toBe(true);
+        t.setConsoleRevision(105);
+        await t.page.refreshCapabilities();
+        expect(t.page.canApply).toBe(true);
+        expect(t.page.consoleRevision).toBe(105);
+        expect(t.writes.save).toHaveBeenCalledOnce();
+      }
+    });
+
+  it('refuses a save reply for another manifest before changing the editor or switching themes', async () => {
+    const t = await mount(true, undefined, 'ai', true);
+    await t.complete(t.click());
+    t.writes.save.mockImplementationOnce(async (_id, change) => ({ ...t.consoleRecord(), revision: 103,
+      layout: { ...change.layout, manifestFingerprint: 'b'.repeat(64) }, uiConfig: { hiddenEndpointKeys: ['power'] } }));
+    await t.page.apply();
+    expect(t.page.generated).toBe(true);
+    expect(t.page.canApply).toBe(false);
+    expect(t.page.consoleRefreshRequired).toBe(true);
+    expect(t.data.device.dict['device-a'].config.hiddenEndpointKeys).toEqual([]);
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(t.selectModern).not.toHaveBeenCalled();
+  });
+
   it('Cloud AI adopts through one Console write with aggregate CAS and its actual returned version', async () => {
     const t = await mount(true); await t.complete(t.click());
     const apply = [...t.fixture.nativeElement.querySelectorAll('button.apply-button')].find((button: any) => button.textContent.includes('应用这个界面')) as HTMLButtonElement;
@@ -640,6 +1059,37 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.consoleRevision).toBe(103); expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
     expect(t.consoles.get).toHaveBeenCalledOnce(); expect(t.writes.saveCandidate).not.toHaveBeenCalled();
     expect(t.writes.saveDeviceConfig).not.toHaveBeenCalled(); expect(t.writes.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('blocks a known stale Console before sending an AI save and keeps the draft until explicit reread and apply', async () => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    const draft = t.page.tiles;
+    const apply = () => t.fixture.nativeElement.querySelector('footer .apply-button:last-child') as HTMLButtonElement;
+    expect(apply().disabled).toBe(false);
+
+    // Another view installs a newer revision without changing permissions or emitting a State event.
+    t.setConsoleRevision(151);
+    installConsole(t.data.device.dict['device-a'], t.consoleRecord());
+    apply().click();
+    t.fixture.detectChanges();
+    expect(t.writes.save).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(apply().disabled).toBe(true);
+    const feedback = t.fixture.nativeElement.querySelector('.generate-feedback[role="alert"]') as HTMLElement;
+    expect(feedback.textContent).toContain('界面已在其他位置更新');
+    feedback.querySelector('button')!.click();
+    await vi.waitFor(() => expect(t.page.loading).toBe(false));
+    t.fixture.detectChanges();
+    expect(t.page.tiles).toEqual(draft);
+    expect(t.page.generated).toBe(true);
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.writes.save).not.toHaveBeenCalled();
+    expect(apply().disabled).toBe(false);
+    apply().click();
+    await vi.waitFor(() => expect(t.page.saving).toBe(false));
+    expect(t.writes.save).toHaveBeenCalledExactlyOnceWith('device-a', expect.anything(), 151);
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
   });
 
   it('Cloud AI conflict retains its complete draft, blocks stale apply and offers an explicit original-template read', async () => {

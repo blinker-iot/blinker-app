@@ -44,12 +44,19 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
   providerName = '';
   heatmapFailed = false;
   get hasPoint(): boolean { return validMapPoint(this.point); }
+  private get selectedOverviewPoint(): Wgs84MapPoint | null {
+    if (this.editable || this.installationPreview || this.reportedPreview || !this.selectedMarkerId) return null;
+    // Read the current owner projection only. Never reuse a retired pin or a phone fix.
+    const point = this.markers.find(marker => marker.id === this.selectedMarkerId)?.point;
+    return validMapPoint(point) ? point : null;
+  }
   get previewingCoordinates(): boolean {
-    return this.available && (!!this.installationPreview || (!!this.reportedPreview && !this.editable && this.hasPoint))
-      && (this.mapState === 'unavailable' || this.mapState === 'error' || this.mapState === 'limit');
+    return this.available && (this.mapState === 'unavailable' || this.mapState === 'error' || this.mapState === 'limit')
+      && (!!this.installationPreview || (!!this.reportedPreview && !this.editable && this.hasPoint) || !!this.selectedOverviewPoint);
   }
   get previewPoint(): Wgs84MapPoint | null {
-    return this.previewingCoordinates && this.installationPreview !== 'empty' && this.hasPoint ? this.point : null;
+    if (!this.previewingCoordinates || this.installationPreview === 'empty') return null;
+    return this.selectedOverviewPoint ?? (this.hasPoint ? this.point : null);
   }
   get hasPhonePoint(): boolean { return validMapPoint(this.phonePoint); }
   get mapMessage(): string {
@@ -112,7 +119,15 @@ export class LocationMapComponent implements AfterViewInit, OnChanges, OnDestroy
     if (changes['markers'] || changes['heatmapDataset'] || changes['heatmapMetric'] || changes['heatmapEnabled']) {
       this.updateOverview();
     }
-    if (changes['selectedMarkerId']) this.updateSelection();
+    if (changes['selectedMarkerId']) {
+      this.updateSelection();
+      // A device chosen from the picker can be outside the current viewport.
+      // Ordinary sensor and heatmap updates should leave manual panning alone.
+      const marker = this.selectedMarkerId && this.overviewById.get(this.selectedMarkerId);
+      if (marker && this.available && this.session?.current()) {
+        this.map?.panInside(marker.getLatLng(), { padding: [36, 40], animate: false });
+      }
+    }
     if (changes['phonePoint']) this.updatePhonePoint(true);
   }
   ngOnDestroy(): void { this.destroyed = true; this.subscriptions.unsubscribe(); this.releaseMap(); }

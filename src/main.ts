@@ -8,6 +8,7 @@ import { defineCustomElement as defineIonPopover } from '@ionic/core/components/
 import { AppComponent } from './app/app.component';
 import { appConfig } from './app/app.config';
 import { environment } from './environments/environment';
+import { watchStartupDisplay } from './compat/startup-display';
 
 // Legacy IonicModule pages still use the Angular ion-back-button wrapper,
 // while the app itself is bootstrapped with the standalone Ionic providers.
@@ -27,7 +28,11 @@ if (environment.production) {
   enableProdMode();
 }
 
+const startupFailed = watchStartupDisplay(document);
 bootstrapApplication(AppComponent, {
   ...appConfig,
   providers: [provideZoneChangeDetection(), ...appConfig.providers],
-}).catch((err) => console.log(err));
+}).catch((err) => {
+  startupFailed();
+  console.error(err);
+});

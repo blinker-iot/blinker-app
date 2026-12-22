@@ -27,7 +27,7 @@ function assertBeginWindow(expiresAt: number): void {
 }
 type Evidence=Awaited<ReturnType<AdminTaskPrivateLease['commit']>>;
 type BlePorts=Pick<DeviceV2BleService,'captureAdminTaskPrivateLease'|'captureAdminTaskPrivateContext'|'prepareAdminTaskConnection'>;
-interface RamEvidence {lease:AdminTaskPrivateLease;pair:Evidence;challenge:Uint8Array;request:TaskRequest;peer:Readonly<DigestPeer>;attemptId:string;expiresAt:number;operationClass:number;timer:ReturnType<typeof setTimeout>;}
+interface RamEvidence {lease:AdminTaskPrivateLease;pair:Evidence;challenge:Uint8Array;attemptId:string;deadline:TaskOperationDeadline;timer:ReturnType<typeof setTimeout>;}
 
 export class TypedBleTaskApi implements TaskCarrierApi {
  private readonly nextChallenge=new Map<string,number>();private readonly active=new Set<string>();private readonly ram=new Map<string,RamEvidence>();
@@ -111,10 +111,17 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   try{observer?.({operation:request.operation,phase,durationMs:Math.max(0,performance.now()-start),status});}catch{}
  }
  private erase(key:string){const item=this.ram.get(key);if(!item)return;clearTimeout(item.timer);item.pair.exactResult.fill(0);item.pair.exactDeviceProof.fill(0);item.challenge.fill(0);this.ram.delete(key);}
- private retain(c:TaskCarrierChoice,request:TaskRequest,lease:AdminTaskPrivateLease,pair:Evidence,challenge:Uint8Array,begin:DigestResponse,peer:Readonly<DigestPeer>,tag:number){
+ private retain(c:TaskCarrierChoice,request:TaskRequest,lease:AdminTaskPrivateLease,pair:Evidence,challenge:Uint8Array,begin:DigestResponse,deadline:TaskOperationDeadline){
   const key=this.key(c,request.requestId);this.erase(key);need(this.ram.size<16);
   const timer=setTimeout(()=>this.erase(key),Math.max(1,Math.min(c.deadline.wall-Date.now(),c.deadline.monotonic-performance.now())));
-  this.ram.set(key,{lease,pair,challenge:challenge.slice(),request,peer,attemptId:begin.attemptId,expiresAt:begin.expiresAt!,operationClass:tag,timer});
+  this.ram.set(key,{lease,pair,challenge:challenge.slice(),attemptId:begin.attemptId,deadline,timer});
+ }
+ private checkRetainedResult(ram:RamEvidence){
+  // A WebView can resume before its cleanup timer, and the issuer can set a
+  // shorter window. Calling an expired lease's assertion retires the live
+  // connection. A receipt query cannot extend that lease or reuse its result.
+  need(Date.now()<ram.deadline.wall&&performance.now()<ram.deadline.monotonic,'TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE');
+  ram.lease.assertCurrent();
  }
  private async run(c:TaskCarrierChoice,request:TaskRequest,signal:AbortSignal,onDispatch?:()=>void,onTiming?:TaskTimingObserver,
   checkpoint?:TaskCarrierCheckpoint,prepared?:ReturnType<typeof localTaskPrepare>,expectedPeer?:Readonly<DigestPeer>,authorityRecovery=false,statusChecked=false):Promise<TaskWireResult>{
@@ -203,7 +210,8 @@ export class TypedBleTaskApi implements TaskCarrierApi {
     const until = (taskChallengeAt ?? now) + 250;
     if (until > now) this.nextChallenge.set(peer.sessionId, until);
    assertBeginWindow(begin.expiresAt!);const wall=Math.min(publicationDeadline.wall,begin.expiresAt!);
-   lease.restrictDeadline?.({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});check();
+   const resultDeadline=Object.freeze({wall,monotonic:Math.min(publicationDeadline.monotonic,performance.now()+wall-Date.now())});
+   lease.restrictDeadline?.(resultDeadline);check();
    const issued=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'issue',operationClass:tag,peer,attemptId:begin.attemptId,exactChallenge:base64UrlEncode(challenge)});
    need(issued.requestId===request.requestId);await save({phase:'issued'});check();
    // Decode the same canonical grant once. The issuer checks its schema
@@ -212,7 +220,7 @@ export class TypedBleTaskApi implements TaskCarrierApi {
    need(grant.length<=197,'TASK_DIGEST_CONTRACT_INVALID');
    pair=await lease.commit(grant,signal);check();
    const resultDigest=base64UrlEncode(pair.resultSha256);await save({phase:'result-observed',resultDigest});
-   this.retain(c,request,lease,pair,challenge,begin,peer,tag);
+   this.retain(c,request,lease,pair,challenge,begin,resultDeadline);
    const complete=await send({contract:ADMIN_TASK_DIGEST_CONTRACT,action:'complete',operationClass:tag,peer,attemptId:begin.attemptId,
     deviceProof:base64UrlEncode(pair.exactDeviceProof),...(tag<=2?{controlReceipt:base64UrlEncode(pair.exactResult)}:{})});
    need(complete.requestId===request.requestId&&complete.resultDigest===resultDigest&&complete.authorizationStatus===(tag<=2?'AUTHORITY_VERIFIED':'DIGEST_VERIFIED'));
@@ -287,8 +295,11 @@ export class TypedBleTaskApi implements TaskCarrierApi {
   const key=this.key(c,request.requestId),ram=this.ram.get(key);
   if(receipt.authorizationStatus!==(saved.operationClass<=2?'AUTHORITY_VERIFIED':'DIGEST_VERIFIED'))throw Error('TASK_OUTCOME_UNKNOWN');
   if(!ram)throw Error('TASK_DIGEST_CONFIRMED_RESULT_UNAVAILABLE');
-  need(receipt.attemptId===ram.attemptId&&receipt.resultDigest===base64UrlEncode(ram.pair.resultSha256),'TASK_JOURNAL_CHANGED');ram.lease.assertCurrent();
-  const result=decodeUnverifiedAdminTaskResult(ram.pair.exactResult,ram.challenge);const out=localTaskResponse(result.result,c.deviceId,request);ram.lease.assertCurrent();this.erase(key);return out;
+  need(receipt.attemptId===ram.attemptId&&receipt.resultDigest===base64UrlEncode(ram.pair.resultSha256),'TASK_JOURNAL_CHANGED');
+  this.checkRetainedResult(ram);
+  const result=decodeUnverifiedAdminTaskResult(ram.pair.exactResult,ram.challenge);
+  const out=localTaskResponse(result.result,c.deviceId,request);
+  this.checkRetainedResult(ram);this.erase(key);return out;
  }
  async snapshotCarrier(c:TaskCarrierChoice,signal:AbortSignal,onTiming?:TaskTimingObserver){
   this.check(c,signal);const key=this.key(c);need(!this.active.has(key),'TASK_BUSY');this.active.add(key);
