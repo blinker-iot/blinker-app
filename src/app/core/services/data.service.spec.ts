@@ -343,6 +343,65 @@ describe('DataService', () => {
     expect(loadDeviceCatalog(scope())).toBeUndefined();
   });
 
+  it('retains the current owned cards alone when the optional received directory fails', async () => {
+    await service.setAuthData(auth);
+    const device = { ...item.device, logicalDeviceId: 'owned', state: 'active' };
+    saveDeviceCatalog(scope(), [item, { ...item, device: { ...item.device, logicalDeviceId: 'obsolete' },
+      shared: false, access: null }]);
+    service.loadGatewayData({ id: 'user-a' } as any, [device as any], [], false);
+    expect(loadDeviceCatalog(scope())).toMatchObject([{ shared: false, access: null, device: { logicalDeviceId: 'owned' } }]);
+    const cold = new DataService();
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    await cold.init();
+    expect(cold.device.list).toEqual(['owned']);
+    expect(cold.ownedDeviceCount).toBeNull();
+    expect(cold.userDataLoader.value).toBe(false);
+    expect(cold.getDevice('owned')?.data).toMatchObject({ enable: false, cloudReachable: null });
+  });
+
+  it('cannot write a removed grant back to disk when a subscriber removes it during refresh', async () => {
+    await service.setAuthData(auth);
+    const removed = vi.spyOn(service, 'removeReceivedShareCard');
+    const sub = service.deviceDataLoader.subscribe(() => {
+      if (service.share.received.length) service.removeReceivedShareCard('ble_one', 'share-1');
+    });
+    service.loadGatewayData({ id: 'user-a' } as any, [], [{ ...item.device, share: { ...item.access, state: 'active' } } as any]);
+    sub.unsubscribe();
+    expect(removed).toHaveBeenCalledOnce();
+    expect(service.device.list).toEqual([]);
+    expect(loadDeviceCatalog(scope())).toEqual([]);
+  });
+
+  it('restores an operator display without enabling commands or editing until a verified refresh', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    const grant = { ...item.access, role: 'operator' as const, canEditConsole: true,
+      commandEndpointKeys: ['light'], state: 'active', version: 1 };
+    saveDeviceCatalog(scope(), [{ ...item, access: grant }]);
+    await service.init();
+    expect(service.share.received).toEqual([]);
+    expect(service.getDevice('ble_one')).toMatchObject({
+      config: { isShared: true, canEditConsole: false },
+      data: { shareId: 'share-1', canCommand: false, commandEndpointKeys: [] },
+    });
+    const snapshots: string[][] = [];
+    const sub = service.deviceDataLoader.subscribe(() => snapshots.push(service.share.received.map(d => d.logicalDeviceId)));
+    service.loadGatewayData({ id: 'user-a' } as any, [], [{ ...item.device, share: grant } as any]);
+    expect(snapshots.at(-1)).toEqual(['ble_one']);
+    const old = service.getDevice('ble_one')!;
+    expect(old.data).toMatchObject({ canCommand: true, commandEndpointKeys: ['light'] });
+    expect(old.config.canEditConsole).toBe(true);
+    service.loadGatewayData({ id: 'user-a' } as any, [{ ...item.device, state: 'active' } as any],
+      [{ ...item.device, share: grant } as any]);
+    const owned = service.getDevice('ble_one')!;
+    expect(snapshots.at(-1)).toEqual([]);
+    expect(owned.config.isShared).toBe(false);
+    expect(owned.config).not.toBe(old.config);
+    for (const key of ['shareId', 'accessRole', 'canCommand', 'commandEndpointKeys']) expect(owned.data).not.toHaveProperty(key);
+    sub.unsubscribe();
+  });
+
   it('counts only the complete owned response, independent of shared catalog and optional sharing errors', async () => {
     await service.setAuthData(auth);
     const owned = (id: string, state: string) => ({ ...item.device, logicalDeviceId: id, state });

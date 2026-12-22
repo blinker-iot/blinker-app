@@ -543,36 +543,73 @@ export class DataService {
         })),
     ];
 
-    this.applyDeviceInventory(inventory);
-
     this.share.byDevice = Object.fromEntries(
       Object.entries(this.share.byDevice).filter(([deviceId]) => ownedIds.has(deviceId)),
     );
 
-    this.share.received = received.filter(device => device.share.state === 'active');
+    this.share.received = received.filter(device => !ownedIds.has(device.logicalDeviceId) && device.share.state === 'active');
+    // Subscribers must see the same directory and grants in a single update.
+    this.applyDeviceInventory(inventory);
 
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
 
     if (scope) {
-      if (complete) saveDeviceCatalog(scope, inventory.map(item => {
+      // The owner request completed even if the separate share lookup failed.
+      // Never carry an unverified grant into the replacement snapshot.
+      const cacheable = complete ? inventory : inventory.filter(item => !item.shared);
+      if (complete || cacheable.length) saveDeviceCatalog(scope, cacheable.map(item => {
         const current = this.device.dict[item.device.logicalDeviceId];
         return { ...item, device: { ...item.device, name: current?.name || item.device.name,
           displayMetadata: current?.displayMetadata } };
       }));
       else removeDeviceCatalog(scope);
     }
+    // A synchronous subscriber can remove a card or switch account. Finish
+    // writing this snapshot first so it cannot undo that later change.
+    this.publishDeviceInventory();
+  }
+
+  // The two directories have independent failure modes. A verified revocation
+  // remains authoritative even when the owner request timed out. Keep live
+  // owners and their state intact, and defer adding new IDs until both lists
+  // can establish ownership.
+  reconcileExistingShares(received: DeviceV2ReceivedDevice[]): void {
+    const existing = new Set(this.device.list.filter(id => this.device.dict[id]?.config?.isShared));
+    if (!existing.size) return;
+    const current = received.filter(device => existing.has(device.logicalDeviceId) && device.share.state === 'active'
+      && !this.hasLeftShare(device.logicalDeviceId, device.share.shareId));
+    const shares = current.map(device => ({ device, shared: true, state: 'active', access: device.share }));
+    this.share.received = current;
+    this.applyDeviceInventory(shares, false, true);
+    const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
+    const cached = scope && loadDeviceCatalog(scope);
+    if (scope && cached) saveDeviceCatalog(scope, [...cached.filter(row => !row.shared), ...shares]);
+    this.publishDeviceInventory();
   }
 
   private restoreDeviceCatalog(): void {
     const scope = deviceV2AccountCacheScope(this, API.BASE_URL);
     const inventory = scope && loadDeviceCatalog(scope);
 
-    if (inventory) this.applyDeviceInventory(inventory);
+    if (inventory) {
+      this.applyDeviceInventory(inventory, true);
+      this.publishDeviceInventory();
+    }
   }
 
-  private applyDeviceInventory(inventory: (DeviceCatalogItem & { device: DeviceCatalogItem['device'] & DeviceV2PresenceMetadata })[]): void {
+  private applyDeviceInventory(
+    inventory: (DeviceCatalogItem & { device: DeviceCatalogItem['device'] & DeviceV2PresenceMetadata })[],
+    restored = false,
+    keepOwners = false,
+  ): void {
     const previousDevices = this.device?.dict || {};
     const deviceDict: Record<string, BlinkerDevice> = Object.create(null);
+    if (keepOwners) {
+      for (const id of this.device.list) {
+        const card = previousDevices[id];
+        if (card && !card.config?.isShared) deviceDict[id] = card;
+      }
+    }
 
     for (const item of inventory) {
       const gatewayDevice = item.device;
@@ -580,12 +617,17 @@ export class DataService {
 
       if (!id) continue;
 
-      const previousConfig = this.isRecord(previousDevices[id]?.config)
-        ? previousDevices[id].config
+      // A changed grant shouldn't inherit a different role's panel or callbacks.
+      const old = previousDevices[id];
+      const previous = old && !!old.config?.isShared === item.shared
+        && (!item.shared || (old.data?.shareId === item.access?.shareId && old.data?.accessRole === item.access?.role))
+        ? old : undefined;
+      const previousConfig = this.isRecord(previous?.config)
+        ? previous.config
         : {};
 
-      const previousData = this.isRecord(previousDevices[id]?.data)
-        ? previousDevices[id].data
+      const previousData = this.isRecord(previous?.data)
+        ? previous.data
         : {};
 
       const data: Record<string, unknown> = {
@@ -602,9 +644,9 @@ export class DataService {
         ...(item.access ? {
           accessRole: item.access.role,
           shareId: item.access.shareId,
-          // This is a display role only; current protocol authorization controls writes.
-          canCommand: item.access.role === 'operator',
-          commandEndpointKeys: item.access.commandEndpointKeys,
+          // Retain the role for the manifest cache key only on offline restore.
+          canCommand: !restored && item.access.role === 'operator',
+          commandEndpointKeys: restored ? [] : item.access.commandEndpointKeys,
         } : {}),
       };
 
@@ -617,7 +659,7 @@ export class DataService {
           if (incoming.name === gatewayDevice.name) displayMetadata = incoming;
         }
       } catch { /* Ignore malformed display hints; never derive capabilities from them. */ }
-      const previousDisplay = previousDevices[id]?.displayMetadata as DeviceDisplayMetadata | undefined;
+      const previousDisplay = previous?.displayMetadata as DeviceDisplayMetadata | undefined;
       if (previousDisplay && (!displayMetadata || previousDisplay.revision > displayMetadata.revision)) {
         displayMetadata = previousDisplay;
       }
@@ -631,7 +673,7 @@ export class DataService {
         mode: 'bbp2',
         disabled: item.state !== 'active',
         isShared: item.shared,
-        canEditConsole: !item.shared || item.access?.canEditConsole === true,
+        canEditConsole: !item.shared || (!restored && item.access?.canEditConsole === true),
       }) as BlinkerDevice['config'];
 
       deviceDict[id] = {
@@ -643,8 +685,8 @@ export class DataService {
         deviceType: gatewayDevice.deviceType,
         config,
         data,
-        storage: previousDevices[id]?.storage || {},
-        subject: previousDevices[id]?.subject || new Subject<unknown>(),
+        storage: previous?.storage || {},
+        subject: previous?.subject || new Subject<unknown>(),
       } as BlinkerDevice;
     }
 
@@ -663,7 +705,9 @@ export class DataService {
     ];
 
     this.device = { dict: deviceDict, list: deviceList };
+  }
 
+  private publishDeviceInventory(): void {
     this.deviceDataLoader.next(true);
 
     if (this.firstBoot) {

@@ -1,6 +1,7 @@
 import { HttpHeaders, HttpResponse } from '@angular/common/http';
 import { BehaviorSubject, firstValueFrom, of, Subject, throwError } from 'rxjs';
 import { API, isGatewayUrl } from '../../configs/api.config';
+import { completeDirectory, receivedDirectory } from '../device-v2/sharing/received-directory';
 import { DeviceV2SharingService } from './device-v2-sharing.service';
 
 const deviceId = 'device one';
@@ -15,6 +16,67 @@ const grant = {
   updatedAt: 1000,
   revokedAt: null,
 };
+
+const receivedLamp = {
+  logicalDeviceId: deviceId, name: 'Shared lamp', deviceType: 'diy', tenantId: 'tenant-a',
+  cloudEnabled: true, gatewayRouted: false, cloudReachable: null, cloudLastSeenAt: null,
+  manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null, share: grant,
+};
+
+describe('Received and owned device directories', () => {
+  it('allows an older owned wrapper without a status, but still requires both received statuses', () => {
+    const legacy = new HttpResponse<any>({ body: { data: { devices: [] } } });
+    expect(completeDirectory(legacy)).toBe(legacy.body);
+    expect(() => receivedDirectory(legacy)).toThrow();
+    expect(() => completeDirectory(legacy.clone({ status: 206 }))).toThrow();
+    expect(() => completeDirectory(legacy.clone({ body: { status: 500, data: { devices: [] } } }))).toThrow();
+    expect(() => completeDirectory(legacy.clone({ body: { data: { devices: [], hasMore: true } } }))).toThrow();
+  });
+
+  it('keeps validated routing and labels, and separates viewer edit rights from control', async () => {
+    const displayMetadata = { logicalDeviceId: deviceId, revision: 4, name: receivedLamp.name,
+      capabilities: [{ key: 'power', kind: 0, type: 0, displayName: '电源' }] };
+    const viewer = { ...grant, role: 'viewer', commandEndpointKeys: null, canEditConsole: true };
+    const device = { ...receivedLamp, displayMetadata, share: { ...viewer, extraGrant: true }, deviceKey: 'unused' };
+    const response = new HttpResponse<any>({ body: { status: 200, data: { devices: [device] } } });
+    const service = new DeviceV2SharingService({ get: () => of(response) } as any);
+    const expected = [{ ...receivedLamp, displayMetadata, share: viewer }];
+    expect(receivedDirectory(response)).toEqual(expected);
+    await expect(service.listReceived()).resolves.toEqual(expected);
+    displayMetadata.logicalDeviceId = 'other';
+    expect(receivedDirectory(response)[0]).not.toHaveProperty('displayMetadata');
+  });
+
+  it('never accepts two different permissions for one device', async () => {
+    const conflicting = { ...receivedLamp, share: { ...grant, role: 'viewer', commandEndpointKeys: null, version: 2 } };
+    const response = new HttpResponse<any>({ body: { status: 200, data: { devices: [receivedLamp, conflicting] } } });
+    expect(() => receivedDirectory(response)).toThrow(/重复/);
+    const service = new DeviceV2SharingService({ get: () => of(response) } as any);
+    await expect(service.listReceived()).rejects.toThrow(/重复/);
+  });
+
+  it.each([
+    { canEditConsole: 'false' }, { canEditConsole: 1 }, { canEditConsole: null },
+    { state: 'active', revokedAt: 42 }, { version: 0 }, { version: 1.5 },
+    { role: 'viewer', commandEndpointKeys: ['power'] },
+    { commandEndpointKeys: undefined }, { commandEndpointKeys: ['power', 'power'] },
+  ])('rejects malformed grant fields %# without silently broadening permissions', patch => {
+    const device = { ...receivedLamp, share: { ...grant, ...patch } };
+    const response = new HttpResponse<any>({ body: { status: 200, data: { devices: [device] } } });
+    expect(() => receivedDirectory(response)).toThrow();
+  });
+
+  it('retains restricted, empty and unrestricted operator scopes distinctly', () => {
+    const scopes = [['power', 'light'], [], null];
+    const devices = scopes.map((commandEndpointKeys, index) => ({
+      ...receivedLamp, logicalDeviceId: 'lamp-' + index,
+      share: { ...grant, shareId: 'grant-' + index, commandEndpointKeys, canEditConsole: false },
+    }));
+    const rows = receivedDirectory(new HttpResponse({ body: { status: 200, data: { devices } } }));
+    expect(rows.map(row => row.share.commandEndpointKeys)).toEqual([['light', 'power'], [], null]);
+    expect(scopes[0]).toEqual(['power', 'light']);
+  });
+});
 
 describe('DeviceV2SharingService', () => {
   it('combines a push burst, fences paused snapshots, and stops after leaving', async () => {

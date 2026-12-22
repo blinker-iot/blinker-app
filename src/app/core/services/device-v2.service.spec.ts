@@ -93,7 +93,7 @@ describe('DeviceV2Service connection contract', () => {
       const reloading = users.getAllInfo();
       http.expectOne(API.AUTH.ME).flush({ data: user() });
       http.expectOne(API.DEVICE_V2.LIST).flush({ data: { devices: [{ ...device, ...offline }] } });
-      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ data: { devices: [] } });
+      http.expectOne(API.DEVICE_V2.RECEIVED_SHARES).flush({ status: 200, data: { devices: [] } });
       http.expectOne(API.ACCOUNT.REGIONS).flush({ data: { revision: 0, order: [], rooms: {} } });
       expect(await reloading).toBe(true);
       const req = http.expectOne(r => r.url === API.ACCOUNT.CONNECTION);

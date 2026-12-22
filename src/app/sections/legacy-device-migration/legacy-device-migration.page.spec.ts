@@ -443,6 +443,90 @@ describe('legacy device automatic import', () => {
     fixture.destroy();
   });
 
+  it.each([
+    { id: 'device_00000000-0000-4000-8000-000000000001', resume: '继续网络接入' },
+    { id: 'ble_' + 'A'.repeat(21) + 'Q', resume: '恢复蓝牙注册' },
+  ])('keeps $resume available until the home card exists, then rechecks both open buttons', async ({ id, resume }) => {
+    const { record, records, detail, data, nav, fixture, root, button, openMenu } = await pendingMenu('legacy');
+    const page = fixture.componentInstance;
+    const linked: LegacyImportRecord = { ...record, sourceCollection: 'devices', logicalDeviceId: id };
+    page.ionViewWillLeave();
+    records.next([linked]);
+    detail.mockResolvedValueOnce(linked);
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(root.textContent).not.toContain('打开已注册设备');
+    expect(root.querySelector('.original-state a')?.getAttribute('href')).toContain('/home/device');
+    expect(root.querySelector('.device-info .notice')?.textContent).toContain('暂时无法核对关联设备');
+    expect(root.querySelector('.get-key')).toBeNull();
+    openMenu();
+    expect(button(resume)).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.menu-dismiss')!.click();
+    fixture.detectChanges();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+
+    const card = { deviceName: id, config: { isShared: false, disabled: false } };
+    data.device.dict[id] = card;
+    data.device.list.push(id);
+    const render = () => { fixture.changeDetectorRef.markForCheck(); fixture.detectChanges(); };
+    render();
+    expect(root.querySelectorAll('.open-registered')).toHaveLength(2);
+    const header = () => root.querySelector<HTMLButtonElement>('.original-state .open-registered')!;
+    // Directory changes can arrive after rendering but before the next tap.
+    card.config.isShared = true;
+    header().click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    render();
+    expect(root.querySelector('.open-registered')).toBeNull();
+    card.config.isShared = false;
+    render();
+    openMenu();
+    root.querySelector<HTMLButtonElement>('.original-menu button:last-child')!.click();
+    fixture.detectChanges();
+    const info = () => root.querySelector<HTMLButtonElement>('.device-info:not([hidden]) .open-registered')!;
+    records.next([linked, { ...linked, sourceId: 'b'.repeat(24) }]);
+    info().click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    records.next([linked]);
+    render();
+    nav.navigateForward.mockResolvedValueOnce(false);
+    info().click();
+    await vi.waitFor(() => expect(page.error).toContain('暂时无法打开设备'));
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/device/' + id);
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.close-info')!.click();
+    fixture.detectChanges();
+    header().click();
+    header().click();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/device/' + id);
+    expect(detail).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it('keeps the current theme and releases a cancelled key request that settles after leaving and returning', async () => {
+    const { nav, fixture, root, button, detail } = await pendingMenu('modern');
+    const page = fixture.componentInstance;
+    const navigation = new Subject<boolean>();
+    nav.navigateForward.mockReturnValueOnce(firstValueFrom(navigation));
+    button('获取网络接入授权码')!.click();
+    const info = nav.navigateForward.mock.calls[0][1].info;
+    expect(page.openingAuthorizationCode).toBe(true);
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    navigation.next(false);
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    expect(page.openingAuthorizationCode).toBe(false);
+    expect(root.querySelector('.detail-error, app-imported-layout')).toBeNull();
+    expect(root.querySelector('.pending-device')).toBeTruthy();
+    expect(button('获取网络接入授权码')!.disabled).toBe(false);
+    expect(detail).toHaveBeenCalledTimes(2);
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    fixture.destroy();
+  });
+
   it('links native settings once only for a unique owned registration, rechecking the association at click time', async () => {
     const { record, records, data, nav, fixture, button, detail, openMenu } = await pendingMenu('legacy');
     const id = 'device_00000000-0000-4000-8000-000000000001';

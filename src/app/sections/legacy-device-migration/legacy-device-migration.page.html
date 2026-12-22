@@ -32,6 +32,7 @@
       @if (busy && !selected) {
         <p role="status">正在读取旧设备资料…</p>
       } @else if (selected; as record) {
+        @let managedId = managedDeviceId(record);
         @if (error && !record.previewOnly) {
           <div class="detail-error">
             <p role="alert">{{ error }}</p>
@@ -58,8 +59,11 @@
               <button class="header-action get-key" type="button" (click)="getAuthorizationCode()" [disabled]="openingAuthorizationCode || openingConnection">
                 {{ openingAuthorizationCode ? '正在打开…' : '获取此设备授权码' }}
               </button>
+            } @else if (managedId) {
+              <button class="header-action open-registered" type="button" [disabled]="openingAuthorizationCode || openingConnection"
+                (click)="connect('device', record)">打开已注册设备</button>
             } @else if (record.logicalDeviceId && !record.snapshot.disabled) {
-              <a class="header-action" [routerLink]="['/device', record.logicalDeviceId]">打开已注册设备</a>
+              <a class="header-action" routerLink="/home/device">返回设备列表核对</a>
             } @else {
               <span>{{ record.snapshot.disabled ? '（已禁用）' : needsCheck(record) ? '（待核对）' : '（待接入）' }}</span>
             }
@@ -106,9 +110,12 @@
         <section>
           <h2>接入设备</h2>
           <p>先为这台硬件安装对应的 V2 固件，再选择固件支持的接入方式。只改服务器地址无法升级旧协议。</p>
-          @if (record.logicalDeviceId) {
-            <a [routerLink]="['/device', record.logicalDeviceId]">打开已注册设备</a>
+          @if (managedId) {
+            <button type="button" class="open-registered" [disabled]="openingAuthorizationCode || openingConnection"
+              (click)="connect('device', record)">打开已注册设备</button>
             <p>已删除或撤销的目标不能重新创建；云开通未完成可继续原接入流程。</p>
+          } @else if (record.logicalDeviceId) {
+            <p class="notice" role="status">资料已迁入，暂时无法核对关联设备。请<a routerLink="/home/device">返回设备列表</a>刷新。</p>
           }
           <div class="actions">
             @for (action of detailMenu; track action.id) {

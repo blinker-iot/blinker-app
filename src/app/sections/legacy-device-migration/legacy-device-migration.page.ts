@@ -197,7 +197,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.error = '';
   }
 
-  private managedDeviceId(record: LegacyImportRecord): string | undefined {
+  protected managedDeviceId(record: LegacyImportRecord): string | undefined {
     // A migration receipt alone cannot establish access to a registered device.
     const id = record.logicalDeviceId;
     if (record.previewOnly || record.snapshot.disabled || !isLogicalDeviceReferenceId(id)) return;
@@ -437,16 +437,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
   }
 
-  async connect(method: 'key' | 'ble' | 'settings'): Promise<void> {
-    const record = this.selected;
-    if (!record || !this.canOpenDetail(record) || (method === 'ble' && !this.allowBle)) return;
-    const id = method === 'settings' && this.managedDeviceId(record);
-    if (method === 'settings' ? !id : !this.canUse(record, method)) return;
+  async connect(method: 'key' | 'ble' | 'settings' | 'device', record = this.selected): Promise<void> {
+    if (!record || record !== this.selected || !this.canOpenDetail(record) || (method === 'ble' && !this.allowBle)) return;
+    // The registration receipt can precede the home card. Recheck the live
+    // association on tap, just as we do when opening device settings.
+    const managed = method === 'settings' || method === 'device';
+    const id = managed && this.managedDeviceId(record);
+    if (managed ? !id : !this.canUse(record, method)) return;
     const generation = this.generation;
     this.openingConnection = true;
     this.error = '';
     try {
-      const opened = id ? await this.nav.navigateForward('/device-manager/' + id)
+      const opened = id ? await this.nav.navigateForward((method === 'device' ? '/device/' : '/device-manager/') + id)
         : await this.nav.navigateForward('/guide/' + method, { queryParams: { ...legacySource(record) } });
       if (opened) return;
     } catch {
@@ -454,7 +456,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     }
     if (generation === this.generation) {
       this.openingConnection = false;
-      this.error = '暂时无法打开设备接入页面，请重试';
+      this.error = method === 'device' ? '暂时无法打开设备，请重试' : '暂时无法打开设备接入页面，请重试';
       this.changeDetector?.markForCheck();
     }
   }

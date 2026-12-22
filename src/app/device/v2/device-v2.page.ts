@@ -1126,9 +1126,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
 
     try {
       const preview = this.previewFallback === 'last' && !snapshot.stateFresh
-        ? this.previews?.read(this.device, this.host, snapshot) : undefined;
+        ? this.previews?.display(this.device, this.host, snapshot) : undefined;
       if (preview) {
-        this.layout = preview.layout;
+        this.layout = preview;
       } else if (this.storedLayout?.layout.widgets.length) {
         this.layout = this.storedLayout.manifestFingerprint === snapshot.manifestFingerprint
           ? parsePageLayout(this.storedLayout.layout, snapshot.endpoints)
@@ -1225,9 +1225,9 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     // No authorization, session, edit revision or write state comes from a preview.
     const temporary = [0, 408, 429, 500, 502, 503, 504].includes(status ?? -1) || failure?.name === 'TimeoutError';
     const saved = temporary && !this.snapshot.stateFresh
-      ? this.previews?.read(this.device, this.host, this.snapshot) : undefined;
+      ? this.previews?.display(this.device, this.host, this.snapshot) : undefined;
     if (saved) {
-      this.layout = saved.layout;
+      this.layout = saved;
     } else if (this.previewFallback === 'last') {
       this.layout = generateAutomaticPageLayout(this.snapshot, 'natural', this.device.config.hiddenEndpointKeys);
     }

@@ -284,10 +284,10 @@ describe('Honor foreground registration directory', () => {
               if (!recovering && failure === 'deleted account') return throwError(() =>
                 new HttpErrorResponse({ status: 410, error: { errorCode: 'SERVICE_ACCOUNT_DELETED' } }));
               if (!recovering && failure === 'failed inventory') return throwError(() => Error('offline'));
-              return of({ data: { devices } });
+              return of(new HttpResponse({ body: { status: 200, data: { devices } } }));
             }
             if (url === API.ACCOUNT.REGIONS) return of({ data: { revision: 1, rooms: {}, order: [] } });
-            return of({ data: { devices: [] } });
+            return of(new HttpResponse({ body: { status: 200, data: { devices: [] } } }));
           };
           const user = new UserService({ get } as any, h.data, { hideLoading: vi.fn() } as any);
           try {

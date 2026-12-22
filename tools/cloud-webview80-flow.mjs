@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--catalog-offline|--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -14,11 +14,15 @@ const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes
 const reopenOffline = ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
 let offlineGateway = false;
+let failedReceived = false;
+const testCatalog = args.at(-1) === '--catalog-offline';
+if (testCatalog) args.pop();
 if (testMigration) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
 const testAlarm = testAlarmScroll || args.at(-1) === '--alarm';
 if (testAlarm) args.pop();
 const testRevoked = args.at(-1) === '--sharing-revoked';
+const withSharedCard = testRevoked || testCatalog;
 const testSharing = testRevoked || args.at(-1) === '--sharing';
 if (testSharing) args.pop();
 let simulateAccepted = false;
@@ -114,7 +118,7 @@ const migration = testMigration
   : undefined;
 if (migrateBlank) migration.first.snapshot.layout = { format: 'none' };
 const guestId = 'device_00000000-0000-4000-8000-000000000023';
-if (testRevoked) {
+if (withSharedCard) {
   fixtures.set('/api/v2/shares/received', { devices: [{
     ...device, logicalDeviceId: guestId, name: '接收端样例',
     cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null,
@@ -166,6 +170,10 @@ async function intercept(request) {
     if (method !== 'GET') return deny();
     result.offlineGets.push(name);
     return request.abort('internetdisconnected');
+  }
+  if (failedReceived && name === '/api/v2/shares/received' && method === 'GET') {
+    result.receivedFailures++;
+    return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   // No broker, real or simulated. The app must render the layout without inventing live readings.
   if (name === '/api/v2/account/connection' && method === 'GET') {
@@ -254,6 +262,7 @@ async function capture(label) {
       cards: list('.device-card-item[role="link"]').map(e => e.innerText.trim()),
       headings: list('app-device ion-title').map(e => e.innerText.trim()),
       offlineBanner: document.body.innerText.includes('当前面板仅供查看'),
+      savedBanner: document.body.innerText.includes('正在显示上次同步的布局，仅供查看。'),
       cells: list('app-device app-page-layout-panel .cell').map(e => e.innerText.trim()),
       errors: document.body.innerText.match(/\b(?:HTTP_|DEVICE_|BBP_|ERR_|NETWORK_)[A-Z0-9_]+/g) || [],
     };
@@ -353,11 +362,11 @@ try {
     result.deferredDeviceModules = deferred.length;
   }
   const home = await capture('home');
-  assert.equal(home.cards.length, testRevoked ? 2 : 1);
+  assert.equal(home.cards.length, withSharedCard ? 2 : 1);
   assert.ok(home.cards.some(t => t.includes(name)));
-  if (testRevoked) assert.ok(home.cards.some(t => t.includes('接收端样例')));
+  if (withSharedCard) assert.ok(home.cards.some(t => t.includes('接收端样例')));
   result.step = 'device';
-  await tap(testRevoked ? card + '[data-id="' + id + '"]' : card);
+  await tap(withSharedCard ? card + '[data-id="' + id + '"]' : card);
   await waitVisible('app-device app-page-layout-panel .cell');
   const detail = await capture('device');
   assert.equal(detail.path, '/device/' + id);
@@ -370,8 +379,41 @@ try {
   await waitVisible(card);
   const back = await capture('back');
   assert.equal(back.path, home.path);
-  assert.equal(back.cards.length, testRevoked ? 2 : 1);
+  assert.equal(back.cards.length, withSharedCard ? 2 : 1);
   assert.ok(back.cards.some(t => t.includes(name)));
+  if (testCatalog) {
+    const owner = card + '[data-id="' + id + '"]';
+    result.step = 'owner inventory succeeds while received shares fail';
+    result.receivedFailures = 0;
+    failedReceived = true;
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.innerText.includes('部分区域或共享信息未能更新'));
+    await waitVisible(owner);
+    const partial = await capture('owner-only');
+    assert.ok(result.receivedFailures > 0);
+    assert.equal(partial.cards.length, 1);
+    assert.ok(partial.cards[0].includes(name));
+    result.catalog = { initial: home.cards.length, partial: partial.cards.length };
+    result.step = 'offline restart after a partial directory refresh';
+    result.offlineGets = [];
+    offlineGateway = true;
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(s => document.querySelector(s)?.offsetWidth > 0, {timeout: 10000}, owner);
+    const restored = await capture('owner-offline');
+    result.catalog.restored = restored.cards.length;
+    assert.ok(result.offlineGets.includes('/api/v2/devices'));
+    assert.equal(restored.cards.length, 1);
+    assert.ok(restored.cards[0].includes(name));
+    await tap(owner);
+    await waitVisible('app-device app-page-layout-panel .cell');
+    const cold = await capture('owner-panel-offline');
+    assert.ok(cold.savedBanner);
+    assert.deepEqual(cold.errors, []);
+    assert.deepEqual(cold.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
+    result.catalog.readOnlyPanel = true;
+    await tap('app-device ion-back-button');
+    await waitVisible(owner);
+  }
   if (migration) {
     const { first, second, targetId, stats } = migration;
     const source = 'app-legacy-import-cards a.source';

@@ -90,7 +90,7 @@ function device(): BlinkerDevice {
   };
 }
 
-function previewContext() {
+function previewContext(drawing?: ReturnType<typeof generateDefaultPageLayout>) {
   const owner = device();
   Object.assign(owner.config, { mode: 'bbp2', isShared: false });
   owner.cloudEnabled = true;
@@ -99,6 +99,7 @@ function previewContext() {
   const grant = { scope: {}, allowed: true };
   const previews = new SessionLayoutPreviews({
     changes$: changes, canDisplay: () => grant.allowed, scope: () => grant.scope,
+    setOwnerDisplay: vi.fn(), ownerDisplay: () => drawing, forgetOwnerDisplay: vi.fn(),
   } as never, { sessionEpoch: 7, getDevice: () => owner } as never);
   return { owner, host, previews, changes, grant };
 }
@@ -1342,6 +1343,34 @@ describe('DeviceV2Page UI port lifecycle', () => {
       expect(page.error).toBe('操作结果尚未确认');
       expect(consoles.get).toHaveBeenCalledTimes(5);
       expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('uses a cold owner drawing only for display and lets the next server layout win regardless of revision', async () => {
+    vi.useFakeTimers();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const drawing = generateDefaultPageLayout(cached);
+    drawing.revision = 10;
+    drawing.widgets[0].title = '上次的灯';
+    const synced = generateDefaultPageLayout(cached);
+    synced.widgets[0].title = '已同步的灯';
+    const get = vi.fn().mockRejectedValueOnce({ httpStatus: 503 }).mockResolvedValue({
+      logicalDeviceId, revision: 1, layout: synced, uiConfig: { panelMode: 'normal' },
+      capabilities: { canRead: true, canEditConsole: true, canCommand: true },
+    });
+    const context = previewContext(drawing);
+    const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      expect(installedConsoleRevision(context.owner)).toBeUndefined();
+      expect(page.canControl).toBe(false);
+      expect(page.beginPanelEdit()).toBe(false);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('已同步的灯');
+      expect(installedConsoleRevision(context.owner)).toBe(1);
     } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 

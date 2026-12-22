@@ -4,12 +4,15 @@ import { API } from '../../configs/api.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
 import { decodeCachedManifest, DeviceV2Manifest } from '../protocol/device-v2';
 import { DataService } from './data.service';
+import type { PageLayout } from '../device-v2/page-layout';
+import { projectOwnerLayout } from '../device-v2/owner-layout-preview';
 
 interface StoredManifest {
   version: 1;
   logicalDeviceId: string;
   savedAt: number;
   manifest: DeviceV2Manifest;
+  display?: PageLayout;
 }
 
 interface Entry {
@@ -19,6 +22,7 @@ interface Entry {
   denied: boolean;
   loaded: boolean;
   value?: DeviceV2Manifest;
+  display?: PageLayout;
 }
 
 const PREFIX = 'blinker-v2-manifest:';
@@ -99,6 +103,7 @@ export class DeviceV2ManifestCache implements OnDestroy {
 
   private clear(id: string, entry: Entry): void {
     entry.value = undefined;
+    entry.display = undefined;
     entry.loaded = true;
     entry.denied = true;
     try { localStorage.removeItem(entry.key); } catch { /* The memory fence still applies. */ }
@@ -120,7 +125,12 @@ export class DeviceV2ManifestCache implements OnDestroy {
         const encoded = localStorage.getItem(entry.key);
         if (!encoded || encoded.length > MAX_ENCODED_BYTES || encoder.encode(encoded).length > MAX_ENCODED_BYTES) return;
         const stored = JSON.parse(encoded) as StoredManifest;
-        if (stored.version === 1 && stored.logicalDeviceId === id) entry.value = this.project(stored.manifest);
+        if (stored.version === 1 && stored.logicalDeviceId === id) {
+          entry.value = this.project(stored.manifest);
+          if (entry.value && stored.display?.manifestFingerprint === entry.value.fingerprint) {
+            entry.display = projectOwnerLayout(stored.display);
+          }
+        }
       } catch { /* Read-through fallback still works without persistent storage. */ }
     }
     return entry.value && this.clone(entry.value);
@@ -144,21 +154,58 @@ export class DeviceV2ManifestCache implements OnDestroy {
     this.publish(id, entry, clean);
   }
 
+  // The component drawing lives and expires with its owner's validated schema.
+  // Nothing in it can restore a console revision, a session or write access.
+  ownerDisplay(id: string, scope: object, revision: number, fingerprint: string): PageLayout | undefined {
+    const entry = this.entry(id);
+    if (!entry || entry !== scope || entry.denied || entry.grant !== 'owner'
+      || entry.value?.revision !== revision || entry.value.fingerprint !== fingerprint || !entry.display) return;
+    return projectOwnerLayout(entry.display);
+  }
+
+  forgetOwnerDisplay(id: string): void {
+    const entry = this.entry(id);
+    if (!entry || entry.denied || entry.grant !== 'owner') return;
+    if (!entry.loaded) this.load(id);
+    if (entry.value && entry.display) {
+      entry.display = undefined;
+      this.store(id, entry, entry.value);
+    }
+  }
+
+  setOwnerDisplay(id: string, scope: object, revision: number, layout?: PageLayout): void {
+    const entry = this.entry(id);
+    if (!entry || entry !== scope || entry.denied || entry.grant !== 'owner' || !entry.value
+      || entry.value.revision !== revision) return;
+    const clean = layout && layout.manifestFingerprint === entry.value.fingerprint ? projectOwnerLayout(layout) : undefined;
+    if (JSON.stringify(entry.display) === JSON.stringify(clean)) return;
+    entry.display = clean;
+    this.store(id, entry, entry.value);
+  }
+
   private publish(id: string, entry: Entry, manifest: DeviceV2Manifest): void {
     entry.value = manifest;
     entry.loaded = true;
+    entry.display = undefined;
+    this.store(id, entry, manifest);
+    this.changes.next({ id, invalidated: false });
+  }
+
+  private store(id: string, entry: Entry, manifest: DeviceV2Manifest): void {
     if (entry.grant === 'owner') {
       try {
-        const encoded = JSON.stringify({
+        const record: StoredManifest = {
           version: 1, logicalDeviceId: id, savedAt: Date.now(), manifest,
-        } satisfies StoredManifest);
+        };
+        const withDisplay = entry.display && JSON.stringify({ ...record, display: entry.display });
+        const encoded = withDisplay && encoder.encode(withDisplay).length <= MAX_ENCODED_BYTES
+          ? withDisplay : JSON.stringify(record);
         if (encoder.encode(encoded).length <= MAX_ENCODED_BYTES) localStorage.setItem(entry.key, encoded);
         else localStorage.removeItem(entry.key);
       } catch {
         try { localStorage.removeItem(entry.key); } catch { /* Storage is optional. */ }
       }
     }
-    this.changes.next({ id, invalidated: false });
   }
 
   // Round-trip only documented BBP/2 fields. Do not persist gateway extras, access

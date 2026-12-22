@@ -4,11 +4,13 @@ import { AppVisibilityService } from './app-visibility.service';
 import { NtfyService } from './ntfy.service';
 import { firstValueFrom, map, Observable, Subscription } from 'rxjs';
 import { API } from '../../configs/api.config';
+import {
+  receivedDirectory, shareDeviceId, shareEndpointKeys, shareGrant, shareRole, shareText,
+} from '../device-v2/sharing/received-directory';
 import { parseShareInvitationId } from '../device-v2/sharing/invitation-link';
 
 import {
   DeviceV2OwnerShares,
-  DeviceV2PresenceMetadata,
   DeviceV2ReceivedDevice,
   DeviceV2ReceivedSharesResponse,
   DeviceV2ShareGrant,
@@ -34,19 +36,6 @@ interface InvitationResponse {
 interface ShareMutationResponse {
   status: number;
   data: Omit<DeviceV2ShareMutation, 'presenceRotationRequired'> & { presenceRotationRequired?: boolean };
-}
-
-// /shares/received returns a full directory, unlike the invitation inbox.
-// Never interpret a partial page as proof that the omitted devices disappeared.
-function partialDirectory(value: unknown, count: number): boolean {
-  if (!value || typeof value !== 'object') return false;
-  const meta = value as Record<string, unknown>;
-  return ['partial', 'truncated', 'hasMore', 'hasNextPage'].some(key => meta[key] != null && meta[key] !== false)
-    || ['nextCursor', 'previousCursor', 'nextPage'].some(key => meta[key] != null && meta[key] !== '')
-    || ['total', 'totalCount'].some(key => meta[key] != null && meta[key] !== count)
-    || (meta['complete'] != null && meta['complete'] !== true)
-    || (meta['offset'] != null && meta['offset'] !== 0)
-    || (meta['totalPages'] != null && meta['totalPages'] !== 1 && meta['totalPages'] !== 0);
 }
 
 export type ShareInvitationReference = string | { invitationId: string };
@@ -180,7 +169,7 @@ export class DeviceV2SharingService {
   }
 
   async listDevice(logicalDeviceId: string): Promise<DeviceV2OwnerShares> {
-    const id = this.deviceId(logicalDeviceId);
+    const id = shareDeviceId(logicalDeviceId);
 
     const response = await firstValueFrom(
       this.http.get<OwnerSharesResponse>(API.DEVICE_V2.SHARES(id)),
@@ -197,20 +186,7 @@ export class DeviceV2SharingService {
       ),
     );
 
-    const body = response.body;
-    if (response.status !== 200 || body?.status !== 200 || !Array.isArray(body.data?.devices)
-      || response.headers.has('Content-Range') || /\brel\s*=\s*"?next\b/i.test(response.headers.get('Link') ?? '')) {
-      throw new Error('共享设备响应无效或不完整');
-    }
-    const devices = body.data.devices;
-    for (const source of [body, body.data]) {
-      const fields = source as unknown as Record<string, unknown>;
-      if ([source, fields['pagination'], fields['pageInfo'], fields['meta']].some(meta => partialDirectory(meta, devices.length))) {
-        throw new Error('共享设备目录不完整');
-      }
-    }
-
-    return devices.map((device) => this.receivedDevice(device));
+    return receivedDirectory(response);
   }
 
   async createInvitation(
@@ -221,7 +197,7 @@ export class DeviceV2SharingService {
     recipientAccount?: string,
     canEditConsole?: boolean,
   ): Promise<DeviceV2ShareInvitation> {
-    const id = this.deviceId(logicalDeviceId);
+    const id = shareDeviceId(logicalDeviceId);
     const access = { ...this.access(role, commandEndpointKeys),
       ...(canEditConsole === undefined ? {} : { canEditConsole }) };
     const email = recipientAccount === undefined ? undefined : this.recipientEmail(recipientAccount);
@@ -229,7 +205,7 @@ export class DeviceV2SharingService {
     const response = await firstValueFrom(this.http.post<InvitationResponse>(
       API.DEVICE_V2.SHARE_INVITATIONS(id),
       email === undefined ? access : { ...access, recipientAccount: email },
-      { headers: { 'Idempotency-Key': this.text(idempotencyKey, 128) } },
+      { headers: { 'Idempotency-Key': shareText(idempotencyKey, 128) } },
     ));
 
     const invitation = this.invitation(this.body(response).data, email === undefined);
@@ -251,7 +227,7 @@ export class DeviceV2SharingService {
 
   async getInvitation(logicalDeviceId: string, invitationId: string): Promise<DeviceV2ShareInvitation> {
     const response = await firstValueFrom(this.http.get<InvitationResponse>(
-      API.DEVICE_V2.SHARE_INVITATION(this.deviceId(logicalDeviceId), this.invitationId(invitationId)),
+      API.DEVICE_V2.SHARE_INVITATION(shareDeviceId(logicalDeviceId), this.invitationId(invitationId)),
     ));
 
     const invitation = this.invitation(this.body(response).data, true);
@@ -269,7 +245,7 @@ export class DeviceV2SharingService {
     permissions: { role?: DeviceV2ShareRole; canEditConsole?: boolean },
   ): Promise<DeviceV2ShareInvitation> {
     const response = await firstValueFrom(this.http.patch<InvitationResponse>(
-      API.DEVICE_V2.SHARE_INVITATION(this.deviceId(logicalDeviceId), this.invitationId(invitationId)),
+      API.DEVICE_V2.SHARE_INVITATION(shareDeviceId(logicalDeviceId), this.invitationId(invitationId)),
       permissions,
     ));
 
@@ -288,8 +264,8 @@ export class DeviceV2SharingService {
   ): Promise<DeviceV2ShareInvitation> {
     const response = await firstValueFrom(this.http.delete<InvitationResponse>(
       API.DEVICE_V2.SHARE_INVITATION(
-        this.deviceId(logicalDeviceId),
-        this.text(invitationId, 64),
+        shareDeviceId(logicalDeviceId),
+        shareText(invitationId, 64),
       ),
     ));
 
@@ -325,10 +301,10 @@ export class DeviceV2SharingService {
 
     return {
       ...this.invitation(value, false),
-      logicalDeviceId: this.deviceId(value.logicalDeviceId),
-      deviceName: this.text(value.deviceName, 256),
-      deviceType: this.text(value.deviceType, 64),
-      currentShare: value.currentShare === null ? null : this.grant(value.currentShare),
+      logicalDeviceId: shareDeviceId(value.logicalDeviceId),
+      deviceName: shareText(value.deviceName, 256),
+      deviceType: shareText(value.deviceType, 64),
+      currentShare: value.currentShare === null ? null : shareGrant(value.currentShare),
     };
   }
 
@@ -360,8 +336,8 @@ export class DeviceV2SharingService {
       if (item.state !== 'pending' || item.targeted !== true || item.invitationCode !== undefined) throw new Error('定向邀请响应无效');
 
       return { ...this.invitation(item, false), state: 'pending', targeted: true,
-        invitationId: this.invitationId(item.invitationId), logicalDeviceId: this.deviceId(item.logicalDeviceId),
-        deviceName: this.text(item.deviceName, 256), deviceType: this.text(item.deviceType, 64) };
+        invitationId: this.invitationId(item.invitationId), logicalDeviceId: shareDeviceId(item.logicalDeviceId),
+        deviceName: shareText(item.deviceName, 256), deviceType: shareText(item.deviceType, 64) };
     });
 
     const nextCursor = value.nextCursor === null ? null : this.invitationId(value.nextCursor);
@@ -395,13 +371,13 @@ export class DeviceV2SharingService {
     canEditConsole?: boolean,
     expectedVersion?: number,
   ): Promise<DeviceV2ShareMutation> {
-    const id = this.deviceId(logicalDeviceId);
+    const id = shareDeviceId(logicalDeviceId);
     if (expectedVersion !== undefined && (!Number.isSafeInteger(expectedVersion) || expectedVersion < 1)) {
       throw new Error('共享权限版本无效');
     }
 
     const response = await firstValueFrom(this.http.patch<ShareMutationResponse>(
-      API.DEVICE_V2.SHARE(id, this.text(shareId, 64)),
+      API.DEVICE_V2.SHARE(id, shareText(shareId, 64)),
       { ...this.access(role, commandEndpointKeys),
         ...(canEditConsole === undefined ? {} : { canEditConsole }),
         ...(expectedVersion === undefined ? {} : { expectedVersion }) },
@@ -414,18 +390,18 @@ export class DeviceV2SharingService {
     logicalDeviceId: string,
     shareId: string,
   ): Promise<DeviceV2ShareMutation> {
-    const id = this.deviceId(logicalDeviceId);
+    const id = shareDeviceId(logicalDeviceId);
 
     const response = await firstValueFrom(this.http.delete<ShareMutationResponse>(
-      API.DEVICE_V2.SHARE(id, this.text(shareId, 64)),
+      API.DEVICE_V2.SHARE(id, shareText(shareId, 64)),
     ));
 
     return this.mutation(this.body(response).data, id);
   }
 
   async leaveShare(logicalDeviceId: string, shareId: string): Promise<DeviceV2ShareMutation> {
-    const id = this.deviceId(logicalDeviceId);
-    const grant = this.text(shareId, 64);
+    const id = shareDeviceId(logicalDeviceId);
+    const grant = shareText(shareId, 64);
     // A dot segment can collapse this URL to the legacy device-only DELETE.
     for (const segment of [id, grant]) {
       if (segment === '.' || segment === '..' || /[\/\\\u0000-\u001f\u007f]/.test(segment)) {
@@ -453,8 +429,8 @@ export class DeviceV2SharingService {
     }
 
     return {
-      logicalDeviceId: this.deviceId(value.logicalDeviceId),
-      share: this.grant(value.share),
+      logicalDeviceId: shareDeviceId(value.logicalDeviceId),
+      share: shareGrant(value.share),
       replayed: value.replayed,
       realtimeRefreshPending: value.realtimeRefreshPending,
       presenceRotationRequired: value.presenceRotationRequired === true,
@@ -473,75 +449,8 @@ export class DeviceV2SharingService {
       logicalDeviceId: id,
       ...(value.supportsGrantVersionCheck ? { supportsGrantVersionCheck: true as const } : {}),
       ...(value.canGrantConsoleEdit === undefined ? {} : { canGrantConsoleEdit: value.canGrantConsoleEdit }),
-      shares: value.shares.map((share) => this.grant(share)),
+      shares: value.shares.map((share) => shareGrant(share)),
       invitations: value.invitations.map((item) => this.invitation(item, false)),
-    };
-  }
-
-  private receivedDevice(value: DeviceV2ReceivedDevice): DeviceV2ReceivedDevice {
-    if (!value || !value.tenantId || !value.name || !value.deviceType
-      || typeof value.cloudEnabled !== 'boolean') {
-      throw new Error('共享设备响应无效');
-    }
-
-    return {
-      logicalDeviceId: this.deviceId(value.logicalDeviceId),
-      tenantId: this.text(value.tenantId, 128),
-      name: this.text(value.name, 256),
-      deviceType: this.text(value.deviceType, 64),
-      cloudEnabled: value.cloudEnabled,
-      share: this.grant(value.share),
-      ...this.presence(value),
-    };
-  }
-
-  private presence(value: DeviceV2PresenceMetadata): DeviceV2PresenceMetadata {
-    const integerOrNull = (input: unknown) => input === null
-      || typeof input === 'number' && Number.isSafeInteger(input) && input >= 0;
-
-    const fingerprintOrNull = value.manifestFingerprint === null
-      || typeof value.manifestFingerprint === 'string'
-        && /^[0-9a-f]{64}$/.test(value.manifestFingerprint);
-
-    if ((value.cloudReachable !== null && typeof value.cloudReachable !== 'boolean')
-      || !integerOrNull(value.cloudLastSeenAt)
-      || !integerOrNull(value.manifestRevision)
-      || !fingerprintOrNull
-      || !integerOrNull(value.manifestUpdatedAt)) {
-      throw new Error('共享设备在线状态响应无效');
-    }
-
-    return {
-      cloudReachable: value.cloudReachable,
-      cloudLastSeenAt: value.cloudLastSeenAt,
-      manifestRevision: value.manifestRevision,
-      manifestFingerprint: value.manifestFingerprint,
-      manifestUpdatedAt: value.manifestUpdatedAt,
-    };
-  }
-
-  private grant(value: DeviceV2ShareGrant): DeviceV2ShareGrant {
-    if (!value || !Number.isSafeInteger(value.version) || value.version < 1
-      || !Number.isSafeInteger(value.createdAt)
-      || !Number.isSafeInteger(value.updatedAt)
-      || (value.state !== 'active' && value.state !== 'revoked')) {
-      throw new Error('共享权限响应无效');
-    }
-
-    const role = this.role(value.role);
-
-    const keys = role === 'operator'
-      ? this.endpointKeys(value.commandEndpointKeys)
-      : null;
-
-    return {
-      ...value,
-      shareId: this.text(value.shareId, 64),
-      role,
-      commandEndpointKeys: keys,
-      memberRef: value.memberRef
-        ? this.text(value.memberRef, 64)
-        : undefined,
     };
   }
 
@@ -551,22 +460,23 @@ export class DeviceV2SharingService {
   ): DeviceV2ShareInvitation {
     if (!value || !Number.isSafeInteger(value.expiresAt)
       || !['pending', 'accepted', 'revoked', 'expired', 'declined'].includes(value.state)
-      || (value.targeted !== undefined && typeof value.targeted !== 'boolean')) {
+      || (value.targeted !== undefined && typeof value.targeted !== 'boolean')
+      || (value.canEditConsole !== undefined && typeof value.canEditConsole !== 'boolean')) {
       throw new Error('共享邀请响应无效');
     }
 
-    const role = this.role(value.role);
+    const role = shareRole(value.role);
     const code = value.invitationCode;
 
     if (requireCode && !code) throw new Error('共享邀请码响应无效');
 
     return {
       ...value,
-      invitationId: this.text(value.invitationId, 64),
+      invitationId: shareText(value.invitationId, 64),
       invitationCode: code ? this.invitationCode(code) : undefined,
       role,
       commandEndpointKeys: role === 'operator'
-        ? this.endpointKeys(value.commandEndpointKeys)
+        ? shareEndpointKeys(value.commandEndpointKeys)
         : null,
     };
   }
@@ -575,37 +485,15 @@ export class DeviceV2SharingService {
     role: DeviceV2ShareRole,
     commandEndpointKeys?: readonly string[],
   ): { role: DeviceV2ShareRole; commandEndpointKeys?: string[] } {
-    const normalizedRole = this.role(role);
+    const normalizedRole = shareRole(role);
 
     if (normalizedRole === 'viewer') return { role: normalizedRole };
 
-    const keys = this.endpointKeys(commandEndpointKeys ?? null);
+    const keys = shareEndpointKeys(commandEndpointKeys ?? null);
 
     return keys === null
       ? { role: normalizedRole }
       : { role: normalizedRole, commandEndpointKeys: keys };
-  }
-
-  private endpointKeys(value: readonly string[] | null): string[] | null {
-    if (value === null) return null;
-
-    if (!Array.isArray(value) || value.length > 64) {
-      throw new Error('共享端点范围无效');
-    }
-
-    const keys = value.map((key) => this.text(key, 64)).sort();
-
-    if (new Set(keys).size !== keys.length) throw new Error('共享端点范围无效');
-
-    return keys;
-  }
-
-  private role(value: string): DeviceV2ShareRole {
-    if (value !== 'viewer' && value !== 'operator') {
-      throw new Error('共享角色无效');
-    }
-
-    return value;
   }
 
   private invitationCode(value: string): string {
@@ -614,23 +502,6 @@ export class DeviceV2SharingService {
     if (!/^[A-Za-z0-9_-]{43}$/.test(code)) throw new Error('共享邀请码无效');
 
     return code;
-  }
-
-  private deviceId(value: string): string {
-    const id = this.text(value, 128);
-
-    if (id.includes('/')) throw new Error('Device V2 标识无效');
-
-    return id;
-  }
-
-  private text(value: string, maximum: number): string {
-    if (typeof value !== 'string' || !value || value !== value.trim()
-      || value.includes('\0') || new TextEncoder().encode(value).length > maximum) {
-      throw new Error('共享参数无效');
-    }
-
-    return value;
   }
 
   private body<T extends { status: number; data: unknown }>(value: T): T {

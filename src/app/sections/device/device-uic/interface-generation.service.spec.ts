@@ -2,6 +2,7 @@ import { HttpEvent, HttpEventType, HttpHeaderResponse, HttpResponse } from '@ang
 import { of, Subject } from 'rxjs';
 import { InterfaceGenerationService } from './interface-generation.service';
 import { InterfaceTile } from './interface-draft';
+import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { UI_THEME_IDS } from '../../../core/device-v2/ui-theme';
 
 const tile: InterfaceTile = { id: 'power', key: 'private-key', type: 'switch', title: '电源', value: '开启', unit: '', width: 8, emphasized: false, legacy: { mode: 1 } };
@@ -66,6 +67,71 @@ describe('style generation transport', () => {
 
       await expect(service.generate('test', [tile])).rejects.toThrow();
     }
+  });
+
+  it('accepts a single legacy success but never treats an error or mixed stream as that envelope', async () => {
+    const run = (body: string) => new InterfaceGenerationService({ post: () => of(new HttpResponse({ body })) } as never)
+      .generate('test', [tile]);
+    await expect(run(JSON.stringify({ status: 200, data: proposal }))).resolves.toMatchObject({ summary: proposal.summary });
+    await expect(run(JSON.stringify({ status: 409, errorCode: 'INTERFACE_AI_REQUEST_PENDING', data: proposal })))
+      .rejects.toMatchObject({ code: 'INTERFACE_AI_REQUEST_PENDING' });
+    const final = line('complete', proposal);
+    for (const body of [
+      JSON.stringify({ type: false, data: proposal }), JSON.stringify({ type: 'complete', mode: 'custom', data: proposal }),
+      line('preview', {}) + final, line('start') + line('start') + final, line('unknown') + final,
+      line('preview', proposal) + JSON.stringify({ data: proposal }), final + final, final + line('error'), final + line('preview', proposal),
+    ]) await expect(run(body)).rejects.toMatchObject({ code: 'INTERFACE_AI_INVALID_RESPONSE' });
+  });
+
+  it.each(['no response', 'truncated', 'rewritten', 'trailing error', 'trailing fragment'])(
+    'never commits a progress-only complete after %s', async outcome => {
+      const events = new Subject<HttpEvent<string>>();
+      const pending = new InterfaceGenerationService({ post: () => events } as never).generate('test', [tile]);
+      const partialText = line('complete', proposal);
+      const progress = outcome === 'trailing fragment' ? partialText + '{"type":"er' : partialText;
+      events.next({ type: HttpEventType.DownloadProgress, loaded: progress.length, partialText: progress });
+      if (outcome === 'no response') events.complete();
+      else if (outcome === 'trailing fragment') events.next(new HttpResponse({ body: partialText }));
+      else events.next(new HttpResponse({ body: outcome === 'truncated' ? '' : outcome === 'rewritten'
+        ? partialText.replace('主控置顶', '替换正文') : partialText + line('error') }));
+      await expect(pending).rejects.toMatchObject({ code: outcome === 'no response'
+        ? 'INTERFACE_AI_INCOMPLETE' : 'INTERFACE_AI_INVALID_RESPONSE' });
+      expect(events.observed).toBe(false);
+    });
+
+  it('stops processing the current chunk when the first preview cancels', async () => {
+    const controller = new AbortController();
+    const onPreview = vi.fn(() => controller.abort());
+    const body = line('preview', proposal).repeat(2) + line('complete', proposal);
+    const service = new InterfaceGenerationService({ post: () => of(new HttpResponse({ body })) } as never);
+    await expect(service.generate('test', [tile], 'natural', { signal: controller.signal, onPreview }))
+      .rejects.toMatchObject({ code: 'INTERFACE_AI_CANCELLED' });
+    expect(onPreview).toHaveBeenCalledOnce();
+  });
+
+  it('requires the new workflow draft and its matching completion, never the refinement base', async () => {
+    const snapshot: DeviceUiSnapshot = {
+      manifestAccepted: true, manifestFingerprint: 'a'.repeat(64), manifestRevision: 1, stateRevision: 1, stateFresh: true,
+      endpoints: [{ id: 1, key: tile.key, role: 'property', valueType: 'boolean', readable: true, writable: true, notifies: true }],
+    };
+    const source: InterfaceTile[] = [{ ...tile, width: 4 }];
+    const base = { tiles: source, summary: '上次布局' };
+    const run = (body: string) => new InterfaceGenerationService({ post: () => of(new HttpResponse({ body })) } as never)
+      .refine('test', source, 'natural', { snapshot, base });
+    const record = (type: string, round: number, summary: string) => JSON.stringify({ type, round, data: { proposal: {
+      summary, widgets: [{ id: tile.id, title: tile.title, type: 'switch', width: 4, appearance: 'default' }],
+    } } }) + '\n';
+    const previous = record('draft', 0, base.summary);
+    const stage = '{"type":"stage","round":1,"stage":"generate"}\n';
+    const next = record('draft', 1, '新布局'), end = record('complete', 1, '新布局');
+    await expect(run(previous + stage + next + end)).resolves.toMatchObject({ summary: '新布局' });
+    for (const body of [
+      previous + record('complete', 0, base.summary), previous + record('complete', 1, base.summary),
+      stage + stage + next + end, stage.replace('generate', 'unknown') + next + end,
+      next + next + end, next + record('complete', 1, '冲突布局'), next + end + end,
+    ]) await expect(run(body)).rejects.toMatchObject({ code: 'INTERFACE_AI_INVALID_RESPONSE' });
+    await expect(run(previous + stage + next + '{"type":"error","code":"INTERFACE_AI_TIMEOUT"}'))
+      .rejects.toMatchObject({ code: 'INTERFACE_AI_TIMEOUT' });
   });
 
   it('bounds the whole request even if the server keeps sending data', async () => {
