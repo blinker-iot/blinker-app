@@ -391,6 +391,14 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
     if (!this.sameOwner()) { this.saveError = '账号尚未就绪，请重新打开旧界面。'; return; }
     if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
+    // Saving closes the editor. Do not silently persist the old board and
+    // destroy unconfirmed input, even if the user collapsed the paste panel.
+    const pending = this.pendingPaste;
+    if (pending) {
+      this.status = '';
+      pending.reviewBeforeSave();
+      return;
+    }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
       storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);

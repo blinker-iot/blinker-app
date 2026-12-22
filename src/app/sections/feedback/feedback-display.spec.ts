@@ -71,17 +71,31 @@ describe('optional screen metrics in the private feedback preview', () => {
     expect(previewWithDisplay(base, reading).viewport.screen?.pixelWidth).toBeNull();
   });
 
+  it('distinguishes a service opt-out from a failed check and never puts either reason into the draft', async () => {
+    request.mockResolvedValueOnce(Response.json({ status: 200, data: { screen: false } }))
+      .mockRejectedValueOnce(new Error('private network details'))
+      .mockResolvedValueOnce(Response.json({ status: 200, data: { screen: 'true' } }));
+    for (const limitation of ['unsupported', 'unavailable', 'unavailable']) {
+      const reading = await readFeedbackDisplay('manual');
+      expect(reading).toMatchObject({ include: false, limitation });
+      expect(JSON.stringify(reading)).not.toContain('private network details');
+      expect(previewWithDisplay(base, reading)).toBe(base);
+    }
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
   it('lets an explicit refresh use one slower capability response without delaying the first preview', async () => {
     vi.useFakeTimers();
     request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(Response.json(supported)), 900)));
     const first = readFeedbackDisplay();
     await vi.advanceTimersByTimeAsync(321);
-    expect((await first)?.include).toBe(false);
+    expect(await first).toMatchObject({ include: false, limitation: 'timeout' });
     const manual = readFeedbackDisplay('manual');
     await vi.advanceTimersByTimeAsync(910);
     const result = await manual;
     expect(request).toHaveBeenCalledTimes(2);
     expect(result?.include).toBe(true);
+    expect(result?.limitation).toBeUndefined();
     expect(previewWithDisplay(base, result).viewport.screen?.pixelHeight).toBe(2376);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -91,7 +105,7 @@ describe('optional screen metrics in the private feedback preview', () => {
     request.mockReturnValue(new Promise(() => {}));
     const manual = readFeedbackDisplay('manual');
     await vi.advanceTimersByTimeAsync(2001);
-    expect(await manual).toMatchObject({ include: false, screen: { pixelWidth: 1080, pixelHeight: 2376 } });
+    expect(await manual).toMatchObject({ include: false, limitation: 'timeout', screen: { pixelWidth: 1080, pixelHeight: 2376 } });
     expect(request.mock.calls[0][1].signal.aborted).toBe(true);
     expect(request).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);

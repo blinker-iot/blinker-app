@@ -292,8 +292,11 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     const pending = this.pendingMemberHint;
     const generation = this.readGeneration;
     const before = this.access;
+    // A clipboard fallback only displays the link. Keep checking it so a
+    // confirmed acceptance or revocation can dismiss the now-stale copy field.
     const ready = () => current() && active() && generation === this.readGeneration && this.access === before
-      && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen && !this.alert;
+      && !this.membersLoading && !this.busyId && !this.permissionsOpen && !this.linkSettingsOpen
+      && (!this.alert || this.alert === this.invitationCopyAlert);
     if (!ready() || (!pending?.() && !this.pendingShares.length && !this.invitationLink)) return;
     let access: DeviceV2OwnerShares;
     try {

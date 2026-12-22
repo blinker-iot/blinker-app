@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--catalog-offline|--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -24,7 +24,9 @@ const testCatalog = args.at(-1) === '--catalog-offline';
 if (testCatalog) args.pop();
 if (testMigration) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
-const testAlarm = testAlarmScroll || args.at(-1) === '--alarm';
+const testAlarmRetry = args.at(-1) === '--alarm-retry';
+const testAlarm = testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
+let rejectAlarmSwitch = testAlarmRetry;
 if (testAlarm) args.pop();
 const testRevoked = args.at(-1) === '--sharing-revoked';
 const withSharedCard = testRevoked || testCatalog;
@@ -214,6 +216,12 @@ async function intercept(request) {
     }
     if (name === '/api/v2/messages') {
       const filter = url.searchParams.get('category');
+      if (testAlarmRetry && filter) {
+        (result.categoryRetry ??= []).push(filter);
+        if (rejectAlarmSwitch && filter === alarm.category) {
+          return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503 }) });
+        }
+      }
       if (filter === alarm.category) result.filtered = true;
       return ok({ items: !filter || filter === alarm.category ? [...alarmHistory, alarm] : [], nextCursor: null });
     }
@@ -417,6 +425,7 @@ try {
     await waitVisible('.diagnostics-preview');
     const after = await measure();
     result.refresh = { before, pending, after, screenQueries };
+    assert.equal(await page.$eval('.screen-coverage', node => node.innerText.trim()), '日志包含上方屏幕参数。');
     assert.equal(screenQueries, 2);
     assert.ok(!pending.attached && after.attached);
     for (const sample of [pending, after]) {
@@ -520,6 +529,23 @@ try {
     await tap(paste + ' .parse-paste');
     await tap(paste + ' .confirm-paste');
     await waitText(oldBoard, '当前温度');
+    result.step = 'protect a second layout when save is pressed before paste confirmation';
+    const inline = detail + ' .draft-paste app-original-layout-paste';
+    await tap(inline + ' summary');
+    const replacement = draft.replace('当前温度', '待确认温度');
+    await page.type(inline + ' .paste-source', replacement);
+    await tap(inline + ' .parse-paste');
+    await waitText(inline + ' ul', '待确认温度');
+    await tap(inline + ' summary');
+    await tap(detail + ' .save-layout');
+    await waitText(inline + ' .paste-warning', '尚未保存');
+    await waitVisible(inline + ' .confirm-paste');
+    assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), replacement);
+    await waitText(oldBoard, '当前温度');
+    await tap(inline + ' .discard-paste');
+    assert.equal(await page.$eval(inline + ' .paste-source', el => el.value), '');
+    await waitText(oldBoard, '当前温度');
+    result.pasteGuard = true;
     result.step = 'save the current custom URL without previewing an older image';
     await tap(detail + ' .edit-background');
     const picker = detail + ' app-original-background-picker';
@@ -659,7 +685,24 @@ try {
   if (testAlarm) {
     result.step = 'alarm list';
     await tap('ion-button.notice-button');
+    if (testAlarmRetry) {
+      result.step = 'retry the failed category without losing the current filter';
+      await tap('.message-filters button:nth-child(2)');
+      await waitVisible('.message-filters button:nth-child(2)[aria-pressed=true]');
+      await waitVisible('[data-testid="message-empty"]');
+    }
     await tap('.message-filters button:nth-child(3)');
+    if (testAlarmRetry) {
+      await waitVisible('[data-testid="message-error"] button');
+      assert.equal(await page.$eval('.message-filters button:nth-child(2)', el => el.getAttribute('aria-pressed')), 'true');
+      const failedBanner = await page.$eval('[data-testid="message-error"]', el => el.innerText);
+      rejectAlarmSwitch = false;
+      await tap('[data-testid="message-error"] button');
+      await page.waitForFunction(() => !document.querySelector('[data-testid="message-error"]') &&
+        !!document.querySelector('[data-testid="message-empty"], .message-item .message-open'));
+      assert.deepEqual(result.categoryRetry, ['device_sharing', 'device_alarm', 'device_alarm']);
+      assert.match(failedBanner, /设备报警/);
+    }
     await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
     await waitVisible('.message-item.is-unread .message-open');
     assert.equal(result.filtered, true);

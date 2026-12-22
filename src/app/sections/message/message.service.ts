@@ -51,7 +51,10 @@ export class MessageService {
   private nextPageLoading = false;
   // Retire the retry destination together with its banner. A later list
   // failure must never reopen (and mark read) an unrelated notification.
-  private currentError: { message: string; retry?: { cursor: string } | { detailId: string } } | null = null;
+  private currentError: {
+    message: string;
+    retry?: { cursor: string } | { detailId: string } | { filters: Readonly<MessageListFilters> };
+  } | null = null;
 
   private observedSessionEpoch: number;
   private generation = 0;
@@ -163,7 +166,10 @@ export class MessageService {
   }
 
   get hasMore(): boolean {
-    return this.nextCursor !== null;
+    // The visible rows still belong to the last successful category. Infinite
+    // scroll must not replace a switch retry with that category's next page.
+    const retry = this.retryTarget;
+    return this.nextCursor !== null && !(retry && 'filters' in retry);
   }
 
   async init(): Promise<void> {
@@ -233,7 +239,13 @@ export class MessageService {
       this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
-      this.currentError = { message: this.errorMessageFor(error) };
+      // Commit the new selection only when its first page succeeds. Keep the
+      // requested filters, including the absence of a category for “全部”.
+      this.currentError = {
+        message: this.errorMessageFor(error),
+        ...(normalizedFilters.category !== this.currentFilters.category
+          ? { retry: { filters: normalizedFilters } } : {}),
+      };
       if (!this.loaded) this.firstPageFailure = this.currentError.message;
       throw error;
     } finally {
@@ -249,7 +261,7 @@ export class MessageService {
   async loadMore(): Promise<void> {
     this.syncSession();
     const cursor = this.currentNextCursor;
-    if (!this.available || !this.dataService.auth || !cursor || this.firstPageLoading
+    if (!this.available || !this.dataService.auth || !cursor || !this.hasMore || this.firstPageLoading
       || this.nextPageLoading) return;
 
     const context = this.requestContext();

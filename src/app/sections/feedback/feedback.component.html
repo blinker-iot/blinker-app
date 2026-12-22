@@ -150,9 +150,21 @@
               <div><dt>安全区边距</dt><dd>上 {{ screen.insetTop }}　右 {{ screen.insetRight }}　下 {{ screen.insetBottom }}　左 {{ screen.insetLeft }} </dd></div>
             }
           </dl>
-          @if (!view.screen && screenPreview) {
-            <p>当前仅附带窗口尺寸和像素比，其他屏幕参数仅在本机显示。@if (!reviewing) { 可点“刷新”重新检查。 }</p>
-          }
+          <p class="screen-coverage">
+            @if (view.screen) {
+              日志包含上方屏幕参数。
+            } @else {
+              屏幕参数仅包含窗口尺寸和像素比。@if (screenPreview) { 其他参数仅在本机显示。 }
+              @if (!reviewing) {
+                @switch (screenLimitation) {
+                  @case ('timeout') { 检查超时，可点“刷新”重试。 }
+                  @case ('unsupported') { 当前服务暂不支持详细参数。 }
+                  @case ('unavailable') { 暂时无法确认服务是否支持，可稍后刷新。 }
+                  @default { 可点“刷新”重新检查。 }
+                }
+              }
+            }
+          </p>
         </section>
         }
         <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>

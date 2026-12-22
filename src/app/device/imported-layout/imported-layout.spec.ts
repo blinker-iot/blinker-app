@@ -281,6 +281,52 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it.each(['confirm', 'discard'])('keeps unsaved paste input on Save until the user chooses to %s', async choice => {
+    const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
+    enterEditor();
+    const details = root.querySelector<HTMLDetailsElement>('.draft-paste details')!;
+    const reveal = vi.fn();
+    details.scrollIntoView = reveal;
+    details.open = true;
+    const source = details.querySelector<HTMLTextAreaElement>('.paste-source')!;
+    const raw = choice === 'confirm'
+      ? '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}'
+      : '[{"type":"tex"';
+    source.value = raw;
+    source.dispatchEvent(new Event('input'));
+    view.detectChanges();
+    click('.parse-paste');
+    details.open = false;
+    click('.save-layout');
+    expect(board.editing).toBe(true);
+    expect(board.cells[0].widget.key).toBe('old');
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(root.querySelector('.draft-paste details[open]')).toBe(details);
+    expect(reveal).toHaveBeenCalledOnce();
+    expect(source.value).toBe(raw);
+    expect(details.querySelector('.paste-warning[role="alert"]')?.textContent).toContain('尚未保存');
+    if (choice === 'confirm') {
+      expect(details.querySelector<HTMLTextAreaElement>('.parsed-json')?.value).toContain('当前温度');
+      click('.confirm-paste');
+      expect(board.cells[0].widget.key).toBe('temp');
+    } else {
+      expect(details.querySelector('.confirm-paste')).toBeNull();
+      click('.discard-paste');
+      expect(source.value).toBe('');
+      expect(board.cells[0].widget.key).toBe('old');
+    }
+    expect(details.querySelector('.paste-warning, .discard-paste')).toBeNull();
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.save-layout');
+    expect(board.editing).toBe(false);
+    expect(localStorage.getItem(key)).not.toBeNull();
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    expect(board.cells[0].widget.key).toBe(choice === 'confirm' ? 'temp' : 'old');
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   it('suspends a parsed ZIPSON draft while previewing a background and keeps both choices through a failed save', async () => {
     const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
     enterEditor();

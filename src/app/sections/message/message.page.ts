@@ -194,6 +194,11 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     const initial = this.messageService.initialListError;
     if (initial) return initial;
     const target = this.messageService.retryTarget;
+    if (target && 'filters' in target) {
+      const category = target.filters.category;
+      const label = category === 'device_alarm' ? '设备报警' : category === 'device_sharing' ? '分享' : !category ? '全部' : '';
+      if (label) return `未能加载“${label}”。${this.messageService.errorMessage ?? ''}`;
+    }
     return target && 'detailId' in target ? '' : this.messageService.errorMessage || '';
   }
 
@@ -398,6 +403,10 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         if (this.messageService.hasLoaded) return;
       }
       const retry = this.messageService.retryTarget;
+      if (retry && 'filters' in retry) {
+        await this.messageService.loadFirst(retry.filters);
+        return;
+      }
       if (retry && 'cursor' in retry && retry.cursor === this.messageService.nextCursor) {
         await this.loadMoreMessages();
         return;

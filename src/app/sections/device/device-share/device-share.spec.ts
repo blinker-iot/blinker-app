@@ -140,6 +140,65 @@ describe('DeviceSharePage sharing contract', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each(['accepted', 'revoked'])('retires a manually copied link once the owner confirms it is %s', async state => {
+    vi.useFakeTimers();
+    const f = fixture(), messageIds$ = new Subject<string>(), inboxRecovered$ = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, undefined, { messageIds$, inboxRecovered$ } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const dismiss = vi.fn(async () => true);
+    f.host.copyText.mockRejectedValueOnce(Error('clipboard unavailable'));
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => new Promise(() => {}) });
+    f.data.share.byDevice = { 'device-one': ownerList(pending) };
+    f.page.invitationDetails = open;
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline')).mockResolvedValueOnce(
+      state === 'accepted' ? { ...ownerList(), shares: [member] } : ownerList({ ...pending, state }));
+    f.page.ionViewDidEnter();
+    try {
+      await f.page.copyInvitation();
+      expect(f.alerts.create).toHaveBeenCalledOnce();
+      messageIds$.next('sharing-change');
+      await vi.advanceTimersByTimeAsync(350);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.membersError).toContain('重试');
+      expect(dismiss).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+
+      inboxRecovered$.next(() => true);
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(dismiss).toHaveBeenCalledOnce();
+      expect(f.page.invitationLink).toBe('');
+      expect(f.page.pendingShares).toEqual([]);
+      expect(f.page.activeShares).toEqual(state === 'accepted' ? [member] : []);
+      if (state === 'accepted') expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+      else expect(f.notices.showToast).not.toHaveBeenCalled();
+      await f.page.copyInvitation();
+      expect(f.host.copyText).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('defers the same member hint while the owner is typing an invitation address', async () => {
+    const f = fixture(), dismiss = vi.fn(async () => true);
+    let dismissed!: () => void;
+    const closed = new Promise<void>(resolve => { dismissed = resolve; });
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss, onDidDismiss: () => closed });
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await f.page.inviteAccount();
+      await check(true, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(dismiss).not.toHaveBeenCalled();
+      dismissed();
+      await closed;
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.activeShares).toEqual([]);
+      expect(f.sharing.createInvitation).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it.each([false, true])('rejects a pending row already past its deadline after creation (directed=%s)', async directed => {
     const f = fixture();
     f.sharing.createInvitation.mockResolvedValue({ ...open, targeted: directed, replayed: true });

@@ -1,12 +1,16 @@
-import { Component, EventEmitter, Output } from '@angular/core';
+import { Component, ElementRef, EventEmitter, Output, signal, ViewChild } from '@angular/core';
 import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-layout-paste';
 
 @Component({
   selector: 'app-original-layout-paste',
   standalone: true,
   template: `
-    <details>
+    <details #panel>
       <summary>粘贴旧版 ZIPSON / JSON 布局</summary>
+      @if (reviewRequired()) {
+        <p class="paste-warning" role="alert">尚未保存。请先{{ candidate ? '核对预览并确认替换组件草稿' : '解析粘贴内容并确认替换组件草稿' }}，再点保存。</p>
+        <button type="button" class="discard-paste" (click)="change('')">放弃粘贴，保留当前画布</button>
+      }
       <p>先解析并核对，再替换当前组件草稿；最后点编辑器的“保存”。不会更改设备身份、接入信息或背景。</p>
       <label>旧版布局资料
         <textarea #pasteField class="paste-source" [value]="source" (input)="change(pasteField.value)"
@@ -35,7 +39,9 @@ import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-l
   `,
   styles: [`
     :host { display: block; margin: 12px 0; }
-    details { padding: 12px; border: 1px solid var(--blinker-border, #aaa); border-radius: 8px; }
+    details { padding: 12px; border: 1px solid var(--blinker-border, #aaa); border-radius: 8px;
+      scroll-margin-top: calc(52px + var(--ion-safe-area-top, 0px)); }
+    .paste-warning { padding: 10px; border-radius: 5px; color: #96261d; background: #fff2ef; }
     summary { cursor: pointer; }
     label { display: block; margin: 12px 0; }
     textarea { display: block; box-sizing: border-box; width: 100%; margin-top: 6px; padding: 8px;
@@ -46,6 +52,8 @@ import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-l
 })
 export class OriginalLayoutPasteComponent {
   @Output() readonly confirmed = new EventEmitter<OriginalLayoutPaste>();
+  @ViewChild('panel') private panel!: ElementRef<HTMLDetailsElement>;
+  readonly reviewRequired = signal(false);
   source = '';
   json = '';
   parsedSource = '';
@@ -53,10 +61,20 @@ export class OriginalLayoutPasteComponent {
   candidate?: OriginalLayoutPaste;
   pendingInput = false;
 
+  reviewBeforeSave(): void {
+    this.reviewRequired.set(true);
+    const panel = this.panel.nativeElement;
+    panel.open = true;
+    panel.scrollIntoView?.({ block: 'start', inline: 'nearest' });
+  }
+
   change(value: string): void {
     this.source = value;
     this.pendingInput = !!value.trim();
-    if (!this.pendingInput) this.parsedSource = this.json = '';
+    if (!this.pendingInput) {
+      this.reviewRequired.set(false);
+      this.parsedSource = this.json = '';
+    }
     this.candidate = undefined;
     this.error = '';
   }
@@ -77,6 +95,7 @@ export class OriginalLayoutPasteComponent {
     if (!candidate) return;
     this.candidate = undefined;
     this.pendingInput = false;
+    this.reviewRequired.set(false);
     this.confirmed.emit(candidate);
   }
 

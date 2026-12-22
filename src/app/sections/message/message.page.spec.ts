@@ -158,6 +158,21 @@ describe('MessagePage', () => {
     expect(page.actionError).toBe('');
   });
 
+  it.each([true, false])('retries a failed alarm switch from the visible error button (empty=%s)', async empty => {
+    service.items = empty ? [] : [message()];
+    service.errorMessage = '网络连接失败';
+    const filters = { limit: 15, category: 'device_alarm' };
+    service.retryTarget = { filters };
+    createFixture();
+    const root = fixture.nativeElement as HTMLElement;
+    const banner = root.querySelector('[role="alert"]')!;
+    expect(banner.textContent).toContain('设备报警');
+    banner.querySelector('button')!.click();
+    expect(service.loadFirst).toHaveBeenCalledWith(filters);
+    expect(service.getMessage).not.toHaveBeenCalled();
+    expect(service.markRead).not.toHaveBeenCalled();
+  });
+
   it.each(['fetching', 'confirming'] as const)(
     'frees the new account’s filters when the old detail is still %s', async phase => {
       const old = message({ title: '原账号的消息' });
@@ -1190,7 +1205,7 @@ function createMessageService() {
     loadingMore: false,
     initialListError: null as string | null,
     errorMessage: null as string | null,
-    retryTarget: undefined as { detailId: string } | undefined,
+    retryTarget: undefined as MessageService['retryTarget'],
     dismissDetailRetry: vi.fn(),
     init: vi.fn().mockResolvedValue(undefined),
     loadFirst: vi.fn().mockResolvedValue(undefined),

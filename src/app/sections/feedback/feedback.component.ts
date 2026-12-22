@@ -131,8 +131,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
   includeDiagnostics = true;
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
   // Keep fallback measurements out of saved drafts and the feedback body.
-  private localScreen?: DisplayReading['screen'];
-  get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen; }
+  private localScreen?: DisplayReading;
+  get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen?.screen; }
+  get screenLimitation() { return this.localScreen?.limitation; }
   diagnosticsPreview = '';
   diagnosticsLoading = false;
   diagnosticsNotice = '';
@@ -398,7 +399,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
         const owned = previewWithDisplay(validateFeedbackDiagnosticSnapshot(snapshot), display);
-        this.localScreen = display?.include ? undefined : display?.screen;
+        this.localScreen = display?.include ? undefined : display;
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);

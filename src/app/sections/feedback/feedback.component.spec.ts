@@ -100,6 +100,7 @@ describe('FeedbackPage', () => {
     expect(summary()).toContain('720 × 1520 px');
     expect(summary()).toContain('360 × 760 CSS px');
     expect(summary()).toContain('375 × 812 CSS px');
+    expect(summary()).toContain('日志包含上方屏幕参数');
     expect(page.diagnosticsPreview).toContain('"pixelWidth": 720');
     expect(page.content).not.toContain('720');
     page.includeDiagnostics = false;
@@ -108,6 +109,19 @@ describe('FeedbackPage', () => {
     expect(summary()).toBeUndefined();
     expect(page.screenPreview).toBeUndefined();
     expect(page.diagnosticsPreview).toBe('');
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
+  it('labels the exact saved screen fields without inventing a server refusal after reopening', async () => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const status = () => fixture.nativeElement.querySelector('.screen-coverage')?.textContent;
+    expect(status()).toContain('仅包含窗口尺寸和像素比');
+    reopen();
+    expect(status()).toContain('重新检查');
+    expect(status()).not.toContain('不支持详细参数');
+    expect(status()).not.toContain('仅在本机显示');
     expect(feedbackService.newFeedback).not.toHaveBeenCalled();
   });
 

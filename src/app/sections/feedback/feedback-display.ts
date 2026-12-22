@@ -8,19 +8,21 @@ interface DisplayInfo {
   getSize(): Promise<{ pixelWidth: number; pixelHeight: number }>;
 }
 
-export interface DisplayReading { screen: FeedbackScreen; include: boolean }
+type ScreenLimitation = 'timeout' | 'unsupported' | 'unavailable';
+export interface DisplayReading { screen: FeedbackScreen; include: boolean; limitation?: ScreenLimitation }
 
 // Only the feedback page makes this anonymous check. A legacy server rejects
 // any extra fields. Resolve the format before preview and never retry a POST.
-async function supportsScreen(signal: AbortSignal): Promise<boolean> {
+async function screenSupport(signal: AbortSignal): Promise<'supported' | ScreenLimitation> {
   try {
     const response = await fetch(API.FEEDBACK.DIAGNOSTICS_CAPABILITIES, {
       credentials: 'omit', cache: 'no-store', redirect: 'error', signal,
     });
-    if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('application/json')) return false;
+    if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('application/json')) return 'unavailable';
     const result = await response.json();
-    return result?.status === 200 && result.data?.screen === true;
-  } catch { return false; }
+    if (result?.status !== 200 || typeof result.data?.screen !== 'boolean') return 'unavailable';
+    return result.data.screen ? 'supported' : 'unsupported';
+  } catch { return 'unavailable'; }
 }
 
 let displayPlugin: DisplayInfo | undefined;
@@ -63,16 +65,16 @@ export async function readFeedbackDisplay(mode: 'initial' | 'manual' = 'initial'
     const nativeDeadline = new Promise<undefined>(resolve => {
       nativeTimer = setTimeout(() => resolve(undefined), 320);
     });
-    const gatewayDeadline = new Promise<undefined>(resolve => {
-      gatewayTimer = setTimeout(() => { controller.abort(); resolve(undefined); }, mode === 'manual' ? 2000 : 320);
+    const gatewayDeadline = new Promise<'timeout'>(resolve => {
+      gatewayTimer = setTimeout(() => { resolve('timeout'); controller.abort(); }, mode === 'manual' ? 2000 : 320);
     });
-    const [size, include] = await Promise.all([
+    const [size, support] = await Promise.all([
       Promise.race([displayMode(), nativeDeadline]).finally(() => clearTimeout(nativeTimer)),
-      Promise.race([supportsScreen(controller.signal), gatewayDeadline]).finally(() => clearTimeout(gatewayTimer)),
+      Promise.race([screenSupport(controller.signal), gatewayDeadline]).finally(() => clearTimeout(gatewayTimer)),
     ]);
     if (width !== window.screen.width || height !== window.screen.height) return;
     return { screen: { width, height, pixelWidth: size?.pixelWidth ?? null, pixelHeight: size?.pixelHeight ?? null,
-      ...insets }, include: include === true };
+      ...insets }, include: support === 'supported', limitation: support === 'supported' ? undefined : support };
   } catch { return; }
 }
 
