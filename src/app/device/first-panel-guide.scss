@@ -124,7 +124,40 @@ ion-modal.first-panel {
       &::after { content: ''; display: block; width: 14px; height: 14px; margin-left: auto; border-radius: 50%; background: white; }
     }
     .slider { height: 6px; width: 52%; border-radius: 6px; background: linear-gradient(90deg, var(--accent) 54%, var(--line) 54%); }
+    .action, .entry, .selector {
+      display: flex;
+      align-items: center;
+      width: 36px;
+      height: 21px;
+      padding: 0 5px;
+      border: 1px solid var(--accent);
+      border-radius: 6px;
+      &::before { content: ''; width: 12px; height: 2px; background: var(--muted); border-radius: 2px; }
+    }
+    .action {
+      justify-content: center;
+      background: var(--accent);
+      &::before { background: var(--ion-color-primary-contrast, white); }
+    }
+    .entry::after { content: ''; width: 2px; height: 12px; background: var(--accent); margin-left: 3px; }
+    .selector::after {
+      content: '';
+      width: 6px;
+      height: 6px;
+      border: solid var(--accent);
+      border-width: 0 2px 2px 0;
+      transform: rotate(45deg);
+      margin: 0 0 3px auto;
+    }
+    .color-wheel {
+      width: 23px;
+      height: 23px;
+      border-radius: 50%;
+      background: radial-gradient(circle, var(--surface) 37%, transparent 40%),
+        conic-gradient(#e24556, #f6c34c, #3bb999, #478de2, #a465df, #e24556);
+    }
   }
+  .tiles.matched { animation: reveal .38s backwards ease-out; }
   .tiles.moved .tile { box-shadow: inset 0 0 0 1px var(--accent); }
   .tiles.one.moved .tile { width: 66%; }
   .demo { display: block; margin: 0 auto; font-size: 14px; }
@@ -136,5 +169,5 @@ ion-modal.first-panel {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .walkthrough .tile { animation: none; }
+  .walkthrough .tile, .walkthrough .tiles.matched { animation: none; }
 }

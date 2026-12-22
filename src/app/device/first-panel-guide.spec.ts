@@ -114,6 +114,30 @@ describe('first panel after a new device is added', () => {
     expect(newDeviceOffer(restored, id, device)).toBeUndefined();
   });
 
+  it('ignores a late lookup from a replaced card without consuming the invitation on the refreshed card', () => {
+    const { data, source, device } = fixtureData();
+    rememberNewDevice(data, id);
+    const refreshed = source.device.dict[id] = { ...device } as BlinkerDevice;
+    const current = newDeviceOffer(data, id, refreshed)!;
+    expect(current.current()).toBe(true);
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
+    expect(current.current()).toBe(true);
+    expect(current.dismiss()).toBe(true);
+  });
+
+  it('rejects an invitation left open past its deadline without marking the tutorial as completed', () => {
+    const { data, device } = fixtureData();
+    const now = Date.now();
+    const time = vi.spyOn(Date, 'now').mockReturnValue(now);
+    rememberNewDevice(data, id);
+    const opened = newDeviceOffer(data, id, device)!;
+    time.mockReturnValue(now + 30 * 60_000);
+    expect(opened.current()).toBe(false);
+    expect(opened.dismiss()).toBe(false);
+    rememberNewDevice(data, id);
+    expect(newDeviceOffer(data, id, device)?.dismiss()).toBe(true);
+  });
+
   it('uses automatic mappings while excluding hidden endpoints, stored values, stale schemas and revoked devices', () => {
     const { device } = fixtureData();
     device.config.hiddenEndpointKeys = ['hidden'];
@@ -183,6 +207,36 @@ describe('first panel after a new device is added', () => {
     update({ ...snapshot, accessInvalidated: true });
     expect(root.textContent).toContain('内置示例');
     expect(root.textContent).not.toContain('电源开关');
+  });
+
+  it('illustrates actions, inputs, selectors and colors without rendering real controls or their data', async () => {
+    await TestBed.configureTestingModule({ imports: [FirstPanelGuideComponent] })
+      .overrideComponent(FirstPanelGuideComponent, { remove: { imports: [IonModal] }, add: { imports: [ModalBodyComponent] } })
+      .compileComponents();
+    const fixture = TestBed.createComponent(FirstPanelGuideComponent);
+    const root: HTMLElement = fixture.nativeElement;
+    fixture.componentRef.setInput('device', fixtureData().device);
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.invite .accent')!.click();
+    fixture.detectChanges();
+    const text = { ...snapshot.endpoints[1], writable: true, value: 'private reading' };
+    fixture.componentRef.setInput('snapshot', { ...snapshot, endpoints: [
+      { ...snapshot.endpoints[0], role: 'action', key: 'play' },
+      { ...text, key: 'title' }, { ...text, id: 3, key: 'scene', choices: ['private choice'] },
+    ] });
+    fixture.detectChanges();
+    expect(fixture.componentInstance.tiles.map(tile => tile.type)).toEqual(['button', 'input', 'select']);
+    expect(root.querySelectorAll('.tile .action, .tile .entry, .tile .selector')).toHaveLength(3);
+    expect(root.querySelector('.tile button, .tile input, .tile select')).toBeNull();
+    expect(root.textContent).not.toContain('private');
+    fixture.componentRef.setInput('snapshot', { ...snapshot, endpoints: [
+      { ...snapshot.endpoints[0], key: 'rgb', valueType: 'integer', minimum: 0, maximum: 0xffffff },
+    ] });
+    fixture.detectChanges();
+    expect(root.querySelector('.tile .color-wheel')).not.toBeNull();
+    root.querySelector<HTMLButtonElement>('.demo')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.tiles.one.moved')).not.toBeNull();
   });
 
   it('shows the new editor, separate legacy options, and commits only on explicit completion', async () => {

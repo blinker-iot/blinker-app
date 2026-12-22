@@ -42,7 +42,7 @@ export function rememberNewDevice(data: DataService, id: string): void {
 
 function current(data: DataService, offer: Offer, id: string, device?: BlinkerDevice): boolean {
   const config = device?.config;
-  return id === offer.device && data.sessionEpoch === offer.epoch && scope(data) === offer.account
+  return id === offer.device && Date.now() < offer.until && data.sessionEpoch === offer.epoch && scope(data) === offer.account
     && data.device?.dict?.[id] === device && device?.deviceName === id && config?.mode === 'bbp2'
     && config.isShared === false && !config.disabled && !config.isPreview && config.canEditConsole !== false;
 }
@@ -58,10 +58,14 @@ export interface DeviceGuideOffer {
 export function newDeviceOffer(data: DataService, id: string, device: BlinkerDevice): DeviceGuideOffer | undefined {
   const offer = pending.get(data);
   if (!offer || offer.device !== id) return;
-  if (Date.now() >= offer.until || !current(data, offer, id, device)) {
+  // An old Ionic view may still ask about its card after a catalogue refresh.
+  // Retire the offer only if the current card itself no longer qualifies.
+  const card = data.device?.dict?.[id];
+  if (!current(data, offer, id, card)) {
     pending.delete(data);
     return;
   }
+  if (card !== device) return;
   if (seen.get(data)?.has(offer.account)) return;
   try {
     if (localStorage.getItem(offer.account) === 'shown') return;

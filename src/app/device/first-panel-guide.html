@@ -19,8 +19,8 @@
           <p>点设备页右上角的 <i class="fa-light fa-pen-to-square" aria-hidden="true"></i> 编辑，选择控件、调整位置，点 ✓ 保存。</p>
           <div class="sample">
             <div class="sample-caption">{{ matched ? '按设备能力演示' : '内置示例 · 暂未取得可展示的能力' }}</div>
-            <div class="tiles" [class.moved]="moved" [class.one]="tiles.length === 1">
-              @for (tile of tiles; track tile; let i = $index) {
+            <div class="tiles" [class.moved]="moved" [class.one]="tiles.length === 1" [class.matched]="matched">
+              @for (tile of tiles; track $index; let i = $index) {
                 <div class="tile" [style.animation-delay.ms]="i * 190">
                   <span class="tile-label">{{ tile.label }}</span>
                   <small>{{ types[tile.type] }}</small>
@@ -28,7 +28,10 @@
                     @case ('switch') { <span aria-hidden="true" class="toggle"></span> }
                     @case ('slider') { <span aria-hidden="true" class="slider"></span> }
                     @case ('value') { <strong>{{ matched ? '—' : '24°C' }}</strong> }
-                    @default { <i class="fa-light fa-grid-2" aria-hidden="true"></i> }
+                    @case ('button') { <span aria-hidden="true" class="action"></span> }
+                    @case ('input') { <span aria-hidden="true" class="entry"></span> }
+                    @case ('select') { <span aria-hidden="true" class="selector"></span> }
+                    @case ('color') { <span aria-hidden="true" class="color-wheel"></span> }
                   }
                 </div>
               }
