@@ -46,6 +46,7 @@ import { UI_THEMES, UiTheme } from '../../../core/device-v2/ui-theme';
 import { legacyPreviewCards } from './legacy-preview-cards';
 
 type Method = 'automatic' | 'ai' | 'classic' | 'custom';
+type OriginalApproval = { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
 const PREVIEW_HISTORY_LIMIT = 240;
 
 @Component({
@@ -124,7 +125,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   get originalBackgrounded(): boolean {
     return !this.destroyed && this.pageVisible && !this.appActive;
   }
-  originalCheck?: { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
+  originalCheck?: OriginalApproval;
   get showingOriginal(): boolean { return this.selected === 'ai' && this.isV2 && this.originalMode; }
   get originalScope(): string { return this.generationOwner; }
   get originalEndpoints(): readonly DeviceUiEndpoint[] {
@@ -270,14 +271,22 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.originalApplyMessage = '';
   }
 
+  private currentOriginalApproval(check: OriginalApproval, fields = this.originalEndpoints): boolean {
+    const studio = this.originalStudio;
+    return this.canApplyOriginal && this.originalScope === check.scope && studio?.entries === check.entries
+      && !studio.busy && studio.matchesPreview(check.scope, fields);
+  }
+
   async prepareOriginalApply(): Promise<void> {
     const studio = this.originalStudio;
-    if (!this.canApplyOriginal || !studio?.entries.length || studio.busy || this.originalCheck || !this.originalLayouts) return;
+    if (!studio?.entries.length || this.originalCheck || !this.originalLayouts) return;
+    const check = { entries: studio.entries, scope: this.originalScope };
+    if (!this.currentOriginalApproval(check)) return;
     if (isOriginalEditing(this.id)) {
       this.originalApplyMessage = '设备页正在编辑旧版布局，请先保存或退出编辑。';
       return;
     }
-    const check = this.originalCheck = { entries: studio.entries, scope: this.originalScope };
+    this.originalCheck = check;
     this.appearanceRead++;
     this.originalApplyMessage = '';
     let application: OriginalLayoutApplication | undefined;
@@ -285,8 +294,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       application = await this.originalLayouts.prepare(this.device!);
     } catch { /* The preview stays intact on a failed read. */ }
     if (this.originalCheck !== check) return;
-    if (application && this.canApplyOriginal && this.originalStudio?.entries === check.entries
-      && this.originalScope === check.scope && !this.originalStudio.busy) {
+    if (application && this.currentOriginalApproval(check)) {
       this.originalCheck = { ...check, application };
       if (application.skin) this.originalAppearance = { scope: check.scope, skin: application.skin };
     } else {
@@ -302,10 +310,8 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.originalCheck = undefined;
     let saved = false;
     try {
-      if (this.canApplyOriginal && this.originalStudio?.entries === check.entries
-        && this.originalScope === check.scope && !this.originalStudio.busy) {
-        saved = check.application.confirm(check.entries, this.originalEndpoints);
-      }
+      const fields = this.originalEndpoints;
+      if (this.currentOriginalApproval(check, fields)) saved = check.application.confirm(check.entries, fields);
     } catch { /* Never discard a proposal on storage failure. */ }
     if (!saved) {
       this.originalApplyMessage = '未能应用，预览已保留。请检查设备资料、编辑状态和本机可用空间后重试。';
@@ -998,6 +1004,12 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
   private syncAiInputs(updateReadings = false): void {
     if (this.selected !== 'ai' || !this.device || !this.isV2 || !this.snapshot) return;
+    // A range, unit, permission or session transition can retire the original
+    // confirmation without changing the modern editor's visible field list.
+    if (this.originalCheck && !this.currentOriginalApproval(this.originalCheck)) {
+      this.cancelOriginalApply();
+      this.render();
+    }
     const bindings = this.visibleBindings();
     const changed = bindings !== this.aiBindings;
     if (!changed && !updateReadings) return;

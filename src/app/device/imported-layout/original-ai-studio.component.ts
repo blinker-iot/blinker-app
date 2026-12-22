@@ -12,7 +12,7 @@ import { originalAiExport, ORIGINAL_COPY_MAX_ROWS } from './original-ai-export';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
 import type { DraftEntry } from './original-draft';
 import { OriginalBoardComponent, cell, type Cell } from './original-board';
-import { originalSkin, type OriginalSkin } from './imported-document';
+import { checkedOriginalSkin, isOriginalImagePath, originalSkin, type OriginalSkin } from './imported-document';
 
 const interrupted = '已停止等待，保留当前预览。已发出的请求仍可能消耗额度。';
 
@@ -73,7 +73,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
 
   // The local ids assigned to AI are positional. Retire a proposal if a
   // binding, permission, range, order or owner changes, never on a live sample.
-  private identity(holding = false): string {
+  private identity(holding = false, endpoints = this.endpoints): string {
     if (!this.scopeKey) return '';
     // A rotation publishes the replacement before storage commits. The
     // provisional subject can only hold a draft, never enable generation.
@@ -84,8 +84,14 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
       ? [auth.uuid, binding.scope.region, binding.scope.authority] : undefined;
     if (!this.active && (!this.backgrounded || !scope)) return '';
     return JSON.stringify([this.scopeKey, this.data.sessionEpoch, scope, this.allowAi,
-      this.endpoints.map(f => [f.id, f.key, f.role, f.valueType, f.manifestKind, f.manifestType,
+      endpoints.map(f => [f.id, f.key, f.role, f.valueType, f.manifestKind, f.manifestType,
         f.readable, f.writable, f.minimum, f.maximum, f.step, f.maxLength, f.unit, f.choices])]);
+  }
+
+  // The parent can observe a new State before Angular refreshes our inputs.
+  // Compare with the captured owner, not with a mutable endpoint reference.
+  matchesPreview(scopeKey: string, endpoints: readonly DeviceUiEndpoint[]): boolean {
+    return this.active && !!this.owner && scopeKey === this.scopeKey && this.owner === this.identity(false, endpoints);
   }
 
   private authChanged(): void {
@@ -206,22 +212,28 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     this.copyMessage = '';
   }
 
+  get copyWithoutPhoto(): boolean {
+    const image = checkedOriginalSkin(this.skin)?.background.img;
+    return !!image && !isOriginalImagePath(image);
+  }
+
   async copy(): Promise<void> {
     if (this.busy || !this.entries.length || this.layoutRows > this.copyMaxRows || this.owner !== this.identity()) return;
     this.clearCopy();
     const version = this.copyVersion;
     const skin = this.skin;
     const entries = this.entries;
+    const withoutPhoto = this.copyWithoutPhoto;
     let layout: string;
     try {
-      layout = originalAiExport(entries, skin);
+      layout = originalAiExport(entries, withoutPhoto ? originalSkin() : skin);
     } catch (error) {
       this.copyMessage = error instanceof Error && error.message === 'ORIGINAL_AI_EXPORT_GRID'
         ? '部分组件超出原版画布或互相重叠，未复制。'
         : '部分组件无法完整导入原版编辑器，未复制。';
       return;
     }
-    let message = '已复制旧版配置，可粘贴到原版编辑器。';
+    let message = withoutPhoto ? '已复制组件，不含自定义背景网址。' : '已复制旧版配置，可粘贴到原版编辑器。';
     try {
       if (this.host?.copyText) await this.host.copyText(layout);
       else await navigator.clipboard.writeText(layout);

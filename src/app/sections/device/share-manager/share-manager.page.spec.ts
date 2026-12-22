@@ -316,6 +316,90 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it.each(['foreground', 'resume'])('updates the default tab inbox badge on %s without polling or loading grants', async mode => {
+    vi.useFakeTimers();
+    const f = fixture(), push = new Subject<string>(), recovered = new Subject<() => boolean>();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+      { messageIds$: push, inboxRecovered$: recovered } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const row = { invitationId: 'inbox' };
+    const before = mode === 'resume' ? [row] : [], after = mode === 'resume' ? [] : [row];
+    f.sharing.listPendingInvitations.mockResolvedValueOnce({ items: before, nextCursor: null })
+      .mockResolvedValueOnce({ items: after, nextCursor: null });
+    try {
+      f.page.ngOnInit();
+      f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.page.tab).toBe('sharing');
+      expect(f.page.pendingInvitations).toEqual(before);
+      if (mode === 'resume') {
+        f.active.next(false);
+        await vi.advanceTimersByTimeAsync(6000);
+        f.active.next(true);
+      } else {
+        push.next('invitation');
+        recovered.next(() => true);
+      }
+      await vi.advanceTimersByTimeAsync(299);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.page.pendingInvitations).toEqual(after);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(2);
+      expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['sharing', 'received'])('serializes a suspended inbox read and overlapping hints on %s', async tab => {
+    const f = fixture(), first = deferred<any>(), next = deferred<any>();
+    f.sharing.listPendingInvitations.mockReturnValueOnce(first.promise).mockReturnValueOnce(next.promise);
+    try {
+      f.page.ngOnInit();
+      f.page.ionViewDidEnter();
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const initial = f.page.loadPendingInvitations();
+      f.active.next(false);
+      f.active.next(true);
+      await check(true, () => true);
+      await check(true, () => true);
+      if (tab === 'received') f.page.changeTab('received');
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+      first.resolve({ items: [{ invitationId: 'obsolete' }], nextCursor: 'stale' });
+      await initial;
+      expect(f.page.pendingInvitations).toEqual([]);
+      expect(f.page.invitationCursor).toBeNull();
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(2);
+      next.resolve({ items: [{ invitationId: 'current' }], nextCursor: null });
+      await next.promise;
+      expect(f.page.pendingInvitations).toEqual([{ invitationId: 'current' }]);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(tab === 'received' ? 1 : 0);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(2);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['leave', 'account', 'pause'])('discards a queued badge refresh and its late read on %s', async change => {
+    const f = fixture(), first = deferred<any>();
+    f.sharing.listPendingInvitations.mockReturnValueOnce(first.promise);
+    try {
+      f.page.ngOnInit();
+      f.page.ionViewDidEnter();
+      const initial = f.page.loadPendingInvitations();
+      await f.sharing.watchOwnerChanges.mock.calls[0][0](true, () => true);
+      if (change === 'leave') f.page.ionViewWillLeave();
+      if (change === 'account') f.data.sessionEpoch++;
+      if (change === 'pause') { f.active.next(false); f.active.next(true); }
+      first.resolve({ items: [{ invitationId: 'obsolete' }], nextCursor: 'stale' });
+      await initial;
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledOnce();
+      expect(f.page.pendingInvitations).toEqual([]);
+      expect(f.page.invitationCursor).toBeNull();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('coalesces receiving hints during the initial read and rechecks just once after it finishes', async () => {
     const f = fixture(), first = deferred<any[]>();
     f.sharing.listReceived.mockReturnValueOnce(first.promise).mockResolvedValueOnce([]);

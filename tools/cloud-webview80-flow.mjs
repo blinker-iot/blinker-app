@@ -691,6 +691,21 @@ try {
     result.step = 'receive from home';
     await tap('#device-add-menu-trigger');
     await waitVisible('.device-add-menu button:nth-child(3)');
+    // Old Android WebView lays out a button's children in an anonymous box.
+    // Verify the rendered rows, including the last tap target, on a narrow screen.
+    result.menu = await page.$$eval('.device-add-menu button', buttons => buttons.map(button => {
+      const rect = button.getBoundingClientRect();
+      const icon = button.querySelector('.menu-icon').getBoundingClientRect();
+      const copy = button.querySelector('.menu-copy').getBoundingClientRect();
+      return {
+        gap: Math.round(copy.left - icon.right),
+        aligned: Math.abs((icon.top + icon.bottom) - (copy.top + copy.bottom)) < 4,
+        height: Math.round(rect.height),
+        inside: copy.right <= rect.right + 1 && rect.bottom <= innerHeight && rect.left >= 0,
+      };
+    }));
+    assert.equal(result.menu.length, 3);
+    assert.ok(result.menu.every(row => row.gap >= 8 && row.aligned && row.inside && row.height >= 44));
     assert.deepEqual(await page.evaluate(() =>
       Array.from(document.querySelectorAll('.device-add-menu strong'), n => n.innerText.trim())),
       ['添加设备', '添加区域', '接收分享']);

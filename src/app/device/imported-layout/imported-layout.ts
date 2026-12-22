@@ -1,4 +1,4 @@
-import { Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
@@ -41,9 +41,20 @@ tools.splice(tools.findIndex(w => w.type === 'deb'), 0, { type: 'tim', name: '�
 export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly data = inject(DataService);
   private readonly exitAlerts = inject(AlertController, { optional: true });
+  private readonly changeDetector = inject(ChangeDetectorRef, { optional: true });
+  // Session changes can arrive without a new record input or user interaction.
+  // Re-evaluate the paste box owner before exposing any text to the next user.
+  private readonly accountChanges = this.data.authDataChanged?.subscribe(() => this.changeDetector?.markForCheck());
+  // The info and editor paste boxes are mutually exclusive. Keep the input
+  // in its view, never in the saved layout or the navigation state.
+  @ViewChild(OriginalLayoutPasteComponent) private paste?: OriginalLayoutPasteComponent;
   private exitConfirmation?: Promise<boolean>;
   private destroyed = false;
+  private get pendingPaste(): OriginalLayoutPasteComponent | undefined {
+    return this.paste?.pendingInput && (this.canPasteFromInfo || this.canPasteInEditor) ? this.paste : undefined;
+  }
   get hasUnsavedChanges(): boolean {
+    if (this.pendingPaste) return true;
     return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
       || JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved)
       || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
@@ -58,15 +69,26 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private async confirmExit(): Promise<boolean> {
     if (!this.exitAlerts) return false;
     const record = this.record, epoch = this.data.sessionEpoch, key = this.storageKey;
+    const session = this.editSession, paste = this.pendingPaste, source = paste?.source;
     try {
       const alert = await this.exitAlerts.create({ header: '放弃尚未保存的修改？',
         buttons: [{ text: '继续编辑', role: 'cancel' }, { text: '放弃修改', role: 'discard' }] });
       await alert.present();
       const result = await alert.onDidDismiss();
       if (result.role !== 'discard' || this.destroyed || this.record !== record || this.data.sessionEpoch !== epoch
-        || this.storageKey !== key || !this.sameOwner()) return false;
-      this.cancel(); return true;
+        || this.storageKey !== key || !this.sameOwner() || this.editSession !== session
+        || this.pendingPaste !== paste || paste?.source !== source) return false;
+      if (this.infoOpen) {
+        this.infoOpen = false;
+        this.changeDetector?.markForCheck();
+      } else this.cancel();
+      return true;
     } catch { return false; }
+  }
+  closeInfo(): void {
+    if (!this.infoOpen) return;
+    if (this.pendingPaste) void this.canDeactivate();
+    else this.infoOpen = false;
   }
   @Input({ required: true }) record!: OriginalLayoutContext;
   @Input() devicePage = false;
@@ -163,7 +185,12 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (this.topObserver) this.syncToolbar();
   }
 
-  ngOnDestroy(): void { this.destroyed = true; markOriginalEditing(this); this.topObserver?.disconnect(); }
+  ngOnDestroy(): void {
+    this.destroyed = true;
+    this.accountChanges?.unsubscribe();
+    markOriginalEditing(this);
+    this.topObserver?.disconnect();
+  }
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {
@@ -244,6 +271,10 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
   }
 
+  get canPasteInEditor(): boolean {
+    return this.editing && this.editable && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
+  }
+
   pasteFromInfo(paste: OriginalLayoutPaste): void {
     if (!this.canPasteFromInfo) return;
     this.layoutTop?.nativeElement.scrollIntoView?.({ block: 'start' });
@@ -252,8 +283,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   applyPastedLayout(paste: OriginalLayoutPaste, session = this.editSession): void {
-    if (session !== this.editSession || !this.original || !this.editing || !this.editable || this.record.previewOnly || this.record.snapshot.disabled
-      || this.form || this.studio || this.choosingSkin || !this.sameOwner()) return;
+    if (session !== this.editSession || !this.original || !this.canPasteInEditor
+      || this.form || this.studio || this.choosingSkin) return;
     // Treat pasted widgets as new local edits. Original device metadata and
     // command payloads are never replaced; saving uses the existing projection.
     this.cells = paste.document.dashboard.map(widget => cell({ index: -1, widget: { ...widget } }));
@@ -351,6 +382,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     }
     this.revealPreview();
     this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
+    this.editSession++; // A pending paste belonged to the board that was just replaced.
     this.generatedScope = request.scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';
   }

@@ -19,6 +19,7 @@ import { DataService } from '../../../core/services/data.service';
 import { DeviceService } from '../../../core/services/device.service';
 import { NoticeService } from '../../../core/services/notice.service';
 import { DeviceUiPort, type DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../../core/protocol/device-v2/types';
 import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import { DevicePanelService, type DevicePanelRecord } from '../../../core/services/device-panel.service';
 import { DeviceConsoleService, type DeviceConsole } from '../../../core/services/device-console.service';
@@ -38,7 +39,7 @@ describe('QA5 AI component generation original template ownership', () => {
 
   async function mount(cloud = false, legacyRead?: () => Promise<DevicePanelRecord | null>, method = 'ai', signedIn = false) {
     const model = device(), data = { device: { dict: { 'device-a': model } }, userDataLoader: new BehaviorSubject(false),
-      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), sessionEpoch: 1,
+      deviceDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>(), authTokensRenewed: new Subject<void>(), sessionEpoch: 1,
       auth: { accessToken: 'fixture' } };
     model.cloudEnabled = cloud;
     if (signedIn) {
@@ -339,6 +340,93 @@ describe('QA5 AI component generation original template ownership', () => {
     await t.page.confirmOriginalApply();
     expect(t.confirm).not.toHaveBeenCalled();
     expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  async function mixedOriginal() {
+    const t = await mount(false, undefined, 'ai', true);
+    const power = { ...snapshot.endpoints[0], manifestKind: Kind.Property, manifestType: Type.Boolean };
+    const speed = { ...power, id: 2, key: 'speed', manifestType: Type.Float32, valueType: 'number' as const,
+      minimum: 0, maximum: 100, step: 10, value: 30 };
+    const level = { ...speed, id: 3, key: 'level', writable: false, unit: 'V', value: 15 };
+    const update = () => t.state.next({ ...snapshot, endpoints: [power, speed, level] });
+    update();
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    expect(studio.entries.map(row => row.widget.type)).toEqual(['btn', 'ran', 'num']);
+    return { ...t, speed, level, update, studio };
+  }
+
+  it.each(['pending', 'ready', 'without State'])('checks the actual slider ticks before applying the old preview (%s)', async phase => {
+    const t = await mixedOriginal();
+    let finish!: (value: unknown) => void;
+    if (phase === 'pending') t.prepare.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const approval = t.page.prepareOriginalApply();
+    if (phase !== 'pending') await approval;
+    expect(t.page.originalCheck).toBeDefined();
+    // The manifest fingerprint and field identities stay unchanged. Even
+    // mutable endpoints must not update the accepted preview retroactively.
+    Object.assign(t.speed, { minimum: 200, maximum: 500, step: 50 });
+    if (phase !== 'without State') {
+      t.update();
+      expect(t.page.originalCheck).toBeUndefined();
+    }
+    if (phase === 'pending') {
+      finish({ replacing: true, confirm: t.confirm });
+      await approval;
+    }
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck).toBeUndefined();
+    t.update();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.querySelector('app-original-ai-studio').hasAttribute('inert')).toBe(false);
+    expect(t.studio.entries[1].widget).toMatchObject({ min: 200, max: 500, step: 50 });
+    await t.page.prepareOriginalApply();
+    const preview = t.studio.entries;
+    t.speed.value = 350;
+    t.level.value = 27;
+    t.update();
+    t.fixture.detectChanges();
+    expect(t.studio.entries).toBe(preview);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledExactlyOnceWith(preview, t.page.originalEndpoints);
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+    expect(t.generate).not.toHaveBeenCalled();
+  });
+
+  it.each(['renewal', 'permission'])('unlocks the original draft but never reuses approval after %s', async reason => {
+    const t = await mixedOriginal();
+    t.studio.prompt = '保留这份布局';
+    t.studio.entries = t.studio.entries.map(row => ({ ...row, widget: { ...row.widget, t0: '表盘' } }));
+    const proposal = t.studio.entries;
+    await t.page.prepareOriginalApply();
+    t.data.authDataChanged.next();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+    if (reason === 'renewal') {
+      t.data.auth = { ...t.data.auth, accessToken: 'renewed-fixture' };
+      bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+      Object.assign(t.data, { isAuthCommitted: false });
+      t.data.authDataChanged.next();
+      Object.assign(t.data, { isAuthCommitted: true });
+      t.data.authTokensRenewed.next();
+    } else {
+      const device = t.data.device.dict['device-a'];
+      device.config.canEditConsole = false;
+      t.data.deviceDataLoader.next(true);
+      device.config.canEditConsole = true;
+      t.data.deviceDataLoader.next(true);
+    }
+    t.fixture.detectChanges();
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(t.studio.entries).toEqual(proposal);
+    expect(t.studio.prompt).toBe('保留这份布局');
+    expect(t.fixture.nativeElement.querySelector('app-original-ai-studio').hasAttribute('inert')).toBe(false);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
   });
 
   it('does not offer to apply an empty original proposal and recovers when the component limit is met', async () => {

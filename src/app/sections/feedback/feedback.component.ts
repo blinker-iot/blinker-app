@@ -365,7 +365,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.diagnosticsCollection) void this.refreshDiagnostics();
   }
 
-  refreshDiagnostics(): Promise<void> {
+  refreshDiagnostics(mode: 'initial' | 'manual' = 'initial'): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
@@ -386,7 +386,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
             Promise.resolve().then(() => this.diagnostics.collect()),
             new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
           ]).finally(() => clearTimeout(timer)),
-          readFeedbackDisplay(),
+          readFeedbackDisplay(mode),
         ]));
         if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }

@@ -45,6 +45,9 @@
   }
   @if (message) { <p class="notice" role="status">{{ message }}</p> }
   @if (copyMessage) { <p class="notice" role="status">{{ copyMessage }}</p> }
+  @if (copyWithoutPhoto && entries.length && !copyMessage && layoutRows <= copyMaxRows) {
+    <p class="notice">复制时会移除自定义背景网址。当前预览和采用后的背景不变。</p>
+  }
   @if (layoutRows > copyMaxRows) {
     <p class="notice copy-warning" role="status">
       当前布局占 {{ layoutRows }} 行，原版点灯 App 最多支持 {{ copyMaxRows }} 行，请减少组件后再复制。
@@ -56,7 +59,7 @@
       <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
     }
     @if (entries.length) {
-      <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">复制旧版配置</button>
+      <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">{{ copyWithoutPhoto ? '仅复制组件' : '复制旧版配置' }}</button>
       @if (offerApply) {
         <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
       }

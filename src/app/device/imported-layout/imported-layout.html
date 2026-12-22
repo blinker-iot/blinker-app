@@ -1,6 +1,6 @@
 <section #layoutTop class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
   [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
-  [class.is-editing]="editing" (keydown.escape)="menuOpen = false; infoOpen = false; finishBackground()">
+  [class.is-editing]="editing" (keydown.escape)="menuOpen = false; closeInfo(); finishBackground()">
   @if (devicePage) {
     @if (skin.background.img) {
       <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
@@ -62,7 +62,7 @@
       </div>
     }
     <div class="device-info" [hidden]="!infoOpen">
-      <button type="button" class="close-info" (click)="infoOpen = false">返回界面</button>
+      <button type="button" class="close-info" (click)="closeInfo()">返回界面</button>
       @if (canPasteFromInfo) {
         <app-original-layout-paste (confirmed)="pasteFromInfo($event)" />
       }
@@ -108,14 +108,17 @@
         }
       }
       @if (!form && status && !saveError) { <p class="hint" role="status">{{ status }}</p> }
-      @if (editing) {
-        <!-- A dialog temporarily suspends this draft. Only a new edit gets a new paste box. -->
-        @for (session of [editSession]; track session) {
-          <fieldset class="draft-paste" [hidden]="!!form || !!choosingSkin" [disabled]="!!form || !!choosingSkin">
-            <app-original-layout-paste (confirmed)="applyPastedLayout($event, session)" />
-          </fieldset>
-        }
+    }
+    @if (canPasteInEditor) {
+      <!-- Previewing a different layout suspends the paste draft. Adopting it replaces the draft. -->
+      @let suspended = !!form || !!choosingSkin || !!studio;
+      @for (session of [editSession]; track session) {
+        <fieldset class="draft-paste" [hidden]="suspended" [disabled]="suspended">
+          <app-original-layout-paste (confirmed)="applyPastedLayout($event, session)" />
+        </fieldset>
       }
+    }
+    @if (!studio) {
       @if (editing && !form && !choosingSkin) {
         <nav appHorizontalDragScroll aria-label="添加旧版组件">
           @for (item of palette; track item.type) {

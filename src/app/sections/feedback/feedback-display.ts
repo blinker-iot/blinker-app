@@ -50,22 +50,28 @@ function safeArea() {
   } finally { probe.remove(); }
 }
 
-export async function readFeedbackDisplay(): Promise<DisplayReading | undefined> {
+export async function readFeedbackDisplay(mode: 'initial' | 'manual' = 'initial'): Promise<DisplayReading | undefined> {
   try {
     const { width, height } = window.screen;
     if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 16384)) return;
     const insets = safeArea();
     const controller = new AbortController();
-    let timeout: ReturnType<typeof setTimeout> | undefined;
-    const deadline = new Promise<undefined>(resolve => {
-      timeout = setTimeout(() => { controller.abort(); resolve(undefined); }, 320);
+    // Keep the first render fast. A deliberate refresh can wait longer for
+    // the anonymous gateway check, independently of the native display call.
+    let nativeTimer: ReturnType<typeof setTimeout> | undefined;
+    let gatewayTimer: ReturnType<typeof setTimeout> | undefined;
+    const nativeDeadline = new Promise<undefined>(resolve => {
+      nativeTimer = setTimeout(() => resolve(undefined), 320);
     });
-    const [mode, include] = await Promise.all([
-      Promise.race([displayMode(), deadline]),
-      Promise.race([supportsScreen(controller.signal), deadline]),
-    ]).finally(() => clearTimeout(timeout));
+    const gatewayDeadline = new Promise<undefined>(resolve => {
+      gatewayTimer = setTimeout(() => { controller.abort(); resolve(undefined); }, mode === 'manual' ? 2000 : 320);
+    });
+    const [size, include] = await Promise.all([
+      Promise.race([displayMode(), nativeDeadline]).finally(() => clearTimeout(nativeTimer)),
+      Promise.race([supportsScreen(controller.signal), gatewayDeadline]).finally(() => clearTimeout(gatewayTimer)),
+    ]);
     if (width !== window.screen.width || height !== window.screen.height) return;
-    return { screen: { width, height, pixelWidth: mode?.pixelWidth ?? null, pixelHeight: mode?.pixelHeight ?? null,
+    return { screen: { width, height, pixelWidth: size?.pixelWidth ?? null, pixelHeight: size?.pixelHeight ?? null,
       ...insets }, include: include === true };
   } catch { return; }
 }

@@ -275,6 +275,25 @@ describe('original layout generation from visible capabilities', () => {
     expect(dom.querySelector('app-original-tile')).toBeNull();
   });
 
+  it('keeps a chosen custom background on the phone without copying its URL or query into ZIPSON', async () => {
+    const t = await mount(false);
+    const skin = { headerColor: 'transparent', headerStyle: 'dark',
+      background: { img: 'https://images.example.invalid/private-photo.jpg?link=sample', isFull: true } };
+    t.set('skin', skin);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelector('button.copy')?.textContent).toContain('仅复制组件');
+    expect(dom.textContent).toContain('复制时会移除自定义背景网址');
+    await t.page.copy();
+    const encoded = t.copyText.mock.calls[0][0];
+    expect(encoded).not.toMatch(/example\.invalid|private-photo|link=sample/);
+    const document = readOriginalDocument({ format: 'layouter', data: encoded })!;
+    expect(document.config).toMatchObject({ background: { img: '', isFull: false } });
+    expect(document.dashboard).toHaveLength(3);
+    expect(t.page.skin).toEqual(skin);
+    expect(t.page.copyMessage).toContain('不含自定义背景网址');
+    expect(t.adopt).not.toHaveBeenCalled();
+  });
+
   it('uses the component route once and binds the final validated proposal against local fields', async () => {
     const t = await mount();
     t.set('offerApply', true);

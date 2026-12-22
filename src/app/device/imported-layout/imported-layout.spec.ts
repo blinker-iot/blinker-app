@@ -1,4 +1,5 @@
 import { TestBed } from '@angular/core/testing';
+import { Subject } from 'rxjs';
 import { AlertController } from '@ionic/angular';
 import { By } from '@angular/platform-browser';
 import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
@@ -241,8 +242,9 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
-  async function mountPasteEditor() {
-    const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
+  async function mountPasteEditor(exitAlerts?: object) {
+    const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2, authDataChanged: new Subject<void>() };
+    const generate = vi.fn();
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24),
       snapshot: { displayName: '温室', layout: { format: 'layouter', data: {
         dashboard: [{ type: 'tex', key: 'old', t0: '旧版温度', x: 0, y: 0, cols: 4, rows: 1 }],
@@ -252,8 +254,10 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       providers: [
         { provide: DataService, useValue: data },
         { provide: DEVICE_CONSOLE_HOST, useValue: null },
+        { provide: InterfaceGenerationService, useValue: { generate } },
         { provide: LayouterService, useValue: { send: vi.fn() } },
         { provide: NativeService, useValue: { vibrate: vi.fn() } },
+        ...(exitAlerts ? [{ provide: AlertController, useValue: exitAlerts }] : []),
       ],
     }).compileComponents();
     const view = TestBed.createComponent(ImportedLayoutComponent);
@@ -274,7 +278,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       click('.original-menu .edit-layout');
       expect(board.editing).toBe(true);
     };
-    return { data, record, view, root, board, send, key, click, enterEditor };
+    return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
   it('suspends a parsed ZIPSON draft while previewing a background and keeps both choices through a failed save', async () => {
@@ -332,6 +336,49 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
+  it('suspends the paste preview in the studio and retires it only after adopting a new layout', async () => {
+    const { record, view, root, board, click, key, enterEditor, send, generate } = await mountPasteEditor();
+    view.componentRef.setInput('record', { ...record, logicalDeviceId: 'lamp' });
+    view.componentRef.setInput('generationActive', true);
+    view.componentRef.setInput('generationScope', 'lamp-v1');
+    view.componentRef.setInput('endpoints', [power]);
+    view.detectChanges();
+    enterEditor();
+    const session = board.editSession;
+    const details = root.querySelector<HTMLDetailsElement>('.draft-paste details')!;
+    details.open = true;
+    const source = root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!;
+    const input = '[{"type":"tex","key":"next","t0":"待确认"}]';
+    source.value = input;
+    source.dispatchEvent(new Event('input'));
+    view.detectChanges();
+    click('.draft-paste .parse-paste');
+    const json = root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value;
+    expect(json).toContain('待确认');
+    click('.edit-header .generate-layout');
+    expect(root.querySelector('.draft-paste[hidden][disabled]')).not.toBeNull();
+    click('.draft-paste .confirm-paste');
+    expect(board.cells[0].widget.key).toBe('old');
+    click('app-original-ai-studio .actions button:first-child');
+    expect(root.querySelector('.draft-paste:not([hidden]):not([disabled]) details[open]')).toBe(details);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe(input);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value).toBe(json);
+    expect(root.querySelector('.draft-paste .confirm-paste')).not.toBeNull();
+    expect(board.editSession).toBe(session);
+
+    click('.edit-header .generate-layout');
+    click('app-original-ai-studio .actions button.primary');
+    expect(board.cells[0].widget.key).toBe('power');
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe('');
+    expect(root.querySelector('.draft-paste .parsed-json, .draft-paste .confirm-paste')).toBeNull();
+    board.applyPastedLayout(parseOriginalLayoutPaste(input), session);
+    expect(board.cells[0].widget.key).toBe('power');
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(generate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
   it('retires unconfirmed JSON and its old confirmation when editing restarts or the device changes', async () => {
     const { record, view, root, board, click, key, enterEditor } = await mountPasteEditor();
     const input = '[{"type":"tex","key":"next","t0":"待确认"}]';
@@ -358,6 +405,103 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     }
     expect(localStorage.getItem(key)).toBeNull();
     view.destroy();
+  });
+
+  it('guards info Back, Escape and route exit, keeping the exact preview until discard', async () => {
+    let role = 'cancel';
+    const alerts = { create: vi.fn(async () => ({ present: async () => {}, onDidDismiss: async () => ({ role }) })) };
+    const { view, root, board, click, send, key } = await mountPasteEditor(alerts);
+    const show = () => { click('.more'); click('.original-menu button:last-child'); };
+    show();
+    expect(board.canDeactivate()).toBe(true);
+    click('.close-info');
+    expect(board.infoOpen).toBe(false);
+    expect(alerts.create).not.toHaveBeenCalled();
+    show();
+    const details = root.querySelector<HTMLDetailsElement>('.device-info details')!;
+    details.open = true;
+    const source = root.querySelector<HTMLTextAreaElement>('.device-info .paste-source')!;
+    const raw = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    source.value = raw;
+    source.dispatchEvent(new Event('input'));
+    view.detectChanges();
+    click('.device-info .parse-paste');
+    const decoded = root.querySelector<HTMLTextAreaElement>('.device-info .parsed-json')!.value;
+    expect(decoded).toContain('当前温度');
+    click('.close-info');
+    // A simultaneous route request must share the same confirmation.
+    expect(await board.canDeactivate()).toBe(false);
+    view.detectChanges();
+    expect(alerts.create).toHaveBeenCalledTimes(1);
+    expect(root.querySelector('.device-info:not([hidden]) details[open]')).toBe(details);
+    expect(root.querySelector<HTMLTextAreaElement>('.device-info .paste-source')!.value).toBe(raw);
+    expect(root.querySelector<HTMLTextAreaElement>('.device-info .parsed-json')!.value).toBe(decoded);
+    expect(root.querySelector('.device-info .confirm-paste')).not.toBeNull();
+    role = 'discard';
+    source.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(alerts.create).toHaveBeenCalledTimes(2);
+    expect(await board.canDeactivate()).toBe(true);
+    view.detectChanges();
+    expect(board.infoOpen).toBe(false);
+    expect(board.editing).toBe(false);
+    show();
+    expect(root.querySelector<HTMLTextAreaElement>('.device-info .paste-source')!.value).toBe('');
+    expect(root.querySelector('.device-info .parsed-json')).toBeNull();
+    expect(board.canDeactivate()).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it.each(['info', 'editor'])('guards only live nonblank paste input in %s and ignores a stale discard', async where => {
+    let dismiss!: (result: { role: string }) => void;
+    const alerts = { create: vi.fn(async () => ({ present: async () => {},
+      onDidDismiss: () => new Promise<{ role: string }>(resolve => { dismiss = resolve; }) })) };
+    const { data, record, view, root, board, click, key, enterEditor } = await mountPasteEditor(alerts);
+    const open = () => {
+      if (where === 'editor') enterEditor();
+      else { click('.more'); click('.original-menu button:last-child'); }
+    };
+    const input = (text: string) => {
+      const source = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      source.value = text;
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+    };
+    open();
+    input('  ');
+    expect(board.canDeactivate()).toBe(true);
+    input('[{"type":"tex","key":"next"}]');
+    click('.parse-paste');
+    input('');
+    expect(root.querySelector('.parsed-json, .confirm-paste')).toBeNull();
+    expect(board.canDeactivate()).toBe(true);
+    expect(alerts.create).not.toHaveBeenCalled();
+    input('unfinished');
+    const leaving = board.canDeactivate();
+    await vi.waitFor(() => expect(dismiss).toBeDefined());
+    view.componentRef.setInput('record', { ...record, sourceId: 'c'.repeat(24) });
+    view.detectChanges();
+    open();
+    expect(root.querySelector<HTMLTextAreaElement>('.paste-source')!.value).toBe('');
+    input('second device');
+    dismiss({ role: 'discard' });
+    expect(await leaving).toBe(false);
+    view.detectChanges();
+    expect(root.querySelector<HTMLTextAreaElement>('.paste-source')!.value).toBe('second device');
+    data.auth.accessToken = 'renewed';
+    data.authDataChanged.next();
+    view.detectChanges();
+    expect(root.querySelector<HTMLTextAreaElement>('.paste-source')!.value).toBe('second device');
+    data.auth.uuid = 'other';
+    data.sessionEpoch++;
+    data.authDataChanged.next();
+    view.detectChanges();
+    expect(root.querySelector('.paste-source')).toBeNull();
+    expect(board.canDeactivate()).toBe(true);
+    expect(localStorage.getItem(key)).toBeNull();
+    view.destroy();
+    expect(data.authDataChanged.observed).toBe(false);
   });
 
   it('lets an owner paste ZIPSON in device info, discard the draft or explicitly save it for reopening', async () => {

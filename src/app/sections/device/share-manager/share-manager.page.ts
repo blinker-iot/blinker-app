@@ -93,6 +93,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   invitationError = '';
   private inboxGeneration = 0;
   private inboxEpoch = -1;
+  private inboxPause = 0;
+  private inboxWake?: () => boolean;
   private viewEpoch = 0;
   private visible = true;
   private pasteAlert?: HTMLIonAlertElement;
@@ -160,6 +162,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   ngOnInit(): void {
     if (!this.authenticated) this.tab = 'received';
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      if (!active) {
+        this.inboxPause++;
+        this.inboxWake = undefined;
+      }
       this.scheduleInvitationExpiry();
       if (active && this.visible) this.cd.markForCheck();
     });
@@ -294,6 +300,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       await this.refreshReceived(active);
       return;
     }
+    // The inbox badge is visible even without owned devices. A hint, never
+    // an ordinary owner tick, warrants a fresh inbox without reading grants.
+    if (hint) void this.loadPendingInvitations(false, () => current() && active());
     const wake = this.ownerWake;
     const generation = this.loadGeneration;
     const ready = () => current() && active() && generation === this.loadGeneration && this.authenticated
@@ -488,6 +497,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
   private clearInbox(): void {
     this.inboxGeneration++;
+    this.inboxWake = undefined;
     this.pendingInvitations = [];
     this.invitationCursor = null;
     this.invitationError = '';
@@ -495,11 +505,18 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   async loadPendingInvitations(more = false, current = this.scope()): Promise<void> {
-    if (!environment.deployment.directedSharing) return;
+    if (!environment.deployment.directedSharing || this.visibility?.active.value === false || !current()) return;
     if (this.inboxEpoch !== this.dataService.sessionEpoch) this.clearInbox();
     if (!this.dataService.auth?.uuid || (more && (!this.invitationCursor || this.invitationsLoading))) return;
+    if (this.invitationsLoading) {
+      this.inboxWake = current;
+      return;
+    }
 
     const epoch = this.dataService.sessionEpoch, generation = ++this.inboxGeneration;
+    const pause = this.inboxPause;
+    const valid = () => current() && epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration
+      && pause === this.inboxPause && !this.inboxWake?.() && !this.receivedWake?.();
     const cursor = more ? this.invitationCursor! : undefined;
 
     this.invitationsLoading = true; this.invitationError = '';
@@ -507,7 +524,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     try {
       const page = await this.sharing.listPendingInvitations(cursor);
 
-      if (!current() || epoch !== this.dataService.sessionEpoch || generation !== this.inboxGeneration) return;
+      if (!valid()) return;
 
       this.pendingInvitations = more
         ? [...new Map([...this.inboxItems, ...page.items].map(item => [item.invitationId, item])).values()]
@@ -515,13 +532,18 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
       this.invitationCursor = page.nextCursor;
     } catch {
-      if (current() && epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
+      if (valid()) {
         this.invitationError = this.text('INVITES_FAILED');
       }
     } finally {
       if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
         this.invitationsLoading = false;
+        // Coalesce overlapping hints. A queued recipient refresh already
+        // fetches the same first page when switching tabs.
+        const wake = this.inboxWake;
+        this.inboxWake = undefined;
         this.cd.markForCheck();
+        if (wake?.() && !this.receivedWake?.()) void this.loadPendingInvitations(false, wake);
         this.resumeReceivedRefresh();
       }
     }

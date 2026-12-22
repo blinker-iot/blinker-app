@@ -1,17 +1,15 @@
 import { Component, EventEmitter, Output } from '@angular/core';
-import { FormsModule } from '@angular/forms';
 import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-layout-paste';
 
 @Component({
   selector: 'app-original-layout-paste',
   standalone: true,
-  imports: [FormsModule],
   template: `
     <details>
       <summary>粘贴旧版 ZIPSON / JSON 布局</summary>
       <p>先解析并核对，再替换当前组件草稿；最后点编辑器的“保存”。不会更改设备身份、接入信息或背景。</p>
       <label>旧版布局资料
-        <textarea class="paste-source" [ngModel]="source" (ngModelChange)="change($event)"
+        <textarea #pasteField class="paste-source" [value]="source" (input)="change(pasteField.value)"
           maxlength="262144" rows="4" spellcheck="false" aria-label="粘贴旧版 ZIPSON 或 JSON"></textarea>
       </label>
       <button type="button" class="parse-paste" (click)="parse()">解析并预览</button>
@@ -53,9 +51,12 @@ export class OriginalLayoutPasteComponent {
   parsedSource = '';
   error = '';
   candidate?: OriginalLayoutPaste;
+  pendingInput = false;
 
   change(value: string): void {
     this.source = value;
+    this.pendingInput = !!value.trim();
+    if (!this.pendingInput) this.parsedSource = this.json = '';
     this.candidate = undefined;
     this.error = '';
   }
@@ -75,6 +76,7 @@ export class OriginalLayoutPasteComponent {
     const candidate = this.candidate;
     if (!candidate) return;
     this.candidate = undefined;
+    this.pendingInput = false;
     this.confirmed.emit(candidate);
   }
 

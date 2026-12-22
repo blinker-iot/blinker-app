@@ -1,5 +1,5 @@
 import type { DraftEntry } from './original-draft';
-import { checkedOriginalSkin, type OriginalSkin } from './imported-document';
+import { checkedOriginalSkin, isOriginalImagePath, type OriginalSkin } from './imported-document';
 
 // The stand-alone Blinker app's layouter2 grid is shorter than the
 // imported layout editor in this app. This limit applies only to copies.
@@ -60,7 +60,9 @@ export function originalAiExport(entries: readonly DraftEntry[], skin?: Original
     headerColor: 'transparent', headerStyle: 'dark',
     background: { img: 'assets/img/headerbg.jpg', isFull: false },
   } : skin);
-  if (!config) invalid();
+  // Local backgrounds may contain private URLs. Only bundled images can
+  // travel with a portable ZIPSON configuration.
+  if (!config || (config.background.img && !isOriginalImagePath(config.background.img))) invalid();
   const dashboard: LayoutData[] = [];
   const used = new Set<string>();
   const occupied = new Uint8Array(ORIGINAL_COPY_MAX_ROWS);

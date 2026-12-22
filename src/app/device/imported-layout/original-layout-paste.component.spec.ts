@@ -32,6 +32,7 @@ describe('original layout paste preview and confirmation', () => {
     const t = await mount();
     t.input(JSON.stringify(pasted)); t.click('.parse-paste');
     expect(t.confirmed).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.pendingInput).toBe(true);
     expect(localStorage.length).toBe(0);
     expect(t.root.querySelector('img')).toBeNull();
     expect(t.root.querySelector('ul')!.textContent).toContain(pasted.dashboard[0].t0);
@@ -39,6 +40,7 @@ describe('original layout paste preview and confirmation', () => {
     expect(json.readOnly).toBe(true); expect(JSON.parse(json.value)).toEqual(pasted);
     t.click('.confirm-paste');
     expect(t.confirmed).toHaveBeenCalledOnce();
+    expect(t.fixture.componentInstance.pendingInput).toBe(false);
     expect(t.root.querySelector('.confirm-paste')).toBeNull();
     expect(t.root.querySelector<HTMLTextAreaElement>('.parsed-json')!.value).toBe(json.value);
     expect(localStorage.length).toBe(0);

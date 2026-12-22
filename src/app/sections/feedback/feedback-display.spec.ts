@@ -71,6 +71,32 @@ describe('optional screen metrics in the private feedback preview', () => {
     expect(previewWithDisplay(base, reading).viewport.screen?.pixelWidth).toBeNull();
   });
 
+  it('lets an explicit refresh use one slower capability response without delaying the first preview', async () => {
+    vi.useFakeTimers();
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() => resolve(Response.json(supported)), 900)));
+    const first = readFeedbackDisplay();
+    await vi.advanceTimersByTimeAsync(321);
+    expect((await first)?.include).toBe(false);
+    const manual = readFeedbackDisplay('manual');
+    await vi.advanceTimersByTimeAsync(910);
+    const result = await manual;
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(result?.include).toBe(true);
+    expect(previewWithDisplay(base, result).viewport.screen?.pixelHeight).toBe(2376);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops an unresponsive manual gateway lookup after two seconds and keeps the native reading local', async () => {
+    vi.useFakeTimers();
+    request.mockReturnValue(new Promise(() => {}));
+    const manual = readFeedbackDisplay('manual');
+    await vi.advanceTimersByTimeAsync(2001);
+    expect(await manual).toMatchObject({ include: false, screen: { pixelWidth: 1080, pixelHeight: 2376 } });
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('keeps an unresponsive capability probe and display plugin inside the preview deadline', async () => {
     vi.useFakeTimers();
     request.mockReturnValue(new Promise(() => {}));
