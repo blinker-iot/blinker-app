@@ -774,14 +774,19 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   // At pause active.value is already false. Only a pristine form can return
   // from system WLAN settings without the explicit restart used by a session.
   private idleFirstInstallAccount(): DeviceV2AccountContext | undefined {
-    if (this.destroyed || !this.viewActive || !this.nativeSupported || this.transport !== 'softap'
+    const account = this.unknownHintsAccount, previous = this.accountContext;
+    if (!account || this.destroyed || !this.viewActive || !this.nativeSupported || this.transport !== 'softap'
       || !this.canUseFirstInstall || this.phase !== 'idle' || this.operationBusy || this.pluginRelease
       || this.closeFailed || this.nativeRestartRequired || this.provisioningOwnedElsewhere
       || this.discoveryLease || this.scanRequestPending || this.permissionRequest || this.selectionStarting
-      || this.selectedDevice || this.accountContext || this.softApCloudLease || this.softApStages || this.suspendedHandoff
+      || this.selectedDevice || this.provisionTransport || this.softApCloudLease || this.softApStages || this.suspendedHandoff
       || this.pendingWiFi || this.unknownWiFi || this.completion || this.unknownRecoveries.length
       || this.unknownRecoveryError || this.sealedRecoveries.length || this.sealedReadAbort) return;
-    return this.unknownHintsAccount;
+    // Before submission, changing devices can leave a retired account snapshot.
+    // Keep it as a fence, but don't mistake it for a live selection on return.
+    if (previous && (previous.generation === this.generation || previous.authority !== account.authority
+      || previous.accountId !== account.accountId || previous.sessionEpoch !== account.sessionEpoch)) return;
+    return account;
   }
 
   private async restoreFirstInstallForm(draft: ProvisionAccountContext): Promise<void> {
@@ -1878,6 +1883,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       }
       return;
     }
+    // releasePlugin has drained the selection and confirmed the old session closed.
+    this.selectionStarting = undefined;
     this.selectedDevice = undefined;
     this.softApStages = undefined;
     this.softApSpec = undefined;

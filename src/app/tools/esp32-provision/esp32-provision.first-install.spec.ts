@@ -523,6 +523,49 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     noGenericWrites();
   });
 
+  it.each(['change device', 'failed connect'])('restores the idle form on the next WLAN trip after %s and explicit restart', async reason => {
+    vi.mocked(WiFiProv.getCapabilities).mockResolvedValue({ ...capabilities, softApNearbyDiscovery: true } as any);
+    const f = await setup();
+    if (reason === 'failed connect') vi.mocked(WiFiProv.connect).mockRejectedValueOnce({ code: 'WIFIPROV_SYSTEM_WIFI_UNVERIFIED' });
+    await f.connect(); await turn();
+    expect(f.page.phase).toBe(reason === 'failed connect' ? 'error' : 'ready');
+    await f.page.startOver();
+    expect(f.page.canDiscoverNearbySoftAp).toBe(true);
+    f.page.editSoftApName('BLINKER_0123456789AB');
+    f.page.provisioningPoP = 'new sample';
+    f.visibility.active.next(false); await turn();
+    f.visibility.active.next(true); await turn();
+    expect(f.page.phase).toBe('idle');
+    expect(f.page.canDiscoverNearbySoftAp).toBe(true);
+    expect(f.page.deviceName).toBe('BLINKER_0123456789AB');
+    expect(f.page.provisioningPoP).toBe('');
+    expect(f.page.sessionReady).toBe(false);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(WiFiProv.connect).toHaveBeenCalledOnce();
+    expect(WiFiProv.scanWifiNetworks).toHaveBeenCalledTimes(reason === 'failed connect' ? 0 : 1);
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(WiFiProv.bootstrapBlinkerAccess).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
+  it('still requires an explicit restart after submission and cancellation on the same page', async () => {
+    const f = await setup(); await f.connect();
+    const work = tracked(f.page.provision()); await turn();
+    expect(f.page.handoffWaiting).toBe('cloud');
+    f.page.cancelHandoff(); await work; await turn();
+    await f.page.startOver();
+    expect(f.page.phase).toBe('idle');
+    f.visibility.active.next(false); await turn();
+    f.visibility.active.next(true); await turn();
+    expect(f.page.phase).toBe('error');
+    expect(f.page.canOperate).toBe(false);
+    expect(WiFiProv.createDevice).toHaveBeenCalledOnce();
+    expect(f.management.resolveDeviceInstanceV2).not.toHaveBeenCalled();
+    expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
+    noGenericWrites();
+  });
+
   it.each(['failed close', 'changed epoch', 'account event', 'leave', 'pending recovery'])(
     'does not reopen the idle hotspot form after %s', async cause => {
       const f = await setup(), close = deferred<void>();
