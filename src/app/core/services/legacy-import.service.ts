@@ -8,10 +8,12 @@ import { LegacyImportPreview, LegacyImportRecord, LegacyImportSync, LegacySource
 import { DataService } from './data.service';
 import { GatewayHttpError } from '../model/response.model';
 import {
-  directoryCards, forgetDirectoryCards, keepListedPreviews, previewKey, previews,
-  rememberBlankLink, rememberPreview, sameSource, saveDirectoryCards,
+  confirmedPendingCards, directoryCards, eligiblePendingBlank, forgetDirectoryCards, keepListedPreviews, previewKey, previews,
+  rememberBlankLink, rememberPendingBlank, rememberPreview, sameSource, saveDirectoryCards,
 } from './legacy-layout-preview';
-import { originalDraftKey, originalLinkedBlankDraftKey } from '../../device/imported-layout/original-draft';
+import {
+  originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, restoreOriginalDraft, restoreOriginalSkin,
+} from '../../device/imported-layout/original-draft';
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
 type EnrollmentCover = Readonly<{ name: string; icon: string }>;
@@ -90,7 +92,14 @@ export class LegacyImportService {
     const epoch = this.data.sessionEpoch, cache = this.cacheKey;
     const result = await this.post<LegacyImportSync>('/sync', { authorization, offset });
     this.assertSession(epoch, cache);
-    if (Array.isArray(result?.results) && result.results.some(item => item?.record && !item.code)) {
+    if (!Array.isArray(result?.results)) return result;
+    // A conflict-only batch has no successful records. A pending canvas for
+    // that exact source must still disappear, including any late detail GET.
+    const disputed = confirmedPendingCards(cache).filter(card => result.results.some(item =>
+      item?.code === 'LEGACY_DEVICE_OWNERSHIP_CONFLICT' && item.sourceCollection === card.sourceCollection
+      && item.sourceId === card.sourceId));
+    const rejected = new Set(disputed.map(sourceKeyOf));
+    if (disputed.length || result.results.some(item => item?.record && !item.code)) {
       // A completed import can link a device without revisiting the home tab.
       // Retire any inventory GET started before the write, including empty lists.
       const bySource = new Map(this.records.value.map(row => [sourceKeyOf(row), row]));
@@ -98,16 +107,21 @@ export class LegacyImportService {
       for (const item of result.results) {
         if (!item?.record || item.code) continue;
         const row = this.record(item.record);
+        if (rejected.has(sourceKeyOf(row))) continue;
         changes.set(sourceKeyOf(row), row);
         bySource.set(sourceKeyOf(row), row);
+      }
+      for (const key of rejected) {
+        bySource.delete(key);
+        this.reading.delete(key);
       }
       this.loadTask = undefined;
       this.loadedEpoch = undefined;
       const rows = [...bySource.values()];
       const changed = [...changes.values()];
-      this.reconcileDisplays(cache, rows, changes, true);
+      this.reconcileDisplays(cache, rows, changes, true, rejected);
       // An incremental receipt can retire a binding but isn't a full inventory.
-      forgetDirectoryCards(cache, changed);
+      forgetDirectoryCards(cache, [...changed, ...disputed]);
       keepListedPreviews(cache, changed, true);
       this.records.next(rows);
     }
@@ -120,8 +134,27 @@ export class LegacyImportService {
     const key = legacySource(source);
     const listed = this.records.value.find(row => sameSource(row, key));
     if (listed && !listed.previewOnly && listed.snapshot.disabled) return;
-    return previews(this.cacheKey).find(row => sameSource(row, key)
+    const saved = previews(this.cacheKey).find(row => sameSource(row, key)
       && (!listed || (row.logicalDeviceId ?? null) === (listed.logicalDeviceId ?? null)));
+    if (saved || !listed || listed.logicalDeviceId != null
+      || (!listed.previewOnly && !eligiblePendingBlank(listed))) return saved;
+
+    // Pending edits have no server layout to project. Require an independent
+    // detail confirmation and revalidate the owner's actual draft on each read.
+    const card = confirmedPendingCards(this.cacheKey).find(row => sameSource(row, key));
+    if (!card) return;
+    try {
+      const base = originalDraftKey(card, this.data.auth);
+      if (!base) return;
+      const raw = localStorage.getItem(originalPendingDraftKey(base));
+      if (!raw) return;
+      const empty = { dashboard: [], config: {} };
+      const entries = restoreOriginalDraft(raw, empty);
+      if (!entries?.length) return;
+      const config = restoreOriginalSkin(raw, empty) ?? {};
+      return { ...card, pendingCanvasPreview: true, snapshot: { ...card.snapshot,
+        layout: { format: 'dashboard', data: { dashboard: entries.map(entry => entry.widget), config } } } };
+    } catch { return; }
   }
 
   private displayCards(cache?: string): LegacyImportRecord[] {
@@ -241,6 +274,7 @@ export class LegacyImportService {
         return { ...record, snapshot: { ...record.snapshot, disabled: true } };
       }
       rememberPreview(cache, key, record);
+      rememberPendingBlank(cache, record, listed);
       if (record.logicalDeviceId && listed?.logicalDeviceId === record.logicalDeviceId
         && !this.records.value.some(row => !sameSource(row, key) && row.logicalDeviceId === record.logicalDeviceId)) {
         rememberBlankLink(cache, record);
@@ -416,15 +450,17 @@ export class LegacyImportService {
   }
 
   private reconcileDisplays(cache: string | undefined, result: LegacyImportRecord[],
-    records: Map<string, LegacyImportRecord>, partial = false): void {
+    records: Map<string, LegacyImportRecord>, partial = false, rejected?: ReadonlySet<string>): void {
     const before = new Map(this.records.value.map(row => [sourceKeyOf(row), row]));
     for (const row of previews(cache)) if (!before.has(sourceKeyOf(row))) before.set(sourceKeyOf(row), row);
     const priorRevision = this.inventoryRevision++;
     const withdrawn = new Set<string>();
+    const pending = new Set(confirmedPendingCards(cache).map(sourceKeyOf));
     for (const [key, previous] of before) {
       const listed = records.get(key);
-      if (partial && !listed) continue;
+      if (partial && !listed && !rejected?.has(key)) continue;
       if (!listed || (previous.logicalDeviceId ?? null) !== (listed.logicalDeviceId ?? null)
+        || (pending.has(key) && !eligiblePendingBlank(listed))
         || (listed.snapshot.disabled && (previous.previewOnly || !previous.snapshot.disabled))
         || (listed.snapshot.layout?.format === 'none' && previous.snapshot.layout
           && previous.snapshot.layout.format !== 'none')) {
@@ -464,7 +500,8 @@ export class LegacyImportService {
   private record(value: LegacyImportRecord): LegacyImportRecord {
     legacySource(value);
     if (!value.snapshot || typeof value.snapshot.displayName !== 'string') throw new Error('旧设备资料响应无效');
-    if (value.previewOnly !== undefined || (value.logicalDeviceId != null && typeof value.logicalDeviceId !== 'string')
+    if (value.previewOnly !== undefined || value.pendingCanvasPreview !== undefined
+      || (value.logicalDeviceId != null && typeof value.logicalDeviceId !== 'string')
       || (value.snapshot.issues !== undefined && !Array.isArray(value.snapshot.issues))) {
       throw new Error('旧设备资料响应无效');
     }

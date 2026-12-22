@@ -90,7 +90,11 @@ function homeCard(row: LegacyImportRecord): LegacyImportRecord {
     snapshot: { ...summary, layout: { format: 'none' } } };
 }
 
-function readCards(key: string, linked: boolean): LegacyImportRecord[] {
+// A directory summary alone cannot establish that a previous layout was
+// actually empty. Only a successful detail read can set this local marker.
+type StoredCard = LegacyImportRecord & { confirmedBlank?: true };
+
+function readCards(key: string, linked: boolean): StoredCard[] {
   try {
     const raw = localStorage.getItem(key + (linked ? LINK_SUFFIX : CARD_SUFFIX));
     if (!raw || raw.length > MAX_CARD_LENGTH) return [];
@@ -99,12 +103,39 @@ function readCards(key: string, linked: boolean): LegacyImportRecord[] {
     return rows.filter(row => row?.previewOnly === true && (linked
         ? isLogicalDeviceReferenceId(row.logicalDeviceId) && row.snapshot?.layout?.format === 'none'
           && row.snapshot.layout.data == null : row.logicalDeviceId === null)
-      && row.snapshot?.disabled === true && typeof row.snapshot.displayName === 'string').map(homeCard);
+      && row.snapshot?.disabled === true && typeof row.snapshot.displayName === 'string').map((row: StoredCard) => {
+        const card: StoredCard = homeCard(row);
+        if (!linked && row.confirmedBlank === true && row.snapshot.layout?.format === 'none'
+          && row.snapshot.layout.data == null) card.confirmedBlank = true;
+        return card;
+      });
   } catch { return []; }
 }
 
 export function directoryCards(key?: string): LegacyImportRecord[] {
-  return key ? [...readCards(key, false), ...readCards(key, true)] : [];
+  return key ? [...readCards(key, false).map(homeCard), ...readCards(key, true)] : [];
+}
+
+export function eligiblePendingBlank(row: LegacyImportRecord): boolean {
+  return row.logicalDeviceId == null && row.snapshot.layout?.format === 'none' && canStartLegacyCanvas(row);
+}
+
+export function confirmedPendingCards(key?: string): LegacyImportRecord[] {
+  return key ? readCards(key, false).filter(row => row.confirmedBlank).map(homeCard) : [];
+}
+
+export function rememberPendingBlank(key: string | undefined, detail: LegacyImportRecord, listed?: LegacyImportRecord): void {
+  if (!key || detail.logicalDeviceId != null || detail.snapshot.disabled) return;
+  const cards = readCards(key, false);
+  const index = cards.findIndex(row => sameSource(row, detail));
+  const confirmed = eligiblePendingBlank(detail) && (listed ? eligiblePendingBlank(listed) : index >= 0);
+  if (!confirmed && !cards[index]?.confirmedBlank) return;
+  const card: StoredCard = homeCard(detail);
+  if (confirmed) card.confirmedBlank = true;
+  if (index >= 0) cards[index] = card;
+  else if (cards.length < MAX_RECORDS) cards.push(card);
+  else return;
+  write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);
 }
 
 function eligibleLink(row: LegacyImportRecord): boolean {
@@ -117,7 +148,8 @@ function eligibleLink(row: LegacyImportRecord): boolean {
 export function saveDirectoryCards(key: string | undefined, inventory: LegacyImportRecord[],
   saved: (record: LegacyImportRecord) => boolean): void {
   if (!key) return;
-  const cards: LegacyImportRecord[] = [];
+  const cards: StoredCard[] = [];
+  const confirmed = confirmedPendingCards(key);
   const links: LegacyImportRecord[] = [];
   // A linked source with no server layout can have an owner-saved local
   // board. Retain only its display identity, never a copy of that board.
@@ -131,7 +163,11 @@ export function saveDirectoryCards(key: string | undefined, inventory: LegacyImp
   for (const row of inventory) {
     if (row.previewOnly || row.snapshot.disabled) continue;
     if (row.logicalDeviceId == null) {
-      if (cards.length < MAX_RECORDS) cards.push(homeCard(row));
+      if (cards.length < MAX_RECORDS) {
+        const card: StoredCard = homeCard(row);
+        if (eligiblePendingBlank(row) && confirmed.some(previous => sameSource(previous, row))) card.confirmedBlank = true;
+        cards.push(card);
+      }
     } else if (eligibleLink(row) && !ambiguous.has(row.logicalDeviceId)) links.push(row);
   }
   write(key + CARD_SUFFIX, cards, MAX_CARD_LENGTH);

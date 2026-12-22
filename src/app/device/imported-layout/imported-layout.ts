@@ -8,7 +8,7 @@ import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
-import { originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { checkedOriginalSkin, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
   entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
@@ -212,7 +212,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
         : !('kind' in this.record) && canStartLegacyCanvas(this.record))) {
         this.original = { dashboard: [], config: {} };
       }
-      this.savedSkin = originalSkin(this.original);
+      this.savedSkin = this.record.previewOnly && this.record.pendingCanvasPreview
+        ? checkedOriginalSkin(this.original?.config) ?? originalSkin(this.original) : originalSkin(this.original);
       this.saved = this.original ? entriesOf(this.original) : [];
       if (this.storageKey && this.original) {
         try {
@@ -313,6 +314,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   private draftKey(): string | undefined {
+    // This preview already contains the pending draft. The base key can
+    // belong to an older, non-empty server layout with identical widget keys.
+    if (this.record.previewOnly && this.record.pendingCanvasPreview) return undefined;
     const key = originalDraftKey(this.record, this.data.auth);
     if ('kind' in this.record && this.record.kind === 'native-device') return key;
     // A missing original has no dashboard identity. Keep this board separate

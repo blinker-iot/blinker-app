@@ -30,6 +30,8 @@ export interface LegacyImportRecord extends LegacySource {
   logicalDeviceId?: string | null;
   /** Local display projection only. Never use for control or enrollment. */
   previewOnly?: true;
+  /** In-memory preview already built from the owner's saved pending canvas. */
+  pendingCanvasPreview?: true;
 }
 
 export interface LegacyImportPreview {

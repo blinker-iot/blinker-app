@@ -701,6 +701,20 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(pending.snapshot.layout).toEqual({ format: 'none' });
   });
 
+  it('never overlays an older source draft onto a read-only pending canvas with matching widget keys', () => {
+    const { page, data, record } = fixture();
+    const preview = { ...record, logicalDeviceId: null, previewOnly: true as const, pendingCanvasPreview: true as const,
+      snapshot: { ...record.snapshot, disabled: true } };
+    const entries = entriesOf(page.original!);
+    entries[0].widget['t0'] = '上次原布局';
+    storeOriginalDraft(originalDraftKey(preview, data.auth)!, page.original!, entries);
+    Object.assign(page, { record: preview, devicePage: true, editable: false });
+    page.ngOnChanges({ record: {} as any });
+    expect(page.cells[0].widget['t0']).toBe('电源');
+    page.edit();
+    expect(page.editing).toBe(false);
+  });
+
   it('keeps the pending copy when another page fills the linked canvas during migration', () => {
     const { page, data, record } = fixture();
     const linked = { ...record, snapshot: { displayName: '测试花园', layout: { format: 'none' } } };
