@@ -281,6 +281,29 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('retains an existing map placeholder on save but does not offer new maps', async () => {
+    const { view, root, board, record, enterEditor, click, key } = await mountPasteEditor();
+    const map = { type: 'map', key: 'site', t0: '旧位置', x: 0, y: 0, cols: 8, rows: 4, lstyle: 0 };
+    const original = { ...record, snapshot: { ...record.snapshot, layout: {
+      format: 'layouter', data: { dashboard: [map] },
+    } } };
+    view.componentRef.setInput('record', original);
+    view.detectChanges();
+    expect(root.querySelector('.placeholder')?.textContent).toContain('地图 · 暂不支持预览');
+    expect(root.querySelector('widget-map, app-location-map')).toBeNull();
+    enterEditor();
+    expect(board.palette.some(item => item.type === 'map')).toBe(false);
+    expect(board.palette.some(item => item.type === 'btn')).toBe(true);
+    board.add('map');
+    expect(board.form).toBeFalsy();
+    click('.save-layout');
+    expect(localStorage.getItem(key)).not.toBeNull();
+    view.componentRef.setInput('record', { ...original });
+    view.detectChanges();
+    expect(board.cells.map(item => item.widget)).toEqual([map]);
+    view.destroy();
+  });
+
   it.each(['confirm', 'discard'])('keeps unsaved paste input on Save until the user chooses to %s', async choice => {
     const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
     enterEditor();

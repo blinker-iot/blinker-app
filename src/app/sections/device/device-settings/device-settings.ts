@@ -262,7 +262,7 @@ export class DeviceSettingsPage implements OnInit, OnDestroy {
         title: '地理位置',
         icon: 'fa-location-dot',
         description: this.isSharedDevice ? '地理位置暂不向分享用户开放'
-          : '在地图上查看或调整设备位置',
+          : '设置安装位置，查看设备定位和网络参考',
         route: `/device-manager/${this.id}/location`,
       },
       {

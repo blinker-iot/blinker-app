@@ -5,6 +5,11 @@ import {
 import { widgetList } from './widgets/config';
 
 describe('Layouter2 preview data', () => {
+  it('does not offer unfinished maps in the toolbar or the guest example', () => {
+    expect(widgetList.some(widget => widget.type === 'map')).toBe(false);
+    expect(LAYOUTER2_PREVIEW_DATA.dashboard.some(widget => widget['type'] === 'map')).toBe(false);
+  });
+
   it('contains at least one widget for every type available in the editor', () => {
     const previewTypes = new Set(
       LAYOUTER2_PREVIEW_DATA.dashboard.map((widget) => widget['type']),

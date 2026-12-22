@@ -193,6 +193,8 @@ export const routes: Routes = [
   },
   {
     path: 'device-manager/:id/location',
+    // Keep coordinates and telemetry available while the map UI is suspended.
+    data: { showDeviceMap: false },
     loadComponent: () => import('./sections/device/device-location/device-location.page').then(m => m.DeviceLocationPage),
   },
   {

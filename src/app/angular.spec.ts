@@ -22,7 +22,9 @@ describe('Angular test environment', () => {
     expect(map?.redirectTo).toBe('/home/device');
     expect(map?.pathMatch).toBe('full');
     expect(map?.loadComponent).toBeUndefined();
-    expect(routes.find(route => route.path === 'device-manager/:id/location')?.loadComponent).toBeTypeOf('function');
+    const location = routes.find(route => route.path === 'device-manager/:id/location');
+    expect(location?.loadComponent).toBeTypeOf('function');
+    expect(location?.data?.['showDeviceMap']).toBe(false);
   });
 
   it('registers each home tab as a lazy child route', () => {

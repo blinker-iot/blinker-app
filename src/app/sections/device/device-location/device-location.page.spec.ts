@@ -39,7 +39,7 @@ class TestLocationMapComponent {
   @Input() followPoint = true;
   @Output() readonly pointChange = new EventEmitter<Wgs84MapPoint>();
 }
-async function render(options: { record?: DeviceLocationRecord; config?: Record<string, unknown>;
+async function render(options: { record?: DeviceLocationRecord; config?: Record<string, unknown>; showDeviceMap?: boolean;
   state?: string; missing?: boolean; authenticated?: boolean; pendingRead?: boolean } = {}) {
   const getCurrentPosition = vi.fn().mockRejectedValue(new PhoneLocationError('permission')), saveDeviceConfig = vi.fn();
   const browserLocation = vi.fn();
@@ -63,7 +63,9 @@ async function render(options: { record?: DeviceLocationRecord; config?: Record<
   TestBed.configureTestingModule({ imports: [DeviceLocationPage], providers: [provideRouter([]), provideIonicAngular({ animated: false }),
     provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(),
     { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
-    { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ id }) } } },
+    // Keep exercising the map-specific flows alongside the release route below.
+    { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({ id }),
+      data: { showDeviceMap: options.showDeviceMap ?? true } } } },
     { provide: DataService, useValue: data }, { provide: DeviceService, useValue: { saveDeviceConfig } },
     { provide: PhoneLocationService, useValue: { current: getCurrentPosition } }, { provide: DeviceUiPort, useValue: deviceUi },
     { provide: AppVisibilityService, useValue: visibility }, { provide: NavController, useValue: { navigateRoot: vi.fn() } },
@@ -141,6 +143,31 @@ describe('Device location server-authoritative manual production template', () =
       if (originalGeolocation) Object.defineProperty(navigator, 'geolocation', originalGeolocation);
       else Reflect.deleteProperty(navigator, 'geolocation');
     }
+  });
+
+  it('keeps coordinate edits and read-only device fixes without mounting a map on the release route', async () => {
+    const f = await render({ record: recorded, showDeviceMap: false });
+    expect(f.element.querySelector('.map-area, app-location-map')).toBeNull();
+    expect(f.element.querySelector('.coordinate-entry')?.textContent).toContain('经度 120');
+    f.page.startEditing(); await f.settle();
+    expect(f.element.querySelector<HTMLDetailsElement>('form .coordinate-entry')?.open).toBe(true);
+    expect(f.getCurrentPosition).not.toHaveBeenCalled();
+    f.getCurrentPosition.mockRejectedValueOnce(new PhoneLocationError('pending'));
+    await f.page.locate(); await f.settle();
+    expect(f.element.textContent).not.toContain('地图');
+    await f.type('longitude', '0'); await f.type('latitude', '0'); await f.submit();
+    const request = f.http.expectOne(url());
+    expect(request.request.body).toEqual({ expectedRevision: 1,
+      location: { longitude: 0, latitude: 0, coordinateSystem: 'WGS84', source: 'manual' } });
+    request.flush({ status: 200, data: { ...recorded, revision: 2, location: request.request.body.location } },
+      { headers: { 'Cache-Control': 'no-store' } });
+    await f.settle();
+    expect(f.element.querySelector('.coordinate-entry')?.textContent).toContain('纬度 0');
+    await showReported(f, reportedDetail());
+    expect(f.element.querySelector('.reported-panel .coordinate-entry')?.textContent).toContain('经度 0');
+    expect(f.element.querySelector('.map-area, app-location-map, form')).toBeNull();
+    await closeReported(f);
+    expect(f.element.querySelector('.coordinate-entry')).toBeNull();
   });
 
   it('uses a source-neutral WGS84 label without starting phone location', async () => {

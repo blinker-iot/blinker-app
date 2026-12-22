@@ -20,11 +20,13 @@
       (click)="selectSource('network')">网络参考</button>
   </nav>
   }
+  @if (showDeviceMap) {
   <div class="map-area" [hidden]="!mapVisible">
-    <app-location-map #locationMap [point]="point" [name]="deviceName" [installationPreview]="installationPreview" [reportedPreview]="reportedPreview"
+    <app-location-map [point]="point" [name]="deviceName" [installationPreview]="installationPreview" [reportedPreview]="reportedPreview"
       [editable]="locationSource === 'installation' && editing && !busy && !viewingSaved"
       [followPoint]="locationSource === 'installation'" [active]="mapVisible" (pointChange)="selectPoint($event)" />
   </div>
+  }
   @if (!present) {
   <section class="empty-state"><p>位置查看已暂停</p></section>
   } @else if (locationSource === 'network') {
@@ -55,7 +57,7 @@
       <div><dt>观测时间</dt><dd>{{ locationTime(detail.observedAt) }}</dd></div>
       <div><dt>查询时间</dt><dd>{{ locationTime(detail.queriedAt) }}</dd></div>
     </dl>
-    <p class="network-disclaimer">网络出口可能与设备实际位置不同，不用于地图标记。</p>
+    <p class="network-disclaimer">网络出口仅供参考，可能与设备实际位置不同。</p>
     <p class="network-attribution"><a href="https://db-ip.com" target="_blank" rel="noopener noreferrer">IP Geolocation by DB-IP</a>
       · CC BY 4.0@if (detail.dataVersion) { · {{ detail.dataVersion }} }</p>
     }
@@ -70,6 +72,12 @@
     @if (reported.phase === 'error') { <p class="error notice" role="alert">{{ reportedErrorText }}</p> }
     @if (reported.phase === 'unsupported') { <p class="notice">可继续查看安装位置。</p> }
     @if (reported.latest?.sample; as sample) {
+    @if (!showDeviceMap && reportedPreview && reportedMapPoint; as fix) {
+    <details class="coordinate-entry">
+      <summary>查看设备上报的经纬度</summary>
+      <p>经度 {{ fix.longitude }}　纬度 {{ fix.latitude }}</p>
+    </details>
+    }
     <dl class="reported-details">
       <div><dt>来源</dt><dd>设备上报 · WGS84</dd></div>
       <div><dt>精度</dt><dd>{{ reportedAccuracy }}</dd></div>
@@ -83,10 +91,16 @@
     <section class="location-panel" [class.editor]="editing">
       <div class="device-heading"><span class="device-glyph" aria-hidden="true"><i class="fal fa-map-marker-alt"></i></span>
         <div><h1>{{ deviceName }}</h1><p>{{ viewingSaved ? '已保存的位置' : editing
-          ? locationMap.previewingCoordinates ? '输入经纬度后核对位置' : '拖动标记或点选地图'
+          ? '输入经纬度后核对位置'
           : '设备安装位置' }}</p></div>
         @if (!editing) { <button class="text-action edit" type="button" [disabled]="!canMutate" (click)="startEditing()">修改</button> }
       </div>
+      @if (!showDeviceMap && installationPreview === 'saved' && record?.location; as savedPoint) {
+      <details class="coordinate-entry" [open]="viewingSaved">
+        <summary>查看已保存的经纬度</summary>
+        <p>经度 {{ savedPoint.longitude }}　纬度 {{ savedPoint.latitude }}</p>
+      </details>
+      }
       @if (!editing && summary.length) {
       <dl class="device-summary">@for (item of summary; track $index) { <div><dt>{{ item.label }}</dt><dd>{{ item.value }}</dd></div> }</dl>
       @if (summaryStale) { <p class="last-state">上次状态</p> }
@@ -96,7 +110,7 @@
         <button class="secondary-action locate" type="button" [disabled]="!!busy || locating" (click)="locate()">
           <i class="fal fa-location-arrow" aria-hidden="true"></i>{{ locating ? '正在定位…' : '使用手机当前位置' }}</button>
         @if (locationError) { <p class="error" role="alert">{{ locationError }}</p> }
-        <details class="coordinate-entry"><summary>输入经纬度</summary>
+        <details class="coordinate-entry" [open]="!showDeviceMap"><summary>输入经纬度</summary>
           <div class="coordinate-inputs"><label>经度<input name="longitude" inputmode="decimal" autocomplete="off" placeholder="-180 ～ 180"
             [ngModel]="longitude" (ngModelChange)="edit('longitude', $event)" [disabled]="!!busy" /></label>
           <label>纬度<input name="latitude" inputmode="decimal" autocomplete="off" placeholder="-90 ～ 90"
@@ -114,11 +128,11 @@
           @if (editing) {
             <p>已取得最新位置，请核对后继续。</p>
             @if (record?.location) {
-              <button class="text-action compare" type="button" [disabled]="!!busy" (click)="viewingSaved = !viewingSaved">{{ viewingSaved ? '返回我的选点' : '查看已保存标记' }}</button>
+              <button class="text-action compare" type="button" [disabled]="!!busy" (click)="viewingSaved = !viewingSaved">{{ viewingSaved ? '返回我的位置' : '查看已保存位置' }}</button>
             } @else {
               <p>最新记录未设置位置。</p>
             }
-            <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">{{ viewingSaved ? '返回并确认我的选点' : '确认当前选点' }}</button>
+            <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">{{ viewingSaved ? '返回并确认我的位置' : '确认当前坐标' }}</button>
           } @else {
             <button class="text-action review" type="button" [disabled]="!!busy" (click)="review()">确认最新记录</button>
           }
