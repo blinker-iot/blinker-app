@@ -380,6 +380,14 @@ try {
     return css && css.sheet && css.media === 'all';
   });
   await page.evaluate(() => document.fonts.ready.then(() => true));
+  // Older WebViews may lay out buttons as a block even with display:grid.
+  const methods = await page.evaluate(() => [...document.querySelectorAll('.social-btn')].map(btn => {
+    const icon = btn.querySelector('i').getBoundingClientRect();
+    const label = btn.querySelector('i + span').getBoundingClientRect();
+    return icon.width > 0 && label.width > 0 && icon.right < label.left &&
+      icon.bottom > label.top && icon.top < label.bottom && btn.scrollWidth <= btn.clientWidth + 1;
+  }));
+  assert.ok(methods.length && methods.every(Boolean), 'login methods must show each icon beside its label');
   if (await page.$('input[name=phone]')) await tap('button.email-login-link');
   await waitVisible('input[name=email]');
   const deferred = await page.evaluate(() => {

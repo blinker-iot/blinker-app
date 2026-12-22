@@ -213,11 +213,13 @@
           [disabled]="codeBusy"
           (click)="selectMethod(alternative)"
         >
-          <i [class]="alternative === 'email' ? 'fa-regular fa-envelope' : 'fa-regular fa-mobile-screen'" aria-hidden="true"></i>
-          <span>{{ label }}
-            @if (alternative === 'email') {
-              <small id="email-benefits">{{ 'ACCOUNT.EMAIL_BENEFITS' | translate }}</small>
-            }
+          <span class="method-row">
+            <i [class]="alternative === 'email' ? 'fa-regular fa-envelope' : 'fa-regular fa-mobile-screen'" aria-hidden="true"></i>
+            <span>{{ label }}
+              @if (alternative === 'email') {
+                <small id="email-benefits">{{ 'ACCOUNT.EMAIL_BENEFITS' | translate }}</small>
+              }
+            </span>
           </span>
         </button>
         }
@@ -228,9 +230,11 @@
           [disabled]="socialPending"
           (click)="loginWithGithub()"
         >
-          <i class="fa-brands fa-github" aria-hidden="true"></i>
-          <span>{{ 'ACCOUNT.GITHUB_LOGIN' | translate }}
-            <small>{{ 'ACCOUNT.GITHUB_OPTIONS' | translate }}</small>
+          <span class="method-row">
+            <i class="fa-brands fa-github" aria-hidden="true"></i>
+            <span>{{ 'ACCOUNT.GITHUB_LOGIN' | translate }}
+              <small>{{ 'ACCOUNT.GITHUB_OPTIONS' | translate }}</small>
+            </span>
           </span>
         </button>
         <button
@@ -239,9 +243,11 @@
           [disabled]="socialPending"
           (click)="loginWithWechat()"
         >
-          <i class="fa-brands fa-weixin" aria-hidden="true"></i>
-          <span>{{ 'ACCOUNT.WECHAT_LOGIN' | translate }}
-            <small>{{ 'ACCOUNT.WECHAT_QUICK' | translate }}</small>
+          <span class="method-row">
+            <i class="fa-brands fa-weixin" aria-hidden="true"></i>
+            <span>{{ 'ACCOUNT.WECHAT_LOGIN' | translate }}
+              <small>{{ 'ACCOUNT.WECHAT_QUICK' | translate }}</small>
+            </span>
           </span>
         </button>
       </div>

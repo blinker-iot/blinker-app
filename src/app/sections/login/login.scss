@@ -437,11 +437,9 @@ i {
     background: transparent;
     width: 100%;
     min-height: 60px;
-    display: grid;
-    align-items: center;
-    grid-template-columns: 32px minmax(0, 1fr);
-    gap: 12px;
+    display: block;
     padding: 10px 14px;
+
     text-align: start;
     font-size: 15px;
     line-height: 1.35;
@@ -449,6 +447,13 @@ i {
     cursor: pointer;
     overflow-wrap: anywhere;
 
+    // WebView 80 ignores grid on the button itself.
+    .method-row {
+      display: grid;
+      grid-template-columns: 32px minmax(0, 1fr);
+      align-items: center;
+      column-gap: 12px;
+    }
     + .social-btn { border-top: 1px solid $border-color; }
     &:active { background: rgba(var(--ion-color-primary-rgb), .08); }
     &:focus-visible { outline: 2px solid $accent; outline-offset: -3px; }
@@ -511,16 +516,20 @@ i {
   .login-consent { margin-top: 12px; }
   .social-login { margin-top: 4px; }
   .social-login .social-divider { margin-bottom: 8px; }
-  .social-login .social-btn { padding-block: 7px; min-height: 54px; }
+  .social-login .social-btn { padding-top: 7px; padding-bottom: 7px; min-height: 54px; }
   .console-link-entry { margin-top: 6px; }
 }
 
 @media (max-width: 380px) {
-  .form-box, .social-login { padding-inline: 16px; }
+  .form-box, .social-login { padding-left: 16px; padding-right: 16px; }
+  .social-login .social-btn {
+    padding-left: 10px; padding-right: 10px;
+    .method-row { column-gap: 8px; }
+  }
   .form-box .code-box {
-    padding-inline: 8px;
-    .item-img { margin-inline: 0 8px; }
-    .send-code-btn, .cancel-code-btn { padding-inline: 8px; }
+    padding-left: 8px; padding-right: 8px;
+    .item-img { margin-inline-start: 0; margin-inline-end: 8px; }
+    .send-code-btn, .cancel-code-btn { padding-left: 8px; padding-right: 8px; }
     input::placeholder { font-size: 14px; }
   }
 }
