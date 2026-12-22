@@ -200,8 +200,12 @@ export function homeModel(content, { category = 'recommended', search = false, k
   const products = ['recommended', 'products'].includes(category) ? content.COMMUNITY_PRODUCTS.filter(product =>
     content.matchesTranslatedContent(keyword, translate, product.nameKey, product.descriptionKey)) : [];
   const storyPage = content.pageCommunityItems(cards, 1), productPage = content.pageCommunityItems(products, 1);
-  // The local examples panel remains offline. Never load the external Hub in this fixture.
-  return { showProjects: false, activeCategory: category, searchVisible: search, searchKeyword: keyword,
+  // Exercise gallery geometry with local fixtures. No project service or external assets in this test.
+  const visibleProjects = category === 'projects' ? Array.from({ length: 3 }, (_, index) => ({
+    id: String(index + 1), title: '预览项目 ' + (index + 1), summary: '本地尺寸示例 LongWord'.repeat(index + 1),
+    href: 'https://hub.yiyu.pro/p/' + (index + 1), cover: undefined, views: 0, favorites: undefined,
+  })) : [];
+  return { activeCategory: category, visibleProjects, projectState: 'ready', searchVisible: search, searchKeyword: keyword,
     categories: content.COMMUNITY_CATEGORIES,
     filteredCards: cards, filteredProducts: products, storyPage, productPage, pagination: category === 'products' ? productPage : storyPage,
     recommendedSections: content.COMMUNITY_CATEGORIES.filter(item => ['inspiration', 'tips'].includes(item.id))
@@ -281,8 +285,8 @@ export async function runBrowser() {
     await page.goto(origin); await page.addStyleTag({ content: data.themeCss + 'body{margin:0;overflow:hidden}' });
     await page.evaluate(async () => { const { defineCustomElements } = await import('/ionic/loader/index.es2017.js'); await defineCustomElements(window); });
     for (const environment of environments) {
-      const states = [{ category: 'recommended' }, { category: 'inspiration' }, { category: 'tips' }];
-      if (environment.width === 375 && environment.theme === 'light') states.push({ category: 'products' }, { category: 'events' }, { category: 'recommended', search: true }, { category: 'recommended', search: true, keyword: 'not-in-local-content' });
+      const states = [{ category: 'recommended' }, { category: 'projects' }, { category: 'inspiration' }, { category: 'tips' }];
+      if (environment.width === 375 && environment.theme === 'light') states.push({ category: 'templates' }, { category: 'hardware' }, { category: 'products' }, { category: 'events' }, { category: 'recommended', search: true }, { category: 'recommended', search: true, keyword: 'not-in-local-content' });
       for (const state of states) {
         const label = environment.width + 'x' + environment.height + '/root' + environment.rootSize + '/' + environment.theme + '/' + state.category + '/' + (state.search ? state.keyword ? 'empty-search' : 'search' : 'default');
         try {
@@ -345,11 +349,11 @@ export async function runBrowser() {
               title: copy(card.querySelector('.collection-title')), summary: copy(card.querySelector('.collection-summary')),
               tags: card.querySelectorAll('.category-label,.collection-type,.category-type').length, actions: card.querySelectorAll('button,a,[role=button]').length,
               imageFits: [...card.querySelectorAll('img')].every(image => getComputedStyle(image).objectFit === 'contain') }));
-            const targets = [...root.querySelectorAll('.category-tabs button,.view-all,button.header-action,.hub-switch')].map(box), focus = [];
+            const targets = [...root.querySelectorAll('.category-tabs button,.view-all,button.header-action,.hub-link')].map(box), focus = [];
             const categoryTabs = root.querySelector('.category-tabs'), categoryScroll = categoryTabs.scrollLeft;
             try { for (const button of root.querySelectorAll('.category-tabs button,.view-all')) { button.focus(); focus.push({ visible: button.matches(':focus-visible'), outline: parseFloat(getComputedStyle(button).outlineWidth) }); } }
             finally { root.activeElement?.blur(); categoryTabs.scrollLeft = categoryScroll; scroll.scrollTop = 0; }
-            const last = [...root.querySelectorAll('.story-card,.collection-project,.product-card,.no-result')].at(-1);
+            const last = [...root.querySelectorAll('.story-card,.collection-project,.product-card,.project-card,.no-result')].at(-1);
             let lastBottom;
             try { scroll.scrollTop = scroll.scrollHeight; await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); lastBottom = last?.getBoundingClientRect().bottom; }
             finally { scroll.scrollTop = 0; }
@@ -357,7 +361,8 @@ export async function runBrowser() {
               body: box(card.querySelector('.product-copy')), title: copy(card.querySelector('h3')),
               summary: copy(card.querySelector('.product-copy p')), status: copy(card.querySelector('.product-copy small')),
               imageFits: [...card.querySelectorAll('img')].every(image => getComputedStyle(image).objectFit === 'contain') }));
-            return { stories, entries, products, targets, focus, headerFocus, header: box(root.querySelector('ion-header')), first: box(root.querySelector('.local-preview-note')), lastBottom,
+            return { stories, entries, products, targets, focus, headerFocus, header: box(root.querySelector('ion-header')), first: box(root.querySelector('.discover-content').firstElementChild), lastBottom,
+              projectCount: root.querySelectorAll('.project-card').length, embeddedCount: root.querySelectorAll('iframe').length,
               overflow: scroll.scrollWidth > scroll.clientWidth + 1 || document.documentElement.scrollWidth > innerWidth, selected: root.querySelectorAll('.category-tabs [aria-pressed=true]').length,
               viewAllCategories: [...root.querySelectorAll('.view-all')].map(button => button.dataset.category), productCount: root.querySelectorAll('.product-card').length,
               emptyCount: root.querySelectorAll('.no-result[role=status]').length, pagerCount: root.querySelectorAll('.content-pagination').length,
@@ -385,6 +390,8 @@ export async function runBrowser() {
               label + '/' + frame.phase + ': first title character must remain inside all horizontal clipping bounds');
             }
           }
+          assert.equal(result.embeddedCount, 0);
+          assert.equal(result.projectCount, state.category === 'projects' ? 3 : 0);
           assert.equal(result.selected, 1); assert.equal(result.statsCount, 0, 'No fabricated prototype statistics');
           assert.equal(result.pagerCount, 0, 'Actual one-item categories need no pager');
           assert.ok(result.first.y >= result.header.bottom - 1, label + ': initial content hidden by header');
@@ -435,7 +442,7 @@ export async function runBrowser() {
             assert.ok(Math.abs(entry.image.width - 80) <= 1 && Math.abs(entry.image.height - 80) <= 1, 'B80px square cover');
             assert.ok(entry.heading.right <= entry.image.x - 7 && entry.summary.y >= Math.max(entry.heading.bottom, entry.image.bottom) - 1, 'B full-row summary below left heading/right cover');
           } else if (state.category === 'products') { assert.equal(result.productCount, 1); assert.equal(result.stories.length, 0); assert.equal(result.entries.length, 0); }
-          else if (state.category === 'events' || state.keyword) assert.equal(result.emptyCount, 1);
+          else if (['events', 'templates', 'hardware'].includes(state.category) || state.keyword) assert.equal(result.emptyCount, 1);
           if (state.search) assert.ok(result.search && result.search.y >= result.toolbar.bottom - 1 && result.search.bottom <= result.categories.y + 1 && result.searchInputLabel, 'Expanded named search obscured by header/categories');
           measurements.push({ label, ...result });
           if ((environment.width === 375 && !state.search && ['recommended', 'inspiration'].includes(state.category)) || (environment.width === 320 && state.category === 'recommended')) await capture(page, state.category + '-' + environment.width + '-root' + environment.rootSize + '-' + environment.theme);

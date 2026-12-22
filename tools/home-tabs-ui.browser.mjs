@@ -81,10 +81,9 @@ const title = text => `<ion-title><span class="fixture-title-copy">${text}<span 
 const action = label => `<ion-button class="header-action" aria-label="${label}"><i aria-hidden="true">${glyph}</i></ion-button>`;
 function header(kind, search) {
   const text = kind === 'profile' ? dictionary.PROFILE.TITLE : dictionary.NAVIGATION[kind.toUpperCase()];
-  const communityActions = `<button type="button" class="header-action" aria-label="${search ? '关闭搜索' : '搜索'}">${glyph}</button>`
-    + (search ? '' : `<button type="button" class="hub-switch" aria-label="项目社区">${glyph}</button>`);
+  const communityActions = `<button type="button" class="header-action" aria-label="${search ? '关闭搜索' : '搜索'}">${glyph}</button>`;
   const actions = kind === 'tools' ? '' : `<ion-buttons slot="end">${kind === 'community' ? communityActions : action('本地示意操作') + action('另一项本地操作')}</ion-buttons>`;
-  const categories = kind === 'community' ? `<div id="community-search-field">${search ? `<div class="search-field"><i aria-hidden="true">${glyph}</i><input type="search" aria-label="搜索本地示意内容" placeholder="搜索本地静态内容"/></div>` : ''}</div><div class="category-tabs" role="group" aria-label="内容分类">${['推荐', '灵感', '产品', '技巧', '很长的分类标签'].map((text, i) => `<button type="button" class="${i ? '' : 'active'}" aria-pressed="${!i}">${text}</button>`).join('')}</div>` : '';
+  const categories = kind === 'community' ? `<div id="community-search-field">${search ? `<div class="search-field"><i aria-hidden="true">${glyph}</i><input type="search" aria-label="搜索本地示意内容" placeholder="搜索本地静态内容"/></div>` : ''}</div><div class="category-tabs" role="group" aria-label="内容分类">${['推荐', '项目广场', '智能灵感', '界面模板', '官方硬件模组', '产品百科', '使用技巧', '活动'].map((text, i) => `<button type="button" class="${i ? '' : 'active'}" aria-pressed="${!i}">${text}</button>`).join('')}</div>` : '';
   return `<ion-header class="${headerClasses[kind]}${search && kind === 'community' ? ' search-visible' : ''}"><ion-toolbar>${title(text)}${actions}</ion-toolbar>${categories}</ion-header>`;
 }
 const menu = entries => `<div class="menu-list menu-list--settings" role="group">${entries.map(([name, description, value]) => `<button type="button" class="menu-row"><span class="menu-icon" aria-hidden="true"><i>${glyph}</i></span><span class="menu-copy"><span class="menu-title">${name}</span>${description ? `<span class="menu-description">${description}</span>` : ''}</span>${value ? `<span class="menu-value">${value}</span><span class="menu-value-dot" aria-hidden="true"></span>` : ''}<i class="menu-arrow" aria-hidden="true">${glyph}</i></button>`).join('')}</div>`;
@@ -260,7 +259,7 @@ try {
         const menuTargets = [...root.querySelectorAll('app-menu-list')].flatMap(menu => [...menu.shadowRoot.querySelectorAll('button')].map(box));
         const info = { kind, title: { font: parseFloat(style.fontSize), weight: style.fontWeight, line: parseFloat(style.lineHeight), tracking: style.letterSpacing,
           x: box(root.querySelector('.fixture-title-copy')).x, baseline: box(root.querySelector('[data-baseline]')).y, rect: box(title) },
-          header: box(root.querySelector('ion-header')), toolbar: box(root.querySelector('ion-toolbar')), actions: [...root.querySelectorAll('ion-buttons .header-action, ion-buttons .hub-switch')].map(box),
+          header: box(root.querySelector('ion-header')), toolbar: box(root.querySelector('ion-toolbar')), actions: [...root.querySelectorAll('ion-buttons .header-action')].map(box),
           first: box(first), sections, text, stories, products,
           // auto-fit retains collapsed zero-width tracks in computed styles.
           columns: grid ? getComputedStyle(grid).gridTemplateColumns.split(/\s+/).filter(track => parseFloat(track) > .5).length : null,

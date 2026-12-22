@@ -2,7 +2,7 @@ import { COMMUNITY_CATEGORIES, COMMUNITY_PRODUCTS, COMMUNITY_STORIES, filterComm
 
 describe('the existing complete local discovery source', () => {
   it('keeps only the original two stories, their original categories and one product', () => {
-    expect(COMMUNITY_CATEGORIES.map(category => category.id)).toEqual(['recommended', 'inspiration', 'products', 'tips', 'events']);
+    expect(COMMUNITY_CATEGORIES.map(category => category.id)).toEqual(['recommended', 'projects', 'inspiration', 'templates', 'hardware', 'products', 'tips', 'events']);
     expect(COMMUNITY_STORIES.map(story => [story.titleKey, story.category])).toEqual([
       ['COMMUNITY.DAILY_CLEANING_TITLE', 'inspiration'], ['COMMUNITY.KITCHEN_AIR_TITLE', 'tips'],
     ]);

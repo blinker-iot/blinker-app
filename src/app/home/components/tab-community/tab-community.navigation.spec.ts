@@ -11,7 +11,7 @@ import { HomePage } from '../../home.page';
 import { TabCommunityComponent } from './tab-community';
 
 @Component({ standalone: true, imports: [IonApp, IonRouterOutlet], template: '<ion-app><ion-router-outlet [animated]="false" /></ion-app>' })
-class CommunityNavigationHost {}
+class CommunityNavigationHostComponent {}
 
 describe('discovery in the real production Ionic owner', () => {
   afterEach(() => TestBed.resetTestingModule());
@@ -19,14 +19,14 @@ describe('discovery in the real production Ionic owner', () => {
   it('view-all does not navigate or add a back stack, and category switches retain the actual content owner and search', async () => {
     expect(routes.some(route => route.path === 'inspiration-collection')).toBe(false);
     await TestBed.configureTestingModule({
-      imports: [CommunityNavigationHost],
+      imports: [CommunityNavigationHostComponent],
       providers: [provideRouter([routes.find(route => route.path === 'home')!]),
         provideIonicAngular({ animated: false }), { provide: RouteReuseStrategy, useClass: IonicRouteStrategy },
         provideTranslateService(), { provide: ViewService, useValue: { disableMenuSwipe: vi.fn() } }],
     }).compileComponents();
     TestBed.inject(TranslateService).setTranslation('discovery-test', {});
     TestBed.inject(TranslateService).use('discovery-test');
-    const fixture = TestBed.createComponent(CommunityNavigationHost);
+    const fixture = TestBed.createComponent(CommunityNavigationHostComponent);
     fixture.autoDetectChanges();
     const outlet = fixture.debugElement.query(By.directive(IonRouterOutlet)).componentInstance as IonRouterOutlet;
     const stacked = firstValueFrom(outlet.stackDidChange.pipe(take(1), timeout(5000)));
@@ -40,9 +40,7 @@ describe('discovery in the real production Ionic owner', () => {
     const element = debug.nativeElement as HTMLElement;
     const content = element.querySelector<HTMLIonContentElement>('ion-content')!;
     const scroll = await content.getScrollElement();
-    expect(element.querySelector('iframe')?.src).toBe('https://hub.yiyu.pro/');
-    element.querySelector<HTMLElement>('.hub-switch')!.click();
-    await fixture.whenStable();
+    expect(component.activeCategory).toBe('recommended');
     expect(element.querySelector('iframe')).toBeNull();
     element.querySelector<HTMLButtonElement>('.view-all[data-category="inspiration"]')!.click();
     await fixture.whenStable();

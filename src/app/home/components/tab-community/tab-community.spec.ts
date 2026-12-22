@@ -2,9 +2,13 @@ import { TestBed } from '@angular/core/testing';
 import { provideRouter } from '@angular/router';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { TranslateService, provideTranslateService } from '@ngx-translate/core';
-import { supportsProjectFrame, TabCommunityComponent } from './tab-community';
+import { PROJECT_FEED, publicProjectCards } from './project-feed';
+import { TabCommunityComponent } from './tab-community';
 
 const labels: Record<string, string> = {
+  CATEGORY_PROJECTS: 'Project gallery', CATEGORY_TEMPLATES: 'Interface templates', CATEGORY_HARDWARE: 'Official hardware',
+  PROJECTS_EMPTY: 'No projects', PROJECTS_FAILED: 'Cannot load projects', PROJECTS_RETRY: 'Retry',
+  PROJECTS_VIEWS: 'Views', PROJECTS_FAVORITES: 'Favorites',
   PROJECT_HUB: 'aily Project', OPEN_HUB: 'Open in a browser', LOCAL_EXAMPLES: 'Local examples',
   HUB_OFFLINE: 'Offline',
   HUB_WAIT: 'Loading…', HUB_SLOW: 'Still waiting?', HUB_BLANK: 'Blank page?',
@@ -77,9 +81,9 @@ describe('discover local content filtering', () => {
 });
 
 describe('discover production template', () => {
-  afterEach(() => TestBed.resetTestingModule());
+  afterEach(() => { TestBed.resetTestingModule(); vi.unstubAllGlobals(); });
 
-  async function render(local = true) {
+  async function render() {
     await TestBed.configureTestingModule({
       imports: [TabCommunityComponent],
       providers: [provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService()],
@@ -92,138 +96,176 @@ describe('discover production template', () => {
     const fixture = TestBed.createComponent(TabCommunityComponent);
     fixture.autoDetectChanges();
     await fixture.whenStable();
-    if (local) {
-      fixture.nativeElement.querySelector('.hub-switch').click();
-      await fixture.whenStable();
+    const element = fixture.nativeElement as HTMLElement;
+    // Use the same Angular event bindings as the user. A plain field assignment
+    // cannot schedule a zoneless view update, even if a test forces a tick.
+    function choose(category: string) {
+      element.querySelector<HTMLButtonElement>(`.category-tabs [data-category="${category}"]`)!.click();
     }
-    return { fixture, element: fixture.nativeElement as HTMLElement };
+    return { fixture, element, choose };
   }
 
-  it('embeds only the fixed project origin, with no parent navigation, popup or device permissions', async () => {
-    const {element, fixture} = await render(false);
-    const frame = element.querySelector<HTMLIFrameElement>('iframe')!;
-    expect(frame.src).toBe('https://hub.yiyu.pro/');
-    expect(frame.title).toBe(labels['PROJECT_HUB']);
-    expect(frame.getAttribute('referrerpolicy')).toBe('no-referrer');
-    expect(frame.getAttribute('sandbox')).toBe('allow-scripts allow-same-origin');
-    for (const feature of ['camera', 'microphone', 'geolocation', 'bluetooth', 'usb', 'serial', 'clipboard-read', 'clipboard-write']) {
-      expect(frame.getAttribute('allow')).toContain(feature + " 'none'");
-    }
-    const external = element.querySelector<HTMLAnchorElement>('a.hub-external')!;
-    expect([external.href, external.target, external.rel]).toEqual([frame.src, '_blank', 'noopener noreferrer']);
-    fixture.componentInstance.ionViewDidLeave();
-    await fixture.whenStable();
+  const preview = (id: number) => ({
+    id: String(id), title: 'Project ' + id, summary: 'Smart sensor ' + id,
+    visibility: 'public', moderation_status: 'published',
+    source_url: 'https://unrelated.example/', views: 0, favorites: 3,
+    cover_url: '/api/v1/hub/projects/' + id + '/files/ab45c3fe-7597-4cc1-aaff-bbcceb975140/download',
+  });
+  const response = (items: unknown[]) => ({ ok: true, json: async () => ({ status: 200, data: { items } }) }) as Response;
+  const settle = () => new Promise<void>(resolve => window.setTimeout(resolve, 0));
+
+  it('opens local recommendations first, and reads only the public card feed in the gallery', async () => {
+    const read = vi.fn().mockResolvedValue(response(Array.from({ length: 8 }, (_, i) => preview(i + 1))));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    const page = fixture.componentInstance;
+    expect(page.activeCategory).toBe('recommended');
+    expect(read).not.toHaveBeenCalled();
     expect(element.querySelector('iframe')).toBeNull();
-    fixture.componentInstance.ionViewWillEnter();
+    expect(Array.from(element.querySelectorAll('.category-tabs button'), b => b.textContent?.trim()).slice(0, 5))
+      .toEqual(['Recommended', 'Project gallery', 'Smart ideas', 'Interface templates', 'Official hardware']);
+    choose('projects');
+    await settle();
     await fixture.whenStable();
-    expect(element.querySelector('iframe')).not.toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(PROJECT_FEED, expect.objectContaining({
+      credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error',
+      headers: { Accept: 'application/json' },
+    }));
+    expect(element.querySelector('iframe, .local-preview-note, .story-card, .product-card, .no-result')).toBeNull();
+    const cards = [...element.querySelectorAll<HTMLAnchorElement>('a.project-card')];
+    expect(cards).toHaveLength(6);
+    expect([cards[0].href, cards[0].target, cards[0].rel])
+      .toEqual(['https://hub.yiyu.pro/p/1', '_blank', 'noopener noreferrer']);
+    expect(cards[0].textContent).toContain('Project 1');
+    expect(cards[0].textContent).toContain('Views0');
+    expect(cards[0].textContent).toContain('Favorites3');
+    const image = cards[0].querySelector<HTMLImageElement>('img')!;
+    expect(image.src).toBe('https://hub.yiyu.pro' + preview(1).cover_url);
+    image.dispatchEvent(new Event('error'));
+    expect(image.hidden).toBe(true);
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const search = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    search.value = '  SeNsOr 8 ';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.project-card')).toHaveLength(1);
+    expect(element.querySelector('.project-card')?.textContent).toContain('Project 8');
+    search.value = 'no local match';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['NO_RESULTS']);
+    expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps slow and blank-page help outside the frame without retrying or claiming success', async () => {
-    const {element, fixture} = await render();
-    const scheduled = vi.spyOn(window, 'setTimeout');
-    try {
-      element.querySelector<HTMLElement>('.hub-switch')!.click();
-      await fixture.whenStable();
-      const frame = element.querySelector<HTMLIFrameElement>('iframe')!;
-      const status = () => element.querySelector('.hub-help [role="status"]')?.textContent?.trim();
-      expect(status()).toBe('Loading…');
-      const waits = () => scheduled.mock.calls.filter(call => call[1] === 8000);
-      expect(waits()).toHaveLength(1);
-      const expire = waits()[0][0];
-      if (typeof expire !== 'function') throw new Error('Expected a bounded wait callback');
-      expire();
-      await fixture.whenStable();
-      expect(status()).toBe('Still waiting?');
-      const open = element.querySelector<HTMLAnchorElement>('.hub-help a')!;
-      expect([open.href, open.target, open.rel]).toEqual([frame.src, '_blank', 'noopener noreferrer']);
-      frame.dispatchEvent(new Event('load'));
-      await fixture.whenStable();
-      expect(status()).toBe('Blank page?');
-      expect(waits()).toHaveLength(1);
-      expect(element.querySelector('iframe')).toBe(frame);
-      element.querySelector<HTMLButtonElement>('.hub-dismiss')!.click();
-      frame.dispatchEvent(new Event('load'));
-      await fixture.whenStable();
-      expect(element.querySelector('.hub-help')).toBeNull();
-      expect(element.querySelector('iframe')).toBe(frame);
-      expect(element.querySelector('.hub-external')).not.toBeNull();
-    } finally {
-      scheduled.mockRestore();
-    }
+  it('discards unpublished rows, malformed ids, untrusted covers and fake counts', () => {
+    const cards = publicProjectCards({ status: 200, data: { items: [
+      null, { ...preview(2), visibility: 'private' }, { ...preview(3), moderation_status: 'pending' },
+      { ...preview(4), id: '../user' }, { ...preview(5), id: 'https://unrelated.example/' },
+      { ...preview(6), cover_url: preview(2).cover_url, views: -1, favorites: '9' },
+      { ...preview(7), cover_url: '//unrelated.example/image' },
+      { ...preview(8), cover_url: preview(8).cover_url + '?redirect=elsewhere' }, preview(6),
+    ] } });
+    expect(cards.map(card => card.id)).toEqual(['6', '7', '8']);
+    expect(cards.every(card => !card.cover)).toBe(true);
+    expect(cards[0].views).toBeUndefined();
+    expect(cards[0].favorites).toBeUndefined();
+    expect(() => publicProjectCards({ status: 403, data: { items: [] } })).toThrow();
+    expect(() => publicProjectCards({ status: 200, data: { items: [null] } })).toThrow();
   });
 
-  it('clears each outstanding wait when switching to examples, leaving or destroying the tab', async () => {
-    const {element, fixture} = await render();
-    const scheduled = vi.spyOn(window, 'setTimeout');
-    const cancelled = vi.spyOn(window, 'clearTimeout');
-    const lastWait = () => {
-      const index = scheduled.mock.calls.map(call => call[1]).lastIndexOf(8000);
-      expect(index).toBeGreaterThanOrEqual(0);
-      return scheduled.mock.results[index].value;
-    };
+  it('shows failure with an independent link, allows one manual retry and distinguishes an empty gallery', async () => {
+    const read = vi.fn().mockResolvedValueOnce({ ok: false }).mockResolvedValueOnce(response([]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    choose('projects');
+    await settle();
+    await fixture.whenStable();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_FAILED']);
+    const link = element.querySelector<HTMLAnchorElement>('.hub-link')!;
+    expect([link.href, link.target, link.rel]).toEqual(['https://hub.yiyu.pro/', '_blank', 'noopener noreferrer']);
+    element.querySelector<HTMLButtonElement>('.hub-retry')!.click();
+    fixture.componentInstance.reloadProjects();
+    await settle();
+    await fixture.whenStable();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_EMPTY']);
+    expect(element.querySelector('.hub-retry')).toBeNull();
+  });
+
+  it('keeps unsupported WebViews in local navigation with a standalone project link', async () => {
+    const { fixture, element, choose } = await render();
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
+    vi.stubGlobal('AbortController', undefined);
     try {
-      element.querySelector<HTMLElement>('.hub-switch')!.click();
-      await fixture.whenStable();
-      const first = lastWait();
-      element.querySelector<HTMLButtonElement>('.hub-help button')!.click();
+      choose('projects');
       await fixture.whenStable();
       expect(element.querySelector('iframe')).toBeNull();
-      expect(element.querySelector('.category-tabs')).not.toBeNull();
-      expect(cancelled).toHaveBeenCalledWith(first);
-      element.querySelector<HTMLElement>('.hub-switch')!.click();
+      expect(element.querySelector('.hub-link')?.getAttribute('href')).toBe('https://hub.yiyu.pro/');
+      expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_FAILED']);
+      choose('recommended');
       await fixture.whenStable();
-      const second = lastWait();
-      expect(second).not.toBe(first);
-      fixture.componentInstance.ionViewDidLeave();
-      await fixture.whenStable();
-      expect(cancelled).toHaveBeenCalledWith(second);
-      fixture.componentInstance.ionViewWillEnter();
-      await fixture.whenStable();
-      const third = lastWait();
-      expect(third).not.toBe(second);
-      fixture.destroy();
-      expect(cancelled).toHaveBeenCalledWith(third);
-    } finally {
-      scheduled.mockRestore();
-      cancelled.mockRestore();
-    }
+      expect(element.querySelectorAll('.story-card')).toHaveLength(2);
+      expect(read).not.toHaveBeenCalled();
+    } finally { vi.unstubAllGlobals(); }
   });
 
-  it('offers local examples offline and does not replace them on reconnect', async () => {
-    const {element, fixture} = await render(false);
+  it('bounds a slow request and rejects a late success after retry', async () => {
+    let resolve!: (value: Response) => void;
+    const read = vi.fn().mockImplementationOnce(() => new Promise<Response>(done => { resolve = done; }))
+      .mockResolvedValueOnce(response([preview(2)]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, choose } = await render();
+    const page = fixture.componentInstance;
+    const scheduled = vi.spyOn(window, 'setTimeout');
+    try {
+      choose('projects');
+      expect(page.projectState).toBe('loading');
+      const expire = scheduled.mock.calls.find(call => call[1] === 10000)?.[0];
+      if (typeof expire !== 'function') throw new Error('No bounded project request');
+      expire();
+      expect(page.projectState).toBe('error');
+      expect(read.mock.calls[0][1].signal.aborted).toBe(true);
+      page.reloadProjects();
+      await settle();
+      resolve(response([preview(1)]));
+      await settle();
+      expect(page.visibleProjects.map(card => card.id)).toEqual(['2']);
+    } finally { scheduled.mockRestore(); }
+  });
+
+  it('cancels a pending request on leave and only reconnects an active gallery', async () => {
+    const read = vi.fn().mockImplementation(() => new Promise<Response>(() => {}));
+    vi.stubGlobal('fetch', read);
+    const { fixture, choose } = await render();
+    const page = fixture.componentInstance;
     window.dispatchEvent(new Event('offline'));
-    await fixture.whenStable();
-    expect(element.querySelector('iframe')).toBeNull();
-    expect(element.querySelector('.hub-fallback [role="status"]')?.textContent).toContain('Offline');
-    element.querySelector<HTMLButtonElement>('.hub-fallback button')!.click();
+    choose('projects');
+    expect(page.projectState).toBe('offline');
+    expect(read).not.toHaveBeenCalled();
+    page.ionViewDidLeave();
     window.dispatchEvent(new Event('online'));
-    await fixture.whenStable();
-    expect(element.querySelector('iframe')).toBeNull();
-    expect(element.querySelector('.category-tabs')).not.toBeNull();
-    element.querySelector<HTMLElement>('.hub-switch')!.click();
-    await fixture.whenStable();
-    expect(element.querySelector('iframe')?.src).toBe('https://hub.yiyu.pro/');
+    expect(read).not.toHaveBeenCalled();
+    page.ionViewWillEnter();
+    expect(read).toHaveBeenCalledTimes(1);
+    choose('recommended');
+    expect(read.mock.calls[0][1].signal.aborted).toBe(true);
+    choose('projects');
+    page.ionViewDidLeave();
+    expect(read.mock.calls[1][1].signal.aborted).toBe(true);
+    page.ionViewWillEnter();
+    fixture.destroy();
+    expect(read.mock.calls[2][1].signal.aborted).toBe(true);
   });
 
-  it('restricts embedded sites to isolated runtimes and rejects same-origin embedding', () => {
-    const app = 'https://app.yiyu.pro';
-    const legacy = {postMessage() {}};
-    const modern = {...legacy, addEventListener() {}, removeEventListener() {}};
-    expect(supportsProjectFrame('web', app)).toBe(true);
-    expect(supportsProjectFrame('web', 'https://hub.yiyu.pro')).toBe(false);
-    expect(supportsProjectFrame('web', app, legacy)).toBe(false);
-    const honor = 'Mozilla/5.0 (Linux; Android 14; wv) Version/4.0 Chrome/99.0.4844.88 Mobile Safari/537.36';
-    const current = 'Chrome/145.0.0.0 Mobile';
-    for (const ua of [honor, 'Chrome/80.0.1', 'Android WebView', '']) {
-      expect(supportsProjectFrame('android', 'https://localhost', modern, ua)).toBe(false);
-    }
-    expect(supportsProjectFrame('android', 'https://localhost', modern, 'Chrome/100.0.1')).toBe(true);
-    expect(supportsProjectFrame('android', 'https://localhost', modern, current)).toBe(true);
-    expect(supportsProjectFrame('android', 'https://localhost', legacy, current)).toBe(false);
-    expect(supportsProjectFrame('web', app, undefined, honor)).toBe(true);
-    expect(supportsProjectFrame('android', 'https://localhost')).toBe(false);
-    expect(supportsProjectFrame('ios', 'capacitor://localhost')).toBe(false);
+  it.each(['templates', 'hardware'] as const)('does not fill the %s tab with unrelated examples', async id => {
+    const { fixture, element, choose } = await render();
+    choose(id);
+    await fixture.whenStable();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['COMING_SOON']);
+    expect(element.querySelector('.story-card, .product-card, .project-card, iframe, .local-preview-note')).toBeNull();
   });
 
   it('keeps both original stories in truthful recommendation groups and the original product without a fictional pager', async () => {
