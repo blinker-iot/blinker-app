@@ -179,16 +179,21 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   panelEditSession?: EmbeddedPanelSession;
   get panelRevision(): number { return this.storedLayout?.revision ?? 0; }
 
+  get panelEditReady(): boolean {
+    if (this.customMode || !this.canEdit || this.device.config.canEditConsole === false
+      || !this.panelLayoutReady || !this.layout || !this.snapshot.manifestAccepted || this.pending.size || this.layoutStale || this.layoutError) return false;
+    if (cloudConsole(this.device) && (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion
+      || this.consoleDevice !== this.device || this.consoleConflict)) return false;
+    return true;
+  }
+
   beginPanelEdit(): boolean {
     if (this.showOriginal && this.originalEditor) {
       if (this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
       this.originalEditor.edit();
       return true;
     }
-    if (this.customMode || !this.canEdit || this.device.config.canEditConsole === false
-      || !this.panelLayoutReady || !this.layout || !this.snapshot.manifestAccepted || this.pending.size || this.layoutStale || this.layoutError) return false;
-    if (cloudConsole(this.device) && (this.consoleRevision === undefined || this.consoleSession !== this.host.sessionVersion
-      || this.consoleDevice !== this.device || this.consoleConflict)) return false;
+    if (!this.panelEditReady || !this.layout) return false;
     this.panelEditSession = { device: this.device, document: this.layout,
       snapshot: this.snapshot, record: this.storedLayout ?? null, consoleRevision: this.consoleRevision };
     this.releaseTelemetry();

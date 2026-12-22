@@ -1,3 +1,4 @@
+import { rememberNewDevice } from '../../../core/services/first-device-guide';
 import { ActivatedRoute } from '@angular/router';
 import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
@@ -104,6 +105,7 @@ export class BleDeviceGuidePage implements OnDestroy {
       () => this.foreground && this.viewActive && !!this.data.auth?.accessToken
         && ['idle', 'failed'].includes(this.phase),
       () => this.changeDetector.markForCheck(), id => {
+        if (!this.isMigration && !this.source) rememberNewDevice(this.data, id);
         this.registrationReady = true; this.logicalDeviceId = id; this.endpointCount = 0;
         this.phase = 'ready'; this.error = '';
       });
@@ -351,6 +353,7 @@ export class BleDeviceGuidePage implements OnDestroy {
 
     this.session = result.session;
     if (this.source) this.legacyImports.confirmEnrollment(this.source, result.logicalDeviceId);
+    if (!this.source && !this.isMigration && !this.recovery) rememberNewDevice(this.data, result.logicalDeviceId);
     this.logicalDeviceId = result.logicalDeviceId;
     this.endpointCount = result.session.store.snapshot(
       result.logicalDeviceId,

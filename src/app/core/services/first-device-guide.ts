@@ -1,0 +1,65 @@
+import { API } from '../../configs/api.config';
+import { getServiceRegion } from '../../configs/service-region.config';
+import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
+import type { BlinkerDevice } from '../model/device.model';
+import type { DataService } from './data.service';
+
+interface Offer {
+  account: string;
+  epoch: number;
+  device: string;
+  until: number;
+}
+
+// Only a successful, local add action can make an offer, never a route,
+// catalogue restore, receipt replay or a device shared by someone else.
+const pending = new WeakMap<DataService, Offer>();
+const seen = new WeakMap<DataService, Set<string>>();
+
+function scope(data: DataService): string | undefined {
+  if (!data.auth?.accessToken) return undefined;
+  try {
+    const account = deviceV2AccountCacheScope(data, API.BASE_URL);
+    return account && deviceV2AccountStoragePrefix('blinker:first-panel:1:', account) + getServiceRegion();
+  } catch { return undefined; }
+}
+
+// Wi-Fi can allocate a new card well before confirming that provisioning
+// succeeded. Capture the original account, not a new account at completion.
+export function prepareDeviceGuide(data: DataService, id: string): ((confirmed: string) => void) | undefined {
+  const account = scope(data), epoch = data.sessionEpoch;
+  if (!account || !id || !Number.isSafeInteger(epoch) || data.device?.list?.includes(id)) return;
+  return confirmed => {
+    if (id === confirmed && data.sessionEpoch === epoch && scope(data) === account) {
+      pending.set(data, { account, epoch, device: id, until: Date.now() + 30 * 60_000 });
+    }
+  };
+}
+
+export function rememberNewDevice(data: DataService, id: string): void {
+  prepareDeviceGuide(data, id)?.(id);
+}
+
+function current(data: DataService, offer: Offer, id: string, device?: BlinkerDevice): boolean {
+  const config = device?.config;
+  return id === offer.device && data.sessionEpoch === offer.epoch && scope(data) === offer.account
+    && data.device?.dict?.[id] === device && device?.deviceName === id && config?.mode === 'bbp2'
+    && config.isShared === false && !config.disabled && !config.isPreview && config.canEditConsole !== false;
+}
+
+/** The returned guard also covers dismissal after an account or device change. */
+export function takeNewDeviceOffer(data: DataService, id: string, device: BlinkerDevice): (() => boolean) | undefined {
+  const offer = pending.get(data);
+  if (!offer || offer.device !== id) return;
+  pending.delete(data);
+  if (Date.now() >= offer.until || !current(data, offer, id, device)) return;
+  const shown = seen.get(data) ?? new Set<string>();
+  if (shown.has(offer.account)) return;
+  try {
+    if (localStorage.getItem(offer.account) === 'shown') return;
+    localStorage.setItem(offer.account, 'shown');
+  } catch { /* Storage may be unavailable. Still offer only once per app run. */ }
+  shown.add(offer.account);
+  seen.set(data, shown);
+  return () => current(data, offer, id, device);
+}

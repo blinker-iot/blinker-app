@@ -154,3 +154,9 @@
   </div>
 </ion-content>
 }
+
+@if (device && showGuide) {
+  <app-first-panel-guide [device]="device" [snapshot]="guideSnapshot"
+    [editorReady]="guideEditorReady" [originalAvailable]="originalThemeAvailable"
+    (closed)="finishGuide($event)" />
+}

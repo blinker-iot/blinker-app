@@ -1,3 +1,4 @@
+import { prepareDeviceGuide } from '../../core/services/first-device-guide';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -400,6 +401,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private completionAbort?: AbortController;
   private completionNavigationAbort?: AbortController;
   private completionAttempt?: CompletionAttempt;
+  private confirmNewDeviceGuide?: (id: string) => void;
   private completionOpening = false;
   private pendingCompletionClose?: CompletionClose;
   retryingCompletionClose = false;
@@ -1802,6 +1804,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       }
       check();
       this.phase = this.completion.outcome === 'ready' ? 'success' : 'error';
+      if (this.phase === 'success') this.confirmNewDeviceGuide?.(attempt.identity.logicalDeviceId);
       this.progress = this.completion.outcome === 'ready' ? 100 : 90;
     } catch {
       // Discard another account's observation. A local CAS/fence change still
@@ -2638,6 +2641,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               credentialStored: true,
             };
         this.allocation = allocation;
+        if (!this.reconfiguring) this.confirmNewDeviceGuide = prepareDeviceGuide(this.dataService, allocation.logicalDeviceId);
       }
     }
 
@@ -2702,6 +2706,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     await this.allocationStore.markSealedBootstrapAccepted(instance, requestId, 'Development');
     assertCurrent();
     this.sealedInstall = { instance, requestId };
+    this.confirmNewDeviceGuide = prepareDeviceGuide(this.dataService, material.logicalDeviceId);
     this.rememberIdentity({ ...allocationContext(material), accessEpoch: 1 }, info);
   }
 
@@ -2791,6 +2796,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   private clearAllocation(): void {
+    this.confirmNewDeviceGuide = undefined;
     this.cancelWiFiCloudRead();
     this.pendingWiFi = undefined;
     this.unknownWiFi = undefined;
@@ -2855,6 +2861,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       check(); this.wifiCloudState = result;
       this.completion = wiFiProvCompletionResult('unknown', result);
       this.phase = result === 'online' ? 'success' : 'error';
+      if (result === 'online') this.confirmNewDeviceGuide?.(receipt.identity.logicalDeviceId);
       this.progress = result === 'online' ? 100 : 90;
     } catch (error) {
       if (this.current(generation) && this.unknownWiFi === receipt && this.wifiCloudAbort === controller) {

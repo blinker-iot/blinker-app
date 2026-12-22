@@ -1,3 +1,4 @@
+import { homeCardStyle, saveHomeCardStyle } from '../../core/services/home-card-style';
 import { Capacitor } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import { TestBed } from '@angular/core/testing';
@@ -85,6 +86,20 @@ describe('Settings grouped production UI and existing preference actions', () =>
     expect(f.page.defaultBackHref).toBe(href);
     expect(f.element.querySelector('ion-back-button')?.getAttribute('ng-reflect-default-href')
       ?? (f.element.querySelector('ion-back-button') as any)?.defaultHref).toBe(href);
+  });
+
+  it('changes only the local home style, independently of light/dark and device theme', async () => {
+    const f = await render(), before = homeCardStyle();
+    try {
+      const choices = Array.from(f.element.querySelectorAll<HTMLInputElement>('input[name="home-card-style"]'));
+      expect(choices).toHaveLength(2);
+      choices[1].click(); f.fixture.detectChanges();
+      expect(homeCardStyle()).toBe('classic');
+      choices[0].click(); f.fixture.detectChanges();
+      expect(homeCardStyle()).toBe('modern');
+      expect(f.view.setTheme).not.toHaveBeenCalled();
+      expect(f.auth.logout).not.toHaveBeenCalled();
+    } finally { saveHomeCardStyle(before); }
   });
 
   it('opens low-frequency choices without changing any preference or service scope', async () => {

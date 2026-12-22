@@ -1,3 +1,4 @@
+import { rememberNewDevice } from '../../../core/services/first-device-guide';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -217,6 +218,10 @@ void loop() {
       if (this.source && device.state === 'active' && device.deviceType === 'diy'
         && (response.status === 200 || response.status === 201)) {
         this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
+      }
+      if (!this.source && !this.isMigration && device.state === 'active'
+        && (response.status === 201 || response.status === 200)) {
+        rememberNewDevice(this.dataService, device.logicalDeviceId);
       }
       this.revealContext = {
         logicalDeviceId: device.logicalDeviceId,

@@ -1,0 +1,86 @@
+@if (!open && !pending) {
+  <aside class="invite" aria-label="新设备引导">
+    <i class="fa-light fa-pen-to-square" aria-hidden="true"></i>
+    <strong>试试搭建设备界面</strong>
+    <button type="button" class="accent" (click)="start()">看演示</button>
+    <button type="button" (click)="skip()" aria-label="跳过新设备引导"><i class="fa-light fa-xmark" aria-hidden="true"></i></button>
+  </aside>
+}
+<ion-modal class="first-panel" aria-label="新设备引导" [isOpen]="open" (didDismiss)="dismissed()">
+  <ng-template>
+    <section class="walkthrough">
+      <header>
+        <span>新设备引导 · {{ step }} / 3</span>
+        <button type="button" (click)="skip()">跳过</button>
+      </header>
+      <div aria-live="polite">
+        @if (step === 1) {
+          <h2>接入后，控件自动匹配</h2>
+          <p>点设备页右上角的 <i class="fa-light fa-pen-to-square" aria-hidden="true"></i> 编辑，选择控件、调整位置，点 ✓ 保存。</p>
+          <div class="sample">
+            <div class="sample-caption">{{ matched ? '按设备能力演示' : '内置示例 · 暂未取得可展示的能力' }}</div>
+            <div class="tiles" [class.moved]="moved" [class.one]="tiles.length === 1">
+              @for (tile of tiles; track tile; let i = $index) {
+                <div class="tile" [style.animation-delay.ms]="i * 190">
+                  <span class="tile-label">{{ tile.label }}</span>
+                  <small>{{ types[tile.type] }}</small>
+                  @switch (tile.type) {
+                    @case ('switch') { <span aria-hidden="true" class="toggle"></span> }
+                    @case ('slider') { <span aria-hidden="true" class="slider"></span> }
+                    @case ('value') { <strong>{{ matched ? '—' : '24°C' }}</strong> }
+                    @default { <i class="fa-light fa-grid-2" aria-hidden="true"></i> }
+                  }
+                </div>
+              }
+            </div>
+            <button type="button" class="accent demo" (click)="togglePlacement()">
+              {{ moved ? '恢复示例' : tiles.length > 1 ? '试试调换位置' : '试试调整大小' }}
+            </button>
+          </div>
+          <p class="note">只在本机演示，不控制设备、不覆盖界面，也不消耗 AI 额度。</p>
+        } @else if (step === 2) {
+          <h2>为这台设备选个界面</h2>
+          <p>在设备页点 <i class="fa-light fa-palette" aria-hidden="true"></i> 设备主题，选「旧版2.0」即可打开旧版编辑器。两套布局分别保留。</p>
+          <div class="choices" role="group" aria-label="设备界面">
+            <button type="button" [attr.aria-pressed]="panel === 'modern'" (click)="panel = 'modern'">
+              <i class="fa-light fa-grid-2" aria-hidden="true"></i>
+              <span>新版界面<small>保留当前主题，按能力显示控件</small></span>
+            </button>
+            <button type="button" [attr.aria-pressed]="panel === 'legacy'" [disabled]="!originalAvailable" (click)="panel = 'legacy'">
+              <i class="fa-light fa-table-cells" aria-hidden="true"></i>
+              <span>点灯 2.0 旧版界面<small>使用旧版编辑器单独排版</small></span>
+            </button>
+          </div>
+          @if (!originalAvailable) { <p class="note">当前还不能切换旧版，稍后可从设备主题设置。</p> }
+        } @else {
+          <h2>主页也能单独选</h2>
+          <p>这里只改变本机首页的设备卡片。以后可在「我的 → 设置 → 外观」修改。</p>
+          <div class="choices" role="group" aria-label="设备主页">
+            <button type="button" [attr.aria-pressed]="home === 'modern'" (click)="home = 'modern'">
+              <span class="mini" aria-hidden="true"><b></b><i class="fa-light fa-microchip"></i></span>
+              <span>新版主页<small>名称在上，集中查看状态与读数</small></span>
+            </button>
+            <button type="button" [attr.aria-pressed]="home === 'classic'" (click)="home = 'classic'">
+              <span class="mini old" aria-hidden="true"><i class="fa-light fa-microchip"></i><b></b></span>
+              <span>点灯 2.0 旧版主页<small>图标在上，沿用熟悉的卡片样式</small></span>
+            </button>
+          </div>
+          <p class="note">
+            {{ panel === 'legacy' ? '旧版设备界面' : '新版设备界面' }} ＋ {{ home === 'classic' ? '旧版主页' : '新版主页' }}
+            @if (!mayFinish) { · 设备状态已变化，请返回重选。 }
+            @else if (!mayEdit) { · 等设备能力就绪后再编辑。 }
+          </p>
+        }
+      </div>
+      <footer>
+        @if (step > 1) { <button type="button" (click)="step = step - 1">上一步</button> }
+        @if (step < 3) {
+          <button type="button" class="primary" (click)="step = step + 1" [disabled]="step === 2 && !mayFinish">下一步</button>
+        } @else {
+          <button type="button" [class.primary]="!mayEdit" [disabled]="!mayFinish" (click)="finish(false)">完成</button>
+          @if (mayEdit) { <button type="button" class="primary" [disabled]="!mayFinish" (click)="finish(true)">去编辑</button> }
+        }
+      </footer>
+    </section>
+  </ng-template>
+</ion-modal>

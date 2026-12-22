@@ -1,0 +1,134 @@
+.invite, .walkthrough {
+  --accent: var(--ion-color-primary, #2869ca);
+  --ink: var(--ion-text-color, #1e293b);
+  --surface: var(--ion-background-color, #fff);
+  --muted: var(--blinker-text-secondary, #657286);
+  --line: var(--blinker-border, #d5dbe6);
+  color: var(--ink);
+  background: var(--surface);
+  font-size: 15px;
+  line-height: 1.5;
+
+  button {
+    font: inherit;
+    color: inherit;
+    min-height: 44px;
+    border-radius: 12px;
+    background: transparent;
+    padding: 0 10px;
+    cursor: pointer;
+    &:disabled { opacity: .55; cursor: default; }
+    &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    &.accent { color: var(--accent); font-weight: 600; }
+  }
+}
+
+.invite {
+  display: flex;
+  align-items: center;
+  position: absolute;
+  z-index: 12;
+  bottom: calc(12px + var(--ion-safe-area-bottom, env(safe-area-inset-bottom, 0px)));
+  left: 12px;
+  right: 12px;
+  max-width: 428px;
+  margin: auto;
+  padding: 6px 5px 6px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  box-shadow: 0 6px 28px #17294329;
+  > i { color: var(--accent); margin-right: 8px; }
+  strong { min-width: 0; flex: 1; font-size: 14px; }
+  button { min-width: 44px; flex-shrink: 0; }
+}
+
+ion-modal.first-panel {
+  --width: min(420px, calc(100% - 28px));
+  --height: auto;
+  --border-radius: 22px;
+  --backdrop-opacity: .58;
+  --box-shadow: 0 14px 48px #0b162840;
+}
+
+.walkthrough {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  max-height: calc(100vh - 36px - var(--ion-safe-area-top, 0px) - var(--ion-safe-area-bottom, 0px));
+  padding: 10px 18px 18px;
+
+  header, footer, .tile, .choices button { display: flex; align-items: center; }
+  header { color: var(--muted); justify-content: space-between; font-size: 14px; }
+  h2 { font-size: 21px; font-weight: 650; margin: 4px 0 8px; }
+  p { margin: 0 0 14px; }
+  .note, small, .sample-caption { font-size: 13px; color: var(--muted); }
+  .note { margin: 10px 0 0; }
+  footer { margin-top: 18px; gap: 4px; flex-wrap: wrap; }
+  button.primary {
+    flex: 1;
+    font-weight: 600;
+    color: var(--ion-color-primary-contrast, white);
+    background: var(--accent);
+  }
+  .choices button {
+    width: 100%;
+    text-align: left;
+    border: 1px solid var(--line);
+    padding: 13px;
+    margin-bottom: 9px;
+    > i, .mini { flex-shrink: 0; font-size: 21px; margin-right: 12px; }
+    &[aria-pressed="true"] {
+      border-color: var(--accent);
+      color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+      &::after { content: '✓'; padding-left: 6px; font-weight: bold; margin-left: auto; }
+    }
+    small { display: block; margin-top: 3px; }
+  }
+
+  .mini {
+    display: grid;
+    justify-items: center;
+    gap: 6px;
+    width: 44px;
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    b { width: 100%; height: 4px; background: currentColor; border-radius: 5px; }
+    &.old { justify-items: start; border-radius: 4px; }
+  }
+
+  .sample { border-radius: 14px; padding: 12px 12px 0; background: var(--blinker-surface-active, #8094aa17); }
+  .tiles { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .tile {
+    padding: 10px;
+    min-width: 0;
+    background: var(--surface);
+    border-radius: 12px;
+    flex: 1 1 42%;
+    flex-wrap: wrap;
+    animation: reveal .38s backwards ease-out;
+    .tile-label { flex-basis: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+    small { flex: 1; line-height: 27px; }
+    i, strong { color: var(--accent); }
+    .toggle {
+      border-radius: 13px;
+      width: 34px;
+      padding: 3px;
+      background: var(--accent);
+      &::after { content: ''; display: block; width: 14px; height: 14px; margin-left: auto; border-radius: 50%; background: white; }
+    }
+    .slider { height: 6px; width: 52%; border-radius: 6px; background: linear-gradient(90deg, var(--accent) 54%, var(--line) 54%); }
+  }
+  .tiles.moved .tile { box-shadow: inset 0 0 0 1px var(--accent); }
+  .tiles.one.moved .tile { flex: 0 0 66%; }
+  .demo { display: block; margin: 0 auto; font-size: 14px; }
+}
+
+@keyframes reveal {
+  from { opacity: 0; transform: translateY(9px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .walkthrough .tile { animation: none; }
+}

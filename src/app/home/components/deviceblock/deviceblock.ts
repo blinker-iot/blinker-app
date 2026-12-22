@@ -3,6 +3,7 @@ import { Subscription } from 'rxjs';
 import { BDeviceImgComponent } from 'src/app/core/components/b-device-img/b-device-img.component';
 import { LegacyDeviceFace } from '../../../core/components/legacy-device-card/legacy-device-card.component';
 import type { LinkedArtwork } from '../deviceblock-list/legacy-card-index';
+import { homeCardStyle } from '../../../core/services/home-card-style';
 
 import {
   DeviceUiConnectivitySnapshot,
@@ -19,6 +20,8 @@ import {
 import type { HomeCardBinding } from '../../device-card-preferences';
 import type { HomeCardControlIntent, HomeCardControlStatus } from '../../device-card-control.models';
 import { canWriteDeviceEndpoint, deviceUiRange, validateDeviceUiControlValue } from '../../../core/device-v2/endpoint-control';
+
+const classicArtwork = { image: 'img/legacy-import/devices/diyarduino.png' };
 
 type DeviceCardStatus = 'offline' | 'unknown' | 'reachable' | 'ready';
 interface RangeInteraction {
@@ -43,6 +46,12 @@ const RANGE_KEYS = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', '
 
 export class Deviceblock implements AfterViewInit {
   @Input() linkedArtwork?: LinkedArtwork;
+
+  // This is only a presentation choice. Never fabricate a migration record,
+  // control binding, owner name, or route for an ordinary device.
+  get cardFace() {
+    return this.linkedArtwork ?? (homeCardStyle() === 'classic' ? classicArtwork : undefined);
+  }
   @ViewChild('cardElement') private cardElement?: ElementRef<HTMLElement>;
   private current?: BlinkerDevice;
   private snapshot?: DeviceUiSnapshot;
@@ -211,7 +220,7 @@ export class Deviceblock implements AfterViewInit {
   }
 
   get linkedReading() {
-    if (!this.linkedArtwork || this.editing) return;
+    if (!this.cardFace || this.editing) return;
     const automatic = this.automaticMetrics;
     if (automatic.length) return automatic.length === 1 ? automatic[0] : undefined;
     const { visible, hasMore } = this.row;
@@ -222,7 +231,7 @@ export class Deviceblock implements AfterViewInit {
   // A legacy image or a boolean in the manifest is never permission to add a switch.
   // Only restyle the single power control the owner already bound on this card.
   get linkedPower(): DeviceCardMetric | undefined {
-    if (!this.linkedArtwork || this.editing || this.bindings?.length !== 1) return;
+    if (!this.cardFace || this.editing || this.bindings?.length !== 1) return;
     const binding = this.bindings[0];
     if (binding?.mode !== 'toggle' || !['switch', 'power'].includes(binding.key)) return;
     const { visible, hasMore } = this.row;

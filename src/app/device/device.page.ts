@@ -1,3 +1,7 @@
+import { FirstPanelGuideComponent, type GuideChoice } from './first-panel-guide';
+import { takeNewDeviceOffer } from '../core/services/first-device-guide';
+import { saveHomeCardStyle } from '../core/services/home-card-style';
+import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import { canEditConsole } from '../core/services/device-console.service';
 
 import {
@@ -55,6 +59,9 @@ import { readDevicePanelMode } from './device-panel-mode';
 import type { PanelEditorPage } from '../sections/device/panel-editor/panel-editor.page';
 
 interface LoadedDeviceComponent {
+  readonly snapshot?: DeviceUiSnapshot;
+  readonly panelEditReady?: boolean;
+  readonly legacyRecord?: unknown;
   readonly showOriginal?: boolean;
   readonly originalThemeAvailable?: boolean;
   readonly originalThemeSelected?: boolean;
@@ -83,6 +90,7 @@ interface LoadedDeviceComponent {
   standalone: true,
   imports: [
     CommonModule,
+    FirstPanelGuideComponent,
     IonBackButton,
     IonButton,
     IonButtons,
@@ -105,6 +113,38 @@ interface LoadedDeviceComponent {
 })
 
 export class DevicePage implements OnInit, OnDestroy {
+  private guideGuard?: () => boolean;
+
+  private get canOfferGuide(): boolean {
+    return this.viewActive && !this.subscriptions.closed && this.deviceComponent === 'DeviceV2'
+      && !!this.device && !!this.editablePanel && !this.editablePanel.legacyRecord
+      && !this.editablePanel.snapshot?.accessInvalidated && !this.originalDeviceHeader
+      && !this.panelEditing && !this.themePickerOpen && !this.customMode && this.canEdit;
+  }
+
+  private checkNewDevice(): void {
+    if (!this.canOfferGuide || !this.device || this.guideGuard) return;
+    this.guideGuard = takeNewDeviceOffer(this.dataService, this.id, this.device);
+    if (this.guideGuard) this.cd.markForCheck();
+  }
+
+  get showGuide(): boolean { return !!this.guideGuard?.() && this.canOfferGuide; }
+  get guideSnapshot(): DeviceUiSnapshot | undefined { return this.editablePanel?.snapshot; }
+  get guideEditorReady(): boolean { return !!this.editablePanel?.panelEditReady; }
+
+  finishGuide(choice?: GuideChoice): void {
+    const allowed = this.showGuide;
+    this.guideGuard = undefined;
+    if (!allowed || !choice) return;
+    if (choice.panel === 'legacy' && !this.originalThemeAvailable) return;
+    if (choice.panel === 'legacy') this.selectOriginalTheme();
+    const homeSaved = choice.home ? saveHomeCardStyle(choice.home) : true;
+    if (!homeSaved || (choice.panel === 'legacy' && !this.themeSaved)) {
+      void this.notice.showToast('本次已切换，部分偏好无法保存在本机。');
+    }
+    if (choice.edit && (choice.panel !== 'legacy' || this.originalThemeSelected)) void this.beginPanelEdit();
+  }
+
   loaded = false;
   id = '';
   device?: BlinkerDevice;
@@ -406,6 +446,7 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   private releaseDeviceView(): void {
+    this.guideGuard = undefined;
     this.themePickerSubscription?.unsubscribe(); this.themePickerSubscription = undefined;
     this.panelEditSubscription?.unsubscribe();
     this.panelEditSubscription = undefined;
@@ -600,6 +641,7 @@ export class DevicePage implements OnInit, OnDestroy {
         if (this.deviceComponentRef !== componentRef) return;
 
         this.deviceHeaderActions = headerActions;
+        this.checkNewDevice();
 
         this.cd.detectChanges();
       });
@@ -711,6 +753,8 @@ export class DevicePage implements OnInit, OnDestroy {
     if (active === this.viewActive) return;
 
     this.viewActive = active;
+    if (!active) this.guideGuard = undefined;
+    else queueMicrotask(() => this.checkNewDevice());
 
     if (this.deviceComponentRef && ['DeviceV2', 'TestDashboard', 'Layouter2Component', 'Layouter2'].includes(this.deviceComponent)) {
       this.deviceComponentRef.setInput('viewActive', active);

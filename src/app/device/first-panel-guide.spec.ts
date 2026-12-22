@@ -1,0 +1,161 @@
+import '@angular/compiler';
+import { Component, ContentChild, EventEmitter, Input, Output, TemplateRef } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
+import { TestBed } from '@angular/core/testing';
+import { IonModal } from '@ionic/angular/standalone';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BlinkerDevice } from '../core/model/device.model';
+import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
+import type { DataService } from '../core/services/data.service';
+import { prepareDeviceGuide, rememberNewDevice, takeNewDeviceOffer } from '../core/services/first-device-guide';
+import { homeCardStyle, saveHomeCardStyle } from '../core/services/home-card-style';
+import { FirstPanelGuideComponent, guideExamples } from './first-panel-guide';
+
+const initialStyle = homeCardStyle();
+const id = 'new-device';
+function fixtureData() {
+  const user = 'guide-fixture-' + Math.random().toString(36).slice(2);
+  const device = { id, deviceName: id, config: { mode: 'bbp2', isShared: false } } as BlinkerDevice;
+  const source = { sessionEpoch: 4, auth: { uuid: user, accessToken: 'fixture' },
+    device: { list: [] as string[], dict: { [id]: device } } };
+  return { data: source as unknown as DataService, source, device };
+}
+const snapshot: DeviceUiSnapshot = {
+  manifestRevision: 1, manifestFingerprint: 'ab'.repeat(32), manifestAccepted: true,
+  stateRevision: 1, stateFresh: true,
+  endpoints: [
+    { id: 1, key: 'power', role: 'property', valueType: 'boolean', readable: true, writable: true, notifies: true, value: true },
+    { id: 2, key: 'hidden', role: 'property', valueType: 'text', readable: true, writable: false,
+      notifies: true, value: 'never copy endpoint contents' },
+  ],
+};
+
+@Component({
+  standalone: true,
+  // eslint-disable-next-line @angular-eslint/component-selector -- Test double must match the production Ionic element.
+  selector: 'ion-modal',
+  imports: [NgTemplateOutlet],
+  template: '@if (isOpen) { <ng-container [ngTemplateOutlet]="body" /> }',
+})
+class ModalBodyComponent {
+  @Input() isOpen = false;
+  @Output() didDismiss = new EventEmitter<void>();
+  @ContentChild(TemplateRef) body!: TemplateRef<unknown>;
+}
+
+describe('first panel after a new device is added', () => {
+  afterEach(() => {
+    TestBed.resetTestingModule();
+    if (initialStyle !== homeCardStyle()) saveHomeCardStyle(initialStyle);
+    vi.restoreAllMocks();
+  });
+
+  it('does not infer a new device from a route, existing inventory, or wrong Wi-Fi confirmation', () => {
+    const { data, source, device } = fixtureData();
+    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    const confirm = prepareDeviceGuide(data, id)!;
+    confirm('another');
+    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    source.device.list.push(id);
+    expect(prepareDeviceGuide(data, id)).toBeUndefined();
+    confirm(id);
+    expect(takeNewDeviceOffer(data, 'another', device)).toBeUndefined();
+    expect(takeNewDeviceOffer(data, id, device)?.()).toBe(true);
+    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+  });
+
+  it.each([{ isShared: true }, { disabled: true }, { isPreview: true }, { canEditConsole: false }, { mode: 'mqtt' }])(
+    'does not offer controls for %j', config => {
+      const { data, device } = fixtureData();
+      rememberNewDevice(data, id);
+      Object.assign(device.config, config);
+      expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    });
+
+  it('retires the offer on a profile change before completion or after presentation', () => {
+    const { data, source, device } = fixtureData();
+    const confirm = prepareDeviceGuide(data, id)!;
+    source.sessionEpoch++;
+    confirm(id);
+    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    rememberNewDevice(data, id);
+    const current = takeNewDeviceOffer(data, id, device)!;
+    source.auth.uuid = 'other';
+    expect(current()).toBe(false);
+  });
+
+  it('offers once per account and discards stale add actions', () => {
+    const { data, source, device } = fixtureData();
+    const now = Date.now();
+    const time = vi.spyOn(Date, 'now').mockReturnValue(now);
+    rememberNewDevice(data, id);
+    time.mockReturnValue(now + 30 * 60_000);
+    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    rememberNewDevice(data, id);
+    expect(takeNewDeviceOffer(data, id, device)?.()).toBe(true);
+    const restored = { ...source } as unknown as DataService;
+    rememberNewDevice(restored, id);
+    expect(takeNewDeviceOffer(restored, id, device)).toBeUndefined();
+  });
+
+  it('uses automatic mappings while excluding hidden endpoints, stored values, stale schemas and revoked devices', () => {
+    const { device } = fixtureData();
+    device.config.hiddenEndpointKeys = ['hidden'];
+    expect(guideExamples(device, snapshot)).toEqual([{ type: 'switch', label: '电源开关' }]);
+    for (const unsafe of [{ accessInvalidated: true }, { fromCache: true }, { manifestAccepted: false }]) {
+      expect(guideExamples(device, { ...snapshot, ...unsafe })).toEqual([]);
+    }
+  });
+
+  it('keeps the animated offline example local and skips without committing either setting', () => {
+    const panel = new FirstPanelGuideComponent();
+    panel.device = fixtureData().device;
+    const closed = vi.fn();
+    panel.closed.subscribe(closed);
+    panel.start();
+    expect(panel.matched).toBe(false);
+    expect(panel.tiles[0].type).toBe('switch');
+    panel.togglePlacement();
+    expect(panel.tiles[0].type).toBe('slider');
+    panel.step = 3;
+    panel.home = 'classic';
+    panel.finish(true);
+    expect(panel.open).toBe(true);
+    panel.skip();
+    panel.dismissed();
+    expect(closed).toHaveBeenCalledWith(undefined);
+    expect(homeCardStyle()).toBe(initialStyle);
+  });
+
+  it('shows the new editor, separate legacy options, and commits only on explicit completion', async () => {
+    await TestBed.configureTestingModule({ imports: [FirstPanelGuideComponent] })
+      .overrideComponent(FirstPanelGuideComponent, { remove: { imports: [IonModal] }, add: { imports: [ModalBodyComponent] } })
+      .compileComponents();
+    const fixture = TestBed.createComponent(FirstPanelGuideComponent);
+    const panel = fixture.componentInstance;
+    panel.device = fixtureData().device;
+    panel.originalAvailable = true;
+    const closed = vi.fn();
+    panel.closed.subscribe(closed);
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const click = (label: string) => {
+      const button = Array.from(root.querySelectorAll('button')).find(el => el.textContent?.includes(label))!;
+      button.click();
+      fixture.detectChanges();
+    };
+    click('看演示');
+    expect(root.textContent).toContain('内置示例');
+    expect(root.textContent).toContain('不控制设备');
+    click('下一步');
+    click('点灯 2.0 旧版界面');
+    click('下一步');
+    click('新版主页');
+    expect(root.textContent).toContain('旧版设备界面 ＋ 新版主页');
+    click('去编辑');
+    expect(closed).not.toHaveBeenCalled();
+    panel.dismissed();
+    expect(closed).toHaveBeenCalledWith(expect.objectContaining({ panel: 'legacy', edit: true }));
+    expect(homeCardStyle()).toBe(initialStyle);
+  });
+});

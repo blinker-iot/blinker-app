@@ -5,7 +5,7 @@
 <article
   #cardElement
   class="device-card"
-  [class.legacy-linked]="!!linkedArtwork"
+  [class.legacy-linked]="!!cardFace"
   [class.legacy-power]="!!power"
   [class.power-on]="powered"
   [class.automatic]="readings.length > 0"
@@ -14,7 +14,7 @@
   [class.status-reachable]="status === 'reachable'"
   [class.status-ready]="status === 'ready'"
 >
-  @if (linkedArtwork; as art) {
+  @if (cardFace; as art) {
     @let customImage = linkedImageOverride;
     <app-legacy-device-face [name]="displayName" [image]="customImage ? '' : art.image"
       [class.with-power]="!!power" [class.power-on]="powered"
@@ -71,7 +71,7 @@
   }
 
   @if (accessInvalidated) {
-    @if (!linkedArtwork) {
+    @if (!cardFace) {
       <footer class="device-metrics">
         <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
       </footer>
@@ -79,7 +79,7 @@
   } @else if (!compact && readings.length) {
     <aside class="device-extension" [class.stale]="stale"
       [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
-      @if (!linkedArtwork) { <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span> }
+      @if (!cardFace) { <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span> }
       @else if (stale) { <span class="reading-status">缓存</span> }
       <div class="extension-grid">
         @for (metric of readings; track metric.key) {
@@ -90,13 +90,13 @@
         }
       </div>
     </aside>
-  } @else if (!compact && (!linkedArtwork || editing || visibleMetrics.length || hasMore)) {
+  } @else if (!compact && (!cardFace || editing || visibleMetrics.length || hasMore)) {
   @let hint = dataHint;
-  @if (linkedArtwork && !power && hint?.cached) { <span class="linked-cache">缓存</span> }
+  @if (cardFace && !power && hint?.cached) { <span class="linked-cache">缓存</span> }
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
     [attr.aria-label]="stale ? (hint?.cached ? '设备数据，缓存状态' : '设备数据，缓存状态，暂无读数') : '设备数据'">
-    @if (hint && !linkedArtwork) {
+    @if (hint && !cardFace) {
       <span class="device-data-hint" aria-hidden="true">
         @if (hint.status) { <span>{{ hint.status }}</span> }
         @if (hint.cached) { <span class="cache-label">缓存</span> }

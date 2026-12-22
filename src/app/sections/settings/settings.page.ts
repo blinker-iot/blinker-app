@@ -20,6 +20,7 @@ import {
   TranslationService,
 } from '../../core/services/translation.service';
 import { LanguageCode } from '../../core/services/translation.loader';
+import { homeCardStyle, saveHomeCardStyle, type HomeCardStyle } from '../../core/services/home-card-style';
 import { AppTheme } from '../../core/theme/theme';
 import {
   getServiceRegion,
@@ -50,6 +51,13 @@ export class SettingsPage {
   readonly defaultBackHref: string;
   readonly serviceRegions = SERVICE_REGIONS;
   readonly versionLabel = createVersionLabel();
+
+  readonly homeStyle = homeCardStyle;
+  homeSaveFailed = false;
+
+  selectHomeStyle(style: HomeCardStyle): void {
+    this.homeSaveFailed = !saveHomeCardStyle(style);
+  }
 
   languageSaveFailed = false;
   regionChangeFailed = false;
