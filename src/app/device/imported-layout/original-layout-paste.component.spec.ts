@@ -5,6 +5,7 @@ import { originalDraftKey } from './original-draft';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { OriginalTileComponent } from './original-tile';
 
 const pasted = { dashboard: [
   { type: 'btn', key: 'new-button', t0: '<img src=x onerror=alert(1)>', x: 0, y: 0, cols: 2, rows: 2, lstyle: 0, mode: 0 },
@@ -120,6 +121,56 @@ describe('paste into the real original layout draft', () => {
     f.page.edit(); f.page.applyPastedLayout(preview); f.page.save();
     expect(f.create().cells[0].widget).toMatchObject({ key: 'new-button', t0: pasted.dashboard[0].t0 });
     expect(JSON.stringify(f.record)).toBe(original);
+  });
+
+  it('leaves a ZIPSON switch reading in the source only and shows the live switch when available', () => {
+    const f = fixture();
+    const paste = parseOriginalLayoutPaste('|{¨type¨¨btn¨¨key¨¨pump¨¨mode¨Ê¨t0¨¨关¨¨t1¨¨开¨¨swi¨¨on¨}÷');
+    const assertSwitch = (page: ImportedLayoutComponent) => {
+      const tile = new OriginalTileComponent();
+      tile.widget = page.cells[0].widget;
+      tile.ngDoCheck();
+      expect(tile.display).toMatchObject({ t0: '关', swi: 'off', mode: 1 });
+      tile.value = true;
+      tile.ngDoCheck();
+      expect(tile.display).toMatchObject({ t0: '开', swi: 'on' });
+    };
+    f.page.edit();
+    f.page.applyPastedLayout(paste);
+    assertSwitch(f.page);
+    f.page.save();
+    assertSwitch(f.page);
+    assertSwitch(f.create());
+    expect(JSON.parse(paste.json)[0].swi).toBe('on');
+    expect(paste.document.dashboard[0]['swi']).toBe('on');
+  });
+
+  it('projects JSON display settings consistently without old readings, preserving chart and image slots', () => {
+    const f = fixture();
+    const paste = parseOriginalLayoutPaste(JSON.stringify([
+      { type: 'ran', key: 'fan', val: 23, min: 5, max: 70, step: 2, rt: '1' },
+      { type: 'num', key: 'temp', value: 27, unit: '°C', rt: false },
+      { type: 'col', key: 'lamp', brightness: 60, val: '#123456', clr: '#abcdef' },
+      { type: 'cha', series: [null, { key: 'temp', label: '温度', color: '#aa3344' }] },
+      { type: 'img', img: '1', list: [{ url: '' }, { url: 'assets/img/bg/2.jpg' }] },
+    ]));
+    f.page.edit();
+    f.page.applyPastedLayout(paste);
+    const widgets = f.page.cells.map(c => c.widget);
+    expect(widgets[0]).not.toHaveProperty('val');
+    expect(widgets[1]).not.toHaveProperty('value');
+    expect(widgets[2]).not.toHaveProperty('brightness');
+    expect(widgets[2]).not.toHaveProperty('val');
+    expect(widgets).toMatchObject([
+      { key: 'fan', min: 5, max: 70, step: 2, rt: true },
+      { key: 'temp', uni: '°C', rt: false },
+      { key: 'lamp', clr: '#abcdef' },
+      { key1: 'temp', t1: '温度', clr1: '#aa3344' },
+      { img: 1, list: [{ url: '' }, { url: 'assets/img/bg/2.jpg' }] },
+    ]);
+    f.page.save();
+    expect(f.page.cells.map(c => c.widget)).toEqual(widgets);
+    expect(f.create().cells.map(c => c.widget)).toEqual(widgets);
   });
 
   it('keeps Zipson captions, icons, colours and a chosen background after confirming, saving and reopening', () => {

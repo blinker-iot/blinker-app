@@ -100,6 +100,14 @@ export type DraftEntry = { index: number; widget: OriginalWidget };
 export const entriesOf = (doc: OriginalDocument): DraftEntry[] =>
   doc.dashboard.map((widget, index) => ({ index, widget: { ...widget } }));
 
+// A paste has no authenticated baseline. Show the same settings as a reopened
+// new row from the first preview, without treating old readings as live data.
+export function pastedDraftEntry(source: OriginalWidget): DraftEntry {
+  const widget = editableProps(source.type, source) as OriginalWidget;
+  applyImageSlots(widget, imageSlots(source));
+  return { index: -1, widget };
+}
+
 function identity(doc: OriginalDocument): string {
   return JSON.stringify(doc.dashboard.map(item => [item.type, item.key, item.x, item.y, item.cols, item.rows]));
 }

@@ -12,7 +12,7 @@ import { configList, widgetList } from '../layouter2/widgets/config';
 import { checkedOriginalSkin, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
-  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, pastedDraftEntry,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -297,9 +297,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   applyPastedLayout(paste: OriginalLayoutPaste, session = this.editSession): void {
     if (session !== this.editSession || !this.original || !this.canPasteInEditor
       || this.form || this.studio || this.choosingSkin) return;
-    // Treat pasted widgets as new local edits. Original device metadata and
-    // command payloads are never replaced; saving uses the existing projection.
-    this.cells = paste.document.dashboard.map(widget => cell({ index: -1, widget: { ...widget } }));
+    this.cells = paste.document.dashboard.map(widget => cell(pastedDraftEntry(widget)));
     this.generatedScope = undefined;
     this.status = '已替换组件草稿，尚未保存；取消编辑可恢复原布局。';
   }
