@@ -140,6 +140,7 @@
         <button
           type="button"
           class="send-code-btn"
+          [attr.aria-label]="countdown > 0 ? (('ACCOUNT.SEND_CODE' | translate) + ' ' + countdownText) : null"
           [hidden]="preparingCode"
           [disabled]="countdown > 0 || preparingCode || socialPending"
           (click)="sendCode($event)"
@@ -147,7 +148,7 @@
           @if (countdown === 0) {
           <span>{{'ACCOUNT.SEND_CODE' | translate}}</span>
           } @if (countdown > 0) {
-          <span>{{countdown}}s</span>
+          <span dir="ltr">{{ countdownText }}</span>
           }
         </button>
         @if (preparingCode) {
@@ -156,7 +157,7 @@
           </button>
         }
       </div>
-      @if (code && codeHint === 'ACCOUNT.CODE_EXPIRED' && !loginStatus) {
+      @if (code && codeHint === 'ACCOUNT.CODE_EXPIRED') {
         <p class="login-status" role="status">{{ codeLabel }}</p>
       }
       @if (loginStatus) {

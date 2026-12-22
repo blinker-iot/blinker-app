@@ -69,35 +69,46 @@ export class LoginPage implements OnDestroy {
   readonly registrationMethods = ['phone', 'email'] as const;
   registering = false;
   registrationAgreed = false;
-  private codeValidUntil = 0;
-  codeDuration = 0;
-  codeHint = 'ACCOUNT.VERIFY_CODE';
+  // Each tab holds only the delivery hint for its current recipient. Editing
+  // that recipient invalidates the hint; the entered code never follows a tab.
+  private codeHints: Partial<Record<CodeMethod, { validUntil: number; duration: number; label: string }>> = {};
+  get codeDuration(): number { return this.codeHints[this.method]?.duration ?? 0; }
+  get codeHint(): string { return this.codeHints[this.method]?.label ?? 'ACCOUNT.VERIFY_CODE'; }
 
-  phoneAvailable = getServiceRegion() === 'China';
+  private region = getServiceRegion();
+  phoneAvailable = this.region === 'China';
   private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
   get method(): CodeMethod { return this.choosingEmail ? 'email' : this.selectedMethod; }
   private phoneNumber = '';
   get phone(): string { return this.phoneNumber; }
   set phone(value: string) {
-    if (value !== this.phoneNumber) this.resetRecipientCode();
+    if (value !== this.phoneNumber) this.resetRecipientCode('phone');
     this.phoneNumber = value;
     this.syncCountdown();
   }
   email: string = '';
   changeEmail(value: string): void {
-    if (value !== this.email) this.resetRecipientCode();
+    if (value !== this.email) this.resetRecipientCode('email');
     this.email = value;
+    this.syncCountdown();
   }
 
-  private resetRecipientCode(): void {
+  private resetRecipientCode(method: CodeMethod): void {
     this.cancelCodePreparation();
     this.code = '';
-    this.clearCodeHint();
+    delete this.codeHints[method];
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
   }
 
   code: string = '';
   countdown: number = 0;
+  get countdownText(): string {
+    const seconds = this.countdown;
+    if (seconds <= 60) return seconds + 's';
+    const pair = (value: number) => String(value).padStart(2, '0');
+    const hours = Math.floor(seconds / 3600);
+    return (hours ? hours + ':' : '') + pair(Math.floor(seconds / 60) % 60) + ':' + pair(seconds % 60);
+  }
   private countdownTimer?: ReturnType<typeof setInterval>;
   private readonly countdownUntil = new Map<string, number>();
   private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
@@ -157,12 +168,13 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillEnter(): void {
     if (this.destroyed) return;
-    const phoneAvailable = getServiceRegion() === 'China';
-    if (this.phoneAvailable !== phoneAvailable) {
-      this.phoneAvailable = phoneAvailable;
+    const region = getServiceRegion();
+    if (this.region !== region) {
+      this.region = region;
+      this.phoneAvailable = region === 'China';
       this.registrationAgreed = false;
       this.clearCodeHint();
-      this.selectedMethod = phoneAvailable ? 'phone' : 'email';
+      this.selectedMethod = this.phoneAvailable ? 'phone' : 'email';
       this.phone = this.email = this.code = '';
       this.choosingEmail = false;
       this.countdownUntil.clear();
@@ -229,7 +241,6 @@ export class LoginPage implements OnDestroy {
     if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
     this.cancelCodePreparation();
     this.selectedMethod = method;
-    this.clearCodeHint();
     this.socialMessage = '';
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
     this.code = '';
@@ -283,15 +294,13 @@ export class LoginPage implements OnDestroy {
       if (!current()) return;
       if (result !== false) {
         if (result === true) {
-          this.resetRecipientCode();
-          if (validity) {
-            this.codeValidUntil = Date.now() + validity * 1000;
-            const minutes = validity % 60 === 0;
-            this.codeDuration = minutes ? validity / 60 : validity;
-            this.codeHint = minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS';
-          } else {
-            this.codeHint = 'ACCOUNT.CODE_EMAIL_HINT';
-          }
+          this.resetRecipientCode(method);
+          const minutes = validity % 60 === 0;
+          this.codeHints[method] = validity ? {
+            validUntil: Date.now() + validity * 1000,
+            duration: minutes ? validity / 60 : validity,
+            label: minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS',
+          } : { validUntil: 0, duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
         }
         this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
       }
@@ -326,9 +335,7 @@ export class LoginPage implements OnDestroy {
   }
 
   private clearCodeHint(): void {
-    this.codeValidUntil = 0;
-    this.codeDuration = 0;
-    this.codeHint = 'ACCOUNT.VERIFY_CODE';
+    this.codeHints = {};
   }
 
   private syncCountdown(): void {
@@ -336,14 +343,17 @@ export class LoginPage implements OnDestroy {
       this.stopCountdownTimer();
       return;
     }
+    const now = Date.now();
     const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
-    this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    this.countdown = Math.max(0, Math.ceil((deadline - now) / 1000));
     if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
-    if (this.codeValidUntil && Date.now() >= this.codeValidUntil) {
-      this.clearCodeHint();
-      this.codeHint = 'ACCOUNT.CODE_EXPIRED';
+    const hint = this.codeHints[this.method];
+    if (hint?.validUntil && now >= hint.validUntil) {
+      hint.validUntil = 0;
+      hint.duration = 0;
+      hint.label = 'ACCOUNT.CODE_EXPIRED';
     }
-    if (this.countdown === 0 && !this.codeValidUntil) {
+    if (this.countdown === 0 && !hint?.validUntil) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);

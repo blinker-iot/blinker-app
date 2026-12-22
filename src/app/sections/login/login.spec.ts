@@ -450,6 +450,114 @@ describe('Login code production template and lifecycle', () => {
     expect(code.placeholder).toBe('ACCOUNT.VERIFY_CODE');
   });
 
+  function watchCodeTimer() {
+    const start = vi.spyOn(globalThis, 'setInterval');
+    const stop = vi.spyOn(globalThis, 'clearInterval');
+    return async (count: number) => {
+      // Assert synchronous disposal of this exact interval before allowing any
+      // queued ngModel rendering to settle. A full one-second tick cannot run.
+      expect(start).toHaveBeenCalledTimes(count);
+      // Framework cleanup can clear unrelated handles. Check each timer started
+      // during this test exactly once, even across successive tab changes.
+      for (const timer of start.mock.results) {
+        expect(stop.mock.calls.filter(([handle]) => handle === timer.value)).toHaveLength(1);
+      }
+      await vi.advanceTimersByTimeAsync(50);
+      expect(vi.getTimerCount()).toBe(0);
+    };
+  }
+
+  it('restores only the current recipient hint when switching tabs, without carrying codes or extending expiry', async () => {
+    const f = await render('China');
+    const expectStopped = watchCodeTimer();
+    async function tab(method: 'phone' | 'email') {
+      f.element.querySelector<HTMLButtonElement>('button[value="' + method + '"]')!.click();
+      await f.settle();
+      expect(f.page.method).toBe(method);
+      expect(f.page.code).toBe('');
+    }
+    f.enter('phone', '13800000000'); await f.settle();
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_CODE).flush({ status: 200, data: { expires_in: 90 } }); await f.settle();
+    const sentAt = Date.now();
+    f.enter('code', '012345');
+    await tab('email');
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    await expectStopped(1);
+    f.enter('email', 'offline@example.invalid'); await f.settle();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 600 } }); await f.settle();
+    f.enter('code', '654321');
+    vi.setSystemTime(sentAt + 61_000);
+    await tab('phone');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_SECONDS');
+    expect(f.page.codeDuration).toBe(90);
+    expect(f.button.disabled).toBe(false);
+    await tab('email');
+    expect(f.page.codeDuration).toBe(10);
+    vi.setSystemTime(sentAt + 90_000);
+    await tab('phone');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_EXPIRED');
+    await expectStopped(2);
+    await tab('email');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_MINUTES');
+    f.enter('email', 'different@example.invalid'); await f.settle();
+    f.enter('email', 'offline@example.invalid'); await f.settle();
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    await expectStopped(3);
+  });
+
+  it('retains the accepted deadline on resend failure and shows expiry alongside an earlier login rejection', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 90 } }); await f.settle();
+    const sentAt = Date.now();
+    f.enter('code', '123456');
+    const login = f.page.login();
+    await f.settle();
+    f.http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login; await f.settle();
+    vi.advanceTimersByTime(61_000); await f.settle();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 503 }, { status: 503, statusText: 'Unavailable' });
+    await f.settle();
+    expect(f.page.code).toBe('123456');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_SECONDS');
+    expect(f.page.codeDuration).toBe(90);
+    f.active.next(false);
+    vi.setSystemTime(sentAt + 90_000);
+    f.active.next(true); await f.settle();
+    const statuses = Array.from(f.element.querySelectorAll('.login-status'), e => e.textContent?.trim());
+    expect(statuses).toContain('ACCOUNT.EMAIL_LOGIN_FAILED');
+    expect(statuses).toContain('ACCOUNT.CODE_EXPIRED');
+    expect(f.button.disabled).toBe(false);
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 300 } }); await f.settle();
+    expect(f.page.code).toBe('');
+    expect(f.page.codeDuration).toBe(5);
+    expect(f.element.querySelector('.login-status')).toBeNull();
+  });
+
+  it('does not reuse a cached delivery hint across regions that both default to email', async () => {
+    const f = await render('Global');
+    const expectStopped = watchCodeTimer();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 300 } }); await f.settle();
+    f.enter('code', '123456');
+    f.page.ionViewWillLeave();
+    setServiceRegion('Development');
+    f.page.ionViewWillEnter(); await f.settle();
+    expect(f.page.email).toBe('');
+    expect(f.page.code).toBe('');
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    expect(f.button.disabled).toBe(false);
+    await expectStopped(1);
+  });
+
   it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
@@ -470,7 +578,9 @@ describe('Login code production template and lifecycle', () => {
     });
     await f.settle();
     expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
-    expect(f.button.textContent?.trim()).toBe('3600s');
+    expect(f.page.countdown).toBe(3600);
+    expect(f.button.textContent?.trim()).toBe('1:00:00');
+    expect(f.button.getAttribute('aria-label')).toContain('1:00:00');
     expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
     (await send('13800000001')).flush({ status: 200 }); await f.settle();
     expect(f.page.countdown).toBe(60);
@@ -482,6 +592,7 @@ describe('Login code production template and lifecycle', () => {
     f.enter('phone', '13800000000'); await f.settle();
     expect(f.button.disabled).toBe(true);
     expect(f.page.countdown).toBe(3539);
+    expect(f.button.textContent?.trim()).toBe('58:59');
   });
 
   it('suggests the original sign-in method when phone ownership needs review', async () => {
