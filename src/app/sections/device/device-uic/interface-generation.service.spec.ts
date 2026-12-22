@@ -3,7 +3,7 @@ import { of, Subject, throwError } from 'rxjs';
 import { interfaceGenerationErrorMessage } from './interface-generation-error';
 import { InterfaceGenerationService } from './interface-generation.service';
 import { collectFeedbackDiagnosticSnapshot, resetFeedbackHistory } from '../../feedback/feedback-diagnostics';
-import { InterfaceTile } from './interface-draft';
+import { InterfaceTile, toPageLayout } from './interface-draft';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { UI_THEME_IDS } from '../../../core/device-v2/ui-theme';
 
@@ -297,6 +297,43 @@ describe('style generation transport', () => {
     const service = new InterfaceGenerationService({ post: () => of(new HttpResponse({ body })) } as never);
     await expect(service.generate('test', [tile], 'natural', { signal: controller.signal, onPreview }))
       .rejects.toMatchObject({ code: 'INTERFACE_AI_CANCELLED' });
+    expect(onPreview).toHaveBeenCalledOnce();
+  });
+
+  it('binds readable controls as secondary readings in the preview, final layout and refinement', async () => {
+    const endpoints: DeviceUiSnapshot['endpoints'] = [
+      { id: 1, key: 'running', role: 'property', valueType: 'boolean', readable: true, writable: false, notifies: false },
+      { id: 2, key: 'relay', role: 'property', valueType: 'boolean', readable: true, writable: true, notifies: false },
+    ];
+    const snapshot: DeviceUiSnapshot = {
+      manifestAccepted: true, manifestFingerprint: 'a'.repeat(64), manifestRevision: 1, stateRevision: 1, stateFresh: true, endpoints,
+    };
+    const source: InterfaceTile[] = [
+      { ...tile, key: 'running', type: 'value', id: 'current', width: 4 },
+      { ...tile, key: 'relay', type: 'switch', id: 'control', width: 4 },
+    ];
+    const merged = { id: 'current', title: '运行', type: 'value', variant: 'status', width: 4, appearance: 'default', extras: ['control'] };
+    const response = (widget = merged) => ['draft', 'complete'].map(type => JSON.stringify({
+      type, round: 1, data: { proposal: { summary: '运行状态', widgets: [widget] } },
+    })).join('\n');
+    const post = vi.fn().mockReturnValue(of(new HttpResponse({ body: response() })));
+    const service = new InterfaceGenerationService({ post } as never);
+    const onPreview = vi.fn();
+    const base = await service.generate('合并读数', source, 'natural', { snapshot, onPreview });
+    expect(onPreview).toHaveBeenCalledWith(base);
+    expect(base.tiles).toHaveLength(1);
+    expect(base.tiles[0]).toMatchObject({ type: 'value', key: 'running', extras: [{ id: 'control', key: 'relay' }] });
+    expect(toPageLayout(base.tiles, snapshot, 1).widgets[0].extraKeys).toEqual(['relay']);
+    await service.refine('保持读数', source, 'natural', { snapshot, base });
+    expect(post.mock.calls[1][1].baseProposal.widgets[0].extras).toEqual(['control']);
+
+    const invalid = { code: 'INTERFACE_AI_INVALID_RESPONSE' };
+    for (const extras of [['current'], ['unknown'], ['control', 'control']]) {
+      post.mockReturnValueOnce(of(new HttpResponse({ body: response({ ...merged, extras }) })));
+      await expect(service.generate('无效绑定', source, 'natural', { snapshot, onPreview })).rejects.toMatchObject(invalid);
+    }
+    const writeOnly = { ...snapshot, endpoints: [endpoints[0], { ...endpoints[1], readable: false }] };
+    await expect(service.generate('只写开关', source, 'natural', { snapshot: writeOnly, onPreview })).rejects.toMatchObject(invalid);
     expect(onPreview).toHaveBeenCalledOnce();
   });
 
