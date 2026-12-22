@@ -54,6 +54,20 @@ export class DeviceV2ShareInvitationService {
   get hasPending(): boolean { return this.reference !== null; }
   get code(): string | null { return typeof this.reference === 'string' ? this.reference : null; }
 
+  // Keep a pasted invitation out of URLs, history and logs. The receiving
+  // page loads the preview only after navigation succeeds.
+  preparePastedInvitation(input: string): (() => void) | undefined {
+    const code = parseShareInvitation(input);
+    if (!code || this.reference || this.busy || !this.data.isAuthCommitted || !this.data.auth?.uuid) return;
+    const generation = ++this.generation;
+    this.reference = code;
+    this.previewEpoch = -1;
+    this.state.set({ phase: 'empty' });
+    return () => {
+      if (generation === this.generation && this.reference === code) this.clear();
+    };
+  }
+
   stage(input: unknown): boolean {
     const code = parseShareInvitation(input);
 

@@ -27,5 +27,5 @@ export const environment = {
   ...(candidateOrigin ? { gatewayBaseUrl: candidateOrigin } : {}),
   wifiProvRekeyPilotOperation: rekeyOperation,
   wifiProvSealedFirstInstall: sealedFirstInstall,
-  deployment: { ...production.deployment, automation: true, tasks: true, directAccess: true },
+  deployment: { ...production.deployment, automation: true, tasks: true, directAccess: true, directedSharing: true, consoleLinks: true },
 };

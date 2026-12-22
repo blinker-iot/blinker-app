@@ -60,7 +60,7 @@ test('the actual beta opens automation, Task and Direct without mutating product
   vm.runInNewContext(compiled, sandbox);
   const selected = JSON.parse(JSON.stringify(sandbox.exports.environment));
   assert.deepEqual(selected, { ...production, wifiProvSealedFirstInstall: false,
-    deployment: { ...production.deployment, automation: true, tasks: true, directAccess: true } });
+    deployment: { ...production.deployment, automation: true, tasks: true, directAccess: true, directedSharing: true, consoleLinks: true } });
   assert.equal(production.deployment.automation, false);
   assert.equal(production.deployment.tasks, false);
   assert.equal(production.deployment.directAccess, false);

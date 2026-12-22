@@ -7,6 +7,8 @@ import {
   ElementRef,
   EventEmitter,
   Input,
+  Injector,
+  HostListener,
   OnInit,
   Output,
   ViewChild,
@@ -22,6 +24,8 @@ import { LegacyImportCards } from './legacy-import-cards';
 import { LegacyCardIndex } from '../deviceblock-list/legacy-card-index';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
+import { DeviceV2ShareInvitationService } from '../../../core/services/device-v2-share-invitation.service';
+import { pastedShare, readPastedShare, type PastedShare } from '../../../core/services/share-paste';
 import { UserService } from '../../../core/services/user.service';
 import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
@@ -157,6 +161,7 @@ export class TabDeviceComponent implements OnInit {
     platform: Platform,
     readonly cardControls?: DeviceCardControl,
     private readonly users?: UserService,
+    private readonly injector?: Injector,
   ) {
     this.destroyRef.onDestroy(wiFiProvCloudBoundary.subscribe(() => this.cd.markForCheck()));
     this.presenceRefresh = new BlePresenceRefresh((ids, signal) => this.deviceUi.refreshBlePresence(ids, signal));
@@ -326,13 +331,73 @@ export class TabDeviceComponent implements OnInit {
 
   private openingAddPage = false;
 
-  async openAddPage(url: '/guide' | '/room-manager' | '/share-manager'): Promise<void> {
+  @HostListener('document:paste', ['$event'])
+  onSharePaste(event: ClipboardEvent): void {
+    // Never take a paste intended for an input, editor, modal or another tab.
+    if (!event.isTrusted || event.defaultPrevented || this.openingAddPage || !this.canPasteShare()
+      || event.composedPath().some(node => node instanceof HTMLElement &&
+        (node.isContentEditable || node.matches('input, textarea, select, ion-input, ion-textarea, [role="textbox"]')))
+      || document.querySelector('ion-modal:not(.overlay-hidden),ion-alert:not(.overlay-hidden),ion-action-sheet:not(.overlay-hidden)')) return;
+    const link = pastedShare(event.clipboardData?.getData('text/plain'), environment.consoleWebBaseUrl);
+    if (!link) return;
+    event.preventDefault();
+    void this.openAddPage('/share-manager', link);
+  }
+
+  private canPasteShare(): boolean {
+    return !!this.injector && !this.destroyRef.destroyed && this.homeVisible.value &&
+      this.visibility.active.value && !this.cardEditor.editing() && !!this.dataService.auth?.uuid &&
+      this.dataService.isAuthCommitted && this.router.url.split(/[?#]/, 1)[0] === '/home/device';
+  }
+
+  private async openPastedShare(link: PastedShare): Promise<boolean> {
+    if (link.kind === 'console') {
+      if (!environment.deployment.consoleLinks) {
+        const alert = await this.alerts.create({
+          header: '这是多人查看链接',
+          message: '当前版本未开放多人查看。加入设备请让所有者发送邀请链接。',
+          buttons: ['知道了'],
+        });
+        if (this.canPasteShare()) await alert.present();
+        else alert.remove();
+        return true;
+      }
+      return this.navController.navigateForward(['/s', link.token]);
+    }
+    const flow = this.injector!.get(DeviceV2ShareInvitationService);
+    const abandon = flow.preparePastedInvitation(link.code);
+    if (!abandon) return false;
+    let opened = false;
+    try {
+      opened = await this.navController.navigateForward('/share-invitation');
+      return opened;
+    } finally {
+      if (!opened) abandon();
+    }
+  }
+
+  async openAddPage(url: '/guide' | '/room-manager' | '/share-manager', pasted?: PastedShare): Promise<void> {
     if (this.openingAddPage || this.cardEditor.editing()) return;
     this.openingAddPage = true;
     const epoch = this.dataService.sessionEpoch;
+    const account = this.dataService.auth?.uuid;
+    const visit = this.inventoryVisit;
+    const current = () => !this.destroyRef.destroyed && this.homeVisible.value && this.visibility.active.value
+      && !this.cardEditor.editing() && visit === this.inventoryVisit
+      && this.dataService.sessionEpoch === epoch && this.dataService.auth?.uuid === account;
     try {
+      // Read during the menu gesture, before the popover's asynchronous dismissal.
+      const input = url === '/share-manager' && this.canPasteShare()
+        ? pasted ?? readPastedShare(environment.consoleWebBaseUrl) : null;
       await this.dismissAddMenu();
-      if (!this.homeVisible.value || this.dataService.sessionEpoch !== epoch) return;
+      const link = await input;
+      if (!current()) return;
+      if (link && this.canPasteShare()) {
+        try {
+          if (await this.openPastedShare(link)) return;
+        } catch { /* The manual entry remains available. */ }
+        if (!current()) return;
+      }
       const state = url === '/share-manager'
         ? { backHref: '/home/device', receiveShare: true }
         : url === '/room-manager' ? { backHref: '/home/device' } : undefined;
