@@ -1,5 +1,9 @@
 import { Subject } from 'rxjs';
 
+import { API } from '../../../configs/api.config';
+import { getServiceRegion, setServiceRegion } from '../../../configs/service-region.config';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../../core/services/auth-session-scope';
+import { newDeviceOffer } from '../../../core/services/first-device-guide';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { KeyDeviceGuidePage } from './key-device.page';
 import { requestLegacyKey } from '../../legacy-device-migration/legacy-key-request';
@@ -17,7 +21,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
 
   function ownedDirectory() {
     const id = createResponse().data.device.logicalDeviceId;
-    const card = { id, deviceName: id, deviceType: 'diy',
+    const card = { id, deviceName: id, deviceType: 'diy', tenantId: 'tenant-1',
       config: { mode: 'bbp2', isShared: false, disabled: false, isPreview: false } };
     return { list: [id], dict: { [id]: card } };
   }
@@ -117,6 +121,70 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     };
   }
 
+  function offered(data: ReturnType<typeof createHarness>['dataService']) {
+    const id = createResponse().data.device.logicalDeviceId;
+    return !!newDeviceOffer(data as any, id, data.getDevice(id) as any)?.current();
+  }
+
+  it.each(['racing-directory', 'existing-id', 'replay', 'success-200', 'replayed-201',
+    'account', 'region', 'gateway'] as const)('checks the pre-submit directory and account on %s', async scenario => {
+    const f = createHarness();
+    const data = f.dataService;
+    const original = API.BASE_URL;
+    const region = localStorage.getItem('service-region');
+    const response = createResponse();
+    if (scenario === 'replay' || scenario === 'success-200') response.status = 200;
+    response.data.replayed = scenario === 'replay' || scenario === 'replayed-201';
+    if (scenario === 'existing-id') data.device = ownedDirectory();
+    else data.device.list.push('unrelated-device');
+    const creating = deferred<typeof response>();
+    f.deviceService.createDeviceKeyV2.mockReturnValue(creating.promise);
+    f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+    try {
+      const submitted = f.page.createKeyDevice();
+      // A background refresh completes before the POST response reaches this page.
+      data.device = ownedDirectory();
+      if (scenario === 'account') data.auth.uuid = 'another';
+      if (scenario === 'region') setServiceRegion(getServiceRegion() === 'Global' ? 'China' : 'Global');
+      if (scenario === 'gateway') Object.assign(API, { BASE_URL: original + '/other' });
+      creating.resolve(response);
+      await submitted;
+      await f.page.finishKeySetup();
+      expect(offered(data)).toBe(scenario === 'racing-directory');
+      if (scenario === 'racing-directory') expect(f.navController.navigateRoot).toHaveBeenCalledOnce();
+    } finally {
+      Object.assign(API, { BASE_URL: original });
+      if (region === null) localStorage.removeItem('service-region');
+      else localStorage.setItem('service-region', region);
+    }
+  });
+
+  it.each(['same', 'unbound', 'replacement', 'epoch', 'tenant', 'profile', 'pending'] as const)(
+    'requires a proven login and fresh owner card when the profile arrives late: %s', async scenario => {
+      const f = createHarness();
+      const data = f.dataService;
+      const login = captureAuthSessionScope();
+      data.auth.uuid = undefined;
+      if (scenario !== 'unbound') bindAuthSessionScope(data.auth as any, login, () => true);
+      f.deviceService.createDeviceKeyV2.mockResolvedValue(createResponse());
+      f.deviceService.revealDeviceKeyV2.mockResolvedValue(revealResponse());
+      f.userService.getAllInfo.mockResolvedValueOnce(false).mockImplementationOnce(async () => {
+        // Mirrors loadGatewayUser replacing the auth object but retaining the original scope.
+        data.auth = { ...data.auth, uuid: 'account-a' };
+        bindAuthSessionScope(data.auth as any, scenario === 'replacement' ? captureAuthSessionScope() : login, () => true);
+        if (scenario === 'epoch') data.sessionEpoch++;
+        Object.assign(data, { user: { id: scenario === 'profile' ? 'account-b' : 'account-a' },
+          isAuthCommitted: scenario !== 'pending' });
+        data.device = ownedDirectory();
+        if (scenario === 'tenant') data.getDevice(data.device.list[0]).tenantId = 'tenant-2';
+        return true;
+      });
+      await f.page.createKeyDevice();
+      await f.page.finishKeySetup();
+      expect(offered(data)).toBe(scenario === 'same');
+    },
+  );
+
   it('does not create or reveal before the user submits', () => {
     const { page, deviceService } = createHarness();
 
@@ -185,6 +253,7 @@ describe('KeyDeviceGuidePage DeviceKey V2 flow', () => {
     expect(page.keyVisible).toBe(true);
     await page.finishKeySetup();
     expect(navController.navigateRoot).toHaveBeenCalledWith('/device/logical%2Fdevice%20%231');
+    expect(offered(dataService)).toBe(false);
     expect(page.secretKey).toBe('');
     await page.ionViewWillEnter();
     expect(deviceService.createDeviceKeyV2).toHaveBeenCalledOnce();

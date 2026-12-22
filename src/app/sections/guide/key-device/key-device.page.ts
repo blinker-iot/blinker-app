@@ -1,4 +1,4 @@
-import { rememberNewDevice } from '../../../core/services/first-device-guide';
+import { prepareKeyDeviceGuide } from '../../../core/services/first-device-guide';
 import {
   ChangeDetectionStrategy,
   ChangeDetectorRef,
@@ -93,6 +93,7 @@ void loop() {
   private idempotencyKey = '';
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
+  private confirmGuide?: () => void;
   private operationGeneration = 0;
   private observedSessionEpoch: number;
   private readonly authChangeSubscription: Subscription;
@@ -200,6 +201,8 @@ void loop() {
 
     this.clearSecretKey();
     this.revealContext = null;
+    this.confirmGuide = undefined;
+    const guide = !this.source && !this.isMigration ? prepareKeyDeviceGuide(this.dataService) : undefined;
     const operationGeneration = ++this.operationGeneration;
     const sessionEpoch = this.dataService.sessionEpoch;
     this.phase = 'creating';
@@ -219,9 +222,10 @@ void loop() {
         && (response.status === 200 || response.status === 201)) {
         this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
       }
-      if (!this.source && !this.isMigration && device.state === 'active'
-        && (response.status === 201 || response.status === 200)) {
-        rememberNewDevice(this.dataService, device.logicalDeviceId);
+      if (guide && !this.source && !this.isMigration && device.state === 'active' && device.deviceType === 'diy'
+        && response.status === 201 && response.data.replayed === false) {
+        const { logicalDeviceId, tenantId } = device;
+        this.confirmGuide = () => guide(logicalDeviceId, tenantId);
       }
       this.revealContext = {
         logicalDeviceId: device.logicalDeviceId,
@@ -301,6 +305,8 @@ void loop() {
         this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
         return;
       }
+      if (!this.source && !this.isMigration) this.confirmGuide?.();
+      this.confirmGuide = undefined;
       let opened = false;
       try {
         opened = await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
@@ -377,6 +383,7 @@ void loop() {
     this.sourceLoading = false;
     this.clearSecretKey();
     this.revealContext = null;
+    this.confirmGuide = undefined;
     this.idempotencyKey = '';
     this.idempotencyName = '';
     this.keyError = '';

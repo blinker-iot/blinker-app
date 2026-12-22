@@ -301,7 +301,7 @@ async function intercept(request) {
         capabilities: { ...panel.capabilities, canEditConsole: true } });
       fixtures.set(newPath + '/manifest', { ...manifest, logicalDeviceId: newId });
       fixtures.set(newPath + '/ui-config', { revision: 0 });
-      return ok({ device: newDevice, replayed: false });
+      return request.respond({ status: 201, headers, body: JSON.stringify({ status: 201, data: { device: newDevice, replayed: false } }) });
     }
     if (!result.create || result.reveal || Object.keys(input).length) return deny();
     result.reveal = 1;

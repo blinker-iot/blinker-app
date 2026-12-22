@@ -1,6 +1,7 @@
 import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
+import { captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
 import type { BlinkerDevice } from '../model/device.model';
 import type { DataService } from './data.service';
 
@@ -38,6 +39,37 @@ export function prepareDeviceGuide(data: DataService, id: string): ((confirmed: 
 
 export function rememberNewDevice(data: DataService, id: string): void {
   prepareDeviceGuide(data, id)?.(id);
+}
+
+// A catalogue refresh may see the card while CREATE is still in flight. Take
+// the exclusion set before dispatch, without retaining tokens or device data.
+export function prepareKeyDeviceGuide(data: DataService): ((id: string, tenant: string) => void) | undefined {
+  const epoch = data.sessionEpoch;
+  if (!data.auth?.accessToken || !Number.isSafeInteger(epoch)) return;
+  const uuid = data.auth.uuid;
+  const login = getAuthSessionBinding(data.auth)?.scope;
+  if (!uuid && !login) return;
+  const existing = new Set(data.device?.list);
+  try {
+    const service = captureAuthSessionScope();
+    if (login && !isAuthSessionScopeCurrent(login)) return;
+    return (id, tenant) => {
+      if (!id || existing.has(id) || data.sessionEpoch !== epoch || !data.auth?.uuid) return;
+      const account = scope(data);
+      if (!account || !isAuthSessionScopeCurrent(service)) return;
+      const binding = getAuthSessionBinding(data.auth);
+      if (login && (binding?.scope !== login || !binding.isCurrent())) return;
+      if (uuid) {
+        if (data.auth.uuid !== uuid) return;
+      } else {
+        // loadGatewayUser replaces the AuthData object while preserving the
+        // login scope. Require the resolved profile and the same tenant's card.
+        if (!data.isAuthCommitted || data.user?.id !== data.auth.uuid || !tenant
+          || data.device?.dict?.[id]?.tenantId !== tenant) return;
+      }
+      pending.set(data, { account, epoch, device: id, until: Date.now() + 30 * 60_000 });
+    };
+  } catch { return undefined; }
 }
 
 function current(data: DataService, offer: Offer, id: string, device?: BlinkerDevice): boolean {
