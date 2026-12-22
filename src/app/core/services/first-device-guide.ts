@@ -47,19 +47,38 @@ function current(data: DataService, offer: Offer, id: string, device?: BlinkerDe
     && config.isShared === false && !config.disabled && !config.isPreview && config.canEditConsole !== false;
 }
 
-/** The returned guard also covers dismissal after an account or device change. */
-export function takeNewDeviceOffer(data: DataService, id: string, device: BlinkerDevice): (() => boolean) | undefined {
+export interface DeviceGuideOffer {
+  current(): boolean;
+  dismiss(): boolean;
+}
+
+// Looking up an offer must be reversible. Ionic can mount a component before a
+// cancelled navigation, and inventory refreshes replace the host device object.
+// Only explicit dismissal or completion marks the offer as shown.
+export function newDeviceOffer(data: DataService, id: string, device: BlinkerDevice): DeviceGuideOffer | undefined {
   const offer = pending.get(data);
   if (!offer || offer.device !== id) return;
-  pending.delete(data);
-  if (Date.now() >= offer.until || !current(data, offer, id, device)) return;
-  const shown = seen.get(data) ?? new Set<string>();
-  if (shown.has(offer.account)) return;
+  if (Date.now() >= offer.until || !current(data, offer, id, device)) {
+    pending.delete(data);
+    return;
+  }
+  if (seen.get(data)?.has(offer.account)) return;
   try {
     if (localStorage.getItem(offer.account) === 'shown') return;
-    localStorage.setItem(offer.account, 'shown');
-  } catch { /* Storage may be unavailable. Still offer only once per app run. */ }
-  shown.add(offer.account);
-  seen.set(data, shown);
-  return () => current(data, offer, id, device);
+  } catch { /* The in-memory marker still works when persistent storage is unavailable. */ }
+
+  const active = () => pending.get(data) === offer && current(data, offer, id, device);
+  return {
+    current: active,
+    dismiss() {
+      if (!active()) return false;
+      pending.delete(data);
+      const shown = seen.get(data) ?? new Set<string>();
+      shown.add(offer.account);
+      seen.set(data, shown);
+      try { localStorage.setItem(offer.account, 'shown'); }
+      catch { /* Keep the in-memory marker for this run. */ }
+      return true;
+    },
+  };
 }

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import type { DataService } from '../core/services/data.service';
-import { prepareDeviceGuide, rememberNewDevice, takeNewDeviceOffer } from '../core/services/first-device-guide';
+import { prepareDeviceGuide, rememberNewDevice, newDeviceOffer } from '../core/services/first-device-guide';
 import { homeCardStyle, saveHomeCardStyle } from '../core/services/home-card-style';
 import { FirstPanelGuideComponent, guideExamples } from './first-panel-guide';
 
@@ -52,16 +52,16 @@ describe('first panel after a new device is added', () => {
 
   it('does not infer a new device from a route, existing inventory, or wrong Wi-Fi confirmation', () => {
     const { data, source, device } = fixtureData();
-    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
     const confirm = prepareDeviceGuide(data, id)!;
     confirm('another');
-    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
     source.device.list.push(id);
     expect(prepareDeviceGuide(data, id)).toBeUndefined();
     confirm(id);
-    expect(takeNewDeviceOffer(data, 'another', device)).toBeUndefined();
-    expect(takeNewDeviceOffer(data, id, device)?.()).toBe(true);
-    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    expect(newDeviceOffer(data, 'another', device)).toBeUndefined();
+    expect(newDeviceOffer(data, id, device)?.dismiss()).toBe(true);
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
   });
 
   it.each([{ isShared: true }, { disabled: true }, { isPreview: true }, { canEditConsole: false }, { mode: 'mqtt' }])(
@@ -69,7 +69,7 @@ describe('first panel after a new device is added', () => {
       const { data, device } = fixtureData();
       rememberNewDevice(data, id);
       Object.assign(device.config, config);
-      expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+      expect(newDeviceOffer(data, id, device)).toBeUndefined();
     });
 
   it('retires the offer on a profile change before completion or after presentation', () => {
@@ -77,11 +77,27 @@ describe('first panel after a new device is added', () => {
     const confirm = prepareDeviceGuide(data, id)!;
     source.sessionEpoch++;
     confirm(id);
-    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
     rememberNewDevice(data, id);
-    const current = takeNewDeviceOffer(data, id, device)!;
+    const current = newDeviceOffer(data, id, device)!;
     source.auth.uuid = 'other';
-    expect(current()).toBe(false);
+    expect(current.current()).toBe(false);
+    expect(current.dismiss()).toBe(false);
+  });
+
+  it('reoffers an untouched invitation after catalogue replacement and retires its old callbacks', () => {
+    const { data, source, device } = fixtureData();
+    rememberNewDevice(data, id);
+    const initial = newDeviceOffer(data, id, device)!;
+    expect(initial.current()).toBe(true);
+    const refreshed = source.device.dict[id] = { ...device } as BlinkerDevice;
+    expect(initial.current()).toBe(false);
+    expect(initial.dismiss()).toBe(false);
+    const current = newDeviceOffer(data, id, refreshed)!;
+    expect(current.current()).toBe(true);
+    expect(current.dismiss()).toBe(true);
+    expect(current.dismiss()).toBe(false);
+    expect(newDeviceOffer(data, id, refreshed)).toBeUndefined();
   });
 
   it('offers once per account and discards stale add actions', () => {
@@ -90,12 +106,12 @@ describe('first panel after a new device is added', () => {
     const time = vi.spyOn(Date, 'now').mockReturnValue(now);
     rememberNewDevice(data, id);
     time.mockReturnValue(now + 30 * 60_000);
-    expect(takeNewDeviceOffer(data, id, device)).toBeUndefined();
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
     rememberNewDevice(data, id);
-    expect(takeNewDeviceOffer(data, id, device)?.()).toBe(true);
+    expect(newDeviceOffer(data, id, device)?.dismiss()).toBe(true);
     const restored = { ...source } as unknown as DataService;
     rememberNewDevice(restored, id);
-    expect(takeNewDeviceOffer(restored, id, device)).toBeUndefined();
+    expect(newDeviceOffer(restored, id, device)).toBeUndefined();
   });
 
   it('uses automatic mappings while excluding hidden endpoints, stored values, stale schemas and revoked devices', () => {
@@ -125,6 +141,48 @@ describe('first panel after a new device is added', () => {
     panel.dismissed();
     expect(closed).toHaveBeenCalledWith(undefined);
     expect(homeCardStyle()).toBe(initialStyle);
+  });
+
+  it('switches an open demo to live capabilities and keeps the chosen placement through state updates', async () => {
+    await TestBed.configureTestingModule({ imports: [FirstPanelGuideComponent] })
+      .overrideComponent(FirstPanelGuideComponent, { remove: { imports: [IonModal] }, add: { imports: [ModalBodyComponent] } })
+      .compileComponents();
+    const fixture = TestBed.createComponent(FirstPanelGuideComponent);
+    const panel = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    fixture.componentRef.setInput('device', fixtureData().device);
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.invite .accent')!.click();
+    fixture.detectChanges();
+    expect(root.textContent).toContain('内置示例');
+    const update = (next: DeviceUiSnapshot) => {
+      fixture.componentRef.setInput('snapshot', next);
+      fixture.detectChanges();
+    };
+    update({ ...snapshot, fromCache: true });
+    expect(panel.matched).toBe(false);
+    update(snapshot);
+    expect(root.textContent).toContain('按设备能力演示');
+    expect(root.textContent).toContain('电源开关');
+    expect(root.textContent).not.toContain('never copy endpoint contents');
+    expect(panel.tiles.length).toBe(2);
+    const labels = () => Array.from(root.querySelectorAll('.tile-label'), tile => tile.textContent);
+    const initial = labels();
+    expect(initial).toHaveLength(2);
+    root.querySelector<HTMLButtonElement>('.demo')!.click();
+    fixture.detectChanges();
+    const rearranged = panel.tiles;
+    expect(labels()).toEqual(initial.slice().reverse());
+    update({ ...snapshot, stateRevision: 2 });
+    expect(panel.moved).toBe(true);
+    expect(panel.tiles).toBe(rearranged);
+    expect(labels()).toEqual(initial.slice().reverse());
+    update({ ...snapshot, manifestRevision: 2, endpoints: snapshot.endpoints.slice(0, 1) });
+    expect(panel.moved).toBe(false);
+    expect(panel.tiles).toEqual([{ type: 'switch', label: '电源开关' }]);
+    update({ ...snapshot, accessInvalidated: true });
+    expect(root.textContent).toContain('内置示例');
+    expect(root.textContent).not.toContain('电源开关');
   });
 
   it('shows the new editor, separate legacy options, and commits only on explicit completion', async () => {

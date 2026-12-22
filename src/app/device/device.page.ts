@@ -1,5 +1,5 @@
 import { FirstPanelGuideComponent, type GuideChoice } from './first-panel-guide';
-import { takeNewDeviceOffer } from '../core/services/first-device-guide';
+import { newDeviceOffer, type DeviceGuideOffer } from '../core/services/first-device-guide';
 import { saveHomeCardStyle } from '../core/services/home-card-style';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import { canEditConsole } from '../core/services/device-console.service';
@@ -113,7 +113,7 @@ interface LoadedDeviceComponent {
 })
 
 export class DevicePage implements OnInit, OnDestroy {
-  private guideGuard?: () => boolean;
+  private guideGuard?: DeviceGuideOffer;
 
   private get canOfferGuide(): boolean {
     return this.viewActive && !this.subscriptions.closed && this.deviceComponent === 'DeviceV2'
@@ -123,17 +123,17 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   private checkNewDevice(): void {
-    if (!this.canOfferGuide || !this.device || this.guideGuard) return;
-    this.guideGuard = takeNewDeviceOffer(this.dataService, this.id, this.device);
+    if (!this.canOfferGuide || !this.device || this.guideGuard?.current()) return;
+    this.guideGuard = newDeviceOffer(this.dataService, this.id, this.device);
     if (this.guideGuard) this.cd.markForCheck();
   }
 
-  get showGuide(): boolean { return !!this.guideGuard?.() && this.canOfferGuide; }
+  get showGuide(): boolean { return !!this.guideGuard?.current() && this.canOfferGuide; }
   get guideSnapshot(): DeviceUiSnapshot | undefined { return this.editablePanel?.snapshot; }
   get guideEditorReady(): boolean { return !!this.editablePanel?.panelEditReady; }
 
   finishGuide(choice?: GuideChoice): void {
-    const allowed = this.showGuide;
+    const allowed = this.canOfferGuide && this.guideGuard?.dismiss();
     this.guideGuard = undefined;
     if (!allowed || !choice) return;
     if (choice.panel === 'legacy' && !this.originalThemeAvailable) return;

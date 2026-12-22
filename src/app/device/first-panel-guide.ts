@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, Output } from '@angular/core';
+import { Component, EventEmitter, Input, OnChanges, Output } from '@angular/core';
 import { IonModal } from '@ionic/angular/standalone';
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
@@ -48,7 +48,7 @@ export function guideExamples(device: BlinkerDevice, snapshot?: DeviceUiSnapshot
   templateUrl: './first-panel-guide.html',
   styleUrl: './first-panel-guide.scss',
 })
-export class FirstPanelGuideComponent {
+export class FirstPanelGuideComponent implements OnChanges {
   @Input({ required: true }) device!: BlinkerDevice;
   @Input() snapshot?: DeviceUiSnapshot;
   @Input() originalAvailable = false;
@@ -68,10 +68,27 @@ export class FirstPanelGuideComponent {
 
   start(): void {
     if (this.open || this.pending) return;
-    const examples = guideExamples(this.device, this.snapshot);
-    this.matched = examples.length > 0;
-    this.tiles = this.matched ? examples : sample.slice();
+    this.refreshExamples();
     this.open = true;
+  }
+
+  ngOnChanges(): void {
+    if (this.open) this.refreshExamples();
+  }
+
+  private refreshExamples(): void {
+    const examples = guideExamples(this.device, this.snapshot);
+    const matched = examples.length > 0;
+    const next = matched ? examples : sample;
+    // State-only messages must not reset the user's example placement or
+    // replay the entrance animation. A new capability set replaces the tiles.
+    if (this.matched === matched && next.length === this.tiles.length && next.every((tile, i) => {
+      const previous = this.tiles[this.moved ? next.length - i - 1 : i];
+      return tile.label === previous.label && tile.type === previous.type;
+    })) return;
+    this.moved = false;
+    this.matched = matched;
+    this.tiles = next.slice();
   }
 
   togglePlacement(): void {
