@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -18,7 +18,8 @@ const testPair = bleFirst || args.at(-1) === '--paired-directory';
 if (testPair) args.pop();
 const testHistory = args.at(-1) === '--original-history';
 const testFirst = testHistory || args.at(-1) === '--first-device';
-const testPaste = args.at(-1) === '--sharing-preview';
+const testExisting = args.at(-1) === '--sharing-existing';
+const testPaste = testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
 const testAI = args.at(-1) === '--ai-preview';
 if (testAI) args.pop();
@@ -299,7 +300,9 @@ async function intercept(request) {
     if (result.pastePreview || url.search || JSON.parse(request.postData()).invitationCode !== pastedCode) return deny();
     result.pastePreview = 1;
     return ok({ invitationId: 'invite', state: 'pending', role: 'viewer', commandEndpointKeys: null,
-      expiresAt: Date.now() + 300000, logicalDeviceId: newId, deviceName: '分享预览样例', deviceType: 'diy', currentShare: null });
+      expiresAt: Date.now() + 300000, logicalDeviceId: newId, deviceName: '分享预览样例', deviceType: 'diy',
+        currentShare: testExisting ? { shareId: 'grant-viewer', role: 'viewer', commandEndpointKeys: null,
+          version: 1, state: 'active', createdAt: now, updatedAt: now, revokedAt: null } : null });
   }
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
   if (migrated) return migrated;
@@ -791,6 +794,18 @@ try {
     result.step = 'dismiss paste dialog before invitation confirmation';
     await page.waitForFunction(() => !document.querySelector('ion-alert'));
     assert.equal(result.pastePreview, 1);
+    if (testExisting) {
+      result.step = 'open an existing grant without using another invitation';
+      const actions = '.invitation-page .invitation-actions';
+      await waitText(actions, '直接进入设备');
+      await waitText(actions, '接受并用掉邀请');
+      // The refreshed fixture directory no longer lists the shared device.
+      // Opening must fail closed, with no accept/decline or second preview.
+      await tap(actions + ' ion-button');
+      await waitText(actions + ' .open-error', '暂时无法确认');
+      assert.equal(result.pastePreview, 1);
+      assert.equal(await page.evaluate(() => location.pathname), '/share-invitation');
+    }
     assert.equal(await page.evaluate(() => document.body.innerText.includes('A'.repeat(43))), false);
   }
   if (migration) {
