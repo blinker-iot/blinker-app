@@ -183,6 +183,52 @@ describe('style generation transport', () => {
     expect((await pending).tiles[0].key).toBe('private-key'); expect(onPreview).toHaveBeenCalledTimes(1);
   });
 
+  describe('cumulative component previews', () => {
+    const source = [tile, { ...tile, id: 'fan' }, { ...tile, id: 'pump' }];
+    const power = proposal.widgets[0];
+    const fan = { ...power, id: 'fan', title: '风扇' };
+    const pump = { ...power, id: 'pump', title: '水泵' };
+    const preview = (...widgets: typeof power[]) => line('preview', { summary: '', widgets });
+    const done = (...widgets: typeof power[]) => line('complete', { summary: '完成', widgets });
+
+    it('allows growth across chunks, including a last widget that arrives only at completion', async () => {
+      const events = new Subject<HttpEvent<string>>();
+      const onPreview = vi.fn();
+      const service = new InterfaceGenerationService({ post: () => events } as never);
+      const pending = service.generate('test', source, 'natural', { onPreview });
+      const first = line('start') + preview(power);
+      const more = first + preview(power, fan);
+      for (const partialText of [first, first, more]) {
+        events.next({ type: HttpEventType.DownloadProgress, loaded: partialText.length, partialText });
+      }
+      events.next(new HttpResponse({ body: more + done(power, fan, pump) }));
+      expect((await pending).tiles.map(t => t.id)).toEqual(['power', 'fan', 'pump']);
+      expect(onPreview.mock.calls.map(([view]) => view.tiles.length)).toEqual([1, 2]);
+    });
+
+    it.each([
+      ['replayed preview', preview(power, fan) + done(power, fan)],
+      ['smaller preview', preview(power) + done(power, fan)],
+      ['reordered preview', preview(fan, power, pump) + done(fan, power, pump)],
+      ['renamed preview', preview({ ...power, title: '已更改' }, fan, pump) + done(power, fan, pump)],
+      ['reordered completion', done(fan, power)],
+      ['smaller completion', done(power)],
+      ['changed width', done({ ...power, width: 4 }, fan)],
+      ['changed emphasis', done(power, { ...fan, emphasized: false })],
+    ])('rejects %s before replacing any shown component', async (_label, tail) => {
+      const events = new Subject<HttpEvent<string>>();
+      const onPreview = vi.fn();
+      const service = new InterfaceGenerationService({ post: () => events } as never);
+      const pending = service.generate('test', source, 'natural', { onPreview });
+      const first = line('start') + preview(power, fan);
+      events.next({ type: HttpEventType.DownloadProgress, loaded: first.length, partialText: first });
+      events.next(new HttpResponse({ body: first + tail }));
+      await expect(pending).rejects.toMatchObject({ code: 'INTERFACE_AI_INVALID_RESPONSE' });
+      expect(onPreview).toHaveBeenCalledOnce();
+      expect(events.observed).toBe(false);
+    });
+  });
+
   it('leaves error-response chunks to the authentication interceptor before a successful replay', async () => {
     const events = new Subject<HttpEvent<string>>();
     const pending = new InterfaceGenerationService({ post: () => events } as never).generate('test', [tile]);

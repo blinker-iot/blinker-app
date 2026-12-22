@@ -2,7 +2,7 @@ import { HttpClient, HttpEventType } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
-import { InterfaceTile, validateProposal } from './interface-draft';
+import { type InterfaceProposal, InterfaceTile, validateProposal } from './interface-draft';
 import { UiTheme } from '../../../core/device-v2/ui-theme';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { draftProposal, validateWorkflowResult, workflowDefaults, workflowManifest, workflowProgress } from './interface-workflow';
@@ -58,6 +58,7 @@ export class InterfaceGenerationService {
       let observed = '';
       let records = 0;
       let result: InterfaceGenerationResult | undefined;
+      let previewed: InterfaceProposal['widgets'] = [];
       let stageSeen = false;
       let draftConfiguration: unknown;
       let settled = false;
@@ -142,11 +143,22 @@ export class InterfaceGenerationService {
             continue;
           }
 
-          if (event.type === 'preview') {
-            const preview = validateProposal(event.data, tiles);
-            options.onPreview?.(preview);
-          } else if (event.type === 'complete' || (records === 1 && event.type === undefined && event.data)) {
-            result = validateProposal(event.data, tiles);
+          const preview = event.type === 'preview';
+          if (preview || event.type === 'complete' || (records === 1 && event.type === undefined && event.data)) {
+            const proposal = validateProposal(event.data, tiles);
+            // Both gateways emit growing prefixes. Completion may add a final
+            // batch and a summary, but cannot replace a widget already shown.
+            if ((preview && proposal.tiles.length <= previewed.length) || previewed.some((shown, i) => {
+              const next = proposal.tiles[i];
+              return !next || next.id !== shown.id || next.title !== shown.title
+                || next.width !== shown.width || next.emphasized !== shown.emphasized;
+            })) throw fail('INTERFACE_AI_INVALID_RESPONSE');
+            if (preview) {
+              previewed = proposal.tiles.map(({ id, title, width, emphasized }) => ({ id, title, width, emphasized }));
+              options.onPreview?.(proposal);
+            } else {
+              result = proposal;
+            }
           } else if (event.type !== 'start' || records !== 1) throw fail('INTERFACE_AI_INVALID_RESPONSE');
         }
         consumed = offset;
