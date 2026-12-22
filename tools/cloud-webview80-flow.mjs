@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -16,7 +16,8 @@ if (testInputs) args.pop();
 const bleFirst = args.at(-1) === '--paired-ble-first';
 const testPair = bleFirst || args.at(-1) === '--paired-directory';
 if (testPair) args.pop();
-const testFirst = args.at(-1) === '--first-device';
+const testHistory = args.at(-1) === '--original-history';
+const testFirst = testHistory || args.at(-1) === '--first-device';
 const testPaste = args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
 const testAI = args.at(-1) === '--ai-preview';
@@ -258,6 +259,24 @@ async function intercept(request) {
     }
     if (screenQueries === 2) await refreshGate;
     return ok({ screen: true });
+  }
+  if (testHistory && name === newPath + '/state-history') {
+    const key = url.searchParams.get('key');
+    const from = Number(url.searchParams.get('from'));
+    const to = Number(url.searchParams.get('to'));
+    if (method !== 'GET' || !['temperature', 'pm25'].includes(key) || to - from !== 3600000
+      || url.searchParams.get('limit') !== '50') return deny();
+    (result.chartReads ??= []).push(key);
+    const readings = key === 'temperature' ? [21, 22, 19, 16, 20, 17, 16] : [13, 11, 18, 12];
+    const items = readings.map((value, i) => ({
+      id: String(50 - i), segmentId: '12345678-1234-4234-9234-123456789abc', key, kind: 0, type: 1,
+      state: { type: 1, value, cbor: Buffer.from([value]).toString('base64url') },
+      revision: 50 - i, manifestFingerprint: fingerprint, observedAt: to - (i + 1) * 380000, event: 'change',
+    }));
+    const detail = { logicalDeviceId: newId, from, to, items, nextCursor: null,
+      retention: { maxAgeMs: 2592000000, maxRecords: 10000 },
+      timeBasis: 'serverAcceptedAt', source: 'broker-state', recordedTypes: [0, 1, 2, 3, 4, 5] };
+    return request.respond({ status: 200, headers, body: JSON.stringify({ message: 1000, detail }) });
   }
   if (testFirst && method === 'POST' && (name === '/api/v2/devices' || name === newPath + '/device-key:reveal')) {
     const input = JSON.parse(request.postData());
@@ -714,6 +733,44 @@ try {
     assert.equal(await page.evaluate(() => !!document.querySelector('app-panel-editor')), false);
     assert.equal(result.create, 1);
     assert.equal(result.reveal, 1);
+    if (testHistory) {
+      result.step = 'paste historical fields into a new original panel without querying during edit';
+      const editor = 'app-device:not(.ion-page-hidden) app-imported-layout ';
+      const paste = editor + '.draft-paste app-original-layout-paste';
+      const chart = editor + 'app-original-history';
+      await tap(paste + ' summary');
+      const source = JSON.stringify({ dashboard: [{ type: 'cha', key: 'plot', x: 0, y: 0, cols: 8, rows: 5,
+        key0: 'temperature', t0: '室温', key1: 'pm25', t1: '颗粒物', clr: '#2487d2', clr1: '#188363' }] });
+      await page.type(paste + ' .paste-source', source);
+      await tap(paste + ' .parse-paste');
+      await tap(paste + ' .confirm-paste');
+      await waitText(chart, '颗粒物');
+      assert.equal(await page.$eval(chart + ' select', el => el.disabled), true);
+      await tap(editor + '.save-layout');
+      result.step = 'restore the chart on save, waiting for readable fields';
+      await waitVisible(chart + ' select:enabled');
+      assert.equal(result.chartReads, undefined);
+      result.step = 'draw only the selected state history and switch metric';
+      await page.select(chart + ' select', 'hour');
+      await waitText(chart, '21°C');
+      const points = () => page.$eval(chart + ' polyline', line => line.getAttribute('points').split(' ').length);
+      assert.equal(await points(), 7);
+      await tap(chart + ' .keys button:nth-child(2)');
+      await waitText(chart, '13µg/m³');
+      assert.equal(await points(), 4);
+      assert.deepEqual(result.chartReads, ['temperature', 'pm25']);
+      const bounds = await page.$eval(chart, el => {
+        const svg = el.querySelector('svg').getBoundingClientRect();
+        const select = el.querySelector('select').getBoundingClientRect();
+        return [svg.width, svg.height, select.right, innerWidth];
+      });
+      assert.ok(bounds[0] > 160 && bounds[1] > 30 && bounds[2] <= bounds[3]);
+      result.step = 'return to this page’s live samples without replaying a cloud request';
+      await page.select(chart + ' select', 'live');
+      await waitText(chart, '暂无历史记录');
+      assert.equal(await page.$(chart + ' svg'), null);
+      assert.equal(result.chartReads.length, 2);
+    }
   }
   if (testPaste) {
     result.step = 'open a pasted invitation from home without accepting it';
