@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -20,7 +20,10 @@ const testSeries = args.at(-1) === '--original-series';
 const testHistory = testSeries || args.at(-1) === '--original-history';
 const testFirst = testHistory || args.at(-1) === '--first-device';
 const testExisting = args.at(-1) === '--sharing-existing';
-const testPaste = testExisting || args.at(-1) === '--sharing-preview';
+const legacyPaste = args.at(-1) === '--sharing-paste-legacy';
+const consolePaste = args.at(-1) === '--sharing-paste-console';
+const autoPaste = consolePaste || legacyPaste || args.at(-1) === '--sharing-paste';
+const testPaste = autoPaste || testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
 const manyWidgets = args.at(-1) === '--ai-large';
 const testAI = manyWidgets || args.at(-1) === '--ai-preview';
@@ -307,7 +310,24 @@ async function intercept(request) {
     result.reveal = 1;
     return ok({ logicalDeviceId: newId, locator: newDevice.locator, credentialVersion: 1, deviceKey: 'A'.repeat(43) });
   }
-  if (testPaste && method === 'POST' && name === '/api/v2/share-invitations:preview') {
+  if (consolePaste && method === 'POST' && name === '/api/v2/console-links:resolve') {
+    if (result.memberChecks || JSON.parse(request.postData()).token !== pastedCode) return deny();
+    result.memberChecks = 1;
+    // Public viewers have no grant in their device directory.
+    return request.respond({ status: 404, headers, body: JSON.stringify({ status: 404, code: 'DEVICE_NOT_FOUND' }) });
+  }
+  if (consolePaste && method === 'POST' && name === '/api/v2/console-view-sessions') {
+    if (result.consoleViews || JSON.parse(request.postData()).token !== pastedCode) return deny();
+    result.consoleViews = 1;
+    return ok({ sessionToken: 'E'.repeat(43), expiresAt: Date.now() + 60000,
+      console: { ...panel, name: '多人查看样例', logicalDeviceId: newId } });
+  }
+  if (consolePaste && method === 'GET' && name === '/api/v2/console-view-sessions/current/events') {
+    result.streamRequested = true;
+    return request.respond({ status: 200, headers: { ...headers, 'Content-Type': 'text/event-stream' },
+      body: ': connected\n\n' });
+  }
+  if (testPaste && !consolePaste && method === 'POST' && name === '/api/v2/share-invitations:preview') {
     if (result.pastePreview || url.search || JSON.parse(request.postData()).invitationCode !== pastedCode) return deny();
     result.pastePreview = 1;
     return ok({ invitationId: 'invite', state: 'pending', role: 'viewer', commandEndpointKeys: null,
@@ -348,6 +368,10 @@ async function intercept(request) {
       return ok(alarm);
     }
     if (name === '/api/v2/messages/unread-summary') {
+      // On a filtered list the summary also includes other categories.
+      if (testAlarmScroll) return ok(alarm.unread
+        ? { total: 2, categories: { device_alarm: 1, device_sharing: 1 }, beforeCursor: 'test-alarm' }
+        : { total: 1, categories: { device_sharing: 1 }, beforeCursor: 'test-share' });
       return ok(alarm.unread ? { total: 1, categories: { device_alarm: 1 }, beforeCursor: 'test-alarm' }
         : { total: 0, categories: {}, beforeCursor: null });
     }
@@ -804,15 +828,44 @@ try {
     await tap('.device-add-menu button:nth-child(3)');
     await waitVisible('ion-alert input');
     await page.waitForFunction(() => window.pasteShown);
-    result.step = 'enter the synthetic link and read the preview';
-    await page.type('ion-alert input', 'diandeng://share/' + pastedCode);
-    assert.equal(await page.$eval('ion-alert input', el => el.value.length), pastedCode.length + 'diandeng://share/'.length);
-    await tap('ion-alert .alert-button:not(.alert-button-role-cancel)');
-    await waitText('.invitation-page #device-title', '分享预览样例');
-    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), '/share-invitation');
-    result.step = 'dismiss paste dialog before invitation confirmation';
+    const link = (consolePaste ? 'diandeng://console/' : 'diandeng://share/') + pastedCode;
+    if (autoPaste) {
+      result.step = 'paste a complete link into the active Ionic prompt without tapping Open';
+      // Emulate the input events at the real Ionic field. Never read the OS clipboard.
+      await page.$eval('ion-alert input', (field, link, legacy) => {
+        field.focus();
+        const transfer = new DataTransfer();
+        transfer.setData('text/plain', link);
+        const didPaste = field.dispatchEvent(new ClipboardEvent('paste', {
+          bubbles: true, cancelable: true, clipboardData: transfer,
+        }));
+        if (!didPaste) throw new Error('paste was consumed before field insertion');
+        field.value = link;
+        field.dispatchEvent(legacy ? new Event('input', { bubbles: true })
+          : new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: link }));
+      }, link, legacyPaste);
+    } else {
+      result.step = 'type the synthetic link and keep manual confirmation';
+      await page.type('ion-alert input', link);
+      assert.equal(await page.$eval('ion-alert input', el => el.value.length), link.length);
+      assert.equal(result.pastePreview, undefined);
+      await tap('ion-alert .alert-button:not(.alert-button-role-cancel)');
+    }
+    if (consolePaste) {
+      result.step = 'display the public console as a viewer without claiming an invitation';
+      await waitText('app-shared-console .name', '多人查看样例');
+      await waitText('app-shared-console .state', '仅查看');
+      assert.equal(result.memberChecks, 1);
+      assert.equal(result.consoleViews, 1);
+      assert.equal(result.streamRequested, true);
+      assert.equal(result.pastePreview, undefined);
+    } else {
+      await waitText('.invitation-page #device-title', '分享预览样例');
+      assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), '/share-invitation');
+      assert.equal(result.pastePreview, 1);
+    }
+    result.step = 'dismiss the sharing prompt without accepting an invitation';
     await page.waitForFunction(() => !document.querySelector('ion-alert'));
-    assert.equal(result.pastePreview, 1);
     if (testExisting) {
       result.step = 'open an existing grant without using another invitation';
       const actions = '.invitation-page .invitation-actions';
@@ -1186,6 +1239,9 @@ try {
     await waitVisible('.message-item:last-child:not(.is-unread) .message-open');
     if (testAlarmScroll) {
       await sleep(300);
+      await waitText('.message-summary strong', '全部分类共 1 条未读');
+      await waitText('.category-unread-badge', '分享 1');
+      assert.equal(await page.$eval('.message-filters [aria-pressed=true]', el => el.innerText.trim()), '设备报警');
       result.positions.readBack = await position();
       assert.ok(Math.abs(result.positions.list.top - result.positions.readBack.top) < 4);
     }
