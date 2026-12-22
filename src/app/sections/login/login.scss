@@ -277,6 +277,19 @@ i {
   font-weight: 500;
 }
 
+.form-box .input-box.with-email-benefits { margin-bottom: 5px; }
+
+.email-field-benefits {
+  margin: 0 0 12px;
+  padding-inline: 4px;
+  width: 100%;
+  text-align: start;
+  color: $text-secondary;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
 .registration-intro {
   width: 100%;
   text-align: center;

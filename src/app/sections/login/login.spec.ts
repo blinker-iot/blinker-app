@@ -405,6 +405,27 @@ describe('Login code production template and lifecycle', () => {
     expect(f.notice.showToast).not.toHaveBeenCalled();
   });
 
+  it.each(['China', 'Global'] as const)('associates one membership hint with email login and registration in %s', async region => {
+    const f = await render(region);
+    if (region === 'China') {
+      expect(f.element.querySelector('#email-field-benefits')).toBeNull();
+      f.element.querySelector<HTMLButtonElement>('.email-login-link')!.click(); await f.settle();
+    }
+    const expectEmailHint = () => {
+      expect(f.element.querySelector('input[name=email]')?.getAttribute('aria-describedby')).toBe('email-field-benefits');
+      expect(f.element.querySelector('#email-field-benefits')?.textContent).toContain('ACCOUNT.EMAIL_BENEFITS');
+      expect(f.element.textContent?.match(/ACCOUNT\.EMAIL_BENEFITS/g)).toHaveLength(1);
+    };
+    expectEmailHint();
+    f.element.querySelector<HTMLButtonElement>('.registration-switch')!.click(); await f.settle();
+    expectEmailHint();
+    if (region === 'China') {
+      f.element.querySelector<HTMLButtonElement>('.registration-methods button')!.click(); await f.settle();
+      expect(f.element.querySelector('input[name=phone]')).toBeTruthy();
+      expect(f.element.textContent).not.toContain('ACCOUNT.EMAIL_BENEFITS');
+    }
+  });
+
   it.each(['China', 'Global'] as const)('registers via the existing code flow with explicit consent in %s', async region => {
     const f = await render(region);
     const phone = region === 'China';
@@ -1365,6 +1386,8 @@ describe('social login page availability', () => {
     f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
     await f.settle();
     expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('input[name=email]')?.hasAttribute('aria-describedby')).toBe(false);
+    expect(f.element.textContent).not.toContain('ACCOUNT.EMAIL_BENEFITS');
     expect(f.element.querySelector('.login-tip')?.textContent?.trim()).toBe('ACCOUNT.WECHAT_BIND_TIP');
     expect(f.element.querySelector('.social-buttons')).toBeNull();
     f.page.code = '123456';

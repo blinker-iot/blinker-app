@@ -88,7 +88,8 @@
           {{ 'ACCOUNT.RETRY_SESSION' | translate }}
         </button>
       }
-      <div class="input-box">
+      @let showEmailBenefits = method === 'email' && !wechatNeedsBinding;
+      <div class="input-box" [class.with-email-benefits]="showEmailBenefits">
         @if (method === 'phone') {
         <div class="item-img">
           <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>
@@ -116,11 +117,15 @@
           name="email"
           autocomplete="email"
           [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
+          [attr.aria-describedby]="showEmailBenefits ? 'email-field-benefits' : null"
           [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.EMAIL' | translate}}"
         />
         }
       </div>
+      @if (showEmailBenefits) {
+        <p class="email-field-benefits" id="email-field-benefits">{{ 'ACCOUNT.EMAIL_BENEFITS' | translate }}</p>
+      }
       @let codeLabel = codeHint | translate: { duration: codeDuration };
       <div class="input-box code-box">
         <div class="item-img">
