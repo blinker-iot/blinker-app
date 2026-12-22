@@ -94,7 +94,13 @@
         <strong>正在加载消息详情</strong>
       </div>
     } @else if (detailItem) {
-        @if (detailError) {
+        @if (expiryUnconfirmed()) {
+        <div class="status-banner" role="status" data-testid="message-expiry-unconfirmed">
+          <i class="fa-light fa-clock" aria-hidden="true"></i>
+          <span>暂时无法确认消息是否已过期，以下是上次加载的内容。</span>
+          <button type="button" [disabled]="openingInvitation" (click)="retryExpiry()">重新核对</button>
+        </div>
+        } @else if (detailError) {
         <div class="status-banner status-banner--error" role="alert">
           <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
           <span>{{ detailError }}</span>
@@ -118,7 +124,7 @@
         </time>
         <p>{{ detailBody }}</p>
 
-        @if (detailItem.action?.type === 'share_invitation' && !detailError) {
+        @if (detailItem.action?.type === 'share_invitation' && !detailError && !expiryUnconfirmed()) {
         <ion-button [disabled]="openingInvitation || confirmingRead" (click)="openInvitation()" data-testid="message-invitation-action">
           {{ openingInvitation ? '正在核对邀请' : '查看设备分享邀请' }}
         </ion-button>

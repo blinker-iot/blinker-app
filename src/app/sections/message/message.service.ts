@@ -1,6 +1,6 @@
 import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
 import { Injectable, NgZone, signal } from '@angular/core';
-import { filter, firstValueFrom, take, tap, timeout, TimeoutError } from 'rxjs';
+import { filter, firstValueFrom, Subject, take, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
   AilyResponse,
@@ -73,8 +73,12 @@ export class MessageService {
   private detailRevision = 0;
   private expirationTimer?: ReturnType<typeof setTimeout>;
   private expirationEpoch = 0;
-  private readonly expirationChecks = new Map<string, Promise<boolean>>();
-  private lastExpiration?: { key: string; at: number; missing: boolean };
+  // A recovered first page is a reason to recheck an inconclusive expiry,
+  // never proof that an off-page notification no longer exists.
+  private readonly inboxRefreshed = new Subject<void>();
+  readonly inboxRefreshed$ = this.inboxRefreshed.asObservable();
+  private readonly expirationChecks = new Map<string, Promise<boolean | null>>();
+  private lastExpiration?: { key: string; at: number; missing: boolean | null };
   private readonly expirationAttempts = new WeakSet<MessageItem>();
   private initialized = false;
   private restoredEpoch?: number | null;
@@ -252,6 +256,7 @@ export class MessageService {
       this.currentFilters = normalizedFilters;
       this.loaded = true;
       this.scheduleExpiration();
+      if (this.canRefreshInBackground()) this.inboxRefreshed.next();
     } catch (error) {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
       // Commit the new selection only when its first page succeeds. Keep the
@@ -573,9 +578,11 @@ export class MessageService {
 
   // A linked detail need not be on the loaded page. Share its in-flight
   // availability check without opening the message or marking it read.
-  recheckExpiration(item: MessageItem): Promise<boolean> {
+  // true = confirmed missing, false = still visible or replaced, null = unconfirmed.
+  recheckExpiration(item: MessageItem, retryCurrent?: () => boolean): Promise<boolean | null> {
     this.syncSession();
-    if (!this.canRefreshInBackground() || !item.expiresAt || !Number.isSafeInteger(item.expiresAt)
+    if (!this.canRefreshInBackground()) return Promise.resolve(null);
+    if (!item.expiresAt || !Number.isSafeInteger(item.expiresAt)
       || item.expiresAt <= 0 || item.expiresAt > Date.now()) return Promise.resolve(false);
     const key = JSON.stringify([item.id, item.expiresAt]);
     const listed = this.currentItems().find(row => row.id === item.id);
@@ -586,10 +593,11 @@ export class MessageService {
     // Two timers can run in separate tasks, with a fast GET fully settled
     // between them. Never reuse a missing result over a newly listed row.
     const last = this.lastExpiration;
-    if (last?.key === key && (!last.missing || !listed) && performance.now() - last.at < 1000) {
+    if (last?.key === key && !(retryCurrent && last.missing === null) &&
+        (!last.missing || !listed) && performance.now() - last.at < 1000) {
       return Promise.resolve(last.missing);
     }
-    const check = this.confirmExpiration(item, this.requestContext()).then(missing => {
+    const check = this.confirmExpiration(item, this.requestContext(), retryCurrent).then(missing => {
       if (this.expirationChecks.get(key) === check) {
         this.expirationChecks.delete(key);
         this.lastExpiration = { key, at: performance.now(), missing };
@@ -600,16 +608,21 @@ export class MessageService {
     return check;
   }
 
-  private async confirmExpiration(item: MessageItem, context: RequestContext): Promise<boolean> {
+  private async confirmExpiration(
+    item: MessageItem, context: RequestContext, retryCurrent?: () => boolean,
+  ): Promise<boolean | null> {
     const epoch = this.expirationEpoch;
     try {
-      await firstValueFrom(this.http.get(API.MESSAGE.DETAIL(item.id)).pipe(timeout(15000)));
-      return false;
+      const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
+        API.MESSAGE.DETAIL(item.id),
+      ).pipe(timeout(15000)));
+      if (retryCurrent && !retryCurrent()) return null;
+      return response?.status === 200 && response.data?.id === item.id ? false : null;
     } catch (error) {
-      if (!this.messageMissing(error)
-        || epoch !== this.expirationEpoch || !this.isCurrent(context) || !this.canRefreshInBackground()) return false;
+      if (epoch !== this.expirationEpoch || !this.isCurrent(context) || !this.canRefreshInBackground()) return false;
       const listed = this.currentItems().find(row => row.id === item.id);
       if (listed && listed.expiresAt !== item.expiresAt) return false;
+      if (!this.messageMissing(error) || (retryCurrent && !retryCurrent())) return null;
       this.removeLocalItem(item.id);
       void this.refreshUnreadSummary(true).catch(() => undefined);
       return true;

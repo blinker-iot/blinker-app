@@ -18,7 +18,7 @@ import {
   Platform,
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
-import { Subscription } from 'rxjs';
+import { Subscription, take } from 'rxjs';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
@@ -68,6 +68,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private visibilitySubscription?: Subscription;
   private expiryTimer?: ReturnType<typeof setTimeout>;
   private expiryChecked = false;
+  private expiryRecovery?: Subscription;
+  readonly expiryUnconfirmed = signal(false);
   private readonly expiryCheck = signal<{ item: MessageItem } | null>(null);
   private destroyed = false;
   private visible = true;
@@ -94,6 +96,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   set detailItem(item: MessageItem | null) {
     this.cancelExpiry();
+    this.expiryRecovery?.unsubscribe();
+    this.expiryUnconfirmed.set(false);
     this.expiryChecked = false;
     this.currentDetail.set(item);
     this.detailEpoch = this.messageService.sessionEpoch;
@@ -262,16 +266,34 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     else schedule();
   }
 
+  retryExpiry(): void {
+    const item = this.detailItem;
+    if (!item || !this.expiryUnconfirmed() || !this.foreground || !this.visible || this.destroyed ||
+        this.detailLoading || this.openingInvitation || (this.routeMessageId && this.routeMessageId !== item.id)) return;
+    this.expiryRecovery?.unsubscribe();
+    void this.checkExpiry(item, this.detailRequestId, this.detailEpoch);
+  }
+
   private async checkExpiry(item: MessageItem, request: number, epoch: number): Promise<void> {
     const check = { item };
     this.expiryCheck.set(check);
-    // The phone clock is only a hint. Offline or still visible means keep the
-    // detail without polling or issuing another read receipt.
-    const missing = await this.messageService.recheckExpiration(item);
+    const retry = this.expiryUnconfirmed();
+    const current = () => this.expiryCheck() === check && this.currentRequest(request, epoch)
+      && this.detailItem === item && this.foreground;
+    const missing = await (retry ? this.messageService.recheckExpiration(item, current)
+      : this.messageService.recheckExpiration(item));
     if (this.expiryCheck() !== check) return;
     this.expiryCheck.set(null);
     if (!this.currentRequest(request, epoch) || this.detailItem !== item || !this.foreground) return;
     this.expiryChecked = true;
+    this.expiryUnconfirmed.set(missing === null);
+    if (missing === null && !retry) {
+      // Share one recovery opportunity across resume, push and manual list
+      // refresh. Subsequent failures leave only the explicit read-only check.
+      this.expiryRecovery = this.messageService.inboxRefreshed$.pipe(take(1)).subscribe(() => {
+        if (this.currentRequest(request, epoch) && this.detailItem === item) this.retryExpiry();
+      });
+    }
     if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.closeDetail();
     this.actionError = '该消息已不可用，列表已更新';
@@ -352,6 +374,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ionViewWillLeave(): void {
     this.visible = false;
+    this.expiryRecovery?.unsubscribe();
     this.deferredRead = undefined;
     this.cancelExpiry();
     // Ionic may retain this component. A pending GET must never turn into an
@@ -588,7 +611,8 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async openInvitation(): Promise<void> {
     const item = this.detailItem;
-    if (this.openingInvitation || this.detailLoading || this.detailError || !item?.action || !this.visible || !this.foreground || this.destroyed) return;
+    if (this.openingInvitation || this.expiryUnconfirmed() || this.detailLoading || this.detailError ||
+        !item?.action || !this.visible || !this.foreground || this.destroyed) return;
     const request = this.detailRequestId, epoch = this.messageService.sessionEpoch;
     const active = { request, epoch };
     const started = Date.now();

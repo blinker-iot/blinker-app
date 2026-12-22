@@ -912,6 +912,26 @@ describe('MessagePage', () => {
       expect(service.deleteMessage).not.toHaveBeenCalled();
     });
 
+    it('labels unconfirmed content, pauses invitation actions and retries without reading an unread message', async () => {
+      page.detailItem = message({ expiresAt: Date.now(), unread: true, type: 'share.invitation',
+        action: { type: 'share_invitation', invitationId: 'A'.repeat(22) } });
+      service.recheckExpiration.mockResolvedValueOnce(null).mockResolvedValueOnce(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      fixture.detectChanges();
+      const status = fixture.nativeElement.querySelector('[data-testid="message-expiry-unconfirmed"]');
+      expect(status.textContent).toContain('上次加载');
+      expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
+      await page.openInvitation();
+      status.querySelector('button').click();
+      await vi.advanceTimersByTimeAsync(0);
+      fixture.detectChanges();
+      expect(service.recheckExpiration).toHaveBeenCalledTimes(2);
+      expect(page.detailItem?.unread).toBe(true);
+      expect(page.expiryUnconfirmed()).toBe(false);
+      expect(service.getMessage).not.toHaveBeenCalled();
+      expect(service.markRead).not.toHaveBeenCalled();
+    });
+
     it('closes a server-confirmed missing detail outside the list only after the grace period', async () => {
       const item = message({ expiresAt: Date.now() + 100 });
       page.detailItem = item;
@@ -1212,6 +1232,7 @@ function createMessageService() {
     loadMore: vi.fn().mockResolvedValue(undefined),
     refresh: vi.fn().mockResolvedValue(undefined),
     getMessage: vi.fn().mockResolvedValue(null),
+    inboxRefreshed$: EMPTY,
     recheckExpiration: vi.fn().mockResolvedValue(false),
     markRead: vi.fn().mockResolvedValue(null),
     markAllRead: vi.fn().mockResolvedValue(null),

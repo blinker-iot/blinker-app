@@ -29,6 +29,7 @@ function inbox() {
   const session = { auth: {} as object | null, sessionEpoch: 1, authDataExpire: new Subject<boolean>(),
     authRestoreCompleted: new BehaviorSubject(true), userDataLoader: new BehaviorSubject(true) };
   const active = new BehaviorSubject(true), messageIds$ = new Subject<string>();
+  const inboxRecovered$ = new Subject<() => boolean>();
   const server = { items: [item('first')], online: true,
     override: (_: HttpRequest<unknown>): Observable<HttpEvent<unknown>> | undefined => undefined };
   const calls: Array<{method: string; url: string; epoch: number; body: unknown}> = [];
@@ -55,7 +56,7 @@ function inbox() {
     },
   });
   const service = new MessageService(client, session as never, {active} as never,
-    { messageIds$, inboxRecovered$: new Subject<() => boolean>() } as never);
+    { messageIds$, inboxRecovered$ } as never);
   const queryParamMap = new BehaviorSubject(convertToParamMap({}));
   const routeTo = (messageId: string) => queryParamMap.next(convertToParamMap({messageId}));
   const router = { navigate: vi.fn(async () => { queryParamMap.next(convertToParamMap({})); return true; }) };
@@ -70,7 +71,7 @@ function inbox() {
     session.authDataExpire.next(true);
     server.items = [item('other')];
   };
-  return { enter, calls, session, active, messageIds$, server, service, routeTo, changeAccount, router };
+  return { enter, calls, session, active, messageIds$, inboxRecovered$, server, service, routeTo, changeAccount, router };
 }
 
 describe('MessagePage with MessageService', () => {
@@ -80,7 +81,7 @@ describe('MessagePage with MessageService', () => {
       await tick();
       const revoked = {
         ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
-        title: '设备共享已撤销', body: '小林已撤销对“客厅温湿度计”的共享。',
+        title: '设备共享已撤销', body: '设备所有者「小林」已撤销「客厅温湿度计」的共享。',
         // Stale invitation metadata must not turn a revocation into an action.
         action: { type: 'share_invitation' as const, invitationId: 'A'.repeat(22) },
       };
@@ -94,6 +95,7 @@ describe('MessagePage with MessageService', () => {
       expect(page.detailItem).toMatchObject({
         id: revoked.id, type: 'share.revoked', body: revoked.body, action: null, unread: false,
       });
+      expect(page.detailBody).toBe(revoked.body);
       await page.openInvitation();
       expect(f.router.navigate).not.toHaveBeenCalled();
       expect(f.calls.filter(c => c.method !== 'GET').map(c => c.url)).toEqual([api.READ(revoked.id)]);
@@ -130,6 +132,99 @@ describe('MessagePage with MessageService', () => {
       f.service.reset();
       vi.useRealTimers();
     }
+  });
+
+  describe('revocation detail expired while offline', () => {
+    beforeEach(() => { vi.useFakeTimers(); });
+    afterEach(() => { vi.useRealTimers(); });
+
+    async function expiredLink() {
+      const f = inbox();
+      const revoked = { ...item('revoked'), type: 'share.revoked', category: 'device_sharing',
+        body: '设备所有者「小林」已撤销「阳台灯」的共享。', unread: false, readAt: Date.now(), expiresAt: Date.now() + 100 };
+      f.server.items.push(revoked);
+      f.routeTo(revoked.id);
+      const page = f.enter();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.detailBody).toBe(revoked.body);
+      f.server.online = false;
+      f.server.items.pop();
+      f.calls.length = 0;
+      await vi.advanceTimersByTimeAsync(1100);
+      expect(page.expiryUnconfirmed()).toBe(true);
+      expect(page.detailBody).toBe(revoked.body);
+      expect(f.calls.map(c => c.url)).toEqual([api.DETAIL(revoked.id)]);
+      f.calls.length = 0;
+      f.server.online = true;
+      return { ...f, page, revoked, close: () => { page.ngOnDestroy(); f.service.reset(); } };
+    }
+
+    const missing = () => new HttpErrorResponse({ status: 404, error: { errorCode: 'MESSAGE_NOT_FOUND' } });
+
+    it.each(['resume', 'reconnect'])('confirms absence once after %s, even inside the duplicate window', async source => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail ? throwError(missing) : undefined;
+        if (source === 'resume') { f.active.next(false); f.active.next(true); }
+        else f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.page.detailItem).toBeNull();
+        expect(f.page.actionError).toContain('已不可用');
+        expect(f.page.messages.map(row => row.id)).toEqual(['first']);
+        expect(f.page.messages[0].unread).toBe(true);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
+    it('keeps an inconclusive retry manual across more reconnects and never marks read', async () => {
+      const f = await expiredLink();
+      try {
+        const detail = api.DETAIL(f.revoked.id);
+        f.server.override = req => req.url === detail ? throwError(() => new HttpErrorResponse({ status: 404 })) : undefined;
+        for (let n = 0; n < 3; n++) {
+          f.inboxRecovered$.next(() => true);
+          await vi.advanceTimersByTimeAsync(30000);
+        }
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(1);
+        expect(f.page.expiryUnconfirmed()).toBe(true);
+        expect(f.page.detailBody).toBe(f.revoked.body);
+        f.server.override = req => req.url === detail ? of(response(f.revoked)) : undefined;
+        f.page.retryExpiry();
+        f.page.retryExpiry();
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(f.calls.filter(c => c.url === detail)).toHaveLength(2);
+        expect(f.page.expiryUnconfirmed()).toBe(false);
+        expect(f.page.detailBody).toBe(f.revoked.body);
+        expect(f.calls.every(c => c.method === 'GET')).toBe(true);
+      } finally { f.close(); }
+    });
+
+    it.each(['leave', 'switch', 'replace'])('discards the late retry after %s', async reason => {
+      const f = await expiredLink(), late = new Subject<HttpEvent<unknown>>();
+      try {
+        f.server.override = req => req.url === api.DETAIL(f.revoked.id) ? late : undefined;
+        f.inboxRecovered$.next(() => true);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls.at(-1)?.url).toBe(api.DETAIL(f.revoked.id));
+        if (reason === 'leave') f.page.ionViewWillLeave();
+        if (reason === 'switch') f.changeAccount();
+        if (reason === 'replace') {
+          f.server.items.push({ ...item('new'), unread: false, readAt: Date.now() });
+          f.routeTo('new');
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        const before = f.calls.length;
+        late.error(missing());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(f.calls).toHaveLength(before);
+        expect(f.page.actionError).toBe('');
+        expect(f.router.navigate).not.toHaveBeenCalled();
+        if (reason === 'replace') expect(f.page.detailItem?.id).toBe('new');
+        if (reason === 'switch') expect(f.page.detailItem).toBeNull();
+      } finally { f.close(); }
+    });
   });
 
   it('receives new messages on foreground, opens the requested detail, reads once and reopens it', async () => {

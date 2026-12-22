@@ -18,7 +18,7 @@ import { MessageItem, MessagePage, UnreadSummary } from './message.model';
 import { MessageService } from './message.service';
 
 @Component({ template: '{{ inbox.items[0]?.title }}|{{ inbox.unreadTotal }}' })
-class InboxPreview {
+class InboxPreviewComponent {
   inbox!: MessageService;
 }
 
@@ -898,7 +898,7 @@ describe('MessageService', () => {
         }
         await vi.advanceTimersByTimeAsync(1000);
         httpTesting.expectNone(() => true);
-        expect(await duplicate).toBe(false);
+        expect(await duplicate).toBe(outcome === 'visible' ? false : null);
         expect(service.items).toEqual([item, survivor]);
         expect(service.summary).toEqual(original);
         expect(service.nextCursor).toBe('page-2');
@@ -1020,7 +1020,7 @@ describe('MessageService', () => {
     const initialized = service.init();
     flushFirstPage([], null, { total: 0, categories: {}, beforeCursor: 'old' });
     await initialized;
-    const view = TestBed.createComponent(InboxPreview);
+    const view = TestBed.createComponent(InboxPreviewComponent);
     view.componentInstance.inbox = service;
     view.autoDetectChanges();
     expect(view.nativeElement.textContent).toBe('|0');
