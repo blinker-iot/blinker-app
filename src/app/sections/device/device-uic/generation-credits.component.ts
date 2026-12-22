@@ -5,6 +5,7 @@ import { API } from '../../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../../../core/injectable/server.interceptor';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
 import { DataService } from '../../../core/services/data.service';
+import { accountHint } from '../../../core/model/account-hint';
 
 export function generationCreditScope(data: DataService): string | undefined {
   const auth = data.auth;
@@ -35,7 +36,7 @@ export function availableCredits(body: unknown): string | undefined {
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <div role="status" aria-live="polite" aria-atomic="true">
-      @if (subscription; as plan) { <span>{{ plan }} · </span> }
+      @if (account; as label) { <bdi>{{ label }}</bdi> }
       @if (amount() !== undefined) {
         AI 可用额度 <strong>{{ amount() }}</strong> Credits
       } @else {
@@ -52,6 +53,7 @@ export function availableCredits(body: unknown): string | undefined {
       margin-top: 6px; color: var(--studio-muted); font-size: 12px; line-height: 1.5; }
     div { min-width: 0; overflow-wrap: anywhere; }
     strong { color: var(--studio-ink); font-size: 14px; font-variant-numeric: tabular-nums; }
+    bdi { display: block; font-weight: 500; }
     small { display: block; font-size: 11px; }
     button { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 4px;
       background: transparent; color: var(--studio-accent); font: inherit; }
@@ -68,11 +70,10 @@ export class GenerationCreditsComponent implements OnChanges, OnDestroy {
   readonly pending = signal(false);
   readonly settling = signal(false);
 
-  get subscription(): string {
-    const plan = this.data.user?.subscriptionPlan;
-    if (plan?.status !== 'active') return '';
-    if (plan.name === 'pro_plus') return 'Pro Plus';
-    return plan.name === 'pro' ? 'Pro' : '';
+  get account(): string {
+    if (!this.scope || this.scope !== generationCreditScope(this.data)) return '';
+    const hint = accountHint(this.data.user, this.data.auth?.uuid);
+    return [hint?.tier, hint?.contact].filter(Boolean).join(' · ');
   }
 
   ngOnChanges(): void {

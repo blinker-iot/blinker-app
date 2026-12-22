@@ -25,10 +25,10 @@ import { TabProfileComponent } from './tab-profile';
   imports: [IonApp, IonRouterOutlet],
   template: '<ion-app><ion-router-outlet [animated]="false" /></ion-app>',
 })
-class ProfileNavigationHost {}
+class ProfileNavigationHostComponent {}
 
 @Component({ standalone: true, template: '<p>Share manager test page</p>' })
-class ShareManagerStub {}
+class ShareManagerStubComponent {}
 
 describe('owner share count in the Ionic Profile route', () => {
   afterEach(() => TestBed.resetTestingModule());
@@ -38,8 +38,9 @@ describe('owner share count in the Ionic Profile route', () => {
     const data = {
       auth: { uuid: 'owner', accessToken: 'fixture' },
       authDataChanged: new Subject<void>(),
+      userDataLoader: new BehaviorSubject(true),
       sessionEpoch: 1,
-      user: { id: 'owner', username: 'Owner', subscriptionPlan: null, entitlements: {} },
+      user: { id: 'owner', username: 'Owner', phone: '13812345678', subscriptionPlan: null, entitlements: {} },
       ownedDeviceCount: 1,
       share: { received: [] },
       userLoadError: new BehaviorSubject(null),
@@ -47,10 +48,10 @@ describe('owner share count in the Ionic Profile route', () => {
       configLoadError: new BehaviorSubject(null),
     };
     await TestBed.configureTestingModule({
-      imports: [ProfileNavigationHost],
+      imports: [ProfileNavigationHostComponent],
       providers: [
         provideRouter([routes.find(route => route.path === 'home')!, {
-          path: 'share-manager', component: ShareManagerStub,
+          path: 'share-manager', component: ShareManagerStubComponent,
         }]),
         provideIonicAngular({ animated: false }),
         { provide: RouteReuseStrategy, useClass: IonicRouteStrategy },
@@ -74,7 +75,7 @@ describe('owner share count in the Ionic Profile route', () => {
     } });
     translate.use('zh-profile');
 
-    const fixture = TestBed.createComponent(ProfileNavigationHost);
+    const fixture = TestBed.createComponent(ProfileNavigationHostComponent);
     fixture.autoDetectChanges();
     const outlet = fixture.debugElement.query(By.directive(IonRouterOutlet)).componentInstance as IonRouterOutlet;
     // Ionic detaches and reattaches cached views outside Angular's stability tracking.
@@ -92,6 +93,8 @@ describe('owner share count in the Ionic Profile route', () => {
 
     const profile = () => fixture.debugElement.query(By.directive(TabProfileComponent));
     const instance = profile().componentInstance;
+    expect(profile().nativeElement.querySelector('.account-contact')?.textContent).toContain('•••• 5678');
+    expect(profile().nativeElement.textContent).not.toContain('13812345678');
     const sharingRow = () => Array.from((profile().nativeElement as HTMLElement)
       .querySelectorAll<HTMLButtonElement>('.menu-row'))
       .find(button => button.querySelector('.menu-title')?.textContent?.trim() === '设备共享')!;
@@ -111,7 +114,7 @@ describe('owner share count in the Ionic Profile route', () => {
       sharingRow().click();
       await Promise.all([opened, displayed]);
       await fixture.whenStable();
-      expect(outlet.component).toBeInstanceOf(ShareManagerStub);
+      expect(outlet.component).toBeInstanceOf(ShareManagerStubComponent);
       http.expectNone(API.DEVICE_V2.SHARE_SUMMARY);
 
       const restored = nextStackChange();
