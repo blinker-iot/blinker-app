@@ -241,7 +241,7 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     view.destroy();
   });
 
-  it('lets an owner paste ZIPSON in device info, discard the draft or explicitly save it for reopening', async () => {
+  async function mountPasteEditor() {
     const data = { auth: { uuid: 'layout-owner', accessToken: 'fixture' }, sessionEpoch: 2 };
     const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24),
       snapshot: { displayName: '温室', layout: { format: 'layouter', data: {
@@ -269,6 +269,99 @@ describe('original Blinker document editing and safe endpoint binding', () => {
       root.querySelector<HTMLButtonElement>(selector)!.click();
       view.detectChanges();
     };
+    const enterEditor = () => {
+      click('.more');
+      click('.original-menu .edit-layout');
+      expect(board.editing).toBe(true);
+    };
+    return { data, record, view, root, board, send, key, click, enterEditor };
+  }
+
+  it('suspends a parsed ZIPSON draft while previewing a background and keeps both choices through a failed save', async () => {
+    const { record, view, root, board, send, key, click, enterEditor } = await mountPasteEditor();
+    enterEditor();
+    const details = root.querySelector<HTMLDetailsElement>('.draft-paste details')!;
+    details.open = true;
+    const source = root.querySelector<HTMLTextAreaElement>('.draft-paste textarea.paste-source')!;
+    const input = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    source.value = input;
+    source.dispatchEvent(new Event('input'));
+    view.detectChanges();
+    click('.draft-paste .parse-paste');
+    const json = root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value;
+    const custom = 'https://example.invalid/garden.jpg';
+    const openBackground = () => {
+      click('.edit-background');
+      const field = root.querySelector<HTMLInputElement>('.custom-picture input')!;
+      field.value = custom;
+      field.dispatchEvent(new Event('input'));
+      view.detectChanges();
+    };
+    openBackground();
+    expect(root.querySelector('.draft-paste[hidden][disabled]')).not.toBeNull();
+    click('.draft-paste .confirm-paste');
+    expect(board.cells[0].widget.key).toBe('old');
+    click('.custom-picture button');
+    expect(board.skin.background.img).toBe(custom);
+    click('.popup .actions button:first-child');
+    expect(board.skin.background.img).toBe('');
+    expect(root.querySelector('.draft-paste details[open]')).toBe(details);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe(input);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value).toBe(json);
+    click('.draft-paste .confirm-paste');
+    expect(board.cells[0].widget.key).toBe('temp');
+    openBackground();
+    click('.popup .actions button:last-child');
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
+    try { click('.save-layout'); } finally { write.mockRestore(); }
+    expect(board.editing).toBe(true);
+    expect(board.skin.background.img).toBe(custom);
+    expect(board.cells[0].widget.key).toBe('temp');
+    expect(localStorage.getItem(key)).toBeNull();
+    const alert = root.querySelector('.save-error[role="alert"]')!;
+    expect(alert.textContent).toContain('未能保存到本机');
+    expect(alert.nextElementSibling?.matches('app-original-board')).toBe(true);
+    expect(root.textContent?.match(/未能保存到本机/g)).toHaveLength(1);
+    click('.save-layout');
+    expect(root.querySelector('.save-error')).toBeNull();
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    expect(board.skin.background.img).toBe(custom);
+    expect(board.cells[0].widget.key).toBe('temp');
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('retires unconfirmed JSON and its old confirmation when editing restarts or the device changes', async () => {
+    const { record, view, root, board, click, key, enterEditor } = await mountPasteEditor();
+    const input = '[{"type":"tex","key":"next","t0":"待确认"}]';
+    enterEditor();
+    for (const reason of ['restart', 'device']) {
+      root.querySelector<HTMLDetailsElement>('.draft-paste details')!.open = true;
+      const source = root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!;
+      source.value = input;
+      source.dispatchEvent(new Event('input'));
+      view.detectChanges();
+      click('.draft-paste .parse-paste');
+      expect(root.querySelector('.draft-paste .confirm-paste')).not.toBeNull();
+      const session = board.editSession;
+      if (reason === 'restart') click('.cancel-layout');
+      else {
+        view.componentRef.setInput('record', { ...record, sourceId: 'c'.repeat(24) });
+        view.detectChanges();
+      }
+      enterEditor();
+      expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe('');
+      expect(root.querySelector('.draft-paste .parsed-json, .draft-paste .confirm-paste')).toBeNull();
+      board.applyPastedLayout(parseOriginalLayoutPaste(input), session);
+      expect(board.cells[0].widget.key).toBe('old');
+    }
+    expect(localStorage.getItem(key)).toBeNull();
+    view.destroy();
+  });
+
+  it('lets an owner paste ZIPSON in device info, discard the draft or explicitly save it for reopening', async () => {
+    const { data, record, view, root, board, send, key, click } = await mountPasteEditor();
     const showInfo = () => { click('.more'); click('.original-menu button:last-child'); };
     const preview = () => {
       const text = root.querySelector<HTMLTextAreaElement>('.device-info textarea.paste-source')!;

@@ -116,7 +116,11 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   selected?: Cell;
   form?: OriginalWidget;
   relocationFor?: OriginalWidget;
-  status = '';
+  editSession = 0;
+  private feedback = '';
+  saveError = '';
+  get status(): string { return this.saveError || this.feedback; }
+  set status(text: string) { this.saveError = ''; this.feedback = text; }
   studio?: StudioSession;
   private generatedScope?: string;
   private storageKey?: string;
@@ -222,6 +226,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   edit(): void {
     this.menuOpen = this.infoOpen = false;
     if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
+    this.editSession++;
     this.resetBoard(true);
     this.status = '';
     this.editingChange.emit(true);
@@ -246,8 +251,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     this.applyPastedLayout(paste);
   }
 
-  applyPastedLayout(paste: OriginalLayoutPaste): void {
-    if (!this.original || !this.editing || !this.editable || this.record.previewOnly || this.record.snapshot.disabled
+  applyPastedLayout(paste: OriginalLayoutPaste, session = this.editSession): void {
+    if (session !== this.editSession || !this.original || !this.editing || !this.editable || this.record.previewOnly || this.record.snapshot.disabled
       || this.form || this.studio || this.choosingSkin || !this.sameOwner()) return;
     // Treat pasted widgets as new local edits. Original device metadata and
     // command payloads are never replaced; saving uses the existing projection.
@@ -352,13 +357,13 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   save(): void {
     if (!this.original || !this.editable || !this.editing || this.form || this.studio || this.choosingSkin || this.record.previewOnly) return;
-    if (!this.sameOwner()) { this.status = '账号尚未就绪，请重新打开旧界面。'; return; }
+    if (!this.sameOwner()) { this.saveError = '账号尚未就绪，请重新打开旧界面。'; return; }
     if (this.generatedScope && this.generatedScope !== this.currentScope()) { this.cancel(); return; }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
       storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);
     } catch {
-      this.status = '未能保存到本机，请检查可用空间后重试。';
+      this.saveError = '未能保存到本机，请检查可用空间后重试。';
       return;
     }
     this.savedSkin = this.skin;

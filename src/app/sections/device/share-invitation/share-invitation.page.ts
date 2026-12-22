@@ -1,6 +1,7 @@
-import { Component, signal } from '@angular/core';
+import { ChangeDetectorRef, Component, DoCheck, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
+import { Subscription } from 'rxjs';
 
 import {
   IonBackButton,
@@ -14,7 +15,9 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
-import type { DeviceV2ShareMutation } from 'src/app/core/model/response.model';
+import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
+import type { DeviceV2ShareMutation, DeviceV2SharePreview } from 'src/app/core/model/response.model';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 
@@ -35,10 +38,18 @@ import { UserService } from 'src/app/core/services/user.service';
   styleUrls: ['./share-invitation.page.scss'],
 })
 
-export class ShareInvitationPage {
+export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   private readonly entry = signal<{ result: DeviceV2ShareMutation; error?: string } | null>(null);
   private leavingForLogin = false;
   private visit: object | null = {};
+  private watching?: DeviceV2SharePreview;
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private visibilitySubscription?: Subscription;
+
+  get previewExpired(): boolean {
+    const { phase, preview } = this.invitation.state();
+    return phase === 'preview' && preview?.state === 'pending' && invitationPastDeadline(preview);
+  }
 
   get opening(): boolean {
     const entry = this.entry();
@@ -52,7 +63,44 @@ export class ShareInvitationPage {
 
   constructor(public readonly invitation: DeviceV2ShareInvitationService,
     private readonly users: UserService, private readonly data: DataService, private readonly nav: NavController,
-    private readonly route: ActivatedRoute, private readonly router: Router) {}
+    private readonly route: ActivatedRoute, private readonly router: Router,
+    private readonly visibility?: AppVisibilityService, private readonly cd?: ChangeDetectorRef,
+    private readonly zone?: NgZone) {}
+
+  ngOnInit(): void {
+    this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      this.stopWatching();
+      if (active && this.visit) this.cd?.markForCheck();
+    });
+  }
+
+  ngDoCheck(): void {
+    const { phase, preview } = this.invitation.state();
+    const target = this.visit && this.visibility?.active.value !== false && phase === 'preview'
+      && preview?.state === 'pending' ? preview : undefined;
+    if (target === this.watching) return;
+    this.stopWatching();
+    if (!target) return;
+    this.watching = target;
+    const delay = nextInvitationExpiryDelay([target]);
+    if (delay === undefined) return;
+    const arm = () => setTimeout(() => {
+      this.watching = undefined;
+      this.cd?.markForCheck();
+    }, delay);
+    this.expiryTimer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+  }
+
+  private stopWatching(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    this.watching = undefined;
+  }
+
+  ngOnDestroy(): void {
+    this.visibilitySubscription?.unsubscribe();
+    this.ionViewWillLeave();
+  }
 
   ionViewWillEnter(): void {
     this.visit = {};
@@ -68,6 +116,7 @@ export class ShareInvitationPage {
     // Stop automatic entry as soon as the user goes back. The acceptance or
     // catalog read can finish while Ionic is still animating the transition.
     this.visit = null;
+    this.stopWatching();
     this.entry.set(null);
   }
 
@@ -88,9 +137,14 @@ export class ShareInvitationPage {
     void this.nav.navigateBack('/share-manager');
   }
 
+  async decline(): Promise<void> {
+    if (!this.visit || this.previewExpired) return;
+    await this.invitation.decline();
+  }
+
   async accept(): Promise<void> {
     const visit = this.visit;
-    if (!visit) return;
+    if (!visit || this.previewExpired) return;
     const { preview } = this.invitation.state();
     const epoch = this.data.sessionEpoch;
     await this.invitation.accept();

@@ -1,3 +1,4 @@
+import { HttpHeaders, HttpResponse } from '@angular/common/http';
 import { BehaviorSubject, firstValueFrom, of, Subject, throwError } from 'rxjs';
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { DeviceV2SharingService } from './device-v2-sharing.service';
@@ -192,7 +193,7 @@ describe('DeviceV2SharingService', () => {
   it('uses only authenticated V2 invitation and access-grant resources', async () => {
     const get = vi.fn((url: string) => of(
       url === API.DEVICE_V2.RECEIVED_SHARES
-        ? { status: 200, data: { devices: [{
+        ? new HttpResponse({ body: { status: 200, data: { devices: [{
           logicalDeviceId: deviceId,
           tenantId: 'target-tenant',
           name: 'Shared lamp',
@@ -204,7 +205,7 @@ describe('DeviceV2SharingService', () => {
           manifestFingerprint: 'ab'.repeat(32),
           manifestUpdatedAt: 1100,
           share: grant,
-        }] } }
+        }] } } })
 
         : { status: 200, data: {
           logicalDeviceId: deviceId,
@@ -430,8 +431,34 @@ describe('DeviceV2SharingService', () => {
     await expect(service.updateShare(deviceId, grant.shareId, 'operator')).rejects.toThrow(/同步响应/);
   });
 
+  it('accepts a complete empty directory with ordinary response metadata', async () => {
+    const get = vi.fn(() => of(new HttpResponse({ body: {
+      status: 200, requestId: 'trace', data: { devices: [], timestamp: 1, total: 0, nextCursor: null, hasMore: false },
+    } })));
+    const service = new DeviceV2SharingService({ get } as any);
+    await expect(service.listReceived()).resolves.toEqual([]);
+    expect(get).toHaveBeenCalledWith(API.DEVICE_V2.RECEIVED_SHARES, { observe: 'response' });
+  });
+
+  it.each([
+    { status: 206 }, { envelope: { status: 206 } }, { envelope: { partial: true } },
+    { data: { nextCursor: 'next' } }, { data: { hasMore: true } }, { data: { truncated: true } },
+    { data: { pagination: { total: 3 } } }, { data: { pageInfo: { hasNextPage: true } } },
+    { headers: new HttpHeaders({ 'Content-Range': 'items 0-0/2' }) },
+    { headers: new HttpHeaders({ Link: '</more>; rel="next"' }) },
+  ])('does not treat a partial directory as an empty receipt ($status, $data)', async partial => {
+    const response = new HttpResponse({
+      status: 'status' in partial ? partial.status : 200,
+      headers: 'headers' in partial ? partial.headers : undefined,
+      body: { status: 200, ...('envelope' in partial ? partial.envelope : {}),
+        data: { devices: [], ...('data' in partial ? partial.data : {}) } },
+    });
+    const service = new DeviceV2SharingService({ get: () => of(response) } as any);
+    await expect(service.listReceived()).rejects.toThrow(/不完整/);
+  });
+
   it('rejects shared-device presence that does not match the V2 contract', async () => {
-    const get = vi.fn(() => of({ status: 200, data: { devices: [{
+    const get = vi.fn(() => of(new HttpResponse({ body: { status: 200, data: { devices: [{
       logicalDeviceId: deviceId,
       tenantId: 'target-tenant',
       name: 'Shared lamp',
@@ -443,7 +470,7 @@ describe('DeviceV2SharingService', () => {
       manifestFingerprint: null,
       manifestUpdatedAt: null,
       share: grant,
-    }] } }));
+    }] } } })));
     const service = new DeviceV2SharingService({ get } as any);
 
     await expect(service.listReceived()).rejects.toThrow(/在线状态/);

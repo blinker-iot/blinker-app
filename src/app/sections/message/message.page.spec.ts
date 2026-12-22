@@ -2,6 +2,7 @@ import 'zone.js';
 
 import { provideZoneChangeDetection } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { By } from '@angular/platform-browser';
 import {
   ActivatedRoute,
   convertToParamMap,
@@ -9,7 +10,7 @@ import {
   provideRouter,
   Router,
 } from '@angular/router';
-import { provideIonicAngular } from '@ionic/angular/standalone';
+import { IonContent, Platform, provideIonicAngular } from '@ionic/angular/standalone';
 import {
   InfiniteScrollCustomEvent,
   RefresherCustomEvent,
@@ -71,6 +72,37 @@ describe('MessagePage', () => {
     expect(page.categoryTone(message({ type: 'future.event', category: 'future' }))).toBe('generic');
   });
 
+  it.each(['insert', 'remove', 'replace', 'switch', 'leave'])(
+    'restores only the original inbox row or its successor on return (%s)', async change => {
+      const viewed = message({ id: 'viewed', unread: false });
+      const next = message({ id: 'next', unread: false });
+      const older = message({ id: 'older', unread: false });
+      service.items = [viewed, next, older];
+      service.getMessage.mockResolvedValueOnce(viewed);
+      createFixture();
+      const content = fixture.debugElement.query(By.directive(IonContent)).injector.get(IonContent);
+      const scroll = document.createElement('div');
+      vi.spyOn(content, 'getScrollElement').mockResolvedValue(scroll);
+      const rows = () => Array.from<HTMLElement>(fixture.nativeElement.querySelectorAll('.message-item'));
+      vi.spyOn(rows()[0], 'getBoundingClientRect').mockReturnValue({ top: 204 } as DOMRect);
+      await page.openMessage(viewed);
+      fixture.detectChanges();
+      expect(rows()).toHaveLength(0);
+      const fresh = message({ id: 'fresh' });
+      if (change === 'insert') service.items = [fresh, { ...viewed }, next, older];
+      if (change === 'remove') service.items = [next, older];
+      if (change === 'replace') service.items = [fresh, older];
+      page.closeDetail();
+      fixture.detectChanges();
+      rows().forEach((row, i) => vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: 650 + i * 120 } as DOMRect));
+      if (change === 'switch') service.sessionEpoch++;
+      if (change === 'leave') page.ionViewWillLeave();
+      await Promise.resolve();
+      expect(scroll.scrollTop).toBe(change === 'insert' ? 566 : change === 'remove' ? 446 : 0);
+      expect(service.markRead).not.toHaveBeenCalled();
+    },
+  );
+
   it('requests alarm and sharing filters without inventing device actions', async () => {
     createFixture();
     await page.selectCategory('device_alarm');
@@ -79,6 +111,36 @@ describe('MessagePage', () => {
     expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15, category: 'device_sharing' });
     await page.selectCategory();
     expect(service.loadFirst).toHaveBeenLastCalledWith({ limit: 15 });
+  });
+
+  it('closes an inline detail before Android pops the inbox, without marking a late GET read', async () => {
+    const item = message();
+    service.items = [item];
+    let finish!: () => void;
+    service.getMessage.mockReturnValueOnce(new Promise<void>(resolve => finish = resolve).then(() => item));
+    const spy = vi.spyOn(TestBed.inject(Platform).backButton, 'subscribeWithPriority');
+    createFixture();
+    const call = spy.mock.calls.findIndex(([priority]) => priority === 2);
+    expect(call).toBeGreaterThanOrEqual(0);
+    const back = spy.mock.calls[call][1];
+    const listener = spy.mock.results[call].value;
+    spy.mockRestore();
+    const next = vi.fn();
+    const opening = page.openMessage(item);
+    back(next);
+    expect(next).not.toHaveBeenCalled();
+    finish();
+    await opening;
+    expect(page.detailItem).toBeNull();
+    expect(service.markRead).not.toHaveBeenCalled();
+    back(next);
+    expect(next).toHaveBeenCalledOnce();
+    page.detailItem = item;
+    page.ionViewWillLeave();
+    back(next);
+    expect(next).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+    expect(listener.closed).toBe(true);
   });
 
   it.each([true, false])('shows one retryable category error, including an empty inbox (empty=%s)', async empty => {

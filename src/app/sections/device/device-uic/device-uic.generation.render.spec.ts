@@ -780,6 +780,9 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.generated).toBe(true);
     expect(t.page.prompt).toBe('保留我的输入');
     expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.page.canApply).toBe(false);
+    await t.page.apply();
+    expect(t.writes.saveCandidate).not.toHaveBeenCalled();
   });
 
   it('allows an authenticated member with console editing permission to generate a component draft', async () => {
@@ -842,6 +845,120 @@ describe('QA5 AI component generation original template ownership', () => {
     await pending;
     expect(t.writes.saveDeviceConfig).not.toHaveBeenCalled();
     expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('restores the last confirmed preview on manual cancellation and closes both stream callbacks on failure', async () => {
+    const t = await mount(true);
+    await t.complete(t.click(), '已生成的预览');
+    const good = t.page.tiles;
+    t.page.adjustment = '改成两列';
+    const next = t.click();
+    next.options.onProgress?.('排版中');
+    next.options.onPreview?.({ summary: '', tiles: [] });
+    t.fixture.detectChanges();
+    t.fixture.nativeElement.querySelector('.preview-loading button').click();
+    t.fixture.detectChanges();
+    expect(next.options.signal?.aborted).toBe(true);
+    expect(t.fixture.nativeElement.textContent).toContain('仍可能消耗额度');
+    expect(t.page.adjustment).toBe('改成两列');
+    await t.complete(next, '迟到的结果');
+    expect(t.page.tiles).toEqual(good);
+    expect(t.page.summary).toBe('已生成的预览');
+    expect(t.page.canApply).toBe(true);
+    const retry = t.click();
+    expect(t.fixture.nativeElement.textContent).not.toContain('仍可能消耗额度');
+    retry.options.onPreview?.(t.result());
+    retry.reject({ code: 'NETWORK_ERROR' });
+    await vi.waitFor(() => expect(t.page.generating).toBe(false));
+    retry.options.onProgress?.('迟到的进度');
+    retry.options.onPreview?.({ summary: '', tiles: [] });
+    expect(t.page.error).toContain('上一次预览已保留');
+    expect(t.page.progressMessage).toBe('');
+    expect(t.page.previewCount).toBe(0);
+    expect(t.page.tiles).toEqual(good);
+    expect(t.page.canApply).toBe(true);
+    expect(t.generate).toHaveBeenCalledTimes(3);
+    expect(t.writes.save).not.toHaveBeenCalled();
+  });
+
+  it.each(['hidden', 'permission', 'access', 'disabled', 'reenter', 'resume', 'other account', 'readings'])(
+    'rechecks the owning visit and permissions before installing an AI save after %s', async change => {
+      const t = await mount(true, undefined, 'ai', true);
+      const model = t.data.device.dict['device-a'];
+      if (change === 'permission') model.config.isShared = true;
+      await t.complete(t.click());
+      let finish!: (record: DeviceConsole) => void;
+      t.writes.save.mockReturnValueOnce(new Promise<DeviceConsole>(resolve => { finish = resolve; }));
+      const saving = t.page.apply();
+      expect(t.page.saving).toBe(true);
+      const submitted = t.writes.save.mock.calls[0][1].layout;
+      if (change === 'hidden') {
+        model.config.hiddenEndpointKeys = ['power'];
+        model.subject.next({ key: 'hiddenEndpointKeys', value: ['power'] });
+      } else if (change === 'permission') {
+        model.config.canEditConsole = false;
+        t.data.deviceDataLoader.next(true);
+      } else if (change === 'access') {
+        t.state.next({ ...snapshot, accessInvalidated: true });
+        t.state.next(snapshot);
+      } else if (change === 'disabled') {
+        model.config.disabled = true; // No State event between invalidation and the reply.
+      } else if (change === 'reenter') {
+        t.page.ionViewDidLeave();
+        t.page.ionViewWillEnter();
+      } else if (change === 'resume') {
+        t.appActive.next(false);
+        t.appActive.next(true);
+      } else if (change === 'other account') {
+        Object.assign(t.data.auth, { uuid: 'another' });
+      } else {
+        t.state.next({ ...snapshot, stateRevision: 2, endpoints: [{ ...snapshot.endpoints[0], value: true }] });
+      }
+      await t.page.apply();
+      expect(t.writes.save).toHaveBeenCalledOnce();
+      finish({ ...t.consoleRecord(), revision: 103, layout: { ...submitted, revision: 1 },
+        uiConfig: { panelMode: 'normal' } });
+      await saving;
+      t.fixture.detectChanges();
+      expect(t.page.saving).toBe(false);
+      expect(t.writes.save).toHaveBeenCalledOnce();
+      expect(t.generate).toHaveBeenCalledOnce();
+      expect(t.writes.sendCommand).not.toHaveBeenCalled();
+      if (change === 'readings') {
+        expect(t.page.consoleRevision).toBe(103);
+        expect(t.selectModern).toHaveBeenCalledOnce();
+        expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+        return;
+      }
+      expect(t.selectModern).not.toHaveBeenCalled();
+      expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+      expect(t.page.canApply).toBe(false);
+      expect(t.page.consoleRefreshRequired).toBe(true);
+      expect(t.page.error).toContain('重新读取确认');
+      if (change === 'hidden') expect(model.config.hiddenEndpointKeys).toEqual(['power']);
+      if (change === 'permission') expect(model.config.canEditConsole).toBe(false);
+      if (change === 'reenter' || change === 'resume') {
+        expect(t.page.generated).toBe(true);
+        t.setConsoleRevision(105);
+        await t.page.refreshCapabilities();
+        expect(t.page.canApply).toBe(true);
+        expect(t.page.consoleRevision).toBe(105);
+        expect(t.writes.save).toHaveBeenCalledOnce();
+      }
+    });
+
+  it('refuses a save reply for another manifest before changing the editor or switching themes', async () => {
+    const t = await mount(true, undefined, 'ai', true);
+    await t.complete(t.click());
+    t.writes.save.mockImplementationOnce(async (_id, change) => ({ ...t.consoleRecord(), revision: 103,
+      layout: { ...change.layout, manifestFingerprint: 'b'.repeat(64) }, uiConfig: { hiddenEndpointKeys: ['power'] } }));
+    await t.page.apply();
+    expect(t.page.generated).toBe(true);
+    expect(t.page.canApply).toBe(false);
+    expect(t.page.consoleRefreshRequired).toBe(true);
+    expect(t.data.device.dict['device-a'].config.hiddenEndpointKeys).toEqual([]);
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(t.selectModern).not.toHaveBeenCalled();
   });
 
   it('Cloud AI adopts through one Console write with aggregate CAS and its actual returned version', async () => {

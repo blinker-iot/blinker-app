@@ -483,6 +483,13 @@ export class DataService {
   forgetReceivedShare(deviceId: string, shareId: string): void {
     if (!deviceId || !shareId) return;
     this.leftShares.set(deviceId, shareId);
+    this.removeReceivedShareCard(deviceId, shareId);
+  }
+
+  // An absent directory row can become visible again. Only a confirmed
+  // voluntary leave above should suppress the same grant on future reads.
+  removeReceivedShareCard(deviceId: string, shareId: string): void {
+    if (!deviceId || !shareId) return;
     this.share = { ...this.share, received: this.share.received.filter(item =>
       item.logicalDeviceId !== deviceId || item.share?.shareId !== shareId) };
 

@@ -88,6 +88,7 @@
       }
     </div>
     }
+    @if (saveError) { <p class="hint save-error" role="alert">{{ saveError }}</p> }
     @if (studio; as request) {
       <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
         [scopeKey]="request.scopeKey" [offerApply]="true" [skin]="skin" [offline]="devicePage && !connected"
@@ -106,9 +107,16 @@
           </button>
         }
       }
-      @if (!form && status) { <p class="hint" role="status">{{ status }}</p> }
+      @if (!form && status && !saveError) { <p class="hint" role="status">{{ status }}</p> }
+      @if (editing) {
+        <!-- A dialog temporarily suspends this draft. Only a new edit gets a new paste box. -->
+        @for (session of [editSession]; track session) {
+          <fieldset class="draft-paste" [hidden]="!!form || !!choosingSkin" [disabled]="!!form || !!choosingSkin">
+            <app-original-layout-paste (confirmed)="applyPastedLayout($event, session)" />
+          </fieldset>
+        }
+      }
       @if (editing && !form && !choosingSkin) {
-        <app-original-layout-paste (confirmed)="applyPastedLayout($event)" />
         <nav appHorizontalDragScroll aria-label="添加旧版组件">
           @for (item of palette; track item.type) {
             <button type="button" (click)="add(item.type)">

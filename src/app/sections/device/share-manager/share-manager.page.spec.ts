@@ -383,6 +383,52 @@ describe('ShareManagerPage input and inventory', () => {
     f.page.ngOnDestroy();
   });
 
+  it('recovers from an offline push on an ordinary tick and then stops reading', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), push = new Subject<string>();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+      { messageIds$: push, inboxRecovered$: new Subject() } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const grant = { logicalDeviceId: 'kept', share: { shareId: 'old', state: 'active' } };
+    f.data.share.received = [grant];
+    f.sharing.listReceived.mockRejectedValueOnce(Error('offline')).mockResolvedValue([]);
+    f.sharing.listPendingInvitations.mockRejectedValueOnce(Error('offline'));
+    try {
+      f.page.tab = 'received';
+      f.page.ionViewDidEnter();
+      push.next('share-changed');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(f.page.receivedDevices).toEqual([grant]);
+      expect(f.page.loadError).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.page.receivedDevices).toEqual([]);
+      expect(f.page.loadError).toBe('');
+      expect(f.page.invitationError).toBe('');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(2);
+      expect(f.sharing.listPendingInvitations).toHaveBeenCalledTimes(2);
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['offline', 'leave', 'account', 'paused'])('bounds recipient recovery and drops stale checks after %s', async reason => {
+    const f = fixture();
+    f.page.tab = 'received';
+    f.page.ionViewDidEnter();
+    f.sharing.listReceived.mockRejectedValue(Error('offline'));
+    let active = true;
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await check(true, () => active);
+      if (reason === 'leave') f.page.ionViewWillLeave();
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'paused') active = false;
+      for (let i = 0; i < 6; i++) await check(false, () => true);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(reason === 'offline' ? 3 : 1);
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('drops a queued hint on leaving and never restores a rejected grant from the outstanding read', async () => {
     const f = fixture(), delayed = deferred<any[]>();
     f.page.tab = 'received';
@@ -562,6 +608,75 @@ describe('ShareManagerPage input and inventory', () => {
     expect(f.page.receivedDevices).toEqual([grant]);
     expect(f.users.getAllInfo).not.toHaveBeenCalled();
     expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('刷新'));
+  });
+
+  it.each(['entry', 'push'])('removes a missing shared card only after two complete directories on %s', async mode => {
+    const f = fixture(), confirm = deferred<any[]>();
+    const scope = { authority: API.BASE_URL, accountId: 'recipient-card-' + mode };
+    f.data.auth.uuid = scope.accountId;
+    const lamp = { logicalDeviceId: 'lamp', name: 'Lamp', deviceType: 'diy', cloudEnabled: true, state: 'active' };
+    const owned = { ...lamp, logicalDeviceId: 'owner' };
+    const grant = { shareId: 'old', role: 'viewer', state: 'active', version: 1 };
+    const shared = { ...lamp, share: grant };
+    const restore = () => f.data.loadGatewayData({ id: scope.accountId }, [owned], [shared]);
+    try {
+      restore();
+      f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: 'owner', shares: [], invitations: [] });
+      f.sharing.listReceived.mockResolvedValueOnce([]).mockReturnValueOnce(confirm.promise);
+      f.page.ngOnInit();
+      f.page.tab = 'received';
+      f.page.ionViewDidEnter();
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const read = mode === 'entry' ? f.page.loadShares() : check(true, () => true);
+      await vi.waitFor(() => expect(f.sharing.listReceived).toHaveBeenCalledTimes(2));
+      expect(f.page.receivedDevices).toEqual([shared]);
+      expect(f.data.device.list).toContain('lamp');
+      expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'old')).toBe(true);
+      confirm.resolve([]);
+      await read;
+      expect(f.page.receivedDevices).toEqual([]);
+      expect(f.data.device.list).toEqual(['owner']);
+      expect(f.data.device.dict.lamp).toBeUndefined();
+      expect(loadDeviceCatalog(scope)?.map(row => row.device.logicalDeviceId)).toEqual(['owner']);
+      expect(f.data.hasLeftShare('lamp', 'old')).toBe(false);
+      expect(f.sharing.listReceived).toHaveBeenCalledTimes(2);
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      expect(f.page.bookmarks.remove).not.toHaveBeenCalled();
+      f.page.ionViewWillLeave();
+      restore();
+      expect(f.data.device.dict.lamp.data.shareId).toBe('old');
+      expect(loadDeviceCatalog(scope)?.some(row => row.access?.shareId === 'old')).toBe(true);
+    } finally { f.page.ngOnDestroy(); removeDeviceCatalog(scope); }
+  });
+
+  it.each(['offline', 'transient gap', 'regranted', 'account', 'leave'])('preserves a shared card across %s during confirmation', async reason => {
+    const f = fixture(), confirm = deferred<any[]>();
+    const scope = { authority: API.BASE_URL, accountId: 'recipient-confirm' };
+    f.data.auth.uuid = scope.accountId;
+    const lamp = { logicalDeviceId: 'lamp', name: 'Lamp', deviceType: 'diy', cloudEnabled: true };
+    const shared = (shareId: string) => ({ ...lamp, share: { shareId, state: 'active', role: 'viewer', version: 1 } });
+    const restore = (id: string) => f.data.loadGatewayData({ id: scope.accountId }, [], [shared(id)]);
+    try {
+      restore('old');
+      f.sharing.listReceived.mockResolvedValueOnce([]);
+      if (reason === 'offline') f.sharing.listReceived.mockRejectedValueOnce(Error('incomplete'));
+      else f.sharing.listReceived.mockReturnValueOnce(confirm.promise);
+      f.page.tab = 'received';
+      f.page.ionViewDidEnter();
+      const read = f.sharing.watchOwnerChanges.mock.calls[0][0](true, () => true);
+      await vi.waitFor(() => expect(f.sharing.listReceived).toHaveBeenCalledTimes(2));
+      if (reason === 'regranted') restore('next');
+      if (reason === 'account') f.data.sessionEpoch++;
+      if (reason === 'leave') f.page.ionViewWillLeave();
+      confirm.resolve(reason === 'transient gap' ? [shared('old')] : []);
+      await read;
+      const expected = reason === 'regranted' ? 'next' : 'old';
+      expect(f.page.receivedDevices).toEqual([shared(expected)]);
+      expect(f.data.device.dict.lamp.data.shareId).toBe(expected);
+      expect(loadDeviceCatalog(scope)?.[0].access?.shareId).toBe(expected);
+      expect(f.data.hasLeftShare('lamp', 'old')).toBe(false);
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); removeDeviceCatalog(scope); }
   });
 
   it.each(['left', 'regranted', 'owned', 'unconfirmed'])('updates the home and offline catalogs after leave (%s)', async mode => {

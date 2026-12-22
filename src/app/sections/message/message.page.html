@@ -161,7 +161,7 @@
       </div>
       }
 
-    <section class="message-list" aria-label="消息列表">
+    <section #inbox class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
         <button

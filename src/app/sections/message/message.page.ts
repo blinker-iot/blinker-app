@@ -1,5 +1,5 @@
 import { DatePipe } from '@angular/common';
-import { ChangeDetectionStrategy, Component, DoCheck, Injector, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, DoCheck, ElementRef, Injector, NgZone, OnDestroy, OnInit, signal, ViewChild } from '@angular/core';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
 
 import {
@@ -15,6 +15,7 @@ import {
   IonSpinner,
   IonTitle,
   IonToolbar,
+  Platform,
   RefresherCustomEvent,
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
@@ -137,6 +138,29 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private linkOnEnter?: number;
   private readonly failedLink = signal<FailedNotification | undefined>(undefined);
   private routeSubscription: Subscription | null = null;
+  private backSubscription?: Subscription;
+  @ViewChild(IonContent) private content?: IonContent;
+  private inboxElement?: HTMLElement;
+  private returnRow?: { epoch: number; category: MessageService['categoryFilter']; id: string; nextId?: string; top: number };
+
+  // The loading card temporarily collapses the Ionic scroll area. Restore by
+  // message identity, since an incoming alarm can shift all the row indices.
+  @ViewChild('inbox')
+  private set inbox(value: ElementRef<HTMLElement> | undefined) {
+    const list = this.inboxElement = value?.nativeElement;
+    const anchor = this.returnRow;
+    if (!list || !anchor) return;
+    this.returnRow = undefined;
+    const request = this.detailRequestId;
+    void this.content?.getScrollElement().then(scroll => {
+      if (this.inboxElement !== list || !this.currentRequest(request, anchor.epoch)
+        || anchor.category !== this.messageService.categoryFilter || !this.foreground) return;
+      const index = this.messages.findIndex(item => item.id === anchor.id);
+      const target = index >= 0 ? index : this.messages.findIndex(item => item.id === anchor.nextId);
+      const row = target < 0 ? null : list.children.item(target);
+      if (row) scroll.scrollTop += row.getBoundingClientRect().top - anchor.top;
+    }).catch(() => undefined);
+  }
 
   constructor(
     public readonly messageService: MessageService,
@@ -252,11 +276,21 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     // Setting only detailItem to null would adopt a previous account's busy
     // phase. Its late finally is fenced and cannot unlock the new filters.
     if (this.detailEpoch !== -1 && this.detailEpoch !== this.messageService.sessionEpoch) {
+      this.returnRow = undefined;
       this.clearDetailState();
     }
   }
 
   ngOnInit(): void {
+    // The detail lives inside the inbox route. Let Ionic close overlays
+    // first, but handle this view before ViewService pops the whole page.
+    this.backSubscription = this.injector?.get(Platform, null)?.backButton.subscribeWithPriority(2, next => {
+      if (this.visible && this.foreground && !this.destroyed && (this.detailItem || this.openingLinkedDetail)) {
+        this.closeDetail();
+        return;
+      }
+      next();
+    });
     this.visibilitySubscription = this.injector?.get(AppVisibilityService).active.subscribe(active => {
       this.foreground = active;
       if (active) {
@@ -327,6 +361,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.backSubscription?.unsubscribe();
     this.visibilitySubscription?.unsubscribe();
     this.resetDetail();
     this.routeSubscription?.unsubscribe();
@@ -424,6 +459,14 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     // the URL. Retire that link before starting a new detail. The query
     // removal callback then cannot dismiss the newly selected item.
     if (this.routeMessageId && this.routeMessageId !== message.id) this.closeDetail();
+    const index = this.messages.indexOf(message);
+    const row = index < 0 ? null : this.inboxElement?.children.item(index);
+    if (row) {
+      this.returnRow = {
+        epoch: this.messageService.sessionEpoch, category: this.messageService.categoryFilter,
+        id: message.id, nextId: this.messages[index + 1]?.id, top: row.getBoundingClientRect().top,
+      };
+    }
     await this.openMessageDetail(message.id, message);
   }
 
@@ -602,6 +645,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   // A new route can already be queued for the next account before DoCheck.
   // Retiring stale UI must leave that request's ID and route ownership intact.
   private clearDetailState(): void {
+    if (!this.messages.length || !this.visible) this.returnRow = undefined;
     this.failedLink.set(undefined);
     this.deferredRead = undefined;
     this.inviteRequest.set(null);
@@ -660,6 +704,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
 
   async selectCategory(category?: 'device_sharing' | 'device_alarm'): Promise<void> {
     if (this.messageService.loading || this.messageService.loadingMore || this.retryBusy) return;
+    this.returnRow = undefined;
     const epoch = this.messageService.sessionEpoch;
     this.actionError = '';
     try { await this.messageService.loadFirst({ limit: 15, ...(category ? { category } : {}) }); }

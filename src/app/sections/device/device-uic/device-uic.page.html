@@ -147,6 +147,7 @@
             </p>
           }
           @if (liveError) { <p class="preview-caption" role="status">{{ liveError }}</p> }
+          @if (generationNotice) { <p class="preview-caption" role="status">{{ generationNotice }}</p> }
 
           <div class="preview-canvas" [attr.data-ui-theme]="previewStyle">
             <div class="preview-content">
@@ -167,7 +168,7 @@
                   <ion-spinner name="crescent" aria-hidden="true" />
                   <span>{{ progressMessage || '正在准备界面…' }}</span>
                 </div>
-                <button type="button" (click)="cancelGeneration()">取消生成</button>
+                <button type="button" (click)="cancelGeneration(true)">取消生成</button>
               </div>
             }
           </div>

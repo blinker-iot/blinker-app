@@ -36,6 +36,19 @@ interface ShareMutationResponse {
   data: Omit<DeviceV2ShareMutation, 'presenceRotationRequired'> & { presenceRotationRequired?: boolean };
 }
 
+// /shares/received returns a full directory, unlike the invitation inbox.
+// Never interpret a partial page as proof that the omitted devices disappeared.
+function partialDirectory(value: unknown, count: number): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const meta = value as Record<string, unknown>;
+  return ['partial', 'truncated', 'hasMore', 'hasNextPage'].some(key => meta[key] != null && meta[key] !== false)
+    || ['nextCursor', 'previousCursor', 'nextPage'].some(key => meta[key] != null && meta[key] !== '')
+    || ['total', 'totalCount'].some(key => meta[key] != null && meta[key] !== count)
+    || (meta['complete'] != null && meta['complete'] !== true)
+    || (meta['offset'] != null && meta['offset'] !== 0)
+    || (meta['totalPages'] != null && meta['totalPages'] !== 1 && meta['totalPages'] !== 0);
+}
+
 export type ShareInvitationReference = string | { invitationId: string };
 
 export function leaveShareFailureReason(error: unknown): 'CHANGED' | 'LEAVE_UNAVAILABLE' | 'LEAVE_UNCONFIRMED' {
@@ -180,12 +193,22 @@ export class DeviceV2SharingService {
     const response = await firstValueFrom(
       this.http.get<DeviceV2ReceivedSharesResponse>(
         API.DEVICE_V2.RECEIVED_SHARES,
+        { observe: 'response' },
       ),
     );
 
-    const devices = this.body(response).data.devices;
-
-    if (!Array.isArray(devices)) throw new Error('共享设备响应无效');
+    const body = response.body;
+    if (response.status !== 200 || body?.status !== 200 || !Array.isArray(body.data?.devices)
+      || response.headers.has('Content-Range') || /\brel\s*=\s*"?next\b/i.test(response.headers.get('Link') ?? '')) {
+      throw new Error('共享设备响应无效或不完整');
+    }
+    const devices = body.data.devices;
+    for (const source of [body, body.data]) {
+      const fields = source as unknown as Record<string, unknown>;
+      if ([source, fields['pagination'], fields['pageInfo'], fields['meta']].some(meta => partialDirectory(meta, devices.length))) {
+        throw new Error('共享设备目录不完整');
+      }
+    }
 
     return devices.map((device) => this.receivedDevice(device));
   }

@@ -1,5 +1,5 @@
 import { signal } from '@angular/core';
-import { of, throwError } from 'rxjs';
+import { BehaviorSubject, of, throwError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
@@ -9,7 +9,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
   function fixture() {
     const result = { logicalDeviceId: 'device-one', share: { state: 'active', shareId: 'grant-a', version: 2 }, realtimeRefreshPending: true };
     const flow = { state: signal<any>({ phase: 'preview' }), refresh: vi.fn(), clear: vi.fn(),
-      stage: vi.fn().mockReturnValue(true), code: null,
+      stage: vi.fn().mockReturnValue(true), decline: vi.fn(), code: null,
       accept: vi.fn(async () => { flow.state.set({ phase: 'accepted', result }); }) };
     const data: any = { sessionEpoch: 1, deviceLoadError: { value: null },
       share: { received: [{ logicalDeviceId: 'device-one', share: { ...result.share } }] },
@@ -18,9 +18,59 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     const nav = { navigateForward: vi.fn().mockResolvedValue(true), navigateBack: vi.fn() };
     const route = { snapshot: { paramMap: { get: vi.fn().mockReturnValue(null) } } };
     const router = { url: '/home/device' };
-    const page = new ShareInvitationPage(flow as any, users as any, data, nav as any, route as any, router as any);
-    return { page, flow, result, data, users, nav, route, router };
+    const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
+    const page = new ShareInvitationPage(flow as any, users as any, data, nav as any, route as any, router as any,
+      { active } as any, cd as any);
+    return { page, flow, result, data, users, nav, route, router, active, cd };
   }
+  it.each([true, false])('retires an expired pending preview before either action (targeted=%s)', async targeted => {
+    vi.useFakeTimers();
+    const f = fixture(), preview = { state: 'pending', targeted, expiresAt: Date.now() + 1000 };
+    try {
+      f.flow.state.set({ phase: 'preview', preview });
+      f.page.ngOnInit();
+      f.page.ngDoCheck();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(999);
+      expect(f.page.previewExpired).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      expect(f.page.previewExpired).toBe(true);
+      await f.page.accept();
+      if (targeted) await f.page.decline();
+      expect(f.flow.accept).not.toHaveBeenCalled();
+      expect(f.flow.decline).not.toHaveBeenCalled();
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      f.flow.state.set({ phase: 'preview', preview: { ...preview, state: 'accepted', currentShare: f.result.share } });
+      expect(f.page.previewExpired).toBe(false);
+      await f.page.accept();
+      expect(f.flow.accept).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rechecks a suspended invitation before the next tap and cancels timers on exit', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), preview = { state: 'pending', targeted: true, expiresAt: Date.now() + 1000 };
+    try {
+      f.flow.state.set({ phase: 'preview', preview });
+      f.page.ngOnInit();
+      f.page.ngDoCheck();
+      f.active.next(false);
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+      f.active.next(true);
+      await f.page.decline();
+      expect(f.flow.decline).not.toHaveBeenCalled();
+      expect(f.cd.markForCheck).toHaveBeenCalledOnce();
+      f.flow.state.set({ phase: 'preview', preview: { ...preview, expiresAt: Date.now() + 1000 } });
+      f.page.ngDoCheck();
+      f.page.ionViewWillLeave();
+      f.cd.markForCheck.mockClear();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(f.cd.markForCheck).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
   it('opens the existing device page after directory refresh and does not put proof in the route', async () => {
     const f = fixture(); await f.page.accept();
     expect(f.users.getAllInfo).toHaveBeenCalledOnce();

@@ -67,6 +67,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private readonly removedVersions = new Map<string, Map<string, number>>();
   private receivedRead?: object;
   private receivedWake?: () => boolean;
+  private receivedRetry?: { current: () => boolean; remaining: number };
+  private retiringReceivedCards = false;
   private receiveOnEntry = false;
   private pasteOpening = false;
   private fromHome = false;
@@ -186,7 +188,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     // The current value is a snapshot; the view entry owns the initial read.
     // Later catalog-load notifications still refresh the existing page.
     this.deviceSubscription = this.dataService.deviceDataLoader.pipe(skip(1)).subscribe((loaded) => {
-      if (loaded && this.visible) void this.loadShares();
+      if (loaded && this.visible && !this.retiringReceivedCards) void this.loadShares();
     });
   }
 
@@ -263,7 +265,14 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
-    if (this.tab === 'received' && !hint) return;
+    if (this.tab === 'received' && !hint) {
+      // Retry a failed hint on the existing foreground ticks, with no idle polling.
+      const retry = this.receivedRetry;
+      if (retry?.current() && active() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
+        await this.refreshReceived(active, retry.remaining);
+      }
+      return;
+    }
     const current = this.scope();
     if (!current() || !active() || !this.authenticated) return;
     const ids = this.shareableDeviceList;
@@ -325,6 +334,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private resetReceivedRefresh(): void {
     this.receivedRead = undefined;
     this.receivedWake = undefined;
+    this.receivedRetry = undefined;
   }
 
   private resumeReceivedRefresh(): void {
@@ -339,9 +349,55 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       !this.dataService.hasLeftShare(item.logicalDeviceId, item.share?.shareId));
   }
 
+  // The gateway can omit a grant that changed while presence was read. Confirm
+  // missing home cards once against a second full directory. Keep the original
+  // view on either failure and never turn an omission into a permanent leave.
+  private async prepareReceivedUpdate(current: () => boolean): Promise<() => void> {
+    const inventory = this.dataService.device;
+    const before = this.receivedDevices;
+    const cards = new Map<string, string>();
+    for (const id of inventory.list) {
+      const card = inventory.dict[id];
+      if (card?.config?.isShared && card.data?.shareId) cards.set(id, card.data.shareId);
+    }
+    const valid = () => current() && inventory === this.dataService.device && before === this.receivedDevices;
+    const excludeVisible = (rows: ShareDate['received']) => {
+      for (const row of rows) {
+        const id = row.logicalDeviceId;
+        if (row.share?.state !== 'revoked' || row.share.shareId !== cards.get(id)) {
+          cards.delete(id);
+        }
+      }
+    };
+    let rows = await this.sharing.listReceived();
+    if (!valid()) return () => {};
+    excludeVisible(rows);
+    if (cards.size) {
+      if (this.receivedWake || this.visibility?.active.value === false) return () => {};
+      rows = await this.sharing.listReceived();
+      excludeVisible(rows);
+    }
+    // A full page read can still be waiting on its owner requests at this point.
+    return () => {
+      if (!valid()) return;
+      this.dataService.share = { ...this.shareData, received: this.currentReceived(rows) };
+      if (!cards.size || this.receivedWake || this.visibility?.active.value === false) return;
+      this.retiringReceivedCards = true;
+      try {
+        for (const [id, shareId] of cards) {
+          if (!current()) break;
+          const card = this.deviceDataDict[id];
+          if (card?.config?.isShared && card.data?.shareId === shareId) {
+            this.dataService.removeReceivedShareCard(id, shareId);
+          }
+        }
+      } finally { this.retiringReceivedCards = false; }
+    };
+  }
+
   // A push is a hint only. Re-read both recipient endpoints without reloading
   // every owned device or replacing a newer inventory with a delayed response.
-  private async refreshReceived(active: () => boolean = () => true): Promise<void> {
+  private async refreshReceived(active: () => boolean = () => true, retries = 2): Promise<void> {
     const current = this.scope();
     const ready = () => current() && active() && this.authenticated && this.tab === 'received';
     if (!ready()) return;
@@ -349,18 +405,20 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       this.receivedWake = ready;
       return;
     }
+    this.receivedRetry = undefined;
     const request = this.receivedRead = {};
     const valid = () => this.receivedRead === request && ready();
-    const before = this.receivedDevices;
     const invitations = this.loadPendingInvitations(false, valid);
     const error = this.text('RECEIVED_FAILED');
+    let failed = false;
     try {
-      const rows = await this.sharing.listReceived();
-      if (!valid() || this.receivedDevices !== before) return;
-      this.dataService.share = { ...this.shareData, received: this.currentReceived(rows) };
+      const apply = await this.prepareReceivedUpdate(valid);
+      if (!valid()) return;
+      apply();
       if (this.loadError === error) this.loadError = '';
       this.cd.markForCheck();
     } catch {
+      failed = true;
       if (valid() && !this.loadError) {
         this.loadError = error;
         this.cd.markForCheck();
@@ -368,6 +426,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     } finally {
       await invitations;
       if (this.receivedRead === request) {
+        if (ready() && retries > 0 && (failed || this.invitationError)) {
+          this.receivedRetry = { current: ready, remaining: retries - 1 };
+        }
         this.receivedRead = undefined;
         this.resumeReceivedRefresh();
       }
@@ -633,12 +694,11 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
     this.loadError = '';
     const initial = { ...this.shareData.byDevice };
-    const initialReceived = this.receivedDevices;
     const owners = this.shareableDeviceList;
 
     try {
       const [received, ...ownerShares] = await Promise.allSettled([
-        this.sharing.listReceived(),
+        this.prepareReceivedUpdate(() => generation === this.loadGeneration && current()),
         ...owners.map((deviceId) => this.sharing.listDevice(deviceId)),
       ]);
 
@@ -652,9 +712,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
           byDevice[id] = this.ownerSnapshot(result.value, initial[id]);
         }
       });
-      this.dataService.share = { byDevice,
-        received: received.status === 'fulfilled' && this.receivedDevices === initialReceived
-          ? this.currentReceived(received.value) : this.receivedDevices };
+      this.dataService.share = { ...this.shareData, byDevice };
+      if (received.status === 'fulfilled') received.value();
 
       if ([received, ...ownerShares].some(result => result.status === 'rejected')) {
         this.loadError = this.text('PARTIAL');

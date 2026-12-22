@@ -43,6 +43,8 @@ button.primary { color: var(--ion-color-primary-contrast, white); background: va
 button.delete { color: var(--ion-color-danger); }
 .hint, .muted { color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
 .hint { margin: 6px 0 10px; }
+.draft-paste { margin: 0; border: 0; padding: 0; min-width: 0; }
+.device-box .hint.save-error { color: #96261d; background: #fff2ef; padding: 10px; border-radius: 5px; }
 nav {
   display: flex;
   align-items: flex-start;
@@ -195,6 +197,11 @@ nav {
   padding-bottom: calc(87px + var(--ion-safe-area-bottom, 0px));
   .edit-start { position: absolute; top: 0; left: 0; width: 1px; height: 1px; }
   .edit-header { position: sticky; top: 0; z-index: 19; }
+  .save-error {
+    position: sticky;
+    top: calc(42px + var(--legacy-top));
+    z-index: 18;
+  }
   .edit-start.scrolled + .edit-header {
     color: #555;
     background: #f5f5f5;
@@ -234,4 +241,12 @@ nav {
 @media (max-width: 359px) {
   .edit-header .left-actions button, .edit-header .right-actions button { width: 33px; }
   .edit-header .original-title { padding-inline: 12px; }
+}
+// A resized WebView can be shorter than the normal toolbars plus the paste controls.
+@media (max-height: 300px) {
+  .device-page.is-editing {
+    padding-bottom: calc(48px + var(--ion-safe-area-bottom, 0px));
+    nav button { justify-content: center; }
+    nav .block { display: none; }
+  }
 }

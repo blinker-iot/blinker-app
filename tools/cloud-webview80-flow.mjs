@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--alarm|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -15,9 +15,11 @@ const reopenOffline = ['--migration-offline', '--migration-blank-offline'].inclu
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
 let offlineGateway = false;
 if (testMigration) args.pop();
-const testAlarm = args.at(-1) === '--alarm';
+const testAlarmScroll = args.at(-1) === '--alarm-scroll';
+const testAlarm = testAlarmScroll || args.at(-1) === '--alarm';
 if (testAlarm) args.pop();
-const testSharing = args.at(-1) === '--sharing';
+const testRevoked = args.at(-1) === '--sharing-revoked';
+const testSharing = testRevoked || args.at(-1) === '--sharing';
 if (testSharing) args.pop();
 let simulateAccepted = false;
 const slowStart = args.at(-1) === '--slow-start';
@@ -61,6 +63,13 @@ const now = Date.now();
 const alarm = { id: '00000000-0000-4000-8000-000000000030', category: 'device_alarm',
   type: 'device.alarm', title: '设备报警', body: name + '：Temperature reached 30 C',
   createdAt: now, visibleAt: now, expiresAt: now + 86400000, unread: true, readAt: null };
+// Place an unread message well below the first screen. A long body remains
+// scrollable even after the list is replaced with the detail.
+const alarmHistory = testAlarmScroll ? Array.from({ length: 11 }, (_, i) => ({
+  ...alarm, id: '00000000-0000-4000-8000-' + String(300 + i).padStart(12, '0'),
+  title: '温度记录 ' + (i + 1), createdAt: now + 11 - i, unread: false, readAt: now,
+})) : [];
+if (testAlarmScroll) alarm.body += '\n' + '温室传感器已达到温度上限，请及时检查通风设备。\n'.repeat(18).trim();
 let confirmAlarm;
 const alarmReceipt = new Promise(resolve => { confirmAlarm = resolve; });
 const tenantId = 'demo-tenant';
@@ -90,7 +99,7 @@ const fixtures = new Map([
     rbac_permissions: [], subscription_plan: null, entitlements: { 'iot.devices': 1 } }],
   ['/api/v2/devices', { devices: [device] }],
   ['/api/v2/shares/received', { devices: [] }],
-  ['/api/v2/account/regions', { regions: [], revision: 0 }],
+  ['/api/v2/account/regions', { order: [], rooms: {}, revision: 0 }],
   ['/api/v2/messages/unread-summary', { total: 0, categories: {}, beforeCursor: null }],
   ['/api/v2/account/legacy-imports', { items: [], nextCursor: null }],
   ['/api/v2/messages', { items: [], nextCursor: null }],
@@ -104,6 +113,18 @@ const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
   : undefined;
 if (migrateBlank) migration.first.snapshot.layout = { format: 'none' };
+const guestId = 'device_00000000-0000-4000-8000-000000000023';
+if (testRevoked) {
+  fixtures.set('/api/v2/shares/received', { devices: [{
+    ...device, logicalDeviceId: guestId, name: '接收端样例',
+    cloudReachable: null, cloudLastSeenAt: null, manifestRevision: null,
+    manifestFingerprint: null, manifestUpdatedAt: null,
+    share: { state: 'active', shareId: 'viewer-example', version: 1, role: 'viewer', createdAt: now, updatedAt: now },
+  }] });
+  fixtures.set('/api/v2/devices/' + guestId + '/ui-config', {revision: 0});
+  fixtures.set('/api/v2/devices/' + guestId + '/console', { ...panel, logicalDeviceId: guestId, name: '接收端样例' });
+  fixtures.set('/api/v2/devices/' + guestId + '/manifest', { ...manifest, logicalDeviceId: guestId });
+}
 const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.svg': 'image/svg+xml',
   '.png': 'image/png', '.webp': 'image/webp', '.jpg': 'image/jpeg', '.woff2': 'font/woff2',
   '.ttf': 'font/ttf', '.woff': 'font/woff', '.json': 'application/json', '.ico': 'image/x-icon' };
@@ -175,7 +196,7 @@ async function intercept(request) {
     if (name === '/api/v2/messages') {
       const filter = url.searchParams.get('category');
       if (filter === alarm.category) result.filtered = true;
-      return ok({ items: !filter || filter === alarm.category ? [alarm] : [], nextCursor: null });
+      return ok({ items: !filter || filter === alarm.category ? [...alarmHistory, alarm] : [], nextCursor: null });
     }
     return deny();
   }
@@ -332,10 +353,11 @@ try {
     result.deferredDeviceModules = deferred.length;
   }
   const home = await capture('home');
-  assert.equal(home.cards.length, 1);
-  assert.ok(home.cards[0].includes(name));
+  assert.equal(home.cards.length, testRevoked ? 2 : 1);
+  assert.ok(home.cards.some(t => t.includes(name)));
+  if (testRevoked) assert.ok(home.cards.some(t => t.includes('接收端样例')));
   result.step = 'device';
-  await tap(card);
+  await tap(testRevoked ? card + '[data-id="' + id + '"]' : card);
   await waitVisible('app-device app-page-layout-panel .cell');
   const detail = await capture('device');
   assert.equal(detail.path, '/device/' + id);
@@ -348,8 +370,8 @@ try {
   await waitVisible(card);
   const back = await capture('back');
   assert.equal(back.path, home.path);
-  assert.equal(back.cards.length, 1);
-  assert.ok(back.cards[0].includes(name));
+  assert.equal(back.cards.length, testRevoked ? 2 : 1);
+  assert.ok(back.cards.some(t => t.includes(name)));
   if (migration) {
     const { first, second, targetId, stats } = migration;
     const source = 'app-legacy-import-cards a.source';
@@ -557,8 +579,22 @@ try {
     await waitVisible('.message-filters button:nth-child(3)[aria-pressed=true]');
     await waitVisible('.message-item.is-unread .message-open');
     assert.equal(result.filtered, true);
+    const row = '.message-item:last-child .message-open';
+    const position = () => page.evaluate(async () => {
+      const scroll = await document.querySelector('app-message ion-content').getScrollElement();
+      const bounds = scroll.getBoundingClientRect();
+      const focus = document.querySelector('.message-detail-card h1, .message-item:last-child .message-open');
+      return { scroll: Math.round(scroll.scrollTop), top: Math.round(focus.getBoundingClientRect().top - bounds.top),
+        height: Math.round(bounds.height) };
+    });
+    if (testAlarmScroll) {
+      await page.$eval(row, el => el.scrollIntoView({ block: 'center' }));
+      await sleep(200);
+      result.positions = { list: await position() };
+      assert.ok(result.positions.list.scroll > result.positions.list.height);
+    }
     result.step = 'alarm detail before read receipt';
-    await tap('.message-open');
+    await tap(row);
     const displayed = async status => page.waitForFunction((body, status) => {
       const article = document.querySelector('.message-detail-card');
       return article?.querySelector('p')?.innerText.trim() === body
@@ -566,6 +602,10 @@ try {
     }, { timeout: 5500 }, alarm.body, status);
     await displayed('正在同步已读状态…');
     assert.equal(result.receipts, 1);
+    if (testAlarmScroll) {
+      await sleep(250);
+      result.positions.detail = await position();
+    }
     assert.equal(await page.$('[data-testid=message-invitation-action]'), null);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await sleep(350);
@@ -576,6 +616,14 @@ try {
     assert.equal(digest(fs.readFileSync(checked(saved))), digest(picture));
     result.step = 'reopen the alarm before its pending receipt completes';
     await tap('app-message ion-button.header-back');
+    if (testAlarmScroll) {
+      await waitVisible(row);
+      await sleep(300);
+      result.positions.back = await position();
+      const { list, detail, back } = result.positions;
+      assert.ok(detail.scroll <= 1 && detail.top >= 0 && detail.top < detail.height, 'detail headline must be visible');
+      assert.ok(Math.abs(list.top - back.top) < 4, 'back returns to the opened row');
+    }
     await tap('.message-item.is-unread .message-open');
     await displayed('正在同步已读状态…');
     assert.equal(result.detailReads, 2);
@@ -584,11 +632,20 @@ try {
     await displayed('已读');
     result.step = 'return to filtered inbox';
     await tap('app-message ion-button.header-back');
-    await waitVisible('.message-item:not(.is-unread) .message-open');
+    await waitVisible('.message-item:last-child:not(.is-unread) .message-open');
+    if (testAlarmScroll) {
+      await sleep(300);
+      result.positions.readBack = await position();
+      assert.ok(Math.abs(result.positions.list.top - result.positions.readBack.top) < 4);
+    }
     assert.equal(result.receipts, 1);
     result.alarm = 'reopened-before-receipt-marked-once';
   }
   if (testSharing) {
+    if (testRevoked) {
+      fixtures.set('/api/v2/shares/received', { devices: [] });
+      result.beforeRemoval = result.reads.filter(p => p === '/api/v2/shares/received').length;
+    }
     result.step = 'receive from home';
     await tap('#device-add-menu-trigger');
     await waitVisible('.device-add-menu button:nth-child(3)');
@@ -652,6 +709,15 @@ try {
     await waitVisible(card);
     assert.equal(await page.evaluate(() => location.pathname), home.path);
     assert.equal(await page.evaluate(() => document.querySelectorAll('ion-alert').length), 0);
+    if (testRevoked) {
+      result.step = 'revoked device removed from home without removing the owner card';
+      const after = await capture('after-revocation');
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('部分区域或共享信息未能更新')), false);
+      result.directoryReads = result.reads.filter(p => p === '/api/v2/shares/received').length - result.beforeRemoval;
+      assert.equal(after.cards.length, 1);
+      assert.ok(after.cards[0].includes(name));
+      assert.ok(result.directoryReads >= 2);
+    }
     result.sharing = 'paste-cancel-refreshed-notified-returned';
   }
   assert.ok(result.mainHash);
