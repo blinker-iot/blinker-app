@@ -39,7 +39,7 @@ async function render(kind: 'manager' | 'device' | 'invitation', authenticated =
     listDevice: vi.fn(async () => ({ logicalDeviceId: ID, shares: [], invitations: [] })), createInvitation: vi.fn(),
     revokeShare: vi.fn(), leaveShare: vi.fn(), updateShare: vi.fn(), revokeInvitation: vi.fn(), getInvitation: vi.fn() };
   const invitation = { state: signal<any>({ phase: 'empty' }), refresh: vi.fn(), accept: vi.fn(), decline: vi.fn(),
-    clear: vi.fn(), stage: vi.fn(() => true), stageDirected: vi.fn(() => true), code: TOKEN };
+    clear: vi.fn(), stage: vi.fn(() => true), prepareDirectedInvitation: vi.fn(() => vi.fn()), code: TOKEN };
   const users = { getAllInfo: vi.fn(async () => true) }, notices = { showToast: vi.fn() };
   const nav = { navigateForward: vi.fn(), navigateBack: vi.fn() };
   const bookmarks = { items: signal<any[]>([]), loading: signal(false), error: signal(''), load: vi.fn(), remove: vi.fn() };
@@ -263,7 +263,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.sharing.listDevice).not.toHaveBeenCalled();
     expect(f.users.getAllInfo).not.toHaveBeenCalled();
     expect(f.invitation.accept).not.toHaveBeenCalled();
-    for (const action of [f.invitation.stage, f.invitation.stageDirected, f.invitation.decline, f.invitation.refresh,
+    for (const action of [f.invitation.stage, f.invitation.prepareDirectedInvitation, f.invitation.decline, f.invitation.refresh,
       f.sharing.createInvitation, f.sharing.getInvitation, f.sharing.revokeInvitation, f.sharing.revokeShare,
       f.sharing.leaveShare, f.sharing.updateShare, f.nav.navigateForward, ...Object.values(extra)]) {
       expect(action).not.toHaveBeenCalled();
@@ -272,6 +272,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
 
   it('separates pending invitations, account shares and local public bookmarks, retaining exact actions', async () => {
     const f = await render('manager'); f.page.tab = 'received';
+    f.nav.navigateForward.mockResolvedValueOnce(true);
     f.page.pendingInvitations = [{ invitationId: 'invite', deviceName: '待接受设备', role: 'viewer', canEditConsole: true }];
     f.data.share.received = [{ logicalDeviceId: 'received', name: '已共享设备', share: { role: 'operator', canEditConsole: false } }];
     f.bookmarks.items.set([{ region: 'china', logicalDeviceId: 'public', name: '公开收藏', token: TOKEN }]); await update(f);
@@ -280,7 +281,7 @@ describe('UI6 production sharing grouping and permission boundaries', () => {
     expect(f.element.querySelector('.local-bookmarks .section-note')?.textContent).toContain('不代表已加入账号共享');
     expect(f.element.querySelector('.local-bookmarks small')?.textContent).toContain('公开设备 · 仅查看');
     f.element.querySelector<HTMLButtonElement>('.pending-invitations .device-row')!.click(); await f.fixture.whenStable();
-    expect(f.invitation.stageDirected).toHaveBeenCalledWith('invite'); expect(f.nav.navigateForward).toHaveBeenCalledWith('/share-invitation');
+    expect(f.invitation.prepareDirectedInvitation).toHaveBeenCalledWith('invite'); expect(f.nav.navigateForward).toHaveBeenCalledWith('/share-invitation');
     expect(f.invitation.accept).not.toHaveBeenCalled();
   });
 

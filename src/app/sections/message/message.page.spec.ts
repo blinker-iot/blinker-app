@@ -48,7 +48,7 @@ describe('MessagePage', () => {
         },
         { provide: MessageService, useValue: service },
         { provide: AppVisibilityService, useValue: { active } },
-        { provide: DeviceV2ShareInvitationService, useValue: { stageDirected: vi.fn().mockReturnValue(true), accept: vi.fn() } },
+        { provide: DeviceV2ShareInvitationService, useValue: { prepareDirectedInvitation: vi.fn().mockReturnValue(vi.fn()), accept: vi.fn() } },
       ],
     }).compileComponents();
 
@@ -747,7 +747,7 @@ describe('MessagePage', () => {
     expect(service.items[0].body).toContain('接受或拒绝');
     await page.openInvitation();
     expect(service.getMessage).toHaveBeenCalledOnce();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
   });
 
   it('does not infer a closed invitation from a list or a failed detail GET', async () => {
@@ -784,7 +784,7 @@ describe('MessagePage', () => {
     expect(root.textContent).toContain('当前无法操作');
     expect(root.textContent).not.toContain('接受或拒绝');
     expect(root.querySelector('[data-testid="message-invitation-action"]')).toBeNull();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
   });
 
   it('revalidates the authenticated message action and enters the sole confirmation flow without accepting', async () => {
@@ -802,7 +802,7 @@ describe('MessagePage', () => {
     expect(fixture.nativeElement.querySelector('[data-testid="message-invitation-action"]')).not.toBeNull();
     await page.openInvitation();
     expect(service.getMessage).toHaveBeenCalledTimes(2);
-    expect(flow.stageDirected).toHaveBeenCalledWith(invitationId);
+    expect(flow.prepareDirectedInvitation).toHaveBeenCalledWith(invitationId);
     expect(flow.accept).not.toHaveBeenCalled();
     expect(navigate).toHaveBeenCalledWith('/share-invitation');
   });
@@ -812,16 +812,21 @@ describe('MessagePage', () => {
     createFixture(() => { page.detailItem = item; });
     service.getMessage.mockResolvedValue({ ...item, action: null });
     await page.openInvitation();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(page.detailError).toContain('已不可操作');
   });
 
-  it('keeps the invitation retryable when the router cancels without throwing', async () => {
+  it.each(['cancel', 'reject'])('releases the invitation for retry on router %s', async mode => {
     const item = message({ action: { type: 'share_invitation', invitationId: 'A'.repeat(22) }, unread: false });
     createFixture(() => { page.detailItem = item; });
     service.getMessage.mockResolvedValue(item);
-    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const abandon = vi.fn();
+    vi.mocked(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).mockReturnValueOnce(abandon);
+    const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
+    if (mode === 'cancel') navigate.mockResolvedValueOnce(false);
+    else navigate.mockRejectedValueOnce(new Error('navigation failed'));
     await page.openInvitation();
+    expect(abandon).toHaveBeenCalledOnce();
     expect(page.detailError).toContain('未能打开');
     expect(page.openingInvitation).toBe(false);
     await page.openMessage(item);
@@ -838,7 +843,7 @@ describe('MessagePage', () => {
     } }));
     const navigate = vi.spyOn(TestBed.inject(Router), 'navigateByUrl').mockResolvedValue(true);
     await page.openInvitation();
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(navigate).not.toHaveBeenCalled();
     expect(page.detailError).toContain('已不可操作');
   });
@@ -862,7 +867,7 @@ describe('MessagePage', () => {
     expect(page.openingInvitation).toBe(true);
     finishSecond(second);
     await current;
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).toHaveBeenCalledExactlyOnceWith('B'.repeat(22));
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 
@@ -875,7 +880,7 @@ describe('MessagePage', () => {
     expect(service.getMessage).toHaveBeenCalledTimes(1);
     service.sessionEpoch++;
     resolve(item); await first;
-    expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+    expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(page.detailItem).toBeNull();
   });
 
@@ -1003,7 +1008,7 @@ describe('MessagePage', () => {
       finish(item);
       await pending;
       expect(page.detailError).toContain('重试');
-      expect(TestBed.inject(DeviceV2ShareInvitationService).stageDirected).not.toHaveBeenCalled();
+      expect(TestBed.inject(DeviceV2ShareInvitationService).prepareDirectedInvitation).not.toHaveBeenCalled();
       expect(navigate).not.toHaveBeenCalled();
       await vi.advanceTimersByTimeAsync(1);
       expect(service.recheckExpiration).toHaveBeenCalledExactlyOnceWith(item);

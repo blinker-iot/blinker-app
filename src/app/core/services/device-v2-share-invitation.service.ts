@@ -88,6 +88,23 @@ export class DeviceV2ShareInvitationService {
     return invitationId ? this.stageReference({ invitationId }) : false;
   }
 
+  // The inbox and message center already know the recipient. Reserve only
+  // this session's invitation and let the receiving page request its preview.
+  prepareDirectedInvitation(input: unknown): (() => void) | undefined {
+    const invitationId = parseShareInvitationId(input);
+    if (!invitationId || this.reference || this.busy || !this.data.isAuthCommitted || !this.data.auth?.uuid) return;
+    const reference = { invitationId };
+    this.generation++;
+    this.reference = reference;
+    this.previewEpoch = -1;
+    this.state.set({ phase: 'empty' });
+    return () => {
+      // A refresh on arrival may advance generation. Object identity still
+      // distinguishes this visit from a later attempt with the same ID.
+      if (this.reference === reference) this.clear();
+    };
+  }
+
   private stageReference(reference: ShareInvitationReference): boolean {
     if (JSON.stringify(this.reference) === JSON.stringify(reference) && this.busy) return true;
 
@@ -199,6 +216,18 @@ export class DeviceV2ShareInvitationService {
   private current(generation: number, epoch: number): boolean {
     return generation === this.generation && epoch === this.data.sessionEpoch && !!this.data.auth?.uuid;
   }
+}
+
+export async function openDirectedInvitation(
+  flow: DeviceV2ShareInvitationService, invitationId: string, navigate: () => Promise<boolean>,
+): Promise<'blocked' | 'opened' | 'cancelled'> {
+  const abandon = flow.prepareDirectedInvitation(invitationId);
+  if (!abandon) return 'blocked';
+  try {
+    if (await navigate()) return 'opened';
+  } catch { /* A failed transition leaves the current page in control. */ }
+  abandon();
+  return 'cancelled';
 }
 
 function invitationError(code: string | undefined): string {

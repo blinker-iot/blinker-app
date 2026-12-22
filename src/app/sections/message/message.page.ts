@@ -22,7 +22,7 @@ import { Subscription, take } from 'rxjs';
 
 import { normalizeMessageId } from 'src/app/core/services/message-deep-link';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
-import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { DEVICE_ALARM_MESSAGE_CATEGORY, MessageItem } from './message.model';
 import { MessageService } from './message.service';
 
@@ -639,13 +639,16 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
         this.detailItem = current;
         return;
       }
-      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId ||
-          !this.invitationFlow.stageDirected(item.action.invitationId)) {
+      if (current?.id !== item.id || current.action?.invitationId !== item.action.invitationId) {
         this.detailError = '该邀请已不可操作，请到“分享给我”查看当前状态';
         return;
       }
-      const opened = await this.router.navigateByUrl('/share-invitation');
-      if (!opened && this.currentRequest(request, epoch)) {
+      const outcome = await openDirectedInvitation(this.invitationFlow, item.action.invitationId,
+        () => this.router.navigateByUrl('/share-invitation'));
+      if (this.inviteRequest() !== active || !this.currentRequest(request, epoch) || this.detailItem !== item) return;
+      if (outcome === 'blocked') {
+        this.detailError = '该邀请已不可操作，请到“分享给我”查看当前状态';
+      } else if (outcome === 'cancelled') {
         this.detailError = '未能打开设备分享邀请，请重试';
       }
     } catch {

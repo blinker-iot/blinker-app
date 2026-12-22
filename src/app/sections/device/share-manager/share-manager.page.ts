@@ -26,7 +26,7 @@ import { AppVisibilityService } from 'src/app/core/services/app-visibility.servi
 import { DataService } from 'src/app/core/services/data.service';
 import { API } from '../../../configs/api.config';
 import { DeviceV2SharingService, hasNewShareMember, leaveShareFailureReason, OwnerPollRetries, reconcileOwnerShares } from 'src/app/core/services/device-v2-sharing.service';
-import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { DeviceV2ShareInvitationService, openDirectedInvitation } from 'src/app/core/services/device-v2-share-invitation.service';
 import { PublicConsoleBookmarksService } from 'src/app/core/services/public-console-bookmarks.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { UserService } from 'src/app/core/services/user.service';
@@ -521,11 +521,18 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     }
   }
 
-  openPendingInvitation(invitationId: string): void {
+  async openPendingInvitation(invitationId: string): Promise<void> {
+    const foreground = () => this.visibility?.active.value !== false;
     if (!environment.deployment.directedSharing || !this.visible || !this.authenticated
+      || !foreground()
       || this.inboxEpoch !== this.dataService.sessionEpoch
       || !this.pendingInvitations.some(item => item.invitationId === invitationId)) return;
-    if (this.invitation.stageDirected(invitationId)) void this.nav.navigateForward('/share-invitation');
+    const current = this.scope();
+    const outcome = await openDirectedInvitation(this.invitation, invitationId,
+      () => this.nav.navigateForward('/share-invitation'));
+    if (outcome === 'cancelled' && current() && foreground()) {
+      void this.notices.showToast(this.text('INVITE_OPEN_FAILED'));
+    }
   }
 
   private clearInbox(): void {

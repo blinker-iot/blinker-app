@@ -32,7 +32,7 @@ describe('ShareManagerPage input and inventory', () => {
     const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
       onDidDismiss: async () => ({ role: 'confirm' }) }) };
     const abandon = vi.fn();
-    const invitation = { stage: vi.fn(), preparePastedInvitation: vi.fn().mockReturnValue(abandon), stageDirected: vi.fn().mockReturnValue(true) };
+    const invitation = { stage: vi.fn(), preparePastedInvitation: vi.fn().mockReturnValue(abandon), prepareDirectedInvitation: vi.fn().mockReturnValue(abandon) };
     const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
@@ -821,7 +821,7 @@ describe('ShareManagerPage input and inventory', () => {
     await f.page.loadPendingInvitations();
     f.page.openPendingInvitation('A'.repeat(22));
     expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
-    expect(f.invitation.stageDirected).not.toHaveBeenCalled();
+    expect(f.invitation.prepareDirectedInvitation).not.toHaveBeenCalled();
     expect(f.page.invitationError).toBe('');
     expect(f.page.receivedDevices).toEqual([shared]);
     await f.page.showAcceptInvitation();
@@ -1274,7 +1274,7 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.page.pendingInvitations).toEqual([]);
       expect(f.data.share.byDevice.owned.invitations).toEqual([row]);
       f.page.openPendingInvitation(incoming.invitationId);
-      expect(f.invitation.stageDirected).not.toHaveBeenCalled();
+      expect(f.invitation.prepareDirectedInvitation).not.toHaveBeenCalled();
       expect(f.nav.navigateForward).not.toHaveBeenCalled();
       await check(false, () => true);
       expect(f.sharing.listDevice).toHaveBeenCalledOnce();
@@ -1310,11 +1310,11 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.page.pendingInvitations).toEqual([valid]);
       f.page.openPendingInvitation(expired.invitationId);
       f.page.openPendingInvitation(valid.invitationId);
-      expect(f.invitation.stageDirected).toHaveBeenCalledExactlyOnceWith(valid.invitationId);
+      expect(f.invitation.prepareDirectedInvitation).toHaveBeenCalledExactlyOnceWith(valid.invitationId);
       // The click can arrive before a suspended WebView runs its timer.
       vi.setSystemTime(valid.expiresAt);
       f.page.openPendingInvitation(valid.invitationId);
-      expect(f.invitation.stageDirected).toHaveBeenCalledOnce();
+      expect(f.invitation.prepareDirectedInvitation).toHaveBeenCalledOnce();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
@@ -1345,12 +1345,27 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it.each(['cancel', 'reject'])('releases the pending invitation after %s and allows a fresh retry', async mode => {
+    const f = fixture(), id = 'A'.repeat(22);
+    f.sharing.listPendingInvitations.mockResolvedValueOnce({ items: [{ invitationId: id }] as any, nextCursor: null });
+    await f.page.loadPendingInvitations();
+    if (mode === 'cancel') f.nav.navigateForward.mockResolvedValueOnce(false);
+    else f.nav.navigateForward.mockRejectedValueOnce(new Error('navigation failed'));
+    await f.page.openPendingInvitation(id);
+    expect(f.abandon).toHaveBeenCalledOnce();
+    expect(f.notices.showToast).toHaveBeenCalledWith(overview.INVITE_OPEN_FAILED);
+    await f.page.openPendingInvitation(id);
+    expect(f.nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(f.abandon).toHaveBeenCalledOnce();
+    expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+  });
+
   it('shows only real pending invitations, paginates and opens the common confirmation page', async () => {
     const f = fixture(), id = 'A'.repeat(22);
     f.sharing.listPendingInvitations.mockResolvedValueOnce({ items: [{ invitationId: id }] as any, nextCursor: id as any });
     await f.page.loadPendingInvitations(); expect(f.page.pendingInvitations).toHaveLength(1);
     expect(f.page.receivedDevices).toHaveLength(0);
-    f.page.openPendingInvitation(id); expect(f.invitation.stageDirected).toHaveBeenCalledWith(id);
+    f.page.openPendingInvitation(id); expect(f.invitation.prepareDirectedInvitation).toHaveBeenCalledWith(id);
     expect(f.nav.navigateForward).toHaveBeenCalledWith('/share-invitation');
     expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
     f.sharing.listPendingInvitations.mockResolvedValueOnce({ items: [{ invitationId: 'other' }] as any, nextCursor: null });

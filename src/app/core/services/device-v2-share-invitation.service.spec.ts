@@ -1,6 +1,6 @@
 import { Subject } from 'rxjs';
 import { DataService } from './data.service';
-import { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
+import { DeviceV2ShareInvitationService, openDirectedInvitation } from './device-v2-share-invitation.service';
 
 const previewFixture = {
   invitationId: 'invitation', logicalDeviceId: 'device-one', deviceName: 'Lamp', deviceType: 'diy',
@@ -105,6 +105,73 @@ describe('one share invitation flow', () => {
     expect(f.api.acceptInvitation).not.toHaveBeenCalled();
     f.changeAccount('other'); expect(f.flow.hasPending).toBe(false); expect(f.flow.state().phase).toBe('empty');
     f.flow.stage('A'.repeat(43)); f.changeAccount(null); await tick();
+    expect(f.flow.state().phase).toBe('empty');
+  });
+
+  it.each(['cancel', 'reject', 'throw'])('releases a directed invitation on navigation %s before preview', async mode => {
+    const f = fixture(), id = 'A'.repeat(22);
+    const navigate = () => {
+      if (mode === 'throw') throw new Error('route unavailable');
+      return mode === 'reject' ? Promise.reject(new Error('route unavailable')) : Promise.resolve(false);
+    };
+    expect(await openDirectedInvitation(f.flow, id, navigate)).toBe('cancelled');
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    expect(f.flow.preparePastedInvitation('A'.repeat(43), 'manual')).toBeTypeOf('function');
+    f.flow.clear();
+    expect(f.flow.preparePastedInvitation('diandeng://share/' + 'A'.repeat(43), 'native')).toBeTypeOf('function');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    expect(f.api.declineInvitation).not.toHaveBeenCalled();
+  });
+
+  it('reserves once for a committed recipient and waits for the arrival preview', async () => {
+    const f = fixture(false), id = 'A'.repeat(22), navigate = vi.fn().mockResolvedValue(true);
+    expect(await openDirectedInvitation(f.flow, id, navigate)).toBe('blocked');
+    f.data.isAuthCommitted = false;
+    f.changeAccount('reader');
+    expect(await openDirectedInvitation(f.flow, id, navigate)).toBe('blocked');
+    f.data.isAuthCommitted = true;
+    expect(await openDirectedInvitation(f.flow, 'invalid', navigate)).toBe('blocked');
+    expect(await openDirectedInvitation(f.flow, id, navigate)).toBe('opened');
+    expect(await openDirectedInvitation(f.flow, id, navigate)).toBe('blocked');
+    expect(await openDirectedInvitation(f.flow, 'B'.repeat(21) + 'A', navigate)).toBe('blocked');
+    expect(navigate).toHaveBeenCalledOnce();
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledExactlyOnceWith({ invitationId: id });
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    expect(f.api.declineInvitation).not.toHaveBeenCalled();
+  });
+
+  it('does not drop a later visit to the same ID after account replacement and a late cancellation', async () => {
+    const f = fixture(), id = 'A'.repeat(22);
+    let cancel!: (value: boolean) => void;
+    const first = openDirectedInvitation(f.flow, id, () => new Promise<boolean>(done => { cancel = done; }));
+    f.changeAccount('another');
+    expect(f.flow.hasPending).toBe(false);
+    expect(await openDirectedInvitation(f.flow, id, async () => true)).toBe('opened');
+    cancel(false);
+    expect(await first).toBe('cancelled');
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledExactlyOnceWith({ invitationId: id });
+    expect(f.flow.state().phase).toBe('preview');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+  });
+
+  it('retires a preview started on early page entry if navigation then fails', async () => {
+    const f = fixture(), id = 'A'.repeat(22);
+    let finish!: (value: unknown) => void;
+    f.api.previewInvitation.mockReturnValue(new Promise(done => { finish = done; }));
+    const outcome = await openDirectedInvitation(f.flow, id, async () => {
+      void f.flow.refresh();
+      return false;
+    });
+    expect(outcome).toBe('cancelled');
+    expect(f.flow.hasPending).toBe(false);
+    expect(f.flow.preparePastedInvitation('A'.repeat(43))).toBeTypeOf('function');
+    finish(previewFixture);
+    await tick();
+    expect(f.flow.code).toBe('A'.repeat(43));
     expect(f.flow.state().phase).toBe('empty');
   });
 

@@ -99,7 +99,7 @@ function messageService() {
 
 async function renderMessages(prepare?: (service: ReturnType<typeof messageService>) => void) {
   const service = messageService(); prepare?.(service);
-  const invitation = { stageDirected: vi.fn(), accept: vi.fn() };
+  const invitation = { prepareDirectedInvitation: vi.fn(), accept: vi.fn() };
   await TestBed.configureTestingModule({ imports: [MessagePage], providers: [
     provideZoneChangeDetection(), provideRouter([]), provideIonicAngular({ animated: false }),
     { provide: ActivatedRoute, useValue: { queryParamMap: new BehaviorSubject(convertToParamMap({})) } },
@@ -391,7 +391,7 @@ describe('UI36 message production template preserves list, detail and session bo
     expect(f.page.detailItem).toBeNull();
     expect(f.element.querySelector('.message-detail-card')).toBeNull();
     expect(f.service.markRead).not.toHaveBeenCalled();
-    expect(f.invitation.stageDirected).not.toHaveBeenCalled();
+    expect(f.invitation.prepareDirectedInvitation).not.toHaveBeenCalled();
   });
 
   it('disables busy mark-all/delete template actions and retains the item after a local deletion failure', async () => {
