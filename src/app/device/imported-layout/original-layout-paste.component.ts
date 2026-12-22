@@ -1,5 +1,5 @@
 import { Component, ElementRef, EventEmitter, Output, signal, ViewChild } from '@angular/core';
-import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-layout-paste';
+import { OriginalLayoutSlotError, parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-layout-paste';
 
 @Component({
   selector: 'app-original-layout-paste',
@@ -14,10 +14,11 @@ import { parseOriginalLayoutPaste, type OriginalLayoutPaste } from './original-l
       <p>先解析并核对，再替换当前组件草稿；最后点编辑器的“保存”。不会更改设备身份、接入信息或背景。</p>
       <label>旧版布局资料
         <textarea #pasteField class="paste-source" [value]="source" (input)="change(pasteField.value)"
+          [attr.aria-invalid]="error ? 'true' : null"
           maxlength="262144" rows="4" spellcheck="false" aria-label="粘贴旧版 ZIPSON 或 JSON"></textarea>
       </label>
+      @if (error) { <p class="paste-warning" role="alert">{{ error }}</p> }
       <button type="button" class="parse-paste" (click)="parse()">解析并预览</button>
-      @if (error) { <p role="alert">{{ error }}</p> }
       @if (json) {
         @if (source !== parsedSource) { <p role="status">输入已变化；下方保留的是上次解析结果，请重新解析后再确认。</p> }
         <label>解析后的 JSON（保留供核对）
@@ -87,7 +88,9 @@ export class OriginalLayoutPasteComponent {
       this.json = parsed.json;
       this.parsedSource = this.source;
       this.candidate = parsed;
-    } catch { this.error = '无法解析这份布局，原资料及当前草稿未更改。'; }
+    } catch (error) {
+      this.error = error instanceof OriginalLayoutSlotError ? error.message : '无法解析这份布局，原资料及当前草稿未更改。';
+    }
   }
 
   confirm(): void {

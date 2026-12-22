@@ -1,4 +1,5 @@
 import { parseOriginalLayoutPaste } from './original-layout-paste';
+import { restoreOriginalDraft, storeOriginalDraft } from './original-draft';
 
 // Original Blinker master: IeconfigPage.default, no extra codec dependency.
 const originalExport = "{¨config¨{¨headerColor¨¨transparent¨¨headerStyle¨¨light¨¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨«}}¨dashboard¨|{¨type¨¨btn¨¨ico¨¨fal fa-power-off¨¨mode¨É¨t0¨¨点我开关灯¨¨t1¨¨文本2¨¨bg¨É¨cols¨Ë¨rows¨Ë¨key¨¨btn-abc¨´x´Ï´y´Ê¨speech¨|÷¨lstyle¨É}{ßA¨tex¨ßF¨blinker入门示例¨ßHßIßJËßC´´ßKÍßLÊßM¨tex-272¨´x´É´y´ÉßO|÷ßPÊ¨clr¨¨#FFF¨}{ßA¨num¨ßF¨点击按键¨ßC¨fal fa-comment-dots¨ßT¨#389BEE¨¨min¨É¨max¨¢1c¨uni¨´次´ßJÉßKËßLËßM¨num-abc¨´x´É´y´ÊßO|÷}{ßAßBßC¨fal fa-pencil-alt¨ßEÉßF¨点我计数¨ßHßIßJÉßKËßLËßM¨btn-123¨´x´Í´y´ÊßO|÷ßPÉßT¨#595959¨}÷}";
@@ -23,6 +24,65 @@ describe('original Blinker layout paste parsing', () => {
     const result = parseOriginalLayoutPaste(JSON.stringify(layout.dashboard));
     expect(JSON.parse(result.json)).toEqual(layout.dashboard);
     expect(result.document.dashboard).toMatchObject(layout.dashboard);
+  });
+
+  // Pasted rows use index -1, so there is no original widget to fall back to on reopen.
+  function reopen(input: string) {
+    const parsed = parseOriginalLayoutPaste(input);
+    const base = { config: {}, dashboard: [] };
+    const entries = parsed.document.dashboard.map(widget => ({ index: -1, widget }));
+    const key = 'test-original-paste-round-trip';
+    try {
+      storeOriginalDraft(key, base, entries);
+      const raw = localStorage.getItem(key)!;
+      return { source: JSON.parse(parsed.json), raw, widgets: restoreOriginalDraft(raw, base)!.map(entry => entry.widget) };
+    } finally {
+      localStorage.removeItem(key);
+    }
+  }
+
+  it('saves chart series by slot without overwriting explicit fields or copying nested metadata', () => {
+    const source = { dashboard: [
+      { type: 'cha', key: 'trend', tex: 'ignored', color: 'ignored', t1: '', key2: '', clr2: 0, series: [
+        { key: 'temperature', label: 'Air', color: '#123456', meta: 'not-a-visual-field' },
+        { key: 'humidity', label: 'ignored', color: 0 },
+        { key: 'ignored', label: 0, color: '#abcdef' },
+      ] },
+      { type: 'cha', series: [null, { key: 'pressure', label: 'Pressure' }, { key: 'switch', label: false }] },
+    ] };
+    const { source: original, widgets, raw } = reopen(JSON.stringify(source));
+    expect(original).toEqual(source);
+    expect(raw).not.toContain('not-a-visual-field');
+    expect(widgets[0]).toMatchObject({ key0: 'temperature', t0: 'Air', clr: '#123456',
+      key1: 'humidity', t1: '', clr1: 0, key2: '', t2: 0, clr2: 0 });
+    expect(widgets[1]).toMatchObject({ key1: 'pressure', t1: 'Pressure', key2: 'switch', t2: 'false' });
+    expect(widgets[1]).not.toHaveProperty('key0');
+    expect(widgets[1]).not.toHaveProperty('bg');
+  });
+
+  it('retains the selected bundled picture without storing remote image addresses', () => {
+    const { widgets, raw } = reopen(JSON.stringify([{ type: 'img', img: '1', list: [
+      { url: 'https://example.invalid/other.jpg' }, { url: 'assets/img/bg/2.jpg' },
+    ] }, { type: 'img', img: '0' }]));
+    expect(raw).not.toContain('example.invalid');
+    expect(widgets[0]).toMatchObject({ img: 1, list: [{ url: '' }, { url: 'assets/img/bg/2.jpg' }] });
+    expect(widgets[1]).toMatchObject({ img: 0 });
+  });
+
+  it('normalizes old realtime aliases using the editor toggle rules for JSON and ZIPSON', () => {
+    const flags = [1, '1', 'true', true, 0, '0', 'false', false];
+    const { widgets } = reopen(JSON.stringify(flags.map((rt, i) => ({ type: i % 2 ? 'ran' : 'num', rt }))));
+    expect(widgets.map(widget => widget['rt'])).toEqual([true, true, true, true, false, false, false, false]);
+    const pasted = reopen('|{¨type¨¨ran¨¨rt¨Ê}{¨type¨¨cha¨¨series¨|{¨key¨¨temp¨¨label¨¨温度¨}÷}÷');
+    expect(pasted.widgets).toMatchObject([{ rt: true }, { key0: 'temp', t0: '温度' }]);
+  });
+
+  it.each([
+    { type: 'cha', series: Array(4).fill({ key: 'overflow' }) },
+    { type: 'img', list: Array(6).fill({ url: 'assets/img/bg/1.jpg' }) },
+    { type: 'img', img: '5' },
+  ])('rejects unrepresentable slots before the user replaces the draft: %o', widget => {
+    expect(() => parseOriginalLayoutPaste(JSON.stringify([widget]))).toThrow();
   });
 
   it.each(['', 'µ', '§', 'true', '123', '"hello"', '{', '|', '{}', '{"dashboard":"broken"}',

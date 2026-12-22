@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -16,7 +16,8 @@ if (testInputs) args.pop();
 const bleFirst = args.at(-1) === '--paired-ble-first';
 const testPair = bleFirst || args.at(-1) === '--paired-directory';
 if (testPair) args.pop();
-const testHistory = args.at(-1) === '--original-history';
+const testSeries = args.at(-1) === '--original-series';
+const testHistory = testSeries || args.at(-1) === '--original-history';
 const testFirst = testHistory || args.at(-1) === '--first-device';
 const testExisting = args.at(-1) === '--sharing-existing';
 const testPaste = testExisting || args.at(-1) === '--sharing-preview';
@@ -756,8 +757,12 @@ try {
       const paste = editor + '.draft-paste app-original-layout-paste';
       const chart = editor + 'app-original-history';
       await tap(paste + ' summary');
+      const chartFields = testSeries
+        ? { series: [{ key: 'temperature', label: '室温', color: '#2487d2' },
+          { key: 'pm25', label: '颗粒物', color: '#188363' }] }
+        : { key0: 'temperature', t0: '室温', key1: 'pm25', t1: '颗粒物', clr: '#2487d2', clr1: '#188363' };
       const source = JSON.stringify({ dashboard: [{ type: 'cha', key: 'plot', x: 0, y: 0, cols: 8, rows: 5,
-        key0: 'temperature', t0: '室温', key1: 'pm25', t1: '颗粒物', clr: '#2487d2', clr1: '#188363' }] });
+        ...chartFields }] });
       await page.type(paste + ' .paste-source', source);
       await tap(paste + ' .parse-paste');
       await tap(paste + ' .confirm-paste');

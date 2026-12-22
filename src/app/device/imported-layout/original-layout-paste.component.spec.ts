@@ -58,9 +58,36 @@ describe('original layout paste preview and confirmation', () => {
     t.input('{broken');
     expect(t.root.querySelector('.confirm-paste')).toBeNull();
     t.click('.parse-paste');
-    expect(t.root.querySelector('[role="alert"]')!.textContent).toContain('未更改');
+    expect(t.root.querySelector('[role="alert"]')!.textContent).toBe('无法解析这份布局，原资料及当前草稿未更改。');
     expect(t.root.textContent).toContain('上次解析结果');
     expect(t.confirmed).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ type: 'cha', series: Array(4).fill({ key: 'temp' }) }, '最多支持 3 条曲线'],
+    [{ type: 'img', list: Array(6).fill({ url: '' }) }, '最多支持 5 张图片'],
+    [{ type: 'img', img: 'private-value' }, '默认图片编号应为 0 到 4 的整数'],
+  ] as const)('explains slot limits next to the untouched input and allows correction: %s', async (widget, hint) => {
+    const t = await mount();
+    t.input(JSON.stringify(pasted)); t.click('.parse-paste');
+    const source = JSON.stringify([...pasted.dashboard, widget]);
+    t.input(source); t.click('.parse-paste');
+    const input = t.root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+    const warning = input.closest('label')!.nextElementSibling!;
+    expect(warning.getAttribute('role')).toBe('alert');
+    expect(warning.textContent).toContain('第 2 个组件');
+    expect(warning.textContent).toContain(hint);
+    expect(warning.textContent).toContain('已保留粘贴原文，当前草稿未更改');
+    expect(warning.textContent).not.toContain('private-value');
+    expect(input.value).toBe(source);
+    expect(input.getAttribute('aria-invalid')).toBe('true');
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.confirmed).not.toHaveBeenCalled();
+    t.input(JSON.stringify(pasted));
+    expect(t.root.querySelector('[role="alert"]')).toBeNull();
+    expect(input.hasAttribute('aria-invalid')).toBe(false);
+    t.click('.parse-paste'); t.click('.confirm-paste');
+    expect(t.confirmed).toHaveBeenCalledOnce();
   });
 });
 
