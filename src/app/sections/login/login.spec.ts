@@ -440,7 +440,10 @@ describe('Login code production template and lifecycle', () => {
       f.page.ionViewWillLeave();
       vi.setSystemTime(Date.now() + 601_000);
       f.page.ionViewWillEnter(); await f.settle();
-      expect(code.placeholder).toBe('ACCOUNT.VERIFY_CODE');
+      expect(code.placeholder).toBe('ACCOUNT.CODE_EXPIRED');
+      expect(f.button.disabled).toBe(false);
+      f.enter('code', '123456'); await f.settle();
+      expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.CODE_EXPIRED');
       expect(vi.getTimerCount()).toBe(0);
     }
     f.enter('email', 'different@example.invalid'); await f.settle();

@@ -40,6 +40,7 @@
     "REGISTER_LOGIN": "S’inscrire et se connecter",
     "CODE_MINUTES": "Code valable {{duration}} min",
     "CODE_SECONDS": "Code valable {{duration}} s",
+    "CODE_EXPIRED": "Code expiré",
     "CODE_EMAIL_HINT": "Code reçu par e-mail",
     "USE_EMAIL_LOGIN": "Se connecter par e-mail",
     "LOGIN_AGREEMENT_PREFIX": "En vous connectant, vous acceptez :",

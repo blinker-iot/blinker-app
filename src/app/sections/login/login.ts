@@ -339,7 +339,10 @@ export class LoginPage implements OnDestroy {
     const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
     this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
     if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
-    if (this.codeValidUntil && Date.now() >= this.codeValidUntil) this.clearCodeHint();
+    if (this.codeValidUntil && Date.now() >= this.codeValidUntil) {
+      this.clearCodeHint();
+      this.codeHint = 'ACCOUNT.CODE_EXPIRED';
+    }
     if (this.countdown === 0 && !this.codeValidUntil) {
       this.stopCountdownTimer();
     } else if (this.countdownTimer === undefined) {

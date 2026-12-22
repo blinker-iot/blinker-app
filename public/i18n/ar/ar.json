@@ -40,6 +40,7 @@
     "REGISTER_LOGIN": "التسجيل والدخول",
     "CODE_MINUTES": "الرمز صالح {{duration}} د",
     "CODE_SECONDS": "الرمز صالح {{duration}} ث",
+    "CODE_EXPIRED": "انتهت صلاحية الرمز",
     "CODE_EMAIL_HINT": "الرمز من البريد",
     "USE_EMAIL_LOGIN": "الدخول بالبريد الإلكتروني",
     "LOGIN_AGREEMENT_PREFIX": "بتسجيل الدخول، فإنك توافق على",

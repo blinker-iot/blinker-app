@@ -40,6 +40,7 @@
     "REGISTER_LOGIN": "Регистрация и вход",
     "CODE_MINUTES": "Код на {{duration}} мин",
     "CODE_SECONDS": "Код на {{duration}} с",
+    "CODE_EXPIRED": "Срок действия кода истёк",
     "CODE_EMAIL_HINT": "Код из письма",
     "USE_EMAIL_LOGIN": "Войти по почте",
     "LOGIN_AGREEMENT_PREFIX": "Вход означает согласие:",

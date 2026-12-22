@@ -40,6 +40,7 @@
     "REGISTER_LOGIN": "登録してログイン",
     "CODE_MINUTES": "確認コードは{{duration}}分有効",
     "CODE_SECONDS": "確認コードは{{duration}}秒有効",
+    "CODE_EXPIRED": "コードの期限切れ",
     "CODE_EMAIL_HINT": "メールの確認コード",
     "USE_EMAIL_LOGIN": "メールでログイン",
     "LOGIN_AGREEMENT_PREFIX": "ログインすると、以下に同意したものとみなされます：",

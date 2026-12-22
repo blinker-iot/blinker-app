@@ -319,12 +319,11 @@ i {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   min-height: 44px;
   vertical-align: middle;
   color: $text-secondary;
 
-  input { width: 18px; height: 18px; margin: 0; accent-color: $accent; }
+  input { width: 18px; height: 18px; margin: 0; margin-inline-end: 5px; accent-color: $accent; }
 }
 
 .back-to-email-btn {

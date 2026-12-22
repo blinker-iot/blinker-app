@@ -40,6 +40,7 @@
     "REGISTER_LOGIN": "가입 후 로그인",
     "CODE_MINUTES": "인증 코드 {{duration}}분 유효",
     "CODE_SECONDS": "인증 코드 {{duration}}초 유효",
+    "CODE_EXPIRED": "인증 코드 만료",
     "CODE_EMAIL_HINT": "이메일 인증 코드",
     "USE_EMAIL_LOGIN": "이메일로 로그인",
     "LOGIN_AGREEMENT_PREFIX": "로그인하면 다음에 동의하는 것으로 간주됩니다:",

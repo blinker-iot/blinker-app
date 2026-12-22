@@ -156,6 +156,9 @@
           </button>
         }
       </div>
+      @if (code && codeHint === 'ACCOUNT.CODE_EXPIRED' && !loginStatus) {
+        <p class="login-status" role="status">{{ codeLabel }}</p>
+      }
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }
