@@ -1088,6 +1088,13 @@ describe('MessagePage', () => {
     expect(page.actionError).toContain('已不可用');
     fixture.detectChanges();
     expect(fixture.nativeElement.textContent.match(/该消息已不可用/g)).toHaveLength(1);
+    expect(fixture.nativeElement.querySelector('[data-testid="message-empty"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="message-error"]')).toBeNull();
+    service.errorMessage = '网络连接失败';
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="message-error"] button')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('网络连接失败');
+    expect(fixture.nativeElement.textContent.match(/该消息已不可用/g)).toHaveLength(1);
   });
 
   it('shows a failed list action once with retry, preserving independent notices', async () => {

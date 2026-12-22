@@ -117,7 +117,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   private readonly detailIssue = signal('');
   get detailError(): string { return this.detailIssue(); }
   set detailError(value: string) { this.detailIssue.set(value); }
-  private notice?: { epoch: number; text: string };
+  private notice?: { epoch: number; text: string; removed?: boolean };
   private markingEpoch?: number;
   private deleting?: { epoch: number; id: string };
   get actionError(): string {
@@ -125,6 +125,12 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
   set actionError(text: string) {
     this.notice = text ? { epoch: this.messageService.sessionEpoch, text } : undefined;
+  }
+  private showRemovalNotice(): void {
+    this.notice = { epoch: this.messageService.sessionEpoch, text: '该消息已不可用，列表已更新', removed: true };
+  }
+  get removalConfirmed(): boolean {
+    return !!this.notice?.removed && this.notice.epoch === this.messageService.sessionEpoch;
   }
   get markingAllRead(): boolean {
     return this.markingEpoch !== undefined && this.markingEpoch === this.messageService.sessionEpoch;
@@ -191,7 +197,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
   }
 
   get pageError(): string {
-    return this.messageService.errorMessage || this.actionError;
+    return this.messageService.errorMessage || (this.removalConfirmed ? '' : this.actionError);
   }
 
   get listError(): string {
@@ -296,7 +302,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
     }
     if (!missing || (this.routeMessageId && this.routeMessageId !== item.id)) return;
     this.closeDetail();
-    this.actionError = '该消息已不可用，列表已更新';
+    this.showRemovalNotice();
   }
 
   ngDoCheck(): void {
@@ -530,7 +536,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (!this.currentRequest(requestId, epoch)) return;
       if (!detail) {
         this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
         return;
       }
 
@@ -587,7 +593,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (!this.currentRequest(request, epoch) || this.detailItem !== item) return;
       if (!result) {
         this.closeDetail();
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
         return;
       }
       this.detailItem = { ...item, readAt: result.readAt, unread: false };
@@ -716,7 +722,7 @@ export class MessagePage implements OnInit, DoCheck, OnDestroy {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;
       if (this.detailItem?.id === message.id) this.closeDetail();
       if (!result) {
-        this.actionError = '该消息已不可用，列表已更新';
+        this.showRemovalNotice();
       }
     } catch {
       if (this.destroyed || epoch !== this.messageService.sessionEpoch) return;

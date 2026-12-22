@@ -1009,6 +1009,8 @@ try {
     recheckOnline = true;
     await tap(warning + ' button');
     await waitVisible('[data-testid="message-empty"]');
+    await waitText('.status-banner', '该消息已不可用，列表已更新');
+    assert.equal(await page.$('[data-testid="message-error"]'), null);
     assert.equal(await page.$('.message-detail-card'), null);
     assert.equal(result.detailReads, 3);
     assert.equal(revokedGone, true);

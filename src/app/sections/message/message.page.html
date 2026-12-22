@@ -54,7 +54,7 @@
 <ion-content fullscreen="true">
   <main class="message-content">
 
-    @if (actionError && !detailItem && (messages.length || messageService.errorMessage)) {
+    @if (actionError && !detailItem && (removalConfirmed || messages.length || messageService.errorMessage)) {
     <div class="status-banner" role="status">
       <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>{{ actionError }}</span>
@@ -141,7 +141,7 @@
       <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
       <strong>正在加载消息</strong>
     </div>
-    } @else if ((listError || actionError) && messages.length === 0) {
+    } @else if ((listError || (actionError && !removalConfirmed)) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
       <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
       <strong>{{ listError || actionError }}</strong>
