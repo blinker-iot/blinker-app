@@ -6,7 +6,7 @@ import { InterfaceTile, validateProposal } from './interface-draft';
 import { UiTheme } from '../../../core/device-v2/ui-theme';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { draftProposal, validateWorkflowResult, workflowDefaults, workflowManifest, workflowProgress } from './interface-workflow';
-import { interfaceGenerationError as fail } from './interface-generation-error';
+import { GenerationInputError, interfaceGenerationError as fail, isGenerationStreamError, readGenerationEvent } from './interface-generation-error';
 
 export type InterfaceGenerationResult = ReturnType<typeof validateProposal> & { warning?: string };
 
@@ -35,11 +35,23 @@ export class InterfaceGenerationService {
 
   generate(prompt: string, tiles: InterfaceTile[], style: UiTheme = 'natural',
     options: InterfaceGenerationOptions = {}): Promise<InterfaceGenerationResult> {
-    const manifest = options.snapshot ? workflowManifest(tiles, options.snapshot) : undefined;
+    if (options.signal?.aborted) return Promise.reject(fail('INTERFACE_AI_CANCELLED'));
+    let body: unknown;
+    try {
+      body = options.snapshot ? {
+        mode: 'component', prompt, style,
+        ...(options.base ? { baseProposal: draftProposal(options.base.tiles, options.base.summary) } : {}),
+        // Device identifiers, live values, credentials and bindings remain local.
+        manifest: workflowManifest(tiles, options.snapshot), defaults: workflowDefaults(tiles, options.snapshot),
+      } : componentRequest(prompt, tiles, style);
+    } catch {
+      return Promise.reject(new GenerationInputError());
+    }
 
     return new Promise((resolve, reject) => {
       const subscription = new Subscription();
-      let consumed = '';
+      let consumed = 0;
+      let observed = '';
       let records = 0;
       let result: InterfaceGenerationResult | undefined;
       let stageSeen = false;
@@ -70,13 +82,15 @@ export class InterfaceGenerationService {
       if (options.signal?.aborted) { abort(); return; }
 
       const consume = (text: string, final: boolean) => {
-        // Angular progress carries cumulative text. Only complete lines are
-        // committed: the unfinished tail may still contain a split character.
-        if (typeof text !== 'string' || text.length > 2 * 1024 * 1024 || !text.startsWith(consumed)) {
+        // Angular reports cumulative text. Even the unfinished record must
+        // match the final body, except a decoder's last split character.
+        if (typeof text !== 'string' || !text.startsWith(observed)) {
           throw fail('INTERFACE_AI_INVALID_RESPONSE');
         }
+        if (text.length > 2 * 1024 * 1024) throw fail('INTERFACE_AI_OUTPUT_TOO_LARGE');
+        observed = !final && text.endsWith('\uFFFD') ? text.slice(0, -1) : text;
 
-        let offset = consumed.length;
+        let offset = consumed;
         while (!settled && offset < text.length) {
           const end = text.indexOf('\n', offset);
 
@@ -92,18 +106,9 @@ export class InterfaceGenerationService {
 
           if (!line) continue;
 
-          const event = JSON.parse(line);
-
-          if (result || !event || typeof event !== 'object' || Array.isArray(event)) throw fail('INTERFACE_AI_INVALID_RESPONSE');
+          if (result) throw fail('INTERFACE_AI_INVALID_RESPONSE');
+          const event = readGenerationEvent(line, end < 0, 'component', records === 0);
           records++;
-          // A gateway failure can carry a data object. Never treat its
-          // payload as a successful legacy single-response proposal.
-          if (event.type === 'error' || event.errorCode || event.error || event.success === false
-            || (event.status !== undefined && event.status !== 200)
-            || (event.code && ![200, '200', '0'].includes(event.code))) {
-            throw fail(event.errorCode || event.code || 'INTERFACE_AI_GENERATION_FAILED');
-          }
-          if (event.mode !== undefined && event.mode !== 'component') throw fail('INTERFACE_AI_INVALID_RESPONSE');
 
           if (options.snapshot) {
             if (event.type === 'stage') {
@@ -136,16 +141,10 @@ export class InterfaceGenerationService {
             result = validateProposal(event.data, tiles);
           } else if (event.type !== 'start' || records !== 1) throw fail('INTERFACE_AI_INVALID_RESPONSE');
         }
-        consumed = text.slice(0, offset);
+        consumed = offset;
       };
 
       // HttpClient retains the normal Bearer authentication and token-refresh chain.
-      const body = options.snapshot ? {
-        mode: 'component', prompt, style,
-        ...(options.base ? { baseProposal: draftProposal(options.base.tiles, options.base.summary) } : {}),
-        // Device identifiers, live values, credentials and bindings remain local.
-        manifest, defaults: workflowDefaults(tiles, options.snapshot),
-      } : componentRequest(prompt, tiles, style);
       subscription.add(this.http.post(options.base ? API.INTERFACE_REFINE : options.snapshot ? API.INTERFACE_WORKFLOW : API.INTERFACE_GENERATE, body,
         { headers: { Accept: 'application/x-ndjson' }, observe: 'events', responseType: 'text', reportProgress: true }).subscribe({
         next: event => {
@@ -159,7 +158,7 @@ export class InterfaceGenerationService {
               finish();
             }
           } catch (error) {
-            finish((error as { code?: string })?.code ? error : fail('INTERFACE_AI_INVALID_RESPONSE'));
+            finish(isGenerationStreamError(error) ? error : fail('INTERFACE_AI_INVALID_RESPONSE'));
           }
         },
         error: error => finish(error || fail('INTERFACE_AI_INCOMPLETE')),

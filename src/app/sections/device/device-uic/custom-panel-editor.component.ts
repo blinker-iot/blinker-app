@@ -17,7 +17,7 @@ import { CustomPanelDocument, parseCustomPanel } from '../../../core/device-v2/c
 import { CUSTOM_PANEL_TEMPLATE } from '../../../device/custom-panel/custom-panel-template';
 import { ATOM_GUIDE } from '../../../device/custom-panel/atom-catalog';
 import { GenerationDurationComponent } from './generation-duration.component';
-import { interfaceGenerationError, interfaceGenerationErrorMessage } from './interface-generation-error';
+import { interfaceGenerationError, interfaceGenerationErrorMessage, isGenerationStreamError, readGenerationEvent } from './interface-generation-error';
 import { interfaceGenerationOwner } from './interface-generation-owner';
 import type { PanelCard } from '../../../device/v2/widgets/widget-kit';
 import { customPanelGenerationFields } from './custom-panel-generation-fields';
@@ -213,13 +213,15 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
         try {
           if (response.length > 2 * 1024 * 1024) throw interfaceGenerationError('INTERFACE_AI_OUTPUT_TOO_LARGE');
 
-          const events = response.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+          const lines = response.split('\n');
+          let first = true;
           let completed: { data: { html: string } } | undefined;
-          for (const event of events) {
-            if (!event || typeof event !== 'object' || Array.isArray(event) || completed) {
-              throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
-            }
-            if (event.type === 'error') throw interfaceGenerationError(event.code);
+          for (const [index, raw] of lines.entries()) {
+            const line = raw.trim();
+            if (!line) continue;
+            if (completed) throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
+            const event = readGenerationEvent(line, index === lines.length - 1, 'custom', first);
+            first = false;
             if (event.type === 'stage' && (event.mode === undefined || event.mode === 'custom')) continue;
             if (event.type !== 'complete' || event.mode !== 'custom') {
               throw interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
@@ -235,7 +237,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
           this.prompt = '';
           this.message = '界面已生成，可以继续描述需求调整。';
         } catch (error) {
-          this.error = interfaceGenerationErrorMessage((error as { code?: string })?.code
+          this.error = interfaceGenerationErrorMessage(isGenerationStreamError(error)
             ? error : interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE'))
             + (this.preview ? '当前预览已保留。' : '');
         }

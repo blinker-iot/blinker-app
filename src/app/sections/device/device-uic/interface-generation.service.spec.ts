@@ -1,5 +1,6 @@
 import { HttpEvent, HttpEventType, HttpHeaderResponse, HttpResponse } from '@angular/common/http';
-import { of, Subject } from 'rxjs';
+import { of, Subject, throwError } from 'rxjs';
+import { interfaceGenerationErrorMessage } from './interface-generation-error';
 import { InterfaceGenerationService } from './interface-generation.service';
 import { InterfaceTile } from './interface-draft';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
@@ -8,6 +9,116 @@ import { UI_THEME_IDS } from '../../../core/device-v2/ui-theme';
 const tile: InterfaceTile = { id: 'power', key: 'private-key', type: 'switch', title: '电源', value: '开启', unit: '', width: 8, emphasized: false, legacy: { mode: 1 } };
 const proposal = { summary: '主控置顶', widgets: [{ id: 'power', title: '电源', width: 8, emphasized: true }] };
 const line = (type: string, data?: unknown) => JSON.stringify({ type, data }) + '\n';
+
+describe('component generation failure boundaries', () => {
+  const snapshot: DeviceUiSnapshot = {
+    manifestAccepted: true, manifestFingerprint: 'f'.repeat(64), manifestRevision: 2, stateRevision: 1, stateFresh: true,
+    endpoints: [{ id: 1, key: tile.key, role: 'property', valueType: 'boolean', readable: true, writable: true, notifies: true }],
+  };
+  const stage = '{"type":"stage","round":1,"stage":"generate"}\n';
+  const denied = 'INTERFACE_AI_ACCESS_DENIED';
+  const sensitive = 'PRIVATE_INTERNAL_DETAIL';
+  const failure = (pending: Promise<unknown>) => pending.then(() => { throw new Error('Unexpected success'); },
+    error => ({ code: error.code, message: interfaceGenerationErrorMessage(error), detail: String(error) }));
+
+  it.each([
+    [denied, '模型使用权限'], ['INTERFACE_AI_QUOTA_EXCEEDED', '额度不足'],
+    ['INTERFACE_AI_RATE_LIMIT', '频繁'], ['INTERFACE_AI_REGION_MISMATCH', '服务区域'],
+    ['INTERFACE_AI_UNAVAILABLE', '暂不可用'], ['INTERFACE_AI_BUSY', '正忙'],
+  ])('keeps a split HTTP 200 workflow error %s distinct from admission', async (code, text) => {
+    const events = new Subject<HttpEvent<string>>();
+    const post = vi.fn(() => events);
+    const pending = failure(new InterfaceGenerationService({ post } as never).generate('test', [tile], 'natural', { snapshot }));
+    const body = stage + JSON.stringify({ type: 'error', code, message: sensitive });
+    events.next(new HttpHeaderResponse({ status: 200 }));
+    events.next({ type: HttpEventType.DownloadProgress, loaded: 12, partialText: body.slice(0, -5) });
+    events.next(new HttpResponse({ body }));
+    const result = await pending;
+    expect(result.code).toBe(code);
+    expect(result.message).toContain(text);
+    expect(result.message).toContain('请勿重复生成');
+    expect(result.message).not.toMatch(/请稍后再试|INTERFACE_AI_|PRIVATE_INTERNAL_DETAIL/);
+    expect(post).toHaveBeenCalledOnce();
+    expect(events.observed).toBe(false);
+  });
+
+  it('does not mistake local rendering failures for account or model restrictions', async () => {
+    const badCallback = () => { throw Object.assign(new Error(sensitive), { code: denied }); };
+    for (const [body, options] of [
+      [stage, { snapshot, onProgress: badCallback }],
+      [line('preview', proposal), { onPreview: badCallback }],
+    ] as const) {
+      const post = vi.fn(() => of(new HttpResponse({ body })));
+      const result = await failure(new InterfaceGenerationService({ post } as never).generate('test', [tile], 'natural', options));
+      expect(result.code).toBe('INTERFACE_AI_INVALID_RESPONSE');
+      expect(result.message).not.toMatch(/权限|PRIVATE_INTERNAL_DETAIL/);
+      expect(post).toHaveBeenCalledOnce();
+    }
+  });
+
+  it('rejects stale local capabilities before sending and without a billing warning', async () => {
+    const post = vi.fn();
+    const result = await failure(new InterfaceGenerationService({ post } as never)
+      .generate('test', [tile], 'natural', { snapshot: { ...snapshot, endpoints: [] } }));
+    expect(result.message).toContain('重新读取');
+    expect(result.message).toContain('尚未开始');
+    expect(result.message).not.toMatch(/权限|额度/);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('does not accept a response that overwrites a partial error record', async () => {
+    const events = new Subject<HttpEvent<string>>();
+    const pending = failure(new InterfaceGenerationService({ post: () => events } as never).generate('test', [tile]));
+    events.next({ type: HttpEventType.DownloadProgress, loaded: 12, partialText: line('start') + '{"type":"err' });
+    events.next(new HttpResponse({ body: line('start') + line('complete', proposal) }));
+    expect((await pending).code).toBe('INTERFACE_AI_INVALID_RESPONSE');
+  });
+
+  it('permits the last split UTF-8 character to settle without redelivering the preview', async () => {
+    const events = new Subject<HttpEvent<string>>();
+    const onPreview = vi.fn();
+    const pending = new InterfaceGenerationService({ post: () => events } as never)
+      .generate('test', [tile], 'natural', { onPreview });
+    const preview = line('start') + line('preview', proposal);
+    const tail = line('complete', proposal);
+    const partialText = preview + tail.slice(0, tail.indexOf('主')) + '\uFFFD';
+    events.next({ type: HttpEventType.DownloadProgress, loaded: partialText.length, partialText });
+    events.next(new HttpResponse({ body: preview + tail }));
+    expect((await pending).summary).toBe(proposal.summary);
+    expect(onPreview).toHaveBeenCalledOnce();
+  });
+
+  it('distinguishes an unfinished record from an illegal record and never displays arbitrary codes', async () => {
+    for (const [body, expected] of [
+      [stage + '{"type":"error","code":"INTERFACE_AI_ACCESS_', 'INTERFACE_AI_INCOMPLETE'],
+      [stage + '{"type":"error","code":\n', 'INTERFACE_AI_INVALID_RESPONSE'],
+      [JSON.stringify({ type: 'stage', code: denied }), 'INTERFACE_AI_INVALID_RESPONSE'],
+      [stage + JSON.stringify({ errorCode: denied }), 'INTERFACE_AI_INVALID_RESPONSE'],
+      [JSON.stringify({ type: 'error', mode: 'custom', code: denied }), 'INTERFACE_AI_INVALID_RESPONSE'],
+      [JSON.stringify({ type: 'error', code: sensitive, message: denied }), 'INTERFACE_AI_GENERATION_FAILED'],
+    ]) {
+      const post = vi.fn(() => of(new HttpResponse({ body })));
+      const result = await failure(new InterfaceGenerationService({ post } as never).generate('test', [tile], 'natural', { snapshot }));
+      expect(result.code).toBe(expected);
+      expect(result.detail).not.toContain(sensitive);
+      expect(result.message).not.toMatch(/权限|INTERFACE_AI_|PRIVATE_INTERNAL_DETAIL/);
+      expect(result.message).toContain('请勿重复生成');
+      expect(post).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each([
+    [403, 'AUTH_TOKEN_INVALID', '账号验证被拒绝'], [403, 'HTTP_403', '具体原因尚未确认'],
+    [429, 'INTERFACE_AI_RATE_LIMIT', '频繁'], [503, 'INTERFACE_AI_UNAVAILABLE', '暂不可用'],
+    [400, 'INVALID_REQUEST', '检查输入'],
+  ] as const)('handles ordinary HTTP %i %s without trusting the server message', async (httpStatus, code, text) => {
+    const post = vi.fn(() => throwError(() => ({ httpStatus, code, message: sensitive + denied })));
+    const result = await failure(new InterfaceGenerationService({ post } as never).generate('test', [tile]));
+    expect(result.message).toContain(text);
+    expect(result.message).not.toMatch(/权限|消耗额度|PRIVATE_INTERNAL_DETAIL|INTERFACE_AI_/);
+    expect(post).toHaveBeenCalledOnce();
+  });
+});
 
 describe('style generation transport', () => {
   it('sends the selected style with descriptors only and keeps local bindings', async () => {

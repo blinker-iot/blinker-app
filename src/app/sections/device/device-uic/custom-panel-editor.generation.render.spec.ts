@@ -247,13 +247,17 @@ describe('QA5 custom editor generation owner and cancellation production templat
 
   it.each([
     ['{"type":"stage","mode":"custom","stage":"html"}\n', '未完整返回'],
-    ['{"type":"complete","mode":"custom","data":', '未通过校验'],
+    ['{"type":"complete","mode":"custom","data":', '未完整返回'],
+    ['{"type":"complete","mode":"custom","data":\n', '未通过校验'],
+    ['{"type":"error","mode":"component","code":"INTERFACE_AI_ACCESS_DENIED"}', '未通过校验'],
+    ['{"type":"stage","mode":"custom","errorCode":"INTERFACE_AI_ACCESS_DENIED"}', '未通过校验'],
   ])('keeps the draft on an interrupted stream %s without suggesting a retry', (body, expected) => {
     const t = render(), good = t.preview();
     t.f.componentInstance.prompt = '保留我的输入';
     t.generate().flush(body);
     t.detect();
     expect(t.f.componentInstance.error).toContain(expected);
+    expect(t.f.componentInstance.error).not.toContain('权限');
     expect(t.f.componentInstance.error).toContain('请勿重复生成');
     expect(t.f.componentInstance.error).not.toContain('重试');
     expect(t.f.componentInstance.prompt).toBe('保留我的输入');
