@@ -87,6 +87,15 @@ function record(value: unknown): value is Fields {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Old exports may include empty placeholders beside the actual layout.
+// An explicit [] is a saved blank canvas. Never fall through a nonempty
+// but unreadable value and revive an older copy of the controls.
+function hasLayoutValue(value: unknown): boolean {
+  if (value == null) return false;
+  if (typeof value === 'string') return value.trim() !== '';
+  return !record(value) || Object.keys(value).length > 0;
+}
+
 // Import data only. Never call a model's getters, toJSON or valueOf. Charge
 // both the outer JSON and any nested JSON strings against the same budget.
 function reader() {
@@ -232,8 +241,8 @@ export function readOriginalDocument(layout: LegacyDeviceSnapshot['layout']): Or
       // The old app stores a JSON string in config.layouter. Prefer a direct
       // dashboard on subsequent reads so edits always supersede older fields.
       const config = raw['config'];
-      const body: unknown = raw['dashboard'] ?? raw['elements'] ?? raw['layouter']
-        ?? (record(config) ? config['layouter'] ?? config['dashboard'] ?? config['elements'] : undefined);
+      const body = [raw['dashboard'], raw['elements'], raw['layouter']].find(hasLayoutValue)
+        ?? (record(config) ? [config['layouter'], config['dashboard'], config['elements']].find(hasLayoutValue) : undefined);
       // A config.layouter wrapper can supply the skin while the nested panel
       // only supplies widget settings. Explicit inner choices always win.
       const outer = document['config'];

@@ -29,6 +29,9 @@ describe('readOriginalDocument', () => {
     ]);
     expect(read(JSON.stringify(original))).toEqual(doc);
     expect(read(JSON.stringify(doc))).toEqual(doc);
+    const wrapped = { dashboard: '  ', elements: {}, config: { layouter: original } };
+    expect(read(wrapped)?.dashboard).toEqual(doc.dashboard);
+    expect(originalSkin(read(wrapped))).toEqual(doc.config);
     expect(read(original.slice(0, -1))).toBeUndefined();
   });
 
@@ -106,6 +109,29 @@ describe('readOriginalDocument', () => {
         { elements: JSON.stringify(items) }, { layouter: JSON.stringify({ dashboard: items }) },
         { config: { layouter: JSON.stringify({ dashboard: items }) } }]) {
         expect(read(data, format)?.dashboard[0]).toMatchObject(items[0]);
+      }
+    }
+  });
+
+  it('skips only empty placeholders across every pair of original layout fields', () => {
+    const wrapped = (...fields: unknown[]) => {
+      const [dashboard, elements, layouter, nested, nestedDashboard, nestedElements] = fields;
+      return { dashboard, elements, layouter, config: { layouter: nested, dashboard: nestedDashboard, elements: nestedElements } };
+    };
+    const fresh = [{ type: 'btn', key: 'fresh' }];
+    const older = [{ type: 'tex', key: 'older' }];
+    for (let high = 0; high < 5; high++) {
+      for (let low = high + 1; low < 6; low++) {
+        const resolve = (value: unknown) => {
+          const fields = Array(6).fill(null);
+          fields[high] = value;
+          fields[low] = JSON.stringify(older);
+          return read(wrapped(...fields))?.dashboard;
+        };
+        for (const empty of [null, '', ' \t\n', {}]) expect(resolve(empty)).toMatchObject(older);
+        expect(resolve(fresh)).toMatchObject(fresh);
+        for (const blank of [[], '[]', { dashboard: [] }]) expect(resolve(blank)).toEqual([]);
+        for (const invalid of ['broken', [null], { version: 'unknown' }]) expect(resolve(invalid)).toBeUndefined();
       }
     }
   });
