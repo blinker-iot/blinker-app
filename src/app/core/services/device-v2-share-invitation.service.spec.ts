@@ -134,6 +134,40 @@ describe('one share invitation flow', () => {
     expect(f.flow.state().phase).toBe('declined'); expect(f.flow.hasPending).toBe(false);
   });
 
+  it.each(['preview', 'accept', 'decline'] as const)('never attributes a consumed account invitation to another account on %s', async action => {
+    const f = fixture(), id = 'A'.repeat(22);
+    const error = { code: 'DEVICE_V2_SHARE_INVITATION_CONSUMED' };
+    f.api.previewInvitation.mockResolvedValue({ ...previewFixture, invitationId: id, targeted: true });
+    if (action === 'preview') f.api.previewInvitation.mockRejectedValueOnce(error);
+    if (action === 'accept') f.api.acceptInvitation.mockRejectedValueOnce(error);
+    if (action === 'decline') f.api.declineInvitation.mockRejectedValueOnce({ error: { errorCode: error.code } });
+    f.flow.stageDirected(id); await tick();
+    if (action !== 'preview') await f.flow[action]();
+    expect(f.flow.state()).toEqual({ phase: 'consumed' });
+    expect(f.flow.hasPending).toBe(false);
+    await f.flow.refresh();
+    await f.flow.accept(); await f.flow.decline();
+    expect(f.api.previewInvitation).toHaveBeenCalledOnce();
+    expect(f.api.declineInvitation).toHaveBeenCalledTimes(action === 'decline' ? 1 : 0);
+    expect(f.api.acceptInvitation).toHaveBeenCalledTimes(action === 'accept' ? 1 : 0);
+  });
+
+  it.each([
+    ['DEVICE_V2_SHARE_INVITATION_CONSUMED', '邀请已被其他账号领取'],
+    ['DEVICE_V2_SHARE_INVITATION_EXPIRED', '邀请已过期或已取消'],
+    ['DEVICE_V2_SHARE_INVITATION_NOT_FOUND', '未找到有效邀请'],
+    ['DEVICE_V2_SHARE_OWNER_CANNOT_ACCEPT', '自己的设备'],
+    ['DEVICE_V2_DEVICE_NOT_FOUND', '设备或所有者当前不可用'],
+    ['UNKNOWN', '暂时无法获取邀请'],
+  ])('keeps link errors distinct for %s and never auto-accepts', async (code, message) => {
+    const f = fixture();
+    f.api.previewInvitation.mockRejectedValueOnce({ code });
+    f.flow.stage('A'.repeat(43)); await tick();
+    expect(f.flow.state().message).toContain(message);
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    expect(f.api.declineInvitation).not.toHaveBeenCalled();
+  });
+
   it('ignores late decline after account change and allows an explicit recheck after a failed decline', async () => {
     const f = fixture(), id = 'A'.repeat(22);
     f.api.previewInvitation.mockResolvedValue({ ...previewFixture, invitationId: id, targeted: true });

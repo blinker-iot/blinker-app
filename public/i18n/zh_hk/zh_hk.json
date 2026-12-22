@@ -367,6 +367,12 @@
     "GUIDE": "設定向導"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "此邀請已獲接受，請到「分享給我」查看目前權限。",
+    "INVITE_EXISTING_ACCESS": "你已有此裝置的存取權限。直接進入可保留邀請。接受後會用掉此邀請，現有權限不變。",
+    "INVITE_OPEN_DEVICE": "直接進入裝置",
+    "INVITE_OPENING": "正在進入…",
+    "INVITE_USE_ONCE": "接受並用掉邀請",
+    "INVITE_OPEN_FAILED": "暫時無法確認權限或進入裝置，請重新整理後再試。",
     "OPEN_LINK": "開啟分享連結",
     "TABS": "設備共用分類",
     "MINE": "我的設備",

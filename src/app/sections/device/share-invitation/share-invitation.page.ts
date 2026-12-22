@@ -1,6 +1,7 @@
 import { ChangeDetectorRef, Component, DoCheck, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
+import { TranslatePipe } from '@ngx-translate/core';
 import { Subscription } from 'rxjs';
 
 import {
@@ -16,7 +17,7 @@ import {
 } from '@ionic/angular/standalone';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
 import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
-import type { DeviceV2ShareMutation, DeviceV2SharePreview } from 'src/app/core/model/response.model';
+import type { DeviceV2SharePreview } from 'src/app/core/model/response.model';
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
@@ -33,13 +34,14 @@ import { UserService } from 'src/app/core/services/user.service';
     IonTitle,
     IonToolbar,
     DatePipe,
+    TranslatePipe,
   ],
   templateUrl: './share-invitation.page.html',
   styleUrls: ['./share-invitation.page.scss'],
 })
 
 export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
-  private readonly entry = signal<{ result: DeviceV2ShareMutation; error?: string } | null>(null);
+  private readonly entry = signal<{ view: ReturnType<DeviceV2ShareInvitationService['state']>; error?: string } | null>(null);
   private leavingForLogin = false;
   private visit: object | null = {};
   private watching?: DeviceV2SharePreview;
@@ -53,12 +55,12 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
 
   get opening(): boolean {
     const entry = this.entry();
-    return !!entry && !entry.error && entry.result === this.invitation.state().result;
+    return !!entry && !entry.error && entry.view === this.invitation.state();
   }
 
   get openError(): string {
     const entry = this.entry();
-    return entry && entry.result === this.invitation.state().result ? entry.error ?? '' : '';
+    return entry && entry.view === this.invitation.state() ? entry.error ?? '' : '';
   }
 
   constructor(public readonly invitation: DeviceV2ShareInvitationService,
@@ -149,13 +151,13 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   }
 
   async decline(): Promise<void> {
-    if (!this.visit || this.previewExpired) return;
+    if (!this.visit || this.opening || this.previewExpired) return;
     await this.invitation.decline();
   }
 
   async accept(): Promise<void> {
     const visit = this.visit;
-    if (!visit || this.previewExpired) return;
+    if (!visit || this.opening || this.previewExpired) return;
     const { preview } = this.invitation.state();
     const epoch = this.data.sessionEpoch;
     await this.invitation.accept();
@@ -167,15 +169,20 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
   }
 
   async openDevice(): Promise<void> {
-    const result = this.invitation.state().result;
-
-    if (!this.visit || this.opening || result?.share.state !== 'active') return;
-
-    const entry = { result };
+    const view = this.invitation.state();
+    if (!this.visit || this.opening || this.previewExpired) return;
+    // Opening an existing grant must never consume the pending invitation.
+    // Both paths recheck the same grant against the refreshed directory.
+    const target = view.phase === 'accepted' ? view.result
+      : view.phase === 'preview' && view.preview?.state === 'pending'
+        ? { logicalDeviceId: view.preview.logicalDeviceId, share: view.preview.currentShare } : null;
+    if (target?.share?.state !== 'active') return;
+    const { logicalDeviceId, share } = target;
+    const entry = { view };
     this.entry.set(entry);
     const epoch = this.data.sessionEpoch;
     const current = () => this.entry() === entry && epoch === this.data.sessionEpoch &&
-      this.invitation.state().result === result;
+      this.invitation.state() === view;
     let error = '';
 
     try {
@@ -189,7 +196,6 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
         return;
       }
 
-      const { logicalDeviceId, share } = result;
       const card = this.data.getDevice(logicalDeviceId);
       const grant = this.data.share.received.find(item => item.logicalDeviceId === logicalDeviceId)?.share;
       if (!card?.config?.isShared || card.data?.shareId !== share.shareId || grant?.state !== 'active' ||
@@ -204,7 +210,9 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     } catch {
       error = '分享已领取，暂时无法进入设备，请重试';
     } finally {
-      if (this.entry() === entry) this.entry.set(current() && error ? { result, error } : null);
+      if (this.entry() === entry) this.entry.set(current() && error
+        ? { view, error: view.phase === 'preview' ? 'SHARE_OVERVIEW.INVITE_OPEN_FAILED' : error }
+        : null);
     }
   }
 }

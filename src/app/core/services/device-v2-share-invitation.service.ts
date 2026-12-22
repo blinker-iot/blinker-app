@@ -4,7 +4,7 @@ import { parseShareInvitation, parseShareInvitationId } from '../device-v2/shari
 import { DataService } from './data.service';
 import { DeviceV2SharingService, ShareInvitationReference } from './device-v2-sharing.service';
 
-type Phase = 'empty' | 'login' | 'loading' | 'preview' | 'accepting' | 'accepted' | 'declining' | 'declined' | 'error';
+type Phase = 'empty' | 'login' | 'loading' | 'preview' | 'accepting' | 'accepted' | 'declining' | 'declined' | 'consumed' | 'error';
 
 interface InvitationState {
   phase: Phase;
@@ -130,7 +130,7 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'preview', preview });
     } catch (error) {
-      if (this.current(generation, epoch)) this.state.set({ phase: 'error', message: invitationError(error) });
+      this.failed(generation, epoch, error);
     }
   }
 
@@ -155,7 +155,7 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'accepted', result, preview: view.preview });
     } catch (error) {
-      if (this.current(generation, epoch)) this.state.set({ phase: 'error', message: invitationError(error) });
+      this.failed(generation, epoch, error);
     }
   }
 
@@ -178,8 +178,22 @@ export class DeviceV2ShareInvitationService {
 
       this.state.set({ phase: 'declined', message: result.state === 'declined' ? '已拒绝此次邀请，已有设备分享不受影响' : '该邀请已失效' });
     } catch (error) {
-      if (this.current(generation, epoch)) this.state.set({ phase: 'error', message: invitationError(error) });
+      this.failed(generation, epoch, error);
     }
+  }
+
+  private failed(generation: number, epoch: number, error: unknown): void {
+    if (!this.current(generation, epoch) || !this.reference) return;
+    const item = error as { code?: string; error?: { errorCode?: string } };
+    const code = item?.code || item?.error?.errorCode;
+    // A directed invitation belongs to this account. Another session can
+    // accept it before a stale decline, without proving the grant is still live.
+    if (code === 'DEVICE_V2_SHARE_INVITATION_CONSUMED' && typeof this.reference !== 'string') {
+      this.reference = null;
+      this.state.set({ phase: 'consumed' });
+      return;
+    }
+    this.state.set({ phase: 'error', message: invitationError(code) });
   }
 
   private current(generation: number, epoch: number): boolean {
@@ -187,10 +201,7 @@ export class DeviceV2ShareInvitationService {
   }
 }
 
-function invitationError(error: unknown): string {
-  const item = error as { code?: string; error?: { errorCode?: string }; status?: number };
-  const code = item?.code || item?.error?.errorCode;
-
+function invitationError(code: string | undefined): string {
   switch (code) {
     case 'DEVICE_V2_SHARE_INVITATION_EXPIRED': return '邀请已过期或已取消，请让所有者重新邀请';
     case 'DEVICE_V2_SHARE_INVITATION_CONSUMED': return '邀请已被其他账号领取';

@@ -367,6 +367,12 @@
     "GUIDE": "설정 가이드"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "이미 수락된 초대입니다. ‘공유받은 기기’에서 현재 권한을 확인하세요.",
+    "INVITE_EXISTING_ACCESS": "이미 접근 권한이 있습니다. 기기를 바로 열면 초대가 유지됩니다. 수락하면 초대가 사용되며 권한은 변경되지 않습니다.",
+    "INVITE_OPEN_DEVICE": "기기 바로 열기",
+    "INVITE_OPENING": "여는 중…",
+    "INVITE_USE_ONCE": "초대 사용 및 수락",
+    "INVITE_OPEN_FAILED": "권한을 확인하거나 기기를 열 수 없습니다. 새로고침 후 다시 시도하세요.",
     "OPEN_LINK": "공유 링크 열기",
     "TABS": "기기 공유 유형",
     "MINE": "내 기기",

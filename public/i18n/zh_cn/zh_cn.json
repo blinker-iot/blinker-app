@@ -518,6 +518,12 @@
     "GUIDE": "配置向导"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "这条邀请已被接受，请到“分享给我”查看当前权限。",
+    "INVITE_EXISTING_ACCESS": "你已有此设备的访问权限。直接进入会保留邀请。接受会用掉此次邀请，现有权限不变。",
+    "INVITE_OPEN_DEVICE": "直接进入设备",
+    "INVITE_OPENING": "正在进入…",
+    "INVITE_USE_ONCE": "接受并用掉邀请",
+    "INVITE_OPEN_FAILED": "暂时无法确认当前权限或进入设备，请刷新后重试。",
     "OPEN_LINK": "打开分享链接",
     "TABS": "设备共享分类",
     "MINE": "我的设备",

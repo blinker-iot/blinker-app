@@ -367,6 +367,12 @@
     "GUIDE": "Guia de configuração"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "Este convite já foi aceite. Consulte as permissões em «Partilhados comigo».",
+    "INVITE_EXISTING_ACCESS": "Já tem acesso. Abrir o dispositivo mantém o convite disponível. Aceitar o convite consome-o sem alterar as permissões.",
+    "INVITE_OPEN_DEVICE": "Abrir dispositivo",
+    "INVITE_OPENING": "A abrir…",
+    "INVITE_USE_ONCE": "Utilizar convite",
+    "INVITE_OPEN_FAILED": "Não foi possível verificar o acesso ou abrir o dispositivo. Atualize e tente novamente.",
     "OPEN_LINK": "Abrir ligação de partilha",
     "TABS": "Categorias de partilha",
     "MINE": "Os meus dispositivos",

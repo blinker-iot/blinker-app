@@ -518,6 +518,12 @@
     "GUIDE": "Setup Guide"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "This invitation was already accepted. Check your access in Shared with me.",
+    "INVITE_EXISTING_ACCESS": "You already have access. Opening the device keeps this invitation available. Accepting uses it up without changing your permissions.",
+    "INVITE_OPEN_DEVICE": "Open device",
+    "INVITE_OPENING": "Opening…",
+    "INVITE_USE_ONCE": "Accept and use invitation",
+    "INVITE_OPEN_FAILED": "Couldn’t verify access or open the device. Refresh and try again.",
     "OPEN_LINK": "Open sharing link",
     "TABS": "Sharing categories",
     "MINE": "My devices",

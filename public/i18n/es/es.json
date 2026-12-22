@@ -367,6 +367,12 @@
     "GUIDE": "Guía de configuración"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "Esta invitación ya se aceptó. Consulta tus permisos en «Compartidos conmigo».",
+    "INVITE_EXISTING_ACCESS": "Ya tienes acceso. Abrir el dispositivo conserva la invitación. Si la aceptas, la agotarás sin cambiar tus permisos.",
+    "INVITE_OPEN_DEVICE": "Abrir dispositivo",
+    "INVITE_OPENING": "Abriendo…",
+    "INVITE_USE_ONCE": "Usar la invitación",
+    "INVITE_OPEN_FAILED": "No se pudo verificar el acceso o abrir el dispositivo. Actualiza y vuelve a intentarlo.",
     "OPEN_LINK": "Abrir enlace compartido",
     "TABS": "Categorías de dispositivos compartidos",
     "MINE": "Mis dispositivos",

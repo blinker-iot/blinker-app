@@ -367,6 +367,12 @@
     "GUIDE": "Einrichtungsassistent"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "Die Einladung wurde bereits angenommen. Prüfe deine Rechte unter „Für mich“.",
+    "INVITE_EXISTING_ACCESS": "Du hast bereits Zugriff. Beim Öffnen des Geräts bleibt die Einladung gültig. Wenn du sie annimmst, wird sie verbraucht. Deine Rechte bleiben gleich.",
+    "INVITE_OPEN_DEVICE": "Gerät öffnen",
+    "INVITE_OPENING": "Wird geöffnet…",
+    "INVITE_USE_ONCE": "Einladung einlösen",
+    "INVITE_OPEN_FAILED": "Zugriff konnte nicht geprüft oder Gerät nicht geöffnet werden. Bitte aktualisieren und erneut versuchen.",
     "OPEN_LINK": "Freigabelink öffnen",
     "TABS": "Freigabekategorien",
     "MINE": "Meine Geräte",

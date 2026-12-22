@@ -367,6 +367,12 @@
     "GUIDE": "Guide de configuration"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "Cette invitation a déjà été acceptée. Consultez vos droits dans « Partagés avec moi ».",
+    "INVITE_EXISTING_ACCESS": "Vous avez déjà accès à cet appareil. Ouvrez-le pour conserver l’invitation. Si vous l’acceptez, elle sera utilisée et vos droits resteront les mêmes.",
+    "INVITE_OPEN_DEVICE": "Ouvrir l’appareil",
+    "INVITE_OPENING": "Ouverture…",
+    "INVITE_USE_ONCE": "Utiliser l’invitation",
+    "INVITE_OPEN_FAILED": "Impossible de vérifier vos droits ou d’ouvrir l’appareil. Actualisez et réessayez.",
     "OPEN_LINK": "Ouvrir un lien de partage",
     "TABS": "Catégories de partage",
     "MINE": "Mes appareils",

@@ -72,6 +72,76 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
       expect(f.cd.markForCheck).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
+  function existingShare(targeted = false) {
+    const f = fixture();
+    const preview = { state: 'pending', targeted, expiresAt: Date.now() + 60_000,
+      logicalDeviceId: f.result.logicalDeviceId, currentShare: { ...f.result.share } };
+    f.flow.state.set({ phase: 'preview', preview });
+    return { ...f, preview };
+  }
+
+  it.each([false, true])('opens an existing grant without consuming a pending invitation (targeted=%s)', async targeted => {
+    const f = existingShare(targeted);
+    await f.page.openDevice();
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/device', 'device-one']);
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+    expect(f.flow.decline).not.toHaveBeenCalled();
+  });
+
+  it.each(['offline', 'replaced', 'older', 'revoked', 'wrong-card', 'cancelled'])('does not claim the invitation on existing device entry failure (%s)', async reason => {
+    const f = existingShare();
+    const grant = f.data.share.received[0].share;
+    if (reason === 'offline') f.users.getAllInfo.mockResolvedValueOnce(false);
+    if (reason === 'replaced') grant.shareId = f.data.getDevice().data.shareId = 'different-grant';
+    if (reason === 'older') grant.version--;
+    if (reason === 'revoked') grant.state = 'revoked';
+    if (reason === 'wrong-card') f.data.getDevice().data.shareId = 'another-card';
+    if (reason === 'cancelled') f.nav.navigateForward.mockResolvedValueOnce(false);
+    await f.page.openDevice();
+    expect(f.page.openError).toBeTruthy();
+    expect(f.page.openError).not.toContain('已领取');
+    expect(f.nav.navigateForward).toHaveBeenCalledTimes(reason === 'cancelled' ? 1 : 0);
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+    expect(f.flow.decline).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'new-preview', 'left'])('ignores stale existing grant reads and blocks competing taps (%s)', async reason => {
+    const f = existingShare(true);
+    let finish!: (done: boolean) => void;
+    f.users.getAllInfo.mockReturnValueOnce(new Promise(done => { finish = done; }));
+    const entry = f.page.openDevice();
+    expect(f.page.opening).toBe(true);
+    await f.page.accept(); await f.page.decline(); await f.page.openDevice();
+    if (reason === 'account') f.data.sessionEpoch++;
+    if (reason === 'new-preview') f.flow.state.set({ phase: 'preview', preview: { ...f.preview } });
+    if (reason === 'left') f.page.ionViewWillLeave();
+    finish(true); await entry;
+    expect(f.users.getAllInfo).toHaveBeenCalledOnce();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.flow.clear).not.toHaveBeenCalled();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+    expect(f.flow.decline).not.toHaveBeenCalled();
+    expect(f.page.opening).toBe(false);
+    expect(f.page.openError).toBe('');
+  });
+
+  it('requires a current pending preview and an active grant for direct entry', async () => {
+    const f = existingShare();
+    f.preview.currentShare.state = 'revoked';
+    await f.page.openDevice();
+    f.preview.currentShare.state = 'active';
+    f.flow.state.set({ phase: 'accepting', preview: f.preview });
+    await f.page.openDevice();
+    f.flow.state.set({ phase: 'preview', preview: { ...f.preview, expiresAt: 1 } });
+    await f.page.openDevice();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.flow.accept).not.toHaveBeenCalled();
+  });
+
   it('opens the existing device page after directory refresh and does not put proof in the route', async () => {
     const f = fixture(); await f.page.accept();
     expect(f.users.getAllInfo).toHaveBeenCalledOnce();

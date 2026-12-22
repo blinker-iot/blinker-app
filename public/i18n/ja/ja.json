@@ -367,6 +367,12 @@
     "GUIDE": "設定ガイド"
   },
   "SHARE_OVERVIEW": {
+    "INVITE_ALREADY_ACCEPTED": "この招待は承認済みです。「共有された項目」で現在の権限を確認してください。",
+    "INVITE_EXISTING_ACCESS": "このデバイスにはすでにアクセスできます。直接開くと招待は残ります。承認すると招待は使用済みになり、今の権限は変わりません。",
+    "INVITE_OPEN_DEVICE": "デバイスを開く",
+    "INVITE_OPENING": "開いています…",
+    "INVITE_USE_ONCE": "招待を使用して承認",
+    "INVITE_OPEN_FAILED": "権限の確認またはデバイスを開くことができません。更新してもう一度お試しください。",
     "OPEN_LINK": "共有リンクを開く",
     "TABS": "デバイス共有の種類",
     "MINE": "マイデバイス",
