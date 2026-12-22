@@ -1,4 +1,4 @@
-// node tools/check-ntfy-notification.mjs <Android beta build root> [--require-tag]
+// node tools/check-ntfy-notification.mjs <Android beta build root> [--require-tag | --require-sequence]
 // Read the actual plugin dependency selected by assembleBeta. This checks the
 // pre-DEX binding, not Android notification permission or physical delivery.
 import assert from 'node:assert/strict';
@@ -7,10 +7,11 @@ import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-const requireTag = args.includes('--require-tag');
-const paths = args.filter(arg => arg !== '--require-tag');
+const requireSequence = args.includes('--require-sequence');
+const requireTag = requireSequence || args.includes('--require-tag');
+const paths = args.filter(arg => arg !== '--require-tag' && arg !== '--require-sequence');
 assert.ok(paths.length === 1 && !paths[0].startsWith('--') && args.length === 1 + Number(requireTag),
-  'Supply a beta build root containing beta-assets and deps, optionally with --require-tag');
+  'Supply a beta build root containing beta-assets and deps, optionally with --require-tag or --require-sequence');
 const root = resolve(paths[0]);
 const registry = JSON.parse(readFileSync(join(root, 'beta-assets/capacitor.plugins.json'), 'utf8'));
 const plugin = registry.find(entry => entry.pkg === 'capacitor-ntfy');
@@ -65,14 +66,27 @@ const copy = ['String title', 'JSONObject.optString', 'NotificationCompat$Builde
   'String message', 'JSONObject.optString', 'NotificationCompat$Builder.setContentText',
   'String message', 'JSONObject.optString', 'NotificationCompat$BigTextStyle.bigText'];
 const tap = ['appPendingIntent', 'NotificationCompat$Builder.setContentIntent'];
-const tagged = display.includes('NtfyNotificationTap$Companion.notificationTag');
+const sequenced = display.includes('NtfyNotificationTap$Companion.identity');
+if (requireSequence) assert.ok(sequenced, 'Expected inbox sequence based notification cards');
+const tagged = sequenced || display.includes('NtfyNotificationTap$Companion.notificationTag');
 if (requireTag || tagged) {
-  // The same scoped reference is created before the builder, then reused as
-  // the message tag. Check the overload as a plain notify(int, ...) can collide.
-  ordered(display, 'String id', 'JSONObject.optString', 'NtfyConfig.getSignature', 'String topic',
-    'JSONObject.optString', 'NtfyNotificationTap$Companion.uri', ...copy, ...tap,
-    'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationTap$Companion.notificationTag',
-    'NotificationManagerCompat.notify');
+  if (sequenced) {
+    // Collapse transport retries in the scoped card only. A tap still needs
+    // the current delivery in the native history, even with historyLimit=1.
+    ordered(display, 'NtfyConfig.getSignature', 'String topic', 'JSONObject.optString',
+      'String id', 'JSONObject.optString', 'String raw', 'JSONObject.optJSONObject',
+      'String sequence_id', 'JSONObject.opt', 'NtfyNotificationTap$Companion.identity',
+      ...copy, 'NtfyNotificationIdentity.getRequestCode', 'NtfyNotificationIdentity.getTapUri',
+      ...tap, 'NtfyNotificationIdentity.getOnlyAlertOnce', 'NotificationCompat$Builder.setOnlyAlertOnce',
+      'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationIdentity.getTag',
+      'NtfyNotificationIdentity.getNotificationId', 'NotificationManagerCompat.notify');
+    console.log('Verified sequence card with transport-specific tap and alert policy.');
+  } else {
+    ordered(display, 'String id', 'JSONObject.optString', 'NtfyConfig.getSignature', 'String topic',
+      'JSONObject.optString', 'NtfyNotificationTap$Companion.uri', ...copy, ...tap,
+      'NotificationCompat$Builder.setAutoCancel', 'NtfyNotificationTap$Companion.notificationTag',
+      'NotificationManagerCompat.notify');
+  }
   const calls = service('showMessageNotification', true);
   assert.deepEqual(calls.filter(call => call.startsWith('NotificationManagerCompat.notify:')),
     ['NotificationManagerCompat.notify:(Ljava/lang/String;ILandroid/app/Notification;)V'],
