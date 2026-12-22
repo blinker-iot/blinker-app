@@ -12,7 +12,7 @@ import {
   rememberBlankLink, rememberPendingBlank, rememberPreview, sameSource, saveDirectoryCards,
 } from './legacy-layout-preview';
 import {
-  originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, restoreOriginalDraft, restoreOriginalSkin,
+  originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey, restoreSavedBlankCanvas,
 } from '../../device/imported-layout/original-draft';
 import { isLogicalDeviceReferenceId } from '../protocol/device-v2/logical-device-reference';
 
@@ -148,10 +148,9 @@ export class LegacyImportService {
       if (!base) return;
       const raw = localStorage.getItem(originalPendingDraftKey(base));
       if (!raw) return;
-      const empty = { dashboard: [], config: {} };
-      const entries = restoreOriginalDraft(raw, empty);
-      if (!entries?.length) return;
-      const config = restoreOriginalSkin(raw, empty) ?? {};
+      const canvas = restoreSavedBlankCanvas(raw);
+      if (!canvas) return;
+      const { entries, skin: config = {} } = canvas;
       return { ...card, pendingCanvasPreview: true, snapshot: { ...card.snapshot,
         layout: { format: 'dashboard', data: { dashboard: entries.map(entry => entry.widget), config } } } };
     } catch { return; }

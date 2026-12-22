@@ -139,7 +139,9 @@ export function storeOriginalDraft(
   return encoded;
 }
 
-function readDraft(raw: string, doc: OriginalDocument): { entries: DraftEntry[]; skin?: OriginalSkin } | undefined {
+function readDraft(
+  raw: string, doc: OriginalDocument, requireContent = false,
+): { entries: DraftEntry[]; skin?: OriginalSkin } | undefined {
   if (raw.length > 512 * 1024) return undefined;
   try {
     const saved = JSON.parse(raw);
@@ -155,13 +157,25 @@ function readDraft(raw: string, doc: OriginalDocument): { entries: DraftEntry[];
     }
     const checked = readOriginalDocument({ format: 'layouter', data: { ...doc, dashboard } });
     if (!checked || checked.dashboard.length !== dashboard.length) return undefined;
+    const skin = saved.skin === null ? originalSkin(doc) : checkedOriginalSkin(saved.skin);
+    if (requireContent && !dashboard.length) {
+      // An explicit picture is a complete local edit even before the first
+      // widget. Never infer one from defaults or a malformed draft envelope.
+      if (!skin?.background.img || !saved.skin || Object.keys(saved).length !== 3
+        || Object.keys(saved.skin).length !== 3 || Object.keys(saved.skin.background).length !== 2) return undefined;
+    }
     return {
       entries: checked.dashboard.map((widget, i) => ({ index: saved.items[i].index, widget })),
-      skin: saved.skin === null ? originalSkin(doc) : checkedOriginalSkin(saved.skin),
+      skin,
     };
   } catch {
     return undefined;
   }
+}
+
+/** Only project saved content against a confirmed, empty source layout. */
+export function restoreSavedBlankCanvas(raw: string) {
+  return readDraft(raw, { dashboard: [], config: {} }, true);
 }
 
 export function restoreOriginalDraft(raw: string, doc: OriginalDocument): DraftEntry[] | undefined {

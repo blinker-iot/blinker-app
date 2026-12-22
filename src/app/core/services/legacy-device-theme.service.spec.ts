@@ -48,6 +48,33 @@ describe('LegacyDeviceThemeService', () => {
     expect(values.has(pending)).toBe(true);
   });
 
+  it('only counts an explicit validated background as content on a linked board without widgets', () => {
+    const id = 'device_11111111-1111-4111-8111-111111111111';
+    const record = { ...source, logicalDeviceId: id, snapshot: { displayName: 'Lamp', layout: { format: 'none' } } };
+    const cached = { ...record, previewOnly: true as const, snapshot: { ...record.snapshot, disabled: true } };
+    const key = originalLinkedBlankDraftKey(originalDraftKey(record, data.auth)!, id);
+    const doc = { dashboard: [], config: {} };
+    const skin = { headerColor: 'transparent' as const, headerStyle: 'dark' as const,
+      background: { img: 'assets/img/bg/f3.jpg', isFull: true } };
+    const raw = storeOriginalDraft(key, doc, [], skin)!;
+    expect(service().hasLinkedCanvas(record)).toBe(true);
+    expect(service().hasLinkedCanvas(cached)).toBe(true);
+    expect(service().hasLinkedCanvas({ ...cached, logicalDeviceId: 'another' })).toBe(false);
+    const draft = JSON.parse(raw);
+    for (const changed of [
+      { ...draft, identity: 'other' }, { ...draft, skin: null }, { ...draft, background: skin.background },
+      { ...draft, skin: { ...skin, extra: true } },
+      { ...draft, skin: { ...skin, background: { ...skin.background, extra: true } } },
+      { ...draft, skin: { ...skin, background: { ...skin.background, img: 'file:///bad.jpg' } } },
+    ]) {
+      values.set(key, JSON.stringify(changed));
+      expect(service().hasLinkedCanvas(cached)).toBe(false);
+    }
+    storeOriginalDraft(key, doc, [], { headerColor: 'transparent', headerStyle: 'light',
+      background: { img: '', isFull: false } });
+    expect(service().hasLinkedCanvas(cached)).toBe(false);
+  });
+
   it('defaults to 2.0 and reads the saved selection after registration, re-import and service recreation', () => {
     const record: LegacyImportRecord = { ...source, snapshot: { displayName: 'Private label' } };
     expect(service().read(record)).toBe('legacy');

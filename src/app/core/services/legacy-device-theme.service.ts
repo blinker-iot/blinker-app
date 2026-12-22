@@ -3,7 +3,7 @@ import { API } from '../../configs/api.config';
 import { getServiceRegion } from '../../configs/service-region.config';
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from '../device-v2/account-scope';
 import { canStartLegacyCanvas, legacySource, type LegacyDeviceTheme, type LegacyImportRecord, type LegacySource } from '../model/legacy-import.model';
-import { originalDraftKey, originalLinkedBlankDraftKey, restoreOriginalDraft } from '../../device/imported-layout/original-draft';
+import { originalDraftKey, originalLinkedBlankDraftKey, restoreSavedBlankCanvas } from '../../device/imported-layout/original-draft';
 import { DataService } from './data.service';
 
 @Injectable({ providedIn: 'root' })
@@ -19,7 +19,7 @@ export class LegacyDeviceThemeService {
       const base = originalDraftKey(record, this.data.auth);
       if (!base) return false;
       const raw = localStorage.getItem(originalLinkedBlankDraftKey(base, id));
-      return !!raw && !!restoreOriginalDraft(raw, { dashboard: [], config: {} })?.length;
+      return !!raw && !!restoreSavedBlankCanvas(raw);
     } catch { return false; }
   }
 

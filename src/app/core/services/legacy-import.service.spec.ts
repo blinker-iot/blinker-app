@@ -106,6 +106,28 @@ describe('legacy source inventory', () => {
     await expect(cold.service.detail(garden, true)).resolves.toEqual(garden);
   });
 
+  it('reopens a background-only pending draft offline after a confirmed blank detail without granting access', async () => {
+    const { service, data, key, get } = await saveGarden(false);
+    const skin = { headerColor: 'transparent' as const, headerStyle: 'light' as const,
+      background: { img: 'https://images.invalid/my-garden.jpg', isFull: true } };
+    const raw = storeOriginalDraft(key, { dashboard: [], config: {} }, [], skin);
+    expect(service.cachedLayout(garden)).toBeUndefined();
+    get.mockReturnValueOnce(gardenDetail());
+    await service.detail(garden, true);
+    const cold = harness(vi.fn().mockImplementation(offline));
+    await expect(cold.service.load()).rejects.toThrow();
+    const preview = await cold.service.detail(garden, true);
+    expect(preview).toMatchObject({ previewOnly: true, pendingCanvasPreview: true, logicalDeviceId: null,
+      snapshot: { disabled: true } });
+    expect(readOriginalDocument(preview.snapshot.layout)).toEqual({ dashboard: [], config: skin });
+    expect(canStartLegacyCanvas(preview)).toBe(false);
+    expect(canUseLegacySource(preview, 'key')).toBe(false);
+    expect(canUseLegacySource(preview, 'ble')).toBe(false);
+    await expect(cold.service.detail(garden)).rejects.toThrow();
+    expect(localStorage.getItem(previewKey(data.auth, API.ACCOUNT.LEGACY_IMPORTS)! + 'cards:1')).not.toContain('my-garden');
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
   it('does not infer a pending baseline from a directory card, empty or corrupt local content, or another account', async () => {
     const { service, data, get, key, raw } = await saveGarden(false);
     await expect(service.detail(garden, true)).rejects.toThrow();
