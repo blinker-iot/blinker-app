@@ -206,6 +206,37 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('projects only unique readable numeric series on the active device and current account', () => {
+    const context = previewContext();
+    const snap = snapshot();
+    const field = snap.endpoints[1];
+    Object.assign(field, { unit: '%', manifestKind: 0, manifestType: 2 });
+    const { page, appActive, port } = harness(snap, undefined, undefined, true, undefined, context);
+    try {
+      const original = page.originalChart('level');
+      expect(original?.archive).toMatchObject({ id: logicalDeviceId, fingerprint: snap.manifestFingerprint, type: 2 });
+      expect(original?.unit).toBe('%');
+      expect(original?.points.at(-1)?.value).toBe(12);
+      for (const key of ['power', 'Level', 'label', 'restart']) expect(page.originalChart(key)).toBeUndefined();
+      page.device.config.hiddenEndpointKeys = ['level'];
+      expect(page.originalChart('level')).toBeUndefined();
+      page.device.config.hiddenEndpointKeys = [];
+      field.readable = false;
+      expect(page.originalChart('level')).toBeUndefined();
+      field.readable = true;
+      snap.endpoints.push({ ...field });
+      expect(page.originalChart('level')).toBeUndefined();
+      snap.endpoints.pop();
+      appActive.next(false);
+      expect(page.originalChart('level')).toBeUndefined();
+      appActive.next(true);
+      expect(page.originalChart('level')?.archive?.id).toBe(logicalDeviceId);
+      context.host.sessionVersion++;
+      expect(page.originalChart('level')).toBeUndefined();
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('forwards the original editor exit decision without overriding cancellation', async () => {
     const { page } = harness();
     const canDeactivate = vi.fn().mockResolvedValue(false);

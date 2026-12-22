@@ -1,0 +1,42 @@
+<div class="series">
+  <div class="keys" role="group" aria-label="图表数据">
+    @for (item of series; track $index) {
+      <button type="button" [class.selected]="selected === $index" [style.--series-color]="item.color"
+        [attr.aria-label]="item.label || item.key" [attr.aria-pressed]="selected === $index"
+        [disabled]="!lookup || editing" (click)="selectSeries($index)"><span>{{ item.label }}</span></button>
+    }
+  </div>
+  <select class="period" aria-label="图表时间范围" [disabled]="!archived || editing"
+    [value]="period" (change)="choose($any($event.target).value)">
+    <option value="live">本页实时</option>
+    <option value="hour">最近1小时</option>
+    <option value="day">最近1天</option>
+    <option value="week">最近1周</option>
+  </select>
+</div>
+@if (loading) {
+  <small role="status">正在读取历史记录…</small>
+} @else if (failed) {
+  <small role="status">暂时无法读取历史记录<button type="button" (click)="choose(period)">重试</button></small>
+} @else if (graph; as g) {
+  <div class="plot" [style.color]="series[selected].color" role="img"
+    [attr.aria-label]="(series[selected].label || series[selected].key) + '，' + g.count + ' 条读数，最近 ' + g.reading">
+    <strong>{{ g.reading }}</strong>
+    <svg viewBox="0 0 300 90" preserveAspectRatio="none" aria-hidden="true">
+      <path class="grid" d="M0 8H300M0 45H300M0 82H300" vector-effect="non-scaling-stroke" />
+      @if (g.count > 1) {
+        <polygon [attr.points]="'4,90 ' + g.line + ' 296,90'" fill="currentColor" fill-opacity=".10"/>
+        <polyline [attr.points]="g.line" fill="none" stroke="currentColor" stroke-width="2"
+          stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+      }
+      <circle [attr.cx]="g.end.x" [attr.cy]="g.end.y" r="3.2" fill="currentColor"/>
+    </svg>
+    <div class="axis">
+      @if (g.count > 1) { <time>{{ g.start }}</time> }
+      @if (truncated) { <span>最近一页</span> }
+      <time>{{ g.finish }}</time>
+    </div>
+  </div>
+} @else {
+  <small>{{ period === 'live' ? '暂无历史记录' : truncated ? '最近一页没有匹配的记录' : '这段时间暂无匹配记录' }}</small>
+}

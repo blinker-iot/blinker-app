@@ -7,6 +7,7 @@ import { formatValue, numericDraft } from './widgets/widget-kit';
 import { DeviceConsoleService, cloudConsole, consoleLayout, consoleWriteConflict, installConsole, installedConsoleRevision, canEditConsole } from '../../core/services/device-console.service';
 import { DEVICE_CONSOLE_HOST, DeviceConsoleHost } from '../../core/device-v2/console-host';
 import { CustomPanelFrameComponent } from '../custom-panel/custom-panel-frame.component';
+import type { ChartLookup } from '../imported-layout/original-history';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { ClientTimingTrace, clientTimings, clientTimingFailureCode, clientTimingSummary } from '../../core/device-v2/client-timings';
 import { Bbp2ErrorCode, DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, DeviceV2ValueType } from '../../core/protocol/device-v2';
@@ -459,6 +460,26 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   get timingJson(): string { return clientTimings.json('control'); }
   get timingText(): string { return clientTimingSummary('control'); }
   private history?: EndpointHistory;
+  private historySession?: number;
+  readonly originalChart: ChartLookup = key => {
+    const { config } = this.device;
+    const fingerprint = this.snapshot.manifestFingerprint;
+    if (!key || !this.logicalDeviceId || this.destroyed || !this.pageVisible || !this.appActive
+      || !this.host.authenticated || this.historySession !== this.host.sessionVersion
+      || !this.history || this.snapshot.accessInvalidated || !this.snapshot.manifestAccepted || !fingerprint
+      || config.isPreview || config.disabled || config.hiddenEndpointKeys?.includes(key)
+      || this.legacyRecord?.previewOnly || this.legacyRecord?.snapshot.disabled || this.savedCanvasReadOnly) return;
+    const matching = this.snapshot.endpoints.filter(endpoint => endpoint.key === key);
+    const field = matching[0];
+    if (matching.length !== 1 || !field.readable || field.role !== 'property'
+      || (field.valueType !== 'number' && field.valueType !== 'integer')) return;
+    const type = field.manifestType;
+    const archive = config.mode === 'bbp2' && !config.isShared && field.manifestKind === 0
+      && type !== undefined && type >= 1 && type <= 4 && /^[0-9a-f]{64}$/.test(fingerprint)
+      ? { id: this.logicalDeviceId, fingerprint, type } : undefined;
+    return { scope: JSON.stringify([this.logicalDeviceId, this.historySession, fingerprint, field.id]),
+      points: this.history.points(key), unit: field.unit, archive };
+  };
   private readonly drafts = new Map<string, string>();
   readonly fieldErrors = new Map<string, string>();
   private endpointsByKey = new Map<string, DeviceUiEndpoint>();
@@ -924,6 +945,7 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
     this.bleAdapterEnabled = null;
     this.logicalDeviceId = nextId;
     this.history = nextId ? new EndpointHistory() : undefined;
+    this.historySession = nextId ? this.host.sessionVersion : undefined;
     this.accountState = 'idle';
     this.activeTransport = 'cloud';
     this.snapshot = emptySnapshot();

@@ -6,6 +6,7 @@ import type { DataService } from '../../../core/services/data.service';
 import { LegacyDeviceThemeService } from '../../../core/services/legacy-device-theme.service';
 import type { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { originalSkin, readOriginalDocument } from '../../../device/imported-layout/imported-document';
+import { originalAiArrangement, originalAiTiles } from '../../../device/imported-layout/original-ai-layout';
 import { originalDraftKey, restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
   type DraftEntry, type NativeOriginalContext } from '../../../device/imported-layout/original-draft';
 import { OriginalLayoutApplyService } from './original-layout-apply.service';
@@ -48,6 +49,19 @@ describe('OriginalLayoutApplyService', () => {
     expect(restoreOriginalDraft(localStorage.getItem(key)!, empty)?.[0].widget.key).toBe('power');
     expect(localStorage.getItem(key + ':blank:' + id)).toBeNull();
     expect(JSON.stringify(device.config)).toBe(config);
+  });
+
+  it('lets the settings-page AI readout inherit the current unit without changing its portable preview', async () => {
+    const { service, device, data } = setup();
+    const sensor: DeviceUiEndpoint = { ...fields[0], key: 'temperature', writable: false, valueType: 'number',
+      value: 23.5, unit: '°C' };
+    const proposal = originalAiArrangement([sensor], originalAiTiles([sensor]));
+    expect((await service.prepare(device))!.confirm(proposal, [sensor])).toBe(true);
+    const saved = localStorage.getItem(originalDraftKey(native, data.auth)!)!;
+    const widget = restoreOriginalDraft(saved, empty)![0].widget;
+    expect(widget).toMatchObject({ key: sensor.key, type: 'num' });
+    expect(widget['uni']).toBeUndefined();
+    expect(proposal[0].widget['uni']).toBe('°C');
   });
 
   it('uses a separate blank imported board, and preserves the original and native keys', async () => {

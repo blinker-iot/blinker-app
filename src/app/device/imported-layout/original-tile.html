@@ -1,3 +1,6 @@
+@if (type === 'cha') {
+  <app-original-history [series]="series" [lookup]="chartLookup" [editing]="chartEditing" />
+} @else {
 @for (target of [binding]; track target.id) {
   <fieldset [disabled]="!enabled" [attr.inert]="enabled ? null : ''" [attr.aria-label]="label || widget.key"
     [class.long-reading]="type === 'num' && readingLength > 9" [style.--reading-length]="readingLength">
@@ -99,17 +102,6 @@
           <div class="display">{{ monitor || '暂无调试数据' }}</div>
         </div>
       }
-      @case ('cha') {
-        <div class="history">
-          <div class="series">
-            @for (item of series; track $index) {
-              <span [class.selected]="$first" [style.--series-color]="item.color">{{ item.label }}</span>
-            }
-            <span class="period">最近1小时<i aria-hidden="true" class="fal fa-angle-down"></i></span>
-          </div>
-          <small>暂无历史记录</small>
-        </div>
-      }
       @case ('joy') {
         <div class="joystick-box" aria-hidden="true">
           <div class="joyout">
@@ -147,4 +139,5 @@
       }
     }
   </fieldset>
+}
 }

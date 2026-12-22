@@ -5,6 +5,7 @@ import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../c
 import type { InterfaceTile } from '../../sections/device/device-uic/interface-draft';
 import type { DraftEntry } from './original-draft';
 import type { OriginalWidget } from './imported-document';
+import { originalField } from './original-binding';
 import { originalRange } from './original-range';
 
 type KindOfTile = 'button' | 'switch' | 'slider' | 'value' | 'input';
@@ -82,6 +83,19 @@ function candidates(endpoints: readonly DeviceUiEndpoint[]): Candidate[] {
 /** Only the synthetic identity and display classification leave the editor. */
 export function originalAiTiles(endpoints: readonly DeviceUiEndpoint[]): InterfaceTile[] {
   return candidates(endpoints).map(item => item.tile);
+}
+
+/** Keep portable previews self-contained, but let a newly adopted readout
+ * inherit its unit on rebinding. Never reinterpret an existing user draft. */
+export function originalAiDraft(entries: readonly DraftEntry[], endpoints: readonly DeviceUiEndpoint[]): DraftEntry[] {
+  return entries.map(({ index, widget }) => {
+    const draft = { ...widget };
+    if (index === -1 && widget.type === 'num') {
+      const field = originalField(widget, endpoints);
+      if (field?.readable && draft['uni'] === (field.unit ?? '')) delete draft['uni'];
+    }
+    return { index, widget: draft };
+  });
 }
 
 function makeWidget({ endpoint: field, tile, slider }: Candidate, proposal: InterfaceTile): OriginalWidget {

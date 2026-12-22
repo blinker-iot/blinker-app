@@ -89,7 +89,7 @@ export function editorFields(widget: OriginalWidget, bindings: boolean) {
       fields.push(choice('inputMode', '输入方式', [['text', '文字'], ['number', '数字']], 'text'));
       if (widget['inputMode'] === 'number') {
         fields.push(heading, number('min', '最小值'), number('max', '最大值'), number('step', '步长', 0));
-      }
+      } else fields.push(text('t0', '提示文字'));
       break;
     case 'tim':
       fields.push(note('该组件没有提供可设置的参数'));

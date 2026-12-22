@@ -347,18 +347,6 @@ fieldset:focus-within {
   }
   .display { flex: 1; overflow: hidden; padding: 5px; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 }
-.history {
-  height: 100%; display: flex; flex-direction: column;
-  .series { display: flex; gap: 3vw; padding: 10px; font-size: 13px; color: #666; }
-  span {
-    width: 16vw; text-align: center;
-    border: 1px solid #ccc; border-radius: 4px; line-height: 20px;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  }
-  .selected { background: var(--series-color); border-color: transparent; color: #fff; }
-  .period { margin-left: auto; flex: 0 0 min(100px, 30%); i { margin-left: 6px; } }
-  small { flex: 1; display: grid; place-items: center; color: #666; font-size: 13px; }
-}
 .timer {
   display: flex; align-items: center; justify-content: center; height: 100%; color: #959595;
   i { font-size: 2.6rem; }

@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, DoCheck, EventEmitter, Input, Output } from '@angular/core';
+import { OriginalHistoryComponent, type ChartLookup, type ChartSeries } from './original-history';
 import { NativeService } from '../../core/services/native.service';
 import { LayouterService } from '../layouter.service';
 import { WidgetButtonComponent } from '../layouter2/widgets/widget-button/widget-button';
@@ -56,18 +57,20 @@ const gaugeArcs: Record<number, string> = {
 
 function chartSeries(w: OriginalWidget) {
   const sources: unknown[] = Array.isArray(w['series']) ? w['series'] : [];
-  const result: { label: string; color: string }[] = [];
+  const result: ChartSeries[] = [];
   // Match by original slot, not by the index after filtering out empty keys.
   // Local drafts keep only three scalar overrides, never the imported series.
   for (let i = 0; i < Math.min(16, Math.max(3, sources.length)); i++) {
     const source = sources[i];
     const item = source && typeof source === 'object' && !Array.isArray(source)
       ? source as Record<string, unknown> : undefined;
-    const key = text((i < 3 ? w['key' + i] : undefined) ?? item?.['key']);
+    const raw = (i < 3 ? w['key' + i] : undefined) ?? item?.['key'];
+    const key = text(raw);
     if (!key) continue;
     const label = (i < 3 ? w['t' + i] : undefined) ?? item?.['label'];
     const color = (i < 3 ? w['clr' + (i || '')] : undefined) ?? item?.['color'];
-    result.push({ label: typeof label === 'string' ? text(label) : reading(label) || key, color: rgb(color) ?? seriesColors[i % 3] });
+    result.push({ key: key === raw ? key : '', label: typeof label === 'string' ? text(label) : reading(label) || key,
+      color: rgb(color) ?? seriesColors[i % 3] });
   }
   return result;
 }
@@ -79,7 +82,7 @@ function chartSeries(w: OriginalWidget) {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [WidgetTextComponent, WidgetNumberComponent, WidgetButtonComponent,
-    WidgetRangeComponent, WidgetInputComponent],
+    WidgetRangeComponent, WidgetInputComponent, OriginalHistoryComponent],
   viewProviders: [
     { provide: LayouterService, useValue: Object.freeze({ send: () => {} }) },
     { provide: NativeService, useValue: Object.freeze({ vibrate: () => {} }) },
@@ -91,6 +94,8 @@ export class OriginalTileComponent implements DoCheck {
   @Input({ required: true }) widget!: OriginalWidget;
   @Input() value: unknown;
   @Input() endpoint?: DeviceUiEndpoint;
+  @Input() chartLookup?: ChartLookup;
+  @Input() chartEditing = false;
   @Input() interactive = false;
   @Input() controlScope = '';
   @Output() readonly command = new EventEmitter<unknown>();
@@ -112,7 +117,7 @@ export class OriginalTileComponent implements DoCheck {
   gaugeArc = '';
   readingLength = 0;
   monitor = '';
-  series: { label: string; color: string }[] = [];
+  series: ChartSeries[] = [];
   tabs: { label: string; icon: string; selected: boolean }[] = [];
   on = false;
   toggle = false;

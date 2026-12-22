@@ -11,6 +11,7 @@ import { isOriginalEditing } from './original-layout-editing';
 import { readDevicePanelMode } from '../../../device/device-panel-mode';
 import { originalSkin, readOriginalDocument, type OriginalSkin } from '../../../device/imported-layout/imported-document';
 import { originalField } from '../../../device/imported-layout/original-binding';
+import { originalAiDraft } from '../../../device/imported-layout/original-ai-layout';
 import {
   originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft,
@@ -112,7 +113,7 @@ export class OriginalLayoutApplyService {
           entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
         // The preview may outlive another editor's save. Compare the whole
         // serialized board, including the background and widget properties.
-        const written = storeOriginalDraft(key, baseline, entries, skin, previous);
+        const written = storeOriginalDraft(key, baseline, originalAiDraft(entries, fields), skin, previous);
         if (written === undefined) return false;
         let themeSaved = false;
         try {

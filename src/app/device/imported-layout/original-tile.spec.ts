@@ -340,6 +340,20 @@ describe('imported original Blinker tiles', () => {
     expect(t.command).not.toHaveBeenCalled();
   });
 
+  it('keeps the original slot keys, shows only exact matches and never sends commands from a chart', () => {
+    const t = render('cha', { series: [null, { key: 'temp', label: '温度' }], key2: 'humi', t2: '湿度' });
+    const lookup = (key: string) => key === 'temp' ? { points: [{ at: 2000, value: 23 }], unit: '°C', scope: 't' }
+      : key === 'humi' ? { points: [{ at: 3000, value: 61 }], unit: '%', scope: 'h' } : undefined;
+    t.set('chartLookup', lookup);
+    expect(t.host.textContent).toContain('23°C');
+    t.host.querySelectorAll<HTMLButtonElement>('.series button')[1].click();
+    t.fixture.detectChanges();
+    expect(t.host.textContent).toContain('61%');
+    t.set('widget', { ...t.widget, key1: ' temp ' });
+    expect(t.host.querySelector('svg')).toBeNull();
+    expect(t.command).not.toHaveBeenCalled();
+  });
+
   it('renders series labels for both chart formats without inventing history', () => {
     const t = render('cha', { series: [null, { key: 'temp', label: '温度', color: 'url(unsafe)' }] });
     expect(t.host.querySelector('.series')?.textContent).toContain('温度');

@@ -94,7 +94,7 @@
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
     } @else if (showOriginal && originalContext) {
-      <app-imported-layout [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
+      <app-imported-layout [chartLookup]="originalChart" [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
         [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"

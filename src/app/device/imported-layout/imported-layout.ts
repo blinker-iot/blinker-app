@@ -1,3 +1,4 @@
+import type { ChartLookup } from './original-history';
 import { ChangeDetectorRef, Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
@@ -15,6 +16,7 @@ import {
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
+import { originalAiDraft } from './original-ai-layout';
 import { hasNumericInput, originalRange, originalRangeSettings } from './original-range';
 import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
 import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
@@ -115,6 +117,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   @Input() editable = true;
   @Input() pending: ReadonlySet<string> = new Set();
   @Input() errors: ReadonlyMap<string, string> = new Map();
+  @Input() chartLookup?: ChartLookup;
   @Input() hiddenKeys: readonly string[] = [];
   @Output() readonly control = new EventEmitter<ImportedCommand>();
   @Output() readonly editingChange = new EventEmitter<boolean>();
@@ -397,7 +400,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       return;
     }
     this.revealPreview();
-    this.cells = entries.map(({ widget }) => cell({ index: -1, widget: { ...widget } }));
+    this.cells = originalAiDraft(entries, request.endpoints).map(cell);
     this.editSession++; // A pending paste belonged to the board that was just replaced.
     this.generatedScope = request.scopeKey;
     this.status = '已应用到草稿，确认后请点保存。';

@@ -1,3 +1,4 @@
+import type { ChartLookup } from './original-history';
 import { Component, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges } from '@angular/core';
 import { DisplayGrid, Gridster, GridsterItem, GridType, type GridsterConfig, type GridsterItemConfig } from 'angular-gridster2';
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
@@ -39,6 +40,7 @@ function options(edit: boolean): GridsterConfig {
 export class OriginalBoardComponent implements OnChanges, OnDestroy {
   @Input({ required: true }) cells: readonly Cell[] = [];
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
+  @Input() chartLookup?: ChartLookup;
   @Input() hiddenKeys: readonly string[] = [];
   @Input() pending: ReadonlySet<string> = new Set();
   @Input() offline = false;

@@ -826,6 +826,24 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.canGenerate).toBe(false);
   });
 
+  it('adopts AI readouts with inherited units but saves subsequent editor overrides literally', () => {
+    const { page, create } = fixture();
+    const sensor: DeviceUiEndpoint = { ...power, key: 'temperature', valueType: 'number', writable: false,
+      manifestType: DeviceV2ValueType.Float32, value: 12, unit: '°C' };
+    const proposal = originalAiArrangement([sensor], originalAiTiles([sensor]));
+    Object.assign(page, { devicePage: true, generationActive: true, generationScope: 'lamp-v1', endpoints: [sensor] });
+    page.edit(); page.openStudio(); page.applyGenerated(page.studio!, proposal);
+    expect(proposal[0].widget['uni']).toBe('°C');
+    expect(page.cells[0].widget['uni']).toBeUndefined();
+    page.save();
+    const again = create();
+    expect(again.cells[0].widget['uni']).toBeUndefined();
+    again.edit();
+    again.cells[0].widget['uni'] = '°C';
+    again.save();
+    expect(create().cells[0].widget['uni']).toBe('°C');
+  });
+
   it('keeps manual edits on studio close, ignores late adoption and restores the saved layout on editor cancel', () => {
     const { page, record, data, create } = fixture();
     const raw = JSON.stringify(record);

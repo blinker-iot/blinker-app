@@ -100,7 +100,7 @@
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
     } @else {
       @if (cells.length) {
-        <app-original-board [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+        <app-original-board [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
           [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
           [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
           (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
