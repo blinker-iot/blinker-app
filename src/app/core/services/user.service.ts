@@ -26,9 +26,16 @@ interface SessionFence {
   epoch: number;
 }
 
+interface InventoryActivity extends SessionFence {
+  authority: string;
+  pending?: () => boolean;
+  appliedAt?: number;
+}
+
 @Injectable({ providedIn: 'root' })
 export class UserService {
   private inventoryRequest = 0;
+  private lastInventory?: InventoryActivity;
   get avatarUploadConfigured(): boolean {
     return API.USER.UPLOAD_AVATAR.trim().length > 0;
   }
@@ -48,14 +55,47 @@ export class UserService {
   ) {}
 
   async getAllInfo(mode: 'interactive' | 'startup' = 'interactive'): Promise<boolean> {
-    const request = ++this.inventoryRequest;
+    return this.loadInventory(mode);
+  }
+
+  // A device can be added on another phone while this WebView stays alive.
+  // Never supersede a manual pull, startup or a post-enrollment refresh.
+  async refreshInventoryOnReturn(current: () => boolean): Promise<boolean> {
+    const last = this.lastInventory;
+    if (!current() || !this.dataService.auth?.uuid || !this.dataService.auth.accessToken) return false;
+    if (last && last.epoch === this.dataService.sessionEpoch && last.authority === API.BASE_URL) {
+      if (last.pending?.()) return false;
+      if (last.appliedAt !== undefined) {
+        const age = Date.now() - last.appliedAt;
+        if (age >= 0 && age < 30_000) return false;
+      }
+    }
+    return this.loadInventory('interactive', current);
+  }
+
+  private async loadInventory(mode: 'interactive' | 'startup', current?: () => boolean): Promise<boolean> {
     const session = this.captureSession();
     if (!session) return false;
+    const activity: InventoryActivity = {
+      ...session, authority: API.BASE_URL, pending: current ?? (() => true),
+    };
+    this.lastInventory = activity;
+    try {
+      const loaded = await this.fetchInventory(++this.inventoryRequest, activity, mode, current);
+      if (loaded && !this.dataService.deviceLoadError.value && !this.dataService.configLoadError.value) {
+        activity.appliedAt = Date.now();
+      }
+      return loaded;
+    } finally {
+      activity.pending = undefined;
+    }
+  }
+
+  private async fetchInventory(request: number, session: InventoryActivity,
+    mode: 'interactive' | 'startup', current?: () => boolean): Promise<boolean> {
     const receivedAtStart = this.dataService.share?.received;
-    const authority = API.BASE_URL;
-    this.dataService.userLoadError.next(null);
-    this.dataService.deviceLoadError.next(null);
-    this.dataService.configLoadError.next(null);
+    const authority = session.authority;
+    if (!current) this.resetInventoryErrors();
 
     // Restored cards are usable while startup runs in the background. A cold
     // WebView can spend more than 8s on its first preflight and 401 alone.
@@ -71,6 +111,13 @@ export class UserService {
       read<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS),
     ]);
     if (!this.sessionMatches(session) || request !== this.inventoryRequest || API.BASE_URL !== authority) return false;
+    if (current) {
+      // A quiet refresh must not change the logged-in identity, dismiss a
+      // different page's spinner or overwrite a card being edited.
+      if (!current() || (userResult.status === 'fulfilled'
+        && userResult.value?.data?.id !== this.dataService.auth?.uuid)) return false;
+      this.resetInventoryErrors();
+    }
 
     const deletedAccountError =
       userResult.status === 'rejected' &&
@@ -85,7 +132,7 @@ export class UserService {
           : null;
     if (deletedAccountError) {
       this.dataService.userLoadError.next(deletedAccountError);
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return false;
     }
 
@@ -95,7 +142,7 @@ export class UserService {
           ? userResult.reason
           : new Error('The current-user response is incomplete.'),
       );
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return false;
     }
 
@@ -128,7 +175,7 @@ export class UserService {
       }
       applyRegions();
       this.dataService.initCompleted.next(true);
-      await this.noticeService.hideLoading();
+      if (!current) await this.noticeService.hideLoading();
       return true;
     }
 
@@ -153,19 +200,26 @@ export class UserService {
     }
     this.dataService.loadGatewayData(userResult.value.data, devices, received, receivedResult.status === 'fulfilled');
     applyRegions();
-    await this.noticeService.hideLoading();
+    if (!current) await this.noticeService.hideLoading();
     return true;
   }
 
+  private resetInventoryErrors(): void {
+    this.dataService.userLoadError.next(null);
+    this.dataService.deviceLoadError.next(null);
+    this.dataService.configLoadError.next(null);
+  }
+
   private readInventory<T>(
-    url: string, session: SessionFence, request: number, attemptMs: number,
+    url: string, session: InventoryActivity, request: number, attemptMs: number,
     decode?: (response: HttpResponse<T>) => T,
   ): Promise<T> {
     const budget = new BehaviorSubject(attemptMs);
     const context = new HttpContext().set(INVENTORY_RECOVERY, {
       renewing: () => budget.next(30_000),
       beginRetry: () => {
-        if (request !== this.inventoryRequest || !this.sessionMatches(session)) return false;
+        if (request !== this.inventoryRequest || !this.sessionMatches(session)
+          || API.BASE_URL !== session.authority || !session.pending?.()) return false;
         budget.next(attemptMs);
         return true;
       },

@@ -34,7 +34,7 @@ import { DeviceCardControl } from '../../device-card-control.service';
 import { environment } from 'src/environments/environment';
 
 @Component({
-  selector: 'tab-device',
+  selector: 'app-tab-device',
   templateUrl: 'tab-device.html',
   styleUrls: ['tab-device.scss'],
   standalone: true,
@@ -62,6 +62,7 @@ export class TabDeviceComponent implements OnInit {
   private addMenuLayoutFrame?: number;
   private readonly presenceRefresh: BlePresenceRefresh;
   private readonly homeVisible = new BehaviorSubject(false);
+  private inventoryVisit = 0;
   private bleEnabled: boolean | null = null;
   private exitDecision?: Promise<boolean>;
   private discardAlert?: HTMLIonAlertElement;
@@ -236,10 +237,20 @@ export class TabDeviceComponent implements OnInit {
       source?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(() => this.cd.markForCheck());
     }
     combineLatest([this.homeVisible, this.visibility.active])
-      .pipe(takeUntilDestroyed(this.destroyRef))
-      .subscribe(([home, active]) => {
-        this.cardEditor.setActive(home && active);
-        this.cardControls?.setVisible(home && active);
+      .pipe(map(([home, active]) => home && active), distinctUntilChanged(), takeUntilDestroyed(this.destroyRef))
+      .subscribe(visible => {
+        this.cardEditor.setActive(visible);
+        this.cardControls?.setVisible(visible);
+        // A notification can open the inbox before the first home visit.
+        // Startup and recent successful reads are deduplicated by UserService.
+        const visit = ++this.inventoryVisit;
+        if (!visible || (visit === 1 && !this.dataService.initCompleted?.value)
+          || !this.users?.refreshInventoryOnReturn) return;
+        const generation = this.cardEditor.generation();
+        const current = () => visit === this.inventoryVisit && !this.destroyRef.destroyed
+          && generation === this.cardEditor.generation() && !this.cardEditor.editing()
+          && !this.retrying && !this.inventoryBlocked && !this.deviceUi.inventoryCloudPause;
+        if (current()) void this.users.refreshInventoryOnReturn(current).catch(() => undefined);
       });
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(

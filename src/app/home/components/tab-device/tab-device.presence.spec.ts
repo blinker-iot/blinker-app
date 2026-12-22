@@ -8,8 +8,9 @@ describe('home BLE presence lifetime', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] }));
   afterEach(() => vi.useRealTimers());
   const turn = async () => { for (let i = 0; i < 16; ++i) await Promise.resolve(); };
-  const harness = () => {
+  const harness = (alreadyInitialized = false) => {
     const data = { auth: { uuid: 'owner-a' } as { uuid: string } | null, sessionEpoch: 1,
+      initCompleted: new BehaviorSubject(alreadyInitialized),
       device: { list: ['device-a'] }, deviceDataLoader: new BehaviorSubject(true),
       userDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>() };
     const events = new Subject<unknown>(), active = new BehaviorSubject(true), adapter = new BehaviorSubject<boolean | null>(true);
@@ -37,16 +38,59 @@ describe('home BLE presence lifetime', () => {
         expect(priority).toBe(10000); backHandler = callback; return backSubscription;
       }) } };
     const navigateForward = vi.fn(async () => true);
+    const refreshInventoryOnReturn = vi.fn(async (current: () => boolean) => current());
+    const ui = { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter,
+      inventoryCloudPause: undefined as 'blocked' | 'released' | undefined };
     const component = new TabDeviceComponent(data as any, { url: '/home/device', events } as any,
-      { navigateForward } as any, { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter } as any,
+      { navigateForward } as any, ui as any,
       { markForCheck: vi.fn() } as any,
       { onDestroy: (cb: () => void) => { callbacks.add(cb); return () => callbacks.delete(cb); } } as any,
-      { active } as any, editor as any, alerts as any, platform as any);
+      { active } as any, editor as any, alerts as any, platform as any, undefined, { refreshInventoryOnReturn } as any);
     component.ngOnInit();
     return { data, events, active, navigateForward, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
+      ui, refreshInventoryOnReturn,
       setDismissRole: (role: string) => { dismissRole = role; }, back: (next: () => void) => backHandler(next),
       destroy: () => { for (const cb of [...callbacks]) cb(); } };
   };
+
+  it('reconciles on a real return from the inbox or background, without duplicating startup', () => {
+    const h = harness();
+    h.active.next(true);
+    h.events.next(new NavigationEnd(1, '/home/device', '/home/device?room=all'));
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.events.next(new NavigationEnd(2, '/message', '/message'));
+    h.active.next(false); h.active.next(true);
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.events.next(new NavigationEnd(3, '/home/device', '/home/device'));
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    const first = h.refreshInventoryOnReturn.mock.calls[0][0];
+    expect(first()).toBe(true);
+    h.active.next(false); h.active.next(true);
+    expect(first()).toBe(false);
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledTimes(2);
+    h.editor.generation.update(n => n + 1);
+    expect(h.refreshInventoryOnReturn.mock.calls[1][0]()).toBe(false);
+    h.destroy();
+  });
+
+  it('checks freshness when a push opens the inbox before the first home visit', () => {
+    const h = harness(true);
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    h.destroy();
+  });
+
+  it('leaves an edit, manual reload and paused cloud alone on foregrounding', () => {
+    const h = harness();
+    const resume = () => { h.active.next(false); h.active.next(true); };
+    h.editor.editing.set(true); resume();
+    h.editor.editing.set(false); h.component.retrying = true; resume();
+    h.component.retrying = false; h.ui.inventoryCloudPause = 'blocked'; resume();
+    h.ui.inventoryCloudPause = 'released'; resume();
+    expect(h.refreshInventoryOnReturn).not.toHaveBeenCalled();
+    h.ui.inventoryCloudPause = undefined; resume();
+    expect(h.refreshInventoryOnReturn).toHaveBeenCalledOnce();
+    h.destroy();
+  });
 
   it('opens the same paste prompt once from the home add menu, preserving the other two destinations', async () => {
     const h = harness();

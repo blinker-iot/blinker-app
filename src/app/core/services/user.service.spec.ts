@@ -5,6 +5,7 @@ import {
 } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { API } from 'src/app/configs/api.config';
+import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
 import { sha256 } from '../functions/func';
 import { DataService } from './data.service';
 import { NoticeService } from './notice.service';
@@ -88,6 +89,80 @@ describe('UserService API contracts', () => {
     expect(dataService.configLoadError.value).toBeTruthy();
     expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
       row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+  it('updates a stale home after another phone adds a card, without hiding another loading indicator', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    const boot = service.getAllInfo('startup');
+    const bootRead = inventoryRequests();
+    await expect(service.refreshInventoryOnReturn(() => true)).resolves.toBe(false);
+    flushInventory(bootRead, false);
+    await boot;
+    expect(dataService.device.list).toEqual([]);
+    await expect(service.refreshInventoryOnReturn(() => true)).resolves.toBe(false);
+    now.mockReturnValue(1_030_000);
+    const returning = service.refreshInventoryOnReturn(() => true);
+    const read = inventoryRequests();
+    await expect(service.refreshInventoryOnReturn(() => true)).resolves.toBe(false);
+    flushInventory(read, true);
+    await expect(returning).resolves.toBe(true);
+    expect(dataService.device.list).toEqual(['ble_one']);
+    expect(TestBed.inject(NoticeService).hideLoading).toHaveBeenCalledOnce();
+  });
+
+  it('does not apply a delayed automatic read after the user leaves or starts editing', async () => {
+    let current = true;
+    const leaving = service.refreshInventoryOnReturn(() => current);
+    const read = inventoryRequests();
+    current = false;
+    expect(read.owned.request.context.get(INVENTORY_RECOVERY)?.beginRetry()).toBe(false);
+    flushInventory(read, true);
+    await expect(leaving).resolves.toBe(false);
+    expect(dataService.device.list).toEqual([]);
+    dataService.auth = null;
+    await expect(service.refreshInventoryOnReturn(() => true)).resolves.toBe(false);
+    expect(TestBed.inject(NoticeService).hideLoading).not.toHaveBeenCalled();
+  });
+
+  it('replaces an obsolete visit immediately and ignores its late response', async () => {
+    let firstVisit = true;
+    const first = service.refreshInventoryOnReturn(() => firstVisit);
+    const old = inventoryRequests();
+    firstVisit = false;
+    const second = service.refreshInventoryOnReturn(() => true);
+    flushInventory(inventoryRequests(), true);
+    await expect(second).resolves.toBe(true);
+    flushInventory(old, false);
+    await expect(first).resolves.toBe(false);
+    expect(dataService.device.list).toEqual(['ble_one']);
+  });
+
+  it('does not publish a home snapshot after logout or on a mismatched identity', async () => {
+    const first = service.refreshInventoryOnReturn(() => true);
+    const mismatched = inventoryRequests();
+    mismatched.user.flush({ data: { id: 'different-account' } });
+    mismatched.owned.flush({ data: { devices: [owner] } });
+    mismatched.shared.flush({ status: 200, data: { devices: [] } });
+    mismatched.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
+    await expect(first).resolves.toBe(false);
+    expect(dataService.auth?.uuid).toBe('legacy-uuid');
+    const second = service.refreshInventoryOnReturn(() => true);
+    const delayed = inventoryRequests();
+    dataService.auth = null;
+    flushInventory(delayed, true);
+    await expect(second).resolves.toBe(false);
+    expect(dataService.device.list).toEqual([]);
+  });
+
+  it('allows a later manual refresh to win even when the previous automatic read settles last', async () => {
+    const auto = service.refreshInventoryOnReturn(() => true);
+    const stale = inventoryRequests();
+    const manual = service.getAllInfo();
+    flushInventory(inventoryRequests(), false);
+    await manual;
+    flushInventory(stale, true);
+    await expect(auto).resolves.toBe(false);
+    expect(dataService.device.list).toEqual([]);
   });
 
   it('keeps a previous owned card and quota on incomplete owner lookup', async () => {
