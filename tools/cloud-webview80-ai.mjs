@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 
 // The browser has no external network. Answer only the two explicit generation
 // paths and keep all other writes behind the harness's default rejection.
-export function createPreviewFixture({ panel, id, fixtures, api }) {
+export function createPreviewFixture({ panel, id, fixtures, api, manyWidgets = false }) {
   panel.capabilities.canEditConsole = true;
   fixtures.set('/api/v1/credits/me', { available_micros: 2000000, balance_micros: 2000000, reserved_micros: 0 });
   fixtures.set(api + '/console-link', { publicAccessEnabled: false, link: null });
@@ -18,6 +18,15 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     assert.equal(request.postData().includes(id), false);
     const source = old ? input.widgets : input.manifest;
     assert.ok(source.length >= 2);
+    if (manyWidgets) {
+      assert.ok(old);
+      assert.equal(source.length, 64);
+      assert.equal(input.prompt, '温度优先'.repeat(300));
+      assert.deepEqual(source.map(widget => widget.id).sort(),
+        Array.from({ length: 64 }, (_, i) => 'original-' + (i + 1)).sort());
+      assert.doesNotMatch(request.postData(), /zone[0-9]|temperature|pm25/);
+      counts.requestBytes = Buffer.byteLength(request.postData());
+    }
     const call = ++counts[old ? 'generate' : 'workflow'];
     assert.ok(call <= (old ? 3 : 4));
     const prefix = old ? (call === 3 ? '改写读数' : '旧读数') : call === 3 ? '尾包读数' : call === 4 ? '迟到读数' : '新读数';
@@ -69,6 +78,33 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     assert.deepEqual(await savedDraft(), []);
     const has = (s, t) => page.waitForFunction((s, t) => Array.from(document.querySelectorAll(s))
       .some(e => e.offsetWidth && e.innerText.includes(t)), {}, s, t);
+    if (manyWidgets) {
+      result.step = 'generate a full 2.0 panel with 64 distinct bindings and a Chinese brief';
+      await tap('.component-format button:last-child');
+      await has(old + ' .heading', '64');
+      await page.$eval('#original-ai-prompt', field => {
+        field.value = '温度优先'.repeat(300);
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await tap(old + ' .ai');
+      await has(old + ' .heading', 'AI 布局');
+      const labels = async selector => page.$eval(selector, el => el.innerText.match(/旧读数[0-9]+/g) ?? []);
+      const preview = await labels(old + ' app-original-board');
+      assert.deepEqual([...preview].sort(), Array.from({ length: 64 }, (_, i) => '旧读数' + (i + 1)).sort());
+      assert.deepEqual(await savedDraft(), []);
+      await tap('.original-apply .start');
+      await tap('.original-apply .confirm');
+      result.step = 'check all 64 confirmed readouts against their preview after reopening';
+      const board = 'app-device app-imported-layout app-original-board';
+      await has(board, '旧读数64');
+      assert.deepEqual(await labels(board), preview);
+      await tap('app-device ion-back-button');
+      await tap(card);
+      await has(board, '旧读数64');
+      assert.deepEqual(await labels(board), preview);
+      assert.deepEqual(await savedDraft(), [true]);
+      return;
+    }
     result.step = 'preview generated components';
     await waitVisible(current + ' .cell');
     await tap('.generate-button');

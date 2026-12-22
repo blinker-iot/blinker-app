@@ -21,7 +21,8 @@ const testFirst = testHistory || args.at(-1) === '--first-device';
 const testExisting = args.at(-1) === '--sharing-existing';
 const testPaste = testExisting || args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
-const testAI = args.at(-1) === '--ai-preview';
+const manyWidgets = args.at(-1) === '--ai-large';
+const testAI = manyWidgets || args.at(-1) === '--ai-preview';
 if (testAI) args.pop();
 const smallRecovery = args.at(-1) === '--feedback-recovery-small';
 const testRecovery = smallRecovery || args.at(-1) === '--feedback-recovery';
@@ -110,13 +111,22 @@ const api = '/api/v2/devices/' + id;
 const device = { logicalDeviceId: id, name, tenantId, cloudEnabled: true, credentialVersion: 1,
   locator: null, deviceType: 'bbp2', state: 'active', createdAt: 1000, updatedAt: 1000 };
 // Reuse the synthetic three-field manifest in verify-offline-transport.cjs.
-const fingerprint = '3bac3cd66508c58386577665d6ec808427bc1052be1c0b4534d57b291fe95fac';
+// SHA-256 of the canonical revision-1 manifest prefix and 64 encoded fields.
+const fingerprint = manyWidgets ? '6be2d7f86dd1745ff7198b919fd0d69780d7d46c5762c43e9ec2fc386b1785a0'
+  : '3bac3cd66508c58386577665d6ec808427bc1052be1c0b4534d57b291fe95fac';
 const manifest = { logicalDeviceId: id, tenantId, revision: 1, fingerprint, updatedAt: 1000,
   fields: [
     { id: 1, key: 'pm25', kind: 0, type: 1, access: 1, constraints: { unit: 'µg/m³' } },
     { id: 2, key: 'temperature', kind: 0, type: 1, access: 1, constraints: { unit: '°C' } },
     { id: 3, key: 'position', kind: 0, type: 7, access: 1, constraints: { maxLength: 8 }, telemetryMinimumIntervalMs: 1000 },
   ] };
+if (manyWidgets) {
+  // The original two readouts remain on the home device's initial panel.
+  manifest.fields.pop();
+  for (let i = 3; i <= 64; i++) {
+    manifest.fields.push({ id: i, key: 'zone' + i, kind: 0, type: 1, access: 1, constraints: { unit: '°C' } });
+  }
+}
 const panel = {
   logicalDeviceId: id, name, deviceType: 'bbp2', revision: 12,
   layout: { schemaVersion: 1, columns: 8, revision: 7, manifestFingerprint: fingerprint, style: 'natural',
@@ -177,7 +187,7 @@ if (testFirst || testPaste) {
   fixtures.set('/api/v1/auth/me', { ...owner, entitlements: { ...owner.entitlements, 'iot.devices': 5 } });
   fixtures.set('/api/v2/shares/summary', { ownedSharedDeviceCount: 0 });
 }
-const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api }) : null;
+const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api, manyWidgets }) : null;
 const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
   : undefined;
@@ -597,7 +607,11 @@ try {
     assert.ok(split.cards.every(t => !t.includes('蓝牙接入')));
     assert.ok(readCount(bleRead) > before[0] && readCount(cloudRead) > before[1]);
   }
-  if (testAI) {
+  if (manyWidgets) {
+    assert.equal(result.ai.generate, 1);
+    assert.equal(result.ai.workflow, 0);
+    assert.ok(result.ai.requestBytes > 4096 && result.ai.requestBytes <= 32768);
+  } else if (testAI) {
     result.step = 'keep AI outcomes local for the older gateway';
     await tap('ion-tab-button[tab=profile]');
     await tap('.feedback-shortcut');
@@ -1327,7 +1341,7 @@ try {
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
   assert.ok(result.snapshots.every(s => !s.errors.length));
-  assert.equal(result.loginCount, ai ? 2 : 1);
+  assert.equal(result.loginCount, ai && !manyWidgets ? 2 : 1);
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.rejected, []);
   result.passed = true;
