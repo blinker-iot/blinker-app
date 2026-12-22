@@ -113,6 +113,10 @@ export class NtfyService {
   private storageLoaded = false;
   private removeLegacyAfterWrite = false;
   private verifiedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
+  // The native worker announces reconnecting before it knows the HTTP result.
+  // Keep one opportunity to recheck a previously verified stream across that gap.
+  private readonly rejectionChecks = new WeakMap<NtfyCredentials, number>();
+  private checkingRejection?: { revision: number; error: string; cursor?: string };
   // A paused stream can lose its live proof before the foreground status
   // read. Keep a hint for reconciliation only, never for accepting a tap.
   private pausedStream: { credentials: NtfyCredentials; epoch: number } | null = null;
@@ -355,6 +359,7 @@ export class NtfyService {
   private confirmStream(credentials: NtfyCredentials, epoch: number, continued = false): void {
     if (!continued) this.tapVisit++;
     this.verifiedStream = { credentials, epoch };
+    this.rejectionChecks.set(credentials, epoch);
     this.pausedStream = null;
     this.pending.set(false);
   }
@@ -392,11 +397,26 @@ export class NtfyService {
     if (message) {
       if (!this.currentMessageId(message, { credentials, epoch })) return;
     } else if (status !== 'tap' && (!status || !this.connectedTo(status, credentials))) {
+      const reconnecting = status?.state === 'reconnecting' && status.running === true && status.connected === false
+        && status.notificationPermission === 'granted' && this.matchesDestination(status, credentials);
+      // Another native retry can arrive during the installation's 202 wait.
+      // Coalesce only the same transition. Each poll still rereads the native
+      // status, cursor and permission before sending anything.
+      const checking = this.checkingRejection;
+      if (reconnecting && checking?.revision === this.statusRevision && checking.cursor === status.lastMessageId
+        && (status.lastError === undefined || checking.error === status.lastError)) return;
       this.noteInterruption(status, credentials, epoch);
       this.invalidateStatus();
       this.opening = null;
       this.clearVerifiedStream();
       this.pending.set(true);
+      if (reconnecting && (status.lastError === 'ntfy HTTP 401' || status.lastError === 'ntfy HTTP 403')
+        && this.visibility.active.value && this.dataService.isAuthCommitted && !this.provisionInFlight
+        && !this.nativeStartInFlight && !this.permissionInFlight && this.rejectionChecks.get(credentials) === epoch) {
+        this.rejectionChecks.delete(credentials);
+        void this.verifyNativeStream(record, credentials, epoch, false, false,
+          { error: status.lastError, cursor: status.lastMessageId });
+      }
       return;
     }
     if (!this.visibility.active.value
@@ -413,9 +433,11 @@ export class NtfyService {
 
   private async verifyNativeStream(
     record: StoredInstallation, credentials: NtfyCredentials, epoch: number, deliveryHint = false, wasLive = false,
+    rejection?: { error: string; cursor?: string },
   ): Promise<void> {
     const opening = { revision: ++this.statusRevision, credentials, epoch, ids: new Set<string>(), recheck: false, wasLive };
     this.opening = opening;
+    if (rejection) this.checkingRejection = { revision: opening.revision, ...rejection };
     const current = () => this.statusRevision === opening.revision && this.storedInstallation === record
       && this.visibility.active.value && this.isCurrentSession(record.ownerAccountId, epoch)
       && !this.sessionCleanupInFlight && !this.revokeInFlight && record.state === 'active'
@@ -446,7 +468,12 @@ export class NtfyService {
       }
       if (!snapshot || !this.connectedTo(snapshot, credentials)) {
         if (snapshot?.state === 'reconnecting') {
+          if (rejection && (rejection.error !== snapshot.lastError || rejection.cursor !== snapshot.lastMessageId)) return;
           this.opening = null;
+          if (snapshot.lastError === 'ntfy HTTP 401' || snapshot.lastError === 'ntfy HTTP 403') {
+            this.rejectionChecks.delete(credentials);
+            this.checkingRejection = { revision: opening.revision, error: snapshot.lastError, cursor: snapshot.lastMessageId };
+          }
           await this.recoverSubscription(snapshot, record.ownerAccountId, epoch, opening.revision);
         }
         return;
@@ -466,7 +493,10 @@ export class NtfyService {
       }
       if (current()) await this.consumeNotificationAction();
     } catch { /* Keep pending until another native event or foreground. */ }
-    finally { if (this.opening === opening) this.opening = null; }
+    finally {
+      if (this.opening === opening) this.opening = null;
+      if (this.checkingRejection?.revision === opening.revision) this.checkingRejection = undefined;
+    }
   }
 
   // A stopped destination may outlive logout. A running stream is eligible

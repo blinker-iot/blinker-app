@@ -1188,6 +1188,120 @@ describe('NtfyService backend installation', () => {
     return service.init();
   }
 
+  it.each(['401', '403'])('rechecks a foreground rejection after an established stream loses HTTP %s', async code => {
+    vi.useFakeTimers();
+    inherit();
+    await service.init();
+    expect(service.confirmationPending()).toBe(false);
+    const denied = { ...expired, lastError: 'ntfy HTTP ' + code };
+    // Native reconnect attempts first announce the transition without an error.
+    const reconnecting = { ...disconnected, lastMessageId: denied.lastMessageId };
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(denied);
+    statusListener?.(reconnecting);
+    statusListener?.(denied);
+    statusListener?.(denied);
+    await settle();
+    const first = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(first.request.body).toEqual({ installationId: 'client-installation', platform: 'android' });
+    expect(first.request.context.get(GATEWAY_NO_AUTH_REPLAY)).toBe(true);
+    first.flush(installationEnvelope(202, 'client-installation', 'server-installation', 'provisioning'),
+      noStoreResponse(202, 'Accepted'));
+    await settle();
+    statusListener?.(reconnecting);
+    statusListener?.(denied);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const poll = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    expect(poll.request.headers.get('Idempotency-Key')).toBe('operation-key');
+    vi.mocked(Ntfy.start).mockResolvedValueOnce({ ...running, connected: false, state: 'starting' });
+    poll.flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', renewed),
+      noStoreResponse(200, 'OK'));
+    await settle();
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+    expect(Ntfy.start).toHaveBeenCalledWith(expect.objectContaining({
+      topics: [credentials.topic], token: renewed.token, initialSince: '0s',
+    }));
+    expect(Ntfy.stop).not.toHaveBeenCalled();
+    expect(Ntfy.requestNotificationPermission).not.toHaveBeenCalled();
+    expect(service.confirmationPending()).toBe(true);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+  });
+
+  it('limits a foreground rejection to one recovery until a new verified stream', async () => {
+    inherit();
+    await service.init();
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+    statusListener?.(expired);
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION)
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
+        noStoreResponse(200, 'OK'));
+    await settle();
+    vi.mocked(Ntfy.getStatus).mockClear();
+    for (let i = 0; i < 3; i++) {
+      statusListener?.(disconnected);
+      statusListener?.(expired);
+      await settle();
+    }
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    assertUntouched();
+    // Only another native read confirming a live stream arms the next visit.
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(running);
+    statusListener?.(running);
+    await settle();
+    expect(service.confirmationPending()).toBe(false);
+    vi.mocked(Ntfy.getStatus).mockResolvedValue(expired);
+    statusListener?.(expired);
+    await settle();
+    httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION)
+      .flush(installationEnvelope(200, 'client-installation', 'server-installation', 'active', credentials),
+        noStoreResponse(200, 'OK'));
+    await settle();
+    assertUntouched();
+  });
+
+  it('ignores ordinary disconnects and unscoped foreground rejections', async () => {
+    inherit();
+    await service.init();
+    vi.mocked(Ntfy.getStatus).mockClear().mockResolvedValue(expired);
+    statusListener?.(disconnected);
+    statusListener?.({ ...expired, lastError: 'ntfy HTTP 503' });
+    statusListener?.({ ...expired, topics: ['unrelated'] });
+    statusListener?.({ ...expired, baseUrl: 'https://other.example' });
+    statusListener?.({ ...expired, running: false });
+    statusListener?.({ ...expired, notificationPermission: 'denied' });
+    active.next(false);
+    statusListener?.(expired);
+    await settle();
+    expect(Ntfy.getStatus).not.toHaveBeenCalled();
+    assertUntouched();
+  });
+
+  it.each(['network', 'topic', 'permission', 'channel', 'hidden', 'logout', 'account', 'stopped', 'cursor', 'open'] as const)(
+    'requires fresh native and account proof after a foreground rejection (%s)', async mode => {
+      inherit();
+      await service.init();
+      let finish!: (status: NtfyStatus) => void;
+      vi.mocked(Ntfy.getStatus).mockClear().mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValue(expired);
+      statusListener?.(expired);
+      expect(Ntfy.getStatus).toHaveBeenCalledOnce();
+      if (mode === 'hidden') active.next(false);
+      if (mode === 'logout') dataService.auth = null;
+      if (mode === 'account') dataService.sessionEpoch++;
+      if (mode === 'channel') vi.spyOn(androidMessageAlerts, 'blocked').mockResolvedValue(true);
+      if (mode === 'permission') vi.mocked(Ntfy.getNotificationPermission).mockResolvedValue({ state: 'denied' });
+      finish(mode === 'open' ? running : mode === 'cursor' ? { ...expired, lastMessageId: 'changed' }
+        : mode === 'network' ? disconnected : mode === 'topic' ? { ...expired, topics: ['other'] }
+        : mode === 'stopped' ? stopped : expired);
+      await settle();
+      if (mode === 'open') expect(service.confirmationPending()).toBe(false);
+      assertUntouched();
+    },
+  );
+
   it.each(['401', '403'])('renews only the current Android installation after HTTP %s', async code => {
     vi.useFakeTimers();
     const init = initRejectedStream({ ...expired, lastError: 'ntfy HTTP ' + code });
