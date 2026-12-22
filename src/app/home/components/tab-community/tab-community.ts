@@ -8,7 +8,7 @@ import {
   filterCommunityStories, matchesTranslatedContent, pageCommunityItems,
 } from '../../community-content';
 
-import { ProjectCard, readProjects } from './project-feed';
+import { ProjectCard, ProjectNetworkError, readProjects } from './project-feed';
 
 @Component({
   selector: 'app-tab-community',
@@ -99,7 +99,10 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
   networkChanged(online: boolean) {
     if (this.online === online) return;
     this.online = online;
-    this.clearProjects();
+    // Keep only this open gallery's anonymous cards searchable during an
+    // interruption. Leaving the tab or category still releases the list.
+    this.cancelProjectRequest();
+    this.feedStatus.set(online ? 'idle' : 'offline');
     if (online) this.reloadProjects();
   }
 
@@ -118,15 +121,17 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
     this.feedStatus.set('loading');
     this.timeoutId = window.setTimeout(() => {
       if (this.request !== request) return;
-      this.clearProjects();
+      this.cancelProjectRequest();
       this.feedStatus.set('error');
     }, 10000);
     void readProjects(request.signal).then(cards => {
       if (this.request !== request) return;
       this.projectCards.set(cards);
       this.feedStatus.set(cards.length ? 'ready' : 'empty');
-    }).catch(() => {
-      if (this.request === request) this.feedStatus.set('error');
+    }).catch(error => {
+      if (this.request !== request) return;
+      if (!(error instanceof ProjectNetworkError)) this.projectCards.set([]);
+      this.feedStatus.set('error');
     }).finally(() => {
       if (this.request === request) {
         window.clearTimeout(this.timeoutId);
@@ -135,10 +140,14 @@ export class TabCommunityComponent implements AfterViewChecked, OnDestroy {
     });
   }
 
-  private clearProjects() {
+  private cancelProjectRequest() {
     window.clearTimeout(this.timeoutId);
     this.request?.abort();
     this.request = undefined;
+  }
+
+  private clearProjects() {
+    this.cancelProjectRequest();
     this.projectCards.set([]);
     this.feedStatus.set(this.online ? 'idle' : 'offline');
     this.positions.projects.scrollTop = 0;

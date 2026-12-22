@@ -64,20 +64,45 @@
         <section class="project-gallery" [attr.aria-label]="'COMMUNITY.PROJECT_HUB' | translate">
           <div class="section-heading">
             <h2>{{ 'COMMUNITY.PROJECT_HUB' | translate }}</h2>
-            <a class="hub-link" href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer"
-              [attr.aria-label]="'COMMUNITY.OPEN_HUB' | translate">
-              {{ 'COMMUNITY.VIEW_ALL' | translate }}
-              <i class="fa-light fa-arrow-up-right-from-square" aria-hidden="true"></i>
-            </a>
+            @if (projectState !== 'error' && projectState !== 'offline') {
+              <a class="hub-link" href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer"
+                [attr.aria-label]="'COMMUNITY.OPEN_HUB' | translate">
+                {{ 'COMMUNITY.VIEW_ALL' | translate }}
+                <i class="fa-light fa-arrow-up-right-from-square" aria-hidden="true"></i>
+              </a>
+            }
           </div>
           @let projects = visibleProjects;
+          @if (projectState !== 'ready' || !projects.length) {
+            <div class="no-result" role="status" [class.with-projects]="projects.length > 0">
+              @if (projectState === 'error') {
+                <span>{{ 'COMMUNITY.PROJECTS_FAILED' | translate }}</span>
+                <div class="hub-actions">
+                  <a class="hub-link" href="https://hub.yiyu.pro/" target="_blank" rel="noopener noreferrer">
+                    {{ 'COMMUNITY.OPEN_HUB' | translate }}
+                    <i class="fa-light fa-arrow-up-right-from-square" aria-hidden="true"></i>
+                  </a>
+                  <button type="button" class="hub-retry" (click)="reloadProjects()">{{ 'COMMUNITY.PROJECTS_RETRY' | translate }}</button>
+                </div>
+              } @else if (projectState === 'offline') {
+                <span>{{ 'COMMUNITY.HUB_OFFLINE' | translate }}</span>
+              } @else if (projectState === 'empty') {
+                <span>{{ 'COMMUNITY.PROJECTS_EMPTY' | translate }}</span>
+              } @else if (projectState === 'ready') {
+                <span>{{ 'COMMUNITY.NO_RESULTS' | translate }}</span>
+              } @else {
+                <span>{{ 'COMMUNITY.HUB_WAIT' | translate }}</span>
+              }
+            </div>
+          }
           @if (projects.length) {
             <div class="project-grid">
               @for (project of projects; track project.id) {
-                <a class="project-card" [href]="project.href" target="_blank" rel="noopener noreferrer">
+                <a class="project-card" [attr.href]="projectState === 'offline' ? null : project.href"
+                  target="_blank" rel="noopener noreferrer">
                   <div class="project-image" aria-hidden="true">
                     <i class="fa-light fa-microchip"></i>
-                    @if (project.cover) {
+                    @if (project.cover && projectState !== 'offline') {
                       <img [src]="project.cover" alt="" referrerpolicy="no-referrer" crossorigin="anonymous"
                         loading="lazy" decoding="async" (error)="coverFailed($event)" />
                     }
@@ -99,21 +124,6 @@
                     }
                   </div>
                 </a>
-              }
-            </div>
-          } @else {
-            <div class="no-result" role="status">
-              @if (projectState === 'error') {
-                <span>{{ 'COMMUNITY.PROJECTS_FAILED' | translate }}</span>
-                <button type="button" class="hub-retry" (click)="reloadProjects()">{{ 'COMMUNITY.PROJECTS_RETRY' | translate }}</button>
-              } @else if (projectState === 'offline') {
-                <span>{{ 'COMMUNITY.HUB_OFFLINE' | translate }}</span>
-              } @else if (projectState === 'empty') {
-                <span>{{ 'COMMUNITY.PROJECTS_EMPTY' | translate }}</span>
-              } @else if (projectState === 'ready') {
-                <span>{{ 'COMMUNITY.NO_RESULTS' | translate }}</span>
-              } @else {
-                <span>{{ 'COMMUNITY.HUB_WAIT' | translate }}</span>
               }
             </div>
           }

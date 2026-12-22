@@ -185,6 +185,8 @@ describe('discover production template', () => {
     expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_FAILED']);
     const link = element.querySelector<HTMLAnchorElement>('.hub-link')!;
     expect([link.href, link.target, link.rel]).toEqual(['https://hub.yiyu.pro/', '_blank', 'noopener noreferrer']);
+    expect(link.textContent).toContain(labels['OPEN_HUB']);
+    expect(element.querySelectorAll('.hub-link')).toHaveLength(1);
     element.querySelector<HTMLButtonElement>('.hub-retry')!.click();
     fixture.componentInstance.reloadProjects();
     await settle();
@@ -192,6 +194,88 @@ describe('discover production template', () => {
     expect(read).toHaveBeenCalledTimes(2);
     expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_EMPTY']);
     expect(element.querySelector('.hub-retry')).toBeNull();
+  });
+
+  it('offers the official browser destination after a blocked fetch, without repeating requests or embedding a page', async () => {
+    const read = vi.fn().mockRejectedValue(new TypeError('Load failed'));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    choose('projects');
+    await settle();
+    await fixture.whenStable();
+    const open = element.querySelector<HTMLAnchorElement>('.no-result a.hub-link')!;
+    expect(open.textContent).toContain(labels['OPEN_HUB']);
+    expect([open.href, open.target, open.rel]).toEqual(['https://hub.yiyu.pro/', '_blank', 'noopener noreferrer']);
+    expect(element.querySelector('iframe, .project-card, .local-preview-note')).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    choose('recommended');
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.story-card')).toHaveLength(2);
+  });
+
+  it('keeps visible public projects searchable offline, refreshes once, and lets the user retry a network failure', async () => {
+    const read = vi.fn().mockResolvedValueOnce(response([preview(1), preview(2)]))
+      .mockRejectedValueOnce(new TypeError('Load failed')).mockResolvedValueOnce(response([preview(3)]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, element, choose } = await render();
+    choose('projects');
+    await settle();
+    await fixture.whenStable();
+    window.dispatchEvent(new Event('offline'));
+    await fixture.whenStable();
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['HUB_OFFLINE']);
+    expect(element.querySelectorAll('.project-card')).toHaveLength(2);
+    expect(element.querySelector('.project-card[href], .hub-link, .hub-retry')).toBeNull();
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    const search = element.querySelector<HTMLInputElement>('input[type="search"]')!;
+    search.value = 'sensor 2';
+    search.dispatchEvent(new Event('input', { bubbles: true }));
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.project-card')).toHaveLength(1);
+    expect(element.querySelector('.project-card')?.textContent).toContain('Project 2');
+    expect(read).toHaveBeenCalledTimes(1);
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('online'));
+    await settle();
+    await fixture.whenStable();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['PROJECTS_FAILED']);
+    expect(element.querySelector('.project-card')?.getAttribute('href')).toBe('https://hub.yiyu.pro/p/2');
+    element.querySelector<HTMLButtonElement>('.hub-retry')!.click();
+    await settle();
+    await fixture.whenStable();
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(element.querySelector('[role="status"]')?.textContent).toContain(labels['NO_RESULTS']);
+    element.querySelector<HTMLButtonElement>('.header-action')!.click();
+    await fixture.whenStable();
+    expect(element.querySelectorAll('.project-card')).toHaveLength(1);
+    expect(element.querySelector('.project-card')?.textContent).toContain('Project 3');
+  });
+
+  it('discards the previous public cards after withdrawal or when leaving the gallery', async () => {
+    const read = vi.fn().mockResolvedValueOnce(response([preview(1)]))
+      .mockResolvedValueOnce(response([{ ...preview(1), visibility: 'private' }]))
+      .mockResolvedValueOnce(response([preview(2)]));
+    vi.stubGlobal('fetch', read);
+    const { fixture, choose } = await render();
+    const page = fixture.componentInstance;
+    choose('projects');
+    await settle();
+    window.dispatchEvent(new Event('offline'));
+    expect(page.visibleProjects).toHaveLength(1);
+    window.dispatchEvent(new Event('online'));
+    await settle();
+    expect(page.visibleProjects).toEqual([]);
+    expect(page.projectState).toBe('error');
+    page.reloadProjects();
+    await settle();
+    window.dispatchEvent(new Event('offline'));
+    expect(page.visibleProjects.map(item => item.id)).toEqual(['2']);
+    choose('tips');
+    choose('projects');
+    expect(page.visibleProjects).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(3);
   });
 
   it('keeps unsupported WebViews in local navigation with a standalone project link', async () => {

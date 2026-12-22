@@ -37,6 +37,23 @@ button.header-action {
 
 .project-gallery { min-width: 0; }
 
+.hub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  max-width: 100%;
+
+  a, button { min-width: 0; max-width: 100%; text-align: center; }
+  .hub-link i { font-size: 1em; }
+}
+
+.no-result.with-projects {
+  min-height: 0;
+  margin-bottom: 12px;
+  padding: 12px;
+}
+
 .hub-link, .hub-retry {
   @include settings.interaction;
   display: inline-flex;

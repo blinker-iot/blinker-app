@@ -51,11 +51,21 @@ export function publicProjectCards(body: unknown): ProjectCard[] {
   return cards;
 }
 
+// A temporary network failure can keep the current view. A new response that
+// denies access or no longer contains a published project must supersede it.
+export class ProjectNetworkError extends Error {}
+
 export async function readProjects(signal: AbortSignal): Promise<ProjectCard[]> {
-  const response = await fetch(PROJECT_FEED, {
-    credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
-    headers: { Accept: 'application/json' }, signal,
-  });
+  let response: Response;
+  try {
+    response = await fetch(PROJECT_FEED, {
+      credentials: 'omit', cache: 'no-store', redirect: 'error', referrerPolicy: 'no-referrer',
+      headers: { Accept: 'application/json' }, signal,
+    });
+  } catch {
+    throw new ProjectNetworkError();
+  }
+  if (response.status >= 500) throw new ProjectNetworkError();
   if (!response.ok) throw new Error('Project feed unavailable');
   return publicProjectCards(await response.json());
 }
