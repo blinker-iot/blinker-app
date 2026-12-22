@@ -37,6 +37,8 @@ let failedReceived = false;
 const testCatalog = args.at(-1) === '--catalog-offline';
 if (testCatalog) args.pop();
 if (testMigration) args.pop();
+const testRevokedExpiry = args.at(-1) === '--revoked-expiry';
+if (testRevokedExpiry) args.pop();
 const testAlarmScroll = args.at(-1) === '--alarm-scroll';
 const testAlarmRetry = args.at(-1) === '--alarm-retry';
 const testAlarm = testAlarmScroll || testAlarmRetry || args.at(-1) === '--alarm';
@@ -88,6 +90,10 @@ const now = Date.now();
 const alarm = { id: '00000000-0000-4000-8000-000000000030', category: 'device_alarm',
   type: 'device.alarm', title: '设备报警', body: name + '：Temperature reached 30 C',
   createdAt: now, visibleAt: now, expiresAt: now + 86400000, unread: true, readAt: null };
+const revokedNotice = { ...alarm, category: 'device_sharing', type: 'share.revoked',
+  title: '设备共享已撤销', body: '演示用户撤销了「演示传感器」的设备共享。', unread: false, readAt: now };
+let recheckOnline = false;
+let revokedGone = false;
 // Place an unread message well below the first screen. A long body remains
 // scrollable even after the list is replaced with the detail.
 const alarmHistory = testAlarmScroll ? Array.from({ length: 11 }, (_, i) => ({
@@ -278,6 +284,22 @@ async function intercept(request) {
   }
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
   if (migrated) return migrated;
+  if (testRevokedExpiry && name.startsWith('/api/v2/messages')) {
+    // Already read. Neither opening this notice nor rechecking its expiry may write a receipt.
+    if (method !== 'GET') return deny();
+    if (name === '/api/v2/messages/unread-summary') return ok({ total: 0, categories: {}, beforeCursor: null });
+    if (name === '/api/v2/messages') return ok({ items: revokedGone ? [] : [revokedNotice], nextCursor: null });
+    if (name === '/api/v2/messages/' + revokedNotice.id) {
+      result.detailReads = (result.detailReads ?? 0) + 1;
+      if (result.detailReads === 1) return ok(revokedNotice);
+      if (!recheckOnline) return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503 }) });
+      revokedGone = true;
+      return request.respond({ status: 404, headers, body: JSON.stringify({
+        status: 404, errorCode: 'MESSAGE_NOT_FOUND', message: '消息已过期',
+      }) });
+    }
+    return deny();
+  }
   if (testAlarm && name.startsWith('/api/v2/messages')) {
     const details = '/api/v2/messages/' + alarm.id;
     if (name === details + ':read' && method === 'POST') {
@@ -970,6 +992,26 @@ try {
     }
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
     result.migration = stats;
+  }
+  if (testRevokedExpiry) {
+    result.step = 'read a revoked share notice';
+    revokedNotice.expiresAt = Date.now() + 3500;
+    await tap('ion-button.notice-button');
+    await tap('.message-item .message-open');
+    await waitText('.message-detail-card', revokedNotice.body);
+    result.step = 'retain the notice while the expiry check is offline';
+    const warning = '[data-testid="message-expiry-unconfirmed"]';
+    await waitText(warning, '上次加载的内容');
+    await waitText('.message-detail-card', revokedNotice.body);
+    assert.equal(await page.$('[data-testid="message-invitation-action"]'), null);
+    assert.equal(result.detailReads, 2);
+    result.step = 'remove only after the retry confirms this notice is unavailable';
+    recheckOnline = true;
+    await tap(warning + ' button');
+    await waitVisible('[data-testid="message-empty"]');
+    assert.equal(await page.$('.message-detail-card'), null);
+    assert.equal(result.detailReads, 3);
+    assert.equal(revokedGone, true);
   }
   if (testAlarm) {
     result.step = 'alarm list';
