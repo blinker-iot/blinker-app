@@ -152,6 +152,9 @@ main {
   dd { margin: 0 0 0 auto; font-variant-numeric: tabular-nums; }
   dt, span, p { color: var(--blinker-text-secondary); }
   p { margin: 6px 0 0; font-size: .75rem; }
+  // A manual lookup can replace a two-line timeout notice with one line.
+  // Keep its space even after the loading placeholder goes away.
+  .screen-coverage { min-height: 3.1em; }
 }
 .diagnostics-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .diagnostics-choice { display: inline-flex; align-items: center; gap: 8px; min-height: 48px; font-size: .875rem; color: var(--blinker-text-primary); }

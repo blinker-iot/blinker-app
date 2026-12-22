@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,7 +10,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
-const testRefresh = args.at(-1) === '--feedback-refresh';
+const smallRecovery = args.at(-1) === '--feedback-recovery-small';
+const testRecovery = smallRecovery || args.at(-1) === '--feedback-recovery';
+const testRefresh = testRecovery || args.at(-1) === '--feedback-refresh';
 if (testRefresh) args.pop();
 let screenQueries = 0;
 let finishRefresh;
@@ -191,7 +193,13 @@ async function intercept(request) {
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
   if (testRefresh && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
     assert.equal(request.headers().authorization, undefined);
-    if (++screenQueries === 2) await refreshGate;
+    screenQueries++;
+    if (testRecovery && screenQueries === 1) {
+      // Leave the first lookup pending until the App's own timeout.
+      await refreshGate;
+      return;
+    }
+    if (screenQueries === 2) await refreshGate;
     return ok({ screen: true });
   }
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
@@ -298,7 +306,7 @@ try {
   result.engine = await browser.version();
   assert.match(result.engine, /^HeadlessChrome\/80\./);
   page = await browser.newPage();
-  await page.setViewport({ width: 360, height: 720, isMobile: true, hasTouch: true });
+  await page.setViewport({ width: smallRecovery ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(9000);
   await page.setRequestInterception(true);
   const cdp = await page.target().createCDPSession();
@@ -416,6 +424,10 @@ try {
     });
     const before = await measure();
     assert.ok(before.offset > 150 && before.attached);
+    if (testRecovery) {
+      assert.match(await page.$eval('.screen-coverage', node => node.innerText), /检查超时/);
+      assert.equal(await page.$eval('.diagnostics-preview', node => node.innerText.includes('"screen":')), false);
+    }
     await page.tap(selector);
     await page.waitForFunction(() => document.querySelector('.diagnostics-refresh')?.disabled &&
       !document.querySelector('.diagnostics-preview'), { timeout: 1500 });
@@ -426,6 +438,7 @@ try {
     const after = await measure();
     result.refresh = { before, pending, after, screenQueries };
     assert.equal(await page.$eval('.screen-coverage', node => node.innerText.trim()), '日志包含上方屏幕参数。');
+    assert.equal(await page.$eval('.diagnostics-preview', node => node.innerText.includes('"screen":')), true);
     assert.equal(screenQueries, 2);
     assert.ok(!pending.attached && after.attached);
     for (const sample of [pending, after]) {
