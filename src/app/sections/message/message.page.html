@@ -17,7 +17,7 @@
       <ion-button
         class="header-action"
         [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
-          unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
+          unreadTotal > 0 ? '将所有分类的消息标为已读，共' + unreadTotal + '条未读' : '暂无未读消息'"
         [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
       >
@@ -78,7 +78,7 @@
         @if (sharingUnreadCount > 0) {
           <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
         }
-        <strong>{{ unreadTotal }} 条未读</strong>
+        <strong>{{ messageService.categoryFilter ? '全部分类共 ' : '' }}{{ unreadTotal }} 条未读</strong>
       </div>
       }
       <nav class="message-filters" aria-label="消息分类">

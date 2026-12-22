@@ -472,6 +472,20 @@ describe('MessagePage', () => {
       .toContain('分享 2');
   });
 
+  it('labels the global unread total and bulk action when the only unread message belongs to another category', () => {
+    Object.assign(service, { categoryFilter: 'device_alarm' });
+    service.items = [message({ type: 'device.alarm', category: 'device_alarm', title: '设备报警', readAt: 123, unread: false })];
+    service.unreadTotal = 1;
+    service.summary = { total: 1, categories: { device_sharing: 1 }, beforeCursor: null };
+    createFixture();
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('.message-summary strong')?.textContent?.trim()).toBe('全部分类共 1 条未读');
+    expect(element.querySelector('.category-unread-badge')?.textContent).toContain('分享 1');
+    expect(element.querySelector('.message-filters [aria-pressed="true"]')?.textContent?.trim()).toBe('设备报警');
+    expect(element.querySelector('ion-button.header-action')?.getAttribute('aria-label')).toBe('将所有分类的消息标为已读，共1条未读');
+    expect(service.markAllRead).not.toHaveBeenCalled();
+  });
+
   it('distinguishes loading, retryable error, and empty states', async () => {
     service.items = [];
     service.hasLoaded = false;
