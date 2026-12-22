@@ -321,6 +321,7 @@ export class LoginPage implements OnDestroy {
     const recipient = method === 'phone' ? this.phone : this.email;
     let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
     let retryAfterSeconds = 0;
+    let installationLimit = false;
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
@@ -336,7 +337,10 @@ export class LoginPage implements OnDestroy {
         signal: task.signal,
         canSend: () => current() && this.canPresent && !this.socialPending,
         onCodeLifetime: (seconds: number) => { validity = seconds; },
-        onCodeRateLimited: (seconds: number) => { retryAfterSeconds = seconds; },
+        onCodeRateLimited: (seconds: number, daily: boolean) => {
+          retryAfterSeconds = seconds;
+          installationLimit = daily;
+        },
         onSending: () => {
           this.codePreparation = undefined;
           this.sendingCode = true;
@@ -358,11 +362,12 @@ export class LoginPage implements OnDestroy {
         this.startCountdown();
       } else if (retryAfterSeconds) {
         // No new code was issued. Keep any previous code and its original expiry.
-        this.startCountdown(retryAfterSeconds * 1000);
+        this.startCountdown(retryAfterSeconds * 1000, installationLimit);
       }
       if (this.canPresent && !this.loginRequest) {
         const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
-        void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? 'codeRateLimited' : 'sendCodeFailed');
+        const limited = installationLimit ? 'smsDailyLimit' : 'codeRateLimited';
+        void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? limited : 'sendCodeFailed');
       }
     } finally {
       if (this.codePreparation === task) this.codePreparation = undefined;
@@ -384,9 +389,9 @@ export class LoginPage implements OnDestroy {
   }
 
   // UI only: authoritative send limits remain on the existing Auth service.
-  startCountdown(durationMs = CODE_COOLDOWN_MS) {
+  startCountdown(durationMs = CODE_COOLDOWN_MS, installationLimit = false) {
     if (this.destroyed) return;
-    this.countdownUntil.set(this.countdownKey, Date.now() + durationMs);
+    this.countdownUntil.set(installationLimit ? 'sms-installation' : this.countdownKey, Date.now() + durationMs);
     this.syncCountdown();
   }
 
@@ -400,7 +405,9 @@ export class LoginPage implements OnDestroy {
       return;
     }
     const now = Date.now();
-    const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
+    // An installation quota applies across phone numbers but never to email or code entry.
+    const daily = this.method === 'phone' ? this.countdownUntil.get('sms-installation') ?? 0 : 0;
+    const deadline = Math.max(daily, this.countdownUntil.get(this.countdownKey) ?? 0);
     this.countdown = Math.max(0, Math.ceil((deadline - now) / 1000));
     if (this.countdown === 0) this.countdownUntil.delete(this.countdownKey);
     const hint = this.codeHints[this.method];

@@ -88,6 +88,7 @@
       "codeSent": "Código enviado. Confira seu e-mail.",
       "sendCodeFailed": "Falha ao enviar o código. Tente mais tarde.",
       "codeRateLimited": "Muitos pedidos de código. Aguarde o fim da contagem regressiva e tente novamente.",
+      "smsDailyLimit": "Este dispositivo atingiu o limite diário de SMS. Entre por e-mail ou tente novamente quando a contagem terminar.",
       "needValidEmail": "Digite um endereço de e-mail válido.",
       "needVerifyCode": "Digite o código recebido por e-mail.",
       "needValidPhone": "Digite um número de celular válido da China continental.",

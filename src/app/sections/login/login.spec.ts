@@ -852,6 +852,52 @@ describe('Login code production template and lifecycle', () => {
     }
   });
 
+  it('shares a daily SMS deadline across numbers without blocking email or invalidating an issued code', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    f.enter('phone', '13800000000'); await f.settle();
+    async function request() {
+      expect(f.button.disabled).toBe(false);
+      f.button.click(); await f.settle();
+      f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+        algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+      });
+      await f.settle();
+      return f.http.expectOne(API.AUTH.PHONE_CODE);
+    }
+    const limit = { errorCode: 'COMMON_RATE_LIMITED', scope: 'sms_install_day' };
+    for (const [body, delay] of [[limit, '86401'], [{ errorCode: limit.errorCode }, '86400']] as const) {
+      (await request()).flush(body, {
+        status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': delay },
+      });
+      await f.settle();
+      expect(f.page.countdown).toBe(0);
+      expect(f.notice.showToast).toHaveBeenLastCalledWith('sendCodeFailed');
+    }
+    (await request()).flush({ status: 200, data: { expires_in: 600 } }); await f.settle();
+    vi.setSystemTime(Date.now() + 61_000);
+    await vi.advanceTimersByTimeAsync(1000); await f.settle();
+    f.page.code = '123456';
+    (await request()).flush(limit, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '86400' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenLastCalledWith('smsDailyLimit');
+    expect(f.button.textContent?.trim()).toBe('24:00:00');
+    expect(f.page.code).toBe('123456');
+    expect(f.page.expiredEntry).toBe(false);
+    f.enter('phone', '13800000001'); await f.settle();
+    expect(f.button.disabled).toBe(true);
+    expect(f.page.countdown).toBe(86400);
+    f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    vi.setSystemTime(Date.now() + 86400_000);
+    f.element.querySelector<HTMLButtonElement>('button[value="phone"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+  });
+
   it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
@@ -1318,6 +1364,9 @@ describe('social login page availability', () => {
     await notice.showToast('codeRateLimited');
     expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.codeRateLimited');
     expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'warn', message: expect.stringContaining('倒计时') }));
+    await notice.showToast('smsDailyLimit');
+    expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.smsDailyLimit');
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ message: expect.stringContaining('本机今日') }));
     instant.mockReturnValue('Sign-in failed. Try again.');
     await notice.showToast('githubLoginFailed');
     expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.githubLoginFailed');

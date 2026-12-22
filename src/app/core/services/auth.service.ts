@@ -34,7 +34,7 @@ export interface EmailCodeGuard {
   /** Optional validity supplied by the code endpoint, independent of resend limits. */
   readonly onCodeLifetime?: (seconds: number) => void;
   /** A rejected delivery may still have a retry deadline. It never counts as a sent email. */
-  readonly onCodeRateLimited?: (seconds: number) => void;
+  readonly onCodeRateLimited?: (seconds: number, installationLimit: boolean) => void;
 }
 
 export interface LoginGuard {
@@ -734,10 +734,11 @@ export class AuthService {
       return true;
     } catch (error) {
       // Only the delivery POST can set a resend deadline. A challenge failure cannot.
+      const installationLimit = 'phone' in recipient && error instanceof GatewayHttpError && error.smsInstallationLimit === true;
       if (requestedCode && error instanceof GatewayHttpError && error.httpStatus === 429
         && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
-        && Number.isInteger(error.retryAfterSeconds) && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
-        guard?.onCodeRateLimited?.(error.retryAfterSeconds);
+        && Number.isInteger(error.retryAfterSeconds) && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= (installationLimit ? 86400 : 3600)) {
+        guard?.onCodeRateLimited?.(error.retryAfterSeconds, installationLimit);
         return { retryAfterSeconds: error.retryAfterSeconds };
       }
       return false;

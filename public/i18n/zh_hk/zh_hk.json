@@ -88,6 +88,7 @@
       "codeSent": "驗證碼已發送，請查收電郵。",
       "sendCodeFailed": "發送失敗，請稍後重試。",
       "codeRateLimited": "驗證碼請求過於頻繁，請等倒數結束後再試。",
+      "smsDailyLimit": "本機今日短訊驗證碼申請已達上限。請改用電郵登入，或等倒數結束後再試。",
       "needValidEmail": "請輸入有效的電郵地址。",
       "needVerifyCode": "請輸入電郵驗證碼。",
       "needValidPhone": "請輸入有效的中國內地手機號碼。",

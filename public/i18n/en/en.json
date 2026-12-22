@@ -88,6 +88,7 @@
       "codeSent": "Code sent. Check your email.",
       "sendCodeFailed": "Could not send the code. Try again later.",
       "codeRateLimited": "Too many code requests. Wait for the countdown to end before trying again.",
+      "smsDailyLimit": "This device has reached its daily SMS limit. Sign in with email or try again when the timer ends.",
       "needValidEmail": "Enter a valid email address.",
       "needVerifyCode": "Enter the email code.",
       "needValidPhone": "Enter a valid mainland China mobile number.",

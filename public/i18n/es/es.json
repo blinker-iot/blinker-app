@@ -88,6 +88,7 @@
       "codeSent": "Código enviado. Revisa tu correo.",
       "sendCodeFailed": "No se pudo enviar el código. Inténtalo más tarde.",
       "codeRateLimited": "Demasiadas solicitudes de código. Espera a que termine la cuenta atrás para volver a intentarlo.",
+      "smsDailyLimit": "Este dispositivo ha alcanzado el límite diario de SMS. Inicia sesión con tu correo o inténtalo cuando termine la cuenta atrás.",
       "needValidEmail": "Introduce un correo válido.",
       "needVerifyCode": "Introduce el código del correo.",
       "needValidPhone": "Introduce un número de móvil válido de China continental.",

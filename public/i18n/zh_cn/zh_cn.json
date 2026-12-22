@@ -88,6 +88,7 @@
       "codeSent": "验证码已发送，请查收邮件。",
       "sendCodeFailed": "发送失败，请稍后重试。",
       "codeRateLimited": "验证码请求过于频繁，请等倒计时结束后再试。",
+      "smsDailyLimit": "本机今日短信验证码申请已达上限。请改用邮箱登录，或等倒计时结束后再试。",
       "needValidEmail": "请输入有效的邮箱地址。",
       "needVerifyCode": "请输入邮箱验证码。",
       "needValidPhone": "请输入有效的中国大陆手机号。",

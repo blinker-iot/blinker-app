@@ -88,6 +88,7 @@
       "codeSent": "Code gesendet. Prüfe dein Postfach.",
       "sendCodeFailed": "Senden fehlgeschlagen. Versuche es später erneut.",
       "codeRateLimited": "Zu viele Codeanfragen. Warte, bis der Countdown abgelaufen ist, und versuche es erneut.",
+      "smsDailyLimit": "Dieses Gerät hat das tägliche SMS-Limit erreicht. Melde dich per E-Mail an oder versuche es nach Ablauf des Countdowns erneut.",
       "needValidEmail": "Gib eine gültige E-Mail-Adresse ein.",
       "needVerifyCode": "Gib den E-Mail-Code ein.",
       "needValidPhone": "Gib eine gültige Handynummer aus Festlandchina ein.",

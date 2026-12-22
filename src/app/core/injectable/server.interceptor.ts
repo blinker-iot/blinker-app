@@ -681,6 +681,8 @@ export class ServerInterceptor implements HttpInterceptor {
       (request.url === API.AUTH.EMAIL_CODE || request.url === API.AUTH.PHONE_CODE);
     const codeValue = body['errorCode'] ?? body['code'];
     const messageValue = body['errorMessage'] ?? body['message'];
+    const smsInstallationLimit = codePost && request.url === API.AUTH.PHONE_CODE && error.status === 429
+      && codeValue === 'COMMON_RATE_LIMITED' && body['scope'] === 'sms_install_day';
     const normalized: NormalizedHttpError = {
       httpStatus: error.status,
       code: codeValue === null || codeValue === undefined || codeValue === ''
@@ -693,8 +695,9 @@ export class ServerInterceptor implements HttpInterceptor {
         error.headers?.get('X-Request-ID') ||
         (typeof body['requestId'] === 'string' ? body['requestId'] : undefined),
       data: body['data'],
+      smsInstallationLimit,
       retryAfterSeconds: codePost
-        ? this.parseCodeDelay(error.headers?.getAll('Retry-After'))
+        ? this.parseCodeDelay(error.headers?.getAll('Retry-After'), smsInstallationLimit ? 86400 : 3600)
         : this.parseRetryAfter(error.headers?.get('Retry-After')),
     };
     return new GatewayHttpError(normalized);
@@ -767,10 +770,10 @@ export class ServerInterceptor implements HttpInterceptor {
   }
 
   // The code endpoints expose one decimal delay in seconds, never a date or a list.
-  private parseCodeDelay(values: string[] | null | undefined): number | undefined {
-    if (values?.length !== 1 || !/^[1-9]\d{0,3}$/.test(values[0])) return undefined;
+  private parseCodeDelay(values: string[] | null | undefined, maximum: number): number | undefined {
+    if (values?.length !== 1 || !/^[1-9]\d{0,4}$/.test(values[0])) return undefined;
     const seconds = Number(values[0]);
-    return seconds <= 3600 ? seconds : undefined;
+    return seconds <= maximum ? seconds : undefined;
   }
 
   private parseRetryAfter(value: string | null | undefined): number | undefined {
