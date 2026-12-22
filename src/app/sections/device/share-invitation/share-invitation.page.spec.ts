@@ -84,7 +84,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     const f = existingShare(targeted);
     await f.page.openDevice();
     expect(f.users.getAllInfo).toHaveBeenCalledOnce();
-    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/device', 'device-one']);
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/device', 'device-one'], { replaceUrl: true });
     expect(f.flow.clear).toHaveBeenCalledOnce();
     expect(f.flow.accept).not.toHaveBeenCalled();
     expect(f.flow.decline).not.toHaveBeenCalled();
@@ -145,7 +145,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
   it('opens the existing device page after directory refresh and does not put proof in the route', async () => {
     const f = fixture(); await f.page.accept();
     expect(f.users.getAllInfo).toHaveBeenCalledOnce();
-    expect(f.nav.navigateForward).toHaveBeenCalledWith(['/device', 'device-one']);
+    expect(f.nav.navigateForward).toHaveBeenCalledWith(['/device', 'device-one'], { replaceUrl: true });
     expect(f.flow.clear).toHaveBeenCalledOnce();
   });
   it('retries opening a committed share without accepting again after inventory failure', async () => {
@@ -203,6 +203,7 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
     await f.page.openDevice();
     expect(f.flow.accept).toHaveBeenCalledOnce();
     expect(f.nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(f.nav.navigateForward).toHaveBeenLastCalledWith(['/device', 'device-one'], { replaceUrl: true });
     expect(f.flow.clear).toHaveBeenCalledOnce();
   });
   it('does not replace a successor invitation with an older directory error', async () => {

@@ -204,7 +204,9 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
         return;
       }
 
-      const entered = await this.nav.navigateForward(['/device', logicalDeviceId]);
+      // Once inside the device, Back should skip the consumed invitation.
+      // Replacing this entry also works when the preview came from a pasted link.
+      const entered = await this.nav.navigateForward(['/device', logicalDeviceId], { replaceUrl: true });
       if (!entered) error = '分享已领取，暂时无法进入设备，请重试';
       else if (current()) this.invitation.clear();
     } catch {
