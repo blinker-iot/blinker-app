@@ -14,7 +14,7 @@ import {
   legacyImportPath, legacySource, canUseLegacySource, canStartLegacyCanvas,
 } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
-import { accountHint } from '../../core/model/account-hint';
+import { accountLabel } from '../../core/model/account-hint';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
 import { isLogicalDeviceReferenceId } from '../../core/protocol/device-v2/logical-device-reference';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
@@ -118,10 +118,24 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       && this.data.user?.id === auth.uuid;
   }
 
+  get loginPending(): boolean {
+    return this.accountReady && !this.data.isAuthCommitted;
+  }
+
+  // Keep a completed page or batch. Only a new user action can start the next one.
+  private canContinueSync(preview: LegacyImportPreview): boolean {
+    if (!Number.isSafeInteger(preview.expiresAt) || Date.now() >= preview.expiresAt) {
+      this.preview = undefined;
+      throw new Error('迁移授权已失效，已同步的资料会保留。请重新验证。');
+    }
+    if (!this.loginPending) return true;
+    this.error = '同步期间登录状态发生了变化。请核对接收账号后再继续。';
+    return false;
+  }
+
   get destination(): string {
     if (!this.accountReady) return '请到「我的」核对新版账号';
-    const hint = accountHint(this.data.user, this.observedAccount);
-    return [hint?.tier, hint?.contact].filter(Boolean).join(' · ') || '当前登录的新版账号';
+    return accountLabel(this.data.user, this.observedAccount) || '当前登录的新版账号';
   }
 
   get conflicts(): number {
@@ -192,6 +206,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.observedEpoch = data.sessionEpoch;
     this.observedAccount = data.auth?.uuid;
     this.subscriptions.add(data.userDataLoader?.subscribe(() => this.changeDetector?.markForCheck()));
+    this.subscriptions.add(data.authCommitCompleted?.subscribe(epoch => {
+      if (epoch === this.observedEpoch) this.changeDetector?.markForCheck();
+    }));
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       if (!data.auth?.accessToken || data.sessionEpoch !== this.observedEpoch ||
         ((this.observedAccount || this.displaySource) && data.auth.uuid !== this.observedAccount)) {
@@ -359,6 +376,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       this.error = '请先到「我的」核对新版账号，再填写旧版账号。';
       return;
     }
+    if (this.loginPending) return;
     const generation = ++this.generation;
     this.busy = true;
     this.error = '';
@@ -376,6 +394,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       while (!this.preview.previewComplete) {
         const { authorization, nextPage }: LegacyImportPreview = this.preview;
         if (nextPage === null) throw new Error('设备列表读取不完整，请重新验证');
+        if (!this.canContinueSync(this.preview)) return;
         const value = await this.imports.preview({ authorization, page: nextPage });
         if (generation !== this.generation || !this.accountReady) return;
         const page = this.checkPreview(value);
@@ -394,10 +413,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       const results = this.syncResult?.results.slice() ?? [];
       this.savingBatch = true;
       do {
-        if (Date.now() >= this.preview.expiresAt) {
-          this.preview = undefined;
-          throw new Error('迁移授权已失效，已同步的资料会保留。请重新验证。');
-        }
+        if (!this.canContinueSync(this.preview)) return;
         const response: LegacyImportSync = await this.imports.sync(this.preview.authorization, offset);
         if (generation !== this.generation || !this.accountReady) return;
         if (!Array.isArray(response.results) || !response.summary

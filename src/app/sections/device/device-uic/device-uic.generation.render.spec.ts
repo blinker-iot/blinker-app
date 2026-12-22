@@ -44,7 +44,7 @@ describe('QA5 AI component generation original template ownership', () => {
     model.cloudEnabled = cloud;
     if (signedIn) {
       Object.assign(data.auth, { uuid: 'credit-owner', refreshToken: 'fixture-renew', tokenType: 'bearer' });
-      Object.assign(data, { isAuthCommitted: true, user: { id: 'credit-owner', phone: '13800005123',
+      Object.assign(data, { isAuthCommitted: true, user: { id: 'credit-owner', phone: '13800005123', nickname: 'aily-demo7310',
         subscriptionPlan: { name: 'pro', status: 'active' }, entitlements: { 'ai.advanced_models': false } } });
       bindAuthSessionScope(data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
     }
@@ -529,7 +529,8 @@ describe('QA5 AI component generation original template ownership', () => {
     first.flush(snapshotOf(1_234_567)); t.fixture.detectChanges();
     expect(t.fixture.nativeElement.textContent).toContain('1.234567');
     expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).toContain('Pro');
-    expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).toContain('•••• 5123');
+    expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).toContain('•••• 5123 · aily-…7310');
+    expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).not.toContain('aily-demo7310');
     expect(t.fixture.nativeElement.querySelector('app-generation-credits').textContent).not.toContain('13800005123');
     const call = t.click(), before = http.expectOne(credits);
     await t.complete(call);

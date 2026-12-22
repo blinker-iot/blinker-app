@@ -186,7 +186,8 @@
             </div>
           </div>
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
-          <button class="primary" type="submit" [disabled]="!accountReady || !phone.trim() || !password">验证并同步</button>
+          @if (loginPending) { <p class="sync-hint" role="status">正在保存新版登录状态，请稍候。</p> }
+          <button class="primary" type="submit" [disabled]="!accountReady || loginPending || !phone.trim() || !password">验证并同步</button>
         </form>
       } @else if (step === 2) {
         <div class="progress" role="status">
@@ -208,7 +209,12 @@
             <h1>同步中断</h1>
             <p class="error" role="alert">{{ error }}</p>
             @if (syncResult; as receipt) { <p>已确认保存 {{ receipt.summary.saved }} 台，失败 {{ receipt.summary.failed }} 台。</p> }
-            <button type="button" (click)="sync()">继续同步</button>
+            @if (loginPending) {
+              <p class="sync-hint" role="status">正在保存新版登录状态，请稍候。</p>
+            } @else {
+              <p class="sync-hint">接收账号 <bdi>{{ destination }}</bdi></p>
+            }
+            <button type="button" [disabled]="!accountReady || loginPending" (click)="sync()">继续同步</button>
             <button type="button" class="link" (click)="reset()">重新验证</button>
           }
         </div>

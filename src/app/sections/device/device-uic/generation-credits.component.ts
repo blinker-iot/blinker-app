@@ -5,7 +5,7 @@ import { API } from '../../../configs/api.config';
 import { GATEWAY_NO_AUTH_REPLAY } from '../../../core/injectable/server.interceptor';
 import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
 import { DataService } from '../../../core/services/data.service';
-import { accountHint } from '../../../core/model/account-hint';
+import { accountLabel } from '../../../core/model/account-hint';
 
 export function generationCreditScope(data: DataService): string | undefined {
   const auth = data.auth;
@@ -72,8 +72,7 @@ export class GenerationCreditsComponent implements OnChanges, OnDestroy {
 
   get account(): string {
     if (!this.scope || this.scope !== generationCreditScope(this.data)) return '';
-    const hint = accountHint(this.data.user, this.data.auth?.uuid);
-    return [hint?.tier, hint?.contact].filter(Boolean).join(' · ');
+    return accountLabel(this.data.user, this.data.auth?.uuid);
   }
 
   ngOnChanges(): void {

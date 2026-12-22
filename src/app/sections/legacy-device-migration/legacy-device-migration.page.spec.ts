@@ -24,6 +24,7 @@ function harness(alerts?: import('@ionic/angular/standalone').AlertController) {
   const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
   const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
     user: { id: 'owner' }, userDataLoader: new BehaviorSubject(true),
+    isAuthCommitted: true, authCommitCompleted: new Subject<number>(),
     device: { list: [] as string[], dict: {} as Record<string, { deviceName: string; config: { isShared: boolean; disabled: boolean } }> } };
   const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
   const page = new LegacyDeviceMigrationPage(imports as any, data as any,
@@ -71,14 +72,26 @@ describe('legacy device automatic import', () => {
     fixture.detectChanges();
     expect(root.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
     expect(root.querySelector('.destination')?.textContent).toContain('核对新版账号');
-    Object.assign(data, { user: { id: 'owner', phone: '13912345678', subscriptionPlan: { status: 'active', name: 'free' } } });
+    Object.assign(data, { user: { id: 'owner', phone: '13912345678', nickname: 'aily-test1234', subscriptionPlan: { status: 'active', name: 'free' } } });
     data.userDataLoader.next(true);
     fixture.detectChanges();
-    expect(root.querySelector('.destination')?.textContent).toContain('Free · •••• 5678');
+    expect(root.querySelector('.destination')?.textContent).toContain('Free · •••• 5678 · aily-…1234');
+    expect(root.textContent).not.toContain('aily-test1234');
     expect(root.textContent).not.toContain('13912345678');
     expect(root.textContent).toContain('全部自有设备');
     page.phone = '13800000000';
     page.password = 'fixture';
+    data.isAuthCommitted = false;
+    data.authDataChanged.next();
+    fixture.detectChanges();
+    expect(root.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+    expect(root.textContent).toContain('正在保存新版登录状态');
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    fixture.detectChanges();
+    expect(root.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(false);
+    expect(root.textContent).not.toContain('正在保存新版登录状态');
+    expect(imports.preview).not.toHaveBeenCalled();
     await page.sync();
     fixture.detectChanges();
     expect(page.conflicts).toBe(1);
@@ -95,6 +108,115 @@ describe('legacy device automatic import', () => {
     expect(root.textContent).not.toContain('5678');
     expect(page.syncResult).toBeUndefined();
     fixture.destroy();
+  });
+
+  it('does not verify the old account before the receiving login is saved', async () => {
+    const { page, data, imports } = harness();
+    data.isAuthCommitted = false;
+    await page.sync();
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(page.step).toBe(1);
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    expect(imports.preview).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it.each(['list', 'save', 'next'])('pauses before %s and resumes only the pending step after login persistence', async stop => {
+    const { page, data, imports } = harness();
+    imports.preview.mockImplementationOnce(async () => {
+      if (stop !== 'next') data.isAuthCommitted = false;
+      return previewPage(stop === 'list' ? 1 : null);
+    }).mockResolvedValueOnce(previewPage(null));
+    const saved = { results: [item], nextOffset: null, summary: { complete: true }, expiresAt: Date.now() + 60000 };
+    imports.sync.mockImplementationOnce(async () => {
+      if (stop !== 'next') return saved;
+      data.isAuthCommitted = false;
+      return { ...saved, nextOffset: 1, summary: { complete: false, saved: 1 } };
+    }).mockResolvedValueOnce(saved);
+
+    await page.sync();
+    expect(page.step).toBe(2);
+    expect(page.error).toContain('登录');
+    expect(page.password).toBe('');
+    expect(imports.preview).toHaveBeenCalledTimes(1);
+    if (stop === 'next') expect(page.syncResult?.nextOffset).toBe(1);
+    await page.sync();
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    expect(imports.sync).toHaveBeenCalledTimes(stop === 'next' ? 1 : 0);
+    expect(imports.preview).toHaveBeenCalledTimes(1);
+
+    await page.sync();
+    expect(imports.preview).toHaveBeenCalledTimes(stop === 'list' ? 2 : 1);
+    expect(imports.sync.mock.calls).toEqual(stop === 'next' ? [['opaque', 0], ['opaque', 1]] : [['opaque', 0]]);
+    expect(page.syncResult?.results).toHaveLength(stop === 'next' ? 2 : 1);
+    expect(page.step).toBe(3);
+    page.ngOnDestroy();
+  });
+
+  it('never requests another page with a preview that expired while login was being saved', async () => {
+    const { page, data, imports } = harness();
+    imports.preview.mockImplementationOnce(async () => {
+      data.isAuthCommitted = false;
+      return previewPage(1);
+    });
+    await page.sync();
+    expect(page.step).toBe(2);
+    page.preview!.expiresAt = Date.now() - 1;
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    await page.sync();
+    expect(page.error).toContain('授权已失效');
+    expect(page.step).toBe(1);
+    expect(page.preview).toBeUndefined();
+    expect(page.password).toBe('');
+    expect(imports.preview).toHaveBeenCalledTimes(1);
+    expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('clears a paused import when a different receiving account signs in', async () => {
+    const { page, data, imports } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockImplementationOnce(async () => {
+      data.isAuthCommitted = false;
+      return { results: [item], nextOffset: 1, summary: { saved: 1 }, expiresAt: Date.now() + 60000 };
+    });
+    await page.sync();
+    expect(page.syncResult?.nextOffset).toBe(1);
+    const oldEpoch = data.sessionEpoch;
+    data.sessionEpoch++;
+    data.auth.uuid = data.user.id = 'another';
+    data.authDataChanged.next();
+    data.authCommitCompleted.next(oldEpoch);
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    await page.sync();
+    expect(page.step).toBe(1);
+    expect(page.syncResult).toBeUndefined();
+    expect(page.phone).toBe('');
+    expect(page.password).toBe('');
+    expect(imports.sync).toHaveBeenCalledTimes(1);
+    page.ngOnDestroy();
+  });
+
+  it('keeps a final receipt even if the same login is being saved as it arrives', async () => {
+    const { page, data, imports } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockImplementationOnce(async () => {
+      data.isAuthCommitted = false;
+      return { results: [item], nextOffset: null, summary: { complete: true, saved: 1 }, expiresAt: Date.now() + 60000 };
+    });
+    await page.sync();
+    expect(page.step).toBe(3);
+    expect(page.syncResult?.summary.saved).toBe(1);
+    data.isAuthCommitted = true;
+    data.authCommitCompleted.next(data.sessionEpoch);
+    await page.sync();
+    expect(imports.sync).toHaveBeenCalledTimes(1);
+    page.ngOnDestroy();
   });
 
   it.each(['', 'prior'])('blocks sync with a missing or mismatched profile %s', async id => {
@@ -307,7 +429,7 @@ describe('legacy device automatic import', () => {
   });
 
   it('shows only progress between the account form and the result, including when all records need review', { timeout: 20000 }, async () => {
-    const data = { auth: { accessToken: 'test', uuid: 'owner' }, user: { id: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const data = { auth: { accessToken: 'test', uuid: 'owner' }, user: { id: 'owner' }, sessionEpoch: 1, isAuthCommitted: true, authDataChanged: new Subject<void>() };
     const device: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
     const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
     const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
