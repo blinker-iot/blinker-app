@@ -5,7 +5,7 @@ import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/route
 import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { App } from '@capacitor/app';
-import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
+import { ModalController, NavController, Platform, provideIonicAngular } from '@ionic/angular/standalone';
 import { provideTranslateService, TranslateService } from '@ngx-translate/core';
 import { TipService } from '../../core/services/tip.service';
 import { BehaviorSubject } from 'rxjs';
@@ -448,6 +448,72 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.PHONE_CODE);
   });
 
+  function registrationBackHandlers() {
+    const register = vi.fn();
+    TestBed.inject(Platform).backButton.next({ register });
+    // Ionic overlays (100) and menus (99) keep priority over the inline
+    // registration screen, which must run before the app's route pop (1).
+    return register.mock.calls.filter(([priority]) => priority === 2).map(([, handler]) => handler);
+  }
+
+  it('handles the keyboard before inline registration and releases Back while cached', async () => {
+    const f = await render('China');
+    const platform = TestBed.inject(Platform);
+    const next = vi.fn();
+    f.page.ionViewWillEnter();
+    expect(registrationBackHandlers()).toHaveLength(1);
+    const [back] = registrationBackHandlers();
+    back(next);
+    expect(next).toHaveBeenCalledOnce();
+    next.mockClear();
+    f.page.setRegistration(true); await f.settle();
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    f.page.registrationAgreed = true;
+    const field = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
+    field.focus();
+    platform.keyboardDidShow.next({ keyboardHeight: 240 });
+    back(next);
+    expect(document.activeElement).not.toBe(field);
+    expect(f.page.registering).toBe(true);
+    expect(f.page.code).toBe('012345');
+    platform.keyboardDidHide.next();
+    f.page.ionViewWillLeave();
+    expect(registrationBackHandlers()).toHaveLength(0);
+    f.page.ionViewWillEnter();
+    expect(registrationBackHandlers()).toHaveLength(1);
+    back(next); // A callback queued before leaving cannot close the new visit.
+    expect(next).toHaveBeenCalledOnce();
+    expect(f.page.registering).toBe(true);
+    next.mockClear();
+    registrationBackHandlers()[0](next);
+    expect(next).not.toHaveBeenCalled();
+    expect(f.page.registering).toBe(false);
+    expect(f.page.registrationAgreed).toBe(false);
+    expect(f.page.code).toBe('');
+    f.fixture.destroy();
+    expect(registrationBackHandlers()).toHaveLength(0);
+  });
+
+  it('does not pop the page or cancel a submitted registration on Android Back', async () => {
+    const f = await render();
+    f.page.setRegistration(true);
+    f.page.registrationAgreed = true;
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    const next = vi.fn();
+    registrationBackHandlers()[0](next);
+    expect(next).not.toHaveBeenCalled();
+    expect(f.page.registering).toBe(true);
+    expect(request.cancelled).toBe(false);
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login; await f.settle();
+    registrationBackHandlers()[0](next);
+    expect(f.page.registering).toBe(false);
+    expect(next).not.toHaveBeenCalled();
+  });
+
   it('uses the SMS validity after acceptance, independent of cooldown and only for this recipient', async () => {
     const f = await render('China');
     const code = f.element.querySelector<HTMLInputElement>('input[name=code]')!;
@@ -471,6 +537,70 @@ describe('Login code production template and lifecycle', () => {
     expect(code.placeholder).toBe('验证码5分钟有效');
     f.enter('phone', '13800000001'); await f.settle();
     expect(code.placeholder).toBe('验证码');
+  });
+
+  it('blocks only the unchanged six digits that expired in registration while hidden', async () => {
+    const f = await render('China');
+    f.page.setRegistration(true);
+    f.page.registrationAgreed = true;
+    f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_CODE).flush({ status: 200, data: null }); await f.settle();
+    f.enter('code', '012345'); await f.settle();
+    const submit = f.element.querySelector<HTMLButtonElement>('button[type=submit]')!;
+    expect(submit.disabled).toBe(false);
+    f.active.next(false);
+    vi.setSystemTime(Date.now() + 300_000);
+    f.active.next(true); await f.settle();
+    expect(submit.disabled).toBe(true);
+    expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.CODE_EXPIRED');
+    await f.page.login(); await f.settle();
+    f.http.expectNone(API.AUTH.PHONE_LOGIN);
+    expect(f.button.disabled).toBe(false);
+    // A fresh entry is validated by the server even if the digits match.
+    f.enter('code', '');
+    f.enter('code', '012345'); await f.settle();
+    expect(submit.disabled).toBe(false);
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(API.AUTH.PHONE_LOGIN);
+    expect(request.request.body.code).toBe('012345');
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login;
+  });
+
+  it('checks the deadline before a timer tick and still accepts an externally issued replacement', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 90 } }); await f.settle();
+    f.enter('code', '012345');
+    vi.setSystemTime(Date.now() + 90_000);
+    await f.page.login(); await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    expect(f.page.expiredEntry).toBe(true);
+    f.enter('code', '654321'); await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    expect(request.request.body.code).toBe('654321');
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login;
+  });
+
+  it('does not age out an email entry with no issued lifetime', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: null }); await f.settle();
+    f.enter('code', '012345');
+    vi.setSystemTime(Date.now() + 600_000);
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login;
   });
 
   it.each([

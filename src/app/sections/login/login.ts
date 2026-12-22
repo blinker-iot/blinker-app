@@ -20,6 +20,7 @@ import {
   IonToolbar,
   ModalController,
   NavController,
+  Platform,
 } from '@ionic/angular/standalone';
 
 import { UserService } from 'src/app/core/services/user.service';
@@ -100,7 +101,21 @@ export class LoginPage implements OnDestroy {
     if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
   }
 
-  code: string = '';
+  private enteredCode = '';
+  private timedEntryMethod?: CodeMethod;
+  get code(): string { return this.enteredCode; }
+  set code(value: string) {
+    // Only an untouched complete entry can age out here. A later edit (even
+    // retyping the same digits) may be a new code issued on another phone.
+    const deadline = this.codeHints[this.method]?.validUntil ?? 0;
+    const now = Date.now();
+    if (this.timedEntryMethod === this.method && deadline <= now) delete this.codeHints[this.method];
+    this.timedEntryMethod = /^\d{6}$/.test(value) && deadline > now ? this.method : undefined;
+    this.enteredCode = value;
+  }
+  get expiredEntry(): boolean {
+    return this.timedEntryMethod === this.method && this.codeHint === 'ACCOUNT.CODE_EXPIRED';
+  }
   countdown: number = 0;
   get countdownText(): string {
     const seconds = this.countdown;
@@ -114,7 +129,7 @@ export class LoginPage implements OnDestroy {
   private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
-  private expirySubscription?: Subscription;
+  private viewSubscriptions?: Subscription;
   private codePreparation?: AbortController;
   get preparingCode(): boolean { return !!this.codePreparation; }
   sendingCode = false;
@@ -150,6 +165,7 @@ export class LoginPage implements OnDestroy {
     private route: ActivatedRoute,
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
+    private readonly platform?: Platform,
   ) {
     void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
@@ -186,12 +202,39 @@ export class LoginPage implements OnDestroy {
     if (!this.pageVisible) {
       this.pageVisible = true;
       this.loginStatus = '';
+      const subscriptions = this.viewSubscriptions = new Subscription();
+      this.listenForRegistrationBack(subscriptions);
       // A browser callback can finish on the existing /login route. Navigating
       // to that same route after expiry may never trigger another Ionic entry.
-      this.expirySubscription = this.dataService.authDataChanged.subscribe(() => this.showExpiryIfNeeded());
+      subscriptions.add(this.dataService.authDataChanged.subscribe(() => this.showExpiryIfNeeded()));
       this.showExpiryIfNeeded();
     }
     this.syncCountdown();
+  }
+
+  private listenForRegistrationBack(subscriptions: Subscription): void {
+    const platform = this.platform;
+    if (!platform) return;
+    let keyboardOpen = false;
+    subscriptions.add(platform.keyboardDidShow.subscribe(() => { keyboardOpen = true; }));
+    subscriptions.add(platform.keyboardDidHide.subscribe(() => { keyboardOpen = false; }));
+    // Registration shares /login. Ionic overlays and menus go first, then
+    // this inline view, then ViewService's route pop at priority 1.
+    subscriptions.add(platform.backButton.subscribeWithPriority(2, next => {
+      if (subscriptions.closed || !this.canPresent || !this.registering ||
+          this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+        next();
+        return;
+      }
+      const field = document.activeElement;
+      if (keyboardOpen && field instanceof HTMLInputElement) {
+        keyboardOpen = false;
+        field.blur();
+        return;
+      }
+      // The same guard as the header consumes Back while auth is in flight.
+      this.setRegistration(false);
+    }));
   }
 
   private showExpiryIfNeeded(): void {
@@ -207,7 +250,7 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillLeave(): void {
     this.pageVisible = false;
-    this.expirySubscription?.unsubscribe();
+    this.viewSubscriptions?.unsubscribe();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.stopCountdownTimer();
@@ -217,7 +260,7 @@ export class LoginPage implements OnDestroy {
     this.destroyed = true;
     this.cancelCodePreparation();
     this.cancelPendingLogin();
-    this.expirySubscription?.unsubscribe();
+    this.viewSubscriptions?.unsubscribe();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }
@@ -386,6 +429,9 @@ export class LoginPage implements OnDestroy {
     if (!this.validRecipient()) return;
 
     if (this.registering && !this.registrationAgreed) return;
+    // A tap or a keyboard submit may precede the next timer tick.
+    this.syncCountdown();
+    if (this.expiredEntry) return;
     const sms = this.method === 'phone';
     if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
       this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');

@@ -163,7 +163,7 @@
       @if (loginStatus) {
         <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
       }
-      <button type="submit" class="login-btn" [disabled]="codeBusy || (registering && !registrationAgreed)">
+      <button type="submit" class="login-btn" [disabled]="codeBusy || expiredEntry || (registering && !registrationAgreed)">
         {{ (wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL_AND_LOGIN' : registering ? 'ACCOUNT.REGISTER_LOGIN' : 'ACCOUNT.LOGIN') | translate }}
       </button>
       <div class="login-consent">
