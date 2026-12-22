@@ -129,6 +129,7 @@ main {
 @container feedback-types (max-width: 19rem) { .type-options { grid-template-columns: minmax(0, 1fr); } }
 
 .diagnostics-section { min-width: 0; width: 100%; }
+.diagnostics-section.hold-preview-height { min-height: var(--preview-height, 0px); }
 .screen-summary {
   padding: 12px;
   margin-bottom: 10px;

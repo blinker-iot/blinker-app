@@ -123,10 +123,10 @@
       </section>
 
       @let reviewing = submissionRecorded || submissionUnknown;
-      <div class="diagnostics-section">
+      <div class="diagnostics-section" #diagnosticsSection [class.hold-preview-height]="holdPreviewHeight">
         <div class="diagnostics-controls">
           <label class="diagnostics-choice"><input type="checkbox" name="includeDiagnostics" [(ngModel)]="includeDiagnostics" (ngModelChange)="onDiagnosticsChange()" [disabled]="formLocked" /><span>同步提交诊断日志</span></label>
-          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics('manual')" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>{{ diagnosticsLoading ? '刷新中…' : '刷新' }}</button> }
+          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics('manual', diagnosticsSection)" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>{{ diagnosticsLoading ? '刷新中…' : '刷新' }}</button> }
         </div>
         @if (includeDiagnostics) {
         @if (diagnosticsSnapshot?.viewport; as view) {

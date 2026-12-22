@@ -142,6 +142,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   submissionStatus?: 'complete' | 'partial';
   diagnosticsReceipt?: 'CONFIRMED' | 'UNCONFIRMED' | 'NOT_INCLUDED';
   private diagnosticsCollection?: Promise<void>;
+  holdPreviewHeight = false;
   private captureGeneration = 0;
   private destroyed = false;
   isSubmitting = false;
@@ -353,6 +354,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
   onDiagnosticsChange(): void {
     if (this.formLocked) return;
     if (!this.includeDiagnostics) {
+      this.holdPreviewHeight = false;
       this.localScreen = undefined;
       ++this.captureGeneration;
       this.diagnosticsCollection = undefined;
@@ -365,9 +367,14 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (this.includeDiagnostics && !this.diagnosticsSnapshot && !this.diagnosticsCollection) void this.refreshDiagnostics();
   }
 
-  refreshDiagnostics(mode: 'initial' | 'manual' = 'initial'): Promise<void> {
+  refreshDiagnostics(mode: 'initial' | 'manual' = 'initial', section?: HTMLElement): Promise<void> {
     if (this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics || this.formLocked || this.diagnosticsCollection) return this.diagnosticsCollection ?? Promise.resolve();
     const generation = ++this.captureGeneration;
+    // Keep the scroll range stable while removing the previous attachment immediately.
+    if (mode === 'manual' && section && this.diagnosticsSnapshot) {
+      section.style.setProperty('--preview-height', `${section.offsetHeight}px`);
+      this.holdPreviewHeight = true;
+    }
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
     this.localScreen = undefined;
@@ -405,6 +412,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
         }
       } finally {
         if (generation === this.captureGeneration) {
+          this.holdPreviewHeight = false;
           this.diagnosticsCollection = undefined;
           this.diagnosticsLoading = false;
           if (!this.destroyed) this.changes.markForCheck();

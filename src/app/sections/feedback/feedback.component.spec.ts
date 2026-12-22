@@ -128,6 +128,36 @@ describe('FeedbackPage', () => {
     expect(feedbackService.newFeedback).not.toHaveBeenCalled();
   });
 
+  it.each(['success', 'unavailable', 'opt out'])('holds only the measured height during manual refresh until %s', async result => {
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const section = fixture.nativeElement.querySelector('.diagnostics-section') as HTMLElement;
+    Object.defineProperty(section, 'offsetHeight', { value: 387, configurable: true });
+    const collecting = deferred<ReturnType<typeof diagnosticFixture>>();
+    diagnosticsMock.collect.mockReturnValueOnce(collecting.promise);
+    section.querySelector<HTMLButtonElement>('.diagnostics-refresh')!.click();
+    const pending = page.refreshDiagnostics(); // Joins the click, without collecting again.
+    fixture.detectChanges();
+    expect(section.classList.contains('hold-preview-height')).toBe(true);
+    expect(section.style.getPropertyValue('--preview-height')).toBe('387px');
+    expect(section.querySelector('.screen-summary, .diagnostics-preview')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('blinker_feedback_draft')!).diagnosticsSnapshot).toBeNull();
+    if (result === 'opt out') {
+      page.includeDiagnostics = false;
+      page.onDiagnosticsChange();
+      fixture.detectChanges();
+      expect(section.classList.contains('hold-preview-height')).toBe(false);
+    }
+    if (result === 'unavailable') collecting.reject(new Error('unavailable'));
+    else collecting.resolve(diagnosticFixture('2.0'));
+    await pending;
+    fixture.detectChanges();
+    expect(section.classList.contains('hold-preview-height')).toBe(false);
+    expect(page.diagnosticsSnapshot?.appVersion).toBe(result === 'success' ? '2.0' : undefined);
+    expect(feedbackService.newFeedback).not.toHaveBeenCalled();
+  });
+
   it('never queues a submit while a replacement preview is being collected', async () => {
     page.includeDiagnostics = true;
     await page.refreshDiagnostics();

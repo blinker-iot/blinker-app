@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--catalog-offline|--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--catalog-offline|--sharing|--sharing-revoked|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -10,6 +10,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+const testRefresh = args.at(-1) === '--feedback-refresh';
+if (testRefresh) args.pop();
+let screenQueries = 0;
+let finishRefresh;
+const refreshGate = new Promise(resolve => { finishRefresh = resolve; });
 const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes(args.at(-1));
 const reopenOffline = ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
@@ -105,6 +110,7 @@ const fixtures = new Map([
   ['/api/v2/shares/received', { devices: [] }],
   ['/api/v2/account/regions', { order: [], rooms: {}, revision: 0 }],
   ['/api/v2/messages/unread-summary', { total: 0, categories: {}, beforeCursor: null }],
+  ...(testRefresh ? [['/api/v2/shares/summary', { ownedSharedDeviceCount: 0 }]] : []),
   ['/api/v2/account/legacy-imports', { items: [], nextCursor: null }],
   ['/api/v2/messages', { items: [], nextCursor: null }],
   ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
@@ -181,6 +187,11 @@ async function intercept(request) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (testRefresh && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
+    assert.equal(request.headers().authorization, undefined);
+    if (++screenQueries === 2) await refreshGate;
+    return ok({ screen: true });
+  }
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
   if (migrated) return migrated;
   if (testAlarm && name.startsWith('/api/v2/messages')) {
@@ -381,6 +392,37 @@ try {
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, withSharedCard ? 2 : 1);
   assert.ok(back.cards.some(t => t.includes(name)));
+  if (testRefresh) {
+    result.step = 'refresh diagnostics without moving the viewport';
+    await tap('ion-tab-button[tab=profile]');
+    await tap('.feedback-shortcut');
+    await waitVisible('.diagnostics-preview');
+    const selector = '.diagnostics-section .diagnostics-refresh';
+    await waitVisible(selector);
+    await page.$eval(selector, button => button.scrollIntoView({ block: 'start' }));
+    await sleep(350);
+    const measure = () => page.$eval(selector, async button => {
+      const scroll = await button.closest('ion-content').getScrollElement();
+      return { y: button.getBoundingClientRect().top, offset: scroll.scrollTop,
+        attached: Boolean(document.querySelector('.screen-summary, .diagnostics-preview')) };
+    });
+    const before = await measure();
+    assert.ok(before.offset > 150 && before.attached);
+    await page.tap(selector);
+    await page.waitForFunction(() => document.querySelector('.diagnostics-refresh')?.disabled &&
+      !document.querySelector('.diagnostics-preview'), { timeout: 1500 });
+    await sleep(120);
+    const pending = await measure();
+    finishRefresh();
+    await waitVisible('.diagnostics-preview');
+    const after = await measure();
+    result.refresh = { before, pending, after, screenQueries };
+    assert.equal(screenQueries, 2);
+    assert.ok(!pending.attached && after.attached);
+    for (const sample of [pending, after]) {
+      assert.ok(Math.abs(sample.y - before.y) <= 1 && Math.abs(sample.offset - before.offset) <= 1);
+    }
+  }
   if (testCatalog) {
     const owner = card + '[data-id="' + id + '"]';
     result.step = 'owner inventory succeeds while received shares fail';
@@ -791,6 +833,7 @@ try {
     result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
   }
 } finally {
+  finishRefresh();
   confirmAlarm();
   if (browser) await browser.close();
   assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
