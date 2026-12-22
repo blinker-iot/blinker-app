@@ -73,9 +73,15 @@ test('message presentation retains every existing action, retry and deployment g
  // this existing write is a safe read-only native acceptance path.
  const source = read(messages+'.ts');
  assert.match(source,/await this\.coordinateDetailRead\(detail, requestId, epoch\)/);
- const readDetail = source.slice(source.indexOf('private async coordinateDetailRead('));
+ const readDetail = source.slice(source.indexOf('private async coordinateDetailRead('), source.indexOf('retryDetail():'));
  assert.match(readDetail,/this\.detailItem !== item \|\| !item\.unread/);
- assert.match(readDetail,/if \(!this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
- assert.match(readDetail,/this\.readAttempts\.set\(item\.id, epoch\);[\s\S]*?await this\.messageService\.markRead\(item\.id\)/);
+ // A second visit may observe a pending read for the same account. Only a
+ // new write must wait for the foreground, and an unknown result cannot retry.
+ assert.match(readDetail,/previous\?\.epoch === epoch \? previous : undefined/);
+ assert.match(readDetail,/if \(inSession && !inSession\.pending\)\s*\{[^}]*return;\s*\}/);
+ assert.match(readDetail,/if \(!inSession && !this\.foreground\)\s*\{\s*this\.deferredRead = \{ item, request, epoch \};\s*return;\s*\}/);
+ assert.match(readDetail,/inSession \?\? \{ epoch \};\s*this\.readAttempts\.set\(item\.id, attempt\);/);
+ assert.equal(readDetail.match(/this\.messageService\.markRead\(/g)?.length, 1);
+ assert.match(readDetail,/attempt\.pending \?\?= this\.messageService\.markRead\(item\.id\);\s*const result = await attempt\.pending;/);
  assert.match(read('src/app/sections/feedback/feedback.service.ts'),/return \{ \.\.\.this\.toResult\('partial', data\), diagnosticsStatus: diagnosticStatus\(data\) \}/);
 });

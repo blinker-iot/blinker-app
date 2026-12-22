@@ -28,6 +28,9 @@ import {
 } from "./device-deep-link";
 
 import { parseMessageDeepLink } from "./message-deep-link";
+// The screen guard is loaded only by the QA entry. Release still type-checks
+// the optional notification wake hook, without importing its implementation.
+import type {} from "../../../compat/lab-screen-guard";
 import { parseShareInvitation } from "../device-v2/sharing/invitation-link";
 import { DeviceV2ShareInvitationService } from "./device-v2-share-invitation.service";
 import { NtfyService } from "./ntfy.service";

@@ -446,6 +446,28 @@ describe('DataService', () => {
     expect(service.getDevice('device_a')).toBeUndefined();
   });
 
+  it('only announces a committed current login and refresh, never a superseded storage completion', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const commits: Array<[number, boolean, string | undefined]> = [];
+    service.authCommitCompleted.subscribe(epoch => {
+      commits.push([epoch, service.isAuthCommitted, service.auth?.uuid]);
+    });
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const oldLogin = service.setAuthData(auth);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    expect(commits).toEqual([]);
+    const current = { ...auth, uuid: 'user-b', accessToken: 'b', refreshToken: 'br' };
+    expect(await service.setAuthData(current)).toBe(true);
+    const expected = [service.sessionEpoch, true, 'user-b'];
+    expect(commits).toEqual([expected]);
+    release();
+    expect(await oldLogin).toBe(false);
+    expect(commits).toEqual([expected]);
+    expect(await service.replaceAuthData(current, { ...current, accessToken: 'b2', refreshToken: 'br2' })).toBe(true);
+    expect(commits).toEqual([expected, expected]);
+  });
+
   it('persists the native token pair in secure storage', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
 
@@ -651,8 +673,11 @@ describe('DataService', () => {
     });
 
     it('fails a login closed when session storage is unavailable without falling back to localStorage', async () => {
+      const committed = vi.fn();
+      service.authCommitCompleted.subscribe(committed);
       vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new Error('storage unavailable'); });
       await expect(service.setAuthData(auth)).rejects.toThrow('storage unavailable');
+      expect(committed).not.toHaveBeenCalled();
       expect(service.auth).toBeNull(); expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
     });
 

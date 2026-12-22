@@ -70,6 +70,7 @@ interface DataServiceDouble {
   user: { id?: string };
   sessionEpoch: number;
   authDataChanged: Subject<void>;
+  authCommitCompleted: Subject<number>;
   authRestoreCompleted: BehaviorSubject<boolean>;
   userDataLoader: BehaviorSubject<boolean>;
 }
@@ -122,6 +123,7 @@ describe('NtfyService backend installation', () => {
       user: { id: 'account-a' },
       sessionEpoch: 1,
       authDataChanged: new Subject<void>(),
+      authCommitCompleted: new Subject<number>(),
       userDataLoader: new BehaviorSubject(true),
     };
 
@@ -1085,6 +1087,42 @@ describe('NtfyService backend installation', () => {
   );
 
   const stopped = { ...running, state: 'stopped' as const, running: false, connected: false };
+
+  it('registers once when the user profile arrives before the login storage commit', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const data = new DataService();
+    await data.init();
+    const notifications = new NtfyService(TestBed.inject(HttpClient), data, { active } as AppVisibilityService);
+    await notifications.init();
+    const changed = vi.fn();
+    const watch = data.authDataChanged.subscribe(changed);
+    let release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const login = data.setAuthData({ accessToken: 'a', refreshToken: 'r', tokenType: 'bearer' });
+    await settle();
+    expect(release).toBeTypeOf('function');
+    data.loadGatewayUser({
+      id: 'account-a', nickname: null, email: 'user@example.test', phone: null, avatar: null,
+      subscription_plan: null, permissions: [], rbac_permissions: [], entitlements: {},
+    });
+    await settle();
+    expect(data.auth?.uuid).toBe('account-a');
+    expect(data.isAuthCommitted).toBe(false);
+    httpTesting.expectNone(() => true);
+    expect(Ntfy.start).not.toHaveBeenCalled();
+    changed.mockClear();
+    release();
+    expect(await login).toBe(true);
+    await settle();
+    expect(data.isAuthCommitted).toBe(true);
+    expect(changed).not.toHaveBeenCalled();
+    watch.unsubscribe();
+    const req = httpTesting.expectOne(API.NOTIFICATION_INSTALLATIONS.COLLECTION);
+    req.flush(installationEnvelope(200, req.request.body.installationId, 'server-installation', 'active', credentials),
+      noStoreResponse(200, 'OK'));
+    await settle();
+    expect(Ntfy.start).toHaveBeenCalledOnce();
+  });
 
   it.each(['granted', 'denied'] as const)('waits for the first Android permission choice (%s) before registering', async choice => {
     const empty = { ...connectedStatus, state: 'stopped' as const, running: false, connected: false };

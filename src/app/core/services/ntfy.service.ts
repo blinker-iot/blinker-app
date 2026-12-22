@@ -132,6 +132,7 @@ export class NtfyService {
   private listeners: PluginListenerHandle[] = [];
   private subscriptions: Subscription[] = [];
   private observedSessionEpoch: number;
+  private awaitingAuthCommit: number | null = null;
   private userDataReadyEpoch: number | null;
   private userDataResetEpoch: number | null;
   private readonly seenMessageIds = new Set<string>();
@@ -217,6 +218,12 @@ export class NtfyService {
       this.userDataResetEpoch = this.observedSessionEpoch;
       this.subscriptions.push(
         this.dataService.authDataChanged.subscribe(() => this.handleAuthDataChanged()),
+        this.dataService.authCommitCompleted.subscribe(epoch => {
+          if (this.awaitingAuthCommit !== epoch || this.dataService.sessionEpoch !== epoch
+            || !this.dataService.isAuthCommitted) return;
+          this.awaitingAuthCommit = null;
+          this.handleAuthStateChanged();
+        }),
         this.dataService.authRestoreCompleted.pipe(skip(1)).subscribe(ready => {
           if (ready) {
             this.observedSessionEpoch = this.dataService.sessionEpoch;
@@ -254,7 +261,11 @@ export class NtfyService {
     const revision = ++this.statusRevision;
     if (!accountId) { this.pending.set(true); return; }
     // Login publishes the in-memory identity before secure storage commits.
-    if (!this.dataService.isAuthCommitted) return;
+    if (!this.dataService.isAuthCommitted) {
+      this.awaitingAuthCommit = epoch;
+      return;
+    }
+    this.awaitingAuthCommit = null;
     const current = () => revision === this.statusRevision && this.visibility.active.value
       && this.isCurrentSession(accountId, epoch) && !this.revokeInFlight
       && !this.sessionCleanupInFlight && !this.nativeStartInFlight;
@@ -1287,6 +1298,7 @@ export class NtfyService {
     const sessionEpoch = this.dataService.sessionEpoch;
     if (sessionEpoch !== this.observedSessionEpoch) {
       this.statusRevision++;
+      this.awaitingAuthCommit = null;
       this.observedSessionEpoch = sessionEpoch;
       this.userDataReadyEpoch = null;
       this.userDataResetEpoch = null;

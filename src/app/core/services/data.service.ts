@@ -38,6 +38,8 @@ export class DataService {
   readonly authCheck = new Subject<boolean>();
   readonly authDataExpire = new Subject<boolean>();
   readonly authDataChanged = new Subject<void>();
+  /** A persisted login or refresh can finish after the profile has already loaded. */
+  readonly authCommitCompleted = new Subject<number>();
   /** Successful in-session renewal only. authDataChanged also fires before storage and on rollback. */
   readonly authTokensRenewed = new Subject<void>();
   readonly userLoadError = new BehaviorSubject<unknown>(null);
@@ -178,7 +180,7 @@ export class DataService {
         // Draft cleanup remains best-effort.
       }
 
-      if (this._auth) this.committedAuth.add(this._auth);
+      this.commitCurrentAuth(next, epoch);
       return true;
     } catch (error) {
       if (this._sessionEpoch === epoch && this.authMatches(next)) {
@@ -250,7 +252,7 @@ export class DataService {
         return false;
       }
 
-      if (this._auth) this.committedAuth.add(this._auth);
+      this.commitCurrentAuth(next, epoch);
       if (previous?.uuid && previous.uuid === this._auth?.uuid) this.authTokensRenewed.next();
       return true;
     } catch (error) {
@@ -894,6 +896,13 @@ export class DataService {
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
+  }
+
+  private commitCurrentAuth(pair: AuthData, epoch: number): void {
+    // Resolving the user's id may have replaced the object while storage was pending.
+    if (!this._auth || this._sessionEpoch !== epoch || !this.authMatches(pair)) return;
+    this.committedAuth.add(this._auth);
+    this.authCommitCompleted.next(epoch);
   }
 
   private trackPendingAuth(auth: AuthData): () => void {
