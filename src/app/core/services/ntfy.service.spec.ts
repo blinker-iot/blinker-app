@@ -1943,6 +1943,69 @@ describe('NtfyService backend installation', () => {
     expect(offers).toHaveLength(1);
   });
 
+  it.each(['profile', 'renew'])('keeps a failed Android tap retry across a verified same-session %s refresh', async mode => {
+    const { router, offers, retry, tap } = attachTapRouter();
+    await startWithStoredInstallation();
+    router.navigate.mockResolvedValueOnce(false);
+    await tap('alarm-1');
+    expect(offers).toHaveLength(1);
+    const checks = vi.mocked(Ntfy.getStatus).mock.calls.length;
+    if (mode === 'profile') dataService.userDataLoader.next(true);
+    else {
+      dataService.isAuthCommitted = false;
+      dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+      dataService.authDataChanged.next();
+      dataService.isAuthCommitted = true;
+      dataService.authCommitCompleted.next(dataService.sessionEpoch);
+    }
+    await settle();
+    expect(vi.mocked(Ntfy.getStatus).mock.calls.length).toBeGreaterThan(checks);
+    const reads = vi.mocked(Ntfy.consumeNotificationAction).mock.calls.length;
+    retry(); retry(); await settle();
+    expect(router.navigate).toHaveBeenCalledTimes(2);
+    expect(router.navigate).toHaveBeenLastCalledWith(['/message'], {
+      queryParams: { messageId: 'alarm-1' }, replaceUrl: true,
+    });
+    expect(Ntfy.consumeNotificationAction).toHaveBeenCalledTimes(reads);
+  });
+
+  it.each(['disconnect', 'pause', 'wrong-topic', 'read-error', 'recheck', 'new-tap', 'identity-change'])(
+    'never revives a retired Android retry after %s and a successful refresh', async change => {
+      const { router, offers, retry, tap } = attachTapRouter();
+      await startWithStoredInstallation();
+      router.navigate.mockResolvedValueOnce(false);
+      await tap('alarm-1');
+      expect(offers).toHaveLength(1);
+      if (change === 'disconnect') {
+        statusListener?.(disconnected);
+        statusListener?.(running);
+      } else if (change === 'pause') {
+        active.next(false);
+        active.next(true);
+      } else if (change === 'new-tap') {
+        await tap('share-2');
+      } else if (change === 'identity-change') {
+        dataService.isAuthCommitted = false;
+        dataService.auth = { accessToken: 'another', uuid: 'account-b' };
+        dataService.authDataChanged.next();
+        dataService.auth = { accessToken: 'renewed', uuid: 'account-a' };
+        dataService.isAuthCommitted = true;
+        dataService.authCommitCompleted.next(dataService.sessionEpoch);
+      } else {
+        if (change === 'wrong-topic') vi.mocked(Ntfy.getStatus).mockResolvedValueOnce({ ...running, topics: ['other'] });
+        else vi.mocked(Ntfy.getStatus).mockRejectedValueOnce(new Error('status unavailable'));
+        dataService.userDataLoader.next(true);
+        if (change === 'recheck') statusListener?.(running);
+      }
+      await settle();
+      if (change === 'recheck') expect(service.confirmationPending()).toBe(false);
+      dataService.userDataLoader.next(true);
+      await settle();
+      expect(service.confirmationPending()).toBe(false);
+      retry(); await settle();
+      expect(router.navigate).toHaveBeenCalledTimes(change === 'new-tap' ? 2 : 1);
+    });
+
   it.each(['logout', 'disconnect', 'pause', 'new-tap', 'already-open'])(
     'retires the Android notification retry on %s', async change => {
       const { router, offers, retry, tap } = attachTapRouter();
