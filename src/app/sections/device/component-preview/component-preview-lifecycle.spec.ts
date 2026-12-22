@@ -18,7 +18,7 @@ describe('QA5 catalogue demo clock lifecycle', () => {
         { provide: AppVisibilityService, useValue: { active } },
       ],
     })
-      // Test the production page's lifecycle and demo data, not the 48-widget
+      // Test the production page's lifecycle and demo data, not the full
       // visual matrix. No device port, native listener or transport is created.
       .overrideComponent(ComponentPreviewPage, { set: { template: '', imports: [] } })
       .compileComponents();
@@ -41,6 +41,31 @@ describe('QA5 catalogue demo clock lifecycle', () => {
     vi.advanceTimersByTime(6000);
     expect(tick).not.toHaveBeenCalled();
     expect(page.sections).toBe(initial);
+  });
+
+  it('offers a standalone numeric keyboard with the same precision and step checks as a device', () => {
+    const inputs = () => page.sections.find(section => section.id === 'input')!.cards;
+    const getKeyboard = () => inputs().find(card => card.widget.type === 'input' && card.field.valueType === 'number')!;
+    const { field, widget } = getKeyboard();
+    expect(widget).toMatchObject({ title: '数值键盘输入', variant: 'text', grid: { width: 4, height: 2 } });
+    expect(inputs().some(card => card.widget.type === 'input' && card.field.valueType === 'text')).toBe(true);
+    const submit = (value: string) => {
+      page.onAction({ field, kind: 'draft', value });
+      page.onAction({ field, kind: 'commit' });
+    };
+    for (const raw of ['', '22.25', '22.5000000000000001', '31', '0x0A']) {
+      submit(raw);
+      expect(getKeyboard().value).toBe(22.5);
+      expect(getKeyboard().error).toBeTruthy();
+    }
+    submit('23.5');
+    expect(getKeyboard().value).toBe(23.5);
+    expect(getKeyboard().error).toBe('');
+    const dropdown = inputs().find(card => card.widget.options?.style === 'dropdown')!;
+    expect(dropdown.widget).toMatchObject({ title: '下拉菜单', type: 'select', variant: 'mode' });
+    page.onAction({ field: dropdown.field, kind: 'select', value: '省电' });
+    expect(inputs().find(card => card.field.key === dropdown.field.key)?.value).toBe('省电');
+    expect(getKeyboard().value).toBe(23.5);
   });
 
   it('updates real demo data once per period while entered and active', () => {

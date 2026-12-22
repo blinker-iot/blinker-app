@@ -28,6 +28,7 @@ import {
   generateDefaultPageLayout, isExtraReading, migratePageLayout, PageLayout, PageLayoutWidget, parsePageLayout,
 } from '../../../core/device-v2/page-layout';
 import { placeWidget } from '../../../core/device-v2/panel-document';
+import { widgetVariant } from '../../../core/device-v2/page-widget';
 import type { UiTheme } from '../../../core/device-v2/ui-theme';
 import { BlinkerDevice } from '../../../core/model/device.model';
 import { AuthSessionScope, captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../../core/services/auth-session-scope';
@@ -38,7 +39,7 @@ import { DeviceV2PageLayoutRecord, DeviceV2PageLayoutService } from '../../../co
 import { readDeviceTheme } from '../../../device/device-theme';
 import { PageLayoutPanelComponent, PanelCard } from '../../../device/v2/panel/page-layout-panel';
 import { WidgetInspectorComponent } from '../widget-inspector/widget-inspector';
-import { distinguishFieldLabels } from '../widget-inspector/widget-labels';
+import { distinguishFieldLabels, VARIANT_LABELS } from '../widget-inspector/widget-labels';
 
 class ConsoleEditDenied extends Error {}
 
@@ -227,7 +228,7 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   configReady = false;
   // Widget being restyled in the editor, with the layout it belongs to.
   editing?: StyleDraft;
-  openingStyle?: { key: string };
+  openingStyle?: { key: string; widgetId?: string };
   styleHint?: { key: string; message: string };
 
   @ViewChild('styleMessage')
@@ -641,13 +642,28 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
       display: String(field.value ?? '—'), draft: '', error: '', disabled: false }];
   }
 
-  async openStyle(key: string): Promise<void> {
+  // Visibility belongs to the field. Styles belong to the individual widgets
+  // bound to it, including multiple presentations of the same reading.
+  styleTargets(key: string): { widgetId: string; label: string }[] {
+    const widgets = this.layout?.widgets.filter(widget => widget.endpointKey === key) ?? [];
+    if (widgets.length < 2) return [];
+    const field = this.snapshot?.endpoints.find(endpoint => endpoint.key === key);
+    return widgets.map(widget => {
+      const variant = widgetVariant(widget.type, widget.variant);
+      const kind = variant === 'text' && (field?.valueType === 'integer' || field?.valueType === 'number') ? '数值键盘输入'
+        : variant === 'mode' && widget.options?.style === 'dropdown' ? '下拉菜单' : VARIANT_LABELS[variant];
+      const title = widget.title && widget.title !== key ? widget.title : '';
+      return { widgetId: widget.widgetId, label: title && title !== kind ? title + ' · ' + kind : kind };
+    });
+  }
+
+  async openStyle(key: string, widgetId?: string): Promise<void> {
     const device = this.device;
     if (!device || this.editing || this.saving || this.loading || !this.configReady || !this.writable
       || !this.pageActive || this.destroyed || this.openingStyle?.key === key) return;
     // The user can select another row (even A → B → A) before this read returns.
     // Check the request itself before installing its Console or showing a draft.
-    const pending = this.openingStyle = { key };
+    const pending = this.openingStyle = { key, widgetId };
     this.styleHint = undefined;
     this.error = '';
     const access = this.accessGeneration;
@@ -671,7 +687,15 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
         return;
       }
       const { layout, revision } = this.editableLayout(record);
-      const widget = layout.widgets.find(item => item.endpointKey === key);
+      // A fresh read may reorder, move or remove a sibling. Never redirect
+      // the user's choice to a different widget, even if there is only one left.
+      const matches = layout.widgets.filter(item => item.endpointKey === key);
+      const widget = widgetId !== undefined ? matches.find(item => item.widgetId === widgetId)
+        : matches.length === 1 ? matches[0] : undefined;
+      if (!widget && matches.length) {
+        this.styleHint = { key, message: '面板组件已变化，请重新选择要调整的组件。' };
+        return;
+      }
       if (!widget) {
         this.styleHint = {
           key,
@@ -797,7 +821,9 @@ export class DeviceComponentsPage implements OnInit, OnDestroy {
   }
 
   updateStyleWidget(widget: PageLayoutWidget): void {
-    if (this.editing && !this.editing.conflicted && !this.saving) this.editing.widget = widget;
+    if (this.editing && !this.editing.conflicted && !this.saving && widget.widgetId === this.editing.widget.widgetId) {
+      this.editing.widget = widget;
+    }
   }
 
   setStyleInvalid(invalid: boolean): void {

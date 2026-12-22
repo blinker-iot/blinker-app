@@ -484,6 +484,47 @@ describe('component settings Console/legacy routing', () => {
     expect(f.consoles.save).not.toHaveBeenCalled();
   });
 
+  function withKeyboard(cloud = true) {
+    const f = setup({ cloud });
+    const live = f.state.value;
+    f.state.next({ ...live, endpoints: live.endpoints.map(field => field.key === 'temperature'
+      ? { ...field, writable: true, minimum: 0, maximum: 30, step: 0.5 } : field) });
+    const source = f.source();
+    source.layout!.widgets.push({ widgetId: 'set-temperature', type: 'input', variant: 'text',
+      endpointKey: 'temperature', title: '温度', grid: { x: 0, y: 6, width: 4, height: 2 } });
+    f.record.layout = structuredClone(source.layout!);
+    f.replace(source);
+    return f;
+  }
+
+  it('requires a choice when another presentation appeared, and never substitutes a removed sibling', async () => {
+    const f = withKeyboard();
+    await f.page.load();
+    await f.page.openStyle('temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.styleHint?.message).toContain('重新选择');
+    const newer = f.source();
+    newer.layout!.widgets.pop();
+    f.replace(newer);
+    await f.page.openStyle('temperature', 'set-temperature');
+    expect(f.page.editing).toBeUndefined();
+    expect(f.page.styleHint?.message).toContain('重新选择');
+    await f.page.openStyle('voltage', 'saved-temperature');
+    expect(f.page.editing).toBeUndefined();
+    await f.page.saveStyle();
+    expect(f.consoles.save).not.toHaveBeenCalled();
+  });
+
+  it('selects a second presentation without changing the original local layout save contract', async () => {
+    const f = withKeyboard(false);
+    await f.page.load();
+    await f.page.openStyle('temperature', 'set-temperature');
+    expect(f.page.editing?.widget.widgetId).toBe('set-temperature');
+    await f.page.saveStyle();
+    expect(f.layouts.saveCandidate).toHaveBeenCalledExactlyOnceWith(f.id, f.record.layout, f.state.value.endpoints, 7);
+    expect(f.consoles.save).not.toHaveBeenCalled();
+  });
+
   it('opens and saves cloud style with layout revision 7, preserving other positions, options and order', async () => {
     const f = setup(); await f.page.load(); await f.page.openStyle('temperature');
     expect(f.page.editing?.revision).toBe(7);
@@ -606,6 +647,32 @@ describe('component settings Console/legacy routing', () => {
       for (const node of view.rootNodes) element.appendChild(node);
       return { element, update: () => view.detectChanges() };
     }
+
+    it('edits the chosen keyboard after a reorder without moving or rewriting its same-title reading', async () => {
+      const { root, page, fixture, consoles, source, replace, id } = await renderPage(withKeyboard());
+      const buttons = root.querySelectorAll<HTMLButtonElement>('.style-targets button.style');
+      expect(buttons).toHaveLength(2);
+      expect(buttons[0].getAttribute('aria-label')).toContain('大数字读数');
+      expect(buttons[1].getAttribute('aria-label')).toContain('数值键盘输入');
+      const fresh = source();
+      fresh.revision++;
+      const layout = fresh.layout!;
+      layout.widgets.reverse();
+      replace(fresh);
+      buttons[1].click();
+      await vi.waitFor(() => expect(page.editing?.widget.widgetId).toBe('set-temperature'));
+      const { element } = renderModal(fixture);
+      expect(element.querySelector<HTMLInputElement>('.preview-area input.tx-in')?.readOnly).toBe(true);
+      expect(element.querySelector('app-widget-inspector h2')?.textContent).toContain('数值键盘输入');
+      page.updateStyleWidget(layout.widgets[1]);
+      expect(page.editing?.widget.widgetId).toBe('set-temperature');
+      const edited = { ...page.editing!.widget, title: '设定温度' };
+      page.updateStyleWidget(edited);
+      await page.saveStyle();
+      expect(consoles.save).toHaveBeenCalledExactlyOnceWith(id, {
+        layout: { ...layout, widgets: [edited, ...layout.widgets.slice(1)] },
+      }, fresh.revision);
+    });
 
     it('keeps touches on the preview scroller when a WebView ignores inert', async () => {
       const { page, fixture, root } = await renderPage();
