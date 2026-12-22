@@ -1,4 +1,4 @@
-import { parseConsoleLink } from '../../../core/services/device-console.service';
+import { consoleLinkUnavailable, enteredShare, openPastedInvitation } from '../../../core/services/share-paste';
 import { ServiceRegion } from '../../../configs/service-region.config';
 import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { Router, RouterModule } from '@angular/router';
@@ -597,6 +597,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
   private async presentInvitationDialog(): Promise<void> {
     const current = this.scope();
+    let opening = false;
     const alert = await this.alerts.create({
       header: this.text('PASTE'),
       message: this.text('PERMISSIONS'),
@@ -605,21 +606,28 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         { text: this.text('CANCEL'), role: 'cancel' },
         {
           text: this.text('OPEN'),
-          handler: (data: { code?: string }) => {
-            if (!current()) return;
-            const consoleToken = parseConsoleLink(data.code);
-
-            if (consoleToken) { void this.nav.navigateForward('/s/' + consoleToken); return true; }
-
-            if (!this.invitation.stage(data.code ?? '')) {
+          handler: async (data: { code?: string }) => {
+            if (!current() || opening || this.visibility?.active.value === false) return false;
+            const link = enteredShare(data.code, environment.consoleWebBaseUrl);
+            if (!link) {
               void this.notices.showToast(this.text('INVALID'));
-
+              return false;
+            }
+            if (link.kind === 'console' && !environment.deployment.consoleLinks) {
+              void this.notices.showToast(consoleLinkUnavailable);
               return false;
             }
 
-            void this.nav.navigateForward(['/share-invitation', this.invitation.code]);
-
-            return true;
+            opening = true;
+            try {
+              const opened = link.kind === 'console'
+                ? await this.nav.navigateForward(['/s', link.token])
+                : await openPastedInvitation(this.invitation, this.nav, link.code, 'manual');
+              if (opened) return true;
+            } catch { /* Keep the dialog open for retry. */ }
+            finally { opening = false; }
+            if (current()) void this.notices.showToast(this.text('CHANGED'));
+            return false;
           },
         },
       ],

@@ -126,10 +126,21 @@ export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
     if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
 
-  login(): void {
+  async login(): Promise<void> {
+    const visit = this.visit;
+    if (!visit || this.leavingForLogin) return;
     this.leavingForLogin = true;
-
-    void this.nav.navigateForward('/login', { queryParams: { returnInvitation: this.invitation.code } });
+    let opened = false;
+    try {
+      // A pasted invitation resumes via the in-memory pending flow. Preserve
+      // the explicit return parameter only for a pre-existing code route.
+      opened = this.route.snapshot.paramMap.get('code')
+        ? await this.nav.navigateForward('/login', { queryParams: { returnInvitation: this.invitation.code } })
+        : await this.nav.navigateForward('/login');
+    } catch { /* The user can retry from the still-visible invitation. */ }
+    finally {
+      if (!opened && this.visit === visit) this.leavingForLogin = false;
+    }
   }
 
   cancel(): void {

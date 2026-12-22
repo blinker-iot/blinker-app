@@ -47,7 +47,9 @@ export class DeviceV2ShareInvitationService {
       account = next;
       epoch = data.sessionEpoch;
 
-      if (next && this.reference) void this.refresh();
+      // When login is still writing, the returning preview page refreshes
+      // after commit. A rolled-back login must never send the pasted code.
+      if (next && this.reference && data.isAuthCommitted) void this.refresh();
     });
   }
 
@@ -56,9 +58,12 @@ export class DeviceV2ShareInvitationService {
 
   // Keep a pasted invitation out of URLs, history and logs. The receiving
   // page loads the preview only after navigation succeeds.
-  preparePastedInvitation(input: string): (() => void) | undefined {
+  preparePastedInvitation(input: string, source: 'home' | 'manual' = 'home'): (() => void) | undefined {
     const code = parseShareInvitation(input);
-    if (!code || this.reference || this.busy || !this.data.isAuthCommitted || !this.data.auth?.uuid) return;
+    // Anonymous readers can explicitly enter an invitation from the login page.
+    // Never bind a paste to a replacement account still being saved.
+    const anonymous = source === 'manual' && !this.data.auth;
+    if (!code || this.reference || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
     const generation = ++this.generation;
     this.reference = code;
     this.previewEpoch = -1;

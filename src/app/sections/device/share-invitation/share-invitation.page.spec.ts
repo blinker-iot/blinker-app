@@ -207,9 +207,28 @@ describe('ShareInvitationPage opens only current accepted devices', () => {
   });
 
   it('preserves pending input for login, but clears it when otherwise leaving the confirmation page', () => {
-    const f = fixture(); f.page.login(); f.page.ionViewDidLeave();
+    const f = fixture();
+    Object.assign(f.flow, { code: 'A'.repeat(43) });
+    f.page.login(); f.page.ionViewDidLeave();
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/login');
     expect(f.flow.clear).not.toHaveBeenCalled();
     f.page.ionViewWillEnter(); f.page.ionViewDidLeave(); expect(f.flow.clear).toHaveBeenCalledOnce();
+  });
+
+  it('does not retain a pasted code after a cancelled login transition followed by back', async () => {
+    const f = fixture();
+    f.nav.navigateForward.mockResolvedValueOnce(false);
+    await f.page.login();
+    f.page.ionViewDidLeave();
+    expect(f.flow.clear).toHaveBeenCalledOnce();
+  });
+
+  it('preserves the explicit return flow for a pre-existing code route', async () => {
+    const f = fixture(), code = 'A'.repeat(43);
+    f.route.snapshot.paramMap.get.mockReturnValue(code);
+    Object.assign(f.flow, { code });
+    await f.page.login();
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/login', { queryParams: { returnInvitation: code } });
   });
 
   it('does not clear a successor invitation during the old page transition', () => {

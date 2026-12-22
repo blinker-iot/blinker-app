@@ -12,8 +12,9 @@ import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deplo
 
 describe('ShareManagerPage input and inventory', () => {
   const originalDeployment = environment.deployment;
+  const originalWebBase = environment.consoleWebBaseUrl;
   beforeEach(() => { environment.deployment = localCapabilities; });
-  afterEach(() => { environment.deployment = originalDeployment; });
+  afterEach(() => { environment.deployment = originalDeployment; environment.consoleWebBaseUrl = originalWebBase; });
   const overview = JSON.parse(readFileSync(resolve('public/i18n/zh_cn/zh_cn.json'), 'utf8')).SHARE_OVERVIEW;
   const language = {
     instant: (key: string, args?: { name: string }) => overview[key.split('.')[1]].replace('{{name}}', args?.name ?? ''),
@@ -30,13 +31,14 @@ describe('ShareManagerPage input and inventory', () => {
     const notices = { showToast: vi.fn() };
     const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
       onDidDismiss: async () => ({ role: 'confirm' }) }) };
-    const invitation = { stage: vi.fn().mockReturnValue(true), stageDirected: vi.fn().mockReturnValue(true), code: 'A'.repeat(43) };
-    const nav = { navigateForward: vi.fn() };
+    const abandon = vi.fn();
+    const invitation = { stage: vi.fn(), preparePastedInvitation: vi.fn().mockReturnValue(abandon), stageDirected: vi.fn().mockReturnValue(true) };
+    const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
     const bookmarks = { load: vi.fn(), remove: vi.fn() };
     const active = new BehaviorSubject(true), cd = { markForCheck: vi.fn() };
     const page = new ShareManagerPage(sharing as any, data, users as any, alerts as any, notices as any,
       invitation as any, nav as any, bookmarks as any, cd as any, language as any, router, { active } as any);
-    return { page, sharing, data, alerts, invitation, nav, notices, users, active, cd };
+    return { page, sharing, data, alerts, invitation, nav, notices, users, active, cd, abandon };
   }
   function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -664,8 +666,9 @@ describe('ShareManagerPage input and inventory', () => {
     expect(f.page.invitationError).toBe('');
     expect(f.page.receivedDevices).toEqual([shared]);
     await f.page.showAcceptInvitation();
-    f.alerts.create.mock.calls[0][0].buttons[1].handler({ code: 'diandeng://share/' + 'A'.repeat(43) });
-    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/share-invitation', 'A'.repeat(43)]);
+    await f.alerts.create.mock.calls[0][0].buttons[1].handler({ code: 'diandeng://share/' + 'A'.repeat(43) });
+    expect(f.invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith('A'.repeat(43), 'manual');
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
   });
   it('keeps one exit pending through repeated taps and a same-session token renewal', async () => {
     const f = fixture(), result = deferred<any>();
@@ -991,12 +994,53 @@ describe('ShareManagerPage input and inventory', () => {
     expect(f.page.tab).toBe('sharing');
     await f.page.showAcceptInvitation();
     const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
-    confirm.handler({ code: 'diandeng://share/' + 'A'.repeat(43) });
-    expect(f.invitation.stage).toHaveBeenCalledOnce();
-    expect(f.nav.navigateForward).toHaveBeenCalledWith(['/share-invitation', 'A'.repeat(43)]);
+    expect(await confirm.handler({ code: 'bad' })).toBe(false);
+    expect(await confirm.handler({ code: 'diandeng://share/' + 'A'.repeat(43) })).toBe(true);
+    expect(f.invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith('A'.repeat(43), 'manual');
+    expect(f.invitation.stage).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+    expect(f.abandon).not.toHaveBeenCalled();
     expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
-    f.invitation.stage.mockReturnValue(false); expect(confirm.handler({ code: 'bad' })).toBe(false);
-    expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+  });
+  it.each(['diandeng://console/', 'https://example.test/view/s/'])('opens a manually entered read-only link via %s without a grant', async prefix => {
+    environment.consoleWebBaseUrl = 'https://example.test/view';
+    const f = fixture(), token = 'A'.repeat(43);
+    await f.page.showAcceptInvitation();
+    const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
+    expect(await confirm.handler({ code: 'https://other.test/view/s/' + token })).toBe(false);
+    expect(await confirm.handler({ code: prefix + token })).toBe(true);
+    expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/s', token]);
+    expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+    expect(f.invitation.stage).not.toHaveBeenCalled();
+    expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+  });
+  it('keeps the paste dialog open when the deployment cannot open a read-only console', async () => {
+    environment.deployment = { ...localCapabilities, consoleLinks: false };
+    const f = fixture();
+    await f.page.showAcceptInvitation();
+    const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
+    expect(await confirm.handler({ code: 'diandeng://console/' + 'A'.repeat(43) })).toBe(false);
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('未开放多人查看'));
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+  });
+  it('keeps a bare code manual, serializes confirmation and drops only the cancelled navigation', async () => {
+    const f = fixture(), code = 'A'.repeat(43), transition = deferred<boolean>();
+    await f.page.showAcceptInvitation();
+    const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
+    f.nav.navigateForward.mockReturnValueOnce(transition.promise);
+    const attempt = confirm.handler({ code });
+    expect(await confirm.handler({ code })).toBe(false);
+    expect(f.invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith(code, 'manual');
+    transition.resolve(false);
+    expect(await attempt).toBe(false);
+    expect(f.abandon).toHaveBeenCalledOnce();
+    f.nav.navigateForward.mockRejectedValueOnce(new Error('offline'));
+    expect(await confirm.handler({ code })).toBe(false);
+    expect(f.abandon).toHaveBeenCalledTimes(2);
+    expect(await confirm.handler({ code })).toBe(true);
+    expect(f.abandon).toHaveBeenCalledTimes(2);
+    expect(f.nav.navigateForward.mock.calls).toEqual(Array(3).fill(['/share-invitation']));
   });
   it('keeps received devices usable when an owner inventory fails', async () => {
     const f = fixture(); f.data.device.list = ['own-device'];
@@ -1013,7 +1057,8 @@ describe('ShareManagerPage input and inventory', () => {
     await f.page.showAcceptInvitation();
     const confirm = f.alerts.create.mock.calls[0][0].buttons[1];
     f.data.sessionEpoch++; f.data.authDataChanged.next();
-    confirm.handler({ code: 'A'.repeat(43) });
+    expect(await confirm.handler({ code: 'A'.repeat(43) })).toBe(false);
+    expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
     expect(dismiss).toHaveBeenCalledTimes(1);
     expect(f.invitation.stage).not.toHaveBeenCalled();
     expect(f.nav.navigateForward).not.toHaveBeenCalled();

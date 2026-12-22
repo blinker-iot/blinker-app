@@ -25,7 +25,9 @@ import { LegacyCardIndex } from '../deviceblock-list/legacy-card-index';
 import { DeviceblockZone } from '../deviceblock-zone/deviceblock-zone';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2ShareInvitationService } from '../../../core/services/device-v2-share-invitation.service';
-import { pastedShare, readPastedShare, type PastedShare } from '../../../core/services/share-paste';
+import {
+  consoleLinkUnavailable, openPastedInvitation, pastedShare, readPastedShare, type PastedShare,
+} from '../../../core/services/share-paste';
 import { UserService } from '../../../core/services/user.service';
 import { wiFiProvCloudBoundary } from '../../../core/device-v2/provisioning/wifiprov-cloud-boundary';
 import { DeviceUiPort } from '../../../core/device-v2/device-ui.port';
@@ -355,7 +357,7 @@ export class TabDeviceComponent implements OnInit {
       if (!environment.deployment.consoleLinks) {
         const alert = await this.alerts.create({
           header: '这是多人查看链接',
-          message: '当前版本未开放多人查看。加入设备请让所有者发送邀请链接。',
+          message: consoleLinkUnavailable,
           buttons: ['知道了'],
         });
         if (this.canPasteShare()) await alert.present();
@@ -365,15 +367,7 @@ export class TabDeviceComponent implements OnInit {
       return this.navController.navigateForward(['/s', link.token]);
     }
     const flow = this.injector!.get(DeviceV2ShareInvitationService);
-    const abandon = flow.preparePastedInvitation(link.code);
-    if (!abandon) return false;
-    let opened = false;
-    try {
-      opened = await this.navController.navigateForward('/share-invitation');
-      return opened;
-    } finally {
-      if (!opened) abandon();
-    }
+    return openPastedInvitation(flow, this.navController, link.code, 'home');
   }
 
   async openAddPage(url: '/guide' | '/room-manager' | '/share-manager', pasted?: PastedShare): Promise<void> {

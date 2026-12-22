@@ -1,6 +1,7 @@
 import { Clipboard } from '@capacitor/clipboard';
 import { environment } from 'src/environments/environment';
-import { pastedShare, readPastedShare } from './share-paste';
+import { enteredShare, pastedShare, readPastedShare } from './share-paste';
+import { DeviceSharePage } from '../../sections/device/device-share/device-share';
 import { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
 import { TabDeviceComponent } from '../../home/components/tab-device/tab-device';
 import { Subject } from 'rxjs';
@@ -38,6 +39,24 @@ describe('home share paste', () => {
       expect(pastedShare(value, base)).toBeNull();
     }
     expect(pastedShare(base + '/s/' + code, '')).toBeNull();
+  });
+
+  it('round-trips the actual owner copy formats without widening the home parser to bare codes', () => {
+    const owner: DeviceSharePage = Object.assign(Object.create(DeviceSharePage.prototype), {
+      host: { consoleWebBaseUrl: base }, viewLink: { state: 'active', expiresAt: null, token: code },
+      displayedInvitation: { invitationCode: code, invitationId: 'test', expiresAt: Date.now() + 60000 },
+      retiredInvitationIds: new Set(),
+    });
+    for (const parse of [pastedShare, enteredShare]) {
+      expect(parse(owner.invitationLink, base)).toEqual({ kind: 'invitation', code });
+      expect(parse(owner.publicLink, base)).toEqual({ kind: 'console', token: code });
+      expect(parse(owner.publicBrowserLink, base)).toEqual({ kind: 'console', token: code });
+    }
+    expect(enteredShare('  ' + code, base)).toEqual({ kind: 'invitation', code });
+    expect(pastedShare(code, base)).toBeNull();
+    expect(enteredShare(owner.publicBrowserLink, '')).toBeNull();
+    expect(enteredShare(owner.publicBrowserLink + '?x=1', base)).toBeNull();
+    expect(enteredShare(owner.invitationLink + '#wrong', base)).toBeNull();
   });
 
   it('defers preview until arrival and never accepts, stores or puts the invitation in the route', async () => {

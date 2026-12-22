@@ -9,7 +9,8 @@ const previewFixture = {
 
 describe('one share invitation flow', () => {
   function fixture(loggedIn = true) {
-    const data: any = { auth: loggedIn ? { uuid: 'reader' } : null, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const data: any = { auth: loggedIn ? { uuid: 'reader' } : null, sessionEpoch: 1,
+      isAuthCommitted: true, authDataChanged: new Subject<void>() };
     const api = { previewInvitation: vi.fn().mockResolvedValue(previewFixture), acceptInvitation: vi.fn(), declineInvitation: vi.fn() };
     const flow = new DeviceV2ShareInvitationService(data, api as any);
     const changeAccount = (id: string | null) => {
@@ -74,6 +75,27 @@ describe('one share invitation flow', () => {
     expect(f.flow.state()).toMatchObject({ phase: 'accepted', result: { realtimeRefreshPending: true } });
     expect(f.flow.hasPending).toBe(false);
     await f.flow.accept(); expect(f.api.acceptInvitation).toHaveBeenCalledOnce();
+  });
+  it('allows anonymous manual input only, and never previews for an uncommitted replacement account', async () => {
+    const f = fixture(false), code = 'A'.repeat(43);
+    expect(f.flow.preparePastedInvitation(code)).toBeUndefined();
+    expect(f.flow.preparePastedInvitation(code, 'manual')).toBeTypeOf('function');
+    await f.flow.refresh();
+    expect(f.flow.state().phase).toBe('login');
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    f.data.isAuthCommitted = false;
+    f.changeAccount('reader'); await tick();
+    expect(f.api.previewInvitation).not.toHaveBeenCalled();
+    f.data.isAuthCommitted = true;
+    await f.flow.refresh();
+    expect(f.api.previewInvitation).toHaveBeenCalledExactlyOnceWith(code);
+    expect(f.flow.state().phase).toBe('preview');
+    expect(f.api.acceptInvitation).not.toHaveBeenCalled();
+    f.changeAccount('another');
+    expect(f.flow.hasPending).toBe(false);
+    f.data.isAuthCommitted = false;
+    expect(f.flow.preparePastedInvitation(code, 'manual')).toBeUndefined();
+    expect(f.api.previewInvitation).toHaveBeenCalledOnce();
   });
   it('preserves anonymous input across login without auto-accept and clears on logout/switch', async () => {
     const f = fixture(false); f.flow.stage('A'.repeat(43));
