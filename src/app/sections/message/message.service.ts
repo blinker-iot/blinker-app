@@ -47,7 +47,10 @@ export class MessageService {
   // A cold notification can fail after the inbox itself failed to load.
   // Dismissing the linked detail must leave the first page retry available.
   private firstPageFailure: string | null = null;
-  private firstPageLoading = false;
+  // The visible filter is committed only after its first page succeeds.
+  // A mark-all acknowledgement can arrive while a different one is loading.
+  private pendingFilters?: MessageListFilters;
+  private get firstPageLoading(): boolean { return this.pendingFilters !== undefined; }
   private nextPageLoading = false;
   // Retire the retry destination together with its banner. A later list
   // failure must never reopen (and mark read) an unrelated notification.
@@ -194,7 +197,16 @@ export class MessageService {
     await this.loadFirst();
   }
 
-  async loadFirst(filters: MessageListFilters = this.currentFilters): Promise<void> {
+  loadFirst(filters: MessageListFilters = this.currentFilters): Promise<void> {
+    return this.loadFirstPage(filters);
+  }
+
+  private get failedSwitch() {
+    const error = this.currentError;
+    return error?.retry && 'filters' in error.retry ? error : null;
+  }
+
+  private async loadFirstPage(filters: MessageListFilters, preserveSwitchRetry = false): Promise<void> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return;
 
@@ -207,10 +219,13 @@ export class MessageService {
     this.foregroundListId = this.appVisibility.active.value ? listRequestId : undefined;
     const summaryRequestId = ++this.summaryRequestId;
     this.pageChanges.clear();
-    this.firstPageLoading = true;
+    this.pendingFilters = normalizedFilters;
     this.firstPageFailure = null;
     this.nextPageLoading = false;
-    this.currentError = null;
+    // Once a switch fails, only an explicit retry should select that category.
+    // Push and mark-all can update the visible page without dismissing its retry.
+    const retained = preserveSwitchRetry ? this.failedSwitch : null;
+    this.currentError = retained;
 
     try {
       const [pageResponse, summary] = await Promise.all([
@@ -241,7 +256,8 @@ export class MessageService {
       if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
       // Commit the new selection only when its first page succeeds. Keep the
       // requested filters, including the absence of a category for “全部”.
-      this.currentError = {
+      if (retained && this.currentError !== retained) throw error;
+      this.currentError = retained ?? {
         message: this.errorMessageFor(error),
         ...(normalizedFilters.category !== this.currentFilters.category
           ? { retry: { filters: normalizedFilters } } : {}),
@@ -251,7 +267,7 @@ export class MessageService {
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
         this.pageChanges.clear();
-        this.firstPageLoading = false;
+        this.pendingFilters = undefined;
         this.foregroundListId = undefined;
         if (this.lifecycleRefreshQueued) queueMicrotask(() => this.flushLifecycleRefresh());
       }
@@ -394,11 +410,11 @@ export class MessageService {
     if (!snapshot || !this.isCurrent(context) || requestId !== this.markAllRequestId || !this.dataService.auth) return null;
     const beforeCursor = snapshot.beforeCursor;
     if (!beforeCursor) {
-      if (this.loaded) await this.refresh();
+      if (this.loaded) await this.loadFirstPage(this.pendingFilters ?? this.currentFilters, true);
       return null;
     }
 
-    this.currentError = null;
+    if (!this.failedSwitch) this.currentError = null;
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<MessageMarkAllReadResult>>(
@@ -413,9 +429,10 @@ export class MessageService {
       // A detail receipt can enable mark-all before the first page arrives.
       // Its retired request cannot apply that page or service any queued push.
       const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
+      const filters = this.pendingFilters ?? this.currentFilters;
       this.invalidateEarlierStateRequests();
       try {
-        if (refreshList) await this.refresh();
+        if (refreshList) await this.loadFirstPage(filters, true);
         else await this.refreshUnreadSummary();
       } catch {
         // The mutation succeeded. Keep its result and expose the refresh error in state.
@@ -423,7 +440,9 @@ export class MessageService {
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      this.currentError = { message: this.errorMessageFor(error) };
+      this.currentError = this.failedSwitch
+        ? { message: '请重试切换分类。全部已读状态待确认。', retry: this.failedSwitch.retry }
+        : { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -476,7 +495,7 @@ export class MessageService {
     this.currentFilters = { limit: 15 };
     this.loaded = false;
     this.firstPageFailure = null;
-    this.firstPageLoading = false;
+    this.pendingFilters = undefined;
     this.nextPageLoading = false;
     this.currentError = null;
   }
@@ -617,7 +636,7 @@ export class MessageService {
     }
     this.lifecycleRefreshQueued = undefined;
     if (!this.isCurrent(queued.context) || (queued.current && !queued.current()) || !this.canRefreshInBackground()) return;
-    void this.refresh().catch(() => undefined);
+    void this.loadFirstPage(this.pendingFilters ?? this.currentFilters, true).catch(() => undefined);
   }
 
   private counterUnavailable(error: unknown): boolean {
@@ -648,7 +667,7 @@ export class MessageService {
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    if (!silent && owner === this.detailRevision) this.currentError = null;
+    if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = null;
     try {
       const summary = await this.fetchSummary();
       if (!this.isCurrent(context)) return null;
@@ -663,7 +682,7 @@ export class MessageService {
       if (!this.isCurrent(context)) return null;
       if (requestId === this.summaryRequestId) {
         if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
-        if (!silent && owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
+        if (!silent && owner === this.detailRevision && !this.failedSwitch) this.currentError = { message: this.errorMessageFor(error) };
       }
       throw error;
     }
@@ -825,7 +844,7 @@ export class MessageService {
     this.foregroundListId = undefined;
     this.listRequestId += 1;
     this.summaryRequestId += 1;
-    this.firstPageLoading = false;
+    this.pendingFilters = undefined;
     this.nextPageLoading = false;
   }
 

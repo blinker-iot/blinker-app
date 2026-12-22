@@ -467,6 +467,89 @@ describe('MessagePage with MessageService', () => {
   });
 
   it.each([
+    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: false },
+    { order: 'switch-first', to: undefined, emptySnapshot: false, failReload: false },
+    { order: 'switch-first', to: 'device_alarm', emptySnapshot: true, failReload: false },
+    { order: 'mark-first', to: 'device_alarm', emptySnapshot: false, failReload: true },
+  ] as const)('keeps the pending filter when mark-all wins ($order, empty=$emptySnapshot, offline=$failReload)',
+    async ({ order, to, emptySnapshot, failReload }) => {
+      const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
+      const late = new Subject<HttpEvent<unknown>>(), post = new Subject<HttpEvent<unknown>>();
+      try {
+        await tick();
+        await page.selectCategory('device_sharing');
+        f.server.override = req => {
+          if (req.url === api.MARK_ALL_READ) return post;
+          if (req.url !== api.COLLECTION) return;
+          categories.push(req.params.get('category'));
+          if (categories.length === 1) return late;
+          if (categories.length === 2 && failReload) return throwError(() => new HttpErrorResponse({ status: 0 }));
+          const fresh = { ...item('fresh'), category: req.params.get('category') ?? 'system', readAt: 1001, unread: false };
+          return of(response({ items: [fresh], nextCursor: null }));
+        };
+        const first = order === 'mark-first' ? page.markAllRead() : page.selectCategory(to);
+        await tick();
+        if (emptySnapshot) f.server.items = [];
+        const second = order === 'mark-first' ? page.selectCategory(to) : page.markAllRead();
+        await tick();
+        f.server.items = [];
+        if (!emptySnapshot) post.next(response({ marked: 1, readAt: 1001 }));
+        await tick();
+        late.next(response({ items: [item('stale')], nextCursor: 'old-page' }));
+        await Promise.all([first, second]);
+        expect(categories).toEqual([to ?? null, to ?? null]);
+        if (failReload) {
+          expect(f.service.categoryFilter).toBe('device_sharing');
+          expect(page.listError).toContain('设备报警');
+          expect(page.messages[0].id).toBe('first');
+          // A delivery may reconcile the visible rows, not discard the user's retry.
+          f.messageIds$.next('fresh');
+          await tick();
+          expect(categories[2]).toBe('device_sharing');
+          expect(page.listError).toContain('设备报警');
+          await page.loadFirst('list');
+          expect(categories[3]).toBe(to);
+        }
+        expect(f.service.categoryFilter).toBe(to);
+        expect(page.messages.map(row => row.id)).toEqual(['fresh']);
+        expect(page.unreadTotal).toBe(0);
+        expect(f.service.nextCursor).toBeNull();
+        expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(emptySnapshot ? 0 : 1);
+      } finally { page.ngOnDestroy(); f.service.reset(); }
+    });
+
+  it.each(['success', 'failure'] as const)('retains a failed filter retry through a later mark-all %s', async outcome => {
+    const f = inbox(), page = f.enter(), categories: (string | null)[] = [];
+    const post = new Subject<HttpEvent<unknown>>();
+    try {
+      await tick();
+      f.server.override = req => {
+        if (req.url === api.MARK_ALL_READ) return post;
+        if (req.url === api.COLLECTION) categories.push(req.params.get('category'));
+      };
+      const marking = page.markAllRead();
+      await tick();
+      f.server.online = false;
+      await page.selectCategory('device_alarm');
+      expect(page.listError).toContain('设备报警');
+      f.server.online = true;
+      if (outcome === 'success') {
+        f.server.items = [{ ...item('first'), unread: false, readAt: 1001 }];
+        post.next(response({ marked: 1, readAt: 1001 }));
+      } else post.error(new HttpErrorResponse({ status: 503 }));
+      await marking;
+      expect(f.service.categoryFilter).toBeUndefined();
+      expect(page.messages[0].unread).toBe(outcome === 'failure');
+      expect(page.listError).toContain('设备报警');
+      expect(categories).toEqual(outcome === 'success' ? ['device_alarm', null] : ['device_alarm']);
+      await page.loadFirst('list');
+      expect(f.service.categoryFilter).toBe('device_alarm');
+      expect(page.listError).toBe('');
+      expect(f.calls.filter(call => call.method === 'POST')).toHaveLength(1);
+    } finally { page.ngOnDestroy(); f.service.reset(); }
+  });
+
+  it.each([
     { from: 'device_sharing', to: 'device_alarm', label: '设备报警', empty: true },
     { from: 'device_alarm', to: 'device_sharing', label: '分享', empty: false },
     { from: 'device_alarm', to: undefined, label: '全部', empty: false },
