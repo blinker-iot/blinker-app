@@ -65,11 +65,13 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private memberWatch?: Subscription;
   private memberCursor = 0;
   private readonly pollRetries = new OwnerPollRetries();
+  private visibleOwners = new WeakSet<DeviceV2OwnerShares>();
   private ownerWake?: { current: () => boolean; remaining: Set<string>; loadGeneration: number };
   private readonly removedVersions = new Map<string, Map<string, number>>();
   private receivedRead?: object;
   private receivedWake?: () => boolean;
   private receivedRetry?: { current: () => boolean; remaining: number };
+  private receivedTicks = 0;
   private retiringReceivedCards = false;
   private receiveOnEntry = false;
   private pasteOpening = false;
@@ -97,6 +99,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private inboxEpoch = -1;
   private inboxPause = 0;
   private inboxWake?: () => boolean;
+  private badgeCheck?: { current: () => boolean; remaining: number };
   private viewEpoch = 0;
   private visible = true;
   private pasteAlert?: HTMLIonAlertElement;
@@ -170,7 +173,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
       if (!active) {
         this.inboxPause++;
+        this.receivedTicks = 0;
         this.inboxWake = undefined;
+        this.badgeCheck = undefined;
+        this.visibleOwners = new WeakSet();
         this.pollRetries.clear();
       }
       this.scheduleInvitationExpiry();
@@ -215,6 +221,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   changeTab(tab: string): void {
     if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
     this.tab = tab;
+    this.visibleOwners = new WeakSet();
     this.scheduleInvitationExpiry();
     // Keep unprocessed devices, but invalidate reads from the prior tab visit
     // even when the user switches back before a request finishes.
@@ -277,7 +284,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.memberCursor = 0;
+    this.receivedTicks = 0;
+    this.visibleOwners = new WeakSet();
     this.pollRetries.clear();
+    this.badgeCheck = undefined;
     this.ownerWake = undefined;
     this.staleOwners.clear();
     this.receivedError = '';
@@ -285,16 +295,21 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private async refreshMembers(hint: boolean, active: () => boolean): Promise<void> {
+    const current = this.scope();
+    if (!current() || !active() || !this.authenticated || this.visibility?.active.value === false) return;
     if (this.tab === 'received' && !hint) {
-      // Retry a failed hint on the existing foreground ticks, with no idle polling.
       const retry = this.receivedRetry;
-      if (retry?.current() && active() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
+      if (retry?.current() && !this.loading && !this.invitationsLoading && !this.busyDeviceId) {
         await this.refreshReceived(active, retry.remaining);
+      } else if (!this.receivedDevices.length || this.receivedRead || !this.canCheckGrants()) {
+        this.receivedTicks = 0;
+      } else if (++this.receivedTicks >= 2) {
+        // A missed revocation has no local deadline. Recheck displayed grants
+        // every two foreground ticks, preserving the invitation list and cursor.
+        await this.refreshReceived(active, 'grants-only');
       }
       return;
     }
-    const current = this.scope();
-    if (!current() || !active() || !this.authenticated) return;
     const ids = this.shareableDeviceList;
     const now = Date.now();
     const pending = ids.filter(id => this.shareData.byDevice[id]?.invitations?.some(
@@ -316,9 +331,22 @@ export class ShareManagerPage implements OnInit, OnDestroy {
       await this.refreshReceived(active);
       return;
     }
-    // The inbox badge is visible even without owned devices. A hint, never
-    // an ordinary owner tick, warrants a fresh inbox without reading grants.
-    if (hint) void this.loadPendingInvitations(false, () => current() && active());
+    // The badge is visible even without owned devices. Only a failed hint
+    // gets two follow-ups on existing ticks, never an idle inbox poll.
+    if (hint && environment.deployment.directedSharing) {
+      const check = {
+        current: (): boolean => this.badgeCheck === check && current() && active(),
+        remaining: 2,
+      };
+      this.badgeCheck = check;
+      void this.loadPendingInvitations(false, check.current);
+    } else {
+      const retry = this.badgeCheck;
+      if (retry?.current() && !this.invitationsLoading && this.invitationError && retry.remaining > 0) {
+        retry.remaining--;
+        void this.loadPendingInvitations(false, retry.current);
+      }
+    }
     const wake = this.ownerWake;
     const generation = this.loadGeneration;
     const ready = () => current() && active() && generation === this.loadGeneration && this.authenticated
@@ -375,6 +403,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   }
 
   private resetReceivedRefresh(): void {
+    this.badgeCheck = undefined;
+    this.receivedTicks = 0;
     this.receivedRead = undefined;
     this.receivedWake = undefined;
     this.receivedRetry = undefined;
@@ -438,12 +468,20 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     };
   }
 
-  // A push is a hint only. Re-read both recipient endpoints without reloading
-  // every owned device or replacing a newer inventory with a delayed response.
-  private async refreshReceived(active: () => boolean = () => true, retries = 2): Promise<void> {
+  private canCheckGrants(): boolean {
+    return !this.loading && !this.invitationsLoading && !this.busyDeviceId && !this.receivedWake
+      && !this.pasteOpening && !this.pasteAlert;
+  }
+
+  // A push refreshes both endpoints. The slower grants-only check never
+  // queues work behind a user action or consumes the inbox retry budget.
+  private async refreshReceived(active: () => boolean = () => true, retries: number | 'grants-only' = 2): Promise<void> {
     const current = this.scope();
-    const ready = () => current() && active() && this.authenticated && this.tab === 'received';
+    const pause = this.inboxPause;
+    const ready = () => current() && active() && this.authenticated && this.tab === 'received'
+      && (retries !== 'grants-only' || (pause === this.inboxPause && this.canCheckGrants()));
     if (!ready()) return;
+    this.receivedTicks = 0;
     if (this.loading || this.invitationsLoading || this.receivedRead || this.busyDeviceId) {
       this.receivedWake = ready;
       return;
@@ -451,7 +489,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.receivedRetry = undefined;
     const request = this.receivedRead = {};
     const valid = () => this.receivedRead === request && ready();
-    const invitations = this.loadPendingInvitations(false, valid);
+    const invitations = retries === 'grants-only' ? undefined : this.loadPendingInvitations(false, valid);
     let failed = false;
     try {
       const apply = await this.prepareReceivedUpdate(valid);
@@ -468,7 +506,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     } finally {
       await invitations;
       if (this.receivedRead === request) {
-        if (ready() && retries > 0 && (failed || this.invitationError)) {
+        if (typeof retries === 'number' && ready() && retries > 0 && (failed || this.invitationError)) {
           this.receivedRetry = { current: ready, remaining: retries - 1 };
         }
         this.receivedRead = undefined;
@@ -548,6 +586,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     if (!environment.deployment.directedSharing || this.visibility?.active.value === false || !current()) return;
     if (this.inboxEpoch !== this.dataService.sessionEpoch) this.clearInbox();
     if (!this.dataService.auth?.uuid || (more && (!this.invitationCursor || this.invitationsLoading))) return;
+    if (this.badgeCheck?.current !== current) this.badgeCheck = undefined;
     if (this.invitationsLoading) {
       this.inboxWake = current;
       return;
@@ -571,9 +610,11 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         : page.items;
 
       this.invitationCursor = page.nextCursor;
+      if (this.badgeCheck?.current === current) this.badgeCheck = undefined;
     } catch {
       if (valid()) {
         this.invitationError = this.text('INVITES_FAILED');
+        if (this.badgeCheck?.current === current && !this.badgeCheck.remaining) this.badgeCheck = undefined;
       }
     } finally {
       if (epoch === this.dataService.sessionEpoch && generation === this.inboxGeneration) {
@@ -762,6 +803,9 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private ownerSnapshot(next: DeviceV2OwnerShares, before?: DeviceV2OwnerShares): DeviceV2OwnerShares {
     const removed = this.removedVersions.get(next.logicalDeviceId) ?? new Map<string, number>();
     const snapshot = reconcileOwnerShares(next, before, removed);
+    if (this.visible && this.tab === 'sharing' && this.visibility?.active.value !== false) {
+      this.visibleOwners.add(snapshot);
+    }
     this.pollRetries.clear(next.logicalDeviceId);
     if (removed.size) this.removedVersions.set(next.logicalDeviceId, removed);
     else this.removedVersions.delete(next.logicalDeviceId);
@@ -795,6 +839,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
 
     const wake = this.ownerWake;
     const initial = { ...this.shareData.byDevice };
+    const observed = this.visibleOwners;
     const owners = this.shareableDeviceList;
 
     try {
@@ -817,7 +862,10 @@ export class ShareManagerPage implements OnInit, OnDestroy {
           return;
         }
         byDevice[id] = this.ownerSnapshot(result.value, initial[id]);
-        if (manual && !joined && hasNewShareMember(initial[id], byDevice[id])) joined = id;
+        // A session renewal may confirm a new member before the push sweep.
+        // Compare only against an owner read shown during this foreground visit.
+        const shown = observed === this.visibleOwners && observed.has(initial[id]);
+        if (!joined && (manual || shown) && hasNewShareMember(initial[id], byDevice[id])) joined = id;
         this.staleOwners.delete(id);
         // A newer push replaces the sweep and must still get its own read.
         if (wake && this.ownerWake === wake) wake.remaining.delete(id);
