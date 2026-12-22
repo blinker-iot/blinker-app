@@ -56,7 +56,9 @@ export const routes: Routes = [
     ],
   },
   { path: 'login', loadComponent: () => import('./sections/login/login').then(m => m.LoginPage) },
-  { path: 'view/gis', loadComponent: () => import('./sections/gis/gis.page').then(m => m.GisPage) },
+  // Temporarily hide the standalone map product, including saved deep links.
+  // Device location settings and their data remain available independently.
+  { path: 'view/gis', redirectTo: '/home/device', pathMatch: 'full' },
   { path: 'legacy-device-migration', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),
     canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()] },
   { path: 'legacy-device-migration/:collection/:sourceId', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),

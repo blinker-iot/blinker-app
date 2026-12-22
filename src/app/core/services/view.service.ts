@@ -53,6 +53,8 @@ import {
 export class ViewService {
   private notificationAttempt = 0;
   private activeTheme: AppTheme = "light";
+  private systemBarsTail: Promise<void> = Promise.resolve();
+  private observingSystemBars = false;
   viewMode = "home";
   swipeEnable = true;
   menuSwipeEnable = false;
@@ -89,6 +91,7 @@ export class ViewService {
   }
 
   async init() {
+    this.observeSystemBars();
     this.listenBackButton();
     this.checkShortcut();
     // ScreenOrientation.lock({ type: OrientationType.Portrait });
@@ -123,16 +126,28 @@ export class ViewService {
   private applyTheme(theme: AppTheme): void {
     this.activeTheme = theme;
 
-    const isDark = theme === "dark";
-
     applyThemeToDocument(theme);
 
-    if (this.platform.is("hybrid")) {
-      void SystemBars.setStyle({
-        bar: SystemBarType.StatusBar,
-        style: isDark ? SystemBarsStyle.Dark : SystemBarsStyle.Light,
-      });
-    }
+    this.refreshSystemBars();
+  }
+
+  private refreshSystemBars(): void {
+    if (!this.platform.is('hybrid')) return;
+    // Native calls can settle out of order. Always apply the latest App theme
+    // through one queue, independently of an individual device panel skin.
+    this.systemBarsTail = this.systemBarsTail.catch(() => undefined).then(async () => {
+      await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
+        style: this.activeTheme === 'dark' ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
+    }).catch(() => undefined);
+  }
+
+  private observeSystemBars(): void {
+    if (!this.platform.is('hybrid') || this.observingSystemBars) return;
+    this.observingSystemBars = true;
+    void App.addListener('appStateChange', ({ isActive }) => {
+      if (isActive) this.refreshSystemBars();
+    }).catch(() => { this.observingSystemBars = false; });
+    this.refreshSystemBars();
   }
 
   listenBackButton() {
@@ -191,34 +206,7 @@ export class ViewService {
 
           this.navCtrl.navigateRoot("/view/home");
         },
-      }, {
-        text: "地理视图",
-        handler: () => {
-          this.viewMode = "gis";
-
-          this.navCtrl.navigateRoot("/view/gis");
-        },
-      }// {
-        //   text: '卡片视图',
-        //   handler: () => {
-        //     this.viewMode = 'card'
-        //     this.navCtrl.navigateRoot('/view/card');
-        //   }
-        // },
-        // {
-        //   text: '列表视图',
-        //   handler: () => {
-        //     this.viewMode = 'list'
-        //     this.navCtrl.navigateRoot('/view/list');
-        //   }
-        // },
-        // {
-        //   text: '聚合视图',
-        //   handler: () => {
-        //     this.viewMode = 'dashboard'
-        //     this.navCtrl.navigateRoot('/view/dashboard');
-        //   }
-        // }
+      }
       ],
     });
 

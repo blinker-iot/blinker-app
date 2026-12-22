@@ -17,6 +17,14 @@ describe('Angular test environment', () => {
     expect(deviceRoute?.loadComponent).toBeTypeOf('function');
   });
 
+  it('redirects the hidden map product while retaining device location settings', () => {
+    const map = routes.find(route => route.path === 'view/gis');
+    expect(map?.redirectTo).toBe('/home/device');
+    expect(map?.pathMatch).toBe('full');
+    expect(map?.loadComponent).toBeUndefined();
+    expect(routes.find(route => route.path === 'device-manager/:id/location')?.loadComponent).toBeTypeOf('function');
+  });
+
   it('registers each home tab as a lazy child route', () => {
     const homeRoute = routes.find((route) => route.path === 'home');
     const tabRoutes = homeRoute?.children?.filter(

@@ -17,9 +17,6 @@
     } @else {
     <ion-title>{{ 'NAVIGATION.DEVICE' | translate }}</ion-title>
     <ion-buttons slot="end">
-      <ion-button class="header-action" aria-label="地理视图" title="地理视图" [routerLink]="['/view/gis']">
-        <i class="fa-light fa-map-location-dot" aria-hidden="true"></i>
-      </ion-button>
       @if (messagesAvailable) {
       <ion-button
         class="header-action notice-button"

@@ -105,6 +105,15 @@ describe('device tab rendered card editor (local account/radio/storage doubles)'
     await settled();
   });
 
+  it('hides the standalone map entry from the normal device header', async () => {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    const root: HTMLElement = fixture.nativeElement;
+    expect(root.querySelector('ion-button[aria-label="地理视图"]')).toBeNull();
+    expect(root.querySelector('a[href="/view/gis"]')).toBeNull();
+    expect(root.querySelector('ion-title')).not.toBeNull();
+  });
+
   it('leaves cached cards accessible and offers a single reload only after a confirmed hotspot close', async () => {
     const ui = TestBed.inject(DeviceUiPort);
     let pause: string | undefined = 'blocked';

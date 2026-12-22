@@ -1,3 +1,13 @@
+:host::before {
+    content: '';
+    position: fixed;
+    inset: 0 0 auto;
+    height: max(env(safe-area-inset-top, 0px), var(--ion-safe-area-top, 0px));
+    background: var(--app-status-bar-background, #f7f9fc);
+    pointer-events: none;
+    z-index: 2147483646;
+}
+
 .notice-stack {
     position: absolute;
     bottom: calc(16px + var(--ion-safe-area-bottom, 0px));
