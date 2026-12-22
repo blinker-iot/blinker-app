@@ -32,6 +32,20 @@ describe('App status bar theme', () => {
     const ports = [{}, {}, { is: (kind: string) => kind === 'hybrid' }, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}];
     return new ViewService(...(ports as unknown as ConstructorParameters<typeof ViewService>));
   }
+  it('pairs the Android cold-start backdrop and icons before syncing Capacitor, even across a theme change', async () => {
+    native.platform = 'android'; native.available = true;
+    localStorage.setItem('blinker-theme', 'dark');
+    let release!: () => void;
+    native.setTheme.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const view = create();
+    await vi.waitFor(() => expect(native.setTheme).toHaveBeenCalledWith({ dark: true }));
+    expect(SystemBars.setStyle).not.toHaveBeenCalled();
+    view.setTheme('light');
+    release(); await view['systemBarsTail'];
+    expect(native.setTheme).toHaveBeenLastCalledWith({ dark: false });
+    expect(SystemBars.setStyle).toHaveBeenCalledTimes(1);
+    expect(SystemBars.setStyle).toHaveBeenCalledWith({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Light });
+  });
   it('pairs explicit light/dark native content with the App backdrop, independent of device skin', async () => {
     const view = create(); await view['systemBarsTail'];
     expect(SystemBars.setStyle).toHaveBeenLastCalledWith({ bar: SystemBarType.StatusBar, style: SystemBarsStyle.Light });

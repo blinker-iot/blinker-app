@@ -1,9 +1,17 @@
 package tech.diandeng.iot;
 
 import org.junit.Test;
+import java.util.Collections;
 import static org.junit.Assert.*;
 
 public class BlinkerStatusBarTest {
+    @Test public void coldStartUsesOnlyTheSavedAppChoiceAndDefaultsToLight() {
+        assertFalse(BlinkerStatusBar.startupDark(Collections.emptyMap()));
+        assertFalse(BlinkerStatusBar.startupDark(Collections.singletonMap("dark", false)));
+        assertTrue(BlinkerStatusBar.startupDark(Collections.singletonMap("dark", true)));
+        assertFalse(BlinkerStatusBar.startupDark(Collections.singletonMap("dark", "invalid")));
+    }
+
     @Test public void matchesBothAppBackdrops() {
         assertEquals(0xfff7f9fc, BlinkerStatusBar.background(false));
         assertEquals(0xff071b2e, BlinkerStatusBar.background(true));

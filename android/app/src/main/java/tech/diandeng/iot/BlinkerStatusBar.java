@@ -1,16 +1,20 @@
 package tech.diandeng.iot;
 
+import android.content.Context;
+import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
+import androidx.core.view.OneShotPreDrawListener;
 import androidx.core.view.WindowCompat;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import java.util.Map;
 
 /**
  * SystemBars changes icon appearance, but its window background follows the
@@ -19,6 +23,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
  */
 @CapacitorPlugin(name = "BlinkerStatusBar")
 public final class BlinkerStatusBar extends Plugin {
+    private static final String DARK = "dark";
+    private SharedPreferences startup;
     private View decor;
     private ColorDrawable backdrop;
     private boolean dark;
@@ -26,8 +32,36 @@ public final class BlinkerStatusBar extends Plugin {
     private final View.OnLayoutChangeListener layout =
         (view, l, t, r, b, oldL, oldT, oldR, oldB) -> resize();
     private final Runnable reapply = () -> {
-        if (decor != null && !disposed) apply();
+        if (decor == null || disposed) return;
+        try {
+            apply();
+        } catch (RuntimeException unavailable) {
+            // An early window may not be attached yet. The WebView also applies its theme.
+        }
     };
+
+    static boolean startupDark(Map<String, ?> saved) {
+        return Boolean.TRUE.equals(saved.get(DARK));
+    }
+
+    @Override public void load() {
+        super.load();
+        // Only the last App choice is mirrored here. No device skin or OS night mode.
+        try {
+            startup = getContext().getSharedPreferences("blinker.status-bar", Context.MODE_PRIVATE);
+            dark = startupDark(startup.getAll());
+        } catch (RuntimeException unavailable) {
+            startup = null;
+        }
+        // Capacitor posts its own initial style first. Pair the icons and backdrop
+        // before Angular starts, then measure once more when insets are available.
+        getBridge().executeOnMainThread(() -> {
+            if (disposed || decor != null || getActivity().isDestroyed()) return;
+            decor = getActivity().getWindow().getDecorView();
+            reapply.run();
+            OneShotPreDrawListener.add(decor, reapply);
+        });
+    }
 
     static int background(boolean dark) {
         return dark ? 0xff071b2e : 0xfff7f9fc;
@@ -39,7 +73,7 @@ public final class BlinkerStatusBar extends Plugin {
 
     @PluginMethod
     public void setTheme(PluginCall call) {
-        Boolean requested = call.getBoolean("dark");
+        Boolean requested = call.getBoolean(DARK);
         if (requested == null) {
             call.reject("THEME_REQUIRED");
             return;
@@ -53,10 +87,18 @@ public final class BlinkerStatusBar extends Plugin {
                 dark = requested;
                 if (decor == null) decor = getActivity().getWindow().getDecorView();
                 apply();
-                call.resolve();
             } catch (RuntimeException unavailable) {
                 call.reject("WINDOW_UNAVAILABLE");
+                return;
             }
+            try {
+                if (startup != null && startupDark(startup.getAll()) != dark) {
+                    startup.edit().putBoolean(DARK, dark).apply();
+                }
+            } catch (RuntimeException unavailable) {
+                // A failed startup hint must not undo the current visible theme.
+            }
+            call.resolve();
         });
     }
 

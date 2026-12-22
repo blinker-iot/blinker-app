@@ -83,6 +83,10 @@
         var theme = localStorage.getItem('blinker-theme');
         if (theme === 'dark' || theme === 'light') surface.dataset.theme = theme;
       } catch (_) {}
+      // Native Android uses the App default, even when the system is dark.
+      // Leave the existing media-query fallback alone on iOS and the web.
+      if (!surface.dataset.theme && window.Capacitor && typeof window.Capacitor.getPlatform === 'function'
+          && window.Capacitor.getPlatform() === 'android') surface.dataset.theme = 'light';
       surface.hidden = false;
       var status = surface.querySelector('span');
       var timer, since, elapsed = 0;

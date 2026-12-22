@@ -147,16 +147,20 @@ export class ViewService {
     // through one queue, independently of an individual device panel skin.
     this.systemBarsTail = this.systemBarsTail.catch(() => undefined).then(async () => {
       const dark = this.activeTheme === 'dark';
-      try {
-        await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
-          style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
-      } catch {
-        // Native Android can still pair its own backdrop with the correct icons.
+      if (Capacitor.getPlatform() === 'android' && Capacitor.isPluginAvailable('BlinkerStatusBar')) {
+        try {
+          // First change both together. Setting just the icons over the previous
+          // backdrop, even for one bridge round trip, can hide the clock.
+          this.androidStatusBar ??= registerPlugin<AndroidStatusBar>('BlinkerStatusBar');
+          await this.androidStatusBar.setTheme({ dark });
+        } catch {
+          // The built-in style is still available if the native window detached.
+        }
+        if (dark !== (this.activeTheme === 'dark')) return;
       }
-      if (dark !== (this.activeTheme === 'dark') || Capacitor.getPlatform() !== 'android'
-        || !Capacitor.isPluginAvailable('BlinkerStatusBar')) return;
-      this.androidStatusBar ??= registerPlugin<AndroidStatusBar>('BlinkerStatusBar');
-      await this.androidStatusBar.setTheme({ dark });
+      // Keep Capacitor's remembered style in sync for configuration changes.
+      await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
+        style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
     }).catch(() => undefined);
   }
 
