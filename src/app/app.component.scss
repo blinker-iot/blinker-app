@@ -1,7 +1,11 @@
 :host::before {
     content: '';
     position: fixed;
-    inset: 0 0 auto;
+    // WebView 80 ignores inset and would collapse this empty layer to 0px.
+    top: 0;
+    left: 0;
+    right: 0;
+    height: var(--ion-safe-area-top, 0px);
     height: max(env(safe-area-inset-top, 0px), var(--ion-safe-area-top, 0px));
     background: var(--app-status-bar-background, #f7f9fc);
     pointer-events: none;

@@ -380,6 +380,21 @@ try {
     return css && css.sheet && css.media === 'all';
   });
   await page.evaluate(() => document.fonts.ready.then(() => true));
+  // Exercise the compiled safe-area styles without making a device connection.
+  const strip = await page.evaluate(() => {
+    const root = document.documentElement;
+    const key = '--safe-area-inset-top';
+    const before = root.style.getPropertyValue(key);
+    try {
+      root.style.setProperty(key, '29px');
+      const bg = getComputedStyle(document.querySelector('app-root'), '::before');
+      return [bg.top, bg.left, bg.width, bg.height, bg.pointerEvents, innerWidth];
+    } finally {
+      if (before) root.style.setProperty(key, before);
+      else root.style.removeProperty(key);
+    }
+  });
+  assert.deepEqual(strip.slice(0, 5), ['0px', '0px', strip[5] + 'px', '29px', 'none']);
   // Older WebViews may lay out buttons as a block even with display:grid.
   const methods = await page.evaluate(() => [...document.querySelectorAll('.social-btn')].map(btn => {
     const icon = btn.querySelector('i').getBoundingClientRect();

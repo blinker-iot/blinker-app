@@ -14,6 +14,8 @@ import { Router } from "@angular/router";
 import { App } from "@capacitor/app";
 
 import {
+  Capacitor,
+  registerPlugin,
   SystemBars,
   SystemBarsStyle,
   SystemBarType,
@@ -46,6 +48,10 @@ import {
   saveTheme,
 } from "../theme/theme";
 
+interface AndroidStatusBar {
+  setTheme(options: { dark: boolean }): Promise<void>;
+}
+
 @Injectable({
   providedIn: "root",
 })
@@ -55,6 +61,7 @@ export class ViewService {
   private activeTheme: AppTheme = "light";
   private systemBarsTail: Promise<void> = Promise.resolve();
   private observingSystemBars = false;
+  private androidStatusBar?: AndroidStatusBar;
   viewMode = "home";
   swipeEnable = true;
   menuSwipeEnable = false;
@@ -136,8 +143,17 @@ export class ViewService {
     // Native calls can settle out of order. Always apply the latest App theme
     // through one queue, independently of an individual device panel skin.
     this.systemBarsTail = this.systemBarsTail.catch(() => undefined).then(async () => {
-      await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
-        style: this.activeTheme === 'dark' ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
+      const dark = this.activeTheme === 'dark';
+      try {
+        await SystemBars.setStyle({ bar: SystemBarType.StatusBar,
+          style: dark ? SystemBarsStyle.Dark : SystemBarsStyle.Light });
+      } catch {
+        // Native Android can still pair its own backdrop with the correct icons.
+      }
+      if (dark !== (this.activeTheme === 'dark') || Capacitor.getPlatform() !== 'android'
+        || !Capacitor.isPluginAvailable('BlinkerStatusBar')) return;
+      this.androidStatusBar ??= registerPlugin<AndroidStatusBar>('BlinkerStatusBar');
+      await this.androidStatusBar.setTheme({ dark });
     }).catch(() => undefined);
   }
 
