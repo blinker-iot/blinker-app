@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -11,6 +11,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 // --ai-preview covers both generations of the layout designer with fixture replies only.
+const bleFirst = args.at(-1) === '--paired-ble-first';
+const testPair = bleFirst || args.at(-1) === '--paired-directory';
+if (testPair) args.pop();
 const testFirst = args.at(-1) === '--first-device';
 const testPaste = args.at(-1) === '--sharing-preview';
 if (testFirst || testPaste) args.pop();
@@ -24,7 +27,8 @@ let screenQueries = 0;
 let finishRefresh;
 const refreshGate = new Promise(resolve => { finishRefresh = resolve; });
 const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes(args.at(-1));
-const reopenOffline = ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
+const onlyBackground = args.at(-1) === '--migration-background-offline';
+const reopenOffline = onlyBackground || ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
 let offlineGateway = false;
 let failedReceived = false;
@@ -132,6 +136,31 @@ const fixtures = new Map([
 const newId = 'device_00000000-0000-4000-8000-000000000016';
 const newPath = '/api/v2/devices/' + newId;
 const newDevice = { ...device, name: 'Guide32', logicalDeviceId: newId, deviceType: 'diy', locator: 'A'.repeat(22) };
+
+const bleName = '蓝牙副卡';
+const bindingSuffix = '/registration-binding';
+if (testPair) {
+  // Both endpoints describe the same registration. Reverse inventory order
+  // to ensure a main-card tap always opens the cloud device, not the first ID.
+  const ble = { ...device, logicalDeviceId: newId, name: bleName, cloudEnabled: false,
+    locator: 'AQEBAQEBAQEBAQEBAQEBAQ' };
+  fixtures.set('/api/v2/devices', { devices: [ble, device] });
+  fixtures.set(newPath + '/ui-config', { revision: 0 });
+  fixtures.set(newPath + '/manifest', { ...manifest, logicalDeviceId: newId });
+  fixtures.set(newPath + '/console', { ...panel, logicalDeviceId: newId, name: bleName });
+  const source = bleFirst ? newId : id;
+  const binding = {
+    rootBindingId: 'AQEBAQEBAQEBAQEBAQEBAQ', bindingRevision: 1,
+    materialOwnerLogicalDeviceId: source, sourceLogicalDeviceId: source, targetLogicalDeviceId: bleFirst ? id : newId,
+    sourceProduct: bleFirst ? 'ble_direct' : 'cloud', targetProduct: bleFirst ? 'cloud' : 'ble_direct',
+    accessEpoch: 1, adminCredentialVersion: 1, cloudCredentialVersion: 1,
+    proofKind: 'app-verified-installation-service-reconciled-v1',
+  };
+  for (const [path, logicalDeviceId] of [[api, id], [newPath, newId]]) {
+    fixtures.set(path + bindingSuffix, { contract: 'access-registration-binding-read-v1',
+      logicalDeviceId, observedAtUtc: new Date().toISOString(), state: 'committed-current', binding });
+  }
+}
 const pastedCode = 'A'.repeat(43);
 if (testFirst || testPaste) {
   const owner = fixtures.get('/api/v1/auth/me');
@@ -465,6 +494,8 @@ try {
       names.every(n => document.head.querySelectorAll('link[rel="modulepreload"][href="' + n + '"]').length === 1), deferred));
     result.deferredDeviceModules = deferred.length;
   }
+  const alternate = card + '[data-id="' + id + '"] .registered-ble';
+  if (testPair) await waitVisible(alternate);
   const home = await capture('home');
   assert.equal(home.cards.length, withSharedCard ? 2 : 1);
   assert.ok(home.cards.some(t => t.includes(name)));
@@ -492,10 +523,34 @@ try {
   result.step = 'back';
   await tap('app-device ion-back-button');
   await waitVisible(card);
+  if (testPair) await waitVisible(alternate);
   const back = await capture('back');
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, withSharedCard ? 2 : 1);
   assert.ok(back.cards.some(t => t.includes(name)));
+  if (testPair) {
+    result.step = 'open Bluetooth from a card with matching registration reads';
+    assert.ok(back.cards[0].includes('蓝牙接入'));
+    const bleRead = newPath + bindingSuffix, cloudRead = api + bindingSuffix;
+    const readCount = p => result.reads.filter(x => x === p).length;
+    const before = [readCount(bleRead), readCount(cloudRead)];
+    assert.ok(before.every(n => n > 0));
+    await tap(alternate);
+    await page.waitForFunction(path => location.pathname === path, {}, '/device/' + newId);
+    await waitVisible('app-device ion-back-button');
+    const bleDetail = await capture('alternate');
+    assert.ok(bleDetail.headings.some(t => t.includes(bleName)));
+    result.step = 'split both cards on return if only one endpoint is still bound';
+    fixtures.set(bleRead, { ...fixtures.get(bleRead), state: 'unbound', binding: null });
+    await tap('app-device ion-back-button');
+    await waitVisible(card + '[data-id="' + newId + '"]');
+    const split = await capture('split');
+    assert.equal(split.path, home.path);
+    assert.equal(split.cards.length, 2);
+    assert.ok(split.cards.some(t => t.includes(bleName)) && split.cards.some(t => t.includes(name)));
+    assert.ok(split.cards.every(t => !t.includes('蓝牙接入')));
+    assert.ok(readCount(bleRead) > before[0] && readCount(cloudRead) > before[1]);
+  }
   if (testAI) {
     result.step = 'keep AI outcomes local for the older gateway';
     await tap('ion-tab-button[tab=profile]');
@@ -788,23 +843,33 @@ try {
         footer: boxes(pending).every(b => b.bottom <= count.getBoundingClientRect().top + 1) };
     }, card, source);
     assert.deepEqual(await ordered(), { active: 1, pending: 2, after: true, footer: true });
-    result.step = 'paste a local ZIPSON canvas for a pending import with no layout';
+    result.step = onlyBackground ? 'save a picture on an otherwise empty layout' : 'paste a local ZIPSON canvas for a pending import with no layout';
     const garden = source + '[href$="' + second.sourceId + '"]';
     await tap(garden);
     await waitText(detail + ' .device-box', '这里还没有组件');
     await tap(detail + ' button.more');
-    await tap(detail + ' .original-menu button:last-child');
-    await tap(paste + ' summary');
-    await page.type(paste + ' .paste-source', draft.replace('当前温度', '花园温度'));
-    await tap(paste + ' .parse-paste');
-    await tap(paste + ' .confirm-paste');
-    await waitText(oldBoard, '花园温度');
+    const gardenPicture = origin + '/assets/img/bg/1.jpg';
+    if (onlyBackground) {
+      await tap(detail + ' button.edit-layout');
+      await tap(detail + ' .edit-background');
+      await tap(picker + ' .item[aria-label="顶部背景 1"]');
+      await tap(picker + ' .actions button:last-child');
+      await loaded(gardenPicture, false);
+    } else {
+      await tap(detail + ' .original-menu button:last-child');
+      await tap(paste + ' summary');
+      await page.type(paste + ' .paste-source', draft.replace('当前温度', '花园温度'));
+      await tap(paste + ' .parse-paste');
+      await tap(paste + ' .confirm-paste');
+      await waitText(oldBoard, '花园温度');
+    }
     await tap(detail + ' .save-layout');
     await waitVisible(detail + ' .get-key');
     await tap(detail + ' ion-back-button');
     await waitText(garden, second.snapshot.displayName);
     await tap(garden);
-    await waitText(oldBoard, '花园温度');
+    if (onlyBackground) await loaded(gardenPicture, false);
+    else await waitText(oldBoard, '花园温度');
     assert.equal(stats.create, 0);
     result.pendingCanvasReopened = true;
     await tap(detail + ' ion-back-button');
@@ -881,8 +946,14 @@ try {
         const error = el.querySelector('.notice[role=alert]');
         return error ? error.innerText : '';
       }), '');
-      await waitText(oldBoard, '花园温度');
-      assert.equal(await page.$$eval(oldBoard + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
+      if (onlyBackground) {
+        await loaded(gardenPicture, false);
+        assert.equal(await page.$$eval(oldBoard + ' fieldset', list => list.length), 0);
+        result.backgroundOnlyOffline = true;
+      } else {
+        await waitText(oldBoard, '花园温度');
+        assert.equal(await page.$$eval(oldBoard + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
+      }
       assert.equal(!!(await page.$(detail + ' .get-key')), false);
       await tap(detail + ' button.more');
       await waitText(detail + ' .original-menu', '设备资料');
