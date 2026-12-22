@@ -207,6 +207,8 @@
         </div>
       } @else if (themeTarget) {
         @if (themeDevice; as device) {
+          @let pending = canSwitchPendingTheme(device);
+          @let originalOnly = !pending && !managedDeviceId(device);
           <h1>选择设备主题</h1>
           <p class="theme-name">{{ device.snapshot.displayName || device.snapshot.deviceName || '旧设备' }}</p>
           <fieldset class="theme-options" [disabled]="openingTheme" aria-label="设备主题">
@@ -217,13 +219,24 @@
             </label>
             <label [class.chosen]="themeChoice === 'modern'">
               <i class="fa-light fa-grid-2" aria-hidden="true"></i>
-              <span>新版<small>使用新版设备界面，保留原有布局</small></span>
+              <span>新版<small>{{ pending ? '先打开新版接入设置，保留原有布局' : '保存新版主题，保留原有布局' }}</small></span>
               <input type="radio" name="theme" value="modern" [(ngModel)]="themeChoice" />
             </label>
           </fieldset>
-          <p class="theme-note">仅在本机为这台设备保存主题，可在设备详情中切换。</p>
+          <p class="theme-note" role="status">
+            主题仅保存在本机。
+            @if (device.snapshot.disabled) {
+              设备已禁用，当前只能查看旧版界面。
+            } @else if (originalOnly) {
+              暂时无法核对关联设备，先显示旧版界面。请返回首页刷新设备列表。
+            } @else {
+              可在设备详情中切换。
+            }
+          </p>
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
-          <button class="primary" type="button" [disabled]="openingTheme" (click)="openWithTheme()">保存并查看设备</button>
+          <button class="primary" type="button" [disabled]="openingTheme" (click)="openWithTheme()">{{
+            originalOnly ? '保存并查看旧版界面' : pending && themeChoice === 'modern' ? '保存并查看接入设置' : '保存并查看设备'
+          }}</button>
         } @else {
           <p class="notice" role="status">设备资料已变化，请重新选择设备。</p>
         }

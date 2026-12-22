@@ -11,7 +11,11 @@
     <header class="original-header" [class.edit-header]="editing" [attr.inert]="form || choosingSkin ? '' : null">
       @if (editing) {
         <div class="left-actions">
-          <button type="button" class="cancel-layout" aria-label="取消编辑" (click)="cancel()"><i class="fal fa-xmark"></i></button>
+          @if (studio; as request) {
+            <button type="button" class="cancel-layout" aria-label="返回编辑" (click)="closeStudio(request)"><i class="fal fa-chevron-left"></i></button>
+          } @else {
+            <button type="button" class="cancel-layout" aria-label="取消编辑" (click)="cancel()"><i class="fal fa-xmark"></i></button>
+          }
           @if (!studio && !choosingSkin) {
             <button type="button" class="toggle-keys" aria-label="显示组件键名" [attr.aria-pressed]="showKeys"
               (click)="showKeys = !showKeys"><i [class]="showKeys ? 'original-icons icon-eye-open' : 'original-icons icon-eye-close'"></i></button>
@@ -91,7 +95,8 @@
     @if (saveError) { <p class="hint save-error" role="alert">{{ saveError }}</p> }
     @if (studio; as request) {
       <app-original-ai-studio [endpoints]="request.endpoints" [active]="generationActive && canGenerate"
-        [scopeKey]="request.scopeKey" [offerApply]="true" [skin]="skin" [offline]="devicePage && !connected"
+        [scopeKey]="request.scopeKey" [offerApply]="true" [replacementWarning]="request.replacementWarning"
+        [skin]="skin" [offline]="devicePage && !connected"
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
     } @else {
       @if (cells.length) {

@@ -186,6 +186,32 @@ describe('original layout generation from visible capabilities', () => {
     t.http.expectNone(API.INTERFACE_GENERATE);
   });
 
+  it('never carries a pending replacement across a reset, failed regeneration or interruption', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.set('replacementWarning', '将覆盖组件草稿');
+    await generateOnce(t);
+    t.page.adopt();
+    t.page.reset();
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    await pending;
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    background(t, true);
+    background(t, false);
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    t.page.adopt(true);
+    expect(t.adopt).toHaveBeenCalledExactlyOnceWith(t.page.entries);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
   it.each(['prompt', 'complete', 'regenerating'])('resumes only a finished draft and prompt after app background (%s)', async state => {
     const t = await mount();
     t.page.prompt = '温度放在开关上面';

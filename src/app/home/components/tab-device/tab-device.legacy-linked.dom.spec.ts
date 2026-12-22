@@ -152,6 +152,24 @@ describe('registered imports in the home device list', () => {
     expect(f.control).not.toHaveBeenCalled();
   });
 
+  it('keeps pending imports last even when registration precedes the directory', async () => {
+    const f = await render();
+    f.data.device.list = []; f.data.deviceDataLoader.next(true);
+    const first = { ...linked, sourceId: '8'.repeat(24), logicalDeviceId: undefined };
+    const second = { ...first, sourceId: '9'.repeat(24) };
+    const other = { ...linked, sourceId: '2'.repeat(24), logicalDeviceId: 'device-b' };
+    const links = () => Array.from(f.root.querySelectorAll('a.source'), node => node.getAttribute('href'));
+    const path = (record: LegacyImportRecord) => '/legacy-device-migration/devices/' + record.sourceId;
+    f.records.next([first, other, second, linked]); await f.settle();
+    expect(links()).toEqual([other, linked, first, second].map(path));
+    expect(f.count()).toBe('共 4 个设备');
+    f.data.device.list = ['device-b']; f.data.deviceDataLoader.next(true); await f.settle();
+    expect(links()).toEqual([linked, first, second].map(path));
+    expect(f.count()).toBe('共 4 个设备');
+    expect(f.records.value).toEqual([first, other, second, linked]);
+    expect(f.control).not.toHaveBeenCalled();
+  });
+
   it('keeps a single trailing count when All has only pending imports, no cards, or enters card editing', async () => {
     const f = await render();
     const source = { ...linked, sourceId: '7'.repeat(24), logicalDeviceId: undefined };

@@ -21,7 +21,7 @@ import { markOriginalEditing } from '../../sections/device/device-uic/original-l
 import { AlertController } from '@ionic/angular';
 import type { OriginalLayoutPaste } from './original-layout-paste';
 
-type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[] };
+type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[]; replacementWarning: string };
 
 // The original Blinker listbar uses iconfont for its first-party symbols.
 const symbols: Record<string, string> = {
@@ -53,10 +53,13 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private get pendingPaste(): OriginalLayoutPasteComponent | undefined {
     return this.paste?.pendingInput && (this.canPasteFromInfo || this.canPasteInEditor) ? this.paste : undefined;
   }
+  private get hasComponentEdits(): boolean {
+    return JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved);
+  }
   get hasUnsavedChanges(): boolean {
     if (this.pendingPaste) return true;
     return this.editing && (!!this.form || !!this.choosingSkin || !!this.relocationFor
-      || JSON.stringify(this.cells.map(c => ({ index: c.index, widget: { ...c.widget, ...positions(c.grid) } }))) !== JSON.stringify(this.saved)
+      || this.hasComponentEdits
       || JSON.stringify(this.skin) !== JSON.stringify(this.savedSkin));
   }
   canDeactivate(): boolean | Promise<boolean> {
@@ -359,7 +362,11 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     if (!this.editing && !this.cells.length) this.edit();
     if (!this.editing) return;
     this.revealPreview();
-    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints() };
+    // The suspended editor keeps its draft until the user confirms replacing it.
+    const replacementWarning = this.pendingPaste
+      ? '替换后会清空尚未确认的粘贴内容，并覆盖编辑中的组件。'
+      : this.hasComponentEdits ? '替换后会丢失尚未保存的组件修改。' : '';
+    this.studio = { scopeKey: this.currentScope(), endpoints: this.visibleEndpoints(), replacementWarning };
     this.status = '';
   }
 

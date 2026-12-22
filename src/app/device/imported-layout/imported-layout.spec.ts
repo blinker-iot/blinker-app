@@ -414,12 +414,67 @@ describe('original Blinker document editing and safe endpoint binding', () => {
 
     click('.edit-header .generate-layout');
     click('app-original-ai-studio .actions button.primary');
+    expect(root.querySelector('app-original-ai-studio [role="alert"]')?.textContent).toContain('粘贴内容');
+    expect(board.cells[0].widget.key).toBe('old');
+    expect(board.editSession).toBe(session);
+    click('app-original-ai-studio .cancel-replace');
+    expect(root.querySelector('app-original-ai-studio .confirm-replace')).toBeNull();
+    click('.edit-header .cancel-layout[aria-label="返回编辑"]');
+    expect(board.editing).toBe(true);
+    expect(root.querySelector('.draft-paste details[open]')).toBe(details);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe(input);
+    expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .parsed-json')!.value).toBe(json);
+
+    click('.edit-header .generate-layout');
+    click('app-original-ai-studio .actions button.primary');
+    click('app-original-ai-studio .confirm-replace');
     expect(board.cells[0].widget.key).toBe('power');
     expect(root.querySelector<HTMLTextAreaElement>('.draft-paste .paste-source')!.value).toBe('');
     expect(root.querySelector('.draft-paste .parsed-json, .draft-paste .confirm-paste')).toBeNull();
     board.applyPastedLayout(parseOriginalLayoutPaste(input), session);
     expect(board.cells[0].widget.key).toBe('power');
     expect(localStorage.getItem(key)).toBeNull();
+    expect(generate).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('protects a manual draft on studio back and saves only the confirmed preview after retry', async () => {
+    const { record, view, root, board, click, key, enterEditor, send, generate } = await mountPasteEditor();
+    const linked = { ...record, logicalDeviceId: 'lamp' };
+    view.componentRef.setInput('record', linked);
+    view.componentRef.setInput('generationActive', true);
+    view.componentRef.setInput('generationScope', 'lamp-v1');
+    view.componentRef.setInput('endpoints', [power]);
+    view.detectChanges();
+    enterEditor();
+    board.cells[0].grid.x = 2;
+    click('.edit-header .generate-layout');
+    click('app-original-ai-studio .actions button.primary');
+    expect(root.querySelector('app-original-ai-studio [role="alert"]')?.textContent).toContain('组件修改');
+    click('.edit-header .cancel-layout');
+    expect(board.editing).toBe(true);
+    expect(board.cells[0].grid.x).toBe(2);
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.edit-header .generate-layout');
+    expect(root.querySelector('.confirm-replace')).toBeNull();
+    click('app-original-ai-studio .actions button.primary');
+    view.componentRef.setInput('endpoints', [{ ...power, value: true }]);
+    view.detectChanges();
+    click('.confirm-replace');
+    expect(board.cells[0].widget.key).toBe('power');
+    expect(localStorage.getItem(key)).toBeNull();
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementationOnce(() => { throw Error('quota'); });
+    try { click('.save-layout'); } finally { write.mockRestore(); }
+    expect(board.editing).toBe(true);
+    expect(board.cells[0].widget.key).toBe('power');
+    expect(localStorage.getItem(key)).toBeNull();
+    click('.save-layout');
+    view.componentRef.setInput('record', { ...linked });
+    view.detectChanges();
+    expect(board.customized).toBe(true);
+    expect(board.cells[0].widget.key).toBe('power');
+    expect(record.snapshot.layout.data.dashboard[0].key).toBe('old');
     expect(generate).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
     view.destroy();

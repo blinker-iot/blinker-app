@@ -1,0 +1,118 @@
+import assert from 'node:assert/strict';
+
+// The browser has no external network. Answer only the two explicit generation
+// paths and keep all other writes behind the harness's default rejection.
+export function createPreviewFixture({ panel, id, fixtures, api }) {
+  panel.capabilities.canEditConsole = true;
+  fixtures.set('/api/v1/credits/me', { available_micros: 2000000, balance_micros: 2000000, reserved_micros: 0 });
+  fixtures.set(api + '/console-link', { publicAccessEnabled: false, link: null });
+  const counts = { workflow: 0, generate: 0 };
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+
+  async function reply(request, path, headers) {
+    assert.ok(['/api/v1/interface/workflow', '/api/v1/interface/generate'].includes(path));
+    const old = path.endsWith('/generate');
+    const input = JSON.parse(request.postData());
+    assert.equal(input.mode, 'component');
+    assert.equal(request.postData().includes(id), false);
+    const source = old ? input.widgets : input.manifest;
+    assert.ok(source.length >= 2);
+    const call = ++counts[old ? 'generate' : 'workflow'];
+    assert.ok(call <= (old ? 2 : 3));
+    const widgets = source.map(({ id }, i) => ({
+      id, title: (old ? '旧读数' : '新读数') + (i + 1), width: 4,
+      ...(old ? { emphasized: false } : { type: 'value', variant: 'number', appearance: 'default' }),
+    }));
+    if (call === 2) widgets[1].id = old ? 'undeclared-widget' : widgets[0].id;
+    const proposal = { summary: '离线验证', widgets };
+    const body = old ? JSON.stringify({ type: 'complete', data: proposal }) :
+      ['draft', 'complete'].map(type => JSON.stringify({ type, round: 1, data: { proposal } })).join('\n');
+    if (call === 3) {
+      await gate;
+      // Chromium can already have dropped the intercepted request on abort.
+      if (request.isInterceptResolutionHandled?.()) return;
+    }
+    await request.respond({ status: 200, headers: { ...headers, 'Content-Type': 'application/x-ndjson' }, body });
+  }
+
+  async function exercise({ page, result, tap, waitVisible }) {
+    result.ai = counts;
+    result.step = 'open layout settings';
+    await tap('app-device ion-button .fa-circle-ellipsis');
+    await tap('button.menu-row .fa-pen-ruler');
+    result.step = 'choose AI layout';
+    await tap('.method-item--ai');
+    const current = '.preview-section';
+    const old = 'app-original-ai-studio';
+    const savedDraft = () => page.evaluate(() => Object.keys(localStorage)
+      .filter(key => key.startsWith('blinker:native-original-layout:1:'))
+      .map(key => localStorage.getItem(key)?.includes('旧读数1')));
+    assert.deepEqual(await savedDraft(), []);
+    const has = (s, t) => page.waitForFunction((s, t) => Array.from(document.querySelectorAll(s))
+      .some(e => e.offsetWidth && e.innerText.includes(t)), {}, s, t);
+    result.step = 'preview generated components';
+    await waitVisible(current + ' .cell');
+    await tap('.generate-button');
+    await has(current + ' .cell', '新读数1');
+    await waitVisible('.apply-bar .apply-button:last-child');
+    result.step = 'duplicate binding must retain last preview';
+    await tap('.generate-button');
+    await has('.generate-feedback', '上一次预览已保留');
+    await has(current + ' .cell', '新读数1');
+    result.step = 'cancel delayed regeneration';
+    const pending = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/interface/workflow'));
+    await tap('.generate-button');
+    await pending;
+    await tap('.preview-loading button');
+    await has(current, '已停止等待');
+    release();
+    await has(current + ' .cell', '新读数1');
+    result.step = 'preview old components';
+    await tap('.component-format button:last-child');
+    await tap(old + ' .ai');
+    await has(old + ' .heading', 'AI 布局');
+    await has(old + ' app-original-board', '旧读数1');
+    result.step = 'unknown binding must retain original preview';
+    await tap(old + ' .ai');
+    await has(old + ' .notice', '上一次生成');
+    await has(old + ' app-original-board', '旧读数1');
+    result.step = 'cancel local apply and check preview';
+    await tap('.original-apply .start');
+    await waitVisible('.original-apply .confirm');
+    await tap('.original-apply .cancel');
+    await has(old + ' app-original-board', '旧读数1');
+    assert.deepEqual(await savedDraft(), []);
+    await tap('.original-apply .start');
+    await tap('.original-apply .confirm');
+    result.step = 'verify local 2.0 layout';
+    await has('app-device app-original-board', '旧读数1');
+    assert.deepEqual(await savedDraft(), [true]);
+    assert.deepEqual(counts, { workflow: 3, generate: 2 });
+    const editor = 'app-device app-imported-layout';
+    const inline = editor + ' .draft-paste app-original-layout-paste';
+    const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temperature¨¨t0¨¨待确认温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    result.step = 'edit local layout and stage a ZIPSON draft';
+    await tap(editor + ' button.more');
+    await tap(editor + ' .edit-layout');
+    await tap(inline + ' summary');
+    await page.type(inline + ' .paste-source', draft);
+    await tap(inline + ' .parse-paste');
+    await has(inline + ' ul', '待确认温度');
+    await tap(editor + ' .generate-layout');
+    result.step = 'warn before replacing a pending ZIPSON draft';
+    await tap(editor + ' .actions .primary');
+    await has(editor + ' .notice[role="alert"]', '尚未确认的粘贴内容');
+    await tap(editor + ' .cancel-replace');
+    result.step = 'return from original studio without clearing the draft';
+    await tap(editor + ' .cancel-layout[aria-label="返回编辑"]');
+    await has(inline + ' ul', '待确认温度');
+    assert.equal(await page.$eval(inline + ' .paste-source', e => e.value), draft);
+    await has(editor + ' app-original-board', '旧读数1');
+    await tap(editor + ' .cancel-layout[aria-label="取消编辑"]');
+    await waitVisible(editor + ' button.more');
+    await has(editor + ' app-original-board', '旧读数1');
+    result.ai = { ...counts, confirmedOnly: true, preservedDraft: true };
+  }
+  return { exercise, reply };
+}

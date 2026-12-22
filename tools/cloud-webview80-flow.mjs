@@ -10,6 +10,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
+// --ai-preview covers both generations of the layout designer with fixture replies only.
+const testAI = args.at(-1) === '--ai-preview';
+if (testAI) args.pop();
 const smallRecovery = args.at(-1) === '--feedback-recovery-small';
 const testRecovery = smallRecovery || args.at(-1) === '--feedback-recovery';
 const testRefresh = testRecovery || args.at(-1) === '--feedback-refresh';
@@ -123,6 +126,7 @@ const fixtures = new Map([
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
+const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api }) : null;
 const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
   : undefined;
@@ -191,6 +195,9 @@ async function intercept(request) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (ai && method === 'POST' && name.startsWith('/api/v1/interface/')) {
+    return ai.reply(request, name, headers);
+  }
   if (testRefresh && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
     assert.equal(request.headers().authorization, undefined);
     screenQueries++;
@@ -401,6 +408,7 @@ try {
   assert.equal(detail.cells.length, 2);
   assert.ok(detail.offlineBanner && result.offline);
   assert.deepEqual(detail.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
+  if (ai) await ai.exercise({ page, result, tap, waitVisible });
   result.step = 'back';
   await tap('app-device ion-back-button');
   await waitVisible(card);

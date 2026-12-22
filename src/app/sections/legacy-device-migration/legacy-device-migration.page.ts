@@ -359,7 +359,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   // Registered devices switch themes on the device page. The migration
   // route must still let their owners inspect the saved original layout.
-  private canSwitchPendingTheme(record: LegacyImportRecord): boolean {
+  protected canSwitchPendingTheme(record: LegacyImportRecord): boolean {
     return record.logicalDeviceId == null && !record.previewOnly && !record.snapshot.disabled;
   }
 

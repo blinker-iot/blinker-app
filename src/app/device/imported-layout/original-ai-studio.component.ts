@@ -30,6 +30,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   @Input() active = true;
   @Input() backgrounded = false;
   @Input() offerApply = false;
+  @Input() replacementWarning = '';
   @Input() allowAi = true;
   @Input() skin: OriginalSkin = originalSkin();
   @Input() offline = false;
@@ -55,8 +56,10 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
   readonly copyMaxRows = ORIGINAL_COPY_MAX_ROWS;
   layoutRows = 0;
   private arrangement: DraftEntry[] = [];
+  confirmingReplacement?: DraftEntry[];
   get entries(): DraftEntry[] { return this.arrangement; }
   set entries(next: DraftEntry[]) {
+    this.confirmingReplacement = undefined;
     this.arrangement = next;
     this.cells = next.map(cell);
     this.layoutRows = next.reduce((height, { widget }) => Math.max(height, widget.y + widget.rows), 0);
@@ -175,6 +178,7 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
 
   async generate(): Promise<void> {
     if (this.busy || !this.source.length || !this.creditScope || !this.owner || this.owner !== this.identity()) return;
+    this.confirmingReplacement = undefined;
     this.clearCopy();
     const prompt = this.prompt.trim() || '保留所有组件，开关和操作放在前面，相关读数排在一起，使用简短的中文标题。';
     if (prompt.length > 1200 || new TextEncoder().encode(JSON.stringify(componentRequest(prompt, this.source, 'natural'))).length > 4096) {
@@ -202,8 +206,14 @@ export class OriginalAiStudioComponent implements OnChanges, OnDestroy {
     }
   }
 
-  adopt(): void {
+  adopt(confirmed = false): void {
     if (!this.offerApply || this.busy || !this.entries.length || this.owner !== this.identity()) return;
+    if (confirmed && this.confirmingReplacement !== this.entries) return;
+    if (!confirmed && this.replacementWarning) {
+      this.confirmingReplacement = this.entries;
+      return;
+    }
+    this.confirmingReplacement = undefined;
     this.accept.emit(this.entries.map(({ widget }) => ({ index: -1, widget: { ...widget } })));
   }
 

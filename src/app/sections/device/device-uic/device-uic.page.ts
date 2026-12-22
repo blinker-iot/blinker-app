@@ -351,8 +351,15 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       cloudConsole(device), this.style, bindings]);
   }
 
+  // Another screen can install a new Console without changing the visible
+  // fields. Keep this draft, but never submit its obsolete revision.
+  get aiConsoleChanged(): boolean {
+    return this.selected === 'ai' && !!this.device && cloudConsole(this.device)
+      && this.consoleRevision !== undefined && installedConsoleRevision(this.device) !== this.consoleRevision;
+  }
+
   get canApply(): boolean {
-    if (this.selected === 'ai' && !this.aiApplyScope()) return false;
+    if (this.selected === 'ai' && (this.aiConsoleChanged || !this.aiApplyScope())) return false;
     return !this.showingOriginal && this.generationActive && !!this.selected && !!this.device && this.canEdit && !this.saving && !this.generating
       && (this.selected === 'classic' || (!!this.tiles.length && this.layoutReady
         && (!cloudConsole(this.device) || this.consoleRevision !== undefined && this.consoleSession === this.data.sessionEpoch)

@@ -22,7 +22,7 @@ import { DeviceUiPort, type DeviceUiSnapshot } from '../../../core/device-v2/dev
 import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../../core/protocol/device-v2/types';
 import { DeviceV2PageLayoutService } from '../../../core/services/device-v2-page-layout.service';
 import { DevicePanelService, type DevicePanelRecord } from '../../../core/services/device-panel.service';
-import { DeviceConsoleService, type DeviceConsole } from '../../../core/services/device-console.service';
+import { DeviceConsoleService, installConsole, type DeviceConsole } from '../../../core/services/device-console.service';
 import type { BlinkerDevice } from '../../../core/model/device.model';
 
 describe('QA5 AI component generation original template ownership', () => {
@@ -1059,6 +1059,37 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.page.consoleRevision).toBe(103); expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
     expect(t.consoles.get).toHaveBeenCalledOnce(); expect(t.writes.saveCandidate).not.toHaveBeenCalled();
     expect(t.writes.saveDeviceConfig).not.toHaveBeenCalled(); expect(t.writes.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('blocks a known stale Console before sending an AI save and keeps the draft until explicit reread and apply', async () => {
+    const t = await mount(true);
+    await t.complete(t.click());
+    const draft = t.page.tiles;
+    const apply = () => t.fixture.nativeElement.querySelector('footer .apply-button:last-child') as HTMLButtonElement;
+    expect(apply().disabled).toBe(false);
+
+    // Another view installs a newer revision without changing permissions or emitting a State event.
+    t.setConsoleRevision(151);
+    installConsole(t.data.device.dict['device-a'], t.consoleRecord());
+    apply().click();
+    t.fixture.detectChanges();
+    expect(t.writes.save).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(apply().disabled).toBe(true);
+    const feedback = t.fixture.nativeElement.querySelector('.generate-feedback[role="alert"]') as HTMLElement;
+    expect(feedback.textContent).toContain('界面已在其他位置更新');
+    feedback.querySelector('button')!.click();
+    await vi.waitFor(() => expect(t.page.loading).toBe(false));
+    t.fixture.detectChanges();
+    expect(t.page.tiles).toEqual(draft);
+    expect(t.page.generated).toBe(true);
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(t.writes.save).not.toHaveBeenCalled();
+    expect(apply().disabled).toBe(false);
+    apply().click();
+    await vi.waitFor(() => expect(t.page.saving).toBe(false));
+    expect(t.writes.save).toHaveBeenCalledExactlyOnceWith('device-a', expect.anything(), 151);
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
   });
 
   it('Cloud AI conflict retains its complete draft, blocks stale apply and offers an explicit original-template read', async () => {

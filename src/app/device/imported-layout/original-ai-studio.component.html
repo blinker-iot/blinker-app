@@ -4,8 +4,10 @@
          [class.with-image]="!offerApply && !!skin.background.img && skin.headerStyle === 'dark'">
       @if (!offerApply) {
         @if (skin.background.img) {
-          <div class="preview-background" [class.full]="skin.background.isFull" [class.offline]="offline" aria-hidden="true">
-            <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+          <div class="preview-frame" aria-hidden="true">
+            <div class="preview-background" [class.full]="skin.background.isFull" [class.offline]="offline">
+              <img [src]="skin.background.img" alt="" referrerpolicy="no-referrer" />
+            </div>
           </div>
         }
         <div class="preview-heading">
@@ -54,16 +56,24 @@
       @if (offerApply) { 新版 App 的旧版界面支持 200 行，仍可采用当前布局。 }
     </p>
   }
-  <div class="actions">
-    @if (offerApply) {
-      <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
-    }
-    @if (entries.length) {
-      <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">{{ copyWithoutPhoto ? '仅复制组件' : '复制旧版配置' }}</button>
+  @if (offerApply && confirmingReplacement) {
+    <p class="notice" role="alert">{{ replacementWarning }}背景会保留，点保存才会写入本机。</p>
+    <div class="actions">
+      <button type="button" class="primary confirm-replace" (click)="adopt(true)">确认替换</button>
+      <button type="button" class="cancel-replace" (click)="confirmingReplacement = undefined">取消</button>
+    </div>
+  } @else {
+    <div class="actions">
       @if (offerApply) {
-        <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
+        <button type="button" [disabled]="busy" (click)="closed.emit()">返回编辑</button>
       }
-    }
-  </div>
-  @if (offerApply && entries.length) { <p>采用后会替换编辑中的组件，点保存才会写入本机。</p> }
+      @if (entries.length) {
+        <button type="button" class="copy" [disabled]="busy || layoutRows > copyMaxRows" (click)="copy()">{{ copyWithoutPhoto ? '仅复制组件' : '复制旧版配置' }}</button>
+        @if (offerApply) {
+          <button type="button" class="primary" [disabled]="busy" (click)="adopt()">采用布局</button>
+        }
+      }
+    </div>
+    @if (offerApply && entries.length) { <p>采用后会替换编辑中的组件，点保存才会写入本机。</p> }
+  }
 </section>
