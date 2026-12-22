@@ -114,6 +114,7 @@ export class LoginPage implements OnDestroy {
   private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
+  private expirySubscription?: Subscription;
   private codePreparation?: AbortController;
   get preparingCode(): boolean { return !!this.codePreparation; }
   sendingCode = false;
@@ -153,7 +154,10 @@ export class LoginPage implements OnDestroy {
     void this.loadGithubReturnName();
     this.visibilitySubscription = visibility.active.subscribe(active => {
       this.syncCountdown();
-      if (active) this.loginRequest?.resume?.();
+      if (active) {
+        this.showExpiryIfNeeded();
+        this.loginRequest?.resume?.();
+      }
     });
   }
 
@@ -180,15 +184,19 @@ export class LoginPage implements OnDestroy {
       this.countdownUntil.clear();
     }
     if (!this.pageVisible) {
+      this.pageVisible = true;
       this.loginStatus = '';
+      // A browser callback can finish on the existing /login route. Navigating
+      // to that same route after expiry may never trigger another Ionic entry.
+      this.expirySubscription = this.dataService.authDataChanged.subscribe(() => this.showExpiryIfNeeded());
       this.showExpiryIfNeeded();
     }
-    this.pageVisible = true;
     this.syncCountdown();
   }
 
   private showExpiryIfNeeded(): void {
-    if (!this.dataService.takeSessionExpiryNotice()) return;
+    if (!this.canPresent || !this.dataService.takeSessionExpiryNotice()) return;
+    this.cancelCodePreparation();
     this.registering = this.registrationAgreed = false;
     this.clearCodeHint();
     this.loginStatus = 'ACCOUNT.SESSION_ENDED';
@@ -199,6 +207,7 @@ export class LoginPage implements OnDestroy {
 
   ionViewWillLeave(): void {
     this.pageVisible = false;
+    this.expirySubscription?.unsubscribe();
     this.cancelCodePreparation();
     this.cancelPendingLogin();
     this.stopCountdownTimer();
@@ -208,6 +217,7 @@ export class LoginPage implements OnDestroy {
     this.destroyed = true;
     this.cancelCodePreparation();
     this.cancelPendingLogin();
+    this.expirySubscription?.unsubscribe();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }

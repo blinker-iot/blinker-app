@@ -251,6 +251,54 @@ describe('Login code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.EMAIL_LOGIN);
   });
 
+  it.each([false, true])('announces a rejected callback session on this same login route (paused: %s)', async paused => {
+    const f = await render(), data = TestBed.inject(DataService);
+    f.page.setRegistration(true);
+    f.page.registrationAgreed = true;
+    f.page.startCountdown();
+    f.enter('code', '123456'); await f.settle();
+    if (paused) f.active.next(false);
+    // Browser login completes outside LoginPage.submitLogin; there is no new route entry.
+    await data.setAuthData({ accessToken: 'test', refreshToken: 'test-refresh', tokenType: 'bearer' });
+    await data.removeAuthData('expired');
+    if (paused) {
+      expect(f.page.loginStatus).toBe('');
+      expect(f.page.code).toBe('123456');
+      vi.setSystemTime(Date.now() + 3_600_000);
+      f.active.next(true);
+    }
+    await f.settle();
+    expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.SESSION_ENDED');
+    expect(f.page.title).toBe('ACCOUNT.LOGIN');
+    expect(f.page.registrationAgreed).toBe(false);
+    expect(f.page.email).toBe('');
+    expect(f.page.code).toBe('');
+    expect(f.page.countdown).toBe(0);
+    expect(data.takeSessionExpiryNotice()).toBe(false);
+    f.enter('email', 'next@example.invalid');
+    f.active.next(false); f.active.next(true); await f.settle();
+    expect(f.page.email).toBe('next@example.invalid');
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it.each(['logout', 'offline', 'replacement'])('does not infer expiry on resume after %s', async reason => {
+    const f = await render(), data = TestBed.inject(DataService);
+    f.enter('code', '123456'); await f.settle();
+    await data.setAuthData({ accessToken: 'test', refreshToken: 'test-refresh', tokenType: 'bearer' });
+    f.active.next(false);
+    if (reason === 'logout') await data.removeAuthData();
+    else if (reason === 'offline') data.userLoadError.next(new Error('offline'));
+    else {
+      await data.removeAuthData('expired');
+      await data.setAuthData({ accessToken: 'new', refreshToken: 'new-refresh', tokenType: 'bearer' });
+    }
+    f.active.next(true); await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    expect(f.page.code).toBe('123456');
+    expect(TestBed.inject(AuthService).isLogin()).toBe(reason !== 'logout');
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
   it('offers a recovery only after storage failed, and uses it instead of sending another login', async () => {
     const f = await render(), data = TestBed.inject(DataService);
     expect(f.element.querySelector('.retry-session')).toBeNull();
