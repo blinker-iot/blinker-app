@@ -302,7 +302,7 @@ export class ServerInterceptor implements HttpInterceptor {
             prepared.context.get(GATEWAY_NO_AUTH_REPLAY) && prepared.context.get(GATEWAY_PRESERVE_CONFLICT)) {
           return throwError(() => error);
         }
-        return throwError(() => this.normalizeError(error));
+        return throwError(() => this.normalizeError(error, prepared));
       }),
       // A successful initial response or replay can also outlive logout or an
       // account switch. Ordinary token rotation leaves the session epoch intact.
@@ -654,7 +654,7 @@ export class ServerInterceptor implements HttpInterceptor {
     return throwError(() => this.sessionChangedError());
   }
 
-  private normalizeError(error: unknown): GatewayHttpError {
+  private normalizeError(error: unknown, request?: HttpRequest<unknown>): GatewayHttpError {
     if (error instanceof GatewayHttpError) return error;
     if (error instanceof TimeoutError) {
       return new GatewayHttpError({
@@ -677,6 +677,8 @@ export class ServerInterceptor implements HttpInterceptor {
     }
     const body = this.isRecord(payload) ? payload : {};
     const responseText = typeof error.error === 'string' ? error.error.trim() : '';
+    const codePost = request?.method === 'POST' &&
+      (request.url === API.AUTH.EMAIL_CODE || request.url === API.AUTH.PHONE_CODE);
     const codeValue = body['errorCode'] ?? body['code'];
     const messageValue = body['errorMessage'] ?? body['message'];
     const normalized: NormalizedHttpError = {
@@ -691,9 +693,9 @@ export class ServerInterceptor implements HttpInterceptor {
         error.headers?.get('X-Request-ID') ||
         (typeof body['requestId'] === 'string' ? body['requestId'] : undefined),
       data: body['data'],
-      retryAfterSeconds: this.parseRetryAfter(
-        error.headers?.get('Retry-After'),
-      ),
+      retryAfterSeconds: codePost
+        ? this.parseCodeDelay(error.headers?.getAll('Retry-After'))
+        : this.parseRetryAfter(error.headers?.get('Retry-After')),
     };
     return new GatewayHttpError(normalized);
   }
@@ -762,6 +764,13 @@ export class ServerInterceptor implements HttpInterceptor {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  // The code endpoints expose one decimal delay in seconds, never a date or a list.
+  private parseCodeDelay(values: string[] | null | undefined): number | undefined {
+    if (values?.length !== 1 || !/^[1-9]\d{0,3}$/.test(values[0])) return undefined;
+    const seconds = Number(values[0]);
+    return seconds <= 3600 ? seconds : undefined;
   }
 
   private parseRetryAfter(value: string | null | undefined): number | undefined {

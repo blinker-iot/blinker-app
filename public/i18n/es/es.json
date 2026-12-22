@@ -87,6 +87,7 @@
       "emailChanged": "Correo actualizado. Vuelve a iniciar sesión.",
       "codeSent": "Código enviado. Revisa tu correo.",
       "sendCodeFailed": "No se pudo enviar el código. Inténtalo más tarde.",
+      "codeRateLimited": "Demasiadas solicitudes de código. Espera a que termine la cuenta atrás para volver a intentarlo.",
       "needValidEmail": "Introduce un correo válido.",
       "needVerifyCode": "Introduce el código del correo.",
       "needValidPhone": "Introduce un número de móvil válido de China continental.",

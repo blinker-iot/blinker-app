@@ -87,6 +87,7 @@
       "emailChanged": "Email changed. Sign in again.",
       "codeSent": "Code sent. Check your email.",
       "sendCodeFailed": "Could not send the code. Try again later.",
+      "codeRateLimited": "Too many code requests. Wait for the countdown to end before trying again.",
       "needValidEmail": "Enter a valid email address.",
       "needVerifyCode": "Enter the email code.",
       "needValidPhone": "Enter a valid mainland China mobile number.",

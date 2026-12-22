@@ -87,6 +87,7 @@
       "emailChanged": "Adresse modifiée. Reconnectez-vous.",
       "codeSent": "Code envoyé. Consultez vos e-mails.",
       "sendCodeFailed": "Échec de l’envoi. Réessayez plus tard.",
+      "codeRateLimited": "Trop de demandes de code. Attendez la fin du compte à rebours avant de réessayer.",
       "needValidEmail": "Saisissez une adresse e-mail valide.",
       "needVerifyCode": "Saisissez le code reçu par e-mail.",
       "needValidPhone": "Saisissez un numéro de mobile valide de Chine continentale.",

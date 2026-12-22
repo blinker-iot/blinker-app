@@ -26,6 +26,7 @@ const accountMessages = {
   needValidPhone: '请输入有效的中国大陆手机号。',
   needSmsCode: '请输入 6 位短信验证码。',
   smsCodeSent: '短信验证码已发送。',
+  codeRateLimited: '验证码请求过于频繁，请等倒计时结束后再试。',
   phoneLoginFailed: '手机号登录失败，请检查验证码后重试。',
   phoneAccountReviewRequired: '请使用原登录方式核验账号，或联系支持。',
   emailChangeFailed: '更换邮箱失败，请检查验证码和新邮箱。',

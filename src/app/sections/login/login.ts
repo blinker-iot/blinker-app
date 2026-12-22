@@ -277,6 +277,7 @@ export class LoginPage implements OnDestroy {
     const method = this.method;
     const recipient = method === 'phone' ? this.phone : this.email;
     let validity = method === 'phone' ? SMS_VALIDITY_SECONDS : 0;
+    let retryAfterSeconds = 0;
     const epoch = this.dataService.sessionEpoch;
     const scope = captureAuthSessionScope();
     const task = this.codePreparation = new AbortController();
@@ -292,6 +293,7 @@ export class LoginPage implements OnDestroy {
         signal: task.signal,
         canSend: () => current() && this.canPresent && !this.socialPending,
         onCodeLifetime: (seconds: number) => { validity = seconds; },
+        onCodeRateLimited: (seconds: number) => { retryAfterSeconds = seconds; },
         onSending: () => {
           this.codePreparation = undefined;
           this.sendingCode = true;
@@ -302,21 +304,22 @@ export class LoginPage implements OnDestroy {
         : await this.authService.sendEmailCode(recipient, guard);
       // A hidden page retains the deadline for an accepted POST, without a timer.
       if (!current()) return;
-      if (result !== false) {
-        if (result === true) {
-          this.resetRecipientCode(method);
-          const minutes = validity % 60 === 0;
-          this.codeHints[method] = validity ? {
-            validUntil: Date.now() + validity * 1000,
-            duration: minutes ? validity / 60 : validity,
-            label: minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS',
-          } : { validUntil: 0, duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
-        }
-        this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
+      if (result === true) {
+        this.resetRecipientCode(method);
+        const minutes = validity % 60 === 0;
+        this.codeHints[method] = validity ? {
+          validUntil: Date.now() + validity * 1000,
+          duration: minutes ? validity / 60 : validity,
+          label: minutes ? 'ACCOUNT.CODE_MINUTES' : 'ACCOUNT.CODE_SECONDS',
+        } : { validUntil: 0, duration: 0, label: 'ACCOUNT.CODE_EMAIL_HINT' };
+        this.startCountdown();
+      } else if (retryAfterSeconds) {
+        // No new code was issued. Keep any previous code and its original expiry.
+        this.startCountdown(retryAfterSeconds * 1000);
       }
       if (this.canPresent && !this.loginRequest) {
         const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
-        void this.noticeService.showToast(result === true ? sent : 'sendCodeFailed');
+        void this.noticeService.showToast(result === true ? sent : retryAfterSeconds ? 'codeRateLimited' : 'sendCodeFailed');
       }
     } finally {
       if (this.codePreparation === task) this.codePreparation = undefined;

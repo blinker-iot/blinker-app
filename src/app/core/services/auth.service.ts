@@ -33,6 +33,8 @@ export interface EmailCodeGuard {
   readonly onSending: () => void;
   /** Optional validity supplied by the code endpoint, independent of resend limits. */
   readonly onCodeLifetime?: (seconds: number) => void;
+  /** A rejected delivery may still have a retry deadline. It never counts as a sent email. */
+  readonly onCodeRateLimited?: (seconds: number) => void;
 }
 
 export interface LoginGuard {
@@ -689,6 +691,7 @@ export class AuthService {
     if ('phone' in recipient && scope.region !== 'China') return false;
     const eligible = () => isAuthSessionScopeCurrent(scope)
       && (!guard || (!guard.signal.aborted && guard.canSend()));
+    let requestedCode = false;
     try {
       if (!eligible()) return false;
       const source = this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE);
@@ -717,6 +720,7 @@ export class AuthService {
       // After dispatch, wait for one authoritative response even if hidden.
       guard?.onSending();
       if (!isAuthSessionScopeCurrent(scope)) return false;
+      requestedCode = true;
       const response = await firstValueFrom('phone' in recipient
         ? this.http.post<AilyResponse<{ expires_in?: number } | null>>(API.AUTH.PHONE_CODE, {
           ...recipient, altcha, device_id: this.dataService.getInstallationId(),
@@ -729,9 +733,11 @@ export class AuthService {
       }
       return true;
     } catch (error) {
-      if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
+      // Only the delivery POST can set a resend deadline. A challenge failure cannot.
+      if (requestedCode && error instanceof GatewayHttpError && error.httpStatus === 429
         && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
-        && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        && Number.isInteger(error.retryAfterSeconds) && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        guard?.onCodeRateLimited?.(error.retryAfterSeconds);
         return { retryAfterSeconds: error.retryAfterSeconds };
       }
       return false;

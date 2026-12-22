@@ -606,6 +606,101 @@ describe('Login code production template and lifecycle', () => {
     await expectStopped(1);
   });
 
+  it('shows an email POST rate limit without reporting delivery, losing an old code or retrying', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 180 } }); await f.settle();
+    f.enter('code', '123456');
+    await vi.advanceTimersByTimeAsync(60_000); await f.settle();
+    f.notice.showToast.mockClear();
+    const emailSend = vi.spyOn(TestBed.inject(AuthService), 'sendEmailCode');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '95' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('codeRateLimited');
+    await expect(emailSend.mock.results[0].value).resolves.toBe(false);
+    expect(f.page.countdown).toBe(95);
+    expect(f.button.textContent?.trim()).toBe('01:35');
+    expect(f.page.code).toBe('123456');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_MINUTES');
+    expect(f.page.codeDuration).toBe(3);
+    f.enter('email', 'another@example.invalid'); await f.settle();
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    expect(f.button.disabled).toBe(true);
+    f.button.click(); await f.settle();
+    await vi.advanceTimersByTimeAsync(95_000); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  it('retains a limited email deadline across backgrounding without creating a new code hint', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render();
+    f.button.click();
+    const request = await f.issuedEmailRequest();
+    f.active.next(false);
+    request.flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '58' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    vi.setSystemTime(Date.now() + 57_000);
+    f.active.next(true); await f.settle();
+    expect(f.page.countdown).toBe(1);
+    expect(f.button.disabled).toBe(true);
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    await vi.advanceTimersByTimeAsync(1000); await f.settle();
+    expect(f.button.disabled).toBe(false);
+  });
+
+  it.each(['China', 'Global'] as const)('does not treat a %s challenge 429 as a code POST receipt', async region => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render(region);
+    if (region === 'China') f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '95' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    expect(f.page.countdown).toBe(0);
+    expect(f.button.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.PHONE_CODE);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  it('rejects unrelated errors and ambiguous or out-of-contract resend delays on the email endpoint', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render();
+    for (const [status, errorCode, retry] of [
+      [429, 'OTHER', '15'], [503, 'COMMON_RATE_LIMITED', '15'],
+      [429, 'COMMON_RATE_LIMITED', '0'], [429, 'COMMON_RATE_LIMITED', '3601'],
+      [429, 'COMMON_RATE_LIMITED', '1.5'], [429, 'COMMON_RATE_LIMITED', ['15', '29']],
+      [429, 'COMMON_RATE_LIMITED', new Date(Date.now() + 60_000).toUTCString()],
+    ] as [number, string, string | string[]][]) {
+      f.button.click();
+      (await f.issuedEmailRequest()).flush({ errorCode }, {
+        status, statusText: 'Rejected', headers: { 'Retry-After': retry },
+      });
+      await f.settle();
+      expect(f.page.countdown).toBe(0);
+      expect(f.button.disabled).toBe(false);
+      expect(f.notice.showToast).toHaveBeenLastCalledWith('sendCodeFailed');
+    }
+  });
+
   it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
     TestBed.configureTestingModule({ providers: [
       { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
@@ -625,7 +720,7 @@ describe('Login code production template and lifecycle', () => {
       status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '3600' },
     });
     await f.settle();
-    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('codeRateLimited');
     expect(f.page.countdown).toBe(3600);
     expect(f.button.textContent?.trim()).toBe('1:00:00');
     expect(f.button.getAttribute('aria-label')).toContain('1:00:00');
@@ -1069,6 +1164,9 @@ describe('social login page availability', () => {
     const notice = TestBed.inject(NoticeService);
     await notice.showToast('githubNeedsWechat');
     expect(show.mock.calls[0][0].message).toContain('微信');
+    await notice.showToast('codeRateLimited');
+    expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.codeRateLimited');
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ type: 'warn', message: expect.stringContaining('倒计时') }));
     instant.mockReturnValue('Sign-in failed. Try again.');
     await notice.showToast('githubLoginFailed');
     expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.githubLoginFailed');
