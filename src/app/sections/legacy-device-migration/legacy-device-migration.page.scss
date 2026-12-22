@@ -5,8 +5,8 @@ ion-title { font-size: 18px; }
 ion-title.migration-title.ios {
   padding-inline: 52px;
 }
-@media (max-width: 300px) {
-  ion-title.migration-title { font-size: 16px; }
+@media (max-width: 340px) {
+  ion-title.migration-title { font-size: 15px; }
 }
 ion-content.detail::part(scroll) { top: var(--transparent-page-content-top); }
 ion-content.original-page {
@@ -184,7 +184,42 @@ p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
 }
 .wizard .theme-note { margin-bottom: 24px; font-size: 14px; }
 .art { display: block; margin: 24px auto 0; max-width: 85%; object-fit: contain; }
-.account { width: 240px; height: min(22vh, 184px); }
+.account { width: 240px; height: min(18vh, 156px); }
+.destination {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: center;
+  min-height: 46px;
+  padding: 6px 12px;
+  margin-top: 12px;
+  border-radius: var(--blinker-radius-control);
+  background: var(--blinker-surface-active);
+  color: var(--blinker-text-primary);
+  font-size: 14px;
+  text-align: start;
+  text-decoration: none;
+  i { color: var(--ion-color-primary); }
+}
+.wizard p.sync-hint { font-size: 14px; line-height: 1.5; color: var(--blinker-text-secondary); }
+.ownership-help {
+  margin-top: 16px;
+  padding: 16px 16px 4px;
+  background: var(--blinker-surface);
+  border-radius: var(--blinker-radius-card);
+  text-align: start;
+  line-height: 1.5;
+  strong { color: var(--blinker-text-primary); }
+  p { font-size: 14px; }
+  a { display: inline-flex; align-items: center; min-height: 44px; font-size: 15px; }
+  i { margin-inline-start: 6px; }
+}
+.failure {
+  text-align: start;
+  margin-bottom: 12px;
+  p { margin: 4px 0; }
+  small { color: var(--blinker-text-secondary); user-select: text; -webkit-user-select: text; }
+}
 .saved { width: 210px; height: min(20vh, 168px); }
 form { display: flex; flex-direction: column; flex: 1; }
 // WebView 80 parses gap but only applies it to grid, not flex layouts.
@@ -276,7 +311,8 @@ ion-modal {
 @media (max-height: 740px) {
   .steps, .art, .wizard h1, .review { margin-top: 12px; }
   .wizard h2 { margin-block: 16px 8px; }
-  .account, .saved { height: 17vh; }
+  .account { height: 12vh; }
+  .saved { height: 17vh; }
   .fields { padding: 12px; margin: 12px 0; }
   .fields > .password { margin-top: 10px; }
   .progress { padding: 14px 0 7vh; }

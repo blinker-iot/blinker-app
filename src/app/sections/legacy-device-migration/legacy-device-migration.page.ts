@@ -5,7 +5,7 @@ import { environment } from 'src/environments/environment';
 import { ChangeDetectionStrategy, ChangeDetectorRef, Component, OnDestroy, ViewChild } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute, Router, RouterModule } from '@angular/router';
-import { IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
+import { AlertController, IonHeader, IonToolbar, IonButtons, IonBackButton, IonTitle, IonContent, IonModal, IonProgressBar, NavController } from '@ionic/angular/standalone';
 import { defer, map, Subscription } from 'rxjs';
 import { LegacyDeviceCard, LegacyDeviceGrid } from '../../core/components/legacy-device-card/legacy-device-card.component';
 import { MenuListComponent, type MenuListItem } from '../../core/components/menu-list/menu-list';
@@ -14,6 +14,7 @@ import {
   legacyImportPath, legacySource, canUseLegacySource, canStartLegacyCanvas,
 } from '../../core/model/legacy-import.model';
 import { DataService } from '../../core/services/data.service';
+import { accountHint } from '../../core/model/account-hint';
 import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
 import { isLogicalDeviceReferenceId } from '../../core/protocol/device-v2/logical-device-reference';
 import { LegacyImportService } from '../../core/services/legacy-import.service';
@@ -25,7 +26,7 @@ const ISSUE_LABELS: Record<string, string> = {
   source_unavailable: '来源已不可用，请重新核对旧账号设备归属',
   SOURCE_UNAVAILABLE: '来源已不可用，请重新核对旧账号设备归属',
   LEGACY_DEVICE_CONSUMED: '设备来源已注销，无法重复迁入',
-  LEGACY_DEVICE_OWNERSHIP_CONFLICT: '设备已关联其他账号，请核对归属',
+  LEGACY_DEVICE_OWNERSHIP_CONFLICT: '与首次迁入时的账号不一致',
   LEGACY_DEVICE_TARGET_UNAVAILABLE: '已接入的设备不可用，请核对状态',
   LEGACY_SAVE_UNAVAILABLE: '暂时无法保存，请稍后重试',
   PARAMETER_OWNERSHIP_UNVERIFIED: '参数归属待核对，内容未迁入',
@@ -63,6 +64,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       && this.data.sessionEpoch === this.observedEpoch && this.matchesRoute(this.selected);
   }
   canDeactivate(): boolean | Promise<boolean> {
+    if (this.confirmLeavingSync) {
+      return this.exitDecision ??= this.askToLeaveSync().finally(() => { this.exitDecision = undefined; });
+    }
     if (!this.guardOriginalEdit || !this.originalEditor) return true;
     const record = this.selected, editor = this.originalEditor;
     const result = editor.canDeactivate();
@@ -70,6 +74,66 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     return result.then(allowed => !this.guardOriginalEdit || this.selected !== record
       || this.originalEditor !== editor || allowed);
   }
+  private exitDecision?: Promise<boolean>;
+  private leaveAlert?: HTMLIonAlertElement;
+  private get confirmLeavingSync(): boolean {
+    return !this.detail && this.savingBatch && this.accountReady;
+  }
+
+  private async askToLeaveSync(): Promise<boolean> {
+    if (!this.alerts) return false;
+    const generation = this.generation;
+    try {
+      const alert = await this.alerts.create({
+        header: '设备资料正在保存',
+        message: '离开后，已保存的设备不会撤回，正在保存的这批也可能完成。请先到首页刷新核对，再决定是否重新迁入。',
+        buttons: [{ text: '留在此页', role: 'cancel' }, { text: '离开', role: 'leave' }],
+      });
+      if (generation !== this.generation || !this.confirmLeavingSync) {
+        alert.remove();
+        return generation !== this.generation;
+      }
+      this.leaveAlert = alert;
+      const dismissed = alert.onDidDismiss();
+      await alert.present();
+      if (generation !== this.generation || !this.confirmLeavingSync) await alert.dismiss(undefined, 'settled');
+      const { role } = await dismissed;
+      if (generation !== this.generation) return true;
+      if (role !== 'leave') return false;
+      // Do not dispatch later batches while the route transition is still pending.
+      this.leaveAlert = undefined;
+      this.reset();
+      return true;
+    } catch {
+      return !this.accountReady;
+    } finally {
+      this.leaveAlert = undefined;
+    }
+  }
+
+  get accountReady(): boolean {
+    const auth = this.data.auth;
+    return !!auth?.accessToken && !!auth.uuid && auth.uuid === this.observedAccount
+      && this.data.sessionEpoch === this.observedEpoch
+      && this.data.user?.id === auth.uuid;
+  }
+
+  get destination(): string {
+    if (!this.accountReady) return '请到「我的」核对新版账号';
+    const hint = accountHint(this.data.user, this.observedAccount);
+    return [hint?.tier, hint?.contact].filter(Boolean).join(' · ') || '当前登录的新版账号';
+  }
+
+  get conflicts(): number {
+    return this.syncResult?.results.filter(r => r.code === 'LEGACY_DEVICE_OWNERSHIP_CONFLICT').length ?? 0;
+  }
+
+  private readonly previewNames = new Map<string, string>();
+  failureName(result: LegacyImportSync['results'][number]): string {
+    return this.previewNames.get(result.sourceCollection + '/' + result.sourceId) || '旧设备';
+  }
+
+  savingBatch = false;
   readonly allowBle = environment.deployment.directAccess;
   phone = '';
   password = '';
@@ -123,9 +187,11 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     private readonly router: Router,
     private readonly changeDetector?: ChangeDetectorRef,
     private readonly themes?: LegacyDeviceThemeService,
+    private readonly alerts?: AlertController,
   ) {
     this.observedEpoch = data.sessionEpoch;
     this.observedAccount = data.auth?.uuid;
+    this.subscriptions.add(data.userDataLoader?.subscribe(() => this.changeDetector?.markForCheck()));
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
       if (!data.auth?.accessToken || data.sessionEpoch !== this.observedEpoch ||
         ((this.observedAccount || this.displaySource) && data.auth.uuid !== this.observedAccount)) {
@@ -135,6 +201,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       }
       this.observedEpoch = data.sessionEpoch;
       this.observedAccount = data.auth?.uuid;
+      this.changeDetector?.markForCheck();
     }));
     this.subscriptions.add(imports.displayInvalidated?.subscribe(source => {
       if (!this.displaySource || (source && !sameSource(source, this.displaySource))) return;
@@ -285,7 +352,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   async sync(): Promise<void> {
-    if (this.busy || (!this.preview && (!this.phone.trim() || !this.password))) return;
+    if (this.detail || this.busy || (this.syncResult && !this.preview)
+      || (!this.preview && (!this.phone.trim() || !this.password))) return;
+    if (!this.accountReady) {
+      this.password = '';
+      this.error = '请先到「我的」核对新版账号，再填写旧版账号。';
+      return;
+    }
     const generation = ++this.generation;
     this.busy = true;
     this.error = '';
@@ -294,16 +367,18 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.password = '';
     try {
       if (!this.preview) {
+        this.previewNames.clear();
         const first = await this.imports.preview(input);
         input.password = '';
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || !this.accountReady) return;
         this.preview = this.checkPreview(first);
       }
       while (!this.preview.previewComplete) {
         const { authorization, nextPage }: LegacyImportPreview = this.preview;
         if (nextPage === null) throw new Error('设备列表读取不完整，请重新验证');
-        const page = this.checkPreview(await this.imports.preview({ authorization, page: nextPage }));
-        if (generation !== this.generation) return;
+        const value = await this.imports.preview({ authorization, page: nextPage });
+        if (generation !== this.generation || !this.accountReady) return;
+        const page = this.checkPreview(value);
         if (page.authorization !== authorization || (page.nextPage !== null && page.nextPage <= nextPage)) {
           throw new Error('设备列表读取异常，请重新验证');
         }
@@ -317,13 +392,14 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
       let offset: number | null = this.syncResult?.nextOffset ?? 0;
       const results = this.syncResult?.results.slice() ?? [];
+      this.savingBatch = true;
       do {
         if (Date.now() >= this.preview.expiresAt) {
           this.preview = undefined;
           throw new Error('迁移授权已失效，已同步的资料会保留。请重新验证。');
         }
         const response: LegacyImportSync = await this.imports.sync(this.preview.authorization, offset);
-        if (generation !== this.generation) return;
+        if (generation !== this.generation || !this.accountReady) return;
         if (!Array.isArray(response.results) || !response.summary
           || (response.nextOffset !== null && (!Number.isSafeInteger(response.nextOffset) || response.nextOffset <= offset))) {
           throw new Error('同步响应不完整，请重试');
@@ -346,11 +422,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     } catch (error) {
       if (generation === this.generation) {
         this.error = this.message(error);
-        if (!this.preview) this.syncResult = undefined;
+        if (!this.preview && this.syncResult) this.phone = '';
       }
     } finally {
       input.password = '';
       if (generation === this.generation) {
+        this.savingBatch = false;
+        void this.leaveAlert?.dismiss(undefined, 'settled');
         this.busy = false;
         this.changeDetector?.markForCheck();
       }
@@ -498,6 +576,8 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     for (const item of value.items) {
       legacySource(item);
       if (!item.snapshot || typeof item.snapshot.displayName !== 'string') throw new Error('设备资料不完整');
+      const name = item.snapshot.displayName.trim();
+      if (name) this.previewNames.set(item.sourceCollection + '/' + item.sourceId, name.slice(0, 100));
     }
     return value;
   }
@@ -510,7 +590,19 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     if (code === 'LEGACY_CREDENTIALS_INVALID') return '旧账号手机号或密码有误，请重新输入';
     if (code === 'LEGACY_SERVICE_UNAVAILABLE') return '暂时无法连接旧点灯服务，请稍后重试';
     if (code === 'LEGACY_SYNC_BUSY') return '上次请求仍在处理中，请稍后重试';
-    if (code === 'LEGACY_SCOPE_TOO_LARGE') return '设备数量超过 5000 台，暂时无法同步';
+    if (code === 'LEGACY_SCOPE_TOO_LARGE') {
+      this.preview = undefined;
+      return '设备数量超过 5000 台，暂时无法同步';
+    }
+    if (code === 'LEGACY_PREVIEW_PAGE_INVALID' || code === 'LEGACY_PREVIEW_INCOMPLETE'
+      || code === 'LEGACY_SYNC_OFFSET_INVALID') {
+      this.preview = undefined;
+      return '同步进度已失效。已保存的资料会保留，请先在首页核对，再重新验证。';
+    }
+    if (code === 'LEGACY_DEVICE_OWNERSHIP_CONFLICT') {
+      this.preview = undefined;
+      return '请使用首次迁入时的新版账号和原点灯 2.0 账号，已迁入的设备可在首页查看。';
+    }
     if (status === 429) return '验证尝试过于频繁，请稍后重试';
     if (code === 'LEGACY_AUTH_EXPIRED' || code === 'LEGACY_AUTH_INVALID') {
       this.preview = undefined;
@@ -530,6 +622,9 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
 
   reset(): void {
     this.clearDisplay();
+    this.savingBatch = false;
+    void this.leaveAlert?.dismiss(undefined, 'reset');
+    this.previewNames.clear();
     this.backToDevices();
     this.password = '';
     this.phone = '';

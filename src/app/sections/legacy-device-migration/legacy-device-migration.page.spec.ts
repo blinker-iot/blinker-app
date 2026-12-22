@@ -17,16 +17,17 @@ const previewPage = (nextPage: number | null) => ({
   authorization: 'opaque', items: [item], issues: [], nextPage,
   previewComplete: nextPage === null, total: 1, expiresAt: Date.now() + 60000,
 });
-function harness() {
+function harness(alerts?: import('@ionic/angular/standalone').AlertController) {
   const imports = { preview: vi.fn(), sync: vi.fn(), records: new BehaviorSubject<LegacyImportRecord[]>([]),
     displayInvalidated: new Subject<LegacySource | null>() };
   const router = { lastSuccessfulNavigation: vi.fn() };
   const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
   const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+    user: { id: 'owner' }, userDataLoader: new BehaviorSubject(true),
     device: { list: [] as string[], dict: {} as Record<string, { deviceName: string; config: { isShared: boolean; disabled: boolean } }> } };
   const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
   const page = new LegacyDeviceMigrationPage(imports as any, data as any,
-    { snapshot: { paramMap: new Map() } } as any, nav as any, router as any, undefined, themes as any);
+    { snapshot: { paramMap: new Map() } } as any, nav as any, router as any, undefined, themes as any, alerts);
   page.phone = '13800000000';
   page.password = 'not-a-real-password';
   return { page, imports, data, router, nav, themes };
@@ -49,6 +50,123 @@ function pendingDetail() {
 }
 
 describe('legacy device automatic import', () => {
+  it('shows the masked receiving profile and explains a partial ownership conflict without hiding the saved card', async () => {
+    const { data, imports, page: unused, nav } = harness();
+    unused.ngOnDestroy();
+    data.user.id = '';
+    const second = { ...item, sourceId: 'b'.repeat(24), snapshot: { displayName: '花架' } };
+    imports.preview.mockResolvedValueOnce({ ...previewPage(1), total: 2 })
+      .mockResolvedValueOnce({ ...previewPage(null), total: 2, items: [second] });
+    const conflict = { sourceCollection: 'devices', sourceId: item.sourceId, code: 'LEGACY_DEVICE_OWNERSHIP_CONFLICT' };
+    imports.sync.mockResolvedValue({ results: [conflict, { record: second }], nextOffset: null,
+      summary: { total: 2, processed: 2, failed: 1, saved: 1, complete: false, incomplete: 0 } });
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideZoneChangeDetection(), provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    fixture.detectChanges();
+    expect(root.querySelector<HTMLButtonElement>('button[type=submit]')?.disabled).toBe(true);
+    expect(root.querySelector('.destination')?.textContent).toContain('核对新版账号');
+    Object.assign(data, { user: { id: 'owner', phone: '13912345678', subscriptionPlan: { status: 'active', name: 'free' } } });
+    data.userDataLoader.next(true);
+    fixture.detectChanges();
+    expect(root.querySelector('.destination')?.textContent).toContain('Free · •••• 5678');
+    expect(root.textContent).not.toContain('13912345678');
+    expect(root.textContent).toContain('全部自有设备');
+    page.phone = '13800000000';
+    page.password = 'fixture';
+    await page.sync();
+    fixture.detectChanges();
+    expect(page.conflicts).toBe(1);
+    expect(page.failureName(page.syncResult!.results[0])).toBe('Lamp');
+    expect(root.querySelector('.ownership-help')?.textContent).toContain('首次迁入的新版账号');
+    expect(root.querySelector('.ownership-help a')?.getAttribute('href')).toBe('/home/profile');
+    expect(root.querySelector('.primary')?.textContent).toContain('选择设备并设置主题');
+    expect(root.textContent).not.toContain('13800000000');
+    expect(root.textContent).not.toContain('LEGACY_DEVICE_OWNERSHIP_CONFLICT');
+    expect(imports.sync).toHaveBeenCalledOnce();
+    data.auth.uuid = 'other';
+    data.authDataChanged.next();
+    fixture.detectChanges();
+    expect(root.textContent).not.toContain('5678');
+    expect(page.syncResult).toBeUndefined();
+    fixture.destroy();
+  });
+
+  it.each(['', 'prior'])('blocks sync with a missing or mismatched profile %s', async id => {
+    const { page, data, imports } = harness();
+    data.user.id = id;
+    expect(page.accountReady).toBe(false);
+    await page.sync();
+    expect(page.password).toBe('');
+    expect(page.error).toContain('核对新版账号');
+    expect(imports.preview).not.toHaveBeenCalled();
+    expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('warns before leaving a pending save, and releases the guard when signing out', async () => {
+    let done!: (value: { role: string }) => void;
+    const answer = new Promise<{ role: string }>(resolve => { done = resolve; });
+    const alert = { present: vi.fn(), onDidDismiss: () => answer, dismiss: vi.fn(() => done({ role: 'reset' })) };
+    const create = vi.fn().mockResolvedValue(alert);
+    const { page, data, imports } = harness({ create } as any);
+    let complete!: (value: unknown) => void;
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+    const running = page.sync();
+    await vi.waitFor(() => expect(imports.sync).toHaveBeenCalledOnce());
+    const leaving = page.canDeactivate();
+    expect(page.canDeactivate()).toBe(leaving);
+    await vi.waitFor(() => expect(alert.present).toHaveBeenCalledOnce());
+    expect(create.mock.calls[0][0].message).toContain('不会撤回');
+    data.auth.accessToken = '';
+    data.authDataChanged.next();
+    expect(await leaving).toBe(true);
+    complete({ results: [], nextOffset: 1, summary: {} });
+    await running;
+    expect(imports.sync).toHaveBeenCalledOnce();
+    expect(page.syncResult).toBeUndefined();
+    page.ngOnDestroy();
+  });
+
+  it.each(['leave', 'cancel'])('respects %s before starting another batch', async role => {
+    const alert = { present: vi.fn(), onDidDismiss: async () => ({ role }), dismiss: vi.fn() };
+    const { page, imports } = harness({ create: async () => alert } as any);
+    const first = new Subject<unknown>();
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 2 });
+    imports.sync.mockReturnValueOnce(firstValueFrom(first)).mockResolvedValueOnce({
+      results: [{ record: item }], nextOffset: null, summary: { saved: 2, failed: 0 },
+    });
+    const running = page.sync();
+    await vi.waitFor(() => expect(imports.sync).toHaveBeenCalledOnce());
+    expect(await page.canDeactivate()).toBe(role === 'leave');
+    first.next({ results: [{ record: item }], nextOffset: 1, expiresAt: Date.now() + 60000, summary: { saved: 1 } });
+    await running;
+    expect(imports.sync).toHaveBeenCalledTimes(role === 'leave' ? 1 : 2);
+    expect(page.syncResult?.summary.saved).toBe(role === 'leave' ? undefined : 2);
+    page.ngOnDestroy();
+  });
+
+  it('keeps confirmed saves visible when a later page can no longer be resumed', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 2 });
+    imports.sync.mockResolvedValueOnce({ results: [{ record: item }], nextOffset: 1, expiresAt: Date.now() + 60000,
+      summary: { total: 2, processed: 1, saved: 1, failed: 0, incomplete: 0, complete: false } })
+      .mockRejectedValueOnce(new HttpErrorResponse({ status: 400, error: { errorCode: 'LEGACY_SYNC_OFFSET_INVALID' } }));
+    await page.sync();
+    expect(page.preview).toBeUndefined();
+    expect(page.step).toBe(3);
+    expect(page.syncResult?.summary.saved).toBe(1);
+    expect(page.error).toContain('重新验证');
+    await page.sync();
+    expect(imports.sync).toHaveBeenCalledTimes(2);
+    page.ngOnDestroy();
+  });
   it('guards only a current editable detail and allows exit after account loss or invalidation', async () => {
     const f = harness(), record = item as LegacyImportRecord;
     const params = convertToParamMap({ collection: record.sourceCollection, sourceId: record.sourceId });
@@ -189,7 +307,7 @@ describe('legacy device automatic import', () => {
   });
 
   it('shows only progress between the account form and the result, including when all records need review', { timeout: 20000 }, async () => {
-    const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const data = { auth: { accessToken: 'test', uuid: 'owner' }, user: { id: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
     const device: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
     const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
     const nav = { navigateForward: vi.fn().mockResolvedValue(true) };

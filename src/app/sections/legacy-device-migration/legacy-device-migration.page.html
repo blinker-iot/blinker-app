@@ -162,18 +162,23 @@
       @if (step === 1) {
         <form (ngSubmit)="sync()">
           <img class="art account" src="img/legacy-import/account.webp" alt="" />
-          <h1>验证点灯账号</h1>
-          <p>验证后自动同步全部自有设备资料<br />同步资料不占设备额度</p>
+          <h1>验证点灯 2.0 旧账号</h1>
+          <a class="destination" routerLink="/home/profile" aria-label="前往我的，核对接收设备的新版账号">
+            <i class="fa-light fa-user" aria-hidden="true"></i>
+            <span>@if (accountReady) { 迁入到 }<bdi>{{ destination }}</bdi></span>
+            <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+          </a>
+          <p class="sync-hint">验证后将自动保存旧账号下全部自有设备的资料，不占设备额度。请先确认上方的新版账号。</p>
           <div class="fields">
             <label>
               <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>
-              <input name="phone" type="tel" autocomplete="off" aria-label="点灯账号手机号"
-                placeholder="点灯账号手机号" [(ngModel)]="phone" required />
+              <input name="phone" type="tel" autocomplete="off" aria-label="点灯 2.0 旧账号手机号"
+                placeholder="旧账号手机号" [(ngModel)]="phone" required />
             </label>
             <div class="password">
               <i class="fa-light fa-lock" aria-hidden="true"></i>
               <input name="password" [type]="showPassword ? 'text' : 'password'" autocomplete="off"
-                aria-label="账号密码" placeholder="账号密码" [(ngModel)]="password" required />
+                aria-label="点灯 2.0 旧账号密码" placeholder="旧账号密码" [(ngModel)]="password" required />
               <button class="icon" type="button" [attr.aria-label]="showPassword ? '隐藏密码' : '显示密码'"
                 (click)="showPassword = !showPassword">
                 <i class="fa-light" [class.fa-eye]="!showPassword" [class.fa-eye-slash]="showPassword" aria-hidden="true"></i>
@@ -181,7 +186,7 @@
             </div>
           </div>
           @if (error) { <p class="error" role="alert">{{ error }}</p> }
-          <button class="primary" type="submit" [disabled]="!phone.trim() || !password">验证并同步</button>
+          <button class="primary" type="submit" [disabled]="!accountReady || !phone.trim() || !password">验证并同步</button>
         </form>
       } @else if (step === 2) {
         <div class="progress" role="status">
@@ -198,9 +203,11 @@
             } @else {
               <p>正在验证点灯账号</p>
             }
+            @if (savingBatch) { <p class="sync-hint">正在保存到 <bdi>{{ destination }}</bdi>。已保存的资料不会因离开而撤回。</p> }
           } @else {
             <h1>同步中断</h1>
             <p class="error" role="alert">{{ error }}</p>
+            @if (syncResult; as receipt) { <p>已确认保存 {{ receipt.summary.saved }} 台，失败 {{ receipt.summary.failed }} 台。</p> }
             <button type="button" (click)="sync()">继续同步</button>
             <button type="button" class="link" (click)="reset()">重新验证</button>
           }
@@ -242,12 +249,22 @@
         }
         <button class="link" type="button" [disabled]="openingTheme" (click)="backToDevices()">返回设备列表</button>
       } @else if (syncResult; as sync) {
+        @let conflictCount = conflicts;
         @if (sync.summary.saved) {
           <img class="art saved" src="img/legacy-import/saved.webp" alt="" />
           <h1>已保存 <strong>{{ sync.summary.saved }}</strong> 台设备资料</h1>
           <p>为每台设备选择主题，需要控制时再接入设备。</p>
         } @else {
-          <h1>未能保存设备资料</h1>
+          <h1>{{ conflictCount && conflictCount === sync.summary.failed ? '请核对迁入账号' : '未能保存设备资料' }}</h1>
+        }
+        @if (error) { <p class="error" role="alert">{{ error }}</p> }
+        @if (conflictCount) {
+          <div class="ownership-help" role="status">
+            <strong>{{ conflictCount }} 台设备与首次迁入时的账号不一致</strong>
+            <p>当前新版账号为 <bdi>{{ destination }}</bdi>。请用首次迁入的新版账号登录，在首页查看已有设备。补同步时也要使用原来的点灯 2.0 账号。</p>
+            <p>如两个账号都正确，请在失败详情里查找设备来源 ID，联系支持人员核对。请勿删除设备或注销账号。</p>
+            <a routerLink="/home/profile">去「我的」核对新版账号 <i class="fa-light fa-chevron-right" aria-hidden="true"></i></a>
+          </div>
         }
         @if (sync.summary.incomplete) {
           <button type="button" class="review" (click)="sheet = '待核对资料'">
@@ -262,7 +279,6 @@
             <span>{{ sync.summary.failed }} 台设备保存失败<small>查看失败原因</small></span>
             <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
           </button>
-          <button type="button" class="link" (click)="reset()">重新验证并同步</button>
         }
         @if (sync.summary.saved) {
           <h2>选择设备</h2>
@@ -271,6 +287,9 @@
             <p>下一步可选择旧版 2.0 或新版界面。<br />安装 V2 固件并接入后，可控制已匹配的设备功能。</p>
           </div>
           <button class="primary" type="button" (click)="sheet = '选择设备接入'">选择设备并设置主题</button>
+        }
+        @if (sync.summary.failed || error) {
+          <button type="button" class="link" (click)="reset()">{{ conflictCount ? '重新填写旧版账号' : '重新验证并同步' }}</button>
         }
       }
       @if (syncResult; as sync) {
@@ -286,7 +305,11 @@
               @if (sheet === '保存失败') {
                 @for (result of sync.results; track $index) {
                   @if (result.code) {
-                    <p class="notice">{{ result.sourceId || '无法识别的设备' }} · {{ issueText({ code: result.code }) }}</p>
+                    <div class="notice failure">
+                      <strong>{{ failureName(result) }}</strong>
+                      <p>{{ issueText({ code: result.code }) }}</p>
+                      @if (result.sourceId) { <small>来源 ID <bdi>{{ result.sourceId }}</bdi></small> }
+                    </div>
                   }
                 }
               } @else {
