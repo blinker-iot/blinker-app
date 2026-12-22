@@ -108,7 +108,11 @@
         </div>
       </section>
     }
-    @if (replayOnlyId) {
+    @if (phase === 'interrupted') {
+      <button type="button" class="primary-action" [disabled]="busy" (click)="recheckMigration()">
+        {{ busy ? '请稍候…' : '核对原注册记录' }}
+      </button>
+    } @else if (replayOnlyId) {
       @if (!busy && !pendingEnrollments.length) {
         <p class="method-tip" role="status">本机没有待确认的蓝牙注册，请返回旧设备资料页面查看已注册设备。</p>
       }
@@ -167,6 +171,9 @@
     }
 
     @if (phase === 'selecting') {
+      @if (isMigration) {
+        <p class="method-tip" role="status">请核对设备名称和标识，点选要接入「{{ registrationName }}」的设备。</p>
+      }
       <section class="ble-candidates" aria-label="{{ 'DEVICE_GUIDE.BLE_STEP_SELECT_TITLE' | translate }}">
         @for (target of candidates; track target.device.deviceId) {
           <button type="button" (click)="selectCandidate(target)">
