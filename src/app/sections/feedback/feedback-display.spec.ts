@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { previewWithDisplay, readFeedbackDisplay } from './feedback-display';
+import { previewWithDisplay, readFeedbackDisplay, readFeedbackSupport } from './feedback-display';
 import {
-  validateFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot, parseFeedbackDiagnosticText,
+  MAX_BYTES, validateFeedbackDiagnosticSnapshot, renderFeedbackDiagnosticSnapshot, parseFeedbackDiagnosticText,
 } from './feedback-diagnostics-contract.js';
 
 const getSize = vi.hoisted(() => vi.fn());
@@ -20,6 +20,9 @@ const sample = {
   online: true, visibility: 'visible', viewport, windowMinutes: 15, maxEvents: 100, truncated: false, events: [],
 };
 const base = validateFeedbackDiagnosticSnapshot(sample);
+const ai = { sequence: 1, at: sample.capturedAt, kind: 'ai', code: 'AI_GENERATE_ACCESS_DENIED', route: 'ai',
+  endpoint: null, method: null, status: null, durationMs: null, errorName: null, asset: null, line: null, column: null };
+const opened = { ...ai, sequence: 2, kind: 'feedback', code: 'FEEDBACK_OPENED', route: 'feedback' };
 const request = vi.fn();
 const supported = { status: 200, data: { screen: true } };
 beforeEach(() => {
@@ -28,6 +31,107 @@ beforeEach(() => {
   getSize.mockReset().mockResolvedValue({ pixelWidth: 1080, pixelHeight: 2376, serial: 'do-not-send' });
 });
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+describe('independent AI and display support in feedback', () => {
+  it.each([
+    { data: { screen: true }, include: true, aiGeneration: false },
+    { data: { screen: true, aiGeneration: 'true' }, include: true, aiGeneration: false },
+    { data: { screen: false, aiGeneration: true }, include: false, aiGeneration: true },
+    { data: { aiGeneration: true }, include: false, aiGeneration: true },
+    { data: { screen: 'true', aiGeneration: true }, include: false, aiGeneration: true },
+    { data: { screen: true, aiGeneration: true }, include: true, aiGeneration: true },
+  ])('negotiates each field from one anonymous response %#', async ({ data, include, aiGeneration }) => {
+    request.mockResolvedValue(Response.json({ status: 200, data }));
+    const support = await readFeedbackSupport();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1]).toMatchObject({ credentials: 'omit', redirect: 'error', cache: 'no-store' });
+    expect(support).toMatchObject({ display: { include }, aiGeneration });
+  });
+
+  it.each([
+    Response.json({ status: 200, data: { aiGeneration: true } }, { status: 404 }),
+    Response.json({ status: 503, data: { aiGeneration: true } }),
+    new Response('{"status":200,"data":{"aiGeneration":true}}'),
+  ])('ignores unsupported response envelopes %#', async reply => {
+    request.mockResolvedValue(reply);
+    expect(await readFeedbackSupport()).toMatchObject({ aiGeneration: false, display: { include: false } });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters every AI event before a legacy preview without changing other events or the captured snapshot', () => {
+    const snapshot = validateFeedbackDiagnosticSnapshot({ ...sample, events: [ai, opened, { ...ai, sequence: 3 }] });
+    const legacy = previewWithDisplay(snapshot);
+    expect(legacy).toEqual({ ...base, events: [opened] });
+    expect(renderFeedbackDiagnosticSnapshot(legacy)).not.toContain(ai.code);
+    expect(Object.isFrozen(legacy.events)).toBe(true);
+    expect(snapshot.events).toHaveLength(3);
+    expect(previewWithDisplay(snapshot, { screen, include: false }, true)).toBe(snapshot);
+    const displayOnly = previewWithDisplay(snapshot, { screen, include: true });
+    expect(displayOnly.viewport.screen).toEqual(screen);
+    expect(displayOnly.events).toEqual([opened]);
+    const all = previewWithDisplay(snapshot, { screen, include: true }, true);
+    expect(parseFeedbackDiagnosticText(renderFeedbackDiagnosticSnapshot(all)).events).toEqual(snapshot.events);
+  });
+
+  it('keeps the newest events inside the existing frozen payload limit', () => {
+    const events = Array.from({ length: 100 }, (_, i) => ({ ...ai, sequence: i + 1 }));
+    const snapshot = validateFeedbackDiagnosticSnapshot({ ...sample, events });
+    const next = previewWithDisplay(snapshot, { screen, include: true }, true);
+    expect(renderFeedbackDiagnosticSnapshot(next).length).toBeLessThanOrEqual(MAX_BYTES);
+    expect(next.truncated).toBe(true);
+    expect(next.events.at(-1)?.sequence).toBe(100);
+    expect(Object.isFrozen(next.events)).toBe(true);
+    expect(snapshot.events).toHaveLength(100);
+    expect(previewWithDisplay(snapshot, { screen, include: true }).events).toEqual([]);
+  });
+
+  it('keeps the AI capability without a usable screen or native pixel reading', async () => {
+    request.mockImplementation(async () => Response.json({ status: 200, data: { screen: true, aiGeneration: true } }));
+    vi.stubGlobal('screen', undefined);
+    expect(await readFeedbackSupport()).toEqual({ aiGeneration: true });
+    expect(getSize).not.toHaveBeenCalled();
+    vi.stubGlobal('screen', { width: 320, height: 704 });
+    getSize.mockRejectedValue(new Error('unsupported'));
+    expect(await readFeedbackSupport()).toMatchObject({ aiGeneration: true,
+      display: { include: true, screen: { pixelWidth: null, pixelHeight: null } } });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it('drops stale dimensions only when the screen rotates during a manual refresh', async () => {
+    vi.useFakeTimers();
+    request.mockImplementation(() => new Promise(resolve => setTimeout(() =>
+      resolve(Response.json({ status: 200, data: { screen: true, aiGeneration: true } })), 900)));
+    const reading = readFeedbackSupport('manual');
+    await vi.advanceTimersByTimeAsync(400);
+    vi.stubGlobal('screen', { width: 704, height: 320 });
+    await vi.advanceTimersByTimeAsync(510);
+    expect(await reading).toEqual({ aiGeneration: true });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('retains AI support if the display plugin times out first', async () => {
+    vi.useFakeTimers();
+    getSize.mockReturnValue(new Promise(() => {}));
+    request.mockResolvedValue(Response.json({ status: 200, data: { screen: true, aiGeneration: true } }));
+    const reading = readFeedbackSupport('manual');
+    await vi.advanceTimersByTimeAsync(321);
+    expect(await reading).toMatchObject({ aiGeneration: true, display: { include: true, screen: { pixelWidth: null } } });
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it.each(['initial', 'manual'] as const)('omits AI after the %s gateway deadline, even while parsing JSON', async mode => {
+    vi.useFakeTimers();
+    request.mockResolvedValue({ status: 200, headers: new Headers({ 'content-type': 'application/json' }),
+      json: () => new Promise(() => {}) });
+    const reading = readFeedbackSupport(mode);
+    await vi.advanceTimersByTimeAsync(mode === 'initial' ? 321 : 2001);
+    expect(await reading).toMatchObject({ aiGeneration: false, display: { include: false, limitation: 'timeout' } });
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0][1].signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe('optional screen metrics in the private feedback preview', () => {
   it('checks the public capability anonymously, includes only dimensions and removes its probe', async () => {

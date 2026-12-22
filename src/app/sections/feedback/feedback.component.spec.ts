@@ -49,6 +49,7 @@ describe('FeedbackPage', () => {
 
   beforeEach(async () => {
     localStorage.clear();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ status: 200, data: { screen: false } })));
     diagnosticsMock.record.mockReset();
     diagnosticsMock.collect.mockReset().mockResolvedValue(diagnosticFixture());
     diagnosticsMock.render.mockReset().mockImplementation(snapshot => renderContractSnapshot(snapshot));
@@ -79,6 +80,32 @@ describe('FeedbackPage', () => {
     page.title = '设备控制异常';
     page.content = '设备控制后一直没有任何响应';
     fixture.detectChanges();
+  });
+
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it.each([true, false])('pins AI results to the attachment with gateway support %s', async enabled => {
+    const data = diagnosticFixture();
+    const events = [{ sequence: 1, at: data.capturedAt, kind: 'ai', code: 'AI_GENERATE_QUOTA_EXCEEDED',
+      route: 'ai', endpoint: null, method: null, status: null, durationMs: null, errorName: null,
+      asset: null, line: null, column: null }];
+    diagnosticsMock.collect.mockResolvedValue({ ...data, events });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ status: 200, data: { screen: false, aiGeneration: enabled } })));
+    page.includeDiagnostics = true;
+    await page.refreshDiagnostics();
+    fixture.detectChanges();
+    const summary = fixture.nativeElement.querySelector('.generation-summary')?.textContent;
+    expect(summary).toContain('AI 可用额度不足');
+    expect(summary).toContain(enabled ? '不含输入或生成内容' : '仅在本机显示');
+    const preview = page.diagnosticsPreview;
+    expect(preview.includes('AI_GENERATE_QUOTA_EXCEEDED')).toBe(enabled);
+    events[0].code = 'AI_GENERATE_SUCCESS';
+    feedbackService.newFeedback.mockResolvedValue({ status: 'complete', feedbackId: 1, diagnosticsStatus: 'CONFIRMED' });
+    await page.submit();
+    const [body, options] = feedbackService.newFeedback.mock.calls[0];
+    expect(renderContractSnapshot(options.diagnosticsSnapshot)).toBe(preview);
+    expect(JSON.stringify(body)).not.toMatch(/AI_GENERATE|额度不足/);
+    expect(feedbackService.newFeedback).toHaveBeenCalledOnce();
   });
 
   function reopen() {

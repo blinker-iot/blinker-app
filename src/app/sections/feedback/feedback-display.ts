@@ -10,19 +10,39 @@ interface DisplayInfo {
 
 type ScreenLimitation = 'timeout' | 'unsupported' | 'unavailable';
 export interface DisplayReading { screen: FeedbackScreen; include: boolean; limitation?: ScreenLimitation }
+interface GatewaySupport { screen: 'supported' | ScreenLimitation; aiGeneration: boolean }
+type ReadingMode = 'initial' | 'manual';
 
 // Only the feedback page makes this anonymous check. A legacy server rejects
 // any extra fields. Resolve the format before preview and never retry a POST.
-async function screenSupport(signal: AbortSignal): Promise<'supported' | ScreenLimitation> {
+async function gatewaySupport(mode: ReadingMode): Promise<GatewaySupport> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const response = await fetch(API.FEEDBACK.DIAGNOSTICS_CAPABILITIES, {
-      credentials: 'omit', cache: 'no-store', redirect: 'error', signal,
+    const controller = new AbortController();
+    const deadline = new Promise<GatewaySupport>(resolve => {
+      timer = setTimeout(() => {
+        resolve({ screen: 'timeout', aiGeneration: false });
+        controller.abort();
+      }, mode === 'manual' ? 2000 : 320);
     });
-    if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('application/json')) return 'unavailable';
-    const result = await response.json();
-    if (result?.status !== 200 || typeof result.data?.screen !== 'boolean') return 'unavailable';
-    return result.data.screen ? 'supported' : 'unsupported';
-  } catch { return 'unavailable'; }
+    return await Promise.race([fetchSupport(controller.signal), deadline]);
+  } catch { return { screen: 'unavailable', aiGeneration: false }; }
+  finally { clearTimeout(timer); }
+}
+
+async function fetchSupport(signal: AbortSignal): Promise<GatewaySupport> {
+  const response = await fetch(API.FEEDBACK.DIAGNOSTICS_CAPABILITIES, {
+    credentials: 'omit', cache: 'no-store', redirect: 'error', signal,
+  });
+  if (response.status !== 200 || !response.headers.get('content-type')?.startsWith('application/json')) {
+    return { screen: 'unavailable', aiGeneration: false };
+  }
+  const result = await response.json();
+  const data = result?.status === 200 ? result.data : undefined;
+  return {
+    screen: typeof data?.screen !== 'boolean' ? 'unavailable' : data.screen ? 'supported' : 'unsupported',
+    aiGeneration: data?.aiGeneration === true,
+  };
 }
 
 let displayPlugin: DisplayInfo | undefined;
@@ -52,36 +72,45 @@ function safeArea() {
   } finally { probe.remove(); }
 }
 
-export async function readFeedbackDisplay(mode: 'initial' | 'manual' = 'initial'): Promise<DisplayReading | undefined> {
+async function localScreen(): Promise<FeedbackScreen | undefined> {
+  let nativeTimer: ReturnType<typeof setTimeout> | undefined;
   try {
     const { width, height } = window.screen;
     if (![width, height].every(n => Number.isInteger(n) && n > 0 && n <= 16384)) return;
     const insets = safeArea();
-    const controller = new AbortController();
-    // Keep the first render fast. A deliberate refresh can wait longer for
-    // the anonymous gateway check, independently of the native display call.
-    let nativeTimer: ReturnType<typeof setTimeout> | undefined;
-    let gatewayTimer: ReturnType<typeof setTimeout> | undefined;
     const nativeDeadline = new Promise<undefined>(resolve => {
       nativeTimer = setTimeout(() => resolve(undefined), 320);
     });
-    const gatewayDeadline = new Promise<'timeout'>(resolve => {
-      gatewayTimer = setTimeout(() => { resolve('timeout'); controller.abort(); }, mode === 'manual' ? 2000 : 320);
-    });
-    const [size, support] = await Promise.all([
-      Promise.race([displayMode(), nativeDeadline]).finally(() => clearTimeout(nativeTimer)),
-      Promise.race([screenSupport(controller.signal), gatewayDeadline]).finally(() => clearTimeout(gatewayTimer)),
-    ]);
-    if (width !== window.screen.width || height !== window.screen.height) return;
-    return { screen: { width, height, pixelWidth: size?.pixelWidth ?? null, pixelHeight: size?.pixelHeight ?? null,
-      ...insets }, include: support === 'supported', limitation: support === 'supported' ? undefined : support };
+    const size = await Promise.race([displayMode(), nativeDeadline]);
+    return { width, height, pixelWidth: size?.pixelWidth ?? null, pixelHeight: size?.pixelHeight ?? null, ...insets };
   } catch { return; }
+  finally { clearTimeout(nativeTimer); }
 }
 
-export function previewWithDisplay(snapshot: FeedbackDiagnosticSnapshot, reading?: DisplayReading): FeedbackDiagnosticSnapshot {
-  if (!reading?.include) return snapshot;
+export async function readFeedbackSupport(mode: ReadingMode = 'initial'): Promise<{ display?: DisplayReading; aiGeneration: boolean }> {
+  const [screen, support] = await Promise.all([localScreen(), gatewaySupport(mode)]);
+  const { aiGeneration } = support;
+  // A slow gateway can outlast a rotation even if the native call already finished.
+  try {
+    if (screen && screen.width === window.screen.width && screen.height === window.screen.height) {
+      return { aiGeneration, display: { screen, include: support.screen === 'supported',
+        limitation: support.screen === 'supported' ? undefined : support.screen } };
+    }
+  } catch { /* The platform stopped exposing screen metrics during the check. */ }
+  return { aiGeneration };
+}
+
+export async function readFeedbackDisplay(mode: ReadingMode = 'initial'): Promise<DisplayReading | undefined> {
+  return (await readFeedbackSupport(mode)).display;
+}
+
+export function previewWithDisplay(snapshot: FeedbackDiagnosticSnapshot, reading?: DisplayReading,
+  aiGeneration = false): FeedbackDiagnosticSnapshot {
+  const events = aiGeneration === true ? snapshot.events.slice() : snapshot.events.filter(event => event.kind !== 'ai');
+  if (!reading?.include && events.length === snapshot.events.length) return snapshot;
   // Preserve the exact preview and keep the same event priority at the size limit.
-  const next = { ...snapshot, viewport: { ...snapshot.viewport, screen: reading.screen }, events: snapshot.events.slice() };
+  const viewport = reading?.include ? { ...snapshot.viewport, screen: reading.screen } : snapshot.viewport;
+  const next = { ...snapshot, viewport, events };
   while (('[App diagnostics v2]\n' + JSON.stringify(next, null, 2)).length > MAX_BYTES && next.events.length) {
     next.events.shift();
     next.truncated = true;

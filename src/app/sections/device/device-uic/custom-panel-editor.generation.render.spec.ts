@@ -1,6 +1,7 @@
 import { HTTP_INTERCEPTORS, HttpBackend, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
+import { collectFeedbackDiagnosticSnapshot, resetFeedbackHistory } from '../../feedback/feedback-diagnostics';
 import { AlertController, NavController } from '@ionic/angular';
 import { provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, Subject } from 'rxjs';
@@ -105,6 +106,20 @@ describe('QA5 custom editor generation owner and cancellation production templat
       },
     };
   }
+
+  it('distinguishes a streamed failure from cancellation without a duplicate on teardown', async () => {
+    resetFeedbackHistory();
+    const t = render();
+    t.generate().flush(JSON.stringify({ type: 'error', code: 'INTERFACE_AI_ACCESS_DENIED', message: 'private' }));
+    t.detect();
+    const next = t.generate();
+    t.f.componentInstance.cancel();
+    expect(next.cancelled).toBe(true);
+    const events = (await collectFeedbackDiagnosticSnapshot())!.events.filter(e => e.kind === 'ai');
+    expect(events.map(e => e.code)).toEqual(['AI_CUSTOM_ACCESS_DENIED', 'AI_CUSTOM_CANCELLED']);
+    expect(JSON.stringify(events)).not.toContain('private');
+    resetFeedbackHistory();
+  });
 
   function complete(html: string) {
     return JSON.stringify({ type: 'complete', mode: 'custom', data: { html } });
@@ -430,6 +445,22 @@ describe('QA5 custom editor generation owner and cancellation production templat
     pending.flush(complete('<main>same-session-result</main>')); t.detect();
     expect(t.preview()).toContain('same-session-result');
     expect(t.f.nativeElement.querySelector('.generation-summary')?.textContent).toContain('界面已生成');
+    http.expectNone(API.INTERFACE_WORKFLOW);
+  });
+
+  it('keeps a custom result during token persistence and does not issue another request on settlement', () => {
+    const t = render(), pending = t.generate();
+    t.setInput('generationAuthSettled', null);
+    expect(pending.cancelled).toBe(false);
+    pending.flush(complete('<main>retained-result</main>')); t.detect();
+    expect(t.preview()).toContain('retained-result');
+    const button = t.f.nativeElement.querySelector('.generate-button') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    t.f.componentInstance.generate();
+    t.setInput('generationAuthSettled', () => true);
+    expect(button.disabled).toBe(false);
+    expect(t.preview()).toContain('retained-result');
+    expect(t.busy.mock.calls).toEqual([[true], [false]]);
     http.expectNone(API.INTERFACE_WORKFLOW);
   });
 

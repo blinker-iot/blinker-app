@@ -10,6 +10,29 @@ import {createRequire} from 'node:module';
 import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const require=createRequire(import.meta.url);
+const { CODES, renderFeedbackDiagnosticSnapshot } = require('../src/app/sections/feedback/feedback-diagnostics-contract.js');
+
+test('AI status codes and the private preview match the Rust gateway fixtures', () => {
+  const snapshot = {
+    schema:'app-feedback-diagnostics/2', capturedAt:'2026-11-27T00:00:00.000Z', appVersion:'3.0.87',
+    appBuild:'2026110601', native:true, platform:'android', os:'Android', osVersion:'15',
+    browser:'Chrome', browserMajor:130, language:'zh', route:'feedback', online:true, visibility:'visible',
+    viewport:{ width:390, height:800, pixelRatio:3, screen:{ width:390, height:844, pixelWidth:1170,
+      pixelHeight:2532, insetTop:47, insetRight:0, insetBottom:34, insetLeft:0 } },
+    windowMinutes:15, maxEvents:100, truncated:false,
+  };
+  const entry = { sequence:1, at:'2026-11-26T23:45:00.000Z', kind:'ai', code:'AI_GENERATE_ACCESS_DENIED',
+    route:'ai', endpoint:null, method:null, status:null, durationMs:null, errorName:null, asset:null, line:null, column:null };
+  const digest = events => createHash('sha256').update(renderFeedbackDiagnosticSnapshot({ ...snapshot, events })).digest('hex');
+  assert.equal(digest([entry]), '23ffaf286b7053aa6649bb25884c49feaae3fcb6400a50d1736fef0d50d8c7bf');
+  const http = { ...entry, kind:'http', code:'HTTP_RESPONSE', route:'home', endpoint:'devices',
+    method:'GET', status:200, durationMs:123 };
+  assert.equal(digest([http, ...CODES.ai.map((code, i) => ({ ...entry, code, sequence:i + 2 }))]),
+    'df32e06c2cebf8b3d295ecf8d8de20e664a305062fae814b08b4158ba5a2b011');
+  for (const invalid of [{ route:'home' }, { code:'AI_CUSTOM_OTHER' }, { asset:'main.js' }, { status:200 }, { prompt:'private' }]) {
+    assert.throws(() => digest([{ ...entry, ...invalid }]), /FEEDBACK_DIAGNOSTICS_INVALID/);
+  }
+});
 // Keep the Node compatibility checks independent of the Rust loopback test.
 // A standalone App worktree can use an existing checkout of the Node gateway.
 const gateway = process.env.BLINKER_LEGACY_GATEWAY_SRC ||

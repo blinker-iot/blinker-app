@@ -2,6 +2,7 @@ import { HttpEvent, HttpEventType, HttpHeaderResponse, HttpResponse } from '@ang
 import { of, Subject, throwError } from 'rxjs';
 import { interfaceGenerationErrorMessage } from './interface-generation-error';
 import { InterfaceGenerationService } from './interface-generation.service';
+import { collectFeedbackDiagnosticSnapshot, resetFeedbackHistory } from '../../feedback/feedback-diagnostics';
 import { InterfaceTile } from './interface-draft';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { UI_THEME_IDS } from '../../../core/device-v2/ui-theme';
@@ -18,6 +19,39 @@ describe('component generation failure boundaries', () => {
   const stage = '{"type":"stage","round":1,"stage":"generate"}\n';
   const denied = 'INTERFACE_AI_ACCESS_DENIED';
   const sensitive = 'PRIVATE_INTERNAL_DETAIL';
+  it('records one result per attempt without copying private response or device data', async () => {
+    resetFeedbackHistory();
+    const text = (body: string) => of(new HttpResponse({ status: 200, body }));
+    const post = vi.fn()
+      .mockReturnValueOnce(text(line('start') + JSON.stringify({ type: 'error', code: denied, message: sensitive })))
+      .mockReturnValueOnce(text(stage + JSON.stringify({ type: 'error', code: 'INTERFACE_AI_QUOTA_EXCEEDED' })))
+      .mockReturnValueOnce(text(line('preview', proposal)))
+      .mockReturnValueOnce(throwError(() => ({ status: 403, message: sensitive })))
+      .mockReturnValueOnce(text(line('complete', proposal)));
+    const service = new InterfaceGenerationService({ post } as never);
+    await failure(service.generate(sensitive, [tile]));
+    await failure(service.generate(sensitive, [tile], 'natural', { snapshot }));
+    await failure(service.generate(sensitive, [tile]));
+    await failure(service.generate(sensitive, [tile]));
+    await service.generate(sensitive, [tile]);
+    const events = (await collectFeedbackDiagnosticSnapshot())!.events.filter(e => e.kind === 'ai');
+    expect(events.map(e => e.code)).toEqual(['AI_GENERATE_ACCESS_DENIED', 'AI_WORKFLOW_QUOTA_EXCEEDED',
+      'AI_GENERATE_INCOMPLETE', 'AI_GENERATE_REJECTED', 'AI_GENERATE_SUCCESS']);
+    expect(JSON.stringify(events)).not.toMatch(/PRIVATE_INTERNAL_DETAIL|private-key|电源|主控置顶/);
+    expect(post).toHaveBeenCalledTimes(5);
+    resetFeedbackHistory();
+  });
+
+  it('discards late AI errors after the previous session was cleared', async () => {
+    resetFeedbackHistory();
+    const events = new Subject<HttpEvent<string>>();
+    const pending = failure(new InterfaceGenerationService({ post: () => events } as never).generate('test', [tile]));
+    resetFeedbackHistory();
+    events.next(new HttpResponse({ body: JSON.stringify({ type: 'error', code: denied }) }));
+    expect((await pending).code).toBe(denied);
+    expect((await collectFeedbackDiagnosticSnapshot())!.events.some(e => e.kind === 'ai')).toBe(false);
+  });
+
   const failure = (pending: Promise<unknown>) => pending.then(() => { throw new Error('Unexpected success'); },
     error => ({ code: error.code, message: interfaceGenerationErrorMessage(error), detail: String(error) }));
 

@@ -7,6 +7,7 @@ import { UiTheme } from '../../../core/device-v2/ui-theme';
 import type { DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
 import { draftProposal, validateWorkflowResult, workflowDefaults, workflowManifest, workflowProgress } from './interface-workflow';
 import { GenerationInputError, interfaceGenerationError as fail, isGenerationStreamError, readGenerationEvent } from './interface-generation-error';
+import { generationDiagnostic } from './generation-diagnostics';
 
 export type InterfaceGenerationResult = ReturnType<typeof validateProposal> & { warning?: string };
 
@@ -36,6 +37,7 @@ export class InterfaceGenerationService {
   generate(prompt: string, tiles: InterfaceTile[], style: UiTheme = 'natural',
     options: InterfaceGenerationOptions = {}): Promise<InterfaceGenerationResult> {
     if (options.signal?.aborted) return Promise.reject(fail('INTERFACE_AI_CANCELLED'));
+    const report = generationDiagnostic(options.snapshot ? 'WORKFLOW' : 'GENERATE');
     let body: unknown;
     try {
       body = options.snapshot ? {
@@ -45,7 +47,9 @@ export class InterfaceGenerationService {
         manifest: workflowManifest(tiles, options.snapshot), defaults: workflowDefaults(tiles, options.snapshot),
       } : componentRequest(prompt, tiles, style);
     } catch {
-      return Promise.reject(new GenerationInputError());
+      const error = new GenerationInputError();
+      report(error);
+      return Promise.reject(error);
     }
 
     return new Promise((resolve, reject) => {
@@ -68,10 +72,14 @@ export class InterfaceGenerationService {
         options.signal?.removeEventListener('abort', abort);
         subscription.unsubscribe();
 
-        if (error) reject(error);
-
-        else if (result) resolve(result);
-        else reject(fail('INTERFACE_AI_INCOMPLETE'));
+        if (!error && result) {
+          report();
+          resolve(result);
+        } else {
+          const failure = error || fail('INTERFACE_AI_INCOMPLETE');
+          report(failure);
+          reject(failure);
+        }
       };
 
       const abort = () => finish(fail('INTERFACE_AI_CANCELLED'));

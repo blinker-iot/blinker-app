@@ -29,7 +29,8 @@ import {
 } from './feedback.service';
 import { validateFeedbackDiagnosticSnapshot } from './feedback-diagnostics-contract.js';
 import type { FeedbackDiagnosticSnapshot } from './feedback-diagnostics';
-import { previewWithDisplay, readFeedbackDisplay, type DisplayReading } from './feedback-display';
+import { previewWithDisplay, readFeedbackSupport, type DisplayReading } from './feedback-display';
+import { latestGeneration } from './feedback-generation';
 import { DataService } from 'src/app/core/services/data.service';
 type FeedbackTypeId = 'device' | 'account' | 'feature' | 'other';
 
@@ -132,6 +133,9 @@ export class FeedbackPage implements OnInit, OnDestroy {
   diagnosticsSnapshot: FeedbackDiagnosticSnapshot | null = null;
   // Keep fallback measurements out of saved drafts and the feedback body.
   private localScreen?: DisplayReading;
+  private localGeneration?: ReturnType<typeof latestGeneration>;
+  get generationPreview() { return this.localGeneration ?? latestGeneration(this.diagnosticsSnapshot); }
+  get generationLocalOnly() { return !!this.localGeneration; }
   get screenPreview() { return this.diagnosticsSnapshot?.viewport.screen ?? this.localScreen?.screen; }
   get screenLimitation() { return this.localScreen?.limitation; }
   diagnosticsPreview = '';
@@ -357,6 +361,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     if (!this.includeDiagnostics) {
       this.holdPreviewHeight = false;
       this.localScreen = undefined;
+      this.localGeneration = undefined;
       ++this.captureGeneration;
       this.diagnosticsCollection = undefined;
       this.diagnosticsLoading = false;
@@ -379,6 +384,7 @@ export class FeedbackPage implements OnInit, OnDestroy {
     this.recordAction('FEEDBACK_SNAPSHOT_REFRESHED');
     this.diagnosticsLoading = true;
     this.localScreen = undefined;
+    this.localGeneration = undefined;
     if (this.diagnosticsSnapshot) {
       this.diagnosticsSnapshot = null;
       this.diagnosticsPreview = '';
@@ -389,20 +395,22 @@ export class FeedbackPage implements OnInit, OnDestroy {
       try {
         // The native metadata timer is independent of UI stability. Retire it in
         // the same outer zone, then publish the preview on the Angular side.
-        const [snapshot, display] = await this.zone.runOutsideAngular(() => Promise.all([
+        const [snapshot, support] = await this.zone.runOutsideAngular(() => Promise.all([
           Promise.race([
             Promise.resolve().then(() => this.diagnostics.collect()),
             new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 500); }),
           ]).finally(() => clearTimeout(timer)),
-          readFeedbackDisplay(mode),
+          readFeedbackSupport(mode),
         ]));
         if (generation !== this.captureGeneration || this.destroyed || !this.isCurrentSession() || !this.includeDiagnostics) return;
         if (!snapshot) { this.diagnosticsNotice = '日志暂不可用，仍可提交文字反馈。'; return; }
-        const owned = previewWithDisplay(validateFeedbackDiagnosticSnapshot(snapshot), display);
-        this.localScreen = display?.include ? undefined : display;
+        const validated = validateFeedbackDiagnosticSnapshot(snapshot);
+        const owned = previewWithDisplay(validated, support.display, support.aiGeneration);
+        this.localScreen = support.display?.include ? undefined : support.display;
         const freeze = (value: unknown): void => { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } };
         const preview = this.diagnostics.render(owned);
         freeze(owned);
+        if (!latestGeneration(owned)) this.localGeneration = latestGeneration(validated);
         this.diagnosticsSnapshot = owned;
         this.diagnosticsPreview = preview;
         this.diagnosticsNotice = '本次反馈将附带下方的脱敏日志。新错误不会自动加入。';

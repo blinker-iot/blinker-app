@@ -18,6 +18,7 @@ import { CUSTOM_PANEL_TEMPLATE } from '../../../device/custom-panel/custom-panel
 import { ATOM_GUIDE } from '../../../device/custom-panel/atom-catalog';
 import { GenerationDurationComponent } from './generation-duration.component';
 import { interfaceGenerationError, interfaceGenerationErrorMessage, isGenerationStreamError, readGenerationEvent } from './interface-generation-error';
+import { generationDiagnostic } from './generation-diagnostics';
 import { interfaceGenerationOwner } from './interface-generation-owner';
 import type { PanelCard } from '../../../device/v2/widgets/widget-kit';
 import { customPanelGenerationFields } from './custom-panel-generation-fields';
@@ -34,6 +35,9 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
   @Input() cards: PanelCard[] = [];
   @Input() ready = false;
   @Input() active = true;
+  // A pending renewal disables new submissions only. Recheck the live state
+  // on click as the parent may not have rendered the new input yet.
+  @Input() generationAuthSettled: (() => boolean) | null = () => true;
   @Input() manifestFingerprint = '';
   @Input() record?: DevicePanelRecord | null;
   @Input() consoleRevision?: number;
@@ -182,6 +186,7 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
 
     if (this.device.config.isPreview) { this.error = '请登录并选择自己的设备后使用 AI 生成。'; return; }
     if (!this.host.authenticated) { this.error = '请先登录后使用 AI 生成。'; return; }
+    if (!this.generationAuthSettled?.()) return;
 
     this.generating = true;
     this.generatingChange.emit(true);
@@ -203,6 +208,8 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
     };
     const generation = new Subscription();
     this.generation = generation;
+    const report = generationDiagnostic('CUSTOM');
+    generation.add(() => report(interfaceGenerationError('INTERFACE_AI_CANCELLED')));
     generation.add(this.http.post(API.INTERFACE_WORKFLOW, {
       mode: 'custom',
       prompt: this.prompt.trim() || this.selectedTheme.prompt, theme, fields: this.fields(),
@@ -236,9 +243,11 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
           this.preview = draft;
           this.prompt = '';
           this.message = '界面已生成，可以继续描述需求调整。';
+          report();
         } catch (error) {
-          this.error = interfaceGenerationErrorMessage(isGenerationStreamError(error)
-            ? error : interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE'))
+          const failure = isGenerationStreamError(error) ? error : interfaceGenerationError('INTERFACE_AI_INVALID_RESPONSE');
+          report(failure);
+          this.error = interfaceGenerationErrorMessage(failure)
             + (this.preview ? '当前预览已保留。' : '');
         }
 
@@ -246,8 +255,17 @@ export class CustomPanelEditorComponent implements OnChanges, OnDestroy {
       },
       error: error => {
         if (!current()) return;
-        this.error = interfaceGenerationErrorMessage(error) + (this.preview ? '当前预览已保留。' : '');
+        const failure = error || interfaceGenerationError('INTERFACE_AI_INCOMPLETE');
+        report(failure);
+        this.error = interfaceGenerationErrorMessage(failure) + (this.preview ? '当前预览已保留。' : '');
 
+        this.finishGeneration();
+      },
+      complete: () => {
+        if (!current()) return;
+        const failure = interfaceGenerationError('INTERFACE_AI_INCOMPLETE');
+        report(failure);
+        this.error = interfaceGenerationErrorMessage(failure) + (this.preview ? '当前预览已保留。' : '');
         this.finishGeneration();
       },
     }));

@@ -44,6 +44,7 @@
       }
     } @else if (selected === 'custom') {
       <app-custom-panel-editor [device]="device" [cards]="panelCards" [ready]="customReady" [record]="customRecord" [consoleRevision]="consoleRevision"
+          [generationAuthSettled]="generationAuthSettled() ? generationAuthSettled : null"
           [active]="generationActive" [manifestFingerprint]="snapshot?.manifestAccepted ? snapshot?.manifestFingerprint || '' : ''"
           (busy)="saving = $event" (generatingChange)="generationChanged($event)">
         @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
@@ -119,7 +120,8 @@
             }
 
             @if (selected === 'ai') {
-              <button class="generate-button" type="button" [disabled]="!generationActive || generating || saving || waitingForLegacyPanel" (click)="generate()"><i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>{{ generating ? '正在生成…' : generated ? '重新生成' : '生成界面' }}</button>
+              <button class="generate-button" type="button" [disabled]="!generationActive || generating || saving || waitingForLegacyPanel || !generationAuthSettled()" (click)="generate()"><i [class]="generating ? 'fa-light fa-spinner-third spinning' : 'fa-light fa-wand-magic-sparkles'" aria-hidden="true"></i>{{ generating ? '正在生成…' : generated ? '重新生成' : '生成界面' }}</button>
+              @if (!generating && !generationAuthSettled()) { <p class="generate-requirement" role="status">正在更新登录状态，请稍后再生成。</p> }
 
               @if (creditScope; as scope) { <app-generation-credits [scope]="scope" /> }
               @if (waitingForLegacyPanel && loading) {
@@ -192,7 +194,7 @@
       <footer class="apply-bar">
 
         @if (generated && isV2 && !generating) {
-          <button class="apply-button" type="button" [disabled]="saving || !adjustment.trim()" (click)="generate(true)">AI 微调</button>
+          <button class="apply-button" type="button" [disabled]="saving || !adjustment.trim() || !generationAuthSettled()" (click)="generate(true)">AI 微调</button>
         }
 
         <button type="button" class="apply-button" [disabled]="!canApply || (selected === 'automatic' && !isV2)" (click)="apply()">{{ saving ? '正在保存…' : '应用这个界面' }} <i class="fa-light fa-arrow-right" aria-hidden="true"></i></button>

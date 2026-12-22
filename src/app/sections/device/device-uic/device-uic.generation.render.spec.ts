@@ -464,6 +464,61 @@ describe('QA5 AI component generation original template ownership', () => {
   const snapshotOf = (available: unknown) => ({ status: 200,
     data: { available_micros: available, balance_micros: 8_000_000, reserved_micros: 1_000_000 } });
 
+  it('preserves an in-flight preview but pauses new generation and refinement until login persistence settles', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const http = TestBed.inject(HttpTestingController);
+    const refine = vi.fn();
+    Object.assign(TestBed.inject(InterfaceGenerationService), { refine });
+    http.expectOne(credits).flush(snapshotOf(0));
+    const call = t.click(), read = http.expectOne(credits);
+    Object.assign(t.data, { isAuthCommitted: false });
+    t.data.authDataChanged.next(); t.fixture.detectChanges();
+    expect(read.cancelled).toBe(true);
+    expect(call.options.signal?.aborted).toBe(false);
+    await t.complete(call, '保留本次结果');
+    t.page.adjustment = '保留微调';
+    t.fixture.detectChanges();
+    const dom: HTMLElement = t.fixture.nativeElement;
+    const generate = dom.querySelector<HTMLButtonElement>('.generate-button')!;
+    const adjust = dom.querySelector<HTMLButtonElement>('.apply-bar .apply-button')!;
+    expect(adjust.textContent).toContain('AI 微调');
+    expect(generate.disabled).toBe(true);
+    expect(adjust.disabled).toBe(true);
+    expect(dom.textContent).toContain('正在更新登录状态');
+    await t.page.generate(); await t.page.generate(true);
+    expect(t.page.summary).toBe('保留本次结果');
+    expect(t.page.adjustment).toBe('保留微调');
+    Object.assign(t.data, { isAuthCommitted: true });
+    t.data.authTokensRenewed.next(); t.fixture.detectChanges();
+    http.expectOne(credits).flush(snapshotOf(0));
+    expect(generate.disabled).toBe(false);
+    expect(adjust.disabled).toBe(false);
+    expect(t.generate).toHaveBeenCalledOnce();
+    expect(refine).not.toHaveBeenCalled();
+    http.verify();
+  });
+
+  it('blocks a custom click before the renewal renders, and restores the button on rollback without submitting', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, json: async () => ({ script: '', styles: '' }) })));
+    const t = await mount(false, undefined, 'custom', true);
+    const http = TestBed.inject(HttpTestingController);
+    http.expectOne(credits).flush(snapshotOf(0)); t.fixture.detectChanges();
+    const button = t.fixture.nativeElement.querySelector('app-custom-panel-editor .generate-button') as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    Object.assign(t.data, { isAuthCommitted: false });
+    t.data.authDataChanged.next();
+    button.click(); t.fixture.detectChanges();
+    expect(button.disabled).toBe(true);
+    expect(t.fixture.nativeElement.textContent).toContain('正在更新登录状态');
+    expect(t.page.saving).toBe(false);
+    Object.assign(t.data, { isAuthCommitted: true });
+    t.data.authDataChanged.next(); t.fixture.detectChanges();
+    expect(button.disabled).toBe(false);
+    http.expectOne(credits).flush(snapshotOf(0));
+    http.expectNone(API.INTERFACE_WORKFLOW);
+    http.verify();
+  });
+
   it('reads the signed-in balance without inferring a charge, and supersedes the pre-generation read', async () => {
     const t = await mount(false, undefined, 'ai', true);
     const http = TestBed.inject(HttpTestingController);

@@ -96,6 +96,9 @@ export function recordFeedbackFailure(status: number): void {
   if (code) legacy(code);
 }
 export function recordFeedbackAction(code: string): void { if (CODES['feedback'].includes(code)) event('feedback', code); }
+export function recordGenerationOutcome(version: number, code: string): void {
+  if (version === historyVersion && CODES['ai'].includes(code)) event('ai', code, { route: 'ai' });
+}
 function feedbackEndpoint(path: string): string {
   // Classify route positions, never the identifier, request parameters or body.
   const [, api, version, group, resource, operation] = path.split('/', 6);

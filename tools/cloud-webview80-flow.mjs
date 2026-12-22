@@ -117,7 +117,7 @@ const fixtures = new Map([
   ['/api/v2/shares/received', { devices: [] }],
   ['/api/v2/account/regions', { order: [], rooms: {}, revision: 0 }],
   ['/api/v2/messages/unread-summary', { total: 0, categories: {}, beforeCursor: null }],
-  ...(testRefresh ? [['/api/v2/shares/summary', { ownedSharedDeviceCount: 0 }]] : []),
+  ...(testRefresh || testAI ? [['/api/v2/shares/summary', { ownedSharedDeviceCount: 0 }]] : []),
   ['/api/v2/account/legacy-imports', { items: [], nextCursor: null }],
   ['/api/v2/messages', { items: [], nextCursor: null }],
   ['/api/v2/share-invitations/received', { items: [], nextCursor: null }],
@@ -198,9 +198,10 @@ async function intercept(request) {
   if (ai && method === 'POST' && name.startsWith('/api/v1/interface/')) {
     return ai.reply(request, name, headers);
   }
-  if (testRefresh && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
+  if ((testRefresh || testAI) && method === 'GET' && name === '/api/v1/feedback/diagnostics-capabilities') {
     assert.equal(request.headers().authorization, undefined);
     screenQueries++;
+    if (testAI) return ok(screenQueries === 1 ? { screen: true } : { screen: true, aiGeneration: true });
     if (testRecovery && screenQueries === 1) {
       // Leave the first lookup pending until the App's own timeout.
       await refreshGate;
@@ -433,6 +434,34 @@ try {
   assert.equal(back.path, home.path);
   assert.equal(back.cards.length, withSharedCard ? 2 : 1);
   assert.ok(back.cards.some(t => t.includes(name)));
+  if (testAI) {
+    result.step = 'keep AI outcomes local for the older gateway';
+    await tap('ion-tab-button[tab=profile]');
+    await tap('.feedback-shortcut');
+    const summary = '.generation-summary';
+    await waitVisible(summary);
+    assert.match(await page.$eval(summary, el => el.innerText), /仅在本机显示/);
+    const inspect = () => page.$eval('.diagnostics-preview', el => {
+      const text = el.textContent;
+      const events = JSON.parse(text.slice(text.indexOf('{'))).events;
+      const codes = events.filter(e => e.kind === 'ai').map(e => e.code);
+      return { codes, overflow: el.closest('main').scrollWidth > innerWidth,
+        leaked: /旧读数|新读数|待确认温度|尾包读数|离线验证|undeclared-widget/.test(text) };
+    });
+    assert.deepEqual(await inspect(), { codes: [], overflow: false, leaked: false });
+    result.step = 'include only AI outcome codes after the gateway advertises support';
+    await tap('.diagnostics-refresh');
+    await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('不含输入或生成内容'), {}, summary);
+    result.generationFeedback = await inspect();
+    assert.deepEqual(result.generationFeedback, { codes: [
+      'AI_WORKFLOW_SUCCESS', 'AI_WORKFLOW_INVALID_RESPONSE', 'AI_WORKFLOW_INVALID_RESPONSE',
+      'AI_WORKFLOW_CANCELLED', 'AI_GENERATE_SUCCESS', 'AI_GENERATE_INVALID_RESPONSE',
+    ], overflow: false, leaked: false });
+    assert.equal(screenQueries, 2);
+    assert.deepEqual(result.ai, { workflow: 4, generate: 2, confirmedOnly: true, preservedDraft: true });
+    await tap('input[name=includeDiagnostics]');
+    assert.equal(await page.$('.generation-summary, .diagnostics-preview'), null);
+  }
   if (testRefresh) {
     result.step = 'refresh diagnostics without moving the viewport';
     await tap('ion-tab-button[tab=profile]');
@@ -519,6 +548,9 @@ try {
     await tap('.profile-menu-group button .fa-file-import');
     await waitVisible('.wizard input[name=phone]');
     await waitText('.migration-title', '点灯2.0旧版设备迁入');
+    await waitText('.wizard .destination', '迁入到');
+    assert.equal(await page.$eval('.wizard .destination', el => el.getAttribute('href')), '/home/profile');
+    assert.match(await page.$eval('.wizard .sync-hint', el => el.innerText), /全部自有设备/);
     await page.type('.wizard input[name=phone]', '10000000000');
     await page.type('.wizard input[name=password]', 'fixture-only');
     await tap('.wizard button[type=submit]');

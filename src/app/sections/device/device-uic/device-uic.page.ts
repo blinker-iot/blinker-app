@@ -196,6 +196,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   get customReady() { return this.layoutReady; }
   get customRecord() { return this.legacyRecord; }
   get generationActive(): boolean { return !this.destroyed && this.pageVisible && this.appActive; }
+  // Token renewal publishes the replacement before persistence. Only block
+  // new paid requests, independently of the balance and in-flight generation.
+  readonly generationAuthSettled = () => this.deviceSession === this.data.sessionEpoch
+    && (!this.data.auth?.accessToken || this.data.isAuthCommitted !== false);
   // Legacy panel reads install the actual widget bindings. Only V2 has a
   // separate accepted manifest from which it can safely generate while loading.
   get waitingForLegacyPanel(): boolean { return !this.isV2 && !this.layoutReady; }
@@ -590,6 +594,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     if (this.generating || this.saving || this.waitingForLegacyPanel) return;
     if (this.device.config.isPreview) { this.error = '体验设备可预览布局，请登录并选择自己的设备后使用 AI 生成。'; return; }
     if (!this.data.auth?.accessToken) { this.error = '请先登录后使用 AI 生成。'; return; }
+    if (!this.generationAuthSettled()) return;
 
     if (!this.sourceTiles.length) {
       this.error = this.missingCapabilityMessage;
