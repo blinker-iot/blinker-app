@@ -56,13 +56,14 @@ export class DeviceV2ShareInvitationService {
   get hasPending(): boolean { return this.reference !== null; }
   get code(): string | null { return typeof this.reference === 'string' ? this.reference : null; }
 
-  // Keep a pasted invitation out of URLs, history and logs. The receiving
-  // page loads the preview only after navigation succeeds.
-  preparePastedInvitation(input: string, source: 'home' | 'manual' = 'home'): (() => void) | undefined {
+  // Pasted and native invitations stay out of URLs, history and logs.
+  // The receiving page loads the preview after navigation succeeds.
+  preparePastedInvitation(input: string, source: 'home' | 'manual' | 'native' = 'home'): (() => void) | undefined {
+    if (source === 'native' && !input.startsWith('diandeng://share/')) return;
     const code = parseShareInvitation(input);
-    // Anonymous readers can explicitly enter an invitation from the login page.
+    // Explicit native links and manual input may continue through login.
     // Never bind a paste to a replacement account still being saved.
-    const anonymous = source === 'manual' && !this.data.auth;
+    const anonymous = (source === 'manual' || source === 'native') && !this.data.auth;
     if (!code || this.reference || this.busy || (!anonymous && (!this.data.isAuthCommitted || !this.data.auth?.uuid))) return;
     const generation = ++this.generation;
     this.reference = code;

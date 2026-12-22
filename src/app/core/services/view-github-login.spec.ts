@@ -7,6 +7,7 @@ import {
 } from '@ionic/angular/standalone';
 import { Subject } from 'rxjs';
 import { AuthService } from './auth.service';
+import { DataService } from './data.service';
 import { DeviceV2ShareInvitationService } from './device-v2-share-invitation.service';
 import { NoticeService } from './notice.service';
 import { NtfyService } from './ntfy.service';
@@ -29,6 +30,7 @@ vi.mock('capacitor-android-shortcuts', () => ({
 
 describe('ViewService app links', () => {
   let service: ViewService;
+  let session: { sessionEpoch: number; auth: { uuid: string } | null };
   let complete: ReturnType<typeof vi.fn>;
   let getAllInfo: ReturnType<typeof vi.fn>;
   let navigateRoot: ReturnType<typeof vi.fn>;
@@ -39,7 +41,7 @@ describe('ViewService app links', () => {
     hideLoading: ReturnType<typeof vi.fn>;
     showToast: ReturnType<typeof vi.fn>;
   };
-  let invitation: { hasPending: boolean; stage: ReturnType<typeof vi.fn> };
+  let invitation: { hasPending: boolean; preparePastedInvitation: ReturnType<typeof vi.fn> };
   let notificationActions: Subject<string>;
 
   beforeEach(() => {
@@ -56,8 +58,9 @@ describe('ViewService app links', () => {
       hideLoading: vi.fn().mockResolvedValue(undefined),
       showToast: vi.fn().mockResolvedValue(undefined),
     };
-    invitation = { hasPending: false, stage: vi.fn() };
+    invitation = { hasPending: false, preparePastedInvitation: vi.fn().mockReturnValue(vi.fn()) };
     notificationActions = new Subject<string>();
+    session = { sessionEpoch: 11, auth: { uuid: 'fixture' } };
     service = new ViewService(
       {} as ActionSheetController,
       { navigateRoot } as unknown as NavController,
@@ -72,6 +75,7 @@ describe('ViewService app links', () => {
       notice as unknown as NoticeService,
       invitation as unknown as DeviceV2ShareInvitationService,
       { notificationActions$: notificationActions.asObservable() } as unknown as NtfyService,
+      session as unknown as DataService,
     );
   });
 
@@ -108,7 +112,7 @@ describe('ViewService app links', () => {
     expect(notice.showLoading).toHaveBeenCalledOnce();
     expect(notice.hideLoading).toHaveBeenCalledOnce();
     expect(notice.showToast).not.toHaveBeenCalled();
-    expect(invitation.stage).not.toHaveBeenCalled();
+    expect(invitation.preparePastedInvitation).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -123,6 +127,28 @@ describe('ViewService app links', () => {
     appLinks.listener!({ url: 'tech.diandeng.iot://auth/github?code=x&state=y&returnSharing=1' });
     await vi.waitFor(() => expect(navigateRoot).toHaveBeenCalledExactlyOnceWith(destination));
   });
+
+  it.each(['switch', 'same-account-login', 'logout', 'renewal'] as const)(
+    'returns only for the same login after inventory loading (%s)', async change => {
+      location.url = '/login?returnSharing=1';
+      complete.mockImplementationOnce(async () => {
+        // Do not assume how far a successful login advanced the session.
+        session.sessionEpoch = 37;
+        return 'success';
+      });
+      let done!: (value: boolean) => void;
+      getAllInfo.mockReturnValueOnce(new Promise<boolean>(resolve => { done = resolve; }));
+      await service.checkShortcut();
+      appLinks.listener!({ url: 'tech.diandeng.iot://auth/github?code=x&state=y' });
+      await vi.waitFor(() => expect(getAllInfo).toHaveBeenCalledOnce());
+      if (change !== 'renewal') session.sessionEpoch = 102;
+      session.auth = change === 'logout' ? null : { uuid: change === 'switch' ? 'replacement' : 'fixture' };
+      done(false);
+      await vi.waitFor(() => expect(notice.hideLoading).toHaveBeenCalledOnce());
+      if (change === 'renewal') expect(navigateRoot).toHaveBeenCalledExactlyOnceWith('/share-manager');
+      else expect(navigateRoot).not.toHaveBeenCalled();
+      expect(notice.showToast).not.toHaveBeenCalled();
+    });
 
   it('restores the validated console region and does not copy OAuth parameters', async () => {
     const link = 'A'.repeat(43);
@@ -152,14 +178,25 @@ describe('ViewService app links', () => {
     await service.checkShortcut();
 
     if (valid) {
-      expect(invitation.stage).toHaveBeenCalledExactlyOnceWith(url);
+      expect(invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith(url, 'native');
       expect(navigate).toHaveBeenCalledExactlyOnceWith(['/share-invitation'], { replaceUrl: true });
     } else {
-      expect(invitation.stage).not.toHaveBeenCalled();
+      expect(invitation.preparePastedInvitation).not.toHaveBeenCalled();
       expect(navigate).not.toHaveBeenCalled();
     }
     expect(getAllInfo).not.toHaveBeenCalled();
     expect(navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('uses the launch already read by AppComponent and keeps the warm listener active', async () => {
+    const url = 'diandeng://share/' + 'A'.repeat(43);
+    await service.checkShortcut({ url });
+    expect(App.getLaunchUrl).not.toHaveBeenCalled();
+    expect(invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith(url, 'native');
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/share-invitation'], { replaceUrl: true });
+    const token = 'B'.repeat(42) + 'A';
+    appLinks.listener!({ url: 'diandeng://console/' + token });
+    expect(navigate).toHaveBeenLastCalledWith(['/s', token], { replaceUrl: true });
   });
 
   it('opens a message from a native notification tap', async () => {

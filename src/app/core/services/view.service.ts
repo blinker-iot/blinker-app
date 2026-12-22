@@ -39,6 +39,7 @@ import { NtfyService } from "./ntfy.service";
 import { AuthService, GITHUB_CALLBACK_URL } from "./auth.service";
 import { returnAfterLogin } from "./login-return";
 import { UserService } from "./user.service";
+import { DataService } from "./data.service";
 import { NoticeService } from "./notice.service";
 
 import {
@@ -93,14 +94,15 @@ export class ViewService {
     private noticeService: NoticeService,
     private shareInvitation: DeviceV2ShareInvitationService,
     private ntfyService: NtfyService,
+    private dataService: DataService,
   ) {
     this.initializeTheme();
   }
 
-  async init() {
+  async init(launch?: { url?: string }) {
     this.observeSystemBars();
     this.listenBackButton();
-    this.checkShortcut();
+    this.checkShortcut(launch);
     // ScreenOrientation.lock({ type: OrientationType.Portrait });
     this.getStatusBarHeight();
   }
@@ -230,7 +232,7 @@ export class ViewService {
   }
 
   // Route shortcuts, app links and native notification taps through validated inputs.
-  checkShortcut() {
+  checkShortcut(launch?: { url?: string }) {
     this.ntfyService.notificationActions$.subscribe(messageId => {
       // The native tap is explicit user input outside the WebView. Background
       // deliveries and inbox refreshes must leave the idle screen alone.
@@ -281,9 +283,10 @@ export class ViewService {
       console.warn("Unable to listen for app links", error);
     });
 
-    void App.getLaunchUrl()
-      .then((launch) => {
-        this.openAppLink(launch?.url);
+    const initialLink = launch ? Promise.resolve(launch) : App.getLaunchUrl();
+    void initialLink
+      .then((initial) => {
+        this.openAppLink(initial?.url);
       })
       .catch((error) => {
         console.warn("Unable to read the app launch URL", error);
@@ -301,8 +304,13 @@ export class ViewService {
           const path = this.router.url;
           const params = /^\/login(?:[?#]|$)/.test(path) ? this.router.parseUrl(path).queryParamMap : undefined;
           if (result === "success") {
+            // Capture the completed login, not the session before the callback.
+            // A new login, even for the same account, owns its own return route.
+            const epoch = this.dataService.sessionEpoch;
+            const account = this.dataService.auth?.uuid;
             await this.userService.getAllInfo();
-            if (this.authService.isLogin()) {
+            if (account && this.dataService.sessionEpoch === epoch &&
+                this.dataService.auth?.uuid === account && this.authService.isLogin()) {
               await returnAfterLogin(this.navCtrl, params, this.shareInvitation.hasPending);
             }
           } else if (result === "needs_wechat_bind") {
@@ -329,9 +337,20 @@ export class ViewService {
     }
 
     if (url?.startsWith('diandeng://share/') && parseShareInvitation(url)) {
-      this.ngzone.run(() => {
-        this.shareInvitation.stage(url);
-        void this.router.navigate(['/share-invitation'], { replaceUrl: true });
+      void this.ngzone.run(async () => {
+        // A dirty editor can veto navigation. Only the receiving page starts
+        // the preview, and a cancelled transition retires only its own proof.
+        const abandon = this.shareInvitation.preparePastedInvitation(url, 'native');
+        if (!abandon) return;
+        if (/^\/share-invitation\/?(?:[?#]|$)/.test(this.router.url)) {
+          await this.shareInvitation.refresh();
+          return;
+        }
+        let opened = false;
+        try {
+          opened = await this.router.navigate(['/share-invitation'], { replaceUrl: true });
+        } catch { /* Leave the current route in place. */ }
+        finally { if (!opened) abandon(); }
       });
 
       return;
