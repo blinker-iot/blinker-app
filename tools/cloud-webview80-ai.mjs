@@ -19,16 +19,20 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     const source = old ? input.widgets : input.manifest;
     assert.ok(source.length >= 2);
     const call = ++counts[old ? 'generate' : 'workflow'];
-    assert.ok(call <= (old ? 2 : 3));
+    assert.ok(call <= (old ? 2 : 4));
+    const prefix = old ? '旧读数' : call === 3 ? '尾包读数' : call === 4 ? '迟到读数' : '新读数';
     const widgets = source.map(({ id }, i) => ({
-      id, title: (old ? '旧读数' : '新读数') + (i + 1), width: 4,
+      id, title: prefix + (i + 1), width: 4,
       ...(old ? { emphasized: false } : { type: 'value', variant: 'number', appearance: 'default' }),
     }));
     if (call === 2) widgets[1].id = old ? 'undeclared-widget' : widgets[0].id;
     const proposal = { summary: '离线验证', widgets };
-    const body = old ? JSON.stringify({ type: 'complete', data: proposal }) :
+    let body = old ? JSON.stringify({ type: 'complete', data: proposal }) :
       ['draft', 'complete'].map(type => JSON.stringify({ type, round: 1, data: { proposal } })).join('\n');
-    if (call === 3) {
+    // A response can contain a valid-looking proposal followed by an illegal
+    // record after completion. Neither the draft nor the final may replace it.
+    if (call === 3) body += '\n' + JSON.stringify({ type: 'draft', round: 1, data: { proposal } });
+    if (call === 4) {
       await gate;
       // Chromium can already have dropped the intercepted request on abort.
       if (request.isInterceptResolutionHandled?.()) return;
@@ -36,12 +40,21 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     await request.respond({ status: 200, headers: { ...headers, 'Content-Type': 'application/x-ndjson' }, body });
   }
 
-  async function exercise({ page, result, tap, waitVisible }) {
+  async function exercise({ page, result, tap, waitVisible, openEditorTab, origin, card }) {
     result.ai = counts;
     result.step = 'open layout settings';
     await tap('app-device ion-button .fa-circle-ellipsis');
     await tap('button.menu-row .fa-pen-ruler');
     result.step = 'choose AI layout';
+    await waitVisible('.method-item--ai');
+    result.methodMenu = await page.$$eval('.method-item', rows => rows.filter(row => row.offsetWidth).map(row => {
+      const [icon, copy, arrow] = Array.from(row.querySelectorAll('.method-icon,.method-copy,.method-arrow'))
+        .map(el => el.getBoundingClientRect());
+      const r = row.getBoundingClientRect();
+      return { height: Math.round(r.height),
+        inline: icon.right < copy.left && copy.right < arrow.left && arrow.right <= r.right &&
+          Math.abs(icon.y + icon.height / 2 - arrow.y - arrow.height / 2) < 3 };
+    }));
     await tap('.method-item--ai');
     const current = '.preview-section';
     const old = 'app-original-ai-studio';
@@ -60,6 +73,13 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     await tap('.generate-button');
     await has('.generate-feedback', '上一次预览已保留');
     await has(current + ' .cell', '新读数1');
+    result.step = 'reject a post-completion record and restore the previous preview';
+    const tail = page.waitForResponse(r => r.request().method() === 'POST' && r.url().endsWith('/interface/workflow'));
+    await tap('.generate-button');
+    await tail;
+    await has('.generate-feedback', '上一次预览已保留');
+    await has(current + ' .cell', '新读数1');
+    await waitVisible('.apply-bar .apply-button:last-child');
     result.step = 'cancel delayed regeneration';
     const pending = page.waitForRequest(r => r.method() === 'POST' && r.url().endsWith('/interface/workflow'));
     await tap('.generate-button');
@@ -88,7 +108,7 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     result.step = 'verify local 2.0 layout';
     await has('app-device app-original-board', '旧读数1');
     assert.deepEqual(await savedDraft(), [true]);
-    assert.deepEqual(counts, { workflow: 3, generate: 2 });
+    assert.deepEqual(counts, { workflow: 4, generate: 2 });
     const editor = 'app-device app-imported-layout';
     const inline = editor + ' .draft-paste app-original-layout-paste';
     const draft = '{¨dashboard¨|{¨type¨¨tex¨¨key¨¨temperature¨¨t0¨¨待确认温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
@@ -113,6 +133,72 @@ export function createPreviewFixture({ panel, id, fixtures, api }) {
     await waitVisible(editor + ' button.more');
     await has(editor + ' app-original-board', '旧读数1');
     result.ai = { ...counts, confirmedOnly: true, preservedDraft: true };
+    result.step = 'stage a component change in the first editor';
+    await tap(editor + ' button.more');
+    await tap(editor + ' .edit-layout');
+    await tap(inline + ' summary');
+    await page.type(inline + ' .paste-source', draft);
+    await tap(inline + ' .parse-paste');
+    await tap(inline + ' .confirm-paste');
+    await has(editor + ' app-original-board', '待确认温度');
+    const second = await openEditorTab();
+    const image = origin + '/img/legacy-import/account.webp';
+    try {
+      result.step = 'second tab updates the original photo';
+      await tap(card, second);
+      result.step = 'second tab opens the native original editor';
+      await tap(editor + ' button.more', second);
+      await tap(editor + ' .edit-layout', second);
+      await tap(editor + ' .edit-background', second);
+      result.step = 'second tab chooses a custom photo';
+      const picker = editor + ' app-original-background-picker';
+      await waitVisible(picker + ' input', second);
+      await second.type(picker + ' input', image);
+      await tap(picker + ' .actions button:last-child', second);
+      await second.waitForFunction((sel, src) => {
+        const img = document.querySelector(sel);
+        return img && img.src === src && img.naturalWidth;
+      }, {}, editor + ' .device-bg img', image);
+      await tap(editor + ' .save-layout', second);
+      result.step = 'second tab waits for successful save';
+      await waitVisible(editor + ' button.more', second);
+    } catch (error) {
+      result.draftConflict = await second.evaluate(() => [location.pathname, document.body.innerText.slice(0, 160)]);
+      throw error;
+    } finally {
+      await second.close();
+      await page.bringToFront();
+    }
+    const storageState = () => page.evaluate(src => {
+      const key = Object.keys(localStorage).find(k => k.startsWith('blinker:native-original-layout:1:'));
+      const raw = key && localStorage.getItem(key);
+      return { photo: !!raw?.includes(src), firstEdit: !!raw?.includes('待确认温度') };
+    }, image);
+    const saved = await storageState();
+    assert.deepEqual(saved, { photo: true, firstEdit: false });
+    result.step = 'refuse stale saves without discarding the first draft';
+    for (let i = 0; i < 2; i++) {
+      await tap(editor + ' .save-layout');
+      await page.waitForFunction(s => document.querySelector(s + ' .save-error')?.offsetWidth ||
+        document.querySelector(s + ' button.more')?.offsetWidth, {}, editor);
+      result.draftConflict = await storageState();
+      assert.deepEqual(result.draftConflict, saved);
+      await has(editor + ' .save-error', '其他页面');
+      await has(editor + ' app-original-board', '待确认温度');
+    }
+    await tap(editor + ' .cancel-layout');
+    await waitVisible(editor + ' button.more');
+    result.step = 'reopen and render the winning background';
+    await tap('app-device ion-back-button');
+    await tap(card);
+    await has(editor + ' app-original-board', '旧读数1');
+    await page.waitForFunction((s, src) => {
+      const img = document.querySelector(s);
+      return img && img.src === src && img.naturalWidth > 0;
+    }, {}, editor + ' .device-bg img', image);
+    result.draftConflict.reopened = true;
+    assert.equal(result.methodMenu.length, 4);
+    assert.ok(result.methodMenu.every(row => row.inline));
   }
   return { exercise, reply };
 }

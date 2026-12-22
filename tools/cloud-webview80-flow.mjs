@@ -256,7 +256,9 @@ async function intercept(request) {
         createdAt: Date.now(), updatedAt: Date.now() }
     ] });
   }
-  if (method === 'POST' && name === '/api/v1/auth/email/login' && !result.loginCount) {
+  const firstLogin = result.loginCount === 0 && request.frame() === page.mainFrame();
+  const otherLogin = result.loginCount === 1 && ai && request.frame() === otherTab?.mainFrame();
+  if (method === 'POST' && name === '/api/v1/auth/email/login' && (firstLogin || otherLogin)) {
     const body = JSON.parse(request.postData());
     if (body.email !== email || body.code !== code) return deny();
     result.loginCount++;
@@ -268,18 +270,18 @@ async function intercept(request) {
 }
 
 const profile = checked(fs.mkdtempSync(path.join(cache, 'webview80-flow-')));
-let browser, page;
-async function waitVisible(selector) {
-  await page.waitForFunction(s => Array.from(document.querySelectorAll(s)).some(e =>
+let browser, page, otherTab;
+async function waitVisible(selector, target = page) {
+  await target.waitForFunction(s => Array.from(document.querySelectorAll(s)).some(e =>
     e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
 }
-async function tap(selector) {
-  await waitVisible(selector);
-  const handle = await page.waitForFunction(s => Array.from(document.querySelectorAll(s)).find(e =>
+async function tap(selector, target = page) {
+  await waitVisible(selector, target);
+  const handle = await target.waitForFunction(s => Array.from(document.querySelectorAll(s)).find(e =>
     e.offsetWidth && e.offsetHeight && !e.closest('.ion-page-hidden') && !e.disabled), {}, selector);
   const element = handle.asElement();
   await element.evaluate(e => e.scrollIntoView({ block: 'center' }));
-  await page.waitForFunction(e => {
+  await target.waitForFunction(e => {
     const r = e.getBoundingClientRect();
     return e.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
   }, {}, element);
@@ -304,15 +306,8 @@ async function capture(label) {
   result.snapshots.push({ label, ...state, screenHash: digest(await page.screenshot()) });
   return state;
 }
-try {
-  const args = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-quic',
-    '--no-first-run', '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND',
-    '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>'];
-  browser = await puppeteer.launch({ executablePath, userDataDir: profile, headless: true, pipe: true,
-    env: { ...process.env, TEMP: profile, TMP: profile }, args });
-  result.engine = await browser.version();
-  assert.match(result.engine, /^HeadlessChrome\/80\./);
-  page = await browser.newPage();
+async function openIsolatedTab() {
+  const page = await browser.newPage();
   await page.setViewport({ width: smallRecovery ? 320 : 360, height: 720, isMobile: true, hasTouch: true });
   page.setDefaultTimeout(9000);
   await page.setRequestInterception(true);
@@ -338,6 +333,18 @@ try {
       requestAnimationFrame(observe);
     }
   });
+  return page;
+}
+
+try {
+  const args = ['--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-quic',
+    '--no-first-run', '--disable-extensions', '--host-resolver-rules=MAP * ~NOTFOUND',
+    '--proxy-server=http://127.0.0.1:0', '--proxy-bypass-list=<-loopback>'];
+  browser = await puppeteer.launch({ executablePath, userDataDir: profile, headless: true, pipe: true,
+    env: { ...process.env, TEMP: profile, TMP: profile }, args });
+  result.engine = await browser.version();
+  assert.match(result.engine, /^HeadlessChrome\/80\./);
+  page = await openIsolatedTab();
   result.step = 'login';
   const navigation = page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
   if (slowStart) {
@@ -408,7 +415,17 @@ try {
   assert.equal(detail.cells.length, 2);
   assert.ok(detail.offlineBanner && result.offline);
   assert.deepEqual(detail.cells.map(t => t.replace(/\s/g, '')), ['颗粒物—', '室温—']);
-  if (ai) await ai.exercise({ page, result, tap, waitVisible });
+  if (ai) await ai.exercise({ page, result, tap, waitVisible, origin, card, openEditorTab: async () => {
+    otherTab = await openIsolatedTab();
+    await otherTab.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await waitVisible('form .login-btn', otherTab);
+    if (await otherTab.$('input[name=phone]')) await tap('button.email-login-link', otherTab);
+    await waitVisible('input[name=email]', otherTab);
+    await otherTab.type('input[name=email]', email);
+    await otherTab.type('input[name=code]', code);
+    await tap('form .login-btn', otherTab);
+    return otherTab;
+  } });
   result.step = 'back';
   await tap('app-device ion-back-button');
   await waitVisible(card);
@@ -886,7 +903,7 @@ try {
   assert.ok(result.mainHash);
   assert.ok(result.reads.includes(api + '/console') && result.reads.includes(api + '/manifest'));
   assert.ok(result.snapshots.every(s => !s.errors.length));
-  assert.equal(result.loginCount, 1);
+  assert.equal(result.loginCount, ai ? 2 : 1);
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.rejected, []);
   result.passed = true;

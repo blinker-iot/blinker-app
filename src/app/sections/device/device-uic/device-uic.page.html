@@ -32,9 +32,11 @@
 
             @for (method of group.methods; track method.id) {
               <button type="button" [class]="'method-item method-item--' + method.id" [disabled]="saving || !canEdit" (click)="selectMethod(method.id)">
-                <span class="method-icon"><i [class]="'fa-light ' + method.icon" aria-hidden="true"></i></span>
-                <span class="method-copy"><strong>{{ method.title }}</strong><span>{{ method.subtitle }}</span></span>
-                <i class="fa-light fa-chevron-right method-arrow" aria-hidden="true"></i>
+                <span class="method-row">
+                  <span class="method-icon"><i [class]="'fa-light ' + method.icon" aria-hidden="true"></i></span>
+                  <span class="method-copy"><strong>{{ method.title }}</strong><span>{{ method.subtitle }}</span></span>
+                  <i class="fa-light fa-chevron-right method-arrow" aria-hidden="true"></i>
+                </span>
               </button>
             }
           </div>

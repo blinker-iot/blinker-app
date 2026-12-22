@@ -110,19 +110,19 @@ export class OriginalLayoutApplyService {
         const keys = new Set(entries.map(entry => entry.widget.key));
         if (!entries.length || keys.size !== entries.length ||
           entries.some(entry => entry.index !== -1 || !originalField(entry.widget, fields))) return false;
-        // Keep the previous local draft on storage failure, including a full
-        // disk between writing the layout and switching the active theme.
-        let written = false;
+        // The preview may outlive another editor's save. Compare the whole
+        // serialized board, including the background and widget properties.
+        const written = storeOriginalDraft(key, baseline, entries, skin, previous);
+        if (written === undefined) return false;
+        let themeSaved = false;
         try {
-          storeOriginalDraft(key, baseline, entries, skin);
-          written = true;
           const raw = localStorage.getItem(key);
-          const restored = raw && restoreOriginalDraft(raw, baseline);
+          if (raw !== written) return false;
+          const restored = restoreOriginalDraft(raw, baseline);
           if (!restored || restored.length !== entries.length ||
             restored.some((entry, i) => entry.widget.key !== entries[i].widget.key)) return false;
-          const saved = source ? this.themes.save(source, 'legacy') : this.themes.saveNative(id, 'legacy');
-          if (!saved) return false;
-          written = false;
+          themeSaved = source ? this.themes.save(source, 'legacy') : this.themes.saveNative(id, 'legacy');
+          if (!themeSaved || localStorage.getItem(key) !== written) return false;
           if (pendingKey && pending !== null) {
             try {
               if (localStorage.getItem(pendingKey) === pending) localStorage.removeItem(pendingKey);
@@ -130,7 +130,9 @@ export class OriginalLayoutApplyService {
           }
           return true;
         } finally {
-          if (written) {
+          // A failed theme change may undo our own write only. Preserve any
+          // subsequent replacement or deletion made from another page.
+          if (!themeSaved && localStorage.getItem(key) === written) {
             if (previous === null) localStorage.removeItem(key);
             else localStorage.setItem(key, previous);
           }

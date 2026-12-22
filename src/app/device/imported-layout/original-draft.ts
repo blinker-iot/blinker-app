@@ -121,7 +121,11 @@ function savedItem(doc: OriginalDocument, { index, widget }: DraftEntry) {
   return { index, props, images: images?.some(url => url !== null) ? images : undefined };
 }
 
-export function storeOriginalDraft(key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin): void {
+// Passing null requires an absent draft. Omit expected only for unconditional
+// writes. A conflict returns undefined; storage and validation errors still throw.
+export function storeOriginalDraft(
+  key: string, doc: OriginalDocument, entries: DraftEntry[], skin?: OriginalSkin, expected?: string | null,
+): string | undefined {
   const appearance = checkedOriginalSkin(skin);
   if (skin !== undefined && !appearance) throw new Error('Invalid background');
   const items = entries.map(entry => savedItem(doc, entry));
@@ -130,7 +134,9 @@ export function storeOriginalDraft(key: string, doc: OriginalDocument, entries: 
   const inherited = appearance && JSON.stringify(appearance) === JSON.stringify(originalSkin(doc));
   const encoded = JSON.stringify({ identity: identity(doc), items, skin: inherited ? null : appearance });
   if (!restoreOriginalDraft(encoded, doc)) throw new Error('Invalid edit');
+  if (expected !== undefined && localStorage.getItem(key) !== expected) return undefined;
   localStorage.setItem(key, encoded);
+  return encoded;
 }
 
 function readDraft(raw: string, doc: OriginalDocument): { entries: DraftEntry[]; skin?: OriginalSkin } | undefined {

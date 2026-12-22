@@ -221,4 +221,62 @@ describe('OriginalLayoutApplyService', () => {
     expect((await service.prepare(device))!.confirm(entries, fields)).toBe(false);
     expect(localStorage.getItem(key)).toBe(previous);
   });
+
+  it.each(['before', 'after'])('rejects another page’s layout with the same keys just %s the write', async when => {
+    const f = pendingBoard();
+    const other = storeOriginalDraft(f.target, empty,
+      [{ index: -1, widget: { ...entries[0].widget, t0: '另一页面' } }], f.skin)!;
+    localStorage.removeItem(f.target);
+    const apply = await f.service.prepare(f.device);
+    const save = vi.spyOn(f.themes, 'save');
+    const read = localStorage.getItem.bind(localStorage);
+    const write = localStorage.setItem.bind(localStorage);
+    if (when === 'before') {
+      // The first check succeeds, but the other editor saves while encoding.
+      vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+        const value = read(name);
+        if (name === f.target && value === null) write(name, other);
+        return value;
+      });
+    } else {
+      vi.spyOn(localStorage, 'setItem').mockImplementation((name, value) => {
+        write(name, value);
+        if (name === f.target) write(name, other);
+      });
+    }
+    expect(apply!.confirm(entries, fields)).toBe(false);
+    expect(save).not.toHaveBeenCalled();
+    expect(read(f.target)).toBe(other);
+    expect(read(f.pending)).toBe(f.before);
+  });
+
+  it.each(['create', 'replace', 'delete'])('respects a concurrent %s when the theme write fails', async action => {
+    const { service, device, data, themes } = setup();
+    const key = originalDraftKey(native, data.auth)!;
+    if (action !== 'create') storeOriginalDraft(key, empty, []);
+    const apply = await service.prepare(device);
+    let expected: string | null = null;
+    const save = vi.spyOn(themes, 'saveNative').mockImplementation(() => {
+      if (action === 'delete') localStorage.removeItem(key);
+      else expected = storeOriginalDraft(key, empty, [{ index: -1, widget: { ...entries[0].widget, x: 3 } }])!;
+      return false;
+    });
+    expect(apply!.confirm(entries, fields)).toBe(false);
+    expect(save).toHaveBeenCalledOnce();
+    expect(localStorage.getItem(key)).toBe(expected);
+  });
+
+  it('keeps the pending copy if another page replaces the linked layout during a successful theme switch', async () => {
+    const f = pendingBoard();
+    const apply = await f.service.prepare(f.device);
+    const save = f.themes.save.bind(f.themes);
+    vi.spyOn(f.themes, 'save').mockImplementation((record, theme) => {
+      const saved = save(record, theme);
+      storeOriginalDraft(f.target, empty, [], f.skin);
+      return saved;
+    });
+    expect(apply!.confirm(entries, fields)).toBe(false);
+    expect(restoreOriginalDraft(localStorage.getItem(f.target)!, empty)).toEqual([]);
+    expect(localStorage.getItem(f.pending)).toBe(f.before);
+  });
 });

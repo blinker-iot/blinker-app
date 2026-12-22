@@ -11,7 +11,7 @@ import { DeviceV2EndpointKind, DeviceV2ValueType } from '../../core/protocol/dev
 import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
 import { ImportedLayoutComponent } from './imported-layout';
 import { acceptsOriginalCommand, originalField } from './original-binding';
-import { originalDraftKey } from './original-draft';
+import { entriesOf, originalDraftKey, storeOriginalDraft } from './original-draft';
 import { parseOriginalLayoutPaste } from './original-layout-paste';
 import { originalRange } from './original-range';
 import { originalAiArrangement, originalAiTiles } from './original-ai-layout';
@@ -689,11 +689,47 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(page.cells[0]?.widget.key).toBe('temp');
     expect(localStorage.getItem(base + ':pending-blank')).toBeNull();
     expect(localStorage.getItem(base + ':blank:lamp')).toBeTruthy();
+    page.edit();
+    page.cells[0].widget['t0'] = '已接入的温度计';
+    page.save();
+    expect(page.editing).toBe(false);
     open('replacement');
     expect(page.cells).toEqual([]);
     open('lamp');
     expect(page.cells[0]?.widget.key).toBe('temp');
+    expect(page.cells[0]?.widget['t0']).toBe('已接入的温度计');
     expect(pending.snapshot.layout).toEqual({ format: 'none' });
+  });
+
+  it('keeps the pending copy when another page fills the linked canvas during migration', () => {
+    const { page, data, record } = fixture();
+    const linked = { ...record, snapshot: { displayName: '测试花园', layout: { format: 'none' } } };
+    const base = originalDraftKey(linked, data.auth)!;
+    const pending = base + ':pending-blank', target = base + ':blank:lamp';
+    const blank = { dashboard: [], config: {} };
+    const row = (key: string) => [{ index: -1, widget: { type: 'tex', key, x: 0, y: 0, cols: 4, rows: 1, lstyle: 0 } }];
+    const source = storeOriginalDraft(pending, blank, row('temp'));
+    const other = storeOriginalDraft(target, blank, row('humidity'));
+    // Only the initial read sees an empty target. The other tab wins the first write.
+    const get = localStorage.getItem.bind(localStorage);
+    let first = true;
+    const read = vi.spyOn(localStorage, 'getItem').mockImplementation(key => {
+      if (key === target && first) { first = false; return null; }
+      return get(key);
+    });
+    try {
+      Object.assign(page, { record: linked, devicePage: true, allowBlank: true });
+      page.ngOnChanges({ record: {} as any });
+    } finally { read.mockRestore(); }
+    expect(first).toBe(false);
+    expect(localStorage.getItem(target)).toBe(other);
+    expect(localStorage.getItem(pending)).toBe(source);
+    expect(page.cells[0].widget.key).toBe('humidity');
+    page.edit();
+    page.cells[0].grid.x = 2;
+    page.save();
+    expect(page.editing).toBe(false);
+    expect(localStorage.getItem(pending)).toBe(source);
   });
 
   it('does not offer a new canvas on preview, disabled, damaged or incomplete pending imports', () => {
@@ -897,11 +933,86 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     expect(reopened.cells[2].widget['t0']).toBe('本机湿度');
   });
 
+  it('shows a conflict without dropping a moved widget when another tab first saves a background', async () => {
+    const { view, record, root, board, key, click, enterEditor } = await mountPasteEditor();
+    enterEditor();
+    board.cells[0].grid.x = 2;
+    const skin = { ...board.skin, background: { img: 'assets/img/bg/f3.jpg', isFull: true } };
+    const other = storeOriginalDraft(key, board.original!, entriesOf(board.original!), skin);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      click('.save-layout');
+      expect(root.querySelector('.save-error[role="alert"]')?.textContent).toContain('其他页面');
+      expect(board.editing).toBe(true);
+      expect(board.cells[0].grid.x).toBe(2);
+      expect(board.skin.background.img).toBe('');
+      expect(localStorage.getItem(key)).toBe(other);
+    }
+    view.componentRef.setInput('record', { ...record });
+    view.detectChanges();
+    expect(board.skin).toEqual(skin);
+    expect(board.cells[0].grid.x).toBe(0);
+    view.destroy();
+  });
+
+  it.each(['change', 'delete'])('blocks a stale background edit after a second tab performs a %s', action => {
+    const { page, create, record, data } = fixture();
+    const key = originalDraftKey(record, data.auth)!;
+    page.edit(); page.cells[0].widget['t0'] = '第一版'; page.save();
+    const stale = create();
+    stale.edit();
+    stale.skin = { ...stale.skin, background: { img: 'assets/img/bg/2.jpg', isFull: false } };
+    if (action === 'delete') localStorage.removeItem(key);
+    else {
+      page.edit(); page.cells[0].widget['t0'] = '第二版'; page.save();
+      expect(page.editing).toBe(false);
+    }
+    const latest = localStorage.getItem(key);
+    stale.save();
+    expect(stale.saveError).toContain('其他页面');
+    expect(stale.editing).toBe(true);
+    expect(stale.skin.background.img).toBe('assets/img/bg/2.jpg');
+    expect(stale.cells[0].widget['t0']).toBe('第一版');
+    expect(localStorage.getItem(key)).toBe(latest);
+    expect(create().cells[0].widget['t0']).toBe(action === 'delete' ? '电源' : '第二版');
+  });
+
+  it('does not reuse a previous baseline after a failed load or write under a different owner', () => {
+    const { page, record, data } = fixture();
+    const key = originalDraftKey(record, data.auth)!;
+    page.edit(); page.cells[0].widget['t0'] = '已保存'; page.save();
+    const raw = localStorage.getItem(key);
+    const get = localStorage.getItem.bind(localStorage);
+    const read = vi.spyOn(localStorage, 'getItem').mockImplementation(name => {
+      if (name === key) throw new Error('denied');
+      return get(name);
+    });
+    try { page.ngOnChanges({ record: {} as any }); } finally { read.mockRestore(); }
+    page.edit();
+    page.cells[0].widget['t0'] = '未保存';
+    page.save();
+    expect(page.saveError).toContain('未能读取');
+    expect(page.editing).toBe(true);
+    expect(page.cells[0].widget['t0']).toBe('未保存');
+    expect(localStorage.getItem(key)).toBe(raw);
+    page.ngOnChanges({ record: {} as any });
+    page.edit();
+    data.auth.uuid = 'other-owner';
+    const otherKey = originalDraftKey(record, data.auth)!;
+    page.save();
+    expect(page.saveError).toContain('账号');
+    expect(localStorage.getItem(otherKey)).toBeNull();
+    page.ngOnChanges({ record: {} as any });
+    page.edit(); page.cells[0].widget['t0'] = '另一位用户'; page.save();
+    expect(page.editing).toBe(false);
+    expect(localStorage.getItem(otherKey)).toBeTruthy();
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
   it('keeps the draft open on storage errors and rejects a stale owner', () => {
     const { page, data } = fixture();
     page.edit();
     const save = vi.fn(() => { throw new Error('quota'); });
-    vi.stubGlobal('localStorage', { setItem: save });
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: save });
     try {
       page.save();
       expect(page.status).toContain('未能保存');

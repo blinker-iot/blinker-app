@@ -101,13 +101,7 @@ ion-title { font-size: 16px; font-weight: 600; }
 
 .method-item {
   --method-accent: var(--studio-accent);
-  display: grid;
-
-  grid-template-columns: 42px minmax(0, 1fr) 12px;
-
-  align-items: center;
-  gap: 14px;
-
+  display: block;
   width: 100%;
   padding: 12px 20px;
   border: 0;
@@ -117,6 +111,15 @@ ion-title { font-size: 16px; font-weight: 600; }
   + .method-item { border-top: 1px solid var(--blinker-divider); }
   &:hover:not(:disabled), &:active:not(:disabled) { background: var(--blinker-surface-muted); }
   &:focus-visible { outline-offset: -3px; }
+}
+
+// WebView 80 ignores grid on native buttons. Lay out the inner row instead.
+.method-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 12px;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
 }
 
 .method-item--ai { --method-accent: var(--studio-ai); }

@@ -38,6 +38,25 @@ const source = () => readOriginalDocument({ format: 'layouter', data: {
 describe('local layouter2 appearance and per-widget settings', () => {
   afterEach(() => localStorage.removeItem(key));
 
+  it('checks the whole expected draft, including background-only changes and deletion, before writing', () => {
+    const doc = source(), entries = entriesOf(doc);
+    const first = storeOriginalDraft(key, doc, entries, originalSkin(), null);
+    expect(first).toBe(localStorage.getItem(key));
+    const changed = storeOriginalDraft(key, doc, entries, skin, first);
+    expect(changed).toBe(localStorage.getItem(key));
+    expect(changed).not.toBe(first);
+    const write = vi.spyOn(localStorage, 'setItem');
+    try {
+      expect(storeOriginalDraft(key, doc, entries, originalSkin(), null)).toBeUndefined();
+      expect(storeOriginalDraft(key, doc, entries, originalSkin(), first)).toBeUndefined();
+      expect(localStorage.getItem(key)).toBe(changed);
+      localStorage.removeItem(key);
+      expect(storeOriginalDraft(key, doc, entries, skin, changed)).toBeUndefined();
+      expect(localStorage.getItem(key)).toBeNull();
+      expect(write).not.toHaveBeenCalled();
+    } finally { write.mockRestore(); }
+  });
+
   it('restores edits to each series, toggle, tab and stream without duplicating external media or commands', () => {
     const doc = source();
     const entries = entriesOf(doc);

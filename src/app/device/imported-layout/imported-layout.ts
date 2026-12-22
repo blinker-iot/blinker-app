@@ -149,6 +149,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   studio?: StudioSession;
   private generatedScope?: string;
   private storageKey?: string;
+  // Only advance alongside the displayed document or our own successful write.
+  // null means no saved draft. undefined means we could not read the baseline.
+  private loadedRaw?: string | null;
   private epoch = -1;
   private saved: DraftEntry[] = [];
   private press?: { x: number; y: number };
@@ -202,6 +205,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       this.customized = false;
       this.epoch = this.data.sessionEpoch;
       this.storageKey = this.draftKey();
+      this.loadedRaw = undefined;
       this.original = readOriginalDocument(this.record.snapshot.layout);
       if (this.allowBlank && this.devicePage && (this.record.logicalDeviceId
         ? 'kind' in this.record || !hasLegacyLayout(this.record as LegacyImportRecord)
@@ -217,6 +221,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
             && !('kind' in this.record) && canStartLegacyCanvas(this.record) && this.sameOwner()) {
             raw = this.adoptPendingDraft(this.storageKey);
           }
+          this.loadedRaw = raw;
           if (raw) {
             const local = restoreOriginalDraft(raw, this.original);
             if (local) {
@@ -326,9 +331,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
     const entries = restoreOriginalDraft(raw, this.original);
     if (!entries) return null;
     const skin = restoreOriginalSkin(raw, this.original);
-    storeOriginalDraft(target, this.original, entries, skin);
+    const written = storeOriginalDraft(target, this.original, entries, skin, null);
     const saved = localStorage.getItem(target);
-    if (saved && localStorage.getItem(pending) === raw) localStorage.removeItem(pending);
+    if (written !== undefined && saved === written && localStorage.getItem(pending) === raw) localStorage.removeItem(pending);
     return saved;
   }
 
@@ -406,11 +411,20 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       pending.reviewBeforeSave();
       return;
     }
+    if (this.loadedRaw === undefined) {
+      this.saveError = '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
+      return;
+    }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
     try {
-      storeOriginalDraft(this.storageKey!, this.original, entries, this.skin);
+      const written = storeOriginalDraft(this.storageKey!, this.original, entries, this.skin, this.loadedRaw);
+      if (written === undefined) {
+        this.saveError = '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
+        return;
+      }
+      this.loadedRaw = written;
     } catch {
-      this.saveError = '未能保存到本机，请检查可用空间后重试。';
+      this.saveError = '未能保存到本机，请检查存储权限和可用空间后重试。';
       return;
     }
     this.savedSkin = this.skin;
