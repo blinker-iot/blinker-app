@@ -1,4 +1,4 @@
-import { consoleLinkUnavailable, enteredShare, openPastedInvitation } from '../../../core/services/share-paste';
+import { consoleLinkUnavailable, enteredShare, openPastedInvitation, pastedShare } from '../../../core/services/share-paste';
 import { ServiceRegion } from '../../../configs/service-region.config';
 import { ChangeDetectorRef, Component, NgZone, OnDestroy, OnInit } from '@angular/core';
 import { Router, RouterModule } from '@angular/router';
@@ -623,43 +623,66 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   private async presentInvitationDialog(): Promise<void> {
     const current = this.scope();
     let opening = false;
+    let closing = false;
+    const active = (): boolean => !closing && this.pasteAlert === alert && current() && this.visibility?.active.value !== false;
+    const preview = async (value: unknown, source: 'paste' | 'button'): Promise<boolean> => {
+      if (!active() || opening) return false;
+      const link = (source === 'paste' ? pastedShare : enteredShare)(value, environment.consoleWebBaseUrl);
+      if (!link) {
+        if (source === 'button') void this.notices.showToast(this.text('INVALID'));
+        return false;
+      }
+      if (link.kind === 'console' && !environment.deployment.consoleLinks) {
+        void this.notices.showToast(consoleLinkUnavailable);
+        return false;
+      }
+
+      opening = true;
+      try {
+        const opened = link.kind === 'console'
+          ? await this.nav.navigateForward(['/s', link.token])
+          : await openPastedInvitation(this.invitation, this.nav, link.code, 'manual');
+        if (opened) {
+          // Ionic dismisses on a successful button click, but not on input.
+          if (source === 'paste' && this.pasteAlert === alert && !closing) await alert.dismiss().catch(() => undefined);
+          return true;
+        }
+      } catch { /* Keep the dialog open for retry. */ }
+      finally { opening = false; }
+      if (active()) void this.notices.showToast(this.text('CHANGED'));
+      return false;
+    };
+
+    // Some older WebViews omit inputType. Only pair the paste with the
+    // following input in this turn, and parse the field after insertion.
+    let pasteTurn: ReturnType<typeof setTimeout> | undefined;
+    const clearPaste = () => { clearTimeout(pasteTurn); pasteTurn = undefined; };
+    const onPaste = (event: ClipboardEvent) => {
+      if (!active() || event.defaultPrevented) return;
+      clearPaste();
+      pasteTurn = setTimeout(clearPaste, 0);
+    };
+    const onInput = (event: InputEvent) => {
+      const paste = event.inputType === 'insertFromPaste' || pasteTurn !== undefined;
+      clearPaste();
+      if (!paste || event.isComposing || event.defaultPrevented || !(event.target instanceof HTMLInputElement)) return;
+      const value = event.target.value;
+      const open = () => preview(value, 'paste');
+      return this.zone ? this.zone.run(open) : open();
+    };
     const alert = await this.alerts.create({
       header: this.text('PASTE'),
       message: this.text('PERMISSIONS'),
-      inputs: [{ name: 'code', type: 'text', placeholder: this.text('PLACEHOLDER') }],
+      inputs: [{ name: 'code', type: 'text', placeholder: this.text('PLACEHOLDER'), attributes: { onPaste, onInput } }],
       buttons: [
         { text: this.text('CANCEL'), role: 'cancel' },
-        {
-          text: this.text('OPEN'),
-          handler: async (data: { code?: string }) => {
-            if (!current() || opening || this.visibility?.active.value === false) return false;
-            const link = enteredShare(data.code, environment.consoleWebBaseUrl);
-            if (!link) {
-              void this.notices.showToast(this.text('INVALID'));
-              return false;
-            }
-            if (link.kind === 'console' && !environment.deployment.consoleLinks) {
-              void this.notices.showToast(consoleLinkUnavailable);
-              return false;
-            }
-
-            opening = true;
-            try {
-              const opened = link.kind === 'console'
-                ? await this.nav.navigateForward(['/s', link.token])
-                : await openPastedInvitation(this.invitation, this.nav, link.code, 'manual');
-              if (opened) return true;
-            } catch { /* Keep the dialog open for retry. */ }
-            finally { opening = false; }
-            if (current()) void this.notices.showToast(this.text('CHANGED'));
-            return false;
-          },
-        },
+        { text: this.text('OPEN'), handler: (data: { code?: string }) => preview(data.code, 'button') },
       ],
     });
 
     if (!current()) { alert.remove(); return; }
     this.pasteAlert = alert;
+    void alert.onWillDismiss?.().then(() => { closing = true; clearPaste(); });
     await alert.present();
     if (!current()) await alert.dismiss().catch(() => undefined);
     else void alert.onDidDismiss().then(() => { if (this.pasteAlert === alert) this.pasteAlert = undefined; });

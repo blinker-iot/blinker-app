@@ -29,8 +29,10 @@ describe('ShareManagerPage input and inventory', () => {
     });
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const notices = { showToast: vi.fn() };
-    const alerts = { create: vi.fn().mockResolvedValue({ present: async () => {}, dismiss: async () => true,
-      onDidDismiss: async () => ({ role: 'confirm' }) }) };
+    const alerts = { create: vi.fn().mockImplementation(async ({ inputs }) => ({
+      present: async () => {}, dismiss: async () => true,
+      onDidDismiss: () => inputs ? new Promise(() => {}) : Promise.resolve({ role: 'confirm' }),
+    })) };
     const abandon = vi.fn();
     const invitation = { stage: vi.fn(), preparePastedInvitation: vi.fn().mockReturnValue(abandon), prepareDirectedInvitation: vi.fn().mockReturnValue(abandon) };
     const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
@@ -45,6 +47,88 @@ describe('ShareManagerPage input and inventory', () => {
     const promise = new Promise<T>(done => { resolve = done; });
     return { promise, resolve };
   }
+  async function pasteDialog() {
+    const f = fixture(), closing = deferred<void>(), closed = deferred<void>();
+    const dismiss = vi.fn(async () => { closing.resolve(); closed.resolve(); return true; });
+    f.alerts.create.mockResolvedValueOnce({ present: async () => {}, dismiss,
+      onWillDismiss: () => closing.promise, onDidDismiss: () => closed.promise });
+    await f.page.showAcceptInvitation();
+    const options = f.alerts.create.mock.calls[0][0];
+    const attrs = options.inputs[0].attributes;
+    const target = document.createElement('input');
+    const insert = (value: string, inputType = 'insertFromPaste') => {
+      target.value = value;
+      return attrs.onInput({ inputType, target });
+    };
+    return { ...f, insert, attrs, closing, dismiss, confirm: options.buttons[1].handler };
+  }
+  it.each(['diandeng://share/', 'diandeng://console/', 'https://example.test/view/s/'])(
+    'opens the preview on a complete link pasted into the receive dialog via %s', async prefix => {
+      environment.consoleWebBaseUrl = 'https://example.test/view';
+      const f = await pasteDialog(), code = 'A'.repeat(43);
+      await f.insert('  ' + prefix + code + '  ');
+      if (prefix === 'diandeng://share/') {
+        expect(f.invitation.preparePastedInvitation).toHaveBeenCalledExactlyOnceWith(code, 'manual');
+        expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/share-invitation');
+      } else {
+        expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+        expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(['/s', code]);
+      }
+      expect(f.dismiss).toHaveBeenCalledOnce();
+      expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
+    });
+  it('leaves typed links, bare codes and mixed text for the manual button', async () => {
+    const f = await pasteDialog(), code = 'A'.repeat(43), link = 'diandeng://share/' + code;
+    await f.insert(link, 'insertText');
+    await f.insert(code);
+    await f.insert('other ' + link);
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.notices.showToast).not.toHaveBeenCalled();
+    expect(await f.confirm({ code })).toBe(true);
+    expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+  });
+  it('pairs legacy paste with only its immediate input, serializes navigation and permits retry after failure', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = await pasteDialog(), code = 'A'.repeat(43), link = 'diandeng://share/' + code;
+      f.attrs.onPaste({});
+      await vi.advanceTimersByTimeAsync(1);
+      await f.insert(link, '');
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      const transition = deferred<boolean>();
+      f.nav.navigateForward.mockReturnValueOnce(transition.promise);
+      f.attrs.onPaste({});
+      const attempt = f.insert(link, '');
+      await f.insert(link);
+      expect(await f.confirm({ code })).toBe(false);
+      expect(f.nav.navigateForward).toHaveBeenCalledOnce();
+      transition.resolve(false);
+      await attempt;
+      expect(f.abandon).toHaveBeenCalledOnce();
+      expect(f.dismiss).not.toHaveBeenCalled();
+      await f.insert(link);
+      expect(f.nav.navigateForward).toHaveBeenCalledTimes(2);
+      expect(f.dismiss).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+  it.each(['account', 'background', 'leave', 'cancel'])('ignores a late pasted link after %s', async change => {
+    const f = await pasteDialog();
+    if (change === 'account') f.data.sessionEpoch++;
+    if (change === 'background') f.active.next(false);
+    if (change === 'leave') f.page.ionViewWillLeave();
+    if (change === 'cancel') { f.closing.resolve(); await Promise.resolve(); }
+    await f.insert('diandeng://share/' + 'A'.repeat(43));
+    expect(f.invitation.preparePastedInvitation).not.toHaveBeenCalled();
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+  });
+  it('keeps a pasted read-only link open for correction when the feature is unavailable', async () => {
+    environment.deployment = cloudBetaCapabilities;
+    const f = await pasteDialog();
+    await f.insert('diandeng://console/' + 'A'.repeat(43));
+    expect(f.notices.showToast).toHaveBeenCalledWith(expect.stringContaining('未开放多人查看'));
+    expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    expect(f.dismiss).not.toHaveBeenCalled();
+  });
   it('opens the home receive action once, keeps pasted input across renewal and never auto-accepts', async () => {
     const current = { id: 18, trigger: 'imperative', extras: { state: { receiveShare: true, backHref: '/home/device' } } };
     const router = { getCurrentNavigation: () => current };
