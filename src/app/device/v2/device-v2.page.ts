@@ -188,8 +188,13 @@ export class DeviceV2Page implements OnInit, OnChanges, OnDestroy {
   }
 
   beginPanelEdit(): boolean {
-    if (this.showOriginal && this.originalEditor) {
-      if (this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
+    if (this.showOriginal) {
+      // The first-device wizard can switch themes and request edit in the
+      // same turn. Materialize the conditional child before using ViewChild.
+      // Never open the modern editor while the original canvas is selected.
+      if (this.destroyed || this.legacyRecord?.previewOnly || !this.canEdit || this.device.config.canEditConsole === false) return false;
+      if (!this.originalEditor) this.changeDetector.detectChanges();
+      if (!this.originalEditor || !this.showOriginal || this.savedCanvasReadOnly) return false;
       this.originalEditor.edit();
       return true;
     }

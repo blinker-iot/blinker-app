@@ -62,7 +62,8 @@ ion-modal.first-panel {
   p { margin: 0 0 14px; }
   .note, small, .sample-caption { font-size: 13px; color: var(--muted); }
   .note { margin: 10px 0 0; }
-  footer { margin-top: 18px; gap: 4px; flex-wrap: wrap; }
+  footer { margin-top: 18px; flex-wrap: wrap; }
+  footer button + button { margin-inline-start: 4px; }
   button.primary {
     flex: 1;
     font-weight: 600;
@@ -98,13 +99,18 @@ ion-modal.first-panel {
   }
 
   .sample { border-radius: 14px; padding: 12px 12px 0; background: var(--blinker-surface-active, #8094aa17); }
-  .tiles { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .tiles {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .tile {
     padding: 10px;
     min-width: 0;
     background: var(--surface);
     border-radius: 12px;
-    flex: 1 1 42%;
     flex-wrap: wrap;
     animation: reveal .38s backwards ease-out;
     .tile-label { flex-basis: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
@@ -120,7 +126,7 @@ ion-modal.first-panel {
     .slider { height: 6px; width: 52%; border-radius: 6px; background: linear-gradient(90deg, var(--accent) 54%, var(--line) 54%); }
   }
   .tiles.moved .tile { box-shadow: inset 0 0 0 1px var(--accent); }
-  .tiles.one.moved .tile { flex: 0 0 66%; }
+  .tiles.one.moved .tile { width: 66%; }
   .demo { display: block; margin: 0 auto; font-size: 14px; }
 }
 

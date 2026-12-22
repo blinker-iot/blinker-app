@@ -1,5 +1,5 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--first-device|--sharing-preview|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline]
 // A temporary blank profile, no backend, no existing sessions, no real devices.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -11,6 +11,9 @@ import { setTimeout as sleep } from 'node:timers/promises';
 const require = createRequire(import.meta.url);
 const args = process.argv.slice(2);
 // --ai-preview covers both generations of the layout designer with fixture replies only.
+const testFirst = args.at(-1) === '--first-device';
+const testPaste = args.at(-1) === '--sharing-preview';
+if (testFirst || testPaste) args.pop();
 const testAI = args.at(-1) === '--ai-preview';
 if (testAI) args.pop();
 const smallRecovery = args.at(-1) === '--feedback-recovery-small';
@@ -126,6 +129,15 @@ const fixtures = new Map([
   [api + '/manifest', manifest],
   [api + '/ui-config', { revision: 0 }],
 ]);
+const newId = 'device_00000000-0000-4000-8000-000000000016';
+const newPath = '/api/v2/devices/' + newId;
+const newDevice = { ...device, name: 'Guide32', logicalDeviceId: newId, deviceType: 'diy', locator: 'A'.repeat(22) };
+const pastedCode = 'A'.repeat(43);
+if (testFirst || testPaste) {
+  const owner = fixtures.get('/api/v1/auth/me');
+  fixtures.set('/api/v1/auth/me', { ...owner, entitlements: { ...owner.entitlements, 'iot.devices': 5 } });
+  fixtures.set('/api/v2/shares/summary', { ownedSharedDeviceCount: 0 });
+}
 const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api }) : null;
 const migration = testMigration
   ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
@@ -210,6 +222,29 @@ async function intercept(request) {
     if (screenQueries === 2) await refreshGate;
     return ok({ screen: true });
   }
+  if (testFirst && method === 'POST' && (name === '/api/v2/devices' || name === newPath + '/device-key:reveal')) {
+    const input = JSON.parse(request.postData());
+    if (url.search) return deny();
+    if (name === '/api/v2/devices') {
+      if (result.create || input.name !== newDevice.name || input.deviceType !== 'diy' || 'legacySource' in input) return deny();
+      result.create = 1;
+      fixtures.set(name, { devices: [device, newDevice] });
+      fixtures.set(newPath + '/console', { ...panel, logicalDeviceId: newId, name: newDevice.name, deviceType: 'diy',
+        capabilities: { ...panel.capabilities, canEditConsole: true } });
+      fixtures.set(newPath + '/manifest', { ...manifest, logicalDeviceId: newId });
+      fixtures.set(newPath + '/ui-config', { revision: 0 });
+      return ok({ device: newDevice, replayed: false });
+    }
+    if (!result.create || result.reveal || Object.keys(input).length) return deny();
+    result.reveal = 1;
+    return ok({ logicalDeviceId: newId, locator: newDevice.locator, credentialVersion: 1, deviceKey: 'A'.repeat(43) });
+  }
+  if (testPaste && method === 'POST' && name === '/api/v2/share-invitations:preview') {
+    if (result.pastePreview || url.search || JSON.parse(request.postData()).invitationCode !== pastedCode) return deny();
+    result.pastePreview = 1;
+    return ok({ invitationId: 'invite', state: 'pending', role: 'viewer', commandEndpointKeys: null,
+      expiresAt: Date.now() + 300000, logicalDeviceId: newId, deviceName: '分享预览样例', deviceType: 'diy', currentShare: null });
+  }
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
   if (migrated) return migrated;
   if (testAlarm && name.startsWith('/api/v2/messages')) {
@@ -243,7 +278,7 @@ async function intercept(request) {
     }
     return deny();
   }
-  if (testSharing && name === api + '/shares' && method === 'GET') {
+  if ((testSharing || testPaste) && name === api + '/shares' && method === 'GET') {
     result.ownerReads = (result.ownerReads ?? 0) + 1;
     if (simulateAccepted && !testRevoked && !result.ownerReadInterrupted) {
       result.ownerReadInterrupted = true;
@@ -487,7 +522,7 @@ try {
     assert.equal(screenQueries, 2);
     assert.deepEqual(result.ai, { workflow: 4, generate: 3, confirmedOnly: true, preservedDraft: true });
     await tap('input[name=includeDiagnostics]');
-    assert.equal(await page.$('.generation-summary, .diagnostics-preview'), null);
+    assert.equal(!!(await page.$('.generation-summary, .diagnostics-preview')), false);
   }
   if (testRefresh) {
     result.step = 'refresh diagnostics without moving the viewport';
@@ -559,6 +594,69 @@ try {
     await tap('app-device ion-back-button');
     await waitVisible(owner);
   }
+  const waitText = (selector, part) => page.waitForFunction((s, p) =>
+    Array.from(document.querySelectorAll(s)).some(e =>
+      e.offsetHeight && !e.closest('.ion-page-hidden') && e.innerText.includes(p)), {}, selector, part);
+  if (testFirst) {
+    result.step = 'create one synthetic device from the key guide';
+    await page.goto(origin + '/guide/key', { waitUntil: 'domcontentloaded' });
+    await waitVisible('#key-device-name');
+    await page.type('#key-device-name', newDevice.name);
+    await tap('.key-form .primary-action');
+    await waitVisible('.key-result .complete-action');
+    await tap('.key-result .complete-action');
+    await waitVisible('app-first-panel-guide .invite .accent');
+    await page.evaluate(() => document.addEventListener('ionModalDidPresent', () => {
+      window.guideShown = true;
+    }, { once: true }));
+    await tap('app-first-panel-guide .invite .accent');
+    await page.waitForFunction(() => window.guideShown);
+    const dialog = 'ion-modal.first-panel ';
+    await waitVisible(dialog + '.walkthrough');
+    // This fixture has no broker. The app must label the fallback clearly.
+    await waitText(dialog + '.sample-caption', '内置示例');
+    const examples = () => page.$$eval('.tile-label', labels => labels.map(n => n.textContent));
+    const initial = await examples();
+    assert.ok(initial.length > 1);
+    result.step = 'swap the two demonstration positions';
+    await tap(dialog + '.demo');
+    await waitVisible(dialog + '.tiles.moved');
+    assert.deepEqual(await examples(), initial.slice().reverse());
+    result.step = 'open the 2.0 editor with the modern home selected';
+    await tap(dialog + 'footer .primary');
+    await waitVisible(dialog + '.choices button:nth-child(2)');
+    await tap(dialog + '.choices button:nth-child(2)');
+    assert.equal(await page.$eval(dialog + '.choices button:nth-child(2)', el => el.getAttribute('aria-pressed')), 'true');
+    await tap(dialog + 'footer .primary');
+    await waitText(dialog + 'h2', '主页也能单独选');
+    assert.equal(await page.$eval(dialog + '.choices button:first-child', el => el.getAttribute('aria-pressed')), 'true');
+    await tap(dialog + 'footer .primary');
+    await waitVisible('app-imported-layout .save-layout');
+    assert.equal(await page.evaluate(() => !!document.querySelector('app-panel-editor')), false);
+    assert.equal(result.create, 1);
+    assert.equal(result.reveal, 1);
+  }
+  if (testPaste) {
+    result.step = 'open a pasted invitation from home without accepting it';
+    await page.evaluate(() => document.addEventListener('ionAlertDidPresent', () => {
+      window.pasteShown = true;
+    }, { once: true }));
+    await tap('#device-add-menu-trigger');
+    await waitVisible('.device-add-menu button:nth-child(3)');
+    await tap('.device-add-menu button:nth-child(3)');
+    await waitVisible('ion-alert input');
+    await page.waitForFunction(() => window.pasteShown);
+    result.step = 'enter the synthetic link and read the preview';
+    await page.type('ion-alert input', 'diandeng://share/' + pastedCode);
+    assert.equal(await page.$eval('ion-alert input', el => el.value.length), pastedCode.length + 'diandeng://share/'.length);
+    await tap('ion-alert .alert-button:not(.alert-button-role-cancel)');
+    await waitText('.invitation-page #device-title', '分享预览样例');
+    assert.equal(await page.evaluate(() => location.pathname + location.search + location.hash), '/share-invitation');
+    result.step = 'dismiss paste dialog before invitation confirmation';
+    await page.waitForFunction(() => !document.querySelector('ion-alert'));
+    assert.equal(result.pastePreview, 1);
+    assert.equal(await page.evaluate(() => document.body.innerText.includes('A'.repeat(43))), false);
+  }
   if (migration) {
     const { first, second, targetId, stats } = migration;
     const source = 'app-legacy-import-cards a.source';
@@ -567,9 +665,6 @@ try {
     const title = first.snapshot.displayName;
     const picked = 'ion-modal .sheet a.source';
     const oldBoard = detail + ' app-original-board';
-    const waitText = (selector, part) => page.waitForFunction((s, p) =>
-      Array.from(document.querySelectorAll(s)).some(e =>
-        e.offsetHeight && !e.closest('.ion-page-hidden') && e.innerText.includes(p)), {}, selector, part);
     result.step = 'migration profile';
     await tap('ion-tab-button[tab=profile]');
     await tap('.profile-menu-group button .fa-file-import');
@@ -612,7 +707,7 @@ try {
     await tap(paste + ' .parse-paste');
     await waitText(paste + ' ul', '当前温度');
     await tap(paste + ' .cancel-paste');
-    assert.equal(await page.$(paste + ' .confirm-paste'), null);
+    assert.equal(!!(await page.$(paste + ' .confirm-paste')), false);
     assert.equal(await page.$eval(paste + ' .paste-source', el => el.value), draft);
     await tap(paste + ' .parse-paste');
     await tap(paste + ' .confirm-paste');
@@ -766,10 +861,10 @@ try {
       assert.ok(result.offlineGets.includes('/api/v2/account/legacy-imports'));
       await tap('app-device button.more');
       await waitText('app-device .original-menu', '设备资料');
-      assert.equal(await page.$('app-device .original-menu .edit-layout'), null);
+      assert.equal(!!(await page.$('app-device .original-menu .edit-layout')), false);
       await tap('app-device .original-menu button:last-child');
       await waitVisible('app-device .device-info .close-info');
-      assert.equal(await page.$('app-device .device-info app-original-layout-paste'), null);
+      assert.equal(!!(await page.$('app-device .device-info app-original-layout-paste')), false);
       await tap('app-device .device-info .close-info');
       await waitText(board, '当前温度');
       await tap('app-device ion-back-button');
@@ -788,13 +883,13 @@ try {
       }), '');
       await waitText(oldBoard, '花园温度');
       assert.equal(await page.$$eval(oldBoard + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
-      assert.equal(await page.$(detail + ' .get-key'), null);
+      assert.equal(!!(await page.$(detail + ' .get-key')), false);
       await tap(detail + ' button.more');
       await waitText(detail + ' .original-menu', '设备资料');
       assert.equal(await page.$eval(detail + ' .original-menu', el => el.querySelectorAll('.edit-layout,.original-action').length), 0);
       await tap(detail + ' .original-menu button:last-child');
       await waitVisible(info + ' .close-info');
-      assert.equal(await page.$(info + ' app-original-layout-paste'), null);
+      assert.equal(!!(await page.$(info + ' app-original-layout-paste')), false);
       await tap(info + ' .close-info');
       await tap(detail + ' ion-back-button');
       await waitText(garden, second.snapshot.displayName);
@@ -854,7 +949,7 @@ try {
       await sleep(250);
       result.positions.detail = await position();
     }
-    assert.equal(await page.$('[data-testid=message-invitation-action]'), null);
+    assert.equal(!!(await page.$('[data-testid=message-invitation-action]')), false);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await sleep(350);
     const picture = await page.screenshot({type:'png'});
@@ -962,7 +1057,7 @@ try {
       result.step = 'recover the accepted member automatically without reopening the page';
     }
     await page.waitForFunction(s => document.querySelector(s)?.innerText.includes('1 位成员'), {timeout: 14000}, row);
-    assert.equal(await page.$('app-share-manager .error-notice[role=alert]'), null);
+    assert.equal(!!(await page.$('app-share-manager .error-notice[role=alert]')), false);
     assert.equal(await page.$eval(row, el => el.innerText.includes('待接受')), false);
     await page.waitForFunction(() => document.body.innerText.includes('有人已接受'), {timeout: 4000});
     assert.ok(result.ownerReads > beforeReads);
@@ -971,7 +1066,7 @@ try {
     result.step = 'member details on narrow screens';
     await tap(row);
     await waitVisible('device-share .member-copy');
-    assert.equal(await page.$('device-share .invitation-entry'), null);
+    assert.equal(!!(await page.$('device-share .invitation-entry')), false);
     assert.equal(await page.$eval('device-share #sharing-members-title', el => el.innerText.trim()), '1 位成员');
     assert.equal(await page.$eval('device-share .member-row', el => {
       const [icon, copy, edit, remove] = Array.from(el.children, child => child.getBoundingClientRect());

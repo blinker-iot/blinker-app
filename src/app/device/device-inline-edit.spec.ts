@@ -142,6 +142,31 @@ describe('device detail inline editing ownership', () => {
     expect(f.port.sendCommand).not.toHaveBeenCalled();
   });
 
+  it('materializes the legacy view before entering it in the same turn as the theme change', async () => {
+    const f = newOwnerHarness();
+    await Promise.resolve();
+    const edit = vi.fn();
+    const detector = f.page['changeDetector'];
+    vi.mocked(detector.detectChanges).mockImplementation(() => {
+      if (f.page.showOriginal) f.page.originalEditor = { edit } as never;
+    });
+    expect(f.page.originalEditor).toBeUndefined();
+    f.shell.finishGuide({ panel: 'legacy', edit: true });
+    expect(edit).toHaveBeenCalledOnce();
+    expect(f.page.panelEditSession).toBeUndefined();
+    expect(f.port.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('does not fall through to the modern editor if a legacy child is missing', async () => {
+    const f = newOwnerHarness();
+    await Promise.resolve();
+    f.page.selectOriginalTheme();
+    expect(f.page.showOriginal).toBe(true);
+    expect(f.page.originalEditor).toBeUndefined();
+    expect(f.page.beginPanelEdit()).toBe(false);
+    expect(f.page.panelEditSession).toBeUndefined();
+  });
+
   it('ignores both preferences and edit requests from a guide dismissed after an account switch', async () => {
     const f = newOwnerHarness();
     const before = homeCardStyle();
