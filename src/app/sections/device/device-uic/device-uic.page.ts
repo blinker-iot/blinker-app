@@ -4,7 +4,7 @@ import { GenerationDurationComponent } from './generation-duration.component';
 import { GenerationCreditsComponent, generationCreditScope } from './generation-credits.component';
 import { OriginalAiStudioComponent } from '../../../device/imported-layout/original-ai-studio.component';
 import { originalSkin, type OriginalSkin } from '../../../device/imported-layout/imported-document';
-import { OriginalLayoutApplyService, type OriginalLayoutApplication } from './original-layout-apply.service';
+import { OriginalLayoutApplyService, OriginalLayoutDraftError, type OriginalLayoutApplication } from './original-layout-apply.service';
 import { isOriginalEditing } from './original-layout-editing';
 import { originalReadings } from '../../../device/imported-layout/original-binding';
 import { panelWriteUnconfirmed } from '../../../core/device-v2/panel-write';
@@ -47,6 +47,7 @@ import { legacyPreviewCards } from './legacy-preview-cards';
 
 type Method = 'automatic' | 'ai' | 'classic' | 'custom';
 type OriginalApproval = { entries: OriginalAiStudioComponent['entries']; scope: string; application?: OriginalLayoutApplication };
+const originalDraftWarning = '本机旧版布局已损坏或与同步的布局不匹配。原稿和预览均已保留，请先在设备页核对旧版布局。';
 const PREVIEW_HISTORY_LIMIT = 240;
 
 @Component({
@@ -249,15 +250,22 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.originalAppearance = undefined;
     if (!this.canApplyOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
     const device = this.device!, scope = this.originalScope;
+    const current = () => version === this.appearanceRead && device === this.device
+      && this.canApplyOriginal && this.originalScope === scope && !this.originalCheck;
     try {
       // Only retain the display values. Confirmation always checks the latest
       // source, local edits and permissions again, even for a cached preview.
       const preview = await this.originalLayouts.prepare(device);
-      if (version !== this.appearanceRead || !preview?.skin || device !== this.device
-        || !this.canApplyOriginal || this.originalScope !== scope || this.originalCheck) return;
+      if (!current() || !preview?.skin) return;
+      if (this.originalApplyMessage === originalDraftWarning) this.originalApplyMessage = '';
       this.originalAppearance = { scope, skin: preview.skin };
       this.render();
-    } catch { /* A missing appearance cannot block the basic layout. */ }
+    } catch (error) {
+      if (current() && error instanceof OriginalLayoutDraftError) {
+        this.originalApplyMessage = originalDraftWarning;
+        this.render();
+      }
+    }
   }
 
   get canApplyOriginal(): boolean {
@@ -294,16 +302,17 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     this.appearanceRead++;
     this.originalApplyMessage = '';
     let application: OriginalLayoutApplication | undefined;
+    let invalidDraft = false;
     try {
       application = await this.originalLayouts.prepare(this.device!);
-    } catch { /* The preview stays intact on a failed read. */ }
+    } catch (error) { invalidDraft = error instanceof OriginalLayoutDraftError; }
     if (this.originalCheck !== check) return;
     if (application && this.currentOriginalApproval(check)) {
       this.originalCheck = { ...check, application };
       if (application.skin) this.originalAppearance = { scope: check.scope, skin: application.skin };
     } else {
       this.originalCheck = undefined;
-      this.originalApplyMessage = '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
+      this.originalApplyMessage = invalidDraft ? originalDraftWarning : '暂时无法核对这台设备的旧版布局。预览已保留，请稍后重试。';
     }
     this.render();
   }

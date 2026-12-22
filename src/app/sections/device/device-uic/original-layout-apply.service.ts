@@ -24,6 +24,9 @@ export interface OriginalLayoutApplication {
   confirm(entries: DraftEntry[], fields: readonly DeviceUiEndpoint[]): boolean;
 }
 
+/** A saved local edit exists, but its contents or source no longer match. */
+export class OriginalLayoutDraftError extends Error {}
+
 @Injectable({ providedIn: 'root' })
 export class OriginalLayoutApplyService {
   constructor(private readonly data: DataService, private readonly imports: LegacyImportService,
@@ -94,9 +97,17 @@ export class OriginalLayoutApplyService {
     // Preview the pending board in place. Cancel must not move or discard it.
     const pendingKey = blank && previous === null ? originalPendingDraftKey(base) : undefined;
     const pending = pendingKey ? localStorage.getItem(pendingKey) : null;
-    if (pending !== null && (!blank || !canStartLegacyCanvas(blank) || !restoreOriginalDraft(pending, baseline))) return;
+    if (pending !== null && (!blank || !canStartLegacyCanvas(blank))) return;
     const existing = previous ?? pending;
-    const skin = existing && restoreOriginalSkin(existing, baseline) || originalSkin(baseline);
+    // Reading the skin also checks the saved board and its source identity.
+    // Only pre-skin edits may omit it. Never replace an unreadable draft or
+    // silently fall back to a plain background when a saved one is invalid.
+    const savedSkin = existing !== null ? restoreOriginalSkin(existing, baseline) : undefined;
+    if (existing !== null && !savedSkin &&
+        (!restoreOriginalDraft(existing, baseline) || Object.prototype.hasOwnProperty.call(JSON.parse(existing), 'skin'))) {
+      throw new OriginalLayoutDraftError();
+    }
+    const skin = savedSkin ?? originalSkin(baseline);
     let consumed = false;
     return {
       replacing: existing !== null || !!baseline.dashboard.length,

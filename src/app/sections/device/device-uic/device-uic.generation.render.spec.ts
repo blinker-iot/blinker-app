@@ -10,7 +10,7 @@ import { ActivatedRoute, provideRouter } from '@angular/router';
 import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
 import { BehaviorSubject, of, Subject } from 'rxjs';
 import { DeviceUicPage } from './device-uic.page';
-import { OriginalLayoutApplyService } from './original-layout-apply.service';
+import { OriginalLayoutApplyService, OriginalLayoutDraftError } from './original-layout-apply.service';
 import { InterfaceGenerationService, type InterfaceGenerationOptions } from './interface-generation.service';
 import { availableCredits } from './generation-credits.component';
 import type { InterfaceTile } from './interface-draft';
@@ -294,6 +294,43 @@ describe('QA5 AI component generation original template ownership', () => {
     expect(t.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device-a');
     expect(t.generate).not.toHaveBeenCalled();
     for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('warns about an incompatible old board without replacing it or losing the preview', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    t.prepare.mockRejectedValue(new OriginalLayoutDraftError());
+    t.page.chooseOriginal(true);
+    await vi.waitFor(() => {
+      t.fixture.detectChanges();
+      expect(dom.querySelector('.original-apply')?.textContent).toContain('与同步的布局不匹配');
+    });
+    const preview = t.page.originalStudio!.entries;
+    await t.page.prepareOriginalApply();
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('原稿和预览均已保留');
+    expect(dom.querySelector('.original-apply .confirm')).toBeNull();
+    expect(t.page.originalStudio?.entries).toBe(preview);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(t.generate).not.toHaveBeenCalled();
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
+  it('does not show an old draft warning after cancelling the check', async () => {
+    const t = await mount(false, undefined, 'ai', true);
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    let fail!: (reason: unknown) => void;
+    t.prepare.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+    const check = t.page.prepareOriginalApply();
+    t.page.cancelOriginalApply();
+    fail(new OriginalLayoutDraftError());
+    await check;
+    expect(t.page.originalApplyMessage).toBe('');
+    expect(t.page.originalCheck).toBeUndefined();
+    expect(t.confirm).not.toHaveBeenCalled();
   });
 
   it('ignores a cancelled directory read and refuses approval after a capability change', async () => {
