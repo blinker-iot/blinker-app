@@ -136,6 +136,36 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
 
+  it('warns on a missed owner update and clears the warning after the confirmed retry', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), push = new Subject<string>();
+    const service = new DeviceV2SharingService({} as any, { active: f.active } as any,
+      { messageIds$: push, inboxRecovered$: new Subject() } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.device.list = ['owned'];
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.sharing.listDevice.mockResolvedValueOnce(row).mockRejectedValueOnce(Error('offline'))
+      .mockResolvedValue({ ...row, shares: [{ shareId: 'member', version: 1, state: 'active' }] });
+    try {
+      f.page.ngOnInit();
+      f.page.ionViewWillEnter();
+      f.page.ionViewDidEnter();
+      await vi.advanceTimersByTimeAsync(1);
+      push.next('accepted');
+      push.next('accepted');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(f.page.loadError).toBe(overview.PARTIAL);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.page.loadError).toBe('');
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(3);
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
   it('checks other owners behind a pending invitation, retries failures and drops devices no longer owned', async () => {
     const f = fixture();
     const grant = { shareId: 's', state: 'active', version: 1 };
@@ -148,12 +178,62 @@ describe('ShareManagerPage input and inventory', () => {
       const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
       await expect(check(true, () => true)).rejects.toThrow('offline');
       expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('a');
+      expect(f.page.loadError).toBe(overview.PARTIAL);
       f.data.device.dict.c = { config: { isShared: true } };
       await check(false, () => true);
       expect(f.page.activeShareCount('b')).toBe(0);
+      expect(f.page.loadError).toBe(overview.PARTIAL);
       await check(false, () => true);
+      expect(f.page.loadError).toBe('');
       await check(false, () => true);
       expect(f.sharing.listDevice.mock.calls).toEqual([['a'], ['b'], ['a']]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('retires only the owner checks covered by a manual refresh and preserves received failures', async () => {
+    const f = fixture();
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: row };
+    f.sharing.listDevice.mockRejectedValueOnce(Error('offline')).mockResolvedValue(row);
+    f.sharing.listReceived.mockRejectedValueOnce(Error('received offline'));
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      await expect(check(true, () => true)).rejects.toThrow('offline');
+      await f.page.loadShares();
+      await check(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(2);
+      expect(f.page.loadError).toBe(overview.PARTIAL);
+      await check(true, () => true);
+      expect(f.page.loadError).toBe(overview.PARTIAL);
+      f.page.changeTab('received');
+      await vi.waitFor(() => expect(f.page.loadError).toBe(''));
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['account', 'leave', 'tab', 'snapshot', 'removed', 'manual'])('does not mark a newer owner list stale after %s', async change => {
+    const f = fixture(), delayed = deferred<void>();
+    const row = { logicalDeviceId: 'owned', invitations: [], shares: [] };
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: row };
+    f.sharing.listDevice.mockImplementationOnce(async () => { await delayed.promise; throw Error('late'); })
+      .mockResolvedValue(row);
+    f.page.ngOnInit();
+    f.page.ionViewDidEnter();
+    try {
+      const check = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      const work = check(true, () => true);
+      if (change === 'account') { f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+      if (change === 'leave') f.page.ionViewWillLeave();
+      if (change === 'tab') { f.page.changeTab('received'); f.page.changeTab('sharing'); }
+      if (change === 'snapshot') f.data.share.byDevice.owned = { ...row };
+      if (change === 'removed') f.data.device.list = [];
+      if (change === 'manual') await f.page.loadShares();
+      delayed.resolve();
+      await work;
+      expect(f.page.loadError).toBe('');
       expect(f.notices.showToast).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); }
   });
