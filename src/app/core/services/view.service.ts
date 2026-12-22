@@ -37,6 +37,7 @@ import { parseShareInvitation } from "../device-v2/sharing/invitation-link";
 import { DeviceV2ShareInvitationService } from "./device-v2-share-invitation.service";
 import { NtfyService } from "./ntfy.service";
 import { AuthService, GITHUB_CALLBACK_URL } from "./auth.service";
+import { captureAuthSessionScope, isAuthSessionScopeCurrent } from "./auth-session-scope";
 import { returnAfterLogin } from "./login-return";
 import { UserService } from "./user.service";
 import { DataService } from "./data.service";
@@ -298,19 +299,24 @@ export class ViewService {
       const login = this.authService.completeGithubLogin(url);
       if (login) void this.ngzone.run(async () => {
         try {
-          await this.noticeService.showLoading("login");
-          const result = await login;
+          const scope = captureAuthSessionScope();
+          // The exchange can finish while the loading overlay is still opening.
+          // Capture its session then, before a later login can take its place.
+          const [{ result, epoch, account }] = await Promise.all([
+            login.then(result => ({ result, epoch: this.dataService.sessionEpoch, account: this.dataService.auth?.uuid })),
+            this.noticeService.showLoading("login"),
+          ]);
           // Return targets come from the existing login page, never from the OAuth callback.
           const path = this.router.url;
           const params = /^\/login(?:[?#]|$)/.test(path) ? this.router.parseUrl(path).queryParamMap : undefined;
           if (result === "success") {
-            // Capture the completed login, not the session before the callback.
-            // A new login, even for the same account, owns its own return route.
-            const epoch = this.dataService.sessionEpoch;
-            const account = this.dataService.auth?.uuid;
+            // New GitHub grants have no UUID until /me resolves it. A renewed
+            // session keeps its epoch and any previously resolved identity.
+            const current = () => this.dataService.sessionEpoch === epoch && this.authService.isLogin()
+              && isAuthSessionScopeCurrent(scope) && (!account || this.dataService.auth?.uuid === account);
+            if (!current()) return;
             await this.userService.getAllInfo();
-            if (account && this.dataService.sessionEpoch === epoch &&
-                this.dataService.auth?.uuid === account && this.authService.isLogin()) {
+            if (current() && this.dataService.auth?.uuid?.trim()) {
               await returnAfterLogin(this.navCtrl, params, this.shareInvitation.hasPending);
             }
           } else if (result === "needs_wechat_bind") {
