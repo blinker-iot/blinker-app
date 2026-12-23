@@ -61,6 +61,28 @@ describe('WiFiProv ordinary CREATE capability negotiation', () => {
   });
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it('keeps the SDK form generic until GetInfo identifies a Blinker session and rejects before CREATE', async () => {
+    const f = setup('instance-v1', Error('unexpected CREATE'));
+    const persist = vi.spyOn(f.page as any, 'persistNetwork');
+    f.page.rememberNetwork = true;
+    const input = '密'.repeat(10);
+    f.page.editTargetPassword(input);
+    expect(f.page.canProvision).toBe(true);
+    await f.page.provision();
+    expect(f.request.mock.calls.length).toBe(1);
+    expect(f.post.mock.calls.length).toBe(0);
+    expect(storage.values.size).toBe(0);
+    expect(persist.mock.calls.length).toBe(0);
+    expect(f.page.statusMessage.includes(input)).toBe(false);
+    expect(f.page.targetPasswordError.length > 0).toBe(true);
+    expect(f.page.canProvision).toBe(false);
+    f.page.editTargetPassword('a'.repeat(8));
+    expect(f.page.canProvision).toBe(true);
+    f.page.selectedDevice = { ...f.page.selectedDevice! };
+    f.page.editTargetPassword(input);
+    expect(f.page.canProvision).toBe(true);
+  });
+
   it.each(['wifi', 'ble'])('stops before a second phone journals a %s conflict', async pending => {
     const f = setup('instance-v1', Error('unexpected CREATE'), undefined, pending);
     await f.page.provision();

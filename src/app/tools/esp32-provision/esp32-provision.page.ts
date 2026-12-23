@@ -235,6 +235,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   rememberNetwork = false;
   private passwordTarget?: string;
   private pickedNetwork?: WifiNetwork;
+  private readonly blinkerSessions = new WeakSet<ProvisioningDevice>();
   private pendingChoiceSsid?: string;
   networkStorageNotice = '';
   networkClearPending = false;
@@ -1162,7 +1163,33 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   }
 
   get targetPasswordError(): string {
-    return this.wifiPasswordError(this.password, 'Wi-Fi 密码');
+    const error = this.wifiPasswordError(this.password, 'Wi-Fi 密码');
+    if (error || this.readOnlySoftAp) return error;
+    // The standard ESP SDK does not identify the firmware by its SSID.
+    // Dedicated Blinker flows know it up front, others require GetInfo.
+    return this.manualWritableSoftAp || this.originalAdmin || this.usesRekeyPilot
+      || (this.sealedFirstInstallReady && this.transport === 'ble')
+      || (!!this.selectedDevice && this.blinkerSessions.has(this.selectedDevice))
+      ? this.blinkerTargetPasswordError() : '';
+  }
+
+  // Mirrors BlinkerV2/provisioning/WifiCredential.inc. Apply mode-specific
+  // bounds only to an explicit, still-current personal network selection.
+  private blinkerTargetPasswordError(): string {
+    const value = this.password || '';
+    if (/[^\x20-\x7e]/.test(value)) return '点灯固件的 Wi-Fi 密码仅支持半角英文、数字、符号和空格。';
+    const selected = this.pickedNetwork && this.pickedNetwork === this.selectedTargetNetwork
+      ? String(this.pickedNetwork.security).toLowerCase().replace(/[_-]/g, '').replace(/^wifiauth/, '') : '';
+    const wpa2 = selected === 'wpa2psk' || selected === 'wpawpa2psk';
+    const wpa3 = selected === 'wpa3psk' || selected === 'wpa3sae';
+    const mixed = selected === 'wpa2wpa3psk';
+    if (!value && (wpa2 || wpa3 || mixed)) return '所选 Wi-Fi 需要密码，请填写后继续。';
+    if ((wpa2 || mixed) && value.length < 8) return '所选 Wi-Fi 的密码至少需要 8 个字符。';
+    if (value.length === 64) {
+      if (wpa3 || mixed) return '所选 Wi-Fi 的密码最多 63 个字符。';
+      if (/[^a-fA-F0-9]/.test(value)) return '64 位 Wi-Fi 密码只能使用十六进制字符（0–9、A–F）。';
+    }
+    return '';
   }
 
   private wifiNameError(name: string, label: string): string {
@@ -1435,6 +1462,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     if (this.usesRekeyPilot) { await this.provisionRekeyPilot(); return; }
     // Keep the pair the user submitted across both manual network handoffs.
     const options = { ssid: this.ssid, password: this.password || undefined };
+    const blinkerInputError = this.blinkerTargetPasswordError();
+    const remember = this.rememberNetwork;
     const generation = this.generation;
     this.provisioningGeneration = generation;
     this.provisionTransport = this.selectedDevice?.transport;
@@ -1448,10 +1477,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     let acceptedReceipt: WiFiProvOfficialReceipt | undefined;
 
     try {
-      // Remembering Wi-Fi is optional. A blocked WebView store must not strand
-      // the active generation, bypass identity checks or enqueue another send.
-      if (this.rememberNetwork) this.persistNetwork();
-      await this.installBlinkerIdentity();
+      await this.installBlinkerIdentity(blinkerInputError);
       if (!this.current(generation)) return;
       const sealed = this.sealedInstall;
       if (sealed) await this.accountStep(() => this.allocationStore.markSealedWifiDispatched(sealed.instance, sealed.requestId, 'Development'));
@@ -1461,6 +1487,10 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
         const identity = this.confirmedIdentityContext ?? this.reconfigureContext;
         if (!this.allocation || !identity) throw Error('WIFIPROV_COMPLETION_CONTEXT_REQUIRED');
         const { authority, accountId, sessionEpoch } = this.currentAccount();
+        // Save only the approved target, never a draft edited during handoff.
+        // The SDK may accept values outside a Blinker firmware's narrower rule.
+        if (remember && this.rememberNetwork && this.ssid === options.ssid &&
+          (this.password || undefined) === options.password) this.persistNetwork();
         const checkpoint = { identity: Object.freeze(allocationContext(identity)),
           deviceInstanceId: this.allocation.deviceInstanceId.slice(), attemptedAt: Date.now() };
         const account = Object.freeze({ authority, accountId, sessionEpoch });
@@ -2413,7 +2443,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       this.provisioningTransport, () => this.checkAccount(expected));
   }
 
-  private async installBlinkerIdentity(): Promise<void> {
+  private async installBlinkerIdentity(blinkerInputError = ''): Promise<void> {
     if (this.usesRekeyPilot) throw Error('WIFIPROV_REKEY_REQUIRES_PROTECTED_FLOW');
     assertProvisioningWritable(this.readOnlySoftAp);
     if (this.reconfigureTarget !== null && !this.reconfigureReady) {
@@ -2426,6 +2456,8 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       encodeBlinkerConfigInfoRequest(),
     )));
     this.verifyHandoff(info); // Fresh public context before any identity API/intent/write.
+    if (this.selectedDevice) this.blinkerSessions.add(this.selectedDevice);
+    if (blinkerInputError) throw new ProvisioningNotice(blinkerInputError);
     if (this.allocationStore.sealedInstallationsAvailable && getServiceRegion() === 'Development') {
       const pending = await this.accountStep(() => this.allocationStore.loadSealedInstallation(info.deviceInstanceId, 'Development'));
       if (pending && pending.phase !== 'wifi-confirmed') {

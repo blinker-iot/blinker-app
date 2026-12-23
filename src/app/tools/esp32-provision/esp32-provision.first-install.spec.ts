@@ -757,6 +757,74 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.store.complete).not.toHaveBeenCalled(); expect(f.user.getAllInfo).not.toHaveBeenCalled(); expect(f.nav.navigateRoot).not.toHaveBeenCalled(); noGenericWrites();
   });
 
+  it('rejects unsupported Blinker Wi-Fi credentials before allocation, then allows correction in place', async () => {
+    const f = await setup();
+    await f.connect();
+    const persist = vi.spyOn(f.page as any, 'persistNetwork');
+    f.page.rememberNetwork = true;
+    for (const input of ['g'.repeat(64), '密'.repeat(8), 'a'.repeat(8) + '\t', 'b'.repeat(8) + '\x7f']) {
+      f.page.editTargetPassword(input);
+      expect(f.page.canProvision).toBe(false);
+      expect(f.page.targetPasswordError.length > 0 && !f.page.targetPasswordError.includes(input)).toBe(true);
+      await f.page.provision();
+    }
+    expect(persist.mock.calls.length).toBe(0);
+    expect(f.management.resolveDeviceInstanceV2.mock.calls.length).toBe(0);
+    expect(f.management.createDeviceKeyV2.mock.calls.length).toBe(0);
+    expect(f.store.prepareNew.mock.calls.length).toBe(0);
+    expect(vi.mocked(WiFiProv.bootstrapBlinkerAccess).mock.calls.length).toBe(0);
+    expect(vi.mocked(WiFiProv.provisionBlinkerWifi).mock.calls.length).toBe(0);
+    expect(f.page.phase).toBe('ready');
+    expect(f.page.sessionReady).toBe(true);
+    f.page.rememberNetwork = false;
+    for (const input of ['', 'x', 'x'.repeat(7), 'A0b1'.repeat(16), ' ' + 'a'.repeat(61) + ' ']) {
+      f.page.editTargetPassword(input);
+      expect(f.page.canProvision).toBe(true);
+    }
+    const local = await f.toLocal(); await local.resume(); await local.work;
+    expect(f.management.createDeviceKeyV2.mock.calls.length).toBe(1);
+    expect(vi.mocked(WiFiProv.provisionBlinkerWifi).mock.calls.length).toBe(1);
+    expect(f.page.phase).toBe('success');
+  });
+
+  it('requires a password for an explicitly selected personal network without guessing unknown modes', async () => {
+    const f = await setup();
+    await f.connect();
+    const secured = { ssid: 'protected', security: 'wifiAuthWpa2Psk', rssi: -40 };
+    const open = { ssid: 'public', security: 'wifiAuthOpen', rssi: -50 };
+    const unknown = { ssid: 'other', security: 'unknown', rssi: -55 };
+    f.page.networks = [secured, open, unknown];
+    f.page.selectNetwork(secured);
+    f.page.editTargetPassword('');
+    expect(f.page.canProvision).toBe(false);
+    f.page.editTargetPassword('1'.repeat(7));
+    expect(f.page.canProvision).toBe(false);
+    f.page.editTargetPassword('1'.repeat(8));
+    expect(f.page.canProvision).toBe(true);
+    f.page.editTargetPassword('a'.repeat(64));
+    expect(f.page.canProvision).toBe(true);
+    const wpa3 = { ssid: 'sae', security: 'WIFI_AUTH_WPA3_PSK', rssi: -40 };
+    const mixed = { ssid: 'mixed', security: 'wifiAuthWpa2Wpa3Psk', rssi: -40 };
+    f.page.networks = [wpa3, mixed, open, unknown];
+    f.page.selectNetwork(wpa3);
+    expect(f.page.canProvision).toBe(false);
+    f.page.editTargetPassword('x');
+    expect(f.page.canProvision).toBe(true);
+    f.page.editTargetPassword('f'.repeat(64));
+    expect(f.page.canProvision).toBe(false);
+    f.page.selectNetwork(mixed);
+    f.page.editTargetPassword('x'.repeat(7));
+    expect(f.page.canProvision).toBe(false);
+    f.page.editTargetPassword('x'.repeat(63));
+    expect(f.page.canProvision).toBe(true);
+    f.page.editTargetPassword('f'.repeat(64));
+    expect(f.page.canProvision).toBe(false);
+    f.page.selectNetwork(open);
+    expect(f.page.canProvision).toBe(true);
+    f.page.selectNetwork(unknown);
+    expect(f.page.canProvision).toBe(true);
+  });
+
   it('rejects an oversized target SSID before creating a device identity and lets the user correct it in place', async () => {
     const f = await setup(); await f.connect();
     f.page.ssid = '路'.repeat(11);
@@ -777,12 +845,14 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(f.page.phase).toBe('ready');
     expect(f.page.sessionReady).toBe(true);
 
-    const ssid = ' ' + '路'.repeat(10) + ' ', password = '密'.repeat(21) + ' ';
+    const ssid = ' ' + '路'.repeat(10) + ' ', password = 'aB01'.repeat(16);
     f.page.ssid = ssid; f.page.password = password;
     expect(f.page.canProvision).toBe(true);
     const local = await f.toLocal(); await local.resume(); await local.work;
     expect(WiFiProv.bootstrapBlinkerAccess).toHaveBeenCalledOnce();
-    expect(WiFiProv.provisionBlinkerWifi).toHaveBeenCalledExactlyOnceWith({ ssid, password });
+    const sends = vi.mocked(WiFiProv.provisionBlinkerWifi).mock.calls;
+    expect(sends.length).toBe(1);
+    expect(sends[0][0].ssid === ssid && sends[0][0].password === password).toBe(true);
   });
 
   it('explains a lost system hotspot before first install without treating it as a Cloud failure', async () => {

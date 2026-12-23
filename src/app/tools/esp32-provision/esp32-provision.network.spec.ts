@@ -188,6 +188,36 @@ describe('AR-4 network selection and exact WiFi input boundary', () => {
     expect(page.phase).toBe('error'); // Explicit device failure; never infer Cloud success.
   });
 
+  it.each(['same', 'changed', 'opt-out'] as const)(
+    'preserves an SDK-approved UTF-8 target at the native boundary only for the same opted-in draft (%s)', async scenario => {
+      const { page } = setup();
+      const input = '密'.repeat(21) + ' ';
+      page.editTargetPassword(input);
+      page.rememberNetwork = true;
+      const original = page.ssid;
+      // Exercise the generic SDK handoff independently of Blinker GetInfo.
+      vi.spyOn(page as any, 'installBlinkerIdentity').mockImplementation(async () => {
+        Object.assign(page, {
+          confirmedIdentityContext: { logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111',
+            credentialVersion: 1, locator: 'AgICAgICAgICAgICAgICAg' },
+          allocation: { deviceInstanceId: new Uint8Array(16).fill(1) },
+        });
+        if (scenario === 'changed') page.ssid = 'replacement';
+        if (scenario === 'opt-out') page.rememberNetwork = false;
+      });
+      expect(page.canProvision).toBe(true);
+      await page.provision();
+      const calls = vi.mocked(WiFiProv.provision).mock.calls;
+      expect(calls.length).toBe(1);
+      expect(calls[0][0].ssid === original && calls[0][0].password === input).toBe(true);
+      const writes = setItemSpy.mock.calls.filter(([key]) => key === 'wifiProvNetwork');
+      expect(writes.length).toBe(scenario === 'same' ? 1 : 0);
+      if (scenario === 'same') {
+        const saved = JSON.parse(writes[0][1]);
+        expect(saved.ssid === original && saved.password === input && saved.remember === true).toBe(true);
+      }
+    });
+
   it('does not send WiFi when identity work returns without confirmed completion context', async () => {
     const { page } = setup();
     vi.spyOn(page as any, 'installBlinkerIdentity').mockResolvedValue(undefined);
