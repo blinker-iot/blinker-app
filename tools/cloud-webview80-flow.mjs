@@ -204,7 +204,7 @@ if (testFirst || testPaste) {
 }
 const ai = testAI ? (await import('./cloud-webview80-ai.mjs')).createPreviewFixture({ panel, id, fixtures, api, manyWidgets }) : null;
 const migration = testMigration
-  ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures })
+  ? (await import('./cloud-webview80-migration.mjs')).createMigrationFixture({ device, panel, manifest, fixtures, pendingFirst: onlyBackground })
   : undefined;
 if (migrateBlank) migration.first.snapshot.layout = { format: 'none' };
 const guestId = 'device_00000000-0000-4000-8000-000000000023';
@@ -236,6 +236,10 @@ async function intercept(request, who) {
     return request.abort();
   };
   if (url.origin === origin && method === 'GET' && !name.startsWith('/api/')) {
+    if (onlyBackground && name === '/img/legacy-import/unreadable.webp' && request.resourceType() === 'image') {
+      result.badPictureReads = (result.badPictureReads ?? 0) + 1;
+      return request.respond({ status: 200, headers: { 'Content-Type': 'image/webp' }, body: 'not image data' });
+    }
     const file = path.resolve(bundle, request.isNavigationRequest() ? 'index.html' : '.' + name);
     const type = types[path.extname(file)];
     if (!type || !within(bundle, file) || !fs.existsSync(file) || !fs.statSync(checked(file)).isFile()) return deny();
@@ -1204,6 +1208,22 @@ try {
       const button = form.querySelector('button').getBoundingClientRect();
       return input.width > 100 && input.right + 4 <= button.left && button.right <= innerWidth;
     }, {}, picker);
+    if (onlyBackground) {
+      result.step = 'keep the background picker and previous image on a broken picture';
+      const broken = origin + '/img/legacy-import/unreadable.webp';
+      const previous = await page.$eval(detail, el => el.querySelector('.device-bg img')?.src || '');
+      await page.type(picker + ' input', broken);
+      await tap(picker + ' .actions button:last-child');
+      await waitVisible(picker + ' [role="alert"]');
+      assert.equal(await page.$eval(picker + ' input', field => field.value), broken);
+      assert.equal(await page.$eval(detail, el => el.querySelector('.device-bg img')?.src || ''), previous);
+      assert.equal(result.badPictureReads, 1);
+      await page.$eval(picker + ' input', field => {
+        field.value = '';
+        field.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      result.step = 'replace the bad address and confirm a valid image directly';
+    }
     await page.type(picker + ' input', image);
     await tap(picker + ' .actions button:last-child');
     const loaded = async (img, full, container = detail) => {
@@ -1302,6 +1322,13 @@ try {
     await waitText(source, second.snapshot.displayName);
     await waitText(card, title);
     assert.deepEqual(await ordered(), { active: 2, pending: 1, after: true, footer: true });
+    if (onlyBackground) {
+      result.step = 'previously connected offline card precedes an unused migrated key';
+      const order = await page.$$eval(card, nodes => nodes.filter(n =>
+        n.offsetHeight && !n.closest('.ion-page-hidden')).map(n => n.dataset.id));
+      assert.deepEqual(order, [id, targetId]);
+      result.orderChecked = true;
+    }
     if (reopenOffline) {
       result.step = 'confirm linked legacy draft before offline restart';
       const linked = card + '[data-id="' + targetId + '"]';

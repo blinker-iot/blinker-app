@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 
 // Called only by the intercepted WebView flow. All state is per run, in memory.
-export function createMigrationFixture({ device, panel, manifest, fixtures }) {
+export function createMigrationFixture({ device, panel, manifest, fixtures, pendingFirst = false }) {
   const imports = '/api/v2/account/legacy-imports';
   const devices = '/api/v2/devices';
   const targetId = 'device_00000000-0000-4000-8000-000000000016';
@@ -67,7 +67,13 @@ export function createMigrationFixture({ device, panel, manifest, fixtures }) {
       if (!stats.sync || stats.create || !matches({ name: target.name, deviceType: 'diy', legacySource: source })) return deny();
       stats.create++;
       publish([{ ...first, logicalDeviceId: targetId }, second]);
-      fixtures.set(devices, { devices: [device, target] });
+      // A freshly issued key has neither a previous connection nor a manifest.
+      // Place it first in the response, before an offline but previously connected board.
+      fixtures.set(devices, { devices: pendingFirst ? [
+        { ...target, cloudReachable: false, cloudLastSeenAt: null, manifestRevision: null,
+          manifestFingerprint: null, manifestUpdatedAt: null },
+        { ...device, cloudReachable: false, cloudLastSeenAt: 100 },
+      ] : [device, target] });
       fixtures.set(targetPath + '/console', { ...panel, logicalDeviceId: targetId, name: target.name, deviceType: 'diy' });
       fixtures.set(targetPath + '/manifest', { ...manifest, logicalDeviceId: targetId });
       fixtures.set(targetPath + '/ui-config', { revision: 0 });
