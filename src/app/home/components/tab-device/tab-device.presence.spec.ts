@@ -10,7 +10,7 @@ describe('home BLE presence lifetime', () => {
   const turn = async () => { for (let i = 0; i < 16; ++i) await Promise.resolve(); };
   const harness = (alreadyInitialized = false) => {
     const data = { auth: { uuid: 'owner-a' } as { uuid: string } | null, sessionEpoch: 1,
-      initCompleted: new BehaviorSubject(alreadyInitialized),
+      initCompleted: new BehaviorSubject(alreadyInitialized), configLoadError: new BehaviorSubject<unknown>(null),
       device: { list: ['device-a'] }, deviceDataLoader: new BehaviorSubject(true),
       userDataLoader: new BehaviorSubject(true), authDataChanged: new Subject<void>() };
     const events = new Subject<unknown>(), active = new BehaviorSubject(true), adapter = new BehaviorSubject<boolean | null>(true);
@@ -38,6 +38,7 @@ describe('home BLE presence lifetime', () => {
         expect(priority).toBe(10000); backHandler = callback; return backSubscription;
       }) } };
     const navigateForward = vi.fn(async () => true);
+    const recoverInventoryGap = vi.fn(async (_error: unknown, current: () => boolean) => current());
     const refreshInventoryOnReturn = vi.fn(async (current: () => boolean) => current());
     const ui = { refreshBlePresence: refresh, watchBleAdapterEnabled: watchAdapter,
       inventoryCloudPause: undefined as 'blocked' | 'released' | undefined };
@@ -45,13 +46,48 @@ describe('home BLE presence lifetime', () => {
       { navigateForward } as any, ui as any,
       { markForCheck: vi.fn() } as any,
       { onDestroy: (cb: () => void) => { callbacks.add(cb); return () => callbacks.delete(cb); } } as any,
-      { active } as any, editor as any, alerts as any, platform as any, undefined, { refreshInventoryOnReturn } as any);
+      { active } as any, editor as any, alerts as any, platform as any, undefined, { refreshInventoryOnReturn,
+        inventoryGap: { source: 'received', retryable: true }, recoverInventoryGap } as any);
     component.ngOnInit();
     return { data, events, active, navigateForward, adapter, refresh, watchAdapter, component, editor, alert, alerts, backSubscription,
-      ui, refreshInventoryOnReturn,
+      ui, refreshInventoryOnReturn, recoverInventoryGap,
       setDismissRole: (role: string) => { dismissRole = role; }, back: (next: () => void) => backHandler(next),
       destroy: () => { for (const cb of [...callbacks]) cb(); } };
   };
+
+  it('distinguishes the directory that failed and schedules a single recovery while visible', async () => {
+    const h = harness();
+    const error = new Error('unavailable');
+    h.data.configLoadError.next(error);
+    expect(h.component.inventoryNotice).toBe('共享设备列表暂未更新。');
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(h.recoverInventoryGap).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(h.recoverInventoryGap).toHaveBeenCalledOnce();
+    const [cause, current] = h.recoverInventoryGap.mock.calls[0];
+    expect(cause).toBe(error);
+    expect(current()).toBe(true);
+    h.active.next(false);
+    expect(current()).toBe(false);
+    h.destroy();
+  });
+
+  it.each(['manual', 'background', 'edit', 'switch', 'provisioning', 'cancel', 'destroy'])(
+    'cancels a pending recovery on %s', async reason => {
+      const h = harness();
+      h.data.configLoadError.next(new Error('unavailable'));
+      if (reason === 'manual') h.component.retrying = true;
+      if (reason === 'background') h.active.next(false);
+      if (reason === 'edit') h.editor.generation.update(n => n + 1);
+      if (reason === 'switch') h.data.sessionEpoch++;
+      if (reason === 'provisioning') h.ui.inventoryCloudPause = 'blocked';
+      if (reason === 'cancel') h.data.configLoadError.next(null);
+      if (reason === 'destroy') h.destroy();
+      await vi.advanceTimersByTimeAsync(3100);
+      expect(h.recoverInventoryGap).not.toHaveBeenCalled();
+      if (reason !== 'destroy') h.destroy();
+    },
+  );
 
   it('reconciles on a real return from the inbox or background, without duplicating startup', () => {
     const h = harness();

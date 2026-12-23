@@ -87,8 +87,82 @@ describe('UserService API contracts', () => {
     expect(dataService.share.received).toEqual([]);
     expect(dataService.ownedDeviceCount).toBe(1);
     expect(dataService.configLoadError.value).toBeTruthy();
+    expect(service.inventoryGap?.retryable).toBe(kind === 'unavailable');
     expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
       row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+
+  async function failShares(status = 503) {
+    const boot = service.getAllInfo('startup');
+    const requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    requests.shared.flush({}, { status, statusText: 'Unavailable' });
+    await boot;
+    return dataService.configLoadError.value;
+  }
+
+  it('recovers a missing shared card only with a new complete directory and no interactive spinner', async () => {
+    const cause = await failShares();
+    expect(service.inventoryGap).toMatchObject({ source: 'received', retryable: true });
+    expect(dataService.device.list).toEqual(['owned']);
+    const refresh = service.recoverInventoryGap(cause, () => true);
+    const requests = inventoryRequests();
+    await expect(service.recoverInventoryGap(cause, () => true)).resolves.toBe(false);
+    respondToProfile(requests);
+    requests.shared.flush({ status: 200, data: { devices: [guest] } });
+    expect(dataService.device.list).toEqual(['owned']);
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    await expect(refresh).resolves.toBe(true);
+    expect(dataService.device.list).toEqual(['owned', 'guest']);
+    expect(dataService.configLoadError.value).toBeNull();
+    expect(service.inventoryGap).toBeUndefined();
+    expect(TestBed.inject(NoticeService).hideLoading).toHaveBeenCalledOnce();
+  });
+
+  it('automatically tries only once even if a different optional directory times out next', async () => {
+    const cause = await failShares(502);
+    const retry = service.recoverInventoryGap(cause, () => true);
+    const requests = inventoryRequests();
+    requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    requests.owned.flush({ data: { devices: [owner] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
+    requests.regions.flush({}, { status: 504, statusText: 'Timeout' });
+    await retry;
+    expect(service.inventoryGap).toMatchObject({ source: 'regions', retryable: false });
+    await expect(service.recoverInventoryGap(dataService.configLoadError.value, () => true)).resolves.toBe(false);
+    expect(dataService.device.list).toEqual(['owned']);
+  });
+
+  it.each([401, 403, 404, 429])('does not schedule a quiet retry for HTTP %s', async status => {
+    const cause = await failShares(status);
+    expect(service.inventoryGap?.retryable).toBe(false);
+    await expect(service.recoverInventoryGap(cause, () => true)).resolves.toBe(false);
+  });
+
+  it('honors a server retry delay and both errors when both lists fail', async () => {
+    const task = service.getAllInfo(), req = inventoryRequests();
+    req.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    req.owned.flush({ data: { devices: [owner] } });
+    req.shared.flush({}, { status: 503, statusText: 'Busy', headers: { 'Retry-After': '95' } });
+    req.regions.flush({}, { status: 503, statusText: 'Busy' });
+    await task;
+    expect(service.inventoryGap).toMatchObject({ source: 'both', retryable: false });
+  });
+
+  it('does not revive a partial read after a newer request, another visit or account reset', async () => {
+    const stale = await failShares();
+    await expect(service.recoverInventoryGap(stale, () => false)).resolves.toBe(false);
+    const fresh = service.getAllInfo();
+    const requests = inventoryRequests();
+    await expect(service.recoverInventoryGap(stale, () => true)).resolves.toBe(false);
+    flushInventory(requests, true);
+    await fresh;
+    const other = await failShares();
+    await expect(service.recoverInventoryGap(stale, () => true)).resolves.toBe(false);
+    dataService.auth = null;
+    await expect(service.recoverInventoryGap(other, () => true)).resolves.toBe(false);
   });
 
   it('updates a stale home after another phone adds a card, without hiding another loading indicator', async () => {

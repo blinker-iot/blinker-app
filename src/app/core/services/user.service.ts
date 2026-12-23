@@ -1,7 +1,7 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
 import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout, TimeoutError } from 'rxjs';
 import { completeDirectory, receivedDirectory } from '../device-v2/sharing/received-directory';
 import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
 import { API } from 'src/app/configs/api.config';
@@ -30,6 +30,18 @@ interface InventoryActivity extends SessionFence {
   authority: string;
   pending?: () => boolean;
   appliedAt?: number;
+  recovering?: boolean;
+  gap?: { source: 'regions' | 'received' | 'both'; retryable: boolean; cause: unknown };
+}
+
+function transientReadError(error: unknown): boolean {
+  if (error instanceof HttpErrorResponse) {
+    return !error.headers.has('Retry-After') && [0, 408, 502, 503, 504].includes(error.status);
+  }
+  if (error instanceof GatewayHttpError) {
+    return error.retryAfterSeconds == null && [0, 408, 502, 503, 504].includes(error.httpStatus);
+  }
+  return error instanceof TimeoutError;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -73,11 +85,28 @@ export class UserService {
     return this.loadInventory('interactive', current);
   }
 
-  private async loadInventory(mode: 'interactive' | 'startup', current?: () => boolean): Promise<boolean> {
+  get inventoryGap() {
+    const last = this.lastInventory;
+    return last?.gap && last.gap.cause === this.dataService.configLoadError.value &&
+      this.sessionMatches(last) && last.authority === API.BASE_URL ? last.gap : undefined;
+  }
+
+  // A fresh ownership snapshot must accompany any restored grants. Reuse the
+  // quiet, fenced directory read, never carry forward an old grant while waiting.
+  async recoverInventoryGap(cause: unknown, current: () => boolean): Promise<boolean> {
+    const gap = this.inventoryGap;
+    if (!gap?.retryable || gap.cause !== cause || this.lastInventory?.pending?.() ||
+      !this.dataService.auth?.uuid || !this.dataService.auth.accessToken ||
+      this.dataService.deviceLoadError.value || this.dataService.userLoadError.value || !current()) return false;
+    return this.loadInventory('interactive', current, true);
+  }
+
+  private async loadInventory(mode: 'interactive' | 'startup', current?: () => boolean,
+    recovering = false): Promise<boolean> {
     const session = this.captureSession();
     if (!session) return false;
     const activity: InventoryActivity = {
-      ...session, authority: API.BASE_URL, pending: current ?? (() => true),
+      ...session, authority: API.BASE_URL, pending: current ?? (() => true), recovering,
     };
     this.lastInventory = activity;
     try {
@@ -146,11 +175,20 @@ export class UserService {
       return false;
     }
 
+    const configFailure = (source: 'regions' | 'received', cause: unknown) => {
+      const prior = session.gap;
+      session.gap = {
+        source: prior ? 'both' : source, cause,
+        retryable: !session.recovering && !this.dataService.deviceLoadError.value &&
+          (!prior || prior.retryable) && transientReadError(cause),
+      };
+      this.dataService.configLoadError.next(cause);
+    };
     const applyRegions = () => {
       if (regionResult.status === 'fulfilled' && isRegionSnapshot(regionResult.value?.data)) {
         this.dataService.loadRegions(regionResult.value.data);
       } else {
-        this.dataService.configLoadError.next(regionResult.status === 'rejected'
+        configFailure('regions', regionResult.status === 'rejected'
           ? regionResult.reason : new Error('The region response is invalid.'));
       }
     };
@@ -184,8 +222,7 @@ export class UserService {
       && Array.isArray(receivedResult.value?.data?.devices)) {
       received = receivedResult.value.data.devices;
     } else {
-      this.dataService.configLoadError.next(
-        receivedResult.status === 'rejected'
+      configFailure('received', receivedResult.status === 'rejected'
           ? receivedResult.reason
           : new Error('The received-share response is invalid.'),
       );

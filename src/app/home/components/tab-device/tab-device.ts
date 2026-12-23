@@ -125,7 +125,12 @@ export class TabDeviceComponent implements OnInit {
       return this.deviceNum ? '列表未能更新，仍可查看已有设备。' : '暂时无法获取设备列表，请检查网络后重试。';
     }
     if (this.deviceUi.inventoryCloudPause === 'released') return '云端连接已暂停，重新加载可更新设备状态。';
-    if (data.configLoadError?.value) return '部分区域或共享信息未能更新。';
+    if (data.configLoadError?.value) {
+      const gap = this.users?.inventoryGap?.source;
+      if (gap === 'received') return '共享设备列表暂未更新。';
+      if (gap === 'regions') return '设备区域暂未更新。';
+      return '部分区域或共享信息未能更新。';
+    }
     if (data.ownedDeviceCount === null) {
       if (this.deviceNum) return '当前显示上次获取的设备列表。';
       return '还未获取设备列表，请检查连接后重新加载。';
@@ -253,12 +258,20 @@ export class TabDeviceComponent implements OnInit {
         const visit = ++this.inventoryVisit;
         if (!visible || (visit === 1 && !this.dataService.initCompleted?.value)
           || !this.users?.refreshInventoryOnReturn) return;
-        const generation = this.cardEditor.generation();
-        const current = () => visit === this.inventoryVisit && !this.destroyRef.destroyed
-          && generation === this.cardEditor.generation() && !this.cardEditor.editing()
-          && !this.retrying && !this.inventoryBlocked && !this.deviceUi.inventoryCloudPause;
+        const current = this.inventoryGuard(visit);
         if (current()) void this.users.refreshInventoryOnReturn(current).catch(() => undefined);
       });
+    let recovery: ReturnType<typeof setTimeout> | undefined;
+    this.destroyRef.onDestroy(() => clearTimeout(recovery));
+    this.dataService.configLoadError?.pipe(takeUntilDestroyed(this.destroyRef)).subscribe(cause => {
+      clearTimeout(recovery);
+      if (!cause || !this.users?.inventoryGap?.retryable) return;
+      const current = this.inventoryGuard(this.inventoryVisit);
+      if (!current()) return;
+      recovery = setTimeout(() => {
+        if (current()) void this.users?.recoverInventoryGap(cause, current).catch(() => undefined);
+      }, 3000);
+    });
     combineLatest([this.homeVisible, this.visibility.active])
       .pipe(
         map(([home, active]) => home && active),
@@ -267,6 +280,15 @@ export class TabDeviceComponent implements OnInit {
         takeUntilDestroyed(this.destroyRef),
       )
       .subscribe(enabled => { this.bleEnabled = enabled; this.refreshPresenceDemand(); });
+  }
+
+  private inventoryGuard(visit: number): () => boolean {
+    const generation = this.cardEditor.generation();
+    const epoch = this.dataService.sessionEpoch;
+    return () => visit === this.inventoryVisit && !this.destroyRef.destroyed
+      && this.homeVisible.value && this.visibility.active.value && epoch === this.dataService.sessionEpoch
+      && generation === this.cardEditor.generation() && !this.cardEditor.editing()
+      && !this.retrying && !this.inventoryBlocked && !this.deviceUi.inventoryCloudPause;
   }
 
   private refreshPresenceDemand(): void {
