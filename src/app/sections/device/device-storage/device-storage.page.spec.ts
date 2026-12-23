@@ -2,7 +2,7 @@ import '@angular/compiler';
 import { BehaviorSubject, Subject } from 'rxjs';
 import { DeviceStoragePage } from './device-storage.page';
 import { GatewayHttpError } from '../../../core/model/response.model';
-import { StateHistoryItem, StateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
+import { parseStateHistoryPage, StateHistoryItem, StateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
   STATE_HISTORY_RECORDED_TYPES } from '../../../core/device-v2/state-history';
 
 const id = 'device_a', now = 1700000000000;
@@ -24,17 +24,38 @@ function setup() {
     deviceDataLoader: new BehaviorSubject(true), device: { dict: { [id]: device } } };
   const visibility = { active: new BehaviorSubject(true) };
   const history = { read: vi.fn(async (_id: string, query: StateHistoryQuery, _signal: AbortSignal) => result(query)) };
-  const route = { snapshot: { paramMap: { get: () => id } } };
+  const route = { snapshot: { paramMap: { get: (): string => id } } };
   const manifests = { load: vi.fn(() => ({ fields: [{ key: 'power', kind: 0, type: 0 },
     { key: ' power ', kind: 0, type: 0 }, { key: 'byte_data', kind: 0, type: 6 }, { key: 'null_data', kind: 0, type: 9 },
     { key: 'press', kind: 1, type: 0 }] })) };
   const page = new DeviceStoragePage(route as any, data as any, history as any, manifests as any, visibility as any);
-  return { page, history, data, device, visibility, manifests };
+  return { page, history, data, device, visibility, manifests, route };
 }
 async function settled(page: DeviceStoragePage) { await vi.waitFor(() => expect(page.state().busy).toBe(false)); }
 
 describe('State history page existing account/read lifecycle', () => {
   afterEach(() => vi.restoreAllMocks());
+  it('waits for secure account restoration and the device catalog before a cold deep-link query', async () => {
+    const f = setup(), auth = new BehaviorSubject(false), init = new BehaviorSubject(false);
+    Object.assign(f.data, { auth: null, authRestoreCompleted: auth, initCompleted: init });
+    f.page.ionViewWillEnter();
+    expect(f.history.read).not.toHaveBeenCalled(); expect(f.page.state().error).toBe('');
+    f.data.auth = { uuid: 'owner' }; f.data.sessionEpoch++; f.data.authDataChanged.next(); auth.next(true);
+    expect(f.history.read).not.toHaveBeenCalled();
+    init.next(true); await vi.waitFor(() => expect(f.page.state().ready).toBe(true));
+    expect(f.history.read).toHaveBeenCalledTimes(1); f.page.ngOnDestroy();
+  });
+  it.each(['leave', 'destroy', 'account'])('does not query a late bootstrap after %s', async reason => {
+    const f = setup(), auth = new BehaviorSubject(true), init = new BehaviorSubject(false);
+    Object.assign(f.data, { authRestoreCompleted: auth, initCompleted: init });
+    f.page.ionViewWillEnter();
+    if (reason === 'leave') f.page.ionViewWillLeave();
+    if (reason === 'destroy') f.page.ngOnDestroy();
+    if (reason === 'account') { f.data.auth.uuid = 'other'; f.data.sessionEpoch++; f.data.authDataChanged.next(); }
+    init.next(true); await Promise.resolve(); await Promise.resolve();
+    expect(f.history.read).not.toHaveBeenCalled(); expect(f.page.state().ready).toBe(false);
+    if (reason !== 'destroy') f.page.ngOnDestroy();
+  });
   it('opens the existing storage route with only one 24h server range read, preserving compatible names and baseline semantics', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(now);
     const f = setup(); f.page.ionViewWillEnter(); await settled(f.page);
@@ -50,11 +71,14 @@ describe('State history page existing account/read lifecycle', () => {
     const f = setup(); f.page.ionViewWillEnter(); await settled(f.page);
     const original = f.page.state().rows[0];
     const oldInteger = { ...original, type: 2, state: { type: 2, cbor: 'G___________', value: '18446744073709551615', encoding: 'uint64' as const } };
-    expect(f.page.fieldLabel(oldInteger)).toBe('power'); expect(f.page.valueLabel(oldInteger)).toBe('18446744073709551615');
+    expect(f.page.fieldLabel(oldInteger)).toBe('功率'); expect(f.page.valueLabel(oldInteger)).toBe('18446744073709551615');
+    const value = Math.fround(22.7);
+    expect(f.page.valueLabel({ ...original, type: 3, state: { type: 3, cbor: '-kG1mZo', value } })).toBe('22.7');
+    expect(f.page.valueLabel({ ...original, type: 4, state: { type: 4, cbor: '-0A2szNAAAAA', value } })).toBe(String(value));
     f.device.displayMetadata.capabilities[0].displayName = '新电源名称';
     expect(f.page.fieldLabel(original)).toBe('新电源名称');
-    expect(f.page.fieldLabel({ ...original, kind: 1 as any })).toBe('power');
-    expect(f.page.utcText(original.observedAt)).toContain(' UTC'); expect(f.page.utcDate(original.observedAt)).toMatch(/Z$/);
+    expect(f.page.fieldLabel({ ...original, kind: 1 as any })).toBe('电源开关');
+    expect(f.page.localText(original.observedAt)).toMatch(/ UTC[+-]\d{2}:\d{2}$/); expect(f.page.utcDate(original.observedAt)).toMatch(/Z$/);
     f.page.ngOnDestroy();
   });
   it('changes range/key exactly without trimming legal endpoint keys or polling', async () => {
@@ -78,6 +102,83 @@ describe('State history page existing account/read lifecycle', () => {
     expect(f.page.keyOptions.find(field => field.key === 'old_power')?.label).toBe('old_power');
     f.page.ngOnDestroy();
   });
+  it.each(['account', 'device', 'retired'])('forgets historical keys and time filters when reusing the view after %s changes', async reason => {
+    vi.spyOn(Date, 'now').mockReturnValue(now);
+    const f = setup();
+    f.page.ionViewWillEnter(); await settled(f.page);
+    f.history.read.mockImplementationOnce(async (_id, query) => result(query, [{ ...item(query), key: 'old_private_key' }]));
+    f.page.changeRange(3600000); await settled(f.page);
+    f.page.changeKey('old_private_key'); await settled(f.page);
+    expect(f.history.read.mock.calls[2][1].key).toBe('old_private_key');
+    if (reason === 'account') {
+      f.data.auth.uuid = 'other'; f.data.sessionEpoch++; f.data.authDataChanged.next();
+    } else if (reason === 'device') {
+      f.page.ionViewWillLeave();
+      f.route.snapshot.paramMap.get = () => 'device_b';
+      Object.assign(f.data.device.dict, { device_b: { config: { mode: 'bbp2' } } });
+    } else {
+      f.device.config.disabled = true; f.data.deviceDataLoader.next(true);
+      f.device.config.disabled = false;
+    }
+    expect(f.page.state()).toMatchObject({ key: '', rangeMs: 86400000, from: 0, to: 0, rows: [] });
+    const nextId = reason === 'device' ? 'device_b' : id;
+    f.history.read.mockImplementationOnce(async (_, query) => ({ ...result(query, []), logicalDeviceId: nextId }));
+    f.page.ionViewWillEnter(); await settled(f.page);
+    expect(f.history.read).toHaveBeenCalledTimes(4);
+    expect(f.history.read.mock.calls[3].slice(0, 2)).toEqual([nextId, { from: now - 86400000, to: now, limit: 50 }]);
+    expect(f.page.keyOptions.some(field => field.key === 'old_private_key')).toBe(false);
+    f.page.ngOnDestroy();
+  });
+  it('keeps exact filters on same-page background recovery while advancing the window', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now), f = setup();
+    f.page.ionViewWillEnter(); await settled(f.page);
+    f.page.changeRange(3600000); await settled(f.page);
+    f.page.changeKey(' power '); await settled(f.page);
+    f.visibility.active.next(false); clock.mockReturnValue(now + 30000);
+    expect(f.page.state().rows).toEqual([]);
+    f.visibility.active.next(true); await settled(f.page);
+    expect(f.history.read).toHaveBeenCalledTimes(4);
+    expect(f.history.read.mock.calls[3][1]).toEqual({ from: now + 30000 - 3600000, to: now + 30000, limit: 50, key: ' power ' });
+    f.page.ngOnDestroy();
+  });
+  for (const last of ['more', 'terminal', 'exact', 'invalid-tail']) {
+    it(`keeps the server cursor limit after a short page and checks the whole ${last} response`, async () => {
+      const f = setup(), counts = [50, 40, 50, 50, last === 'exact' ? 10 : 38];
+      let index = 0, record = 500;
+      f.history.read.mockImplementation(async (_id, query) => {
+        const rows = Array.from({ length: counts[index] }, () => item(query, String(record--)));
+        if (last === 'invalid-tail' && index === 4) rows[37].state.cbor = 'Ag';
+        const cursor = index < 4 || last === 'more' ? btoa(`p0${index}`) : null;
+        ++index;
+        const response = result(query, rows, cursor);
+        parseStateHistoryPage(response, id, query);
+        return response;
+      });
+      try {
+        f.page.ionViewWillEnter(); await settled(f.page);
+        for (let n = 1; n < counts.length; n++) await f.page.loadMore();
+        const state = f.page.state();
+        expect(f.history.read.mock.calls.map(([, q]) => [q.limit, q.before])).toEqual(
+          counts.map((_, n) => [50, n ? btoa(`p0${n - 1}`) : undefined]));
+        if (last === 'invalid-tail') {
+          expect(state.error).not.toBe('');
+          expect(state.rows).toEqual([]);
+          return;
+        }
+        expect(state.error).toBe('');
+        expect(state.rows.map(r => r.id)).toEqual(Array.from({ length: 200 }, (_, n) => String(500 - n)));
+        expect(f.page.bounded).toBe(last !== 'exact');
+        expect(f.page.canLoadMore).toBe(false);
+        expect(state.nextCursor).toBe(last === 'more' ? btoa('p04') : null);
+        await f.page.loadMore();
+        expect(f.history.read).toHaveBeenCalledTimes(5);
+        f.history.read.mockImplementationOnce(async (_id, query) => result(query, []));
+        await f.page.refresh();
+        expect(f.page.bounded).toBe(false);
+        expect(f.page.state().rows).toEqual([]);
+      } finally { f.page.ngOnDestroy(); }
+    });
+  }
   it('freezes range and key across id-desc pagination and caps accumulated real rows at 200', async () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now), f = setup();
     f.history.read.mockImplementation(async (_id, query) => {
@@ -119,18 +220,65 @@ describe('State history page existing account/read lifecycle', () => {
     f.page.ionViewWillLeave(); f.visibility.active.next(false); f.visibility.active.next(true);
     expect(f.history.read).toHaveBeenCalledTimes(2); f.page.ngOnDestroy();
   });
-  it.each([403, 404])('clears prior data on an actual HTTP %i denial, and recovers only through explicit refresh', async status => {
-    const f = setup(); f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
+  it.each([403, 404])('clears prior data and filter on an HTTP %i denial, and recovers only through explicit refresh', async status => {
+    const f = setup();
     f.page.ionViewWillEnter(); await settled(f.page);
+    f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
+    f.page.changeKey(' power '); await settled(f.page);
+    expect(f.page.state().key).toBe(' power ');
     f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: status, code: 'DENIED', message: 'denied' }));
     await f.page.loadMore(); expect(f.page.state().rows).toEqual([]); expect(f.page.state().ready).toBe(false);
-    expect(f.page.state().error).toContain('权限'); expect(f.history.read).toHaveBeenCalledTimes(2);
+    expect(f.page.state().error).toContain('权限'); expect(f.history.read).toHaveBeenCalledTimes(3);
+    expect(f.page.state().key).toBe('');
+    f.manifests.load.mockClear();
+    expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+    f.page.changeKey('power');
+    expect(f.manifests.load).not.toHaveBeenCalled(); expect(f.history.read).toHaveBeenCalledTimes(3);
     await f.page.refresh(); expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toHaveLength(1);
+    expect(f.history.read.mock.calls[3][1].key).toBeUndefined();
+    expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
     f.page.ngOnDestroy();
+  });
+  it('does not restore a denied manifest after token renewal, background or an incomplete retry', async () => {
+    const f = setup();
+    try {
+      f.history.read.mockRejectedValueOnce(new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: 'denied' }));
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.data.auth = { uuid: 'owner' }; f.data.authDataChanged.next();
+      f.visibility.active.next(false); f.visibility.active.next(true);
+      expect(f.history.read).toHaveBeenCalledTimes(1);
+      f.history.read.mockRejectedValueOnce(Error('offline')); await f.page.refresh();
+      expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+      const pending = deferred<ReturnType<typeof result>>();
+      f.history.read.mockReturnValueOnce(pending.promise);
+      const retry = f.page.refresh();
+      expect(f.page.deviceName).toBe('设备'); expect(f.page.keyOptions).toEqual([]);
+      pending.resolve(result(f.history.read.mock.calls[2][1], [])); await retry;
+      expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
+    } finally { f.page.ngOnDestroy(); }
+  });
+  it('ignores a late denial from superseded pagination after changing the filter during token renewal', async () => {
+    const f = setup(), delayed = deferred<void>();
+    try {
+      f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.history.read.mockReturnValueOnce(delayed.promise.then(() => {
+        throw new GatewayHttpError({ httpStatus: 404, code: 'DENIED', message: 'denied' });
+      }));
+      const more = f.page.loadMore();
+      f.data.auth = { uuid: 'owner' }; f.data.authDataChanged.next();
+      expect(f.history.read.mock.calls[1][2].aborted).toBe(false);
+      f.page.changeKey(' power '); await settled(f.page);
+      expect(f.history.read.mock.calls[1][2].aborted).toBe(true);
+      delayed.resolve(); await more;
+      expect(f.page.state()).toMatchObject({ ready: true, error: '', key: ' power ', rows: [{ key: ' power ' }] });
+      expect(f.page.deviceName).toBe('客厅灯'); expect(f.history.read).toHaveBeenCalledTimes(3);
+    } finally { delayed.resolve(); f.page.ngOnDestroy(); }
   });
   it('distinguishes unknown/error from a genuine empty server result and allows pure BLE history reads without inventing samples', async () => {
     const f = setup(); f.device.cloudEnabled = false; f.history.read.mockRejectedValueOnce(Error('network'));
     f.page.ionViewWillEnter(); await settled(f.page); expect(f.page.state().ready).toBe(false); expect(f.page.state().error).toBeTruthy();
+    expect(f.page.deviceName).toBe('客厅灯'); expect(f.page.keyOptions[0].label).toBe('电源开关');
     f.history.read.mockImplementationOnce(async (_id, query) => result(query, []));
     await f.page.refresh(); expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toEqual([]);
     expect(f.page.state().error).toBe(''); expect(f.history.read).toHaveBeenCalledTimes(2); f.page.ngOnDestroy();
@@ -142,5 +290,88 @@ describe('State history page existing account/read lifecycle', () => {
     if (reason === 'legacy') f.device.config.mode = 'legacy';
     f.page.ionViewWillEnter(); await f.page.refresh(); expect(f.history.read).not.toHaveBeenCalled();
     expect(f.page.state().rows).toEqual([]); expect(f.page.state().error).toBeTruthy(); f.page.ngOnDestroy();
+  });
+});
+
+describe('State history manual read recovery', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it.each([0, 401, 429, 503])('manual read recovery retains a safe initial failure for status %i until explicit refresh', async status => {
+    const f = setup(), privateDetail = 'private-service-detail-do-not-display';
+    f.history.read.mockRejectedValueOnce(status
+      ? new GatewayHttpError({ httpStatus: status, code: 'PRIVATE_UPSTREAM_CODE', message: privateDetail })
+      : Error(privateDetail));
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page);
+      const prompt = f.page.state().error;
+      expect(prompt).toContain('手动刷新'); expect(prompt).not.toContain(privateDetail);
+      expect(prompt).not.toContain('PRIVATE_UPSTREAM_CODE');
+      expect(f.page.state().ready).toBe(false); expect(f.page.state().rows).toEqual([]);
+      for (let n = 0; n < 2; ++n) {
+        f.visibility.active.next(false); f.visibility.active.next(true);
+        await Promise.resolve(); await Promise.resolve();
+        expect(f.history.read).toHaveBeenCalledTimes(1);
+        expect(f.page.state().error).toBe(prompt); expect(f.page.state().busy).toBe(false);
+        expect(f.page.state().rows).toEqual([]); expect(f.page.state().nextCursor).toBeNull();
+      }
+      await f.page.refresh();
+      expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.page.state().error).toBe('');
+      expect(f.page.state().ready).toBe(true); expect(f.page.state().rows).toHaveLength(1);
+      f.visibility.active.next(false); f.visibility.active.next(true); await settled(f.page);
+      expect(f.history.read).toHaveBeenCalledTimes(3); expect(f.page.state().ready).toBe(true);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it.each(['permission', 'response'])('manual read recovery clears a failed %s page and starts manual refresh from a new first page', async reason => {
+    const f = setup();
+    f.history.read.mockImplementationOnce(async (_id, query) => result(query, [item(query)], 'YWJj'));
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.history.read.mockRejectedValueOnce(reason === 'permission'
+        ? new GatewayHttpError({ httpStatus: 404, code: 'PRIVATE_DENIAL', message: 'private-service-detail' })
+        : Error('STATE_HISTORY_RESPONSE_INVALID private-service-detail'));
+      await f.page.loadMore();
+      const prompt = f.page.state().error;
+      expect(prompt).toBeTruthy(); expect(prompt).not.toContain('private-service-detail');
+      expect(prompt).not.toContain('PRIVATE_DENIAL'); expect(f.page.state().rows).toEqual([]);
+      expect(f.page.state().nextCursor).toBeNull(); expect(f.page.state().ready).toBe(false);
+      expect(f.page.canLoadMore).toBe(false); expect(f.history.read).toHaveBeenCalledTimes(2);
+      f.visibility.active.next(false); f.visibility.active.next(true);
+      await Promise.resolve(); await Promise.resolve();
+      expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.page.state().error).toBe(prompt);
+      await f.page.refresh();
+      expect(f.history.read).toHaveBeenCalledTimes(3);
+      expect(f.history.read.mock.calls[2][1].before).toBeUndefined();
+      expect(f.page.state().error).toBe(''); expect(f.page.state().ready).toBe(true);
+      expect(f.page.state().rows).toHaveLength(1);
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('manual read recovery permits a fresh explicit route entry after a failed read without hidden queries', async () => {
+    const f = setup(); f.history.read.mockRejectedValueOnce(Error('network'));
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page); expect(f.page.state().error).toBeTruthy();
+      f.page.ionViewWillLeave(); f.visibility.active.next(false); f.visibility.active.next(true);
+      await Promise.resolve(); expect(f.history.read).toHaveBeenCalledTimes(1);
+      expect(f.page.state().rows).toEqual([]); expect(f.page.canQuery).toBe(false);
+      f.page.ionViewWillEnter(); await settled(f.page);
+      expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.page.state().ready).toBe(true);
+      expect(f.page.state().error).toBe('');
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('manual read recovery fences a changed account and reads only after explicit entry into the new context', async () => {
+    const f = setup(); f.history.read.mockRejectedValueOnce(Error('network'));
+    try {
+      f.page.ionViewWillEnter(); await settled(f.page);
+      f.data.auth.uuid = 'other'; ++f.data.sessionEpoch; f.data.authDataChanged.next();
+      f.visibility.active.next(false); f.visibility.active.next(true);
+      await Promise.resolve(); await f.page.refresh();
+      expect(f.history.read).toHaveBeenCalledTimes(1); expect(f.page.canQuery).toBe(false);
+      expect(f.page.state().rows).toEqual([]); expect(f.page.state().policyConfirmed).toBe(false);
+      f.page.ionViewWillEnter(); await settled(f.page);
+      expect(f.history.read).toHaveBeenCalledTimes(2); expect(f.page.state().ready).toBe(true);
+      expect(f.page.state().error).toBe('');
+    } finally { f.page.ngOnDestroy(); }
   });
 });

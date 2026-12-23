@@ -21,6 +21,7 @@ interface Scan<T> {
 export class ScanCoordinator<T> {
   private scan?: Scan<T>;
   private externalOwner?: symbol;
+  get hasExclusiveOwner(): boolean { return this.externalOwner !== undefined; }
   private sequence = 0;
   private readonly prefix = crypto.randomUUID();
 

@@ -1,43 +1,67 @@
 <ng-template #dec>
-  <button type="button" class="rbtn" aria-label="减少" [disabled]="card.disabled || value <= min"
-    (pointerdown)="repeatStart($event, -1, hold)" (pointerup)="repeatStop()" (pointercancel)="repeatStop()">
+  <button type="button" class="rbtn" aria-label="减少" [disabled]="inputBlocked || (!dragging && stepBase <= min)"
+    (pointerdown)="repeatStart($event, -1, hold)" (pointerup)="repeatStop($event)" (lostpointercapture)="repeatCancel($event)" (pointercancel)="repeatCancel($event)">
     <app-ui-icon name="minus" /></button>
 </ng-template>
 
 <ng-template #inc>
-  <button type="button" class="rbtn" aria-label="增加" [disabled]="card.disabled || value >= max"
-    (pointerdown)="repeatStart($event, 1, hold)" (pointerup)="repeatStop()" (pointercancel)="repeatStop()">
+  <button type="button" class="rbtn" aria-label="增加" [disabled]="inputBlocked || (!dragging && stepBase >= lastStep)"
+    (pointerdown)="repeatStart($event, 1, hold)" (pointerup)="repeatStop($event)" (lostpointercapture)="repeatCancel($event)" (pointercancel)="repeatCancel($event)">
     <app-ui-icon name="plus" /></button>
 </ng-template>
 
 <ng-template #go>
-  <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="card.disabled" (click)="send()">
-    <app-ui-icon [name]="sent() ? 'check' : 'arrow'" /></button>
+  @for (key of sendKeys; track key.id) {
+    <button type="button" class="ns-go" [class.sent]="sent()" aria-label="发送" [disabled]="inputBlocked"
+      (pointerdown)="numberEditing && $event.preventDefault()" (click)="send()">
+      <app-ui-icon [name]="sent() ? 'check' : 'arrow'" /></button>
+  }
+</ng-template>
+
+<ng-template #numberReading let-compact="compact">
+  <span class="ns-v ns-number num" [class.ns-sm]="compact" [class.entry-active]="numberEditing">
+    <span class="ns-digits" aria-hidden="true"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
+    <input #numberInput class="ns-input" type="number" inputmode="decimal" enterkeyhint="done"
+      [attr.aria-label]="unit ? title + ' (' + unit + ')' : title" [attr.aria-valuenow]="numberEditing ? null : (entryValue || null)"
+      [attr.aria-invalid]="numberInvalid ? 'true' : null"
+      [min]="min" [max]="max" [step]="step" [readOnly]="readOnly" [disabled]="inputBlocked"
+      [value]="numberEditing ? numberDraft : entryValue" (focus)="beginNumber(numberInput)" (input)="updateNumber(numberInput)"
+      (blur)="finishNumber(numberInput)" (keydown)="numberKey($event, numberInput)"
+      (compositionstart)="numberComposing = true" (compositionend)="numberComposing = false; updateNumber(numberInput)" />
+  </span>
 </ng-template>
 
 @if (rows === 1) {
-  <span class="rc-ico"><app-ui-icon [name]="options.icon || 'gauge'" /></span>
-  <span class="rc-copy">
-    <strong>{{ title }}</strong>
-    @if (showRange) { <small>{{ min }}–{{ max }}{{ unit }}</small> }
-  </span>
-  <ng-container *ngTemplateOutlet="dec" />
-  <span class="ns-v ns-sm num"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
-  <ng-container *ngTemplateOutlet="inc" />
-  @if (command) { <ng-container *ngTemplateOutlet="go" /> }
+  <div class="rc-body">
+    @if (showTitle) { <span class="rc-ico"><app-ui-icon [name]="options.icon || 'gauge'" /></span> }
+    @if (showTitle || showRange) {
+      <span class="rc-copy" [class.range-only]="!showTitle">
+        @if (showTitle) { <strong>{{ title }}</strong> }
+        @if (showRange) { <small>{{ min }}–{{ max }}{{ unit }}</small> }
+      </span>
+    }
+    <div class="rc-controls" role="group" [attr.aria-label]="title">
+      <ng-container *ngTemplateOutlet="dec" />
+      <ng-container *ngTemplateOutlet="numberReading; context: { compact: true }" />
+      <ng-container *ngTemplateOutlet="inc" />
+      @if (command) { <ng-container *ngTemplateOutlet="go" /> }
+    </div>
+  </div>
 } @else {
-  @if (showTitle) {
+  <div class="ns-shell" [class.with-send]="command">
+  @if (showTitle || command) {
     <div class="hd">
-      @if (options.icon) { <span class="hd-ico"><app-ui-icon [name]="options.icon" /></span> }
-      <span class="hd-t">{{ title }}</span>
+      @if (showTitle) {
+        @if (options.icon) { <span class="hd-ico"><app-ui-icon [name]="options.icon" /></span> }
+        <span class="hd-t">{{ title }}</span>
+      }
       @if (command) { <ng-container *ngTemplateOutlet="go" /> }
     </div>
   }
 
   <ng-template #middle>
-    <div class="ns-mid" role="spinbutton" tabindex="0" [attr.aria-label]="title" [attr.aria-valuemin]="min"
-      [attr.aria-valuemax]="max" [attr.aria-valuenow]="value" (keydown)="key($event)" (keydown.enter)="send()">
-      <span class="ns-v num"><span [valueTransition]="reading.text">{{ reading.text }}</span><small>{{ reading.unit }}</small></span>
+    <div class="ns-mid">
+      <ng-container *ngTemplateOutlet="numberReading; context: { compact: false }" />
       @if (showRange) { <span class="ns-range">{{ min }}–{{ max }} · 步长 {{ step }}</span> }
     </div>
   </ng-template>
@@ -57,4 +81,5 @@
       <ng-container *ngTemplateOutlet="inc" />
     </div>
   }
+  </div>
 }

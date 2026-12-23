@@ -1,6 +1,7 @@
 import { Bbp2ErrorCode, Bbp2Frame, Bbp2FrameFlag, Bbp2MessageKind,
   DeviceV2Ack, DeviceV2Manifest, DeviceV2ManifestField } from './types';
 import { DeviceV2Store } from './store';
+import { DeviceV2CommandOutcomeUnknownError } from './command-outcome';
 import { DirectTimeOptions, DirectTimeResponder } from './direct-time';
 import { DIRECT_FEATURE_TELEMETRY } from './direct-hello';
 import { DeviceV2TelemetryLease, DeviceV2TelemetryManager, DeviceV2TelemetryOptions,
@@ -43,6 +44,7 @@ export class DirectDeviceProtocolError extends Error {
 }
 
 interface PendingRequest {
+  checkWindow?: () => void;
   sequence: number;
   kind: Bbp2MessageKind;
   flags: number;
@@ -54,6 +56,9 @@ interface PendingRequest {
 function asError(reason: unknown, fallback: string): Error {
   return reason instanceof Error ? reason : new Error(fallback);
 }
+
+export interface DirectSynchronizationDeadline { readonly wall: number; readonly monotonic: number; }
+interface SynchronizationWindow { check(): void; remaining(): number; }
 
 export class DirectDeviceSession {
   readonly logicalDeviceId: string;
@@ -137,6 +142,44 @@ export class DirectDeviceSession {
     return this.enqueue(() => this.synchronizeTarget());
   }
 
+  synchronizeWithin(deadline: DirectSynchronizationDeadline, signal: AbortSignal): Promise<void> {
+    const d = Object.freeze({...deadline});
+    if (!Number.isSafeInteger(d.wall) || !Number.isFinite(d.monotonic))
+      return Promise.reject(Error('DIRECT_SYNC_WINDOW_INVALID'));
+    // The window starts before enqueue. Expiry closes the owned channel; close()
+    // remains the authoritative settlement promise, including rejection.
+    return new Promise<void>((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined, done = false;
+      const remaining = () => Math.min(d.wall - Date.now(), d.monotonic - performance.now());
+      const cleanup = () => { clearTimeout(timer); signal.removeEventListener('abort', stop); };
+      const stop = () => {
+        if (done) return;
+        done = true; cleanup();
+        const error = Error(signal.aborted ? 'DIRECT_SYNC_ABORTED' : 'DIRECT_SYNC_EXPIRED');
+        try { this.fail(error); } catch (failure) {
+          this.closePromise = Promise.reject(failure); void this.closePromise.catch(()=>undefined);
+        }
+        reject(error);
+      };
+      const check = () => {
+        if (signal.aborted || remaining() <= 0) stop();
+        this.assertReady();
+        if (done) throw Error('DIRECT_SYNC_EXPIRED');
+      };
+      const arm = () => {
+        if (remaining() <= 0 || signal.aborted) { stop(); return; }
+        timer = setTimeout(() => { if (remaining() <= 0) stop(); else arm(); }, Math.max(1, remaining()));
+      };
+      signal.addEventListener('abort', stop, {once:true}); arm();
+      if (done) return;
+      const window = {check, remaining};
+      void this.enqueue(async () => { check(); await this.synchronizeTarget(window); check(); }).then(() => {
+        if (done) return;
+        try { check(); done = true; cleanup(); resolve(); } catch (error) { reject(error); }
+      }, error => { if (!done) { done = true; cleanup(); reject(error); } });
+    });
+  }
+
   refresh(): Promise<void> {
     return this.enqueue(async () => {
       this.manifestCache = undefined;
@@ -194,22 +237,23 @@ export class DirectDeviceSession {
     return task;
   }
 
-  private async synchronizeTarget(): Promise<void> {
+  private async synchronizeTarget(window?: SynchronizationWindow): Promise<void> {
+    window?.check();
     const snapshot = this.store.snapshot(this.logicalDeviceId);
     if (snapshot.manifestAccepted && snapshot.stateFresh) return;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         if (!this.store.snapshot(this.logicalDeviceId).manifestAccepted) {
-          await this.synchronizeManifest();
+          await this.synchronizeManifest(window);
         }
         if (!this.store.snapshot(this.logicalDeviceId).stateFresh) {
-          await this.synchronizeState();
+          await this.synchronizeState(window);
         }
-        return;
+        window?.check(); return;
       } catch (error) {
         if (attempt === 0 && error instanceof DirectDeviceProtocolError
           && error.code === Bbp2ErrorCode.ManifestConflict) {
-          this.invalidateManifest();
+          window?.check(); this.invalidateManifest();
           continue;
         }
         throw error;
@@ -217,7 +261,8 @@ export class DirectDeviceSession {
     }
   }
 
-  private async synchronizeManifest(): Promise<void> {
+  private async synchronizeManifest(window?: SynchronizationWindow): Promise<void> {
+    window?.check();
     const cache = this.manifestCache;
     this.manifestCache = undefined; // One candidate per connection, including rejection/retry.
     const candidate = cache?.load(); // Account changes must fail, not become a cache miss.
@@ -232,44 +277,47 @@ export class DirectDeviceSession {
         // Only cache validation falls back; auth, ACK and transport failures do not.
         this.invalidateManifest();
       }
-      this.assertReady();
+      window?.check(); this.assertReady();
       if (verified) {
-        await this.acceptManifest(verified);
+        await this.acceptManifest(verified, window);
         return;
       }
     }
     let cursor = 0;
     for (let pages = 0; pages <= 256; pages += 1) {
+      window?.check();
       const response = await this.exchange(
         Bbp2MessageKind.ManifestRequest,
         0,
         encodeManifestRequestBody(cursor),
         Bbp2MessageKind.Manifest,
-        Bbp2FrameFlag.IsResponse,
+        Bbp2FrameFlag.IsResponse, window,
       );
       const applied = await this.store.applyManifestPage(
         this.logicalDeviceId,
         decodeManifestPageBody(response.body),
       );
-      cursor = applied.nextCursor;
+      window?.check(); cursor = applied.nextCursor;
       if (!applied.complete) continue;
-      await this.acceptManifest(applied.manifest!);
+      await this.acceptManifest(applied.manifest!, window);
       return;
     }
     throw new Error('Device Direct Manifest pagination exceeded the field limit');
   }
 
-  private async acceptManifest(manifest: DeviceV2Manifest): Promise<void> {
+  private async acceptManifest(manifest: DeviceV2Manifest, window?: SynchronizationWindow): Promise<void> {
+    window?.check();
     await this.exchange(
       Bbp2MessageKind.ManifestAccept, Bbp2FrameFlag.AckRequired,
       encodeManifestAcceptBody(manifest.revision, hexToBytes(manifest.fingerprint)),
-      Bbp2MessageKind.Ack, Bbp2FrameFlag.IsResponse,
+      Bbp2MessageKind.Ack, Bbp2FrameFlag.IsResponse, window,
     );
-    this.assertReady();
+    window?.check(); this.assertReady();
     this.store.markManifestAccepted(this.logicalDeviceId, manifest.revision, manifest.fingerprint);
   }
 
-  private async synchronizeState(): Promise<void> {
+  private async synchronizeState(window?: SynchronizationWindow): Promise<void> {
+    window?.check();
     const fields = this.store.snapshot(this.logicalDeviceId).manifest?.fields;
     if (!fields) throw new Error('verified Manifest is missing');
     for (let restart = 0; restart < 2; restart += 1) {
@@ -278,25 +326,26 @@ export class DirectDeviceSession {
       let revision: number | undefined;
       try {
         for (let pages = 0; pages <= fields.length; pages += 1) {
+          window?.check();
           const response = await this.exchange(
             Bbp2MessageKind.StateRequest,
             Bbp2FrameFlag.IdMode,
             encodeStateRequestBody(cursor, revision),
             Bbp2MessageKind.StatePage,
-            Bbp2FrameFlag.IsResponse | Bbp2FrameFlag.IdMode,
+            Bbp2FrameFlag.IsResponse | Bbp2FrameFlag.IdMode, window,
           );
           const applied = this.store.applyStatePage(
             this.logicalDeviceId,
             decodeStatePageBody(response.body, fields),
           );
-          cursor = applied.nextCursor;
+          window?.check(); cursor = applied.nextCursor;
           revision = applied.revision;
           if (applied.complete) return;
         }
         throw new Error('Device Direct State pagination exceeded the Manifest field count');
       } catch (error) {
         if (restart === 0 && error instanceof DirectDeviceProtocolError
-          && error.code === Bbp2ErrorCode.StateConflict) continue;
+          && error.code === Bbp2ErrorCode.StateConflict) { window?.check(); continue; }
         throw error;
       }
     }
@@ -308,19 +357,23 @@ export class DirectDeviceSession {
     body: Uint8Array,
     responseKind: Bbp2MessageKind,
     responseFlags: number,
+    window?: SynchronizationWindow,
   ): Promise<Bbp2Frame> {
+    window?.check();
     this.assertReady();
     if (this.pending) return Promise.reject(new Error('Device Direct request is already pending'));
     const frame = this.channel.createFrame(kind, flags, body);
     return new Promise<Bbp2Frame>((resolve, reject) => {
       const pending: PendingRequest = {
+        checkWindow: window?.check,
         sequence: frame.sequence,
         kind: responseKind,
         flags: responseFlags,
         resolve,
         reject,
       };
-      const maximumAttempts = (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
+      // A lost maintenance receipt needs an authenticated query, never a replay.
+      const maximumAttempts = kind !== Bbp2MessageKind.NetworkMaintenance && (flags & Bbp2FrameFlag.AckRequired) !== 0 ? 2 : 1;
       let attempts = 0;
       const send = async (): Promise<void> => {
         attempts += 1;
@@ -328,12 +381,14 @@ export class DirectDeviceSession {
           ? Math.min(DIRECT_RELIABLE_RETRY_MS, this.requestTimeoutMs)
           : this.requestTimeoutMs;
         try {
+          window?.check();
           // A relay transport may need more than the application retry
           // interval to durably deliver one record. Response timeout starts
           // only after that send completes; otherwise the retry races the
           // still-active send and violates the transport's single-flight
           // contract.
           await this.channel.send(frame);
+          window?.check();
         } catch (error) {
           if (this.pending !== pending) return;
           this.pending = undefined;
@@ -351,9 +406,13 @@ export class DirectDeviceSession {
           }
           const error = new Error('Device Direct request timed out');
           this.pending = undefined;
-          reject(error);
+          // A command write completed on the direct carrier. Losing its reply
+          // is different from timing out before sending a command.
+          reject(kind === Bbp2MessageKind.Command
+            ? new DeviceV2CommandOutcomeUnknownError('reply-timeout', attempts)
+            : error);
           this.fail(error);
-        }, timeoutMs);
+        }, window ? Math.max(1, Math.min(timeoutMs, window.remaining())) : timeoutMs);
       };
       this.pending = pending;
       void send();
@@ -413,6 +472,7 @@ export class DirectDeviceSession {
       return; // Independent of the pending command/Manifest/telemetry response.
     }
     const pending = this.pending;
+    pending?.checkWindow?.();
     const ack = frame.kind === Bbp2MessageKind.Ack && frame.flags === Bbp2FrameFlag.IsResponse
       ? decodeAckBody(frame.body) : undefined;
     // A reliable request may be retried before its first ACK reaches App.

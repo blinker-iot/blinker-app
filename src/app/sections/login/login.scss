@@ -20,7 +20,8 @@ $text-muted: var(--blinker-text-tertiary);
     linear-gradient(180deg, #fbfcfe 0%, #f7f9fc 100%);
   --login-surface: #ffffff;
   --login-border: rgba(137, 154, 178, 0.28);
-  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 44px);
+  // Match main-tab-header's 56px toolbar and 4px top padding so its blur ends above the logo.
+  --login-header-offset: calc(var(--ion-safe-area-top, 0px) + 60px);
 
   ion-content {
     --background: var(--login-page-background);
@@ -28,7 +29,7 @@ $text-muted: var(--blinker-text-tertiary);
     &::part(scroll) {
       display: flex;
       flex-direction: column;
-      justify-content: center;
+      justify-content: flex-start;
       min-height: 100%;
     }
   }
@@ -47,6 +48,10 @@ $text-muted: var(--blinker-text-tertiary);
   }
 }
 
+ion-header.main-tab-header ion-toolbar ion-buttons {
+  margin-inline-end: 0;
+}
+
 .settings-button {
   cursor: pointer;
 
@@ -59,10 +64,13 @@ $text-muted: var(--blinker-text-tertiary);
 // Background glow orbs
 .login-container {
   box-sizing: border-box;
-  height: 100%;
+  flex: 0 0 auto;
+  min-height: 100%;
+  width: 100%;
+  max-width: 480px;
+  margin: 0 auto;
   position: relative;
-  overflow: hidden;
-  padding: var(--login-header-offset) 0 20px;
+  padding: var(--login-header-offset) 0 calc(20px + var(--ion-safe-area-bottom, 0px));
   background: transparent;
 }
 
@@ -102,10 +110,10 @@ i {
   }
 
   .welcome-title {
-    font-size: 22px;
+    font-size: 24px;
     font-weight: 600;
     color: $text-primary;
-    margin: 0 0 28px;
+    margin: 0 0 32px;
     letter-spacing: 0.5px;
   }
 }
@@ -132,7 +140,7 @@ i {
     background: $bg-input;
     border: 1px solid $border-color;
     border-radius: 12px;
-    margin-bottom: 14px;
+    margin-bottom: 15px;
     transition: border-color 0.3s, box-shadow 0.3s;
 
     &:focus-within {
@@ -157,13 +165,14 @@ i {
       min-width: 0;
       height: 42px;
       line-height: 22px;
-      font-size: 15px;
+      font-size: 16px;
       background: transparent;
       border: none;
       outline: none;
     }
 
-    .send-code-btn {
+    .send-code-btn,
+    .cancel-code-btn {
       flex: 0 0 auto;
       padding: 8px 14px;
       font-size: 13px;
@@ -193,13 +202,14 @@ i {
 .login-btn {
   outline: medium;
   width: 100%;
-  height: 48px;
+  min-height: 50px;
+  padding: 10px 16px;
   margin-top: 12px;
-  font-size: 17px;
+  font-size: 20px;
   font-weight: 600;
   letter-spacing: 1px;
   background: linear-gradient(135deg, $accent, #0075ed);
-  border-radius: 24px;
+  border-radius: 25px;
   color: #fff;
   border: none;
   display: flex;
@@ -212,6 +222,37 @@ i {
     transform: scale(0.98);
     box-shadow: 0 2px 12px $accent-glow;
   }
+
+  &[type="submit"] {
+    margin-top: 26px;
+  }
+}
+
+.retry-session {
+  width: 100%;
+  min-height: 44px;
+  margin-bottom: 14px;
+  padding: 10px 12px;
+  background: $bg-card;
+  border: 1px solid $border-color;
+  border-radius: 12px;
+  color: $text-primary;
+  line-height: 1.4;
+  font-size: 14px;
+}
+
+.login-status {
+  margin: 12px 0 0;
+  width: 100%;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+  color: $text-primary;
+}
+
+.login-status + .login-btn[type="submit"] {
+  margin-top: 8px;
 }
 
 // Tip text
@@ -224,10 +265,87 @@ i {
   line-height: 1.6;
 }
 
+.account-tip {
+  display: grid;
+  align-content: center;
+  min-height: 48px;
+  margin-top: 20px;
+  padding: 0;
+  font-size: 14px;
+  line-height: 24px;
+  color: $text-secondary;
+}
+
+.email-login-link {
+  margin: -10px 0;
+  margin-inline-start: 4px;
+  padding: 10px 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.back-to-email-btn {
+  min-height: 44px;
+  margin-top: 12px;
+  padding: 12px;
+  font-size: 14px;
+  color: $text-secondary;
+  background: transparent;
+}
+
+.binding-icon {
+  display: grid;
+  place-items: center;
+  width: 72px;
+  height: 72px;
+  border-radius: 20px;
+  background: rgba(7, 193, 96, 0.1);
+  font-size: 36px;
+
+  i { color: #07c160; }
+}
+
+.binding-status {
+  margin: 16px 0 0;
+  color: $text-primary;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+  text-align: center;
+}
+
+.email-choice,
+.wechat-binding {
+  .login-tip { margin: 16px 0 20px; }
+}
+
+.skip-email-btn {
+  width: 100%;
+  min-height: 48px;
+  margin-top: 14px;
+  border: 1px solid $border-color;
+  border-radius: 24px;
+  background: $bg-card;
+  color: $text-secondary;
+  font-size: 15px;
+  padding: 10px 16px;
+}
+
+.binding-note {
+  margin: 16px 0 0;
+  color: $text-muted;
+  font-size: 12px;
+  line-height: 1.7;
+  text-align: center;
+}
+
 // Social login
 .social-login {
-  margin-top: 2.5rem;
-  padding: 0 1.5rem;
+  margin-top: 48px;
+  padding: 0 32px;
   position: relative;
   z-index: 1;
 
@@ -235,7 +353,7 @@ i {
     display: flex;
     align-items: center;
     text-align: center;
-    margin-bottom: 1.5rem;
+    margin-bottom: 22px;
 
     &::before,
     &::after {
@@ -245,29 +363,37 @@ i {
     }
 
     span {
-      padding: 0 1rem;
-      font-size: 12px;
-      color: $text-muted;
-      white-space: nowrap;
+      padding: 0 20px;
+      font-size: 15px;
+      line-height: 20px;
+      color: $text-secondary;
     }
+  }
+
+  .github-return-app {
+    margin: 10px 0 0;
+    color: $text-secondary;
+    font-size: 12px;
+    line-height: 1.5;
+    text-align: center;
+    overflow-wrap: anywhere;
   }
 
   .social-buttons {
     display: flex;
     justify-content: center;
-    gap: 1.5rem;
+    gap: 22px;
 
     .social-btn {
-      width: 52px;
-      height: 52px;
-      border-radius: 14px;
+      width: 54px;
+      height: 54px;
+      border-radius: 50%;
       border: 1px solid $border-color;
       background: $bg-card;
       display: flex;
       align-items: center;
       justify-content: center;
-      font-size: 22px;
-      color: $text-primary;
+      font-size: 24px;
       cursor: pointer;
       transition: all 0.25s;
 
@@ -275,20 +401,6 @@ i {
         transform: scale(0.94);
         border-color: rgba(var(--ion-color-primary-rgb), 0.4);
         background: rgba(var(--ion-color-primary-rgb), 0.1);
-      }
-
-      &.github-btn {
-        &:active {
-          color: #fff;
-        }
-      }
-
-      &.wechat-btn {
-        &:active {
-          color: #07c160;
-          border-color: rgba(7, 193, 96, 0.3);
-          background: rgba(7, 193, 96, 0.1);
-        }
       }
     }
   }
@@ -304,6 +416,10 @@ i {
   color: $text-muted;
 
   .link-text {
+    margin: -8px 0;
+    padding: 8px 0;
+    background: transparent;
+    font: inherit;
     color: $text-secondary;
     text-decoration: underline;
     text-underline-offset: 2px;
@@ -320,11 +436,30 @@ i {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  min-height: 40px;
-  margin: 18px auto 0;
+  min-height: 44px;
+  margin: 36px auto 0;
   padding: 0 12px;
   border: 0;
   background: transparent;
   color: var(--blinker-text-secondary);
-  font-size: 12px;
+  font-size: 15px;
+}
+
+@media (max-height: 740px) {
+  .logo-box .welcome-title { margin-bottom: 20px; }
+  .login-btn[type="submit"] { margin-top: 10px; }
+  .login-consent { margin-top: 12px; }
+  .account-tip { margin-top: 10px; }
+  .social-login { margin-top: 20px; }
+  .social-login .social-divider { margin-bottom: 16px; }
+  .console-link-entry { margin-top: 16px; }
+}
+
+@media (max-height: 620px) {
+  .login-container { padding-bottom: calc(4px + var(--ion-safe-area-bottom, 0px)); }
+  .logo-box .logo { max-width: 132px; margin: 14px 0 4px; }
+  .logo-box .welcome-title { margin-bottom: 12px; }
+  .form-box .input-box { margin-bottom: 12px; }
+  .social-login { margin-top: 8px; }
+  .console-link-entry { margin-top: 4px; }
 }

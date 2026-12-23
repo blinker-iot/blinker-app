@@ -25,6 +25,172 @@ function createService(http: any, cache: any, data: any): DeviceV2BleService {
   return new DeviceV2BleService(http, cache, data, { active: new BehaviorSubject(true) } as any);
 }
 
+describe('typed task renewal gates', () => {
+  const id = 'ble_AAAAAAAAAAAAAAAAAAAAAA';
+  function setup(stall: 'before-close' | 'after-close' | 'close' | 'open') {
+    const service = createService({}, {}, {
+      authDataChanged: new Subject(), auth: { uuid: 'test-owner' }, sessionEpoch: 1,
+    });
+    const internal = service as any, context = internal.accountContext();
+    internal.admittedTypedTasks = true;
+    internal.taskCarrierProfile = { contract: 'admin-ble-tasks/3', sealed: true, bindings: [
+      { authority: context.authority, accountId: context.accountId, deviceId: id, authorityOperation: 1 },
+    ] };
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const close = vi.fn(() => stall === 'close' ? pending : Promise.resolve());
+    const open = vi.spyOn(internal, 'open').mockImplementation(() => pending);
+    const reserve = vi.fn(() => ({ release: vi.fn() }));
+    function attach(remainingNonces: number) {
+      const session = { state: 'ready', close, store: { snapshot: () => ({}) } };
+      internal.active = { logicalDeviceId: id, session, context,
+        detachState: vi.fn(), detachEvents: vi.fn(), detachErrors: vi.fn() };
+      internal.taskClients.set(session, {
+        captureAdminTaskPrivateContext: () => ({ peer: {}, assertCurrent: () => {} }),
+        readAdminTaskBudget: () => ({ remainingNonces, idle: true }),
+        reserveAdminTaskBudget: reserve,
+      });
+    }
+    attach(0);
+    let checks = 0;
+    const gate = vi.fn(async () => {
+      ++checks;
+      if ((stall === 'before-close' && checks === 1) || (stall === 'after-close' && checks === 2)) await pending;
+    });
+    const prepare = (signal = new AbortController().signal) => service.prepareAdminTaskConnection(id, 1,
+      { wall: Date.now() + 3000, monotonic: performance.now() + 3000 }, signal, gate);
+    return { service, prepare, gate, close, open, reserve, release, attach };
+  }
+
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it.each([
+    ['before-close', 'abort'], ['before-close', 'timeout'],
+    ['after-close', 'abort'], ['after-close', 'timeout'],
+  ] as const)('allows a fresh task after a read-only %s check ends by %s', async (stall, reason) => {
+    const f = setup(stall), controller = new AbortController();
+    try {
+      const result = f.prepare(controller.signal).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.gate).toHaveBeenCalledTimes(stall === 'before-close' ? 1 : 2);
+      if (reason === 'abort') controller.abort();
+      else await vi.advanceTimersByTimeAsync(3000);
+      expect(await result).toMatchObject({ message: reason === 'abort' ? 'TASK_CANCELLED' : 'TASK_DEADLINE_EXPIRED' });
+      f.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.close).toHaveBeenCalledTimes(stall === 'before-close' ? 0 : 1);
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.reserve).not.toHaveBeenCalled();
+      f.attach(32);
+      const fresh = await f.prepare();
+      expect(fresh.renewed).toBe(false);
+      expect(f.reserve).toHaveBeenCalledOnce();
+      fresh.reservation.release();
+    } finally { f.release(); f.service.ngOnDestroy(); }
+  });
+
+  it.each([
+    ['close', 'abort'], ['close', 'timeout'], ['open', 'abort'], ['open', 'timeout'],
+  ] as const)('keeps an unconfirmed native %s fenced after %s', async (stall, reason) => {
+    const f = setup(stall), controller = new AbortController();
+    try {
+      const result = f.prepare(controller.signal).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      if (reason === 'abort') controller.abort();
+      else await vi.advanceTimersByTimeAsync(3000);
+      expect(await result).toMatchObject({ message: 'TASK_RETIREMENT_UNKNOWN' });
+      expect(f.close).toHaveBeenCalledOnce();
+      expect(f.open).toHaveBeenCalledTimes(stall === 'open' ? 1 : 0);
+      f.release();
+      await vi.advanceTimersByTimeAsync(0);
+      f.attach(32);
+      await expect(f.prepare()).rejects.toThrow('TASK_RETIREMENT_UNKNOWN');
+      expect(f.reserve).not.toHaveBeenCalled();
+    } finally { f.release(); f.service.ngOnDestroy(); }
+  });
+});
+
+describe('owner-only provisioning connection from settings', () => {
+  const id = 'provision-test';
+  function setup() {
+    const device = {cloudEnabled:true, config:{isShared:false}};
+    const data = {authDataChanged:new Subject(),sessionEpoch:1,auth:{uuid:'owner'},getDevice:()=>device};
+    const service = createService({}, {}, data);
+    const load = vi.fn(async () => ({logicalDeviceId:id,state:'active',permissions:15,accessEpoch:1,credentialVersion:1,
+      presenceKeys:[{accessEpoch:1,version:1,key:new Uint8Array(16).fill(4)}],
+      controllerId:new Uint8Array(16).fill(1),deviceInstanceId:new Uint8Array(16).fill(2),controllerSecret:new Uint8Array(32).fill(3)}));
+    vi.spyOn(service as any,'credentialStore').mockReturnValue({load,captureScope:()=>()=>{}});
+    return {service,device,load};
+  }
+  it.each([true,false])('acquires on tap and releases just the page owner (supported=%s)', async supported => {
+    const {service} = setup(), page = new AbortController(), seen: string[] = [];
+    const disconnect = vi.spyOn(service,'disconnect').mockResolvedValue();
+    const internal = service as any;
+    const acquire = vi.spyOn(service,'ensureReady').mockImplementation(async (logicalDeviceId,_,context,admission)=>{
+      const session = { state:'ready',subscribeClosed:vi.fn() };
+      internal.active={logicalDeviceId,context,session,admission};
+      internal.taskClients.set(session,{canSwitchProvisioning:()=>supported});
+    });
+    const watch = service.watchProvisioningSwitch(id).subscribe(v=>seen.push(v));
+    await vi.waitFor(()=>expect(seen.at(-1)).toBe('connectable'));
+    expect(acquire).not.toHaveBeenCalled();
+    const status = await service.connectProvisioningSwitch(id,page.signal);
+    expect(status).toBe(supported?'available':'unsupported');
+    const admission = acquire.mock.calls[0][3]!;
+    expect(admission).toBeDefined();
+    if (supported) {
+      expect(seen.at(-1)).toBe('available');
+      expect(disconnect).not.toHaveBeenCalled();
+    }
+    page.abort();
+    expect(admission.signal.aborted).toBe(true);
+    expect(disconnect).toHaveBeenCalledExactlyOnceWith(id,admission);
+    watch.unsubscribe();
+    internal.active=undefined;
+    service.ngOnDestroy();
+  });
+  it('never takes over another connection or starts discovery without owner access', async () => {
+    const {service,device,load} = setup();
+    const connect = vi.spyOn(service,'ensureReady'), page = new AbortController();
+    device.config.isShared=true;
+    expect(await service.connectProvisioningSwitch(id,page.signal)).toBe('unavailable');
+    device.config.isShared=false;
+    (service as any).opening = {logicalDeviceId:'another'};
+    expect(await service.connectProvisioningSwitch(id,page.signal)).toBe('unavailable');
+    expect(connect).not.toHaveBeenCalled();
+    expect(load).not.toHaveBeenCalled();
+    (service as any).opening=undefined;
+    service.ngOnDestroy();
+  });
+  it('does not start a scan when the authorized presence key is missing',async()=>{
+    const {service,load} = setup();
+    const admin = await load();
+    load.mockResolvedValue({...admin,presenceKeys:[]});
+    const acquire = vi.spyOn(service,'ensureReady');
+    expect(await service.connectProvisioningSwitch(id,new AbortController().signal)).toBe('unavailable');
+    expect(acquire).not.toHaveBeenCalled();
+    service.ngOnDestroy();
+  });
+  it('bounds stalled credential reads and never opens a late link',async()=>{
+    const {service,load} = setup();
+    vi.useFakeTimers();
+    try {
+      let settle!:()=>void;
+      const admin = await load();
+      load.mockImplementationOnce(()=>new Promise(resolve=>{settle=()=>resolve(admin);}));
+      const connect = vi.spyOn(service,'ensureReady');
+      const result = service.connectProvisioningSwitch(id,new AbortController().signal);
+      await vi.advanceTimersByTimeAsync(15001);
+      expect(await result).toBe('unavailable');
+      settle();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connect).not.toHaveBeenCalled();
+      expect(admin.controllerSecret.some(Boolean)).toBe(false);
+    } finally { vi.useRealTimers(); service.ngOnDestroy(); }
+  });
+});
+
 it('keeps closed deployment presence and adapter monitoring inert without reading credentials', async () => {
   environment.deployment = cloudBetaCapabilities;
   const initialize = vi.spyOn(BleClient, 'initialize');

@@ -10,7 +10,9 @@ import {
 } from './device-card-preferences';
 import { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import { canWriteDeviceEndpoint } from '../core/device-v2/endpoint-control';
-import { homeCardBindingField, homeCardSpan, legacyCardBindings } from './components/deviceblock/device-card-presentation';
+import {
+  automaticDeviceCardMetrics, defaultDeviceCardLayout, homeCardBindingField, homeCardSpan, legacyCardBindings,
+} from './components/deviceblock/device-card-presentation';
 
 interface CardDraft {
   context: DeviceV2AccountContext;
@@ -179,7 +181,8 @@ export class DeviceCardEditor {
       Object.defineProperty(this.draft!.value.slots, id,
         { value: bindings.map(binding => ({ ...binding })), enumerable: true, configurable: true, writable: true });
     }
-    this.setLayout(id, layout);
+
+    this.setLayout(id, layout, snapshot);
     this.error.set(null);
     this.changes.update(value => value + 1);
     return true;
@@ -192,20 +195,27 @@ export class DeviceCardEditor {
     return orderedDeviceIds(baseIds, preferred);
   }
 
-  layout(id: string): HomeCardLayout {
+  layout(id: string, snapshot?: DeviceUiSnapshot): HomeCardLayout {
+    return this.layoutOverride(id) ?? this.fallback(id, snapshot);
+  }
+
+  layoutOverride(id: string): HomeCardLayout | undefined {
     this.changes();
     const layouts = (this.draft?.value ?? this.saved?.value)?.layouts;
-    return layouts && Object.hasOwn(layouts, id) ? layouts[id] : this.fallback(id);
+
+    return layouts && Object.hasOwn(layouts, id) ? layouts[id] : undefined;
   }
 
   select(id: string): void {
     if (this.canEdit() && this.visibleIds(this.draft!.roomName).includes(id)) this.selectedId.set(id);
   }
 
-  setLayout(id: string, layout: HomeCardLayout): void {
+  setLayout(id: string, layout: HomeCardLayout, snapshot?: DeviceUiSnapshot): void {
     if (!this.canEdit() || !this.visibleIds(this.draft!.roomName).includes(id) || !['standard', 'wide'].includes(layout)) return;
     const draft = this.draft!;
-    if (!Object.hasOwn(draft.base.value.layouts, id) && layout === (draft.fallbacks[id] ?? this.fallback(id))) delete draft.value.layouts[id];
+    const fallback = snapshot ? this.fallback(id, snapshot) : draft.fallbacks[id] ?? this.fallback(id);
+
+    if (!Object.hasOwn(draft.base.value.layouts, id) && layout === fallback) delete draft.value.layouts[id];
     else Object.defineProperty(draft.value.layouts, id, { value: layout, enumerable: true, configurable: true, writable: true });
     this.changes.update(value => value + 1);
   }
@@ -305,8 +315,9 @@ export class DeviceCardEditor {
     return ids.filter(id => Object.hasOwn(devices, id) && !devices[id].config?.disabled);
   }
 
-  private fallback(id: string): HomeCardLayout {
-    return this.data.device?.dict?.[id]?.config?.card?.layout === 'wide' ? 'wide' : 'standard';
+  private fallback(id: string, snapshot?: DeviceUiSnapshot): HomeCardLayout {
+    const device = this.data.device?.dict?.[id];
+    return defaultDeviceCardLayout(device, this.bindings(id)?.length ?? automaticDeviceCardMetrics(device, snapshot).length);
   }
 }
 

@@ -6,6 +6,19 @@ export const STATE_HISTORY_PAGE_LIMIT = 50;
 export const STATE_HISTORY_VIEW_LIMIT = 200;
 export const STATE_HISTORY_RECORDED_TYPES = [0, 1, 2, 3, 4, 5] as const;
 
+// Number exposes the binary64 expansion of a float32 sample. Keep only as
+// many decimal digits as needed to recover the original binary32 reading.
+// Never infer precision from the current manifest or rewrite stored values.
+export function historyReading(type: number, value: StateHistoryValue['value']): string {
+  if (type === 3 && typeof value === 'number' && Number.isFinite(value) && Math.fround(value) === value) {
+    for (let digits = 1; digits <= 9; digits++) {
+      const candidate = Number(value.toPrecision(digits));
+      if (Math.fround(candidate) === value) return String(candidate);
+    }
+  }
+  return String(value);
+}
+
 // Existing V2 State DTO shape. H1's parser admits only recordedTypes 0..5;
 // null/bytes/containers and base64url byte values are not reachable here.
 export interface StateHistoryValue {

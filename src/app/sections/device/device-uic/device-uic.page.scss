@@ -22,6 +22,51 @@ ion-title { font-size: 16px; font-weight: 600; }
 
 .studio--editing { --section-main-max-width: 760px; }
 
+.component-format {
+  display: flex;
+  padding: 4px;
+  margin-bottom: 16px;
+  background: var(--studio-line);
+  border-radius: 14px;
+  button {
+    flex: 1;
+    min-height: 44px;
+    border-radius: 11px;
+    background: transparent;
+    color: var(--studio-muted);
+    font-size: 14px;
+  }
+  button[aria-pressed=true] {
+    background: var(--blinker-surface);
+    color: var(--studio-ink);
+    font-weight: 600;
+    box-shadow: 0 1px 4px #0001;
+  }
+}
+.original-apply {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 14px;
+  p { flex-basis: 100%; margin: 0; font-size: 14px; line-height: 1.5; color: var(--studio-muted); }
+  button {
+    flex: 1;
+    min-height: 46px;
+    padding: 10px 14px;
+    border-radius: 12px;
+    color: var(--studio-on-accent);
+    background: var(--studio-accent);
+    font-weight: 600;
+  }
+  .cancel { color: var(--studio-accent); background: var(--blinker-surface); }
+  button:disabled { opacity: .5; }
+}
+.refresh-original {
+  color: var(--studio-accent);
+  background: transparent;
+  min-height: 44px;
+}
+
 .header-spacer {
   height: var(--transparent-page-content-top);
 
@@ -56,13 +101,7 @@ ion-title { font-size: 16px; font-weight: 600; }
 
 .method-item {
   --method-accent: var(--studio-accent);
-  display: grid;
-
-  grid-template-columns: 42px minmax(0, 1fr) 12px;
-
-  align-items: center;
-  gap: 14px;
-
+  display: block;
   width: 100%;
   padding: 12px 20px;
   border: 0;
@@ -72,6 +111,15 @@ ion-title { font-size: 16px; font-weight: 600; }
   + .method-item { border-top: 1px solid var(--blinker-divider); }
   &:hover:not(:disabled), &:active:not(:disabled) { background: var(--blinker-surface-muted); }
   &:focus-visible { outline-offset: -3px; }
+}
+
+// WebView 80 ignores grid on native buttons. Lay out the inner row instead.
+.method-row {
+  display: grid;
+  grid-template-columns: 42px minmax(0, 1fr) 12px;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
 }
 
 .method-item--ai { --method-accent: var(--studio-ai); }

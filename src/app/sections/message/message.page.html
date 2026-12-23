@@ -1,35 +1,35 @@
-<ion-header class="message-header">
+<ion-header class="message-header control-page-header">
   <ion-toolbar>
     <ion-buttons slot="start">
-      @if (detailItem) {
+      @if (detailItem || openingLinkedDetail) {
       <ion-button class="header-back" aria-label="返回消息列表" (click)="closeDetail()">
-        <i class="fa-light fa-chevron-left"></i>
+        <i class="fa-light fa-chevron-left" aria-hidden="true"></i>
       </ion-button>
       } @else {
       <ion-back-button text="" defaultHref="/home/device"></ion-back-button>
       }
 
     </ion-buttons>
-    <ion-title>{{ detailItem ? '消息详情' : '消息中心' }}</ion-title>
+    <ion-title>{{ detailItem || openingLinkedDetail ? '消息详情' : '消息中心' }}</ion-title>
 
-    @if (!detailItem) {
+    @if (!detailItem && !openingLinkedDetail) {
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
-
-        [attr.aria-label]="unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
-        [disabled]="markingAllRead || unreadTotal === 0"
+        [attr.aria-label]="messageService.unreadUnavailable ? '未读数暂不可用' :
+          unreadTotal > 0 ? '全部标为已读，当前' + unreadTotal + '条未读' : '暂无未读消息'"
+        [disabled]="markingAllRead || messageService.unreadUnavailable || unreadTotal === 0"
         (click)="markAllRead()"
       >
         @if (markingAllRead) {
-        <ion-spinner name="crescent"></ion-spinner>
+        <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         } @else {
-        <i class="fa-light fa-check-double"></i>
+        <i class="fa-light fa-check-double" aria-hidden="true"></i>
         }
 
       </ion-button>
     </ion-buttons>
-    } @else {
+    } @else if (detailItem) {
     <ion-buttons slot="end">
       <ion-button
         class="header-action"
@@ -39,9 +39,9 @@
         (click)="deleteMessage(detailItem, $event)"
       >
         @if (isDeleting(detailItem)) {
-        <ion-spinner name="crescent"></ion-spinner>
+        <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         } @else {
-        <i class="fa-light fa-trash-can"></i>
+        <i class="fa-light fa-trash-can" aria-hidden="true"></i>
         }
 
       </ion-button>
@@ -52,25 +52,51 @@
 </ion-header>
 
 <ion-content fullscreen="true">
-  <div class="message-content">
+  <main class="message-content">
 
-    @if (actionError && !detailItem) {
+    @if (actionError && !detailItem && (messages.length || messageService.errorMessage)) {
     <div class="status-banner" role="status">
-      <i class="fa-light fa-circle-info"></i>
+      <i class="fa-light fa-circle-info" aria-hidden="true"></i>
       <span>{{ actionError }}</span>
     </div>
     }
 
-    @if (detailItem) {
-      @if (detailLoading) {
-      <div class="message-state" data-testid="message-detail-loading">
-        <ion-spinner name="crescent"></ion-spinner>
+    @if (failedNotification; as failed) {
+    <div class="status-banner status-banner--error" role="alert" data-testid="notification-open-error">
+      <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
+      <span>未能打开通知中的消息。{{ listError ? '' : messageService.errorMessage }}</span>
+      <div class="notification-open-actions">
+        <button type="button" class="cancel-review" (click)="cancelNotification(failed)">取消</button>
+        <button type="button" [disabled]="retryBusy" (click)="retryNotification(failed)">重试打开</button>
+      </div>
+    </div>
+    }
+
+    @if (!detailItem && !openingLinkedDetail && (messages.length || messageService.hasLoaded)) {
+      @if (!messageService.unreadUnavailable && (messages.length || unreadTotal > 0)) {
+      <div class="message-summary" aria-live="polite">
+        @if (sharingUnreadCount > 0) {
+          <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
+        }
+        <strong>{{ unreadTotal }} 条未读</strong>
+      </div>
+      }
+      <nav class="message-filters" aria-label="消息分类">
+        <button type="button" [attr.aria-pressed]="!messageService.categoryFilter" [disabled]="retryBusy" (click)="selectCategory()">全部</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_sharing'" [disabled]="retryBusy" (click)="selectCategory('device_sharing')">分享</button>
+        <button type="button" [attr.aria-pressed]="messageService.categoryFilter === 'device_alarm'" [disabled]="retryBusy" (click)="selectCategory('device_alarm')">设备报警@if (!messageService.unreadUnavailable && alarmUnreadCount > 0) { <span> {{ alarmUnreadCount }}</span> }</button>
+      </nav>
+    }
+
+    @if (openingLinkedDetail || (detailItem && detailLoading && !confirmingRead)) {
+      <div class="message-state" role="status" data-testid="message-detail-loading">
+        <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <strong>正在加载消息详情</strong>
       </div>
-      } @else {
+    } @else if (detailItem) {
         @if (detailError) {
         <div class="status-banner status-banner--error" role="alert">
-          <i class="fa-light fa-circle-exclamation"></i>
+          <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
           <span>{{ detailError }}</span>
           <button type="button" (click)="retryDetail()">重试</button>
         </div>
@@ -90,58 +116,52 @@
         <time [attr.datetime]="detailItem.createdAt">
           {{ detailItem.createdAt | date:'yyyy-MM-dd HH:mm' }}
         </time>
-        <p>{{ detailItem.body }}</p>
+        <p>{{ detailBody }}</p>
 
         @if (detailItem.action?.type === 'share_invitation' && !detailError) {
-        <ion-button [disabled]="openingInvitation" (click)="openInvitation()" data-testid="message-invitation-action">
+        <ion-button [disabled]="openingInvitation || confirmingRead" (click)="openInvitation()" data-testid="message-invitation-action">
           {{ openingInvitation ? '正在核对邀请' : '查看设备分享邀请' }}
         </ion-button>
         }
 
         <div class="detail-status">
           <span [class.is-unread]="detailItem.unread">
-            {{ detailItem.unread ? '未读' : '已读' }}
+            {{ confirmingRead ? '正在同步已读状态…' : detailItem.unread ? '未读' : '已读' }}
           </span>
         </div>
       </article>
-      }
     } @else if (initialLoading) {
-    <div class="message-state" data-testid="message-loading">
-      <ion-spinner name="crescent"></ion-spinner>
+    <div class="message-state" role="status" data-testid="message-loading">
+      <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
       <strong>正在加载消息</strong>
     </div>
-    } @else if (pageError && messages.length === 0) {
+    } @else if ((listError || actionError) && messages.length === 0) {
     <div class="message-state message-state--error" role="alert" data-testid="message-error">
-      <i class="fa-light fa-cloud-exclamation"></i>
-      <strong>{{ pageError }}</strong>
-      <button type="button" (click)="loadFirst()">重试</button>
+      <i class="fa-light fa-cloud-exclamation" aria-hidden="true"></i>
+      <strong>{{ listError || actionError }}</strong>
+      <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
+    </div>
+    } @else if (messageService.hasLoaded && messages.length === 0 && messageService.hasMore) {
+    <div class="message-state" role="status" data-testid="message-older">
+      <button type="button" (click)="loadMoreMessages()" [disabled]="messageService.loadingMore">
+        {{ messageService.loadingMore ? '正在加载…' : '查看更早的消息' }}
+      </button>
     </div>
     } @else if (messageService.hasLoaded && messages.length === 0) {
-    <div class="message-state" data-testid="message-empty">
-      <i class="fa-light fa-inbox"></i>
-      <strong>暂无消息</strong>
-      <span>新消息将显示在这里</span>
+    <div class="message-state" role="status" data-testid="message-empty">
+      <i class="fa-light fa-inbox" aria-hidden="true"></i>
+      <strong>{{ messageService.categoryFilter === 'device_sharing' ? '暂无分享消息' : messageService.categoryFilter === 'device_alarm' ? '暂无设备报警' : '暂无消息' }}</strong>
     </div>
     } @else if (messages.length > 0) {
-      @if (messageService.errorMessage) {
+      @if (listError || messageService.unreadUnavailable) {
       <div class="status-banner status-banner--error" role="alert">
-        <i class="fa-light fa-circle-exclamation"></i>
-        <span>{{ messageService.errorMessage }}</span>
-        <button type="button" (click)="loadFirst()">重试</button>
+        <i class="fa-light fa-circle-exclamation" aria-hidden="true"></i>
+        <span>{{ listError || '未读数暂不可用' }}</span>
+        <button type="button" [disabled]="retryBusy" (click)="loadFirst('list')">重试</button>
       </div>
       }
 
-    <div class="message-summary" aria-live="polite">
-      <span>按服务端时间排序</span>
-      <span class="message-summary-counts">
-        @if (sharingUnreadCount > 0) {
-        <span class="category-unread-badge">分享 {{ sharingUnreadCount }}</span>
-        }
-
-        <strong>{{ unreadTotal }} 条未读</strong>
-      </span>
-    </div>
-    <section class="message-list">
+    <section #inbox class="message-list" aria-label="消息列表">
       @for (message of messages; track message.id) {
       <article class="message-item" [class.is-unread]="message.unread">
         <button
@@ -184,29 +204,23 @@
           (click)="deleteMessage(message, $event)"
         >
           @if (isDeleting(message)) {
-          <ion-spinner name="crescent"></ion-spinner>
+          <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
           } @else {
-            <i class="fa-light fa-trash-can"></i>
+            <i class="fa-light fa-trash-can" aria-hidden="true"></i>
           }
         </button>
       </article>
       }
 
     </section>
-    <div class="inbox-hint">
-      @if (messageService.loadingMore) {
-      <ion-spinner name="dots"></ion-spinner>
-      <strong>正在加载更多消息</strong>
-      } @else if (!messageService.hasMore) {
-      <strong>以上是全部消息</strong>
-      }
-
-    </div>
+    @if (!messageService.hasMore && !messageService.errorMessage) {
+    <div class="inbox-hint" role="status">以上是全部消息</div>
+    }
     }
 
-  </div>
+  </main>
 
-  @if (!detailItem) {
+  @if (!detailItem && !openingLinkedDetail) {
   <ion-refresher slot="fixed" (ionRefresh)="refreshMessages($event)">
     <ion-refresher-content
       pullingText="下拉刷新"
@@ -219,10 +233,12 @@
     [disabled]="!messageService.hasMore || messageService.loading || messages.length === 0"
     (ionInfinite)="loadMoreMessages($event)"
   >
-    <ion-infinite-scroll-content
-      loadingSpinner="bubbles"
-      loadingText="正在加载更多消息"
-    ></ion-infinite-scroll-content>
+    <div class="inbox-hint" role="status">
+      @if (messageService.loadingMore) {
+      <ion-spinner name="dots" aria-hidden="true"></ion-spinner>
+      正在加载更多消息
+      }
+    </div>
   </ion-infinite-scroll>
   }
 

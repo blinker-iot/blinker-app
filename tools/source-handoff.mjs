@@ -14,6 +14,7 @@ export const REBUILD_CONFIGURATIONS = Object.freeze([
   'production', 'local,local-device', 'local,ble-priority-test',
 ]);
 export const APP_FILES = [
+  '.github/workflows/device-v2-access.yml',
   'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'readme.md',
   'angular.json', 'capacitor.config.ts',
   'tsconfig.json', 'tsconfig.app.json', 'tsconfig.spec.json', 'vitest.config.ts',
@@ -21,14 +22,29 @@ export const APP_FILES = [
   'android/build.gradle', 'android/settings.gradle', 'android/variables.gradle',
   'android/gradle.properties', 'android/gradlew', 'android/gradlew.bat',
   'android/app/build.gradle', 'android/app/proguard-rules.pro',
+  'android/geolocation/build.gradle', 'android/geolocation/README.md',
+  'android/geolocation/LICENSE.capacitor-geolocation', 'android/geolocation/LICENSE.iongeolocation',
+  'android/geolocation/upstream-core.json',
   'device-template/package.json', 'device-template/tsconfig.json',
   'device-template/vite.config.ts', 'device-template/index.html',
   'tests/fixtures/time_sync_golden_vectors.properties',
   'tools/source-handoff.mjs', 'tools/source-handoff.test.mjs',
-  'tools/sync-cloud-beta.mjs', 'tools/cloud-beta.test.mjs',
+  'tools/prepare-wifiprov-sdk.mjs', 'tools/prepare-wifiprov-sdk.test.mjs',
+  'docs/patches/capacitor-wifiprov-8cc0af3-e7154fa.patch',
+  'docs/patches/capacitor-wifiprov-e7154fa-03ae281.patch',
+  'docs/patches/capacitor-wifiprov-03ae281-0f08aeb.patch',
+  'tools/test-access-registration.mjs', 'tools/test-access-registration.suites.mjs',
+  'tools/test-wifiprov.tsconfig.json', 'tools/test-access-registration.tsconfig.json',
+  'tools/test-access-registration.vitest.mts', 'tools/test-access-registration.setup.ts',
+  'tools/access-ci.mjs', 'tools/access-ci.test.mjs',
+  'tools/access-source-selection.mjs', 'tools/access-source-selection.test.mjs',
+  'tools/access-source-files.json', 'tools/prepare-access-sources.mjs', 'tools/prepare-access-sources.test.mjs',
+  'tools/sync-cloud-beta.mjs', 'tools/cloud-beta.test.mjs', 'tools/cloud-bc5-profile.test.mjs',
+  'tools/test-initial-network.mjs', 'tools/test-initial-network.tsconfig.json',
+  'tools/test-initial-network.vitest.mts', 'tools/initial-network-gradle.test.mjs',
   'tools/custom-panel/pack.mjs',
 ];
-export const APP_TREES = ['src', 'public', 'android/app/src', 'android/gradle',
+export const APP_TREES = ['src', 'public', 'android/app/src', 'android/gradle', 'android/geolocation/src',
   'device-template/src', 'device-template/tests'];
 export const PLUGIN_FILES = ['package.json', 'package-lock.json', 'tsconfig.json',
   'rollup.config.mjs', 'LICENSE', 'README.md', 'android/build.gradle'];
@@ -54,6 +70,15 @@ function safeName(name) {
   if (typeof name !== 'string' || !name || /[\\:]/.test(name)
       || name.split('/').some(p => !p || p === '.' || p === '..')) throw Error('Unsafe source path');
   return name;
+}
+
+// The reviewed source selector uses exactly the existing App export boundary,
+// but reads unchanged inputs from Git instead of copying the whole dirty tree.
+export function isAppSourceInput(name) {
+  safeName(name);
+  const selected = APP_FILES.includes(name) || APP_TREES.some(tree => name.startsWith(tree + '/'));
+  if (selected && PRIVATE.test(name)) throw Error('Private or generated artifact in selected source');
+  return selected && !GENERATED.test(name);
 }
 
 export function inventory(directory) {
@@ -143,6 +168,9 @@ export function exportSource(appRoot, destination, git = 'git') {
     const trees = name === 'blinker-app' ? APP_TREES : ['src', 'android/src'];
     for (const entry of [...files, ...trees]) copyInput(from, to, entry);
     if (name !== 'blinker-app') copyInput(from, to, 'android/proguard-rules.pro', true);
+    if (name === 'capacitor-wifiprov') {
+      copyInput(from, to, 'patches/esp-provisioning-owner-lifecycle.patch', true);
+    }
     const head = spawnSync(git, ['-C', from, 'rev-parse', 'HEAD'], { windowsHide: true, encoding: 'utf8' });
     if (head.status !== 0 || !/^[a-f0-9]{40}$/.test(head.stdout.trim())) throw Error('Git HEAD provenance unavailable');
     provenance[name] = { head: head.stdout.trim(), inputsSha256: hash(JSON.stringify(inventory(to))) };

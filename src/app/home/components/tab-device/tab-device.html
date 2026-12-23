@@ -1,4 +1,4 @@
-<ion-header class="main-tab-header">
+<ion-header class="main-tab-header home-tab-header">
   <ion-toolbar>
     @if (cardEditor.editing()) {
     <ion-buttons slot="start" class="card-editor-actions">
@@ -17,23 +17,26 @@
     } @else {
     <ion-title>{{ 'NAVIGATION.DEVICE' | translate }}</ion-title>
     <ion-buttons slot="end">
+      <ion-button class="header-action" aria-label="地理视图" title="地理视图" [routerLink]="['/view/gis']">
+        <i class="fa-light fa-map-location-dot" aria-hidden="true"></i>
+      </ion-button>
       @if (messagesAvailable) {
       <ion-button
         class="header-action notice-button"
         aria-label="消息通知"
         [routerLink]="['/message']"
       >
-        <i class="fa-light fa-bell"></i>
+        <i class="fa-light fa-bell" aria-hidden="true"></i>
       </ion-button>
       }
       <ion-button
         #deviceAddMenuTrigger
         id="device-add-menu-trigger"
         class="header-action add-button"
-        [attr.aria-label]="'HOME.ADD_DEVICE' | translate"
+        [attr.aria-label]="'TAB_DEVICE.ADD_MENU' | translate"
         aria-haspopup="menu"
       >
-        <i class="fa-light fa-plus"></i>
+        <i class="fa-light fa-plus" aria-hidden="true"></i>
       </ion-button>
     </ion-buttons>
     }
@@ -55,25 +58,45 @@
   }
 
   <div class="device-page">
-    @if (deviceNum > 0) {
+    @if (inventoryNotice; as notice) {
+    <div class="inventory-notice" role="status">
+      <span>{{ notice }}</span>
+      @if (!inventoryBlocked) {
+      <button type="button" (click)="retryInventory()" [disabled]="retrying">重新加载</button>
+      }
+    </div>
+    }
+    @let emptyInventory = !deviceNum && !inventoryNotice;
+    @if (deviceNum || includeImports) {
     <div class="device-zone">
       <deviceblock-zone
         [roomid]="roomid"
         (roomidChange)="onRoomidChange($event)"
         [editing]="cardEditor.editing() && cardEditor.active()"
-      ></deviceblock-zone>
+        [hasDirectory]="deviceNum > 0"
+      >
+        @if (includeImports) {
+          <app-legacy-import-cards #imports></app-legacy-import-cards>
+          @if (emptyInventory && imports.empty()) {
+            <ng-container [ngTemplateOutlet]="emptyDevices" />
+          }
+        }
+      </deviceblock-zone>
     </div>
-    } @else {
+    } @else if (emptyInventory) {
+      <ng-container [ngTemplateOutlet]="emptyDevices" />
+    }
+    <ng-template #emptyDevices>
     <div class="empty-devices">
-      <div class="empty-icon"><i class="fa-light fa-house-signal"></i></div>
+      <div class="empty-icon" aria-hidden="true"><i class="fa-light fa-house-signal"></i></div>
       <h2>{{ 'TAB_DEVICE.EMPTY_TITLE' | translate }}</h2>
       <p>{{ 'TAB_DEVICE.EMPTY_DESCRIPTION' | translate }}</p>
       <button type="button" [routerLink]="['/guide']">
-        <i class="fa-light fa-plus"></i>
+        <i class="fa-light fa-plus" aria-hidden="true"></i>
         {{ 'HOME.ADD_DEVICE' | translate }}
       </button>
     </div>
-    }
+    </ng-template>
   </div>
 </ion-content>
 
@@ -100,18 +123,32 @@
       role="menu"
     >
       <button type="button" role="menuitem" (click)="openAddPage('/guide')">
-        <span class="menu-icon"><i class="fa-light fa-router"></i></span>
-        <span class="menu-copy">
-          <strong>{{ 'TAB_DEVICE.ADD_DEVICE' | translate }}</strong>
-          <small>{{ 'TAB_DEVICE.ADD_DEVICE_DESCRIPTION' | translate }}</small>
+        <span class="menu-row">
+          <span class="menu-icon" aria-hidden="true"><i class="fa-light fa-router"></i></span>
+          <span class="menu-copy">
+            <strong>{{ 'TAB_DEVICE.ADD_DEVICE' | translate }}</strong>
+            <small>{{ 'TAB_DEVICE.ADD_DEVICE_DESCRIPTION' | translate }}</small>
+          </span>
         </span>
       </button>
 
       <button type="button" role="menuitem" (click)="openAddPage('/room-manager')">
-        <span class="menu-icon"><i class="fa-light fa-layer-group"></i></span>
-        <span class="menu-copy">
-          <strong>{{ 'TAB_DEVICE.ADD_ROOM' | translate }}</strong>
-          <small>{{ 'TAB_DEVICE.ADD_ROOM_DESCRIPTION' | translate }}</small>
+        <span class="menu-row">
+          <span class="menu-icon" aria-hidden="true"><i class="fa-light fa-layer-group"></i></span>
+          <span class="menu-copy">
+            <strong>{{ 'TAB_DEVICE.ADD_ROOM' | translate }}</strong>
+            <small>{{ 'TAB_DEVICE.ADD_ROOM_DESCRIPTION' | translate }}</small>
+          </span>
+        </span>
+      </button>
+
+      <button type="button" role="menuitem" (click)="openAddPage('/share-manager')">
+        <span class="menu-row">
+          <span class="menu-icon" aria-hidden="true"><i class="fa-light fa-link"></i></span>
+          <span class="menu-copy">
+            <strong>{{ 'TAB_DEVICE.RECEIVE_SHARE' | translate }}</strong>
+            <small>{{ 'TAB_DEVICE.RECEIVE_SHARE_DESCRIPTION' | translate }}</small>
+          </span>
         </span>
       </button>
 

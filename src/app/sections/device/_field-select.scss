@@ -25,7 +25,8 @@
   @include theme.ui-theme;
 
   --background: var(--ui-bg);
-  --max-height: min(360px, 50dvh);
+  --max-height: min(360px, 50vh);
+  @supports (height: 100dvh) { --max-height: min(360px, 50dvh); }
   --offset-y: 6px;
   --box-shadow: var(--blinker-shadow-soft);
 

@@ -8,8 +8,6 @@ export interface SelfHostedServerConfig {
 export const SELF_HOSTED_SERVER_STORAGE_KEY =
   'blinker:self-hosted-server-config';
 
-const SUPPORTED_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
-
 @Injectable({
   providedIn: 'root',
 })
@@ -54,17 +52,19 @@ export class SelfHostedServerService {
 
   normalizeAddress(value: string): string | null {
     const candidate = value.trim();
-    if (!candidate) return null;
+    // URL accepts incomplete separators and strips embedded tabs/newlines.
+    if (!/^(?:https?|wss?):\/\/[^/]/i.test(candidate) || /[\\\t\r\n]/.test(candidate)) {
+      return null;
+    }
 
     try {
       const url = new URL(candidate);
-      if (!SUPPORTED_PROTOCOLS.has(url.protocol) || !url.hostname) {
-        return null;
-      }
+      if (!url.hostname) return null;
 
       url.search = '';
       url.hash = '';
-      return url.toString().replace(/\/$/, '');
+      // The form, storage and reload paths all normalize this same address.
+      return url.toString().replace(/\/+$/, '');
     } catch {
       return null;
     }

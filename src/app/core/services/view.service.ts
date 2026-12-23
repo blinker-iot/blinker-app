@@ -31,6 +31,10 @@ import { parseMessageDeepLink } from "./message-deep-link";
 import { parseShareInvitation } from "../device-v2/sharing/invitation-link";
 import { DeviceV2ShareInvitationService } from "./device-v2-share-invitation.service";
 import { NtfyService } from "./ntfy.service";
+import { AuthService, GITHUB_CALLBACK_URL } from "./auth.service";
+import { returnAfterLogin } from "./login-return";
+import { UserService } from "./user.service";
+import { NoticeService } from "./notice.service";
 
 import {
   AppTheme,
@@ -44,6 +48,7 @@ import {
 })
 
 export class ViewService {
+  private notificationAttempt = 0;
   private activeTheme: AppTheme = "light";
   viewMode = "home";
   swipeEnable = true;
@@ -71,6 +76,9 @@ export class ViewService {
     private router: Router,
     private modalCtrl: ModalController,
     private ngzone: NgZone,
+    private authService: AuthService,
+    private userService: UserService,
+    private noticeService: NoticeService,
     private shareInvitation: DeviceV2ShareInvitationService,
     private ntfyService: NtfyService,
   ) {
@@ -125,7 +133,9 @@ export class ViewService {
   }
 
   listenBackButton() {
-    this.platform.backButton.subscribeWithPriority(9999, async () => {
+    // Ionic overlays (100) and menus (99) must close before page navigation.
+    // Keep our existing navigation policy just above Ionic's default pop (0).
+    this.platform.backButton.subscribeWithPriority(1, async () => {
       if (typeof await this.modalCtrl.getTop() != "undefined") {
         console.log("close modal");
         this.modalCtrl.dismiss();
@@ -214,7 +224,41 @@ export class ViewService {
 
   // Route shortcuts, app links and native notification taps through validated inputs.
   checkShortcut() {
-    this.ntfyService.notificationActions$.subscribe(messageId => this.openMessageFromLink(messageId));
+    this.ntfyService.notificationActions$.subscribe(messageId => {
+      // The native tap is explicit user input outside the WebView. Background
+      // deliveries and inbox refreshes must leave the idle screen alone.
+      window.dispatchEvent(new Event('blinker-notification-tap'));
+      const attempt = ++this.notificationAttempt;
+      const sameDetail = () => {
+        const url = this.router.url;
+        if (!url) return true;
+        if (!/^\/message\/?(?:[?#]|$)/.test(url)) return false;
+        const query = url.split('#', 1)[0].split('?')[1] ?? '';
+        return new URLSearchParams(query).get('messageId') === messageId;
+      };
+      const current = 'notificationTapGuard' in this.ntfyService
+        && typeof this.ntfyService.notificationTapGuard === 'function'
+        ? this.ntfyService.notificationTapGuard() : undefined;
+      if (current) this.noticeService.dismissMessageRetry();
+      const opened = this.openMessageFromLink(messageId);
+      if ('trackNotificationNavigation' in this.ntfyService
+        && typeof this.ntfyService.trackNotificationNavigation === 'function') {
+        // iOS can release its reservation and receive another tap.
+        this.ntfyService.trackNotificationNavigation(messageId, opened, sameDetail);
+      } else if (current) {
+        // Android already consumed the tap. Never repeat a cancelled route
+        // automatically or allow an old button to act on a different inbox.
+        const valid = () => attempt === this.notificationAttempt && current() && !sameDetail();
+        void opened.then(success => {
+          if (success || !valid()) return;
+          return this.noticeService.offerMessageRetry(valid, () => {
+            if (!valid()) return;
+            this.notificationAttempt++;
+            void this.openMessageFromLink(messageId);
+          });
+        }).catch(() => undefined);
+      }
+    });
 
     void AndroidShortcuts.addListener("shortcut", (response) => {
       const deviceId = parseShortcutDeviceId(response.data, response.id);
@@ -240,6 +284,35 @@ export class ViewService {
   }
 
   private openAppLink(url?: string): void {
+    if (url?.startsWith(GITHUB_CALLBACK_URL + "?")) {
+      const login = this.authService.completeGithubLogin(url);
+      if (login) void this.ngzone.run(async () => {
+        try {
+          await this.noticeService.showLoading("login");
+          const result = await login;
+          // Return targets come from the existing login page, never from the OAuth callback.
+          const path = this.router.url;
+          const params = /^\/login(?:[?#]|$)/.test(path) ? this.router.parseUrl(path).queryParamMap : undefined;
+          if (result === "success") {
+            await this.userService.getAllInfo();
+            if (this.authService.isLogin()) {
+              await returnAfterLogin(this.navCtrl, params, this.shareInvitation.hasPending);
+            }
+          } else if (result === "needs_wechat_bind") {
+            if (!params) await this.navCtrl.navigateRoot("/login");
+            await this.noticeService.showToast("githubNeedsWechat");
+          } else if (result === "failed") {
+            await this.noticeService.showToast("githubLoginFailed");
+          }
+        } catch {
+          await this.noticeService.showToast("githubLoginFailed");
+        } finally {
+          await this.noticeService.hideLoading();
+        }
+      });
+      return;
+    }
+
     const consoleToken = parseConsoleLink(url);
 
     if (consoleToken) {
@@ -260,7 +333,7 @@ export class ViewService {
     const message = parseMessageDeepLink(url);
 
     if (message) {
-      this.openMessageFromLink(message.messageId);
+      void this.openMessageFromLink(message.messageId);
 
       return;
     }
@@ -278,13 +351,15 @@ export class ViewService {
     });
   }
 
-  private openMessageFromLink(messageId: string | null): void {
-    this.ngzone.run(() => {
-      void this.router.navigate(["/message"], {
+  private async openMessageFromLink(messageId: string | null): Promise<boolean> {
+    try {
+      return await this.ngzone.run(() => this.router.navigate(["/message"], {
         queryParams: messageId ? { messageId } : undefined,
         replaceUrl: true,
-      });
-    });
+      }));
+    } catch {
+      return false;
+    }
   }
 
   statusBarHeight = 0;

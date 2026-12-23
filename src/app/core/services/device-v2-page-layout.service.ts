@@ -1,6 +1,6 @@
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 
 import { API } from '../../configs/api.config';
 import { DeviceUiEndpoint } from '../device-v2/device-ui.port';
@@ -36,7 +36,7 @@ export class DeviceV2PageLayoutService {
       const response = await firstValueFrom(this.http.get<PageLayoutResponse>(
         API.DEVICE_V2.PAGE_LAYOUT(id),
         { observe: 'response' },
-      ));
+      ).pipe(timeout({ first: 8000 })));
       return this.record(this.body(response.body, response.status).data, id);
     } catch (error) {
       if (error instanceof GatewayHttpError
@@ -61,7 +61,7 @@ export class DeviceV2PageLayoutService {
       API.DEVICE_V2.PAGE_LAYOUT(id),
       { expectedRevision, layout },
       { observe: 'response' },
-    ));
+    ).pipe(timeout({ first: 8000 })));
     return this.record(this.body(response.body, response.status).data, id);
   }
 
@@ -71,7 +71,7 @@ export class DeviceV2PageLayoutService {
     const response = await firstValueFrom(this.http.delete<PageLayoutDeleteResponse>(
       API.DEVICE_V2.PAGE_LAYOUT(id),
       { body: { expectedRevision }, observe: 'response' },
-    ));
+    ).pipe(timeout({ first: 8000 })));
     const data = this.body(response.body, response.status).data;
     if (!data.deleted || data.logicalDeviceId !== id || data.revision !== expectedRevision) {
       throw new Error('PageLayout delete response is invalid');

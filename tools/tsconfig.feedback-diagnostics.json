@@ -1,0 +1,9 @@
+{
+  "extends": "../tsconfig.spec.json",
+  "include": [
+    "../src/**/*.d.ts",
+    "../src/app/sections/feedback/*.spec.ts",
+    "../src/app/core/injectable/server.interceptor.spec.ts"
+  ],
+  "compilerOptions": { "rootDir": "..", "types": ["vitest/globals"] }
+}

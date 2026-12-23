@@ -1,6 +1,7 @@
 import { Injectable, NgZone } from '@angular/core';
-import { isGatewayRoutedDevice } from './device-routing';
-import { BehaviorSubject, Observable, Subject } from 'rxjs';
+import { directTaskCard, isGatewayRoutedDevice } from './device-routing';
+import { BehaviorSubject, Observable, Subject, Subscription } from 'rxjs';
+import type { BlinkerDevice } from '../model/device.model';
 
 import {
   DeviceV2EndpointAccess,
@@ -29,6 +30,7 @@ import {
 import { AppVisibilityService } from '../services/app-visibility.service';
 import { DeviceV2ManifestCache } from '../services/device-v2-manifest-cache.service';
 import { DataService } from '../services/data.service';
+import { GatewayHttpError } from '../model/response.model';
 import { NetworkService } from '../services/network.service';
 import { DeviceV2LanService } from '../services/device-v2-lan.service';
 import { API } from '../../configs/api.config';
@@ -57,6 +59,7 @@ export type DeviceUiValue = boolean | number | bigint | string | null | Uint8Arr
 
 interface ConnectionGroup {
   scopes: Set<DeviceUiConnectionScope>;
+  releaseOrdinaryDirect?: boolean;
   // Explicitly offline callers share one bounded physical Direct opportunity.
   direct?: DeviceUiConnectionScope;
   lan?: { controller: AbortController; ready: Promise<void>; account: DeviceV2AccountContext; generation: number;
@@ -88,11 +91,17 @@ export interface DeviceUiEndpoint {
 }
 
 export interface DeviceUiSnapshot {
+  /** Display-only schema. Never marks a live connection or grants writes. */
+  fromCache?: boolean;
+  /** Discard the preceding device layout, including its locally rendered copy. */
+  accessInvalidated?: boolean;
   manifestRevision: number | null;
   manifestFingerprint: string | null;
   manifestAccepted: boolean;
   stateRevision: number | null;
   stateFresh: boolean;
+  /** Timestamp of the stored Broker state. It does not indicate live reachability. */
+  stateUpdatedAt?: number;
 
   endpoints: DeviceUiEndpoint[];
 }
@@ -124,6 +133,8 @@ export interface DeviceUiConnectivitySnapshot {
   // Recent authenticated advertisement evidence, independent of connection
   // work. Older/mock adapters may omit it; omission is not proof of proximity.
   bleNearby?: boolean;
+  // Authenticated alias projection for a badge, never Direct access/readiness.
+  bleNearbyOnly?: boolean;
   bleState: DeviceV2BleConnectionState;
   cloudSessionState: DeviceV2AccountState;
 }
@@ -255,22 +266,30 @@ export class DeviceUiPort {
     });
   }
 
-  // Page scopes own Cloud interest, telemetry and bounded gateway access.
-  // Ordinary Direct BLE sessions are retained by the root BLE service.
+  // Page scopes own Cloud interest and the demand for an ordinary Direct link.
   async connect(logicalDeviceId: string, signal?: AbortSignal): Promise<void> {
-    const scope = this.createConnection(logicalDeviceId, false, signal);
+    const scope = this.createConnection(logicalDeviceId, 'once', signal);
 
     try { await scope.ready; } finally { scope.close(); }
   }
 
   openConnection(logicalDeviceId: string, signal?: AbortSignal): DeviceUiConnection {
-    return this.createConnection(logicalDeviceId, true, signal);
+    return this.createConnection(logicalDeviceId, 'page', signal);
   }
 
-  private createConnection(logicalDeviceId: string, persistent: boolean, signal?: AbortSignal): DeviceUiConnectionScope {
+  // Share the ordinary BLE lifetime with an open panel. Its Cloud/LAN
+  // readiness cannot satisfy a Timer acquisition, even on the same card.
+  openTaskDirectConnection(logicalDeviceId: string, signal: AbortSignal): DeviceUiConnection {
+    return this.createConnection(logicalDeviceId, 'task-direct', signal);
+  }
+
+  private createConnection(logicalDeviceId: string, mode: 'once' | 'page' | 'task-direct', signal?: AbortSignal): DeviceUiConnectionScope {
     let group = this.connections.get(logicalDeviceId);
+    const accountEpoch = this.data.sessionEpoch;
+    let releaseOrdinaryDirect = false;
 
     if (group && [...group.scopes].every(scope => scope.signal.aborted)) {
+      releaseOrdinaryDirect = group.releaseOrdinaryDirect === true;
       group.direct?.close();
       group.lan?.controller.abort();
       this.connections.delete(logicalDeviceId);
@@ -278,9 +297,21 @@ export class DeviceUiPort {
       group = undefined;
     }
 
-    if (!group) this.connections.set(logicalDeviceId, group = { scopes: new Set() });
+    if (!group) this.connections.set(logicalDeviceId, group = { scopes: new Set(), releaseOrdinaryDirect });
 
-    const scope = new DeviceUiConnectionScope(current => this.connectTarget(logicalDeviceId, current, group, persistent), signal);
+    const card = mode === 'task-direct' && directTaskCard(this.data.getDevice(logicalDeviceId));
+    const scope = new DeviceUiConnectionScope(async current => {
+      if (mode !== 'task-direct') return this.connectTarget(logicalDeviceId, current, group, mode === 'page');
+      const check = () => {
+        current.signal.throwIfAborted();
+        if (!card || this.data.sessionEpoch !== accountEpoch || this.directHandoffs.has(logicalDeviceId)
+          || directTaskCard(this.data.getDevice(logicalDeviceId)) !== card) throw Error('TASK_BLE_ACCESS_UNAVAILABLE');
+      };
+      check();
+      group.releaseOrdinaryDirect = true;
+      await this.ble.ensureReady(logicalDeviceId);
+      check();
+    }, signal);
 
     group.scopes.add(scope);
 
@@ -302,13 +333,34 @@ export class DeviceUiPort {
           this.selectTransport(logicalDeviceId, 'cloud');
         }
 
-        // Ordinary BLE remains owned by the root service across route changes.
+        if (group.releaseOrdinaryDirect) {
+          // A failed native release stays fenced by the BLE owner.
+          void this.retireOrdinaryDirect(logicalDeviceId, accountEpoch).catch(() => undefined);
+        }
       }
     });
 
     if (!this.active) scope.close();
 
     return scope;
+  }
+
+  private async retireOrdinaryDirect(id: string, accountEpoch: number): Promise<void> {
+    const inUse = () => {
+      if (!this.active || this.data.sessionEpoch !== accountEpoch) return true;
+      const successor = this.connections.get(id);
+      if (successor && [...successor.scopes].some(owner => !owner.signal.aborted)) {
+        // A Cloud-first successor may close before it attempts Direct. It still
+        // inherits responsibility for releasing the retained ordinary link.
+        successor.releaseOrdinaryDirect = true;
+        return true;
+      }
+      return this.directHandoffs.has(id);
+    };
+    // An existing WiFiProv handoff is another consumer, not a page leak.
+    const handoff = this.directHandoffs.get(id);
+    if (handoff) await handoff.catch(() => undefined);
+    if (!inUse()) await this.ble.releaseIdleOrdinary(id, inUse);
   }
 
   private async connectCloud(logicalDeviceId: string, scope: DeviceUiConnectionScope, persistent: boolean): Promise<void> {
@@ -362,6 +414,7 @@ export class DeviceUiPort {
     }
 
     if (!this.isCloudCapable(logicalDeviceId)) {
+      if (persistent) group.releaseOrdinaryDirect = true;
       void this.syncManagedPresence(logicalDeviceId);
       this.selectTransport(logicalDeviceId, 'ble');
       await this.ble.ensureReady(logicalDeviceId);
@@ -380,6 +433,7 @@ export class DeviceUiPort {
     // for the peripheral to replace its provisioning advertisement. Starting
     // the ordinary 5 s page scan in parallel would only churn Android GATT.
     if (this.directHandoffs.has(logicalDeviceId)) {
+      if (persistent) group.releaseOrdinaryDirect = true;
       this.selectTransport(logicalDeviceId, 'cloud');
       await this.connectCloud(logicalDeviceId, scope, persistent);
 
@@ -405,7 +459,7 @@ export class DeviceUiPort {
 
     const cloud = this.connectCloud(logicalDeviceId, scope, persistent);
 
-    const direct = this.prepareDirectCandidate(logicalDeviceId, scope)
+    const direct = this.prepareDirectCandidate(logicalDeviceId, scope, group)
       .then(ready => ready ? undefined : cloud);
 
     // Preserve the original Cloud error if neither path succeeds; no new
@@ -414,7 +468,7 @@ export class DeviceUiPort {
     signal.throwIfAborted();
   }
 
-  private async prepareDirectCandidate(logicalDeviceId: string, scope: DeviceUiConnectionScope): Promise<boolean> {
+  private async prepareDirectCandidate(logicalDeviceId: string, scope: DeviceUiConnectionScope, group?: ConnectionGroup): Promise<boolean> {
     const signal = scope.signal;
 
     const hasDirectAccess = await this.ble.hasActiveCredential(logicalDeviceId)
@@ -423,6 +477,7 @@ export class DeviceUiPort {
     signal.throwIfAborted();
 
     if (hasDirectAccess) {
+      if (group) group.releaseOrdinaryDirect = true;
       void this.syncManagedPresence(logicalDeviceId);
 
       try {
@@ -431,8 +486,8 @@ export class DeviceUiPort {
         // Method 2, so an ambiguous/stale transport address cannot force Cloud.
         await this.ble.ensureReady(logicalDeviceId, HYBRID_BLE_CONNECT_TIMEOUT_MS);
 
-        // The root owner may retain the link, but a retired page cannot
-        // select a transport after an account/background/navigation change.
+        // A retired page cannot select a transport after an account,
+        // background or navigation change.
         signal.throwIfAborted();
         // The global connection may become ready after its original page left.
         if (this.ble.connectionSnapshot(logicalDeviceId) !== 'ready') return false;
@@ -654,12 +709,15 @@ export class DeviceUiPort {
     return new Observable(subscriber => {
       let selected = this.transport(logicalDeviceId).value;
       let cloudState: DeviceUiConnectionState = this.deviceV2.state.value;
+      const initial = this.deviceV2.snapshot(logicalDeviceId);
+      let cloudUnavailable = initial.cloudReachable === false || initial.cloudPresenceLost === true;
       let bleState: DeviceUiConnectionState = this.ble.connectionSnapshot(logicalDeviceId);
       let last: DeviceUiConnectionState | undefined;
 
       const publish = () => {
         const next = selected === 'lan' ? (this.lanSession(logicalDeviceId) ? 'ready' : 'stopped')
-          : selected === 'ble' ? bleState : cloudState;
+          : selected === 'ble' ? bleState
+          : cloudState === 'ready' && cloudUnavailable ? 'stopped' : cloudState;
 
         if (next === last) return;
 
@@ -680,6 +738,14 @@ export class DeviceUiPort {
         publish();
       });
 
+      // An account socket can stay ready while this device reconnects. Emit
+      // that edge so visible pages reacquire their own state observation.
+      const detachCloud = this.deviceV2.store.subscribe((id, snapshot) => {
+        if (id !== logicalDeviceId) return;
+        cloudUnavailable = snapshot.cloudReachable === false || snapshot.cloudPresenceLost === true;
+        publish();
+      });
+
       const lanSubscription = this.lanChanges.subscribe(id => { if (id === logicalDeviceId) publish(); });
 
       const bleSubscription = this.ble.watchConnection(logicalDeviceId).subscribe(value => {
@@ -693,6 +759,7 @@ export class DeviceUiPort {
       return () => {
         transportSubscription.unsubscribe();
         cloudSubscription.unsubscribe();
+        detachCloud();
         bleSubscription.unsubscribe();
         lanSubscription.unsubscribe();
       };
@@ -710,8 +777,10 @@ export class DeviceUiPort {
       let bleAdapterEnabled: boolean | null = null;
       let bleState = this.ble.connectionSnapshot(logicalDeviceId);
       let bleNearby = this.ble.nearbySnapshot?.(logicalDeviceId) ?? false;
+      let bleNearbyOnly: boolean | undefined;
       let cloudSessionState = this.deviceV2.state.value;
       let closed = false;
+      let accessRead = 0;
       let last = '';
 
       const publish = () => {
@@ -721,12 +790,13 @@ export class DeviceUiPort {
           bleAccess,
           bleAdapterEnabled,
           bleNearby,
+          ...(bleNearbyOnly ? { bleNearbyOnly } : {}),
           bleState,
           cloudSessionState,
         };
 
         const key = `${activeTransport}|${String(bleAccess)}|${String(bleAdapterEnabled)}`
-          + `|${bleNearby}|${bleState}|${cloudSessionState}`;
+          + `|${bleNearby}|${bleNearbyOnly === true}|${bleState}|${cloudSessionState}`;
         if (key === last) return;
 
         last = key;
@@ -756,6 +826,10 @@ export class DeviceUiPort {
         bleNearby = value;
         publish();
       });
+      const nearbyOnlySubscription = this.ble.watchNearbyAlias?.(logicalDeviceId).subscribe(value => {
+        bleNearbyOnly = value;
+        publish();
+      });
       const adapterSubscription = this.supportsDirectBle(logicalDeviceId)
         ? this.ble.watchAdapterEnabled().subscribe(value => {
           bleAdapterEnabled = value;
@@ -773,23 +847,36 @@ export class DeviceUiPort {
         publish();
       });
 
-      if (bleAccess === null) {
+      const refreshBleAccess = () => {
+        if (closed) return;
+        const read = ++accessRead;
+        if (!this.supportsDirectBle(logicalDeviceId)) {
+          bleAccess = false;
+          publish();
+          return;
+        }
+        bleAccess = null;
+        publish();
         void this.ble.hasActiveCredential(logicalDeviceId)
           .then(value => {
-            if (closed) return;
+            if (closed || read !== accessRead) return;
 
             bleAccess = value;
 
             publish();
           })
           .catch(() => {
-            if (closed) return;
+            if (closed || read !== accessRead) return;
 
             bleAccess = false;
 
             publish();
           });
-      }
+      };
+      // Storage mutation is an invalidation hint, never a connection demand.
+      const credentialSubscription = this.ble.watchCredentialChanges?.(logicalDeviceId)
+        .subscribe(() => refreshBleAccess());
+      if (bleAccess === null) refreshBleAccess();
 
       return () => {
         closed = true;
@@ -798,8 +885,10 @@ export class DeviceUiPort {
         cloudSubscription.unsubscribe();
         bleSubscription.unsubscribe();
         nearbySubscription?.unsubscribe();
+        nearbyOnlySubscription?.unsubscribe();
         adapterSubscription?.unsubscribe();
         deviceSubscription?.unsubscribe();
+        credentialSubscription?.unsubscribe();
       };
     });
   }
@@ -845,40 +934,125 @@ export class DeviceUiPort {
     }
   }
 
+  get inventoryCloudPause(): 'blocked' | 'released' | undefined {
+    return this.deviceV2.inventoryCloudPause;
+  }
+
   async refreshCardStates(logicalDeviceIds: readonly string[], signal: AbortSignal): Promise<void> {
     const accountEpoch = this.data.sessionEpoch;
+    const inventory = this.data.device;
+    const current = () => !signal.aborted && this.active && this.data.sessionEpoch === accountEpoch
+      && this.data.device === inventory;
+    const eligible = (row: BlinkerDevice) => row?.config?.mode === 'bbp2' && row.cloudEnabled === true
+      && !row.config.disabled && !row.config.isPreview;
+    if (!current()) return;
 
-    const ids = [...new Set(logicalDeviceIds)].filter(id => {
-      const device = this.data.device?.dict?.[id];
+    // Inventory presence changes update the existing row, not the list loader.
+    // Keep watching those rows until the view aborts, even after initial reads.
+    const listeners = new Subscription();
+    const pending = new Map<string, BlinkerDevice>();
+    const reading = new Map<string, { interrupted: boolean }>();
+    const recovery = new Map<string, BlinkerDevice>();
+    signal.addEventListener('abort', () => {
+      listeners.unsubscribe(); pending.clear(); recovery.clear();
+    }, { once: true });
 
-      return device?.config.mode === 'bbp2' && device.cloudEnabled === true
-        && !device.config.disabled && !device.config.isPreview
-        && device.data?.cloudReachable !== false;
-    });
+    // Initial reads and genuine returns share four slots. Never open a direct
+    // link or acquire StateInterest here. waitUntilReady owns in-flight recovery.
+    const readNext = async (): Promise<void> => {
+      // Each freed slot can start the next card without waiting for a slow peer.
+      while (current() && reading.size < 4) {
+        const retry = !pending.size;
+        if (retry && (!recovery.size || this.deviceV2.state.value !== 'ready')) return;
+        const queue = retry ? recovery : pending;
+        const [id, row] = queue.entries().next().value!;
+        queue.delete(id);
+        if (reading.has(id) || this.data.getDevice(id) !== row || !eligible(row)
+          || row.data?.cloudReachable === false || this.inventoryCloudPause) continue;
+        if (retry && (row.data?.cloudReachable !== true || this.manifestCache?.canDisplay(id) === false
+          || isDeviceV2TargetReady(this.deviceV2.snapshot(id)))) continue;
+        const attempt = { interrupted: false };
+        reading.set(id, attempt);
+        try { await this.deviceV2.waitUntilReady(id, signal); }
+        catch {
+          // A failed first login can leave inventory Presence unchanged. Recover
+          // only interrupted reads, once, even if ready preceded this rejection.
+          if (!retry && attempt.interrupted && current() && this.data.getDevice(id) === row
+            && row.data?.cloudReachable === true) recovery.set(id, row);
+        }
+        finally { reading.delete(id); }
+      }
+    };
 
-    // Read the broker's cached manifest/state with the account's existing grants.
-    // Do not use openConnection: list reads must not initiate BLE or Hub demand.
-    for (let offset = 0; offset < ids.length; offset += 4) {
-      if (signal.aborted || !this.active || this.data.sessionEpoch !== accountEpoch) return;
+    listeners.add(this.deviceV2.state.subscribe(state => {
+      if (state === 'retrying' || state === 'stopped') {
+        if (state === 'stopped') recovery.clear();
+        for (const attempt of reading.values()) attempt.interrupted = state === 'retrying';
+      } else if (state === 'ready' && recovery.size) {
+        const slots = Math.min(4 - reading.size, recovery.size);
+        for (let i = 0; i < slots; i++) void readNext();
+      }
+    }));
 
-      await Promise.allSettled(ids.slice(offset, offset + 4).map(id =>
-        this.deviceV2.waitUntilReady(id, signal),
-      ));
+    for (const id of new Set(logicalDeviceIds)) {
+      const row = this.data.getDevice(id);
+      if (!row || !eligible(row)) continue;
+      let reachable = row.data?.cloudReachable;
+      if (reachable !== false) pending.set(id, row);
+      listeners.add(row.subject?.subscribe(() => {
+        if (!current() || this.data.getDevice(id) !== row) return;
+        const before = reachable;
+        reachable = row.data?.cloudReachable;
+        if (before === reachable) return;
+        recovery.delete(id);
+        if (reachable !== true) { pending.delete(id); return; }
+        if (reading.has(id) || pending.has(id) || this.inventoryCloudPause) return;
+        pending.set(id, row);
+        void readNext();
+      }));
     }
+    await Promise.all(Array.from({ length: Math.min(4, pending.size) }, readNext));
   }
 
   async readStoredSnapshot(logicalDeviceId: string): Promise<DeviceUiSnapshot | undefined> {
+    const scope = this.manifestCache?.scope?.(logicalDeviceId);
     const manifest = await this.deviceV2.readStoredManifest(logicalDeviceId);
 
-    return this.cachedSnapshot(logicalDeviceId, manifest);
+    if (scope !== this.manifestCache?.scope?.(logicalDeviceId)
+      || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return undefined;
+    return this.cachedSnapshot(logicalDeviceId, this.manifestCache?.load?.(logicalDeviceId) ?? manifest);
+  }
+
+  async readBrokerSnapshot(logicalDeviceId: string, signal: AbortSignal): Promise<DeviceUiSnapshot> {
+    const scope = this.manifestCache?.scope(logicalDeviceId);
+    const snapshot = await this.deviceV2.readBrokerSnapshot(logicalDeviceId, signal);
+    signal.throwIfAborted();
+    if (scope !== this.manifestCache?.scope(logicalDeviceId)
+      || this.manifestCache?.canDisplay(logicalDeviceId) === false) {
+      throw new GatewayHttpError({ httpStatus: 403, code: 'ACCESS_CHANGED', message: '设备访问状态已变化' });
+    }
+    return { ...this.mapSnapshot(snapshot), stateUpdatedAt: snapshot.stateUpdatedAt };
   }
 
   watchState(logicalDeviceId: string): Observable<DeviceUiSnapshot> {
     return new Observable(subscriber => {
+      const scope = this.manifestCache?.scope?.(logicalDeviceId);
       let selected = this.transport(logicalDeviceId).value;
       let detachLan = () => undefined;
 
+      const invalidate = () => {
+        this.zone.run(() => {
+          subscriber.next({ accessInvalidated: true, manifestAccepted: false,
+            manifestFingerprint: null, manifestRevision: null, stateRevision: null,
+            stateFresh: false, endpoints: [] });
+          // A newly granted device or account needs a new subscription.
+          subscriber.complete();
+        });
+      };
       const publish = (snapshot: DeviceV2TargetSnapshot) => {
+        if (subscriber.closed) return;
+        if (scope !== this.manifestCache?.scope?.(logicalDeviceId)
+          || this.manifestCache?.canDisplay?.(logicalDeviceId) === false) return invalidate();
         const mapped = this.mapSnapshot(snapshot);
 
         this.zone.run(() => subscriber.next(
@@ -901,6 +1075,11 @@ export class DeviceUiPort {
       bindLan();
 
       const lanSubscription = this.lanChanges.subscribe(id => { if (id === logicalDeviceId) { bindLan(); publishSelected(); } });
+      const cacheSubscription = this.manifestCache?.changes$?.subscribe(change => {
+        if (change.id !== logicalDeviceId) return;
+        if (change.invalidated) invalidate();
+        else publishSelected();
+      });
 
       const transportSubscription = this.transport(logicalDeviceId).subscribe(value => {
         selected = value;
@@ -917,6 +1096,7 @@ export class DeviceUiPort {
       });
 
       return () => {
+        cacheSubscription?.unsubscribe();
         transportSubscription.unsubscribe();
         detachCloud();
         detachBle();
@@ -967,6 +1147,19 @@ export class DeviceUiPort {
   }
 
   private async dispatchCommand(logicalDeviceId: string, endpointKey: string, value: unknown): Promise<void> {
+    if (this.manifestCache?.canDisplay?.(logicalDeviceId) === false) throw new Error('设备已移除或暂无访问权限');
+    const device = this.data.getDevice(logicalDeviceId);
+    if (device?.config?.isShared && (device.data?.canCommand !== true
+      || (device.data.commandEndpointKeys !== null && (!Array.isArray(device.data.commandEndpointKeys)
+        || !device.data.commandEndpointKeys.includes(endpointKey))))) throw new Error('暂无此功能的控制权限');
+    // Cached endpoint flags describe the widget shape only. The selected
+    // transport must independently have accepted the schema and fresh state.
+    if (this.manifestCache?.load?.(logicalDeviceId)) {
+      const selected = this.transport(logicalDeviceId).value;
+      const current = selected === 'lan' ? this.lanSession(logicalDeviceId)?.store.snapshot(logicalDeviceId)
+        : selected === 'ble' ? this.ble.snapshot(logicalDeviceId) : this.deviceV2.snapshot(logicalDeviceId);
+      if (!current || !isDeviceV2TargetReady(current)) throw new Error('设备暂未连接，请连接后再操作');
+    }
     if (this.transport(logicalDeviceId).value === 'lan') {
       const session = this.lanSession(logicalDeviceId);
 
@@ -1046,7 +1239,10 @@ export class DeviceUiPort {
   }
 
   isOnline(logicalDeviceId: string): boolean {
+    // The default card order also counts an existing, selected LAN session.
+    // A sort must not create a route, start discovery or imply cloud reachability.
     return this.data.getDevice(logicalDeviceId)?.data?.cloudReachable === true
+      || (this.transports.get(logicalDeviceId)?.value === 'lan' && !!this.lanSession(logicalDeviceId))
       || this.ble.adapterEnabledSnapshot() !== false && this.ble.connectionSnapshot(logicalDeviceId) === 'ready';
   }
 
@@ -1115,19 +1311,20 @@ export class DeviceUiPort {
 
   private cachedSnapshot(
     logicalDeviceId: string,
-    manifest: DeviceV2Manifest | undefined = this.manifestCache?.load(logicalDeviceId),
+    supplied?: DeviceV2Manifest,
   ): DeviceUiSnapshot | undefined {
-
-    return manifest ? this.mapSnapshot({
-      manifest,
+    // The legacy production transform loses the receiver of a nested optional
+    // call in a parameter initializer. Read the cache in the method body.
+    const manifest = supplied ?? this.manifestCache?.load?.(logicalDeviceId);
+    return manifest ? {
+      fromCache: true,
+      manifestRevision: manifest.revision,
+      manifestFingerprint: manifest.fingerprint,
       manifestAccepted: true,
       stateRevision: null,
       stateFresh: false,
-      values: Object.create(null),
-      eventInterrupted: true,
-      cloudReachable: null,
-      cloudLastSeenAt: null,
-    }) : undefined;
+      endpoints: manifest.fields.map(field => this.mapEndpoint(field)),
+    } : undefined;
   }
 
   private mapEndpoint(field: DeviceV2ManifestField, value?: DeviceV2Value): DeviceUiEndpoint {

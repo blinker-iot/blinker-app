@@ -9,12 +9,21 @@
     [attr.data-room-id]="slide.roomId"
     [attr.aria-hidden]="slide.role === 'incoming' ? 'true' : null"
   >
-    <deviceblock-list
-      [roomName]="getRoomName(slide.roomId)"
-      (swipeEnabled)="swipeEnabledChanged($event)"
-      (refresherEnabled)="refresherEnabledChanged($event)"
-    >
-    </deviceblock-list>
+    @let sourceCount = slide.roomId === -1 ? (imports()?.cards().length ?? 0) : 0;
+      <deviceblock-list #normalList
+        [showCount]="false"
+        [roomName]="getRoomName(slide.roomId)"
+        [sourceCount]="sourceCount"
+        (swipeEnabled)="swipeEnabledChanged($event)"
+        (refresherEnabled)="refresherEnabledChanged($event)"
+      >
+      </deviceblock-list>
+    @if (slide.roomId === -1) {
+      <ng-content />
+    }
+    @if (hasDirectory || sourceCount || slide.roomId !== -1) {
+      <div class="device-count">共 {{ normalList.deviceDataList.length + sourceCount }} 个设备</div>
+    }
   </div>
   }
 </div>

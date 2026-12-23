@@ -1,0 +1,284 @@
+:host { --ion-toolbar-background: var(--blinker-bg); color: var(--blinker-text-primary); }
+ion-content { --background: var(--blinker-bg); }
+ion-title { font-size: 18px; }
+// Only this wizard has one back button and no trailing toolbar action.
+ion-title.migration-title.ios {
+  padding-inline: 52px;
+}
+@media (max-width: 300px) {
+  ion-title.migration-title { font-size: 16px; }
+}
+ion-content.detail::part(scroll) { top: var(--transparent-page-content-top); }
+ion-content.original-page {
+  --background: #f5f5f5;
+  --padding-top: 0;
+  &::part(scroll) { top: 0; padding: 0; }
+}
+main.original-content {
+  --section-main-padding-top: 0px;
+  --section-main-padding-bottom: 0px;
+  --section-main-padding-inline: 0px;
+  padding: 0;
+  background: #f5f5f5;
+  display: block;
+  max-width: none;
+}
+ion-back-button[originalBack] {
+  display: block;
+  position: relative;
+  width: 44px;
+  height: 44px;
+  color: inherit;
+  --color: var(--legacy-header);
+  --icon-font-size: 0px;
+  --padding-start: 0;
+  --padding-end: 8px;
+  --background: transparent;
+  &::after {
+    content: '';
+    pointer-events: none;
+    position: absolute;
+    width: 15px;
+    height: 15px;
+    left: 13px;
+    top: 14px;
+    border-left: 2px solid currentColor;
+    border-bottom: 2px solid currentColor;
+    transform: rotate(45deg);
+  }
+}
+.original-state {
+  a.header-action { display: inline-block; vertical-align: top; }
+  font-size: 10px;
+  font-weight: 400;
+  line-height: 12px;
+  min-height: 12px;
+  .header-action {
+    position: relative;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    font-size: 11px;
+    text-shadow: inherit;
+    text-decoration: none;
+    border-radius: 10px;
+    background-color: rgba(110,110,110,.24);
+    border: 1px solid currentColor;
+    min-height: 0;
+    padding: 2px 10px;
+    margin-top: 2px;
+    overflow: visible;
+    &::after { content: ''; position: absolute; inset: -20px -5px -8px; }
+  }
+}
+.original-action {
+  min-height: 44px;
+  padding: 0 12px;
+  color: #333;
+  background: transparent;
+  font-size: 14px;
+}
+.control-page-header {
+  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .state { font-size: 12px; color: var(--blinker-text-secondary); }
+}
+.pending-device {
+  app-menu-list { display: block; }
+  .detail-error { padding: 0 0 12px; }
+}
+.detail-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: calc(4px + var(--ion-safe-area-top, 0px)) max(12px, var(--ion-safe-area-right, 0px))
+    4px max(16px, var(--ion-safe-area-left, 0px));
+  background: var(--blinker-bg);
+  p { margin: 0; min-width: 0; color: var(--blinker-text-primary); }
+  button { flex: none; min-width: 44px; padding: 0 8px; color: var(--ion-color-primary); background: transparent; }
+  // The notice already accounts for the inset. The editor gets its own inset again on entry.
+  + app-imported-layout { --ion-safe-area-top: 0px; }
+}
+main:not(.wizard)::before { display: none !important; }
+main { max-width: 760px; margin: auto; padding: 20px 16px calc(36px + var(--ion-safe-area-bottom, 0px)); overflow-wrap: anywhere; }
+h1 { font-size: 22px; } h2 { margin-top: 0; font-size: 17px; }
+section, .fields, .review { padding: 18px; border: 1px solid var(--blinker-border); border-radius: var(--blinker-radius-card); background: var(--blinker-surface); }
+section { margin: 16px 0; }
+button { min-height: 44px; padding: 12px 16px; border-radius: 10px; color: var(--ion-color-primary-contrast); background: var(--ion-color-primary); }
+button:disabled { opacity: .5; }
+.notice { padding: 12px; background: var(--blinker-bg); border-radius: 10px; overflow-wrap: anywhere; }
+.actions { display: flex; flex-wrap: wrap; gap: 12px; }
+dd { margin: 4px 0 14px; overflow-wrap: anywhere; } dt { color: var(--ion-color-medium); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 350px; overflow: auto; }
+details { margin: 4px 0; overflow-wrap: anywhere; }
+summary { cursor: pointer; min-height: 44px; padding: 12px 0; color: var(--ion-color-primary); }
+p { line-height: 1.6; font-size: 14px; color: var(--blinker-text-secondary); }
+
+.wizard {
+  --content-offset-gap: 0px;
+  --section-main-display: flex;
+  --section-main-max-width: 520px;
+  --section-main-padding-bottom: 24px;
+  text-align: center;
+
+  h1 { margin: 16px 0 0; font-size: clamp(22px, 6.7vw, 28px); font-weight: 700; line-height: 1.4; }
+  h2 { margin: 36px 4px 16px; font-size: 19px; text-align: left; }
+  p { margin: 10px 0 0; font-size: 16px; }
+  strong { color: var(--ion-color-primary); }
+  .error { color: var(--ion-color-danger); }
+}
+.steps {
+  display: flex;
+  margin: 28px -4px 0;
+  padding: 0;
+  list-style: none;
+  font-size: clamp(12px, 3.6vw, 14px);
+  color: var(--blinker-text-secondary);
+  li { position: relative; flex: 1; }
+  li + li::before {
+    content: '';
+    position: absolute;
+    top: 15px;
+    right: calc(50% + 19px);
+    width: calc(100% - 38px);
+    border-top: 1px solid var(--blinker-text-tertiary);
+  }
+  span {
+    display: grid;
+    place-items: center;
+    margin: 0 auto 8px;
+    width: 31px;
+    height: 31px;
+    border: 1px solid var(--blinker-text-tertiary);
+    border-radius: 50%;
+    font-size: 16px;
+  }
+  .active { font-weight: 600; color: var(--blinker-text-primary); }
+  li.active::before { border-color: var(--ion-color-primary); }
+  .active span { background: var(--ion-color-primary); color: var(--ion-color-primary-contrast); border: none; }
+}
+.theme-name { overflow-wrap: anywhere; }
+.theme-options {
+  display: grid;
+  gap: 12px;
+  margin: 24px 0 0;
+  border: 0;
+  padding: 0;
+  min-width: 0;
+  text-align: left;
+  label {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    padding: 18px 14px;
+    border: 1px solid var(--blinker-text-tertiary);
+    border-radius: var(--blinker-radius-control);
+    color: var(--blinker-text-primary);
+    font-size: 17px;
+    font-weight: 600;
+  }
+  .chosen { border-color: var(--ion-color-primary); background: var(--blinker-surface-active); }
+  i { font-size: 23px; color: var(--ion-color-primary); }
+  small { display: block; margin-top: 6px; font-size: 14px; font-weight: 400; line-height: 1.45; color: var(--blinker-text-secondary); }
+  input { flex: none; width: 20px; height: 20px; margin-left: auto; accent-color: var(--ion-color-primary); }
+}
+.wizard .theme-note { margin-bottom: 24px; font-size: 14px; }
+.art { display: block; margin: 24px auto 0; max-width: 85%; object-fit: contain; }
+.account { width: 240px; height: min(22vh, 184px); }
+.saved { width: 210px; height: min(20vh, 168px); }
+form { display: flex; flex-direction: column; flex: 1; }
+// WebView 80 parses gap but only applies it to grid, not flex layouts.
+.fields { display: flex; flex-direction: column; padding: 18px 14px; margin: 20px 0; }
+.fields > .password { margin-top: 16px; }
+.fields input { margin-inline-start: 12px; }
+.fields .icon { margin-inline-start: 12px; }
+.fields label, .password {
+  display: flex;
+  align-items: center;
+  padding-left: 14px;
+  background: var(--blinker-bg);
+  border: 1px solid var(--blinker-text-tertiary);
+  border-radius: var(--blinker-radius-control);
+  color: var(--blinker-text-secondary);
+  font-size: 20px;
+  &:focus-within { border-color: var(--ion-color-primary); }
+}
+input { flex: 1; min-width: 0; height: 48px; font-size: 16px; color: var(--blinker-text-primary); }
+input::placeholder { color: var(--blinker-text-secondary); }
+.icon { width: 46px; padding: 0; font-size: 20px; background: transparent; color: var(--blinker-text-secondary); }
+.link { background: transparent; color: var(--ion-color-primary); }
+.primary {
+  min-height: 52px;
+  margin-top: auto;
+  font-size: 18px;
+  font-weight: 600;
+  border-radius: var(--blinker-radius-control);
+}
+.tips, .wizard .error { margin-bottom: 20px; }
+button:focus-visible, a:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: 2px; }
+.progress {
+  margin: auto 0;
+  padding: 28px 0 15vh;
+  img { width: 276px; height: min(29vh, 236px); margin-top: 0; }
+  h1 { margin-top: 28px; }
+  ion-progress-bar {
+    --background: var(--blinker-surface-active);
+    --progress-background: var(--ion-color-primary);
+    margin: 28px auto;
+    width: 84%;
+    height: 12px;
+    border-radius: 8px;
+    &::part(progress) { border-radius: 8px; box-shadow: 0 0 14px var(--ion-color-primary); }
+  }
+  p { font-size: 18px; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .syncing { animation: float 2s ease-in-out infinite alternate; }
+  @keyframes float { to { transform: translateY(-9px); } }
+}
+.review, .tips {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: var(--blinker-text-primary);
+  text-align: left;
+  font-size: 17px;
+  font-weight: 600;
+}
+.review {
+  margin-top: 32px;
+  line-height: 1.35;
+  i:first-child { font-size: 24px; color: var(--ion-color-warning-shade); }
+  i:last-child { margin-left: auto; color: var(--blinker-text-secondary); }
+  small { display: block; font-size: 14px; font-weight: 400; color: var(--blinker-text-secondary); margin-top: 6px; }
+}
+.tips {
+  i { border-radius: 12px; background: var(--blinker-surface-active); padding: 12px; font-size: 24px; color: var(--ion-color-primary); }
+  p { margin: 0; font-size: 15px; font-weight: 400; }
+}
+ion-modal {
+  --width: min(100%, 520px);
+  --height: auto;
+  --border-radius: 20px 20px 0 0;
+  --background: var(--blinker-surface);
+  align-items: flex-end;
+}
+.sheet {
+  color: var(--blinker-text-primary);
+  padding: 0 18px calc(20px + var(--ion-safe-area-bottom, 0px));
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  max-height: 78vh;
+  app-legacy-device-grid { margin: 6px -7px 12px; }
+  header { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; background: var(--blinker-surface); }
+  h2 { margin: 16px 0; }
+}
+@media (max-height: 740px) {
+  .steps, .art, .wizard h1, .review { margin-top: 12px; }
+  .wizard h2 { margin-block: 16px 8px; }
+  .account, .saved { height: 17vh; }
+  .fields { padding: 12px; margin: 12px 0; }
+  .fields > .password { margin-top: 10px; }
+  .progress { padding: 14px 0 7vh; }
+  .tips { margin-bottom: 12px; }
+}

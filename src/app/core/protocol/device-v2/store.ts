@@ -98,6 +98,7 @@ export class DeviceV2Store {
   constructor(
     private readonly hash: (input: Uint8Array) => Promise<Uint8Array> = sha256,
     private readonly maximumTargets = 256,
+    private readonly isTargetId: (id: string) => boolean = isLogicalDeviceId,
   ) {}
 
   subscribe(listener: StateListener): () => void {
@@ -319,9 +320,15 @@ export class DeviceV2Store {
     }
   }
 
-  clear(): void {
-    const logicalDeviceIds = [...this.targets.keys()];
-    this.targets.clear();
+  clear(id?: string): void {
+    const logicalDeviceIds = id === undefined ? [...this.targets.keys()] : this.targets.has(id) ? [id] : [];
+    for (const logicalDeviceId of logicalDeviceIds) {
+      const target = this.targets.get(logicalDeviceId)!;
+      // A pending Manifest hash still holds the old target object. Retire the
+      // transfer before reuse of the same id can publish a new target.
+      target.manifestTransfer = target.stateTransfer = undefined;
+      this.targets.delete(logicalDeviceId);
+    }
     for (const logicalDeviceId of logicalDeviceIds) {
       const snapshot = this.snapshotOf({
         manifest: null,
@@ -370,7 +377,7 @@ export class DeviceV2Store {
   }
 
   private target(logicalDeviceId: string): TargetState {
-    if (!isLogicalDeviceId(logicalDeviceId)) {
+    if (!this.isTargetId(logicalDeviceId)) {
       throw new Error('logical device identity is invalid');
     }
     let target = this.targets.get(logicalDeviceId);

@@ -45,10 +45,10 @@ test('App deployment consumes its declared pnpm workspace and frozen lock', () =
 test('all file dependencies are sibling checkouts pinned to reviewed commits', () => {
   const expected = {
     'capacitor-android-shortcuts': ['coloz', '2c187e447542843dba1264bd95c297686ade6c49'],
-    'capacitor-mdns': ['i3water', '00f994f2896327781c64f93851932f1acbddcb8e'],
-    'capacitor-ntfy': ['i3water', '83b57ee2efdd829db025d37fb898d349e6cd6a35'],
+    'capacitor-mdns': ['i3water', '8525b992e8a53c4f60b97b076da48606a373135e'],
+    'capacitor-ntfy': ['i3water', 'ed658dd2b6e89fa6fd89a8c85df7b5680851170e'],
     'capacitor-wechat': ['coloz', 'ba0bfc5677b2a0dfe11d231c43b52e07af0bf487'],
-    'capacitor-wifiprov': ['i3water', 'a21e87642a853242677f7dccd8847e9785837ab0'],
+    'capacitor-wifiprov': ['i3water', '8cc0af3a2a6f4f78f5337af80867f6985e3f054e'],
   };
   const local = Object.entries(manifest.dependencies).filter(([, ref]) => ref.startsWith('file:'));
   assert.deepEqual(local.map(([name]) => name).sort(), Object.keys(expected).sort());
@@ -62,6 +62,14 @@ test('all file dependencies are sibling checkouts pinned to reviewed commits', (
   const plugins = step('Build local Capacitor plugins');
   assert.match(plugins, /npm --prefix "\$plugin" ci/);
   assert.match(plugins, /npm --prefix "\$plugin" run build/);
+});
+
+test('the account server page is opt-in and stays out of the default web build', () => {
+  const build = JSON.parse(fs.readFileSync(new URL('angular.json', app), 'utf8')).projects.app.architect.build;
+  assert.equal(build.options.define.BLINKER_ACCOUNT_SERVER, 'false');
+  assert.deepEqual(Object.keys(build.configurations).filter(name =>
+    build.configurations[name].define?.BLINKER_ACCOUNT_SERVER === 'true'), ['account-server']);
+  assert.equal(manifest.scripts.build, 'ng build app');
 });
 
 test('merge preserves the deployment branch, runner and non-destructive upload contract', () => {

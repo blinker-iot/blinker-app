@@ -1,0 +1,106 @@
+<ion-header>
+  <ion-toolbar>
+    <ion-buttons slot="start"><ion-back-button text="" defaultHref="/home/device" /></ion-buttons>
+    <ion-title>地理视图</ion-title>
+    <ion-buttons slot="end">
+      <button class="toolbar-action gis-refresh" type="button" (click)="refresh()" [disabled]="phase === 'loading'">刷新</button>
+    </ion-buttons>
+  </ion-toolbar>
+</ion-header>
+
+<ion-content>
+  <div class="gis-content" [class.has-selection]="!!selectedDevice">
+    <nav class="source-switch" aria-label="位置来源">
+      <button type="button" [attr.aria-pressed]="positionSource === 'installation'"
+        (click)="selectSource('installation')">安装位置</button>
+      <button type="button" [attr.aria-pressed]="positionSource === 'device'"
+        (click)="selectSource('device')">设备定位</button>
+    </nav>
+
+    <div class="map-area" [hidden]="!mapActive">
+      <app-location-map #gisMap [active]="mapActive" [markers]="markers" [heatmapDataset]="heatmapDataset"
+        [heatmapMetric]="heatmapMetric" [heatmapEnabled]="heatmapEnabled"
+        [selectedMarkerId]="selectedDevice?.id ?? null" [phonePoint]="phonePoint" (markerSelect)="selectMarker($event)" />
+    </div>
+
+    <section class="gis-panel">
+      @if (mapActive && markers.length) {
+        <label class="metric-label gis-device-picker">
+          <span>查看设备</span>
+          <select #devicePicker [value]="selectedMarkerId ?? ''" (change)="selectMarker(devicePicker.value || null)">
+            <option value="" [selected]="!selectedMarkerId">选择设备（{{ markers.length }} 台）</option>
+            @for (marker of markers; track marker.id) {
+              <option [value]="marker.id" [selected]="selectedMarkerId === marker.id">{{ marker.name }}</option>
+            }
+          </select>
+        </label>
+      }
+      @if (selectedDevice; as device) {
+        <section class="selected-device" aria-labelledby="gis-selected-device">
+          <div class="selected-device-heading">
+            <b-device-img [deviceId]="device.id" [alt]="device.name" />
+            <h2 id="gis-selected-device">{{ device.name }}</h2>
+            <button type="button" class="device-action gis-device-close" aria-label="关闭设备信息"
+              (click)="selectMarker(null)">关闭</button>
+          </div>
+          @if (heatmapMetric; as metric) {
+            @let value = selectedMetricValue;
+            @if (value !== null) {
+              <p class="gis-device-metric"><span>{{ metric.label }}</span>
+                <strong>{{ value }}{{ metric.unit ? ' ' + metric.unit : '' }}</strong>
+                <small>{{ device.brokerState === 'missing' ? '最近已接收' : '最近上报' }}</small>
+              </p>
+            }
+          }
+          <div class="selected-device-actions">
+            <button type="button" class="secondary-action gis-device-details" (click)="openSelectedDevice()">设备详情</button>
+            <button type="button" class="device-action gis-device-navigation" (click)="openSelectedNavigation()">导航</button>
+            <button type="button" class="device-action gis-device-location"
+              (click)="openSelectedLocationSettings()">手动设置位置</button>
+          </div>
+          @if (navigationError) {
+            <p class="gis-status error" role="alert">{{ navigationError }}</p>
+          }
+        </section>
+      }
+
+      <div class="heatmap-controls">
+        <button type="button" class="secondary-action gis-heatmap-toggle"
+          [attr.aria-pressed]="heatmapEnabled" (click)="heatmapEnabled = !heatmapEnabled">热力图</button>
+        <button type="button" class="secondary-action gis-phone-location" [disabled]="!mapActive || phoneLocating"
+          (click)="locatePhone()">{{ phoneLocating ? '正在定位…' : '手机位置' }}</button>
+        @if (heatmapEnabled && metrics.length) {
+          <label class="metric-label">
+            <span>指标</span>
+            <select [value]="heatmapMetric?.id ?? ''" (change)="selectMetric($event)">
+              @if (!heatmapMetric) { <option value="" disabled>选择其他指标</option> }
+              @for (metric of metrics; track metric.id) {
+                <option [value]="metric.id">{{ metric.label }}{{ metric.unit ? ' · ' + metric.unit : '' }}</option>
+              }
+            </select>
+          </label>
+        }
+      </div>
+      @if (phoneError) {
+        <p class="gis-status error" role="alert">{{ phoneError }}可继续拖动或缩放地图。</p>
+        <button type="button" class="device-action gis-focus-map" (click)="focusMap()">浏览地图</button>
+      } @else if (phonePoint) {
+        <p class="gis-status" role="status">已获取手机位置。</p>
+      }
+
+      @if (phase === 'loading') {
+        <div class="gis-status" role="status"><ion-spinner name="crescent" />正在读取设备位置…</div>
+      } @else if (phase === 'error' || phase === 'unavailable') {
+        <p class="gis-status error" role="alert">{{ message }}</p>
+      } @else if (phase === 'ready') {
+        @if (message) { <p class="gis-status" role="status">{{ message }}</p> }
+        @if (heatmapEnabled && snapshotNotice) { <p class="gis-status" role="status">{{ snapshotNotice }}</p> }
+        @if (!markers.length) {
+          <p class="gis-status" role="status">{{ positionSource === 'device' ? '暂无可用的设备定位。' : '暂无已设置安装位置的设备。' }}</p>
+        } @else if (heatmapEnabled && !heatmapMetric) {
+          <p class="gis-status" role="status">当前没有可用于热力图的数值数据。</p>
+        }
+      }
+    </section>
+  </div>
+</ion-content>

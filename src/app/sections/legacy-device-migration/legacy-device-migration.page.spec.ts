@@ -1,0 +1,983 @@
+import 'zone.js';
+import { provideZoneChangeDetection } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
+import { NavController, provideIonicAngular } from '@ionic/angular/standalone';
+import { DataService } from '../../core/services/data.service';
+import { LegacyDeviceThemeService } from '../../core/services/legacy-device-theme.service';
+import { LegacyImportService } from '../../core/services/legacy-import.service';
+import { HttpErrorResponse } from '@angular/common/http';
+import { BehaviorSubject, firstValueFrom, Subject } from 'rxjs';
+import type { LegacyImportRecord, LegacySource } from '../../core/model/legacy-import.model';
+import { LegacyDeviceMigrationPage } from './legacy-device-migration.page';
+import { takeLegacyKeyRequest } from './legacy-key-request';
+
+const item = { sourceCollection: 'devices', sourceId: 'a'.repeat(24), snapshot: { deviceName: 'old', displayName: 'Lamp' } };
+const previewPage = (nextPage: number | null) => ({
+  authorization: 'opaque', items: [item], issues: [], nextPage,
+  previewComplete: nextPage === null, total: 1, expiresAt: Date.now() + 60000,
+});
+function harness() {
+  const imports = { preview: vi.fn(), sync: vi.fn(), records: new BehaviorSubject<LegacyImportRecord[]>([]),
+    displayInvalidated: new Subject<LegacySource | null>() };
+  const router = { lastSuccessfulNavigation: vi.fn() };
+  const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
+  const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
+    device: { list: [] as string[], dict: {} as Record<string, { deviceName: string; config: { isShared: boolean; disabled: boolean } }> } };
+  const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
+  const page = new LegacyDeviceMigrationPage(imports as any, data as any,
+    { snapshot: { paramMap: new Map() } } as any, nav as any, router as any, undefined, themes as any);
+  page.phone = '13800000000';
+  page.password = 'not-a-real-password';
+  return { page, imports, data, router, nav, themes };
+}
+
+function pendingDetail() {
+  const source: LegacySource = { sourceCollection: 'devices', sourceId: item.sourceId };
+  const layout = { format: 'dashboard', data: { dashboard: [{ type: 'tex', key: 'cached-lamp', t0: '客厅灯' }] } };
+  const cached: LegacyImportRecord = { ...source, logicalDeviceId: 'device_old', previewOnly: true,
+    snapshot: { displayName: '本机旧界面', disabled: true, layout } };
+  const live: LegacyImportRecord = { ...source, snapshot: { ...item.snapshot, layout } };
+  const late = new Subject<LegacyImportRecord>();
+  const imports = { cachedLayout: vi.fn().mockReturnValueOnce(cached), displayInvalidated: new Subject<LegacySource | null>(),
+    detail: vi.fn().mockReturnValueOnce(firstValueFrom(late)).mockResolvedValue(live) };
+  const data = { auth: { uuid: 'owner', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+  const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn() };
+  const params = convertToParamMap({ collection: source.sourceCollection, sourceId: source.sourceId });
+  const route = { snapshot: { paramMap: params }, paramMap: new BehaviorSubject(params) };
+  return { source, cached, live, late, imports, data, nav, route };
+}
+
+describe('legacy device automatic import', () => {
+  it('guards only a current editable detail and allows exit after account loss or invalidation', async () => {
+    const f = harness(), record = item as LegacyImportRecord;
+    const params = convertToParamMap({ collection: record.sourceCollection, sourceId: record.sourceId });
+    (f.page as any).route = { snapshot: { paramMap: params } };
+    (f.page as any).displaySource = record;
+    f.page.selected = record;
+    const canDeactivate = vi.fn().mockReturnValue(false);
+    f.page.originalEditor = { canDeactivate } as any;
+    expect(f.page.canDeactivate()).toBe(false);
+    expect(f.page.selected).toBe(record);
+    canDeactivate.mockReturnValue(true);
+    expect(f.page.canDeactivate()).toBe(true);
+    let resolve!: (value: boolean) => void;
+    canDeactivate.mockReturnValue(new Promise<boolean>(done => { resolve = done; }));
+    const waiting = f.page.canDeactivate();
+    f.data.auth = { accessToken: '', uuid: 'owner' };
+    expect(f.page.canDeactivate()).toBe(true);
+    resolve(false); expect(await waiting).toBe(true);
+    f.data.auth = { accessToken: 'test', uuid: 'owner' };
+    f.page.selected = { ...record, snapshot: { ...record.snapshot, disabled: true } };
+    expect(f.page.canDeactivate()).toBe(true);
+    expect(canDeactivate).toHaveBeenCalledTimes(3);
+    f.page.ngOnDestroy();
+  });
+
+  it('does not guard the wizard or a detail without an editor', () => {
+    const f = harness();
+    expect(f.page.canDeactivate()).toBe(true);
+    f.page.ngOnDestroy();
+  });
+  it('shows only the saved layout during a pending read, retires it immediately and recovers by explicit retry', async () => {
+    const { source, live, late, imports, data, nav, route } = pendingDetail();
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav }, { provide: ActivatedRoute, useValue: route },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    const opening = page.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(imports.cachedLayout).toHaveBeenCalledWith(source);
+    expect(imports.detail).toHaveBeenCalledWith(source, true);
+    expect(root.querySelector('main.original-content [data-key="cached-lamp"]')).toBeTruthy();
+    expect(root.querySelector('ion-back-button[originalBack]')).toBeTruthy();
+    expect(root.querySelector('.header-action:disabled')?.textContent).toContain('读取中');
+    expect(root.querySelector('.device-info button:disabled')?.textContent).toContain('重新读取资料');
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.get-key, a.header-action, .actions, .edit-layout, .layout-source')).toBeNull();
+    await page.getAuthorizationCode();
+    await page.connect('key');
+    await page.refresh();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    expect(imports.detail).toHaveBeenCalledOnce();
+    imports.displayInvalidated.next({ ...source, sourceCollection: 'diy_devices' });
+    expect(page.busy).toBe(true);
+    imports.displayInvalidated.next(source);
+    fixture.detectChanges();
+    expect(page.busy).toBe(false);
+    expect(root.querySelector('app-imported-layout')).toBeNull();
+    expect(root.querySelector('[role=alert]')?.textContent).toContain('重新读取');
+    late.next(live);
+    await opening;
+    fixture.detectChanges();
+    expect(root.querySelector('app-imported-layout')).toBeNull();
+    root.querySelector<HTMLButtonElement>('main > button')!.click();
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(root.querySelector('.get-key:not(:disabled)')).toBeTruthy();
+    });
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    imports.displayInvalidated.next(null);
+    fixture.detectChanges();
+    expect(root.querySelector('app-imported-layout, .get-key, .actions')).toBeNull();
+    expect(page.selected).toBeUndefined();
+    fixture.destroy();
+  });
+
+  it('does not let a late offline fallback replace a newer live read of the same source', async () => {
+    const { source, cached, live, late, imports, data, nav, route } = pendingDetail();
+    const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);
+    const first = page.ionViewWillEnter();
+    imports.displayInvalidated.next(source);
+    await page.refresh();
+    expect(page.selected).toBe(live);
+    late.next(cached);
+    await first;
+    expect(page.selected).toBe(live);
+    expect(page.error).toBe('');
+    page.ngOnDestroy();
+  });
+
+  it.each(['account', 'leave', 'destroy', 'denied', 'route'] as const)(
+    'does not restore the old preview or actions after %s', async change => {
+      const { source, cached, live, late, imports, data, nav, route } = pendingDetail();
+      const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);
+      const opening = page.ionViewWillEnter();
+      expect(page.selected).toBe(cached);
+      const next = { ...live, sourceId: 'b'.repeat(24), logicalDeviceId: 'device_new' };
+      if (change === 'route') {
+        imports.detail.mockResolvedValueOnce(next);
+        route.snapshot.paramMap = convertToParamMap({ collection: source.sourceCollection, sourceId: next.sourceId });
+        route.paramMap.next(route.snapshot.paramMap);
+        expect(page.selected).toBeUndefined();
+      } else if (change === 'account') {
+        data.auth.uuid = 'another';
+        data.authDataChanged.next();
+        expect(nav.navigateRoot).toHaveBeenCalledWith('/home/device');
+      } else if (change === 'leave') page.ionViewWillLeave();
+      else if (change === 'destroy') page.ngOnDestroy();
+      if (change === 'denied') late.error(new HttpErrorResponse({ status: 403 }));
+      else late.next(live);
+      await opening;
+      if (change === 'denied') expect(page.error).toContain('无权');
+      expect(page.selected).toBe(change === 'route' ? next : undefined);
+      expect(page.busy).toBe(false);
+      await page.getAuthorizationCode();
+      expect(nav.navigateForward).not.toHaveBeenCalled();
+      if (change !== 'destroy') page.ngOnDestroy();
+    });
+
+  it('explains when only a card exists, then retries the detail without granting access from the card', async () => {
+    const { data, nav, router } = harness();
+    const detail = vi.fn().mockRejectedValueOnce(new HttpErrorResponse({ status: 0 }))
+      .mockResolvedValueOnce(item);
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage({ detail } as any, data as any, route as any, nav as any, router as any);
+    await page.ionViewWillEnter();
+    expect(page.error).toContain('本机还没有可预览的设备界面');
+    expect(page.selected).toBeUndefined();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.refresh();
+    expect(page.error).toBe('');
+    expect(page.selected).toBe(item);
+    expect(detail).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows only progress between the account form and the result, including when all records need review', { timeout: 20000 }, async () => {
+    const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const device: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
+    const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
+    let finish!: (value: unknown) => void;
+    const imports = {
+      records: new BehaviorSubject([device]),
+      preview: vi.fn().mockResolvedValue(previewPage(null)),
+      sync: vi.fn(() => new Promise(resolve => { finish = resolve; })),
+    };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideZoneChangeDetection(), provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: LegacyDeviceThemeService, useValue: themes }, { provide: NavController, useValue: nav },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(root.querySelector('form button[type=submit]')?.textContent).toContain('验证并同步');
+    expect(root.textContent).not.toContain('已同步');
+    page.phone = '13800000000';
+    page.password = 'fixture';
+    const task = page.sync();
+    fixture.detectChanges();
+    expect(root.querySelector('ion-progress-bar')).not.toBeNull();
+    expect(root.querySelector('form, button, ion-back-button')).toBeNull();
+    await vi.waitFor(() => expect(imports.sync).toHaveBeenCalledOnce());
+    finish({ results: [{ record: item, incomplete: true }], nextOffset: null,
+      summary: { total: 1, saved: 1, processed: 1, failed: 0, incomplete: 1, complete: false } });
+    await task;
+    fixture.detectChanges();
+    expect(root.querySelector('ion-title')?.textContent).toBe('点灯2.0旧版设备迁入');
+    expect(root.querySelector('.primary')?.textContent).toBe('选择设备并设置主题');
+    expect(root.querySelector('.review')?.textContent).toContain('1 台设备有同步说明');
+    expect(root.textContent).not.toContain('继续同步');
+    page.chooseDevice(device);
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(root.querySelectorAll('.steps li')).toHaveLength(4);
+    expect(root.querySelector('.steps [aria-current="step"]')?.textContent).toContain('选择主题');
+    expect(root.querySelector<HTMLInputElement>('input[value="legacy"]')?.checked).toBe(true);
+    root.querySelector<HTMLInputElement>('input[value="modern"]')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.primary')?.textContent).toContain('保存并查看接入设置');
+    imports.records.next([{ ...device, snapshot: { ...device.snapshot, disabled: true } }]);
+    fixture.detectChanges();
+    expect(root.querySelector('.theme-note')?.textContent).toContain('设备已禁用');
+    expect(root.querySelector('.primary')?.textContent).toContain('保存并查看旧版界面');
+    imports.records.next([{ ...device, logicalDeviceId: 'device_00000000-0000-4000-8000-000000000001' }]);
+    fixture.detectChanges();
+    expect(root.querySelector('.theme-note')?.textContent).toContain('暂时无法核对关联设备');
+    expect(root.querySelector('.primary')?.textContent).toContain('保存并查看旧版界面');
+    expect(themes.save).not.toHaveBeenCalled();
+    imports.records.next([device]);
+    fixture.detectChanges();
+    expect(root.querySelector('.primary')?.textContent).toContain('保存并查看接入设置');
+    root.querySelector<HTMLButtonElement>('.primary')!.click();
+    expect(themes.save).toHaveBeenCalledExactlyOnceWith(device, 'modern');
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith(page.path(device));
+    fixture.destroy();
+  });
+
+  it('renders a cold-start preview without editing, source actions or sensitive details, then retries live', async () => {
+    const data = { auth: { uuid: 'tester', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const layout = { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'my-lamp', t0: '客厅灯' }] } };
+    const live = { ...item, snapshot: { ...item.snapshot, layout } };
+    const imports = { detail: vi.fn().mockResolvedValueOnce({ ...live, previewOnly: true }).mockResolvedValueOnce(live) };
+    const nav = { navigateForward: vi.fn() };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    expect(root.querySelector('app-imported-layout [data-key="my-lamp"]')).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.more')?.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.actions,.layout-source,.edit-layout,.get-key')).toBeNull();
+    await page.getAuthorizationCode();
+    await page.connect('key');
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.refresh();
+    fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeNull();
+    expect(root.querySelector('.get-key')?.textContent).toContain('获取此设备授权码');
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeTruthy();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it('shows disabled layouts read-only and offers only an existing BLE registration check', async () => {
+    const { data, nav } = harness();
+    const detail = vi.fn();
+    const layout = { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'my-lamp', t0: '客厅灯' }] } };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: { detail } },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    Object.assign(page, { allowBle: true });
+    for (const logicalDeviceId of [null, 'device_known', 'ble_known']) {
+      detail.mockResolvedValueOnce({ ...item, logicalDeviceId, snapshot: { ...item.snapshot, disabled: true, layout } });
+      await page.ionViewWillEnter();
+      fixture.detectChanges();
+      expect(root.querySelector('[data-key="my-lamp"]')).toBeTruthy();
+      expect(root.querySelector('.original-state')?.textContent).toContain('已禁用');
+      root.querySelector<HTMLButtonElement>('.more')!.click();
+      fixture.detectChanges();
+      expect(root.querySelector('.edit-layout, .get-key, .header-action, .actions')).toBeNull();
+      root.querySelector<HTMLButtonElement>('.original-menu button')!.click();
+      fixture.detectChanges();
+      expect(root.querySelector('.device-info:not([hidden]) .notice')?.textContent).toContain('界面仅供查看');
+      expect(root.textContent).not.toContain('打开已注册设备');
+      await page.getAuthorizationCode();
+      await page.connect('key');
+      expect(nav.navigateForward).not.toHaveBeenCalled();
+      const check = root.querySelector<HTMLButtonElement>('.device-info section button');
+      if (logicalDeviceId === 'ble_known') {
+        expect(check?.textContent).toContain('核对已有蓝牙注册');
+        check!.click();
+        expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/guide/ble', {
+          queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+        });
+      } else expect(check).toBeNull();
+    }
+    detail.mockResolvedValueOnce({ ...item, snapshot: { ...item.snapshot, layout } });
+    await page.refresh();
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.edit-layout')).toBeTruthy();
+    expect(root.querySelector('.get-key')).toBeTruthy();
+    fixture.destroy();
+  });
+
+  it('renders the saved source and passes only its identifier to the cloud guide', async () => {
+    const data = { auth: { accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: {
+      ...item.snapshot, issues: [
+        { path: 'layout.dashboard.0.extra', code: 'UNKNOWN_FIELDS_OMITTED' },
+        { path: 'layout.dashboard.1.extra', code: 'UNSUPPORTED_WIDGET' },
+      ], layout: { format: 'layouter', data: { version: '2.0.0', dashboard: [
+        { type: 'num', key: 'old-humidity', t0: '湿度', x: 0, y: 0, cols: 4, rows: 2 },
+      ] } },
+    } }) };
+    const nav = { navigateForward: vi.fn() };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    await fixture.componentInstance.ionViewWillEnter();
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    expect(root.querySelector('.layout-source')?.textContent).toContain('2.0.0');
+    expect(root.querySelector('app-imported-layout [data-key="old-humidity"]')).toBeTruthy();
+    const notes = root.querySelector<HTMLDetailsElement>('.sync-notes')!;
+    expect(notes.open).toBe(false);
+    expect(notes.querySelector('summary')?.textContent).toContain('同步说明（2）');
+    expect(notes.textContent).toContain('第 1 个组件');
+    expect(notes.textContent).not.toContain('layout.dashboard.0.extra');
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+    const saved = fixture.componentInstance.selected!;
+    saved.snapshot.issues!.push({ path: 'config', code: 'CONFIG_REFERENCE_INVALID' });
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('暂时无法接入');
+    expect(notes.open).toBe(true);
+    expect(root.querySelector<HTMLButtonElement>('.get-key:not(:disabled)')).toBeNull();
+    saved.snapshot.issues!.pop();
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    const button = root.querySelector<HTMLButtonElement>('.get-key')!;
+    expect(button.textContent).toContain('获取此设备授权码');
+    expect(root.querySelectorAll('.get-key')).toHaveLength(1);
+    button.click();
+    button.click();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    expect(nav.navigateForward).toHaveBeenCalledWith('/guide/key', {
+      queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+      info: {},
+    });
+    fixture.destroy();
+  });
+
+  async function pendingMenu(theme: 'legacy' | 'modern', ble = true) {
+    const { data, nav } = harness();
+    const record = { ...item, snapshot: { ...item.snapshot, deviceType: 'ESP32', otaVersion: 'v1',
+      layout: { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'old-lamp', t0: '客厅灯' }] } },
+    } };
+    const detail = vi.fn().mockResolvedValue(record);
+    const themes = { read: vi.fn(() => theme), save: vi.fn().mockReturnValue(true) };
+    const records = new BehaviorSubject<LegacyImportRecord[]>([]);
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: { detail, records } },
+      { provide: NavController, useValue: nav }, { provide: LegacyDeviceThemeService, useValue: themes },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: record.sourceCollection, sourceId: record.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    const page = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    Object.assign(page, { allowBle: ble });
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    const button = (label: string) => Array.from(root.querySelectorAll<HTMLButtonElement>(
+      '.original-menu .original-action, app-menu-list .menu-row')).find(el => el.textContent?.includes(label));
+    const openMenu = () => {
+      root.querySelector<HTMLButtonElement>('.more')!.click();
+      fixture.detectChanges();
+    };
+    return { record, records, detail, data, nav, themes, fixture, root, button, openMenu };
+  }
+
+  it.each(['legacy', 'modern'] as const)('opens one scoped network key request from the %s menu and excludes BLE while opening', async theme => {
+    const { record, nav, fixture, button, openMenu, root, data } = await pendingMenu(theme);
+    if (theme === 'legacy') openMenu();
+    else {
+      expect(root.querySelector('.control-page-header')?.textContent).toContain('Lamp');
+      expect(root.querySelector('app-menu-list .menu-list--settings')).toBeTruthy();
+      expect(root.querySelector('.pending-device')?.textContent).toContain('ESP32');
+      expect(root.querySelector('app-imported-layout')).toBeNull();
+    }
+    const key = button('获取网络接入授权码')!, ble = button('蓝牙接入')!;
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    expect(button('设备设置')).toBeUndefined();
+    key.focus();
+    fixture.detectChanges();
+    fixture.detectChanges();
+    expect(button('获取网络接入授权码')).toBe(key);
+    expect(root.ownerDocument.activeElement).toBe(key);
+    key.click();
+    key.click();
+    ble.click();
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/guide/key', {
+      queryParams: { sourceCollection: record.sourceCollection, sourceId: record.sourceId }, info: {},
+    });
+    const info = nav.navigateForward.mock.calls[0][1].info;
+    expect(takeLegacyKeyRequest(info)?.(data as any, record as LegacyImportRecord)).toBe(true);
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    fixture.destroy();
+  });
+
+  it.each([
+    { id: 'device_00000000-0000-4000-8000-000000000001', resume: '继续网络接入' },
+    { id: 'ble_' + 'A'.repeat(21) + 'Q', resume: '恢复蓝牙注册' },
+  ])('keeps $resume available until the home card exists, then rechecks both open buttons', async ({ id, resume }) => {
+    const { record, records, detail, data, nav, fixture, root, button, openMenu } = await pendingMenu('legacy');
+    const page = fixture.componentInstance;
+    const linked: LegacyImportRecord = { ...record, sourceCollection: 'devices', logicalDeviceId: id };
+    page.ionViewWillLeave();
+    records.next([linked]);
+    detail.mockResolvedValueOnce(linked);
+    await page.ionViewWillEnter();
+    fixture.detectChanges();
+    expect(root.textContent).not.toContain('打开已注册设备');
+    expect(root.querySelector('.original-state a')?.getAttribute('href')).toContain('/home/device');
+    expect(root.querySelector('.device-info .notice')?.textContent).toContain('暂时无法核对关联设备');
+    expect(root.querySelector('.get-key')).toBeNull();
+    openMenu();
+    expect(button(resume)).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.menu-dismiss')!.click();
+    fixture.detectChanges();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+
+    const card = { deviceName: id, config: { isShared: false, disabled: false } };
+    data.device.dict[id] = card;
+    data.device.list.push(id);
+    const render = () => { fixture.changeDetectorRef.markForCheck(); fixture.detectChanges(); };
+    render();
+    expect(root.querySelectorAll('.open-registered')).toHaveLength(2);
+    const header = () => root.querySelector<HTMLButtonElement>('.original-state .open-registered')!;
+    // Directory changes can arrive after rendering but before the next tap.
+    card.config.isShared = true;
+    header().click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    render();
+    expect(root.querySelector('.open-registered')).toBeNull();
+    card.config.isShared = false;
+    render();
+    openMenu();
+    root.querySelector<HTMLButtonElement>('.original-menu button:last-child')!.click();
+    fixture.detectChanges();
+    const info = () => root.querySelector<HTMLButtonElement>('.device-info:not([hidden]) .open-registered')!;
+    records.next([linked, { ...linked, sourceId: 'b'.repeat(24) }]);
+    info().click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    records.next([linked]);
+    render();
+    nav.navigateForward.mockResolvedValueOnce(false);
+    info().click();
+    await vi.waitFor(() => expect(page.error).toContain('暂时无法打开设备'));
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/device/' + id);
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.close-info')!.click();
+    fixture.detectChanges();
+    header().click();
+    header().click();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/device/' + id);
+    expect(detail).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it('keeps the current theme and releases a cancelled key request that settles after leaving and returning', async () => {
+    const { nav, fixture, root, button, detail } = await pendingMenu('modern');
+    const page = fixture.componentInstance;
+    const navigation = new Subject<boolean>();
+    nav.navigateForward.mockReturnValueOnce(firstValueFrom(navigation));
+    button('获取网络接入授权码')!.click();
+    const info = nav.navigateForward.mock.calls[0][1].info;
+    expect(page.openingAuthorizationCode).toBe(true);
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    navigation.next(false);
+    await Promise.resolve();
+    fixture.detectChanges();
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    expect(page.openingAuthorizationCode).toBe(false);
+    expect(root.querySelector('.detail-error, app-imported-layout')).toBeNull();
+    expect(root.querySelector('.pending-device')).toBeTruthy();
+    expect(button('获取网络接入授权码')!.disabled).toBe(false);
+    expect(detail).toHaveBeenCalledTimes(2);
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    fixture.destroy();
+  });
+
+  it('links native settings once only for a unique owned registration, rechecking the association at click time', async () => {
+    const { record, records, data, nav, fixture, button, detail, openMenu } = await pendingMenu('legacy');
+    const id = 'device_00000000-0000-4000-8000-000000000001';
+    const registered: LegacyImportRecord = { ...record, sourceCollection: 'devices', logicalDeviceId: id };
+    const card = { deviceName: id, config: { isShared: true, disabled: false } };
+    Object.assign(data, { device: { list: [id], dict: { [id]: card } } });
+    records.next([registered]);
+    detail.mockResolvedValueOnce(registered);
+    await fixture.componentInstance.refresh();
+    fixture.detectChanges();
+    openMenu();
+    expect(button('设备设置')).toBeUndefined();
+    card.config.isShared = false;
+    // This fixture mutates a plain directory card outside an Angular event.
+    fixture.changeDetectorRef.markForCheck();
+    fixture.detectChanges();
+    expect(button('获取网络接入授权码')).toBeUndefined();
+    const settings = button('设备设置')!;
+    records.next([registered, { ...registered, sourceId: 'b'.repeat(24) }]);
+    settings.click();
+    fixture.detectChanges();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    records.next([registered]);
+    fixture.changeDetectorRef.markForCheck();
+    openMenu();
+    button('设备设置')!.click();
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/device-manager/' + id);
+    fixture.destroy();
+  });
+
+  it('switches the same pending source in place and lets a cancelled BLE entry retry without reimporting', async () => {
+    const { record, detail, nav, fixture, button, openMenu, themes, root } = await pendingMenu('legacy');
+    openMenu();
+    button('切换新版界面')!.click();
+    fixture.detectChanges();
+    expect(themes.save).toHaveBeenCalledWith(record, 'modern');
+    nav.navigateForward.mockResolvedValueOnce(false);
+    button('蓝牙接入')!.click();
+    button('获取网络接入授权码')!.click();
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith('/guide/ble', {
+      queryParams: { sourceCollection: record.sourceCollection, sourceId: record.sourceId },
+    });
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(root.querySelector('[role="alert"]')?.textContent).toContain('重试');
+    });
+    button('切换旧版')!.click();
+    fixture.detectChanges();
+    expect(themes.save).toHaveBeenLastCalledWith(record, 'legacy');
+    expect(root.querySelector('[data-key="old-lamp"]')).toBeTruthy();
+    openMenu();
+    button('蓝牙接入')!.click();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(detail).toHaveBeenCalledOnce();
+    fixture.destroy();
+  });
+
+  it('keeps pending menus scoped to the authenticated source and does not expose BLE on cloud-only builds', async () => {
+    const { record, data, nav, fixture, button, themes, root, detail, openMenu } = await pendingMenu('modern', false);
+    expect(button('蓝牙接入')).toBeUndefined();
+    themes.save.mockReturnValue(false);
+    button('切换旧版')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('未能保存主题');
+    detail.mockResolvedValueOnce({ ...record, logicalDeviceId: 'device_linked' });
+    await fixture.componentInstance.refresh();
+    fixture.detectChanges();
+    openMenu();
+    expect(button('获取网络接入授权码')).toBeUndefined();
+    expect(button('切换新版')).toBeUndefined();
+    expect(root.querySelector('.get-key')).toBeNull();
+    data.sessionEpoch++;
+    button('继续网络接入')!.click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    fixture.destroy();
+  });
+
+  it('keeps the imported layout and menu usable after cancelled or rejected key navigation', async () => {
+    const { data, nav } = harness();
+    nav.navigateForward.mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('cancelled'));
+    const imports = { detail: vi.fn().mockResolvedValue({ ...item, snapshot: { ...item.snapshot,
+      layout: { format: 'layouter', data: { dashboard: [{ type: 'tex', key: 'lamp', t0: '客厅灯' }] } },
+    } }) };
+    await TestBed.configureTestingModule({ imports: [LegacyDeviceMigrationPage], providers: [
+      provideRouter([]), provideIonicAngular({ animated: false }),
+      { provide: DataService, useValue: data }, { provide: LegacyImportService, useValue: imports },
+      { provide: NavController, useValue: nav },
+      { provide: ActivatedRoute, useValue: { snapshot: { paramMap: convertToParamMap({
+        collection: item.sourceCollection, sourceId: item.sourceId,
+      }) } } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(LegacyDeviceMigrationPage);
+    await fixture.componentInstance.ionViewWillEnter();
+    fixture.detectChanges();
+    const root: HTMLElement = fixture.nativeElement;
+    const layout = root.querySelector('app-imported-layout')!;
+    const failNavigation = async () => {
+      root.querySelector<HTMLButtonElement>('.get-key')!.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(root.querySelector('.detail-error [role="alert"]')?.textContent).toContain('暂时无法打开授权码页面');
+      });
+      expect(root.querySelector('.get-key:disabled')).toBeNull();
+      expect(layout.querySelector('[data-key="lamp"]')).toBeTruthy();
+    };
+    await failNavigation();
+    root.querySelector<HTMLButtonElement>('[aria-label="关闭授权码提示"]')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-error')).toBeNull();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    await failNavigation();
+    layout.querySelector<HTMLButtonElement>('.more')!.click();
+    fixture.detectChanges();
+    layout.querySelector<HTMLButtonElement>('.edit-layout')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.detail-error')).toBeNull();
+    expect(layout.querySelector('.save-layout')).toBeTruthy();
+    expect(imports.detail).toHaveBeenCalledOnce();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it('releases a cancelled key request, then reads the actual association on return without creating again', async () => {
+    const data = { auth: { uuid: 'account', accessToken: 'test' }, sessionEpoch: 1, authDataChanged: new Subject<void>() };
+    const imports = { detail: vi.fn().mockResolvedValueOnce(item)
+      .mockResolvedValueOnce({ ...item, logicalDeviceId: 'device_linked' }) };
+    const nav = { navigateForward: vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true) };
+    const route = { snapshot: { paramMap: convertToParamMap({ collection: item.sourceCollection, sourceId: item.sourceId }) } };
+    const page = new LegacyDeviceMigrationPage(imports as any, data as any, route as any, nav as any, {} as any);
+    await page.ionViewWillEnter();
+    await page.getAuthorizationCode();
+    expect(takeLegacyKeyRequest(nav.navigateForward.mock.calls[0][1].info)).toBeUndefined();
+    expect(page.error).toContain('重试');
+    expect(page.openingAuthorizationCode).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(page.error).toBe('');
+    const info = nav.navigateForward.mock.calls[1][1].info;
+    expect(JSON.stringify(info)).toBe('{}');
+    page.ionViewWillLeave();
+    expect(takeLegacyKeyRequest(info)?.(data as any, item as any)).toBe(true);
+    expect(takeLegacyKeyRequest(info)).toBeUndefined();
+    await page.ionViewWillEnter();
+    expect(imports.detail).toHaveBeenCalledTimes(2);
+    expect(page.selected?.logicalDeviceId).toBe('device_linked');
+    expect(page.canGetAuthorizationCode(page.selected!)).toBe(false);
+    await page.getAuthorizationCode();
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    await page.connect('key');
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/guide/key', {
+      queryParams: { sourceCollection: item.sourceCollection, sourceId: item.sourceId },
+    });
+    page.ngOnDestroy();
+  });
+
+  it('separates missing preferences from a blocked enrollment without surfacing internal codes', () => {
+    const { page } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const, snapshot: {
+      ...item.snapshot, issues: [{ path: 'layout.dashboard', code: 'UNKNOWN_FIELDS_OMITTED' }],
+    } };
+    expect(page.reviewText(saved)).toContain('资料已保存');
+    expect(page.issueText({ code: 'NEW_BACKEND_DIAGNOSTIC' })).not.toContain('NEW_BACKEND_DIAGNOSTIC');
+    saved.snapshot.issues.push({ path: 'device.deviceName', code: 'UNSAFE_OR_INVALID_FIELD' });
+    expect(page.reviewText(saved)).toContain('接入前需核对');
+    expect(page.reviewText({ ...saved, snapshot: { ...saved.snapshot, disabled: true } })).toContain('已禁用');
+    page.ngOnDestroy();
+  });
+
+  it('takes one saved layout to the theme step before opening it and keeps the receipt on Back', async () => {
+    const { page, imports, nav, themes } = harness();
+    const record: LegacyImportRecord = { ...item, sourceCollection: 'devices', snapshot: { ...item.snapshot, layout: { format: 'layouter' },
+      issues: [{ path: 'config.customName', code: 'UNKNOWN_FIELDS_OMITTED' }] } };
+    imports.records.next([record]);
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record, incomplete: true }], nextOffset: null,
+      summary: { saved: 1, failed: 0, total: 1, processed: 1, incomplete: 1 } });
+    nav.navigateForward.mockImplementation(async () => { page.ionViewWillLeave(); return true; });
+    await page.sync();
+    expect(page.step).toBe(4);
+    expect(page.themeChoice).toBe('legacy');
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    await page.openWithTheme();
+    expect(themes.save).toHaveBeenCalledExactlyOnceWith(record, 'legacy');
+    expect(nav.navigateForward).toHaveBeenCalledWith('/legacy-device-migration/devices/' + item.sourceId);
+    expect(page.step).toBe(3);
+    expect(page.preview).toBeUndefined();
+    expect(page.syncResult?.results[0].record).toEqual(record);
+    await page.ionViewWillEnter();
+    expect(nav.navigateForward).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('reads the selected device preference, preserves it on Back and handles storage or navigation failure without resync', async () => {
+    const { page, imports, nav, themes } = harness();
+    const record: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    const other: LegacyImportRecord = { ...record, sourceCollection: 'diy_devices' };
+    imports.records.next([record, other]);
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record }, { record: other }], nextOffset: null,
+      summary: { total: 2, processed: 2, saved: 2, failed: 0 } });
+    await page.sync();
+    expect(page.step).toBe(3);
+    themes.read.mockReturnValueOnce('modern');
+    page.chooseDevice(record);
+    expect(page.themeChoice).toBe('modern');
+    page.backToDevices();
+    expect(themes.save).not.toHaveBeenCalled();
+    page.chooseDevice(other);
+    expect(page.themeChoice).toBe('legacy');
+    themes.save.mockReturnValueOnce(false);
+    await page.openWithTheme();
+    expect(page.error).toContain('未能保存主题');
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    nav.navigateForward.mockRejectedValueOnce(new Error('cancelled'));
+    await Promise.all([page.openWithTheme(), page.openWithTheme()]);
+    expect(nav.navigateForward).toHaveBeenCalledExactlyOnceWith(page.path(other));
+    expect(page.error).toContain('暂时无法打开设备');
+    expect(page.step).toBe(4);
+    await page.openWithTheme();
+    expect(page.error).toBe('');
+    expect(nav.navigateForward).toHaveBeenCalledTimes(2);
+    expect(imports.sync).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('opens the modern registered page only for a unique link to a current, owned, enabled device', async () => {
+    const { page, imports, nav, data } = harness();
+    const id = 'device_00000000-0000-4000-8000-000000000001';
+    const record: LegacyImportRecord = { ...item, sourceCollection: 'devices', logicalDeviceId: id };
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record }], nextOffset: null, summary: { saved: 1 } });
+    imports.records.next([record]);
+    await page.sync();
+    page.chooseDevice(record);
+    page.themeChoice = 'modern';
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith(page.path(record));
+    data.device.list.push(id);
+    data.device.dict[id] = { deviceName: id, config: { isShared: true, disabled: false } };
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith(page.path(record));
+    data.device.dict[id].config.isShared = false;
+    data.device.dict[id].config.disabled = true;
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith(page.path(record));
+    data.device.dict[id].config.disabled = false;
+    imports.records.next([record, { ...record, sourceCollection: 'diy_devices' }]);
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith(page.path(record));
+    imports.records.next([record]);
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith('/device/' + id);
+    page.themeChoice = 'legacy';
+    await page.openWithTheme();
+    expect(nav.navigateForward).toHaveBeenLastCalledWith(page.path(record));
+    page.ngOnDestroy();
+  });
+
+  it('refuses to save a selection after removal, replacement by a preview or a change of account', async () => {
+    const { page, imports, data, nav, themes } = harness();
+    const record: LegacyImportRecord = { ...item, sourceCollection: 'devices' };
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record }], nextOffset: null, summary: { saved: 1 } });
+    imports.records.next([record]);
+    await page.sync();
+    page.chooseDevice(record);
+    imports.records.next([]);
+    await page.openWithTheme();
+    imports.records.next([{ ...record, previewOnly: true }]);
+    await page.openWithTheme();
+    imports.records.next([record]);
+    data.auth.uuid = 'other';
+    await page.openWithTheme();
+    data.authDataChanged.next();
+    expect(page.themeTarget).toBeUndefined();
+    expect(page.step).toBe(1);
+    expect(themes.save).not.toHaveBeenCalled();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('reopens the picker using current same-source associations and retains the original sync receipt', async () => {
+    const { page, imports, data } = harness();
+    const saved = { ...item, sourceCollection: 'devices' as const };
+    const other = { ...saved, sourceCollection: 'diy_devices' as const };
+    const failed = { ...saved, sourceId: 'b'.repeat(24) };
+    const unrelated = { ...saved, sourceId: 'c'.repeat(24) };
+    const results = [{ record: saved, incomplete: true }, { record: other },
+      { record: failed, code: 'LEGACY_SAVE_UNAVAILABLE' }];
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 3 });
+    imports.sync.mockResolvedValue({ results, nextOffset: null,
+      summary: { total: 3, saved: 2, processed: 3, failed: 1, incomplete: 1, complete: false } });
+    imports.records.next([unrelated, other, failed, saved]);
+    await page.sync();
+    page.sheet = '选择设备接入';
+    imports.displayInvalidated.next(null);
+    expect(page.sheet).toBe('选择设备接入');
+    expect((await firstValueFrom(page.pickerCards)).all).toEqual([saved, other]);
+
+    page.ionViewWillLeave();
+    const linked = { ...saved, logicalDeviceId: 'device-a' };
+    imports.records.next([other, failed, linked, unrelated]);
+    await page.ionViewWillEnter();
+    page.sheet = '待核对资料';
+    const updates = vi.fn();
+    const sub = page.pickerCards.subscribe(updates);
+    expect(updates).toHaveBeenLastCalledWith({ all: [linked, other], review: [linked] });
+    imports.records.next([{ ...linked, previewOnly: true }, other]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [other], review: [] });
+    imports.records.next([]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    expect(page.syncResult?.results).toEqual(results);
+    expect(page.syncResult?.results[0].record?.logicalDeviceId).toBeUndefined();
+    expect(page.syncResult?.summary.failed).toBe(1);
+
+    data.auth.uuid = 'other';
+    imports.records.next([linked]);
+    expect(updates).toHaveBeenLastCalledWith({ all: [], review: [] });
+    data.authDataChanged.next();
+    expect(page.sheet).toBeUndefined();
+    expect(page.syncResult).toBeUndefined();
+    expect(imports.sync).toHaveBeenCalledOnce();
+    sub.unsubscribe();
+    page.ngOnDestroy();
+  });
+
+  it('reads all pages before automatically saving and does not retain the password', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValueOnce(previewPage(1)).mockResolvedValueOnce(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [{ record: item }], nextOffset: null,
+      summary: { total: 1, saved: 1, processed: 1, failed: 0, incomplete: 0, complete: true } });
+    await page.sync();
+    expect(imports.preview.mock.calls[1][0]).toEqual({ authorization: 'opaque', page: 1 });
+    expect(page.password).toBe('');
+    expect(imports.sync.mock.calls).toEqual([['opaque', 0]]);
+    expect(page.preview).toBeUndefined();
+    expect(page.step).toBe(3);
+    page.ngOnDestroy();
+  });
+
+  it('resumes an interrupted read without saving before the last page', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValueOnce(previewPage(1)).mockRejectedValueOnce(new Error('offline'));
+    await page.sync();
+    expect(imports.sync).not.toHaveBeenCalled();
+    expect(page.step).toBe(2);
+    imports.preview.mockResolvedValueOnce(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [], nextOffset: null, summary: { saved: 1 } });
+    await page.sync();
+    expect(imports.preview.mock.calls[2][0]).toEqual({ authorization: 'opaque', page: 1 });
+    expect(imports.sync).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('finishes all batches even when saved records need review', async () => {
+    const { page, imports, router } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    const summary = { total: 51, processed: 50, saved: 50, failed: 0, incomplete: 1, complete: false };
+    imports.sync.mockResolvedValueOnce({ results: [], nextOffset: 50, summary, expiresAt: Date.now() + 60000 })
+      .mockResolvedValueOnce({ results: [], nextOffset: null, summary: { ...summary, processed: 51, saved: 51 }, expiresAt: Date.now() + 60000 });
+    await page.sync();
+    expect(imports.sync.mock.calls).toEqual([['opaque', 0], ['opaque', 50]]);
+    expect(page.syncResult?.summary.complete).toBe(false);
+    page.ionViewWillLeave();
+    await page.ionViewWillEnter();
+    expect(page.step).toBe(3);
+    router.lastSuccessfulNavigation.mockReturnValue({ extras: { info: 'reverify' } });
+    await page.ionViewWillEnter();
+    expect(page.step).toBe(1);
+    page.ngOnDestroy();
+  });
+
+  it('retries the interrupted batch with the same authorization and keeps earlier results', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    const batch = { results: [item], nextOffset: 1, summary: { complete: false }, expiresAt: Date.now() + 60000 };
+    imports.sync.mockResolvedValueOnce(batch).mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce({ ...batch, nextOffset: null, summary: { complete: true } });
+    await page.sync();
+    expect(page.step).toBe(2);
+    await page.sync();
+    expect(imports.sync.mock.calls).toEqual([['opaque', 0], ['opaque', 1], ['opaque', 1]]);
+    expect(page.syncResult?.results).toHaveLength(2);
+    expect(page.step).toBe(3);
+    page.ngOnDestroy();
+  });
+
+  it('keeps separate malformed-source failures and shows upstream rate limits', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockResolvedValue({ results: [
+      { sourceCollection: 'devices', sourceId: null, status: 'failed', code: 'INVALID_SOURCE_ID' },
+      { sourceCollection: 'devices', sourceId: null, status: 'failed', code: 'INVALID_SOURCE_ID' },
+    ], nextOffset: null, summary: { total: 2, processed: 2, saved: 0, failed: 2, incomplete: 0, complete: false }, expiresAt: Date.now() + 60000 });
+    await page.sync();
+    expect(page.syncResult?.results).toHaveLength(2);
+    page.reset();
+    page.phone = '13800000000';
+    page.password = 'test';
+    imports.preview.mockRejectedValue(new HttpErrorResponse({ status: 429, error: { errorMessage: 'rate limited' } }));
+    await page.sync();
+    expect(page.error).toBe('验证尝试过于频繁，请稍后重试');
+    page.ngOnDestroy();
+  });
+
+  it('invalidates the preview when the server expires the grant before the local clock does', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue(previewPage(null));
+    imports.sync.mockRejectedValue(new HttpErrorResponse({ status: 403, error: { errorCode: 'LEGACY_AUTH_EXPIRED' } }));
+    await page.sync();
+    expect(page.step).toBe(1);
+    expect(page.error).toContain('重新验证');
+    page.ngOnDestroy();
+  });
+
+  it('clears authorization when leaving and ignores an in-flight response', async () => {
+    const { page, imports } = harness();
+    let resolve!: (value: unknown) => void;
+    imports.preview.mockReturnValue(new Promise(r => { resolve = r; }));
+    const task = page.sync();
+    await page.sync();
+    expect(imports.preview).toHaveBeenCalledOnce();
+    page.ionViewWillLeave();
+    resolve(previewPage(null));
+    await task;
+    expect(page.preview).toBeUndefined();
+    expect(page.password).toBe('');
+    expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
+  it('returns to the form for an empty account without starting a save', async () => {
+    const { page, imports } = harness();
+    imports.preview.mockResolvedValue({ ...previewPage(null), total: 0, items: [] });
+    await page.sync();
+    expect(page.step).toBe(1);
+    expect(page.error).toContain('没有');
+    expect(imports.sync).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+});

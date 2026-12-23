@@ -7,7 +7,7 @@
 
 .device-card {
   --device-card-radius: 18px;
-  --device-card-side: 100cqw;
+  --device-card-side: var(--device-card-width-px, 156px);
   --device-card-height: min(220px, var(--device-card-side));
   --device-card-header-height: max(24px, 1.1375rem);
   --device-card-footer-height: max(44px, calc(10px + 2.0125rem));
@@ -22,12 +22,17 @@
   border: 1px solid var(--blinker-border);
   border-radius: var(--device-card-radius);
   background: var(--blinker-surface);
-  box-shadow: var(--blinker-device-card-shadow);
+  box-shadow: none;
   color: var(--blinker-text-primary);
 }
 
 .device-card.wide {
-  --device-card-side: calc((100cqw - 12px) / 2);
+  --device-card-side: calc((var(--device-card-width-px, 324px) - 12px) / 2);
+}
+
+@supports (width: 1cqw) {
+  .device-card { --device-card-side: 100cqw; }
+  .device-card.wide { --device-card-side: calc((100cqw - 12px) / 2); }
 }
 
 .device-heading {
@@ -73,6 +78,25 @@
   font-size: 0.875rem;
 }
 
+.device-nearby {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--ion-color-primary);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+// Chromium 80 ignores both inset and flex gap. Without a right edge
+// the name grows to its intrinsic width and pushes both indicators off-card.
+@supports not (inset: 0) {
+  .device-heading { top: 8px; left: 14px; right: 8px; }
+  .device-nearby, .device-status { margin-left: 6px; }
+  .device-nearby > span { margin-left: 3px; }
+}
+
 .device-card.status-reachable .device-status {
   color: var(--ion-color-primary);
 }
@@ -107,9 +131,59 @@
   opacity: 0.78;
 }
 
+// Unconfigured cards are read-only. Keep the editor and its measured control
+// strip separate from the automatic grid.
+.device-card.automatic {
+  height: auto;
+  min-height: var(--device-card-height);
+  padding: calc(12px + var(--device-card-header-height)) 12px 10px;
+
+  .device-visual {
+    position: static;
+    margin: 0 auto;
+    width: 100%;
+    height: clamp(42px, calc(var(--device-card-height) - 106px), 92px);
+  }
+
+  &.wide {
+    .device-visual { position: absolute; left: 12px; width: 48px; height: 48px; }
+    .device-extension { margin-left: 58px; }
+    .extension-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  }
+}
+
+.extension-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px 12px;
+}
+
+.reading-status, .extension-metric small, .extension-metric strong {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 1.4;
+}
+
+.reading-status, .extension-metric small, .extension-metric em {
+  color: var(--blinker-text-secondary);
+  font-size: 0.6875rem;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.reading-status { margin-bottom: 4px; }
+.extension-metric { min-width: 0; }
+.extension-metric strong { font-size: 0.8125rem; font-variant-numeric: tabular-nums; }
+.extension-metric em { margin-left: 3px; }
+.device-extension.stale strong { color: var(--blinker-text-secondary); }
+
 .device-metrics {
   position: absolute;
-  inset: auto 12px 8px;
+  left: 12px;
+  right: 12px;
+  bottom: 8px;
   min-width: 0;
   height: var(--device-card-footer-height);
   display: grid;
@@ -122,13 +196,108 @@
   }
 }
 
+.device-empty-status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--blinker-text-secondary);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+
+// The same face as the source card. Only the live directory owns readings,
+// editing and controls. A single linked power toggle reuses that footer in the corner.
+.device-card.legacy-linked {
+  --device-card-radius: 8px;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  box-shadow: 0 0 10px rgba(0, 0, 0, .1);
+  .device-status { width: 16px; height: 16px; flex-basis: 16px; }
+  .device-extension { margin: 0; padding: 0 12px 10px; }
+  .device-metrics { position: relative; margin: 0 12px 8px; left: auto; right: auto; bottom: auto; }
+  .linked-cache { display: block; margin: 0 12px 4px; color: var(--blinker-text-secondary); font-size: .6875rem; }
+  .linked-reading {
+    display: block;
+    min-height: 0;
+    min-width: 0;
+    margin-top: 3px;
+    text-align: end;
+    color: var(--blinker-text-secondary);
+    small, strong { display: block; line-height: 1.2; }
+    small { font-size: 10px; }
+  }
+  b-device-img[customArt] { display: block; width: 100%; height: 100%; }
+}
+
+.device-card.legacy-power {
+  .last-power { display: block; font-size: 11px; line-height: 1.4; }
+  .device-metrics {
+    position: absolute;
+    right: 3%;
+    bottom: 2px;
+    margin: 0;
+    width: 44px;
+    height: 44px;
+    display: block;
+  }
+  .device-control {
+    width: 44px;
+    min-width: 44px;
+    align-items: center;
+    color: #1976c4;
+    .device-control-body {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: clamp(30px, 9vw, 40px);
+      height: clamp(30px, 9vw, 40px);
+      border-radius: 50%;
+      background: #f4f4f4;
+      font-size: 16px;
+    }
+    .device-control-body.show-feedback { width: 44px; background: transparent; }
+    &:disabled { opacity: 1; color: #576579; }
+    .device-control-feedback {
+      padding: 3px;
+      border-radius: 7px;
+      background: #f4f4f4;
+      font-size: 11px;
+    }
+  }
+  &.power-on {
+    background: linear-gradient(312deg, #3776f6 0%, #58a0fa 100%);
+    .device-status, .device-nearby, .shared-device-badge { color: #fff; }
+    .device-control-body { background: #fff; }
+  }
+}
+
 .device-data-hint {
   position: absolute;
-  right: 0;
+  // Use half the 12px card inset to clear the device photo on narrow cards.
+  right: -6px;
   bottom: calc(100% + 2px);
+  // The image starts 2px inside the footer's left edge. Keep each label
+  // intact, letting the cache marker use a second line on compact tiles.
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  max-width: calc(100% - var(--device-image-size));
+  pointer-events: none;
   color: var(--blinker-text-secondary);
-  font-size: 0.625rem;
+  font-size: min(0.6875rem, 12px);
   line-height: 12px;
+  white-space: nowrap;
+
+  span + .cache-label {
+    margin-left: 5px;
+    color: var(--blinker-text-tertiary);
+  }
 }
 
 .device-metric {
@@ -247,7 +416,9 @@
 
 .device-range-info {
   position: absolute;
-  inset: 2px 0 auto;
+  top: 2px;
+  left: 0;
+  right: 0;
   z-index: 1;
   display: flex;
   align-items: baseline;
@@ -259,7 +430,8 @@
 
 .device-range input {
   position: absolute;
-  inset: 0;
+  left: 0;
+  top: 0;
   box-sizing: border-box;
   width: 100%;
   height: 100%;

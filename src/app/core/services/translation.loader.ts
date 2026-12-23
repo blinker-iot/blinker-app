@@ -1,7 +1,8 @@
 import { HttpClient } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { TranslateLoader, TranslationObject } from '@ngx-translate/core';
-import { Observable, throwError } from 'rxjs';
+import { Observable, of, throwError } from 'rxjs';
+import zhCn from '../../../../public/i18n/zh_cn/zh_cn.json';
 
 export const SUPPORTED_LANGUAGE_CODES = [
   'zh_cn',
@@ -30,6 +31,7 @@ export class StaticTranslationLoader extends TranslateLoader {
       return throwError(() => new Error(`Unsupported language: ${lang}`));
     }
 
+    if (lang === 'zh_cn') return of(zhCn);
     return this.http.get<TranslationObject>(`i18n/${lang}/${lang}.json`);
   }
 }

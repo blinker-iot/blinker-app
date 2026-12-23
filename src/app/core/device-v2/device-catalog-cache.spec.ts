@@ -1,10 +1,12 @@
 import { deviceV2AccountCacheScope, deviceV2AccountStoragePrefix } from './account-scope';
-import { DeviceCatalogItem, loadDeviceCatalog, saveDeviceCatalog } from './device-catalog-cache';
+import { DeviceCatalogItem, loadDeviceCatalog, removeDeviceCatalog, saveDeviceCatalog } from './device-catalog-cache';
 
 const scope = { authority: 'https://gateway-a.example', accountId: 'user-a' };
 const entry = (): DeviceCatalogItem => ({ device: { logicalDeviceId: 'ble_one', name: 'Sensor',
   deviceType: 'ble', cloudEnabled: true }, state: 'active', shared: false, access: null });
 const cacheKey = () => deviceV2AccountStoragePrefix('blinker-v2-catalog:', scope) + 'inventory';
+const manifestKey = (id: string, owner = scope) =>
+  deviceV2AccountStoragePrefix('blinker-v2-manifest:', owner) + encodeURIComponent(id);
 beforeEach(() => localStorage.clear());
 
 describe('minimal device catalog', () => {
@@ -51,6 +53,46 @@ describe('minimal device catalog', () => {
     saveDeviceCatalog(scope, [entry()]);
     saveDeviceCatalog(scope, []);
     expect(loadDeviceCatalog(scope)).toEqual([]);
+  });
+  it('retires unopened owner manifests after removal, grant changes, disablement and a verified empty list', () => {
+    const owner = (id: string) => ({ ...entry(), device: { ...entry().device, logicalDeviceId: id } });
+    const ids = ['keep', 'drop/a:b', 'shared', 'disabled', 'deleted'];
+    saveDeviceCatalog(scope, ids.map(owner));
+    for (const id of ids) localStorage.setItem(manifestKey(id), 'cached-display');
+    const other = manifestKey(ids[1], { ...scope, accountId: 'user-ab' });
+    localStorage.setItem(other, 'different-account');
+    saveDeviceCatalog(scope, [owner('keep'),
+      { ...owner('shared'), shared: true, access: { shareId: 's', role: 'viewer' } },
+      { ...owner('disabled'), state: 'disabled' }, { ...owner('deleted'), state: 'deleted' }]);
+    expect(localStorage.getItem(manifestKey('keep'))).toBe('cached-display');
+    for (const id of ids.slice(1)) expect(localStorage.getItem(manifestKey(id))).toBeNull();
+    saveDeviceCatalog(scope, []);
+    expect(localStorage.getItem(manifestKey('keep'))).toBeNull();
+    expect(localStorage.getItem(other)).toBe('different-account');
+  });
+  it('keeps owner manifests on share-only reconciliation and an invalid owner snapshot', () => {
+    const owner = entry();
+    const share: DeviceCatalogItem = { ...entry(), device: { ...entry().device, logicalDeviceId: 'guest' },
+      shared: true, access: { shareId: 's', role: 'viewer' } };
+    saveDeviceCatalog(scope, [owner, share]);
+    const name = manifestKey(owner.device.logicalDeviceId);
+    localStorage.setItem(name, 'cached-display');
+    saveDeviceCatalog(scope, [owner]);
+    expect(localStorage.getItem(name)).toBe('cached-display');
+    saveDeviceCatalog(scope, [{ ...share, access: null }]);
+    expect(loadDeviceCatalog(scope)).toBeUndefined();
+    expect(localStorage.getItem(name)).toBe('cached-display');
+  });
+  it('clears even orphan manifests on logout only for the exact account and authority', () => {
+    saveDeviceCatalog(scope, [entry()]);
+    const cleared = [cacheKey(), manifestKey('ble_one'), manifestKey('orphan/a:b'), manifestKey('orphan2')];
+    const kept = [manifestKey('ble_one', { ...scope, accountId: 'user-ab' }),
+      manifestKey('ble_one', { ...scope, authority: scope.authority + '/other' }),
+      deviceV2AccountStoragePrefix('blinker-v2-other:', scope) + 'ble_one'];
+    for (const name of [...cleared.slice(1), ...kept]) localStorage.setItem(name, 'display');
+    removeDeviceCatalog(scope);
+    for (const name of cleared) expect(localStorage.getItem(name)).toBeNull();
+    for (const name of kept) expect(localStorage.getItem(name)).toBe('display');
   });
   it.each(['missing-cloud', 'missing-type', 'duplicate', 'bad-role', 'count', 'size'])('rejects %s without retaining the older snapshot', kind => {
     saveDeviceCatalog(scope, [entry()]);

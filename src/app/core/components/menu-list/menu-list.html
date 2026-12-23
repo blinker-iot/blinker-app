@@ -2,6 +2,7 @@
   #sortbox
   [class.menu-list]="items !== undefined"
   [class.menu-list--detailed]="items !== undefined && detailed"
+  [class.menu-list--settings]="items !== undefined && appearance === 'settings'"
   [class.item-list-box]="items === undefined"
   [class.edit]="items === undefined && editMode"
   [class.sort]="items === undefined && enableSort"
@@ -38,6 +39,9 @@
 
       @if (item.value) {
         <span class="menu-value">{{ item.value }}</span>
+        @if (item.valueDot) {
+          <span class="menu-value-dot" aria-hidden="true"></span>
+        }
       }
 
       @if (item.badge) {

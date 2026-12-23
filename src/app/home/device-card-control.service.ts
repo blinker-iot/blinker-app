@@ -160,6 +160,7 @@ export class DeviceCardControl {
     this.owner = owner;
     owner.subscriptions.add(this.ui.watchState(id).subscribe(snapshot => {
       if (!this.current(owner)) return;
+      if (snapshot.accessInvalidated) { this.retire(); return; }
       owner.snapshot = snapshot;
       if (!owner.dispatched) return;
       if (snapshot.manifestFingerprint !== owner.fingerprint || !snapshot.manifestAccepted) { this.retire(); return; }
@@ -167,7 +168,7 @@ export class DeviceCardControl {
       if (!field) { this.retire(); return; }
       const newRevision = snapshot.stateRevision !== null && owner.revision !== null
         && owner.revision !== undefined && snapshot.stateRevision > owner.revision;
-      owner.stateConfirmed = snapshot.stateFresh && newRevision && matchesValue(field, owner.value);
+      owner.stateConfirmed = !snapshot.fromCache && snapshot.stateFresh && newRevision && matchesValue(field, owner.value);
       if (owner.stateConfirmed && owner.acknowledged) {
         this.set(id, binding.key, 'synced', '状态已同步'); this.release(owner);
       }
@@ -205,7 +206,7 @@ export class DeviceCardControl {
       await owner.scope.ready;
       if (!this.current(owner) || owner.scope.signal.aborted) return;
       const snapshot = owner.snapshot, field = this.allowed(owner);
-      if (!field || owner.connectionState !== 'ready' || !snapshot?.stateFresh
+      if (!field || owner.connectionState !== 'ready' || !snapshot?.stateFresh || snapshot.fromCache
         || !Number.isSafeInteger(snapshot.stateRevision) || snapshot.stateRevision! < 0) {
         this.set(id, binding.key, 'rejected', '状态尚未就绪，请稍后重新连接'); this.release(owner); return;
       }

@@ -2,16 +2,21 @@ import { ChangeDetectorRef, Component } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
-import { AlertController, IonicModule } from '@ionic/angular';
+import { AlertController } from '@ionic/angular';
+import { IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonInput, IonProgressBar,
+  IonSelect, IonSelectOption, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { AutomationCondition, AutomationIntent, AutomationRule, automationCondition, automationName } from '../../../core/device-v2/automation/contract';
 import { AutomationService } from './automation.service';
-import { automationChoiceValue, automationConditionText, automationExecutionText, automationRuleStatus, automationStatusText, automationTriggerText } from './automation.models';
+import { automationChoiceValue, automationConditionText, automationExecutionText, automationRangeError, automationRuleStatus,
+  automationStatusText, automationTriggerText } from './automation.models';
 
 @Component({ selector: 'app-automation', templateUrl: './automation.page.html', styleUrls: ['./automation.page.scss'],
-  imports: [IonicModule, FormsModule, DatePipe, RouterLink], providers: [AutomationService] })
+  imports: [IonBackButton, IonButton, IonButtons, IonContent, IonHeader, IonInput, IonProgressBar,
+    IonSelect, IonSelectOption, IonTitle, IonToolbar, FormsModule, DatePipe, RouterLink], providers: [AutomationService] })
 export class AutomationPage {
   private generation = 0;
   private capabilityVisitScope?: string;
+  private discardConfirmation?: Promise<boolean>;
   view: 'list' | 'editor' | 'detail' = 'list';
   editing?: AutomationRule;
   name = ''; source = ''; target = ''; value: boolean | number | string | null = true;
@@ -20,11 +25,20 @@ export class AutomationPage {
   readonly statusText = automationStatusText; readonly executionText = automationExecutionText;
   conditionText(condition: AutomationRule['condition'] | AutomationCondition, endpoint?: AutomationRule['source']): string {
     const source = endpoint ?? this.selectedSource;
-    return automationConditionText(condition, { on: this.automation.booleanLabel(source, true), off: this.automation.booleanLabel(source, false) });
+    return automationConditionText(condition, { on: this.automation.booleanLabel(source, true),
+      off: this.automation.booleanLabel(source, false) }, source?.valueType);
   }
   triggerText(condition: AutomationRule['condition'] | AutomationCondition, endpoint?: AutomationRule['source']): string {
-    return automationTriggerText(condition, { on: this.automation.booleanLabel(endpoint ?? this.selectedSource, true),
-      off: this.automation.booleanLabel(endpoint ?? this.selectedSource, false) });
+    const source = endpoint ?? this.selectedSource;
+    return automationTriggerText(condition, { on: this.automation.booleanLabel(source, true),
+      off: this.automation.booleanLabel(source, false) }, source?.valueType);
+  }
+  get rangeError(): string {
+    const source = this.selectedSource, condition = this.conditionValue;
+    return source && condition ? automationRangeError(source, condition, this.sources) : '';
+  }
+  ruleRangeError(rule: AutomationRule): string {
+    return rule.retiredAtMs === null ? automationRangeError(rule.source, rule.condition, this.sources) : '';
   }
   private get selectedSource() { return this.editing?.source ?? this.sources.find(c => c.id === this.source)?.endpoint; }
   get selectedTarget() { return this.editing?.target ?? this.targets.find(c => c.id === this.target)?.endpoint; }
@@ -95,13 +109,13 @@ export class AutomationPage {
   }
   get canCreate(): boolean {
     return this.canStartCreate && !!this.validName && this.sources.some(c => c.id === this.source)
-      && this.targets.some(c => c.id === this.target) && !!this.conditionValue && this.targetValue !== undefined;
+      && this.targets.some(c => c.id === this.target) && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined;
   }
   get canSave(): boolean {
     if (!this.editing) return this.canCreate;
     const s = this.automation.state();
     return s.ready && !s.busy && this.editing.retiredAtMs === null && !this.hasPending(this.editing.ruleId)
-      && !!this.validName && !!this.conditionValue && this.targetValue !== undefined;
+      && !!this.validName && !!this.conditionValue && !this.rangeError && this.targetValue !== undefined && this.draftChanged;
   }
   hasPending(ruleId: string): boolean { return this.automation.state().pending.some(p => p.ruleId === ruleId); }
   ruleTitle(rule: AutomationRule): string {
@@ -120,13 +134,25 @@ export class AutomationPage {
   }
   backToList(): void { ++this.generation; this.capabilityVisitScope = undefined; this.resetForm(); this.setView('list'); }
   async leaveView(): Promise<void> {
-    if (this.view === 'editor' && this.draftChanged && !(await this.confirm('放弃尚未保存的修改？'))) return;
+    if (!await this.confirmDiscard()) return;
     this.backToList();
+  }
+  canDeactivate(): Promise<boolean> | boolean {
+    if (this.capabilityVisitScope && this.capabilityVisitScope === this.automation.accountScope) return true;
+    return this.confirmDiscard();
+  }
+  private async confirmDiscard(): Promise<boolean> {
+    if (this.view !== 'editor' || !this.draftChanged) return true;
+    if (!this.discardConfirmation) {
+      this.discardConfirmation = this.confirm('放弃尚未保存的修改？')
+        .finally(() => { this.discardConfirmation = undefined; });
+    }
+    return this.discardConfirmation;
   }
   get draftChanged(): boolean {
     if (!this.editing) return !!(this.name || this.source || this.target || this.threshold !== null || this.hysteresis !== null || !this.value);
     const original = this.editing.condition === 'rising-boolean' ? { kind: 'boolean-edge', direction: 'rising' } : this.editing.condition;
-    return this.name !== (this.editing.name || '') || this.value !== this.editing.target.value
+    return (this.validName ?? this.name) !== (this.editing.name || '') || (this.targetValue ?? this.value) !== this.editing.target.value
       || JSON.stringify(this.conditionValue) !== JSON.stringify(original);
   }
   startCreate(): void { if (this.canStartCreate) { ++this.generation; this.resetForm(); this.setView('editor'); } }
@@ -186,7 +212,10 @@ export class AutomationPage {
   async query(intent: AutomationIntent): Promise<void> {
     const generation = this.generation;
     await this.automation.recover(intent);
-    if (generation === this.generation && !this.automation.state().error && this.automation.state().detail?.rule.ruleId === intent.ruleId) this.setView('detail');
+    if (generation !== this.generation) return;
+    const { detail, error } = this.automation.state();
+    if (!detail && this.view === 'detail') this.backToList();
+    else if (!error && detail?.rule.ruleId === intent.ruleId) this.setView('detail');
   }
   async retry(intent: AutomationIntent): Promise<void> {
     const generation = this.generation;

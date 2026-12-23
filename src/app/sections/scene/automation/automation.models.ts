@@ -2,6 +2,7 @@ import { AutomationCondition, AutomationEndpoint, AutomationExecution, Automatio
   AutomationStatus, automationErrorCode, automationTargetValue } from '../../../core/device-v2/automation/contract';
 import { DeviceV2Manifest } from '../../../core/protocol/device-v2/types';
 import { capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
+import { historyReading } from '../../../core/device-v2/state-history';
 export interface AutomationChoice { id: string; label: string; endpoint: AutomationEndpoint; source: boolean; target: boolean;
   minimum?: number; maximum?: number; step?: number; }
 export interface AutomationCapabilityGuidance {
@@ -37,8 +38,8 @@ export function automationChoices(devices: Record<string, any>, manifest: (id: s
       if (source || target) choices.push({ id: `${deviceId}:${field.id}`,
         label: `${automationDeviceName(devices, deviceId)} · ${capabilityDisplayName(device, field)}`,
         endpoint: { deviceId, key: field.key, fingerprint: m.fingerprint, valueType }, source, target,
-        ...(valueType === 'uint32' ? { minimum: field.constraints?.minimum, maximum: field.constraints?.maximum,
-          step: field.constraints?.step } : {}) });
+        ...(valueType !== 'boolean' && field.constraints ? { minimum: field.constraints.minimum, maximum: field.constraints.maximum,
+          step: field.constraints.step } : {}) });
     }
   }
   return choices; // Cached selection only. Gateway rechecks live permissions and capabilities.
@@ -69,24 +70,83 @@ export function automationChoiceValue(choice: Pick<AutomationChoice, 'endpoint' 
     || (choice.step !== undefined && (value - (choice.minimum ?? 0)) % choice.step !== 0))) throw new Error('AUTOMATION_INVALID_INPUT');
   return value;
 }
-export function automationConditionText(condition: AutomationRule['condition'] | AutomationCondition, labels = { on: '开', off: '关' }): string {
+// First binary32 sample inside the manifest limit. The nearest sample may be
+// outside it, including when a tiny negative limit rounds to negative zero.
+function float32Limit(limit: number, lower: boolean): number {
+  const value = new Float32Array([limit]);
+  if (lower ? value[0] < limit : value[0] > limit) {
+    const bits = new Uint32Array(value.buffer);
+    bits[0] += (limit > 0) === lower ? 1 : -1;
+  }
+  return value[0];
+}
+
+export function automationRangeError(source: AutomationEndpoint, condition: AutomationRule['condition'],
+  choices: readonly AutomationChoice[]): string {
+  if (condition === 'rising-boolean' || condition.kind !== 'numeric-threshold') return '';
+  const type = source.valueType;
+  const choice = choices.find(c => c.source && c.endpoint.deviceId === source.deviceId && c.endpoint.key === source.key
+    && c.endpoint.fingerprint === source.fingerprint && c.endpoint.valueType === type);
+  let low = choice?.minimum ?? -Number.MAX_VALUE, high = choice?.maximum ?? Number.MAX_VALUE;
+  if (type === 'int32' || type === 'uint32') {
+    low = Math.max(Math.ceil(low), type === 'uint32' ? 0 : -2147483648);
+    high = Math.min(Math.floor(high), type === 'uint32' ? 4294967295 : 2147483647);
+    const base = choice?.minimum ?? 0, step = choice?.step ?? 1;
+    if (Number.isSafeInteger(step) && step > 0 && Number.isSafeInteger(base)
+        && Number.isSafeInteger(low - base) && Number.isSafeInteger(high - base)) {
+      const remainder = (n: number) => { const r = n % step; return r < 0 ? r + step : r; };
+      low += remainder(base - low);
+      high -= remainder(high - base);
+    }
+  } else if (type === 'float32') {
+    low = float32Limit(low, true);
+    high = float32Limit(high, false);
+  }
+  // Keep the original binary64 comparisons. A floating-point step is checked
+  // on the actual report by the broker, never used as a decimal display grid.
+  const above = condition.direction === 'above', threshold = condition.threshold;
+  if (low > high || (above ? high < threshold : low > threshold)) return '源属性无法达到触发阈值，请调整阈值。';
+  if (above ? low > threshold - condition.hysteresis : high < threshold + condition.hysteresis)
+    return '源属性无法回到恢复边界，请减小回差或调整阈值。';
+  return '';
+}
+
+function boundaryText(limit: number, rising: boolean, type?: AutomationScalarType): string {
+  // Match the history page's round-trippable label. Only the wording changes:
+  // e.g. 23.7f is above 23.7 and cannot rearm a rule that requires <= 23.7.
+  if (type === 'float32') {
+    const nearest = Math.fround(limit);
+    if (Number.isFinite(nearest)) {
+      const label = historyReading(3, nearest);
+      if (nearest !== limit || label !== String(limit)) {
+        const inclusive = rising ? nearest >= limit : nearest <= limit;
+        const comparison = rising ? (inclusive ? '不低于' : '高于') : (inclusive ? '不高于' : '低于');
+        return `历史读数${comparison} ${label}`;
+      }
+    }
+  }
+  return rising ? `升至 ${limit} 或以上` : `降至 ${limit} 或以下`;
+}
+export function automationConditionText(condition: AutomationRule['condition'] | AutomationCondition,
+  labels = { on: '开', off: '关' }, type?: AutomationScalarType): string {
   if (condition === 'rising-boolean') return `从${labels.off}变为${labels.on}`;
   if (condition.kind === 'boolean-edge') return condition.direction === 'rising'
     ? `从${labels.off}变为${labels.on}` : `从${labels.on}变为${labels.off}`;
-  return condition.direction === 'above'
-    ? `升至 ${condition.threshold} 或以上；降至 ${condition.threshold - condition.hysteresis} 后可再次触发`
-    : `降至 ${condition.threshold} 或以下；升至 ${condition.threshold + condition.hysteresis} 后可再次触发`;
+  const above = condition.direction === 'above';
+  const reset = above ? condition.threshold - condition.hysteresis : condition.threshold + condition.hysteresis;
+  return `${boundaryText(condition.threshold, above, type)}；${boundaryText(reset, !above, type)} 后可再次触发`;
 }
-export function automationTriggerText(condition: AutomationRule['condition'] | AutomationCondition, labels = { on: '开', off: '关' }): string {
+export function automationTriggerText(condition: AutomationRule['condition'] | AutomationCondition,
+  labels = { on: '开', off: '关' }, type?: AutomationScalarType): string {
   if (condition === 'rising-boolean' || condition.kind === 'boolean-edge') return automationConditionText(condition, labels);
-  return condition.direction === 'above' ? `升至 ${condition.threshold} 或以上` : `降至 ${condition.threshold} 或以下`;
+  return boundaryText(condition.threshold, condition.direction === 'above', type);
 }
 // Enabled is configuration, not evidence of device presence or recent execution.
 export function automationRuleStatus(rule: AutomationRule): string {
-  if (rule.retiredAtMs !== null) return '已删除';
-  if (rule.targetOutcomeUnknown || rule.status === 'execution-unknown') return `${rule.enabled ? '已启用' : '未启用'} · 上次执行待确认`;
-  if (!rule.enabled) return '未启用';
-  return rule.status === 'waiting-baseline' ? '已启用 · 等待首次数据' : '已启用';
+  // The gateway reports unresolved commands for the whole target device.
+  const state = rule.retiredAtMs !== null ? '已删除' : rule.enabled ? '已启用' : '未启用';
+  if (rule.targetOutcomeUnknown || rule.status === 'execution-unknown') return `${state} · 目标设备有待确认的动作`;
+  return rule.retiredAtMs === null && rule.enabled && rule.status === 'waiting-baseline' ? `${state} · 等待首次数据` : state;
 }
 export const automationStatusText: Record<AutomationStatus, string> = { disabled: '已保存 · 停用', 'waiting-baseline': '等待源设备基线',
   observing: '近期收到源设备数据', paused: '暂无近期观察确认（不代表停用或离线）', 'execution-unknown': '目标执行结果未知', retired: '已删除，历史保留' };
@@ -94,18 +154,20 @@ export const automationExecutionText: Record<AutomationExecution['state'], strin
   acknowledged: '设备已确认', rejected: '设备拒绝', outcome_unknown: '结果未知，不自动重发', expired: '未发送，已过期', cancelled: '未发送，已取消' };
 export function automationErrorText(error: unknown): string {
   const messages: Record<string, string> = {
+    NETWORK_ERROR: '网络连接异常，请检查网络后手动重新读取。若有未确认请求，仍会保留，不会自动重发。',
+    GATEWAY_TIMEOUT: '服务器响应超时，请稍后手动重新读取。若有未确认请求，仍会保留，不会自动重发。',
     AUTOMATION_UNAVAILABLE: '服务器尚未开启自动化或暂时不可用。', HTTP_404: '当前服务器尚未提供自动化管理入口。',
     AUTOMATION_FORBIDDEN: '仅设备所属账号可管理自动化，分享权限不包含规则管理。',
     AUTOMATION_REVISION: '规则版本已变化，请查询当前配置后明确确认，不会自动覆盖。',
     AUTOMATION_PENDING_CREATE: '已有未确认的新建请求，请先核对原规则，不能换一个 ID 重建。',
     AUTOMATION_PENDING_INTENT: '此规则已有未确认操作，请先查询原请求。',
-    AUTOMATION_CAPACITY: '规则名额已满，可先停用并退役不再使用的规则。',
+    AUTOMATION_CAPACITY: '自动化容量已达上限。停用不会释放名额；未达到账号上限时，请联系管理员核对服务容量。',
     AUTOMATION_STORAGE_CAPACITY: '自动化保留记录已达试点上限，不能通过删除历史绕过。',
     AUTOMATION_CAPABILITY_CHANGED: '设备能力已变化，请重新读取设备能力，再核对规则端点。',
     AUTOMATION_CAPABILITY_REQUIRED: '设备当前能力或目标值尚未确认，请确认在线、刷新能力并核对目标范围。',
     AUTOMATION_PROFILE: '当前试点仅支持同账号的普通 WiFi 设备，不包含网关和子设备。',
     AUTOMATION_DUPLICATE_RULE: '已有相同规则，请使用现有规则，不重复创建。',
-    AUTOMATION_TARGET_CONFLICT: '目标设备已有启用的自动化，请先停用相关规则或选择其他设备。',
+    AUTOMATION_TARGET_CONFLICT: '此目标属性存在可能同时触发的不同动作，请调整触发条件或目标。',
     AUTOMATION_CHAIN_FORBIDDEN: '当前试点不支持连锁自动化，请选择独立的源和目标。',
     AUTOMATION_RATE_LIMITED: '请求过于频繁，请稍后再操作。',
     AUTOMATION_JOURNAL_UNAVAILABLE: '请求日志无法持久保存或清理，请检查存储空间和 WebView；不会换 ID 重发。',

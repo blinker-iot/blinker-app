@@ -1,0 +1,324 @@
+diff --git a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+index 59b4506b02c72d7324351435e6bd37c95b763d0c..42c75abc8ad3d77ba1b0e8e29e4b9a3933836519 100644
+--- a/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
++++ b/android/src/main/java/com/wifiprov/capacitor/WiFiProvPlugin.java
+@@ -96,6 +96,18 @@ public class WiFiProvPlugin extends Plugin {
+         DiscoveryRound(String id) { this.id = id; }
+     }
+     private DiscoveryRound explicitScan; // guarded by discoveredDevices
++    // Actor-owned. A page can request stopBleScan and clearState together.
++    // Keep one native stop even when no explicit scan ID exists (name lookup).
++    private static final class DiscoveryStop {
++        final DiscoveryRound round;
++        final List<PluginCall> callers = new ArrayList<>();
++        BleDiscovery.Completion session;
++        Runnable deadline;
++        boolean expired;
++        DiscoveryStop(DiscoveryRound round) { this.round = round; }
++    }
++    private DiscoveryStop discoveryStop;
++    private boolean discoveryCloseUnconfirmed;
+ 
+     private ESPDevice selectedDevice;
+     private BleCandidate selectedCandidate;
+@@ -460,7 +472,7 @@ public class WiFiProvPlugin extends Plugin {
+ 
+     private boolean endDiscovery(DiscoveryRound round) {
+         synchronized (discoveredDevices) {
+-            if (explicitScan != round || round.ended || destroyed) return false;
++            if (explicitScan != round || round.ended || round.stopping || destroyed) return false;
+             round.ended = true;
+             return true;
+         }
+@@ -468,18 +480,7 @@ public class WiFiProvPlugin extends Plugin {
+ 
+     @PluginMethod
+     public void stopBleScan(PluginCall call) {
+-        actor.post(() -> stopBleScanNow(call));
+-    }
+-
+-    private void stopBleScanNow(PluginCall call) {
+-        final String scanId;
+-        synchronized (discoveredDevices) {
+-            scanId = explicitScan == null ? null : explicitScan.id;
+-        }
+-        stopBleDiscovery(error -> {
+-            if (error != null) { call.reject(error); return; }
+-            emitScanState("stopped", null, scanId); call.resolve();
+-        });
++        actor.post(() -> stopBleDiscovery(call, null));
+     }
+ 
+     @PluginMethod
+@@ -1259,18 +1260,37 @@ public class WiFiProvPlugin extends Plugin {
+         synchronized (discoveredDevices) { return new ArrayList<>(discoveredDevices.values()); }
+     }
+ 
+-    private void stopBleDiscovery(BleDiscovery.Completion completed) {
+-        final DiscoveryRound closing;
+-        synchronized (discoveredDevices) {
+-            closing = explicitScan;
+-            if (closing != null) closing.stopping = true;
+-        }
+-        BleDiscovery.Completion finish = error -> {
+-            synchronized (discoveredDevices) {
+-                if (error == null && explicitScan == closing) explicitScan = null;
++    private void stopBleDiscovery(PluginCall caller, BleDiscovery.Completion session) {
++        if (discoveryStop != null) {
++            if (discoveryStop.expired) {
++                // The backend still owns this request. Do not overwrite its callback.
++                if (caller != null) caller.reject("BLE_SCAN_CLOSE_UNKNOWN", "WIFIPROV_CLOSE_UNCONFIRMED");
++                if (session != null) session.complete("BLE_SCAN_CLOSE_UNKNOWN");
++                return;
+             }
+-            completed.complete(error);
+-        };
++            if (caller != null) discoveryStop.callers.add(caller);
++            if (session != null) discoveryStop.session = session; // closeSession already excludes a second close.
++            return;
++        }
++        final DiscoveryStop stop;
++        synchronized (discoveredDevices) {
++            stop = new DiscoveryStop(explicitScan);
++            if (explicitScan != null) explicitScan.stopping = true;
++        }
++        discoveryStop = stop;
++        if (caller != null) stop.callers.add(caller);
++        stop.session = session;
++        stop.deadline = () -> finishDiscoveryStop(stop, "BLE_SCAN_CLOSE_UNKNOWN", true);
++        actor.postDelayed(stop.deadline, 5_000);
++        // A host stop may send ended(null) before its completion. An implicit
++        // name/QR lookup must not turn that cancellation into a selection.
++        if (selectingCall != null) {
++            PluginCall selecting = selectingCall;
++            selectingCall = null;
++            ++selectionEpoch;
++            selecting.reject("Device selection was cancelled.", ProvisioningCallScope.CANCELLED);
++        }
++        BleDiscovery.Completion finish = error -> actor.post(() -> finishDiscoveryStop(stop, error, false));
+         try {
+             if (discovery != null) { discovery.stop(finish); return; }
+             manager.stopBleScan();
+@@ -1278,6 +1298,35 @@ public class WiFiProvPlugin extends Plugin {
+         finish.complete(null);
+     }
+ 
++    private void finishDiscoveryStop(DiscoveryStop stop, String error, boolean expired) {
++        if (discoveryStop != stop) return;
++        if (!expired) {
++            actor.removeCallbacks(stop.deadline);
++            discoveryStop = null;
++            // A late callback frees the transport only. A new, explicitly
++            // requested stop must succeed before discovery can resume.
++            if (stop.expired) return;
++        }
++        stop.expired = expired;
++        discoveryCloseUnconfirmed = error != null;
++        synchronized (discoveredDevices) {
++            if (explicitScan == stop.round) explicitScan = null;
++            if (error != null) discoveredDevices.clear();
++        }
++        BleDiscovery.Completion session = stop.session;
++        stop.session = null;
++        if (session != null) session.complete(error);
++        if (error == null && !destroyed && !stop.callers.isEmpty()) {
++            emitScanState("stopped", null, stop.round == null ? null : stop.round.id);
++        }
++        for (PluginCall call : stop.callers) {
++            if (expired) call.reject(error, "WIFIPROV_CLOSE_UNCONFIRMED");
++            else if (error != null) call.reject(error);
++            else call.resolve();
++        }
++        stop.callers.clear();
++    }
++
+     private void selectCandidate(BleCandidate candidate, int security, String pop, String username) {
+         selectOwner(manager.createESPDevice(ESPConstants.TransportType.TRANSPORT_BLE, securityType(security)));
+         selectedDevice.setDeviceName(candidate.name);
+@@ -1612,6 +1661,11 @@ public class WiFiProvPlugin extends Plugin {
+                 ProvisioningCallScope.QUARANTINED);
+             return false;
+         }
++        if (discoveryCloseUnconfirmed || discoveryStop != null) {
++            String code = discoveryCloseUnconfirmed ? "WIFIPROV_CLOSE_UNCONFIRMED" : "BLE_SCAN_BUSY";
++            call.reject(code, code);
++            return false;
++        }
+         return true;
+     }
+ 
+@@ -1844,6 +1898,12 @@ public class WiFiProvPlugin extends Plugin {
+             if (call != null) call.reject("Native close is already pending.", ProvisioningCallScope.BUSY);
+             return;
+         }
++        if (discoveryStop != null && discoveryStop.expired && selectedDevice == null && !calls.isBusy()) {
++            // A page leaving after a public stop timeout cannot confirm cleanup
++            // until the backend returns. There is no SDK owner to invalidate here.
++            if (call != null) call.reject("BLE_SCAN_CLOSE_UNKNOWN", "WIFIPROV_CLOSE_UNCONFIRMED");
++            return;
++        }
+         closing = true;
+         connected = false;
+         final ESPDevice device = selectedDevice;
+@@ -1863,15 +1923,9 @@ public class WiFiProvPlugin extends Plugin {
+         }
+         final boolean unconfirmed = cancellationFailed || isQuarantined();
+         final AtomicBoolean finished = new AtomicBoolean(false);
+-        final Runnable deadline = () -> finishClose(call, forget, device, unconfirmed, "BLE_SCAN_CLOSE_UNKNOWN", finished);
+-        actor.postDelayed(deadline, 5_000);
+         try {
+-            stopBleDiscovery(error -> actor.post(() -> {
+-                actor.removeCallbacks(deadline);
+-                finishClose(call, forget, device, unconfirmed, error, finished);
+-            }));
++            stopBleDiscovery(null, error -> finishClose(call, forget, device, unconfirmed, error, finished));
+         } catch (RuntimeException error) {
+-            actor.removeCallbacks(deadline);
+             finishClose(call, forget, device, unconfirmed, "BLE_SCAN_CLOSE_UNKNOWN", finished);
+         }
+     }
+diff --git a/test/bridge-host/WiFiProvPluginBridgeTest.java b/test/bridge-host/WiFiProvPluginBridgeTest.java
+index 48af1fa0d216ff234508939182a2f5bd6e4003f2..4275b638d01cd0105056f96df4196fe0cd0cb008 100644
+--- a/test/bridge-host/WiFiProvPluginBridgeTest.java
++++ b/test/bridge-host/WiFiProvPluginBridgeTest.java
+@@ -865,8 +865,138 @@ public class WiFiProvPluginBridgeTest {
+ 
+     private static class HeldDiscovery implements BleDiscovery {
+         Completion pending;
+-        public void start(String prefix, Listener listener) {}
+-        public void stop(Completion complete) { pending = complete; }
++        Listener listener;
++        int stopCount;
++        public void start(String prefix, Listener listener) { this.listener = listener; }
++        public void stop(Completion complete) { ++stopCount; pending = complete; }
++    }
++
++    @Test public void publicStopAndClearShareOneUnderlyingCloseInEitherOrder() throws Exception {
++        for (boolean clearFirst : new boolean[] { false, true }) {
++            newProcessFixture();
++            HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);
++            plugin = bridge();
++            PluginCall start = call("scanId", "shared-stop");
++            plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++            PluginCall clear = call(), stop = call(), second = call();
++            if (clearFirst) plugin.clearState(clear);
++            plugin.stopBleScan(stop); Looper.drain();
++            Looper.advanceBy(4_900);
++            if (!clearFirst) plugin.clearState(clear);
++            plugin.stopBleScan(second); Looper.drain();
++            assertEquals(1, held.stopCount);
++            int events = plugin.notifies.size();
++            held.listener.ended(null); Looper.drain();
++            assertEquals(events, plugin.notifies.size());
++            held.pending.complete(null); Looper.drain();
++            Looper.advanceBy(5_000);
++            resolvedOnce(clear); resolvedOnce(stop); resolvedOnce(second);
++            assertEquals(1, plugin.notifies.stream().filter(n -> "stopped".equals(n.data.opt("state"))).count());
++        }
++    }
++
++    @Test public void publicStopCancelsImplicitSelectionBeforeScannerReportsEnd() {
++        HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);
++        plugin = bridge();
++        PluginCall lookup = call("name", "fixture-device", "transport", "ble", "security", 1);
++        plugin.createDevice(lookup); Looper.drain();
++        BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "fixture-device");
++        held.listener.result(new ScanResult(device, new ScanRecord("fixture-device", List.of(
++            ParcelUuid.fromString("0000ffff-0000-1000-8000-00805f9b34fb"))), -40));
++        Looper.drain(); assertEquals(0, lookup.resolves + lookup.rejects);
++        PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain();
++        held.listener.ended(null); held.pending.complete(null); Looper.drain();
++        rejectedOnce(lookup, "WIFIPROV_OPERATION_CANCELLED");
++        resolvedOnce(stop); assertTrue(sdk.created.isEmpty());
++    }
++
++    @Test public void lostPublicStopDoesNotLoseItsCallbackOrResetItsDeadline() throws Exception {
++        HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);
++        plugin = bridge();
++        PluginCall scan = call("scanId", "held"); plugin.startBleScan(scan); Looper.drain(); resolvedOnce(scan);
++        BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
++        held.listener.result(new ScanResult(device, new ScanRecord("BLINKER_fixture", null), -40)); Looper.drain();
++        PluginCall before = call(); plugin.getDiscoveredDevices(before); resolvedOnce(before);
++        assertEquals(1, before.result.getJSONArray("devices").length());
++        PluginCall a = call(), b = call();
++        plugin.stopBleScan(a); Looper.drain();
++        BleDiscovery.Completion old = held.pending;
++        Looper.advanceBy(4_999); plugin.stopBleScan(b); Looper.drain();
++        assertEquals(0, a.resolves + a.rejects + b.resolves + b.rejects);
++        Looper.advanceBy(1);
++        rejectedOnce(a, "WIFIPROV_CLOSE_UNCONFIRMED"); rejectedOnce(b, "WIFIPROV_CLOSE_UNCONFIRMED");
++        PluginCall after = call(); plugin.getDiscoveredDevices(after); resolvedOnce(after);
++        assertEquals(0, after.result.getJSONArray("devices").length());
++        PluginCall repeat = call(); plugin.stopBleScan(repeat); Looper.drain();
++        rejectedOnce(repeat, "WIFIPROV_CLOSE_UNCONFIRMED");
++        rejectedOnce(close(true), "WIFIPROV_CLOSE_UNCONFIRMED");
++        assertEquals(1, held.stopCount);
++        old.complete(null); Looper.drain();
++        PluginCall clear = call(); plugin.clearState(clear); Looper.drain();
++        assertEquals(2, held.stopCount);
++        old.complete(null); Looper.drain(); assertEquals(0, clear.resolves + clear.rejects);
++        held.pending.complete(null); Looper.drain(); resolvedOnce(clear);
++        PluginCall next = call("scanId", "clean"); plugin.startBleScan(next); Looper.drain(); resolvedOnce(next);
++    }
++
++    @Test public void publicStopDeadlineRejectsOnceAndLateCallbacksCannotReopenTheOwner() throws Exception {
++        for (boolean successFirst : new boolean[] { true, false }) {
++            newProcessFixture();
++            HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);
++            plugin = bridge();
++            PluginCall start = call("scanId", "public-stop-timeout");
++            plugin.startBleScan(start); Looper.drain(); resolvedOnce(start);
++            BleDiscovery.Listener old = held.listener;
++            PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain();
++            BleDiscovery.Completion completion = held.pending;
++            assertNotNull(completion);
++            Looper.advanceBy(4_999); assertEquals(0, stop.resolves + stop.rejects);
++            Looper.advanceBy(1); rejectedOnce(stop, "WIFIPROV_CLOSE_UNCONFIRMED");
++            int notifications = plugin.notifies.size();
++            BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
++            old.result(new ScanResult(device, new ScanRecord("BLINKER_fixture", null), -42));
++            old.ended(null); old.ended("BLE_SCAN_CLOSE_FAILED"); Looper.drain();
++            completion.complete(successFirst ? null : "BLE_SCAN_CLOSE_FAILED"); Looper.drain();
++            completion.complete(successFirst ? "BLE_SCAN_CLOSE_FAILED" : null); Looper.drain();
++            Looper.advanceBy(5_000);
++            rejectedOnce(stop, "WIFIPROV_CLOSE_UNCONFIRMED");
++            assertEquals(notifications, plugin.notifies.size());
++            PluginCall list = call(); plugin.getDiscoveredDevices(list); resolvedOnce(list);
++            assertEquals(0, list.result.getJSONArray("devices").length());
++            PluginCall select = call("id", "android:00:11:22:33:44:55", "security", 1);
++            plugin.selectDevice(select); Looper.drain(); assertEquals(0, select.resolves); assertEquals(1, select.rejects);
++            PluginCall connect = call(); plugin.connect(connect); Looper.drain();
++            assertEquals(0, connect.resolves); assertEquals(1, connect.rejects);
++            PluginCall restart = call("scanId", "must-not-restart");
++            plugin.startBleScan(restart); Looper.drain();
++            assertEquals(0, restart.resolves); assertEquals(1, restart.rejects);
++            assertTrue(sdk.created.isEmpty());
++        }
++    }
++
++    @Test public void publicStopSuccessSettlesOnceAndAllowsANewScan() {
++        HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);
++        plugin = bridge();
++        PluginCall first = call("scanId", "public-stop-clean");
++        plugin.startBleScan(first); Looper.drain(); resolvedOnce(first);
++        BleDiscovery.Listener old = held.listener;
++        PluginCall stop = call(); plugin.stopBleScan(stop); Looper.drain();
++        BleDiscovery.Completion completion = held.pending;
++        Looper.advanceBy(100); completion.complete(null); Looper.drain(); resolvedOnce(stop);
++        int notifications = plugin.notifies.size();
++        completion.complete(null); completion.complete("BLE_SCAN_CLOSE_FAILED"); Looper.drain();
++        Looper.advanceBy(5_000); resolvedOnce(stop);
++        assertEquals(notifications, plugin.notifies.size());
++        PluginCall next = call("scanId", "public-stop-next");
++        plugin.startBleScan(next); Looper.drain(); resolvedOnce(next);
++        notifications = plugin.notifies.size();
++        old.ended(null); old.ended("BLE_SCAN_CLOSE_FAILED"); Looper.drain();
++        assertEquals(notifications, plugin.notifies.size());
++        BluetoothDevice device = new BluetoothDevice("00:11:22:33:44:55", "BLINKER_fixture");
++        held.listener.result(new ScanResult(device, new ScanRecord("BLINKER_fixture", null), -42));
++        Looper.drain();
++        PluginCall list = call(); plugin.getDiscoveredDevices(list); resolvedOnce(list);
++        assertEquals(1, list.result.getJSONArray("devices").length());
+     }
+     @Test public void cleanupDeadlineCannotBeTurnedIntoSuccessByALateStopCallback() {
+         HeldDiscovery held = new HeldDiscovery(); WiFiProvPlugin.setBleDiscoveryFactory(context -> held);

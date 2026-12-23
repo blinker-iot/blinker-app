@@ -1,3 +1,11 @@
+import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { AlertController, provideIonicAngular } from '@ionic/angular/standalone';
+import { provideTranslateService } from '@ngx-translate/core';
+import { AuthService } from '../../core/services/auth.service';
+import { DataService } from '../../core/services/data.service';
+import { NoticeService } from '../../core/services/notice.service';
+import { UserService } from '../../core/services/user.service';
 import { Subject } from 'rxjs';
 import { GatewayHttpError } from 'src/app/core/model/response.model';
 import { UserPage } from './user.page';
@@ -15,7 +23,6 @@ interface AlertRecord {
     buttons?: Array<string | AlertButtonConfig>;
   };
   message: string;
-  inputs: Array<Record<string, unknown>>;
   present: ReturnType<typeof vi.fn>;
   dismiss: ReturnType<typeof vi.fn>;
 }
@@ -29,6 +36,35 @@ const deletedAccount = {
   },
 };
 
+describe('UserPage email form', () => {
+  afterEach(() => TestBed.resetTestingModule());
+
+  it.each([false, true])('keeps the security menu and only requests applicable codes (virtual %s)', async virtual => {
+    const user = { email: 'address@example.invalid', emailIsVirtual: virtual, nickname: 'Example' };
+    await TestBed.configureTestingModule({
+      imports: [UserPage],
+      providers: [
+        provideIonicAngular({ animated: false }), provideRouter([]), provideTranslateService(),
+        { provide: AuthService, useValue: {} }, { provide: UserService, useValue: {} },
+        { provide: AlertController, useValue: {} }, { provide: NoticeService, useValue: {} },
+        { provide: DataService, useValue: { user, userDataLoader: new Subject(), sessionEpoch: 3 } },
+      ],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(UserPage);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.textContent?.includes(user.email)).toBe(!virtual);
+    root.querySelector<HTMLButtonElement>('.edit-email')!.click();
+    fixture.detectChanges();
+    expect(!!root.querySelector('#current-email-code')).toBe(!virtual);
+    expect(root.querySelector('#binding-email-code')).toBeTruthy();
+    expect(root.querySelector('.security-section')).toBeTruthy();
+    root.querySelector<HTMLButtonElement>('.email-actions button[type="button"]')!.click();
+    fixture.detectChanges();
+    expect(root.querySelector('.email-editor')).toBeNull();
+  });
+});
+
 describe('UserPage account cancellation', () => {
   let page: UserPage;
   let alerts: AlertRecord[];
@@ -37,7 +73,8 @@ describe('UserPage account cancellation', () => {
     logout: ReturnType<typeof vi.fn>;
   };
   let userService: {
-    requestAccountDeletionCode: ReturnType<typeof vi.fn>;
+    requestEmailChangeCode: ReturnType<typeof vi.fn>;
+    bindEmail: ReturnType<typeof vi.fn>;
     cancelBlinkerAccount: ReturnType<typeof vi.fn>;
   };
   let noticeService: {
@@ -50,7 +87,9 @@ describe('UserPage account cancellation', () => {
       email: string;
       nickname: string;
       avatar: null;
+      emailIsVirtual?: boolean;
     };
+    sessionEpoch: number;
     device: { list: string[] };
     userDataLoader: Subject<boolean>;
   };
@@ -62,11 +101,8 @@ describe('UserPage account cancellation', () => {
       logout: vi.fn().mockResolvedValue(undefined),
     };
     userService = {
-      requestAccountDeletionCode: vi.fn().mockResolvedValue({
-        purpose: 'account_deletion',
-        expiresIn: 125,
-        maskedEmail: 'p***@example.com',
-      }),
+      requestEmailChangeCode: vi.fn().mockResolvedValue(undefined),
+      bindEmail: vi.fn().mockResolvedValue(undefined),
       cancelBlinkerAccount: vi.fn().mockResolvedValue(deletedAccount),
     };
     noticeService = {
@@ -75,6 +111,7 @@ describe('UserPage account cancellation', () => {
       showToast: vi.fn().mockResolvedValue(undefined),
     };
     dataService = {
+      sessionEpoch: 3,
       user: {
         email: 'person@example.com',
         nickname: 'Person',
@@ -88,7 +125,6 @@ describe('UserPage account cancellation', () => {
         const alert: AlertRecord = {
           options,
           message: String(options.message ?? ''),
-          inputs: options.inputs ?? [],
           present: vi.fn().mockResolvedValue(undefined),
           dismiss: vi.fn().mockResolvedValue(undefined),
         };
@@ -112,213 +148,163 @@ describe('UserPage account cancellation', () => {
     vi.useRealTimers();
   });
 
-  it('uses server-derived delivery details and expiry for the countdown', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-08-21T00:00:00Z'));
-    dataService.user.email = '';
-    await page.showCancelAlert();
-
-    expect(alerts[0].options.inputs?.[0]).toMatchObject({
-      name: 'code',
-      type: 'text',
-      placeholder: 'D-123456',
-      attributes: { inputmode: 'text', maxlength: 8 },
-    });
-    await getButton(alerts[0], '发送/重发验证码').handler?.();
-
-    expect(userService.requestAccountDeletionCode).toHaveBeenCalledWith();
-    expect(alerts[0].message).toContain('p***@example.com');
-    expect(alerts[0].message).toContain('02:05');
-    expect(authService.loginWithEmailCode).not.toHaveBeenCalled();
-    expect(noticeService.showToast).toHaveBeenCalledWith('codeSent');
-
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(alerts[0].message).toContain('02:04');
+  it('derives the read-only identity from actual account data', () => {
+    expect(page.draftName).toBe('Person');
+    expect(page.draftEmail).toBe('person@example.com');
+    expect(page.avatar).toBe('');
+    expect(authService.logout).not.toHaveBeenCalled();
+    expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
   });
 
-  it('rejects empty and login-style codes before DELETE', async () => {
-    await page.showCancelAlert();
-    const confirm = getButton(alerts[0], '确认注销');
+  it('does not fabricate a verified security status or profile editing action', () => {
+    expect(page.securityMenuItems).toEqual([{
+      id: 'cancel-account',
+      title: '注销账号',
+      icon: 'fa-user-xmark',
+      danger: true,
+      showChevron: false,
+    }]);
+  });
 
-    await expect(confirm.handler?.({ code: ' ' })).resolves.toBe(false);
-    await expect(confirm.handler?.({ code: '654321' })).resolves.toBe(false);
+  it('updates read-only identity without writing account data', () => {
+    dataService.user.nickname = '  Another person  ';
+    dataService.user.email = ' another@example.com ';
+    dataService.userDataLoader.next(true);
 
-    expect(noticeService.showToast).toHaveBeenCalledWith(
-      '请输入 D- 开头并带 6 位数字的完整注销验证码',
-    );
+    expect(page.draftName).toBe('Another person');
+    expect(page.draftEmail).toBe('another@example.com');
+    expect(dataService.user.nickname).toBe('  Another person  ');
+    expect(dataService.user.email).toBe(' another@example.com ');
     expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
-    expect(authService.loginWithEmailCode).not.toHaveBeenCalled();
+  });
+
+  it('does not retain the previous account identity when the source is empty', () => {
+    dataService.user.nickname = '';
+    dataService.user.email = '';
+    dataService.userDataLoader.next(true);
+
+    expect(page.draftName).toBe('');
+    expect(page.draftEmail).toBe('');
+  });
+
+  it('requires both addresses and resets the two codes when the destination changes', async () => {
+    vi.useFakeTimers();
+    page.openEmailEditor();
+    page.changeNewEmail('New@Example.invalid');
+    await Promise.all([page.sendEmailCode('current'), page.sendEmailCode('current')]);
+    await page.sendEmailCode();
+    expect(userService.requestEmailChangeCode.mock.calls).toEqual([
+      ['new@example.invalid', 'current'], ['new@example.invalid'],
+    ]);
+    expect(page.remaining()).toEqual({ current: 60, new: 60 });
+    page.emailCode = '123456';
+    await page.bindEmail();
+    expect(userService.bindEmail).not.toHaveBeenCalled();
+    page.currentEmailCode = '654321';
+    page.changeNewEmail('other@example.invalid');
+    expect(page.emailCode).toBe('');
+    expect(page.currentEmailCode).toBe('');
+    expect(page.remaining()).toEqual({ current: 0, new: 0 });
+    page.emailCode = '234567';
+    page.currentEmailCode = '345678';
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledExactlyOnceWith('other@example.invalid', '234567', '345678');
+    expect(authService.logout).toHaveBeenCalledOnce();
+    expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
+  });
+
+  it('only verifies the new address when replacing a virtual email', async () => {
+    dataService.user.emailIsVirtual = true;
+    dataService.userDataLoader.next(true);
+    page.openEmailEditor();
+    page.changeNewEmail('real@example.invalid');
+    await page.sendEmailCode('current');
+    expect(userService.requestEmailChangeCode).not.toHaveBeenCalled();
+    page.emailCode = '000001';
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledExactlyOnceWith('real@example.invalid', '000001');
+    expect(authService.logout).toHaveBeenCalledOnce();
+    expect(page.editingEmail).toBe(false);
+  });
+
+  it('does not log out a replacement session after a delayed email change', async () => {
+    const changed = deferred<void>();
+    userService.bindEmail.mockReturnValueOnce(changed.promise);
+    page.openEmailEditor();
+    page.changeNewEmail('new@example.invalid');
+    page.emailCode = '000001';
+    page.currentEmailCode = '000002';
+    const binding = page.bindEmail();
+    await page.bindEmail();
+    expect(userService.bindEmail).toHaveBeenCalledOnce();
+    dataService.sessionEpoch++;
+    dataService.userDataLoader.next(false);
+    changed.resolve(undefined);
+    await binding;
+    expect(authService.logout).not.toHaveBeenCalled();
+    expect(page.newEmail).toBe('');
+    expect(page.currentEmailCode).toBe('');
+  });
+
+  it('requires the exact confirmation text without email or a stored code', async () => {
+    dataService.user.email = '';
+    await page.showCancelAlert();
+    const alert = alerts[0];
+    expect(alert.message).toContain('我确认要注销');
+    expect(alert.options.inputs?.[0]).toMatchObject({ name: 'confirmation', type: 'text' });
+    expect(alert.options.buttons).toHaveLength(2);
+    const confirm = getButton(alert, '确认注销');
+
+    for (const confirmation of ['', 'D-123456', '我确认要注销 ', '我确认注销']) {
+      await expect(confirm.handler?.({ confirmation })).resolves.toBe(false);
+    }
+    expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
     expect(authService.logout).not.toHaveBeenCalled();
   });
 
-  it('passes the full D-code and logs out only after DELETE succeeds', async () => {
+  it('submits once and logs out only after the service confirms deletion', async () => {
     const deletion = deferred<typeof deletedAccount>();
     userService.cancelBlinkerAccount.mockReturnValue(deletion.promise);
     await page.showCancelAlert();
-
-    const result = getButton(alerts[0], '确认注销').handler?.({
-      code: ' D-123456 ',
-    }) as Promise<boolean>;
-    await Promise.resolve();
-
-    expect(userService.cancelBlinkerAccount).toHaveBeenCalledWith('D-123456');
-    expect(authService.loginWithEmailCode).not.toHaveBeenCalled();
+    const confirm = getButton(alerts[0], '确认注销');
+    const data = { confirmation: '我确认要注销' };
+    const result = confirm.handler?.(data);
+    await expect(confirm.handler?.(data)).resolves.toBe(false);
+    expect(userService.cancelBlinkerAccount).toHaveBeenCalledExactlyOnceWith(data.confirmation);
     expect(authService.logout).not.toHaveBeenCalled();
-
     deletion.resolve(deletedAccount);
     await expect(result).resolves.toBe(true);
     expect(authService.logout).toHaveBeenCalledOnce();
   });
 
-  it('keeps a failed code for retry and never requests a replacement automatically', async () => {
-    userService.cancelBlinkerAccount
-      .mockRejectedValueOnce(gatewayError(409, 'ACCOUNT_DELETION_IN_PROGRESS'))
-      .mockResolvedValueOnce(deletedAccount);
+  it('never submits a previous account’s confirmation after a session change', async () => {
+    await page.showCancelAlert();
+    dataService.sessionEpoch++;
+    await getButton(alerts[0], '确认注销').handler?.({ confirmation: '我确认要注销' });
+    expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
+    expect(authService.logout).not.toHaveBeenCalled();
+  });
+
+  it('shows safe deletion failures and keeps the session for an explicit retry', async () => {
     await page.showCancelAlert();
     const confirm = getButton(alerts[0], '确认注销');
-
-    await expect(confirm.handler?.({ code: 'D-654321' })).resolves.toBe(false);
-    expect(authService.logout).not.toHaveBeenCalled();
-    expect(userService.requestAccountDeletionCode).not.toHaveBeenCalled();
-    expect(noticeService.showToast).toHaveBeenCalledWith(
-      '账号正在注销中，请保留当前验证码并稍后再次确认',
-    );
-
-    await expect(confirm.handler?.({ code: ' ' })).resolves.toBe(true);
-    expect(userService.cancelBlinkerAccount).toHaveBeenNthCalledWith(
-      2,
-      'D-654321',
-    );
-    expect(userService.requestAccountDeletionCode).not.toHaveBeenCalled();
-    expect(authService.logout).toHaveBeenCalledOnce();
-  });
-
-  it('keeps invalid and expired failures recoverable without clearing the session', async () => {
-    userService.cancelBlinkerAccount
-      .mockRejectedValueOnce(gatewayError(400, 'ACCOUNT_DELETION_CODE_INVALID'))
-      .mockRejectedValueOnce(gatewayError(410, 'ACCOUNT_DELETION_CODE_EXPIRED'))
-      .mockResolvedValueOnce(deletedAccount);
-    await page.showCancelAlert();
-    const confirm = getButton(alerts[0], '确认注销');
-
-    await expect(confirm.handler?.({ code: 'D-111111' })).resolves.toBe(false);
-    await expect(confirm.handler?.({ code: 'D-222222' })).resolves.toBe(false);
-    expect(authService.logout).not.toHaveBeenCalled();
-    expect(userService.requestAccountDeletionCode).not.toHaveBeenCalled();
-    expect(noticeService.showToast).toHaveBeenCalledWith(
-      '注销验证码错误，请检查 D- 前缀和 6 位数字',
-    );
-    expect(noticeService.showToast).toHaveBeenCalledWith(
-      '注销验证码已过期，请手动重新发送',
-    );
-
-    alerts[0].inputs[0]['value'] = 'D-222222';
-    userService.requestAccountDeletionCode.mockResolvedValueOnce({
-      purpose: 'account_deletion',
-      expiresIn: 47,
-      maskedEmail: 'n***@example.com',
-    });
-    await getButton(alerts[0], '发送/重发验证码').handler?.();
-    expect(userService.requestAccountDeletionCode).toHaveBeenCalledOnce();
-    expect(alerts[0].inputs[0]['value']).toBe('');
-    expect(alerts[0].message).toContain('n***@example.com');
-    expect(alerts[0].message).toContain('00:47');
-    await expect(confirm.handler?.({ code: 'D-333333' })).resolves.toBe(true);
-    expect(authService.logout).toHaveBeenCalledOnce();
-  });
-
-  it('honors Retry-After before allowing an explicit resend', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-08-21T00:00:00Z'));
-    userService.requestAccountDeletionCode
-      .mockRejectedValueOnce(new GatewayHttpError({
-        httpStatus: 429,
-        code: 'ACCOUNT_DELETION_CODE_RATE_LIMITED',
-        message: 'upstream internal diagnostic',
-        retryAfterSeconds: 37,
-      }))
-      .mockResolvedValueOnce({
-        purpose: 'account_deletion',
-        expiresIn: 90,
-        maskedEmail: 'n***@example.com',
-      });
-    await page.showCancelAlert();
-    const send = getButton(alerts[0], '发送/重发验证码');
-
-    await send.handler?.();
-    expect(alerts[0].message).toContain('00:37');
-    expect(noticeService.showToast).toHaveBeenCalledWith(
-      '请求过于频繁，请在 37 秒后重试',
-    );
-    expect(noticeService.showToast).not.toHaveBeenCalledWith(
-      'upstream internal diagnostic',
-    );
-
-    await send.handler?.();
-    expect(userService.requestAccountDeletionCode).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(37_000);
-    await send.handler?.();
-    expect(userService.requestAccountDeletionCode).toHaveBeenCalledTimes(2);
-    expect(alerts[0].message).toContain('n***@example.com');
-    expect(alerts[0].message).toContain('01:30');
-  });
-
-  it('maps every stable deletion error without exposing server diagnostics', async () => {
-    const cases = [
+    for (const [code, expected] of [
       ['AUTH_TOKEN_MISSING', '当前登录状态无法验证，请重新登录后再试'],
-      ['INVALID_REQUEST', '注销请求无法处理，请更新应用后重试'],
-      ['ACCOUNT_DELETION_CODE_REQUIRED', '请输入完整的注销验证码'],
-      ['ACCOUNT_DELETION_CODE_INVALID', '注销验证码错误，请检查 D- 前缀和 6 位数字'],
-      [
-        'ACCOUNT_DELETION_CODE_PURPOSE_MISMATCH',
-        '该验证码不能用于账号注销，请手动重新发送注销验证码',
-      ],
-      [
-        'ACCOUNT_DELETION_CODE_ACCOUNT_MISMATCH',
-        '该验证码不属于当前账号，请手动重新发送注销验证码',
-      ],
-      [
-        'ACCOUNT_DELETION_CODE_EMAIL_MISMATCH',
-        '该验证码与当前账号邮箱不匹配，请手动重新发送注销验证码',
-      ],
-      ['ACCOUNT_DELETION_CODE_EXPIRED', '注销验证码已过期，请手动重新发送'],
-      ['ACCOUNT_DELETION_CODE_CONSUMED', '注销验证码已使用，请手动重新发送'],
-      [
-        'ACCOUNT_DELETION_IN_PROGRESS',
-        '账号正在注销中，请保留当前验证码并稍后再次确认',
-      ],
-      [
-        'ACCOUNT_DELETION_CODE_RATE_LIMITED',
-        '注销验证码请求过于频繁，请稍后重试',
-      ],
-      ['ACCOUNT_DELETION_EMAIL_UNAVAILABLE', '当前账号邮箱无法用于注销验证'],
-      [
-        'ACCOUNT_DELETION_EMAIL_DELIVERY_UNAVAILABLE',
-        '邮件服务暂时不可用，请稍后重试',
-      ],
-      ['BODY_TOO_LARGE', '注销请求无法处理，请更新应用后重试'],
-    ];
-    await page.showCancelAlert();
-    const confirm = getButton(alerts[0], '确认注销');
-
-    for (const [code, expectedMessage] of cases) {
-      userService.cancelBlinkerAccount.mockRejectedValueOnce(
-        new GatewayHttpError({
-          httpStatus: 400,
-          code,
-          message: 'upstream internal diagnostic',
-        }),
-      );
-      await expect(confirm.handler?.({ code: 'D-123456' })).resolves.toBe(false);
-      expect(noticeService.showToast).toHaveBeenLastCalledWith(expectedMessage);
+      ['AUTH_TOKEN_EXPIRED', '登录已过期，请重新登录后再试'],
+      ['ACCOUNT_DELETION_CONFIRMATION_INVALID', '请输入「我确认要注销」'],
+      ['ACCOUNT_DELETION_DEVICES_BOUND', '账号中还有绑定设备，请先解绑全部设备。'],
+      ['ACCOUNT_DELETION_IN_PROGRESS', '账号正在注销中，请稍后重试。'],
+      ['UNKNOWN', '账号注销暂未完成，请稍后重试。'],
+    ]) {
+      userService.cancelBlinkerAccount.mockRejectedValueOnce(gatewayError(400, code));
+      await expect(confirm.handler?.({ confirmation: '我确认要注销' })).resolves.toBe(false);
+      expect(noticeService.showToast).toHaveBeenLastCalledWith(expected);
     }
 
     expect(authService.logout).not.toHaveBeenCalled();
-    expect(userService.requestAccountDeletionCode).not.toHaveBeenCalled();
-    expect(noticeService.showToast).not.toHaveBeenCalledWith(
-      'upstream internal diagnostic',
-    );
+    await expect(confirm.handler?.({ confirmation: '' })).resolves.toBe(false);
+    await expect(confirm.handler?.({ confirmation: '我确认要注销' })).resolves.toBe(true);
+    expect(authService.logout).toHaveBeenCalledOnce();
   });
 
   it('blocks cancellation while the account still has devices', async () => {
@@ -326,7 +312,6 @@ describe('UserPage account cancellation', () => {
     await page.showCancelAlert();
 
     expect(alerts[0].options.header).toBe('暂时无法注销');
-    expect(userService.requestAccountDeletionCode).not.toHaveBeenCalled();
     expect(userService.cancelBlinkerAccount).not.toHaveBeenCalled();
     expect(authService.loginWithEmailCode).not.toHaveBeenCalled();
   });

@@ -37,9 +37,11 @@ export class BleDirectCrypto {
     return new Uint8Array(await this.webCrypto.subtle.digest('SHA-256', bytes(concat(...parts))));
   }
 
-  async adminFingerprint(controllerId: Uint8Array, controllerSecret: Uint8Array): Promise<Uint8Array> {
+  async adminFingerprint(controllerId: Uint8Array, controllerSecret: Uint8Array, credentialVersion = 1): Promise<Uint8Array> {
+    if (!Number.isInteger(credentialVersion) || credentialVersion < 1 || credentialVersion > 0xffffffff)
+      throw new Error('BLE_DIRECT_CREDENTIAL_VERSION_INVALID');
     const version = new Uint8Array(4);
-    new DataView(version.buffer).setUint32(0, 1, false);
+    new DataView(version.buffer).setUint32(0, credentialVersion, false);
     return this.sha256(text.encode('blinker/direct-admin/fingerprint/v1'), Uint8Array.of(0),
       controllerId, version, controllerSecret);
   }
@@ -109,13 +111,18 @@ export class BleDirectCrypto {
   async x25519(): Promise<{
     publicKey: Uint8Array;
     sharedSecret(remotePublicKey: Uint8Array): Promise<Uint8Array>;
+    clear?(): void;
   }> {
-    let pair: CryptoKeyPair;
+    let pair: CryptoKeyPair | undefined;
     try {
       pair = await this.webCrypto.subtle.generateKey(
         { name: 'X25519' }, false, ['deriveBits'],
       ) as CryptoKeyPair;
-    } catch {
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && 'name' in error
+        && error.name === 'NotSupportedError') {
+        return this.portableX25519();
+      }
       throw new Error('BLE_DIRECT_X25519_UNAVAILABLE');
     }
     const publicKey = new Uint8Array(await this.webCrypto.subtle.exportKey('raw', pair.publicKey));
@@ -130,18 +137,52 @@ export class BleDirectCrypto {
         }
         let remote: CryptoKey;
         try {
+          if (!pair) throw new Error();
+          const privateKey = pair.privateKey;
           remote = await this.webCrypto.subtle.importKey(
             'raw', bytes(remotePublicKey), { name: 'X25519' }, false, [],
           );
           const secret = new Uint8Array(await this.webCrypto.subtle.deriveBits({
             name: 'X25519', public: remote,
-          }, pair.privateKey, 256));
+          }, privateKey, 256));
           if (!nonZero(secret)) throw new Error();
           return secret;
         } catch {
           throw new Error('BLE_DIRECT_X25519_FAILED');
         }
       },
+      clear: () => { pair = undefined; },
+    };
+  }
+
+  private async portableX25519() {
+    // Keep the same Noise suite on WebViews without native X25519 support.
+    const { x25519 } = await import('@noble/curves/ed25519.js');
+    const privateKey = this.random(32);
+    let publicKey: Uint8Array;
+    try {
+      publicKey = x25519.getPublicKey(privateKey);
+    } catch {
+      privateKey.fill(0);
+      throw new Error('BLE_DIRECT_X25519_FAILED');
+    }
+    let cleared = false;
+    return {
+      publicKey,
+      sharedSecret: async (remotePublicKey: Uint8Array): Promise<Uint8Array> => {
+        if (remotePublicKey.length !== 32 || !nonZero(remotePublicKey)) {
+          throw new Error('BLE_DIRECT_REMOTE_KEY_INVALID');
+        }
+        try {
+          if (cleared) throw new Error();
+          const secret = x25519.getSharedSecret(privateKey, remotePublicKey);
+          if (secret.length !== 32 || !nonZero(secret)) throw new Error();
+          return secret;
+        } catch {
+          throw new Error('BLE_DIRECT_X25519_FAILED');
+        }
+      },
+      clear: () => { privateKey.fill(0); cleared = true; },
     };
   }
 }
@@ -204,9 +245,15 @@ export class NoiseNnInitiator {
     }
     const remote = message.slice(0, 32);
     await this.mixEphemeral(remote);
-    const shared = await this.ephemeral.sharedSecret(remote);
-    await this.mixKey(shared);
-    shared.fill(0);
+    let shared: Uint8Array | undefined;
+    try {
+      shared = await this.ephemeral.sharedSecret(remote);
+      await this.mixKey(shared);
+    } finally {
+      shared?.fill(0);
+      this.ephemeral.clear?.();
+      this.ephemeral = undefined;
+    }
     const payload = await this.decryptAndHash(message.slice(32));
     const split = await this.crypto.hkdf(this.chainingKey, new Uint8Array(), new Uint8Array(), 64);
     this.sendKey = split.slice(0, 32);
@@ -242,6 +289,7 @@ export class NoiseNnInitiator {
     this.sendKey?.fill(0);
     this.receiveKey?.fill(0);
     this.handshakeKey = this.sendKey = this.receiveKey = undefined;
+    this.ephemeral?.clear?.();
     this.ephemeral = undefined;
     this.state = 'failed';
   }
@@ -376,6 +424,13 @@ export class DirectSecureInitiator {
     );
     material.fill(0);
     return session;
+  }
+
+  // Only the explicit registration consumer copies this non-secret context.
+  // Never derive a second binding or expose the session keys.
+  copyRegistrationBinding(): Uint8Array {
+    if (!nonZero(this.binding)) throw new Error('BLE_DIRECT_SESSION_CLOSED');
+    return this.binding.slice();
   }
 
   async encrypt(plaintext: Uint8Array): Promise<Uint8Array> {

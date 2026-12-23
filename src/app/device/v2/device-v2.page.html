@@ -1,5 +1,5 @@
-@if (!embedded) {
-<ion-header>
+@if (!embedded && !showOriginal) {
+<ion-header class="control-page-header">
   <ion-toolbar color="transparent">
     <ion-buttons slot="start">
       <ion-back-button text="" defaultHref="/home/device"></ion-back-button>
@@ -14,7 +14,7 @@
         <ion-button
           aria-label="设备接入设置"
           [routerLink]="['/device', device.deviceName, 'settings']"
-        ><i class="fa-light fa-gear"></i></ion-button>
+        ><i class="fa-light fa-gear" aria-hidden="true"></i></ion-button>
       </ion-buttons>
     }
 
@@ -22,23 +22,59 @@
 </ion-header>
 }
 
-<ion-content [fullscreen]="true" [scrollY]="!customPanel">
-  <main class="v2-content content-under-header" [class.custom-panel-view]="!!customPanel">
+<ion-content [fullscreen]="true" [scrollY]="!customPanel || !!panelEditSession">
+  <main class="v2-content" [class.content-under-header]="!showOriginal"
+    [class.original-content]="showOriginal" [class.custom-panel-view]="!!customPanel && !panelEditSession">
 
-    @if (error) {
-      <section class="notice error">
+    @if (panelEditSession; as session) {
+      <app-panel-editor [embeddedSession]="session" [liveSnapshot]="snapshot" [hostRevision]="panelRevision"
+        [editingActive]="viewActive" (changed)="panelEditChanged.emit()" (saved)="acceptPanelEdit($event)" />
+    } @else {
+
+    <small class="client-timing" hidden data-client-timing-page="control" [attr.data-client-timings]="timingJson">{{ timingText }}</small>
+
+    @if (showingSavedPanel && !showOriginal) {
+      <section class="notice connection-note" role="status">
+        <i class="fa-light fa-link-slash" aria-hidden="true"></i>
+        <div>
+          <strong>{{ refreshingPanel ? '正在同步设备' : '设备暂未连接' }}</strong>
+          <p>{{ offlineHint }}</p>
+        </div>
+        <button type="button" (click)="retry()" [disabled]="refreshingPanel">
+          {{ refreshingPanel ? '连接中' : '重新连接' }}
+        </button>
+      </section>
+    } @else if (error && !showOriginal && (layout || customPanel) && !snapshot.accessInvalidated) {
+      <section class="notice error" role="alert">
         <span>{{ error }}</span>
         <ion-button size="small" fill="clear" (click)="retry()">重试</ion-button>
       </section>
     }
 
-    @if (telemetryError) {
-      <section class="notice">
-        <span>实时数据已降级：{{ telemetryError }}</span>
+    @if (telemetryError && !showOriginal && telemetryError !== error && !showingSavedPanel && !snapshot.accessInvalidated && (layout || customPanel)) {
+      <section class="notice" role="status">
+        <span>{{ telemetryError }}</span>
       </section>
     }
 
-    @if (layoutStale && !customMode) {
+    @if (legacyRecord && !showOriginal && !device.config.isShared && !snapshot.accessInvalidated && !customMode) {
+      <section class="notice">
+        @if (hasOriginal) {
+          <ion-button size="small" fill="clear" [disabled]="editingOriginal || !originalThemeAvailable" (click)="useModern ? selectOriginalTheme() : selectModernTheme()">
+            {{ useModern ? '查看旧界面' : '切换新版界面' }}
+          </ion-button>
+        } @else if (canOpenBlankOriginal) {
+          <ion-button size="small" fill="clear" (click)="selectOriginalTheme()">
+            打开旧界面编辑器
+          </ion-button>
+        } @else {
+          <span>{{ hasLegacyLayout(legacyRecord) ? '旧界面暂时无法读取，先显示新版界面。' : '已关联旧设备资料' }}</span>
+        }
+        <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a>
+      </section>
+    }
+
+    @if (layoutStale && !customMode && !showOriginal) {
       <section class="notice">
         <span>{{ layoutStaleText }}</span>
         <ion-button
@@ -50,9 +86,45 @@
       </section>
     }
 
-    @if (customPanel) {
-      <app-custom-panel-frame [document]="customPanel" [cards]="panelCards" [interactive]="!readOnly"
-        [readOnlyScroll]="readOnly" [active]="viewActive" (action)="onPanelAction($event)" />
+    @if (snapshot.accessInvalidated) {
+      <section class="empty connection-empty" role="status">
+        <i class="fa-light fa-lock-keyhole" aria-hidden="true"></i>
+        <strong>暂时无法访问这台设备</strong>
+        <p>{{ offlineHint }}</p>
+        <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
+      </section>
+    } @else if (showOriginal && originalContext) {
+      <app-imported-layout [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
+        [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
+        [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
+        [endpoints]="legacyRecord?.previewOnly ? [] : originalEndpoints"
+        [editable]="!legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canEdit && device.config.canEditConsole !== false"
+        [controlEnabled]="!savedCanvasReadOnly && !legacyRecord?.previewOnly && !legacyRecord?.snapshot?.disabled && canControl"
+        [pending]="pending" [errors]="fieldErrors" [hiddenKeys]="device.config.hiddenEndpointKeys || []"
+        [controlScope]="controlScope" (control)="onOriginalCommand($event)" (editingChange)="editingOriginal = $event">
+        <ion-back-button originalBack text="" defaultHref="/home/device" aria-label="返回"></ion-back-button>
+        <div originalState class="original-state">
+          @if (legacyRecord?.previewOnly) {
+            <button type="button" (click)="refreshOriginal()" [disabled]="refreshingOriginal || editingOriginal">
+              {{ refreshingOriginal ? '读取中' : '本机预览 · 重新读取' }}
+            </button>
+          } @else if (savedCanvasReadOnly) {
+            本机预览 · 仅查看
+          } @else if (showOriginalReconnect) {
+            <button type="button" (click)="reconnectOriginal()" [attr.aria-label]="stateLabel + '，重新连接设备'">({{ stateLabel }} · 重连)</button>
+          } @else { ({{ stateLabel }}) }
+        </div>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">切换新版界面</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="themePickerRequested.emit()">设备主题</button>
+        <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
+        <div originalInfo class="original-links">
+          <p>{{ device.config.customName }} · {{ stateLabel }}</p>
+          @if (legacyRecord) { <a [routerLink]="legacyPath(legacyRecord)">查看旧设备资料</a> }
+        </div>
+      </app-imported-layout>
+    } @else if (customPanel) {
+      <app-custom-panel-frame [document]="customPanel" [cards]="panelCards" [interactive]="canControl"
+        [readOnlyScroll]="!canControl" [active]="viewActive" (action)="onPanelAction($event)" />
     } @else if (customMode) {
       <section class="empty">
         <p>{{ canEdit ? '还没有自定义界面，创建后即可在这里使用。' : '还没有自定义界面，请联系设备所有者配置。' }}</p>
@@ -63,29 +135,31 @@
 
       </section>
     } @else if (!layout) {
-      <section class="empty">
+      <section class="empty connection-empty" role="status">
         @if (waitingForCapabilities) {
-          <ion-spinner name="crescent"></ion-spinner>
-          <p>正在获取设备能力…</p>
-        } @else if (error) {
-          <p>暂时无法读取已保存的组件面板。</p>
+          <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
+          <p>正在加载设备面板…</p>
         } @else {
-          <p>设备能力尚未就绪，连接设备后将自动适配组件。</p>
+          <i class="fa-light fa-link-slash" aria-hidden="true"></i>
+          <strong>{{ snapshot.manifestAccepted ? '暂时无法显示面板' : '暂时连不上设备' }}</strong>
+          <p>{{ offlineHint }}</p>
+          <ion-button shape="round" (click)="retry()">重新连接</ion-button>
         }
+        <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
 
       </section>
     } @else {
-      @if (telemetryActive) {
-        <section class="summary telemetry-summary" aria-label="实时数据来源与实际间隔">
-          <span>{{ telemetrySummary }}</span>
-          <span>仅本页可见时更新</span>
-        </section>
-      }
-
       <app-page-layout-panel [cards]="panelCards" [interactive]="!readOnly"
         (action)="onPanelAction($event)"></app-page-layout-panel>
 
-      <section class="live-fields" aria-label="本页实时数据">
+      @if (telemetryActive) {
+      <details class="live-data">
+        <summary>
+          <span class="live-data-title">实时数据</span>
+          <span class="telemetry-summary" aria-label="实时数据来源与实际间隔">{{ telemetrySummary }}</span>
+        </summary>
+        <p class="live-data-hint">仅本页可见时更新</p>
+        <section class="live-fields" aria-label="本页实时数据">
         @for (widget of widgets; track widget.widgetId) {
           @if (endpoint(widget); as field) {
             @if (telemetryField(field); as live) {
@@ -103,7 +177,9 @@
             }
           }
         }
-      </section>
+        </section>
+      </details>
+      }
 
       @if (lastEvent) {
         <section class="event">
@@ -113,5 +189,6 @@
       }
     }
 
+    }
   </main>
 </ion-content>

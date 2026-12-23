@@ -48,6 +48,7 @@ export interface CurrentUser {
   id: string;
   nickname: string | null;
   email: string;
+  email_is_virtual?: boolean;
   phone: string | null;
   avatar: string | null;
   subscription_plan: GatewaySubscriptionPlan | null;
@@ -59,12 +60,6 @@ export interface CurrentUser {
   entitlements: GatewayEntitlements;
 
   [key: string]: unknown;
-}
-
-export interface AccountDeletionCodeData {
-  purpose: 'account_deletion';
-  expiresIn: number;
-  maskedEmail: string;
 }
 
 export interface DeviceKeyContext {
@@ -107,6 +102,8 @@ export interface DeviceRemovalResponse {
     brokerCleanupPending: boolean;
     realtimeRefreshPending: boolean;
     localAccess: 'not_confirmed';
+    registrationProduct?: 'cloud' | 'ble_direct' | null;
+    rootDisposition?: 'retained_for_other_registration' | 'not_confirmed';
   };
 }
 
@@ -160,12 +157,26 @@ export interface AccountConnectionResponse {
   wire: 'bbp2';
   protocolVersion: 2;
   transport: 'tcp' | 'websocket';
-  shard: { shard_id: number; route_version: number };
+  shard: { shard_id: number; route_version: number } | { shard_id: null; route_version: null };
 }
+
+export type WiFiProvCreateMode = 'instance-v1';
 
 export interface DeviceInstanceResolveResponse {
   status: number;
-  data: { device: DeviceKeyLogicalDevice | null };
+  data: { device: DeviceKeyLogicalDevice | null; wifiProvCreate?: WiFiProvCreateMode; wifiProvPending?: 'wifi' | 'ble' };
+}
+
+/** Separate from a provisioning RPC result; an observation never confirms a WiFi write. */
+export interface WiFiProvCloudReadResult {
+  device: DeviceKeyContext & { state: 'active'; cloudEnabled: true };
+  observation: {
+    kind: 'online' | 'unconfirmed' | 'unavailable';
+    observedAt: number;
+    deviceInstanceId: string | null;
+    issuedAt: number | null;
+    stateUpdatedAt: number | null;
+  };
 }
 
 export interface DeviceCloudEnableResponse {
@@ -220,6 +231,8 @@ export interface DeviceV2ShareInvitation {
 
 export interface DeviceV2OwnerShares {
   logicalDeviceId: string;
+  supportsGrantVersionCheck?: true;
+  canGrantConsoleEdit?: boolean;
 
   shares: DeviceV2ShareGrant[];
   invitations: DeviceV2ShareInvitation[];

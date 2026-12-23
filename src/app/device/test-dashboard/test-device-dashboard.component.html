@@ -18,7 +18,18 @@
     </div>
   </section>
 
-  @if (error) { <p class="debug-error" role="alert">{{ error }}</p> }
+  @if (unavailable) {
+    <aside class="connection-hint" role="status">设备访问权限已变化，请返回设备列表刷新。</aside>
+  } @else {
+  @if (showingNotice) {
+    <aside class="connection-hint" role="status">
+      <div>
+        <strong>{{ connectionHint }}</strong>
+        <span>{{ metrics.length ? '可查看设备功能，连接后再查看数据和操作。' : '连接后可查看数据和操作设备。' }}</span>
+      </div>
+      <button type="button" [disabled]="refreshing" (click)="refresh()">{{ refreshing ? '连接中…' : '重新连接' }}</button>
+    </aside>
+  } @else if (error) { <p class="debug-error" role="alert">{{ error }}</p> }
 
   <section class="detail-section interface-section">
     <div class="section-title"><span>界面配置</span></div>
@@ -49,15 +60,17 @@
   <section class="detail-section">
     <div class="section-title">
       <div>
-        <span>实时数据</span>
-        <button type="button" (click)="refresh()">
+        <span>{{ showingNotice ? '设备功能' : '实时数据' }}</span>
+        @if (!showingNotice) {
+        <button type="button" [disabled]="refreshing" (click)="refresh()">
           <i class="fa-light fa-rotate-right"></i>
           {{ refreshedAt | date:'HH:mm:ss' }}
         </button>
+        }
       </div>
     </div>
     <div class="metric-table">
-      <table aria-label="设备实时数据">
+      <table [attr.aria-label]="showingNotice ? '设备功能' : '设备实时数据'">
         <tbody>
           @for (metric of metrics; track metric.key) {
             <tr>
@@ -66,8 +79,9 @@
                 <span>{{ metric.value }}</span>@if (metric.unit) { <span class="metric-unit">{{ metric.unit }}</span> }
               </td>
             </tr>
+          } @empty {
+            <tr><td colspan="2">{{ showingNotice ? '连接后显示设备数据' : '暂无数据' }}</td></tr>
           }
-
         </tbody>
       </table>
     </div>
@@ -77,7 +91,7 @@
     <div class="info-card">
       <div>
         <span>连接方式</span>
-        <strong>{{ device.config.mode === 'ble' ? 'Bluetooth LE' : 'MQTT' }}</strong>
+        <strong>{{ transportLabel }}</strong>
       </div>
       <div>
         <span>设备 ID</span>
@@ -95,5 +109,5 @@
     </div>
   </aside>
   }
-
+  }
 </main>

@@ -11,6 +11,8 @@ export interface DeviceCatalogItem {
 }
 
 const PREFIX = 'blinker-v2-catalog:';
+// Match DeviceV2ManifestCache without importing the service (it depends on DataService).
+const MANIFEST_PREFIX = 'blinker-v2-manifest:';
 const MAX_ENTRIES = 256;
 const MAX_BYTES = 128 * 1024;
 const encoder = new TextEncoder();
@@ -30,16 +32,47 @@ export function saveDeviceCatalog(scope: DeviceV2AccountScope, inventory: Device
     const entries = project(inventory);
     const encoded = entries && JSON.stringify({ version: 1, ...scope, entries });
     // A complete but unsupported/oversized snapshot must not resurrect an older directory.
-    if (!encoded || encoder.encode(encoded).length > MAX_BYTES) localStorage.removeItem(key(scope));
-    else localStorage.setItem(key(scope), encoded);
+    if (!entries || !encoded || encoder.encode(encoded).length > MAX_BYTES) {
+      localStorage.removeItem(key(scope));
+      return;
+    }
+    retireOwnerManifests(scope, entries);
+    localStorage.setItem(key(scope), encoded);
   } catch {
     // Quota/privacy failure must not leave a previously revoked directory restorable.
-    removeDeviceCatalog(scope);
+    try { localStorage.removeItem(key(scope)); } catch { /* Optional display cache. */ }
+  }
+}
+
+// A cold start may not have opened these devices yet. Only compare validated
+// owner rows: share-only refreshes preserve them even if the owner request failed.
+function retireOwnerManifests(scope: DeviceV2AccountScope, entries: DeviceCatalogItem[]): void {
+  const retired = new Set((loadDeviceCatalog(scope) ?? [])
+    .filter(row => !row.shared).map(row => row.device.logicalDeviceId));
+  for (const row of entries) {
+    if (!row.shared && row.state === 'active') retired.delete(row.device.logicalDeviceId);
+    else retired.add(row.device.logicalDeviceId);
+  }
+  const prefix = deviceV2AccountStoragePrefix(MANIFEST_PREFIX, scope);
+  for (const id of retired) {
+    try { localStorage.removeItem(prefix + encodeURIComponent(id)); } catch { /* Continue with other IDs. */ }
   }
 }
 
 export function removeDeviceCatalog(scope: DeviceV2AccountScope): void {
   try { localStorage.removeItem(key(scope)); } catch { /* Optional display cache. */ }
+  // Logout also covers orphan manifests whose directory was evicted or corrupt.
+  try {
+    const prefix = deviceV2AccountStoragePrefix(MANIFEST_PREFIX, scope);
+    const keys: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const name = localStorage.key(i);
+      if (name?.startsWith(prefix)) keys.push(name);
+    }
+    for (const name of keys) {
+      try { localStorage.removeItem(name); } catch { /* Continue with other IDs. */ }
+    }
+  } catch { /* Optional display cache. */ }
 }
 
 function key(scope: DeviceV2AccountScope): string {

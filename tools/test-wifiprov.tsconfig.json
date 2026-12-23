@@ -1,0 +1,13 @@
+{
+  "extends": "../tsconfig.spec.json",
+  "compilerOptions": {
+    "rootDir": "../..",
+    "types": ["vitest/globals", "node"],
+    "typeRoots": ["../node_modules/@types", "../node_modules/.pnpm/node_modules/@types", "../node_modules"],
+    "paths": {
+      "@capacitor/core": ["node_modules/@capacitor/core/types/index.d.ts"],
+      "capacitor-wifiprov": ["../capacitor-wifiprov/src/index.ts"]
+    }
+  },
+  "files": []
+}

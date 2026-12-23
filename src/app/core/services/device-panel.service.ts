@@ -1,7 +1,7 @@
 import { parseCustomPanel, type CustomPanelDocument, type PanelMode } from '../device-v2/custom-panel';
 import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 import { API } from '../../configs/api.config';
 import { LegacyBinding, readLegacyPanel, writeLegacyPanel } from '../device-v2/legacy-panel';
 import { PanelDocument } from '../device-v2/panel-document';
@@ -35,7 +35,8 @@ export class DevicePanelService {
     const panelId = await this.panelId(device);
 
     try {
-      const response = await firstValueFrom(this.http.get<{ data: DevicePanelRecord }>(API.DEVICE_PANEL(panelId)));
+      const response = await firstValueFrom(this.http.get<{ data: DevicePanelRecord }>(API.DEVICE_PANEL(panelId))
+        .pipe(timeout({ first: 8000 })));
 
       return this.validate(response.data, panelId, device);
     } catch (error) {
@@ -62,7 +63,8 @@ export class DevicePanelService {
       return this.validate({ panelId, revision: expectedRevision + 1, panel, createdAt: timestamp, updatedAt: timestamp }, panelId, device);
     }
 
-    const response = await firstValueFrom(this.http.put<{ data: DevicePanelRecord }>(API.DEVICE_PANEL(panelId), { expectedRevision, panel }));
+    const response = await firstValueFrom(this.http.put<{ data: DevicePanelRecord }>(API.DEVICE_PANEL(panelId),
+      { expectedRevision, panel }).pipe(timeout({ first: 8000 })));
 
     return this.validate(response.data, panelId, device);
   }

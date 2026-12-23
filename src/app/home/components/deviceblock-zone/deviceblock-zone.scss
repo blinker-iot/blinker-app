@@ -13,7 +13,10 @@
 }
 
 .room-slide {
-  display: block;
+  box-sizing: border-box;
+  padding-inline: var(--room-slide-inset, 0px);
+  display: flex;
+  flex-direction: column;
   width: 100%;
   min-height: 100%;
   backface-visibility: hidden;
@@ -41,4 +44,10 @@
 deviceblock-list {
   display: block;
   width: 100%;
+}
+.device-count {
+  padding: 9px 0 4px;
+  color: var(--blinker-text-tertiary);
+  font-size: 11px;
+  text-align: center;
 }

@@ -1,77 +1,330 @@
 @use '../../../../theme/ui-theme' as theme;
+@use '../../../device/v2/panel/panel-grid' as grid;
+@use '../../../../theme/settings-surface' as settings;
+@use '../../../../theme/control-page-chrome' as chrome;
+
+@include chrome.header;
 
 :host {
-  color: var(--blinker-text-primary);
+  @include settings.tokens;
+  background: var(--blinker-bg);
+}
+
+ion-content { --background: var(--blinker-bg); }
+
+main {
+  @include settings.page;
+  --section-main-display: flex;
+  --section-main-accent-opacity: 0;
+  --content-offset-gap: 0px;
+  gap: 10px;
+  padding-bottom: calc(32px + var(--ion-safe-area-bottom, 0px));
 }
 
 .hint {
-  margin: 0 0 20px;
+  margin: 0;
   color: var(--blinker-text-secondary);
-  font-size: 13px;
+  font-size: 0.875rem;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
+.name-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  .hint { min-width: 0; line-height: 1.4; }
+}
+.edit-names, .cancel-names, .save-names {
+  @include settings.button;
+  font-size: 0.875rem;
+  padding: 8px 12px;
+}
+.edit-names, .cancel-names { flex: 0 0 auto; max-width: 56%; }
+.save-names { width: 100%; }
+.names > p, .names > .connection-status { margin-top: 8px; }
+.connection-status {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  .hint { flex: 1 1 140px; min-width: 0; }
+}
+.reconnect { @include settings.button; min-height: 44px; }
+.alias {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+  padding: 0 12px 8px;
+  color: var(--blinker-text-secondary);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  input { @include settings.field; }
+}
+.other-alias { min-width: 0; }
+.other-alias .alias, .other-alias .state-names { padding-inline: 0; }
+.state-names {
+  padding: 0 12px;
+  margin-top: -6px;
+  font-size: .8125rem;
+  color: var(--blinker-text-secondary);
+  summary {
+    display: grid;
+    min-height: 46px;
+    grid-template-columns: auto minmax(0, 1fr) auto minmax(0, 1fr) 12px;
+    align-items: center;
+    gap: 6px;
+    list-style: none;
+    cursor: pointer;
+    &::-webkit-details-marker { display: none; }
+    &::after {
+      content: '';
+      width: 6px;
+      height: 6px;
+      border: solid currentColor;
+      border-width: 0 1.5px 1.5px 0;
+      transform: translateY(-2px) rotate(45deg);
+    }
+    &:focus-visible { outline: 2px solid var(--ion-color-primary); outline-offset: -2px; }
+  }
+  &[open] summary::after { transform: translateY(2px) rotate(225deg); }
+  .state-sample {
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    &:nth-child(2) { text-align: end; color: var(--ion-color-primary); }
+  }
+}
+.state-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 7rem), 1fr));
+  gap: 8px;
+  padding-bottom: 12px;
+  label { min-width: 0; display: grid; gap: 4px; }
+  input { @include settings.field; }
+}
+.component-item + .component-item { border-top: 1px solid var(--blinker-divider); }
+.style-message { padding: 0 12px 8px; scroll-margin-block: 8px; }
+
 .components {
+  @include settings.card;
+  padding: 0;
   overflow: hidden;
-  border: 1px solid var(--blinker-border);
-  border-radius: var(--blinker-radius-card);
-  background: var(--blinker-surface);
 }
 
 .row {
   display: flex;
   align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding-inline-end: 8px;
+}
 
-  & + .row { border-top: 1px solid var(--blinker-border); }
+// Let a long key use the full row instead of competing with the switch and button.
+.field-key {
+  display: block;
+  padding: 0 10px 8px;
+  overflow-wrap: anywhere;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--blinker-text-secondary);
 }
 
 .style {
+  @include settings.button;
   flex: 0 0 auto;
-  margin-right: 12px;
-  padding: 6px 12px;
-  border: 0;
-  border-radius: 999px;
-  background: var(--blinker-surface-muted);
-  color: var(--ion-color-primary);
-  font: inherit;
-  font-size: 12px;
-
-  &:disabled { opacity: 0.4; }
+  min-width: 64px;
+  margin: 0;
+  padding: 6px 8px;
+  font-size: 0.875rem;
+  max-width: 46%;
+  &:focus-visible { outline-offset: -3px; }
 }
 
 ion-toggle {
   display: block;
   flex: 1 1 auto;
   min-width: 0;
-  padding: 16px;
-  font-size: 14px;
+  // Ionic enforces content-box. 40px plus 4px each side gives a 48px target.
+  min-height: 40px;
+  padding: 4px 10px;
+  font-size: 0.9375rem;
+  line-height: 1.35;
 
   &::part(label) {
+    min-width: 0;
     white-space: normal;
     overflow-wrap: anywhere;
+  }
+  &:focus-within {
+    outline: 2px solid var(--ion-color-primary);
+    outline-offset: -4px;
+    border-radius: 12px;
   }
 }
 
 .empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  margin: 0;
   padding: 24px 16px;
   text-align: center;
   color: var(--blinker-text-secondary);
+  font-size: 0.875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .error {
-  margin-bottom: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: 0;
   color: var(--ion-color-danger);
-  font-size: 13px;
+  font-size: 0.875rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  > span { flex: 1 1 160px; min-width: 0; }
+}
+
+.retry { @include settings.button; flex: 0 0 auto; }
+.style-conflict {
+  display: grid;
+  gap: 12px;
+  padding: 12px 0;
+  overflow-wrap: anywhere;
+  .retry { min-height: 44px; white-space: normal; }
+}
+.save-status { margin: 0; color: var(--blinker-text-secondary); font-size: 0.875rem; line-height: 1.6; overflow-wrap: anywhere; }
+
+// This overlay is portaled outside the routed host. Opt in its chrome here,
+// but leave the preview and Inspector's three-theme tokens to the editor.
+.component-style-modal {
+  @include settings.tokens;
+  top: var(--editor-top, 0px);
+  height: var(--editor-height, 100%);
+  --width: min(100%, 720px);
+  --max-height: 100%;
+  --background: var(--blinker-bg);
+  --border-radius: 22px;
+  --transparent-page-header-height: 56px;
+  --transparent-page-content-top: calc(var(--ion-safe-area-top, 0px) + var(--transparent-page-header-height));
+  // Reserve a full-size focused input and its margins on short keyboards.
+  --preview-limit: min(calc(var(--editor-height, 100vh) * 0.4),
+    max(0px, calc(var(--editor-height, 100vh) - var(--transparent-page-content-top) - var(--ion-safe-area-bottom, 0px) - 80px)));
+}
+
+// Reserve the measured toolbar height even when the OS scales text to 200%.
+ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) ion-toolbar ion-title {
+  font-size: min(1.25rem, 8vw);
+}
+
+ion-header.control-page-header:not(.main-tab-header):not(.opaque-page-header) ion-toolbar ion-buttons ion-button.text-action {
+  width: auto;
+  max-width: 104px;
+  --padding-start: 8px;
+  --padding-end: 8px;
+  font-size: min(0.875rem, 20px);
+  white-space: normal;
+  &::part(native) { line-height: 1.4; white-space: normal; }
 }
 
 .editor {
   @include theme.ui-theme;
+  box-sizing: border-box;
   min-height: 100%;
-  padding: 0 16px 16px;
+  padding: 0 max(16px, var(--ion-safe-area-right, 0px)) calc(24px + var(--ion-safe-area-bottom, 0px)) max(16px, var(--ion-safe-area-left, 0px));
   background: var(--ui-bg);
+  color: var(--ui-ink);
+  font-family: var(--ui-font);
+  .hint, .save-status { color: var(--ui-muted); margin-block: 6px; }
+  .error, .validation-hint { color: var(--ui-alert); margin-block: 6px; }
+  .validation-hint { font-size: 0.875rem; line-height: 1.6; overflow-wrap: anywhere; }
 }
 
+// Keep the preview in flow, outside the properties scroller. The two areas
+// scroll independently when a tall widget or software keyboard needs space.
+.editor.content-under-header {
+  --section-main-background: var(--ui-bg);
+  --section-main-accent-opacity: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100%;
+  min-height: 0;
+  padding-top: var(--transparent-page-content-top);
+  padding-bottom: 0;
+  overflow: hidden;
+}
+.preview-area, .editor-fields {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scroll-padding: 8px;
+  &:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+}
+.preview-area {
+  // Use the existing keyboard-aware limit. An additional 35vh cap clips
+  // the safety note below a full-width two-row card on short phones.
+  max-height: min(264px, var(--preview-limit));
+  padding: 4px 0;
+  border-bottom: 1px solid var(--ui-line);
+}
+.editor-fields { padding: 4px 4px calc(12px + var(--ion-safe-area-bottom, 0px)); }
+.preview-inner {
+  max-width: grid.$page-max-width - 2 * grid.$page-inset;
+  margin-inline: auto;
+  .hint { margin: 2px 0 0; font-size: 0.8125rem; line-height: 1.3; }
+  strong { color: var(--ui-ink); margin-right: 8px; }
+}
 .editor-preview {
   display: block;
-  margin-bottom: 20px;
+  min-width: 0;
+  // WebView 80 ignores inert. A swipe starting on a read-only dial or
+  // colour wheel must scroll the preview even if its control uses touch-action: none.
+  pointer-events: none;
+}
+
+// In the compact four-column grid a two-column card uses only the left half.
+// Use the other half for the safety note without shrinking the touch targets.
+.preview-small {
+  max-width: min(100%, max(244px, 54vh), max(200px, calc(var(--editor-height, 100vh) * 0.72)));
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  > * { grid-area: 1 / 1; }
+  // Invert the compact grid height: rows * (width + 12px) / 4 - 12px.
+  // Reserve 8px padding and a 1px divider. Keep the safety note full size
+  // and allow scrolling instead of shrinking the card beyond readability.
+  .editor-preview {
+    max-width: max(160px, calc((min(264px, var(--preview-limit)) + 3px) * 4 / max(1, var(--preview-rows, 2)) - 12px));
+  }
+  .hint { align-self: center; justify-self: end; width: calc(50% - 6px); margin: 0; line-height: 1.2; }
+  strong { display: block; margin: 0 0 2px; }
+}
+
+@media (max-height: 379px) and (max-width: 539px) {
+  .preview-small { max-width: min(100%, 236px); }
+}
+
+@media (min-width: 540px) and (orientation: landscape), (min-width: 720px) {
+  .editor.content-under-header {
+    grid-template-columns: 46% minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    column-gap: 12px;
+  }
+  .preview-small { max-width: none; }
+  .preview-small .editor-preview { max-width: none; }
+  .preview-area {
+    max-height: none;
+    padding: 8px 12px calc(12px + var(--ion-safe-area-bottom, 0px)) 0;
+    border-right: 1px solid var(--ui-line);
+    border-bottom: 0;
+  }
 }

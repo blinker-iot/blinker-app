@@ -22,6 +22,7 @@
     position: relative;
     touch-action: pan-y;
     border-radius: 18px;
+    &.legacy-item { border-radius: 8px; }
     cursor: pointer;
 
     &.selected {
@@ -41,6 +42,15 @@
       outline-offset: 2px;
     }
   }
+}
+
+.registered-ble {
+  display: block;
+  width: 100%;
+  min-height: 40px;
+  background: transparent;
+  color: var(--ion-color-primary);
+  font-size: 13px;
 }
 
 .device-count {

@@ -8,6 +8,7 @@ import {
   DeviceV2Channel,
   DeviceV2RouteError,
   DeviceV2Session,
+  DeviceV2Store,
   DeviceV2TelemetryOperation,
   DeviceV2TelemetryStatusCode,
   bytesToHex,
@@ -19,6 +20,8 @@ import {
   hexToBytes,
   logicalDevicePeerId,
 } from './index';
+import { accountLogicalDevicePeerId } from '../../device-v2/account-peer-id';
+import { isLogicalDeviceReferenceId } from './logical-device-reference';
 
 const logicalDeviceId = 'device_01234567-89ab-cdef-0123-456789abcdef';
 const bleLogicalDeviceId = 'ble_ASNFZ4mrze8BI0VniavN7w';
@@ -121,10 +124,11 @@ function installServer(
     presence?: boolean;
     presenceRecovery?: boolean;
   } = {},
-): { stateBody: (body: Uint8Array) => void; manifestRequestCount: () => number } {
+): { stateBody: (body: Uint8Array) => void; presenceBody: (body: Uint8Array) => void; manifestRequestCount: () => number } {
   let serverSequence = 100;
   let manifestRequests = 0;
   let state = hexToBytes('a5000201000202030204a101f4');
+  let presence = hexToBytes('a200f401f6');
   const respond = (
     request: ReturnType<typeof decodeDeliveryBody>,
     kind: Bbp2MessageKind,
@@ -164,8 +168,7 @@ function installServer(
     }
     const request = decodeDeliveryBody(frame.body);
     if (request.messageKind === Bbp2MessageKind.PresenceControl) {
-      respond(request, Bbp2MessageKind.Presence, Bbp2FrameFlag.IsResponse,
-        hexToBytes('a200f401f6'));
+      respond(request, Bbp2MessageKind.Presence, Bbp2FrameFlag.IsResponse, presence);
     } else if (request.messageKind === Bbp2MessageKind.ManifestRequest) {
       manifestRequests += 1;
       if (options.dropFirstManifest && manifestRequests === 1) return;
@@ -203,11 +206,63 @@ function installServer(
   };
   return {
     stateBody: body => { state = body; },
+    presenceBody: body => { presence = body; },
     manifestRequestCount: () => manifestRequests,
   };
 }
 
 describe('DeviceV2Session', () => {
+  it('does not infer an opaque or UUID card from an unbound inbound peer even with the account adapter', async () => {
+    const id = 'device_ASNFZ4mrze8BI0VniavN7w', channel = new FakeChannel(); installServer(channel, { presence: true });
+    const store = new DeviceV2Store(undefined, undefined, isLogicalDeviceReferenceId);
+    const session = new DeviceV2Session(channel, store, { peerId: accountLogicalDevicePeerId });
+    await session.start();
+    channel.emit(encodeFrame({ kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 201,
+      body: encodeDeliveryBody({ peerKind: Bbp2RoutePeerKind.LogicalDevice, peerId: accountLogicalDevicePeerId(id),
+        messageKind: Bbp2MessageKind.Presence, messageFlags: 0, messageBody: hexToBytes('a200f50101') }) }));
+    expect(session.state).toBe('closed');
+    expect(store.snapshot(id).cloudReachable).toBeNull();
+    expect(store.snapshot(logicalDeviceId).cloudReachable).toBeNull();
+    expect(channel.published).toHaveLength(1);
+    await session.close();
+  });
+  it('keeps opaque Cloud routing opt-in, correlates ACK by exact request and peer, and preserves the original card on State notifications', async () => {
+    const id = 'device_ASNFZ4mrze8BI0VniavN7w';
+    const channel = new FakeChannel(); installServer(channel);
+    const store = new DeviceV2Store(undefined, undefined, isLogicalDeviceReferenceId);
+    const session = new DeviceV2Session(channel, store, { requestId: requestIds(), peerId: accountLogicalDevicePeerId });
+    await session.start();
+    await session.ensureReady(id);
+    expect(store.snapshot(id).manifestAccepted).toBe(true);
+    await expect(session.command(id, 'power', true)).resolves.toMatchObject({ acknowledgedSequence: expect.any(Number) });
+    channel.emit(encodeFrame({ kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 201,
+      body: encodeDeliveryBody({ peerKind: Bbp2RoutePeerKind.LogicalDevice, peerId: accountLogicalDevicePeerId(id),
+        messageKind: Bbp2MessageKind.Patch, messageFlags: Bbp2FrameFlag.IdMode,
+        messageBody: hexToBytes('a30000010302a101f5') }) }));
+    expect(store.snapshot(id).values['power']?.value).toBe(true);
+    expect(store.snapshot(logicalDeviceId).stateRevision).toBeNull();
+    const respond = channel.responder!;
+    channel.responder = payload => {
+      const frame = decodeFrame(payload), request = decodeDeliveryBody(frame.body);
+      if (request.messageKind !== Bbp2MessageKind.Command) return respond(payload);
+      channel.emit(encodeFrame({ kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 202,
+        body: encodeDeliveryBody({ ...request, peerId: new Uint8Array(16).fill(9), messageKind: Bbp2MessageKind.Ack,
+          messageFlags: Bbp2FrameFlag.IsResponse, messageBody: ackBody(frame.sequence) }) }));
+    };
+    await expect(session.command(id, 'power', false)).rejects.toMatchObject({
+      code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', stage: 'reply-invalid', publishAttempts: 1,
+    });
+    await session.close();
+    expect(store.snapshot(id).stateFresh).toBe(false);
+
+    const strictChannel = new FakeChannel(); installServer(strictChannel);
+    const strict = new DeviceV2Session(strictChannel);
+    await strict.start();
+    expect(() => strict.ensureReady(id)).toThrow('logical device identity');
+    expect(strictChannel.published).toHaveLength(1);
+    await strict.close();
+    expect(() => logicalDevicePeerId(id)).toThrow();
+  });
   it('a typed Internal telemetry renewal stays on the ready session without retrying or sending a Command', async () => {
     vi.useFakeTimers();
     const channel = new FakeChannel();
@@ -393,14 +448,111 @@ describe('DeviceV2Session', () => {
     await session.close();
   });
 
-  it.each(['internal', 'timeout', 'network'])('labels an unconfirmed Command as unknown after %s, without a fresh request', async failure => {
+  it.each(['notification', 'subscription'])('fences a pre-reconnect State page from %s before a single Command', async origin => {
+    const channel = new FakeChannel(), server = installServer(channel, { presence: true });
+    const session = new DeviceV2Session(channel, undefined, { requestId: requestIds() });
+    await session.start();
+    if (origin === 'notification') await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, { cloudReachable: true, cloudLastSeenAt: 100 });
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!;
+    let reads = 0, commands = 0;
+    channel.responder = async payload => {
+      const request = decodeDeliveryBody(decodeFrame(payload).body);
+      if (request.messageKind === Bbp2MessageKind.Command) ++commands;
+      if (request.messageKind === Bbp2MessageKind.StateRequest && ++reads === 1) {
+        if (origin === 'notification') {
+          for (const body of ['a200f4011865', 'a200f5011866']) channel.emit(encodeFrame({
+            kind: Bbp2MessageKind.Delivery, flags: Bbp2FrameFlag.IsResponse, sequence: 200,
+            body: presenceNotificationBody(hexToBytes(body)),
+          }));
+        } else {
+          session.store.applyPresence(logicalDeviceId, {cloudReachable:false,cloudLastSeenAt:101});
+          server.presenceBody(hexToBytes('a200f5011866'));
+          await session.subscribePresence(logicalDeviceId);
+        }
+        server.stateBody(hexToBytes('a5000301000202030204a101f5'));
+        channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:201,
+          body:encodeDeliveryBody({...request,messageKind:Bbp2MessageKind.StatePage,
+            messageFlags:Bbp2FrameFlag.IsResponse | Bbp2FrameFlag.IdMode,
+            messageBody:hexToBytes('a5000201000202030204a101f4')})}));
+        return;
+      }
+      return original(payload);
+    };
+    const fresh = session.refresh(logicalDeviceId);
+    const command = session.command(logicalDeviceId, 'power', true);
+    try {
+      await expect(Promise.all([fresh, command])).resolves.toHaveLength(2);
+      expect(reads).toBe(2); expect(commands).toBe(1);
+      expect(session.store.snapshot(logicalDeviceId)).toMatchObject({stateFresh:true,stateRevision:3});
+      expect(session.store.snapshot(logicalDeviceId).values['power'].value).toBe(true);
+      expect(server.manifestRequestCount()).toBe(1);
+    } finally { await session.close(); }
+  });
+
+  it.each([99, 100, 101])('does not restart a State read for stale/duplicate/unchanged online Presence at %i', async seen => {
+    const channel = new FakeChannel(); installServer(channel, {presence:true});
+    const session = new DeviceV2Session(channel, undefined, {requestId:requestIds()});
+    await session.start(); await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, {cloudReachable:true,cloudLastSeenAt:100});
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!; let reads = 0;
+    channel.responder = payload => {
+      if (decodeDeliveryBody(decodeFrame(payload).body).messageKind === Bbp2MessageKind.StateRequest) {
+        ++reads;
+        channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:200,
+          body:presenceNotificationBody(concat(hexToBytes('a200f501'),unsigned(seen)))}));
+      }
+      return original(payload);
+    };
+    try { await session.refresh(logicalDeviceId); expect(reads).toBe(1); }
+    finally { await session.close(); }
+  });
+
+  it('exhausts only the existing one State restart on repeated reconnects without sending a Command', async () => {
+    const channel = new FakeChannel(); installServer(channel, {presence:true});
+    const session = new DeviceV2Session(channel, undefined, {requestId:requestIds()});
+    await session.start(); await session.subscribePresence(logicalDeviceId);
+    session.store.applyPresence(logicalDeviceId, {cloudReachable:true,cloudLastSeenAt:100});
+    await session.ensureReady(logicalDeviceId);
+    const original = channel.responder!; let reads = 0, commands = 0;
+    channel.responder = payload => {
+      const request = decodeDeliveryBody(decodeFrame(payload).body);
+      if (request.messageKind === Bbp2MessageKind.Command) ++commands;
+      if (request.messageKind === Bbp2MessageKind.StateRequest) {
+        ++reads;
+        for (const [online, seen] of [[false,100+reads*2],[true,101+reads*2]] as const) {
+          channel.emit(encodeFrame({kind:Bbp2MessageKind.Delivery,flags:Bbp2FrameFlag.IsResponse,sequence:200,
+            body:presenceNotificationBody(concat(Uint8Array.of(0xa2,0x00,online?0xf5:0xf4,0x01),unsigned(seen)))}));
+        }
+      }
+      return original(payload);
+    };
+    const fresh = session.refresh(logicalDeviceId), command = session.command(logicalDeviceId,'power',true);
+    try {
+      await expect(Promise.all([fresh,command])).rejects.toMatchObject({code:Bbp2ErrorCode.StateConflict});
+      expect(reads).toBe(2); expect(commands).toBe(0);
+      expect(session.store.snapshot(logicalDeviceId).stateFresh).toBe(false);
+    } finally { await session.close(); }
+  });
+
+  it.each([
+    ['internal', 'route-internal', 1], ['timeout', 'reply-timeout', 2],
+    ['network', 'session-ended', 1], ['pending', 'publish-timeout', 1],
+    ['rejected', 'publish-rejected', 1],
+  ] as const)('labels an unconfirmed Command as unknown after %s, without a fresh request', async (failure, stage, publishAttempts) => {
     const channel = new FakeChannel(); installServer(channel, { commandError: Bbp2ErrorCode.Internal });
     const session = new DeviceV2Session(channel, undefined, { requestId: requestIds(), requestTimeoutMs: 5, routeRetries: 1 });
     await session.start(); await session.ensureReady(logicalDeviceId);
     if (failure !== 'internal') channel.responder = async () => {
       if (failure === 'network') await channel.close();
+      if (failure === 'pending') await new Promise<void>(() => {});
+      if (failure === 'rejected') throw Error('private native message');
     };
-    await expect(session.command(logicalDeviceId, 'power', true)).rejects.toMatchObject({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' });
+    const result = await session.command(logicalDeviceId, 'power', true).catch(error => error);
+    expect(result).toMatchObject({ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', stage, publishAttempts });
+    expect(JSON.stringify(result)).not.toContain('private');
     const commands = channel.published.filter(payload => {
       const frame = decodeFrame(payload);
       return frame.kind === Bbp2MessageKind.Route && decodeDeliveryBody(frame.body).messageKind === Bbp2MessageKind.Command;

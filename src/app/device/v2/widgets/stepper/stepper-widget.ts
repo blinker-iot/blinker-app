@@ -1,9 +1,10 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, OnDestroy, signal } from '@angular/core';
+import { Component, ElementRef, Input, OnDestroy, ViewChild, signal } from '@angular/core';
 
 import { UiIconComponent } from '../icon/ui-icon';
 import { RangeWidgetBase } from '../range-base';
 import { ValueTransitionDirective } from '../value-transition.directive';
+import { numeric, numericInput, quantize } from '../widget-kit';
 
 const SENT_MS = 1200;
 
@@ -19,22 +20,172 @@ const SENT_MS = 1200;
   host: { '[class.rowc]': 'rows === 1' },
 })
 export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy {
+  @Input() readOnly = false;
+  @ViewChild('numberInput') private numberInput?: ElementRef<HTMLInputElement>;
   readonly sent = signal(false);
+  numberEditing = false;
+  numberDraft = '';
+  numberInvalid = false;
+  numberComposing = false;
+  private numberStart = '';
   private sentTimer?: ReturnType<typeof setTimeout>;
+  private binding?: string;
+  lastStep = 0;
+  sendKeys: { id: string }[] = [];
 
   get hold(): boolean { return this.options.longPress !== false; }
   get showRange(): boolean { return this.options.showRange !== false; }
   get command(): boolean { return this.card.field.role === 'action'; }
 
+  // The range minimum is a starting point for gestures and stateless actions.
+  // It is not a device report, even when it happens to be zero.
+  private get missingReading(): boolean {
+    return !this.command && this.local() === null && numeric(this.card.value) === undefined;
+  }
+  get entryValue(): string { return this.missingReading ? '' : String(this.value); }
+  override get reading(): { text: string; unit: string } {
+    return this.missingReading ? { text: '—', unit: '' } : super.reading;
+  }
+
+  get inputBlocked(): boolean {
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || (field.role !== 'property' && field.role !== 'action')
+      || (field.valueType !== 'integer' && field.valueType !== 'number');
+  }
+
+  override ngOnChanges(): void {
+    const binding = JSON.stringify([this.controlBinding, this.min, this.max, this.step, this.rows, this.unit]);
+    const rebound = this.binding !== undefined && this.binding !== binding;
+    if (this.binding !== binding) this.lastStep = quantize(this.max, this.min, this.max, this.step) ?? this.max;
+    // Retire the pressed button with its listener when a target or control
+    // window changes. Fresh keyboard and assistive clicks need no pointerdown.
+    const sendKey = (this.inputBlocked ? 'blocked/' : 'ready/') + binding;
+    if (this.sendKeys[0]?.id !== sendKey) this.sendKeys = [{ id: sendKey }];
+    // A pending command can briefly disable the card. Keep its feedback,
+    // but stop active gestures and discard input when control is revoked.
+    if (rebound || this.inputBlocked) this.cancelNumber();
+    if (rebound || this.readOnly || !this.card.field.writable || this.card.controlAvailable === false || (this.dragging && this.card.disabled)) {
+      this.resetInput();
+      clearTimeout(this.sentTimer);
+      this.sentTimer = undefined;
+      this.sent.set(false);
+    }
+    this.binding = binding;
+    super.ngOnChanges();
+    if (!this.numberEditing && this.numberInput) this.numberInput.nativeElement.value = this.entryValue;
+  }
+
+  private get parsedDraft(): number | undefined {
+    const raw = numericInput(this.numberDraft);
+    return raw !== undefined && raw >= this.min && raw <= this.max
+      ? quantize(raw, this.min, this.max, this.step) : undefined;
+  }
+
+  get stepBase(): number {
+    return this.numberEditing && this.numberDraft !== this.numberStart ? this.parsedDraft ?? this.value : this.value;
+  }
+
+  override repeatStart(event: PointerEvent, direction: number, hold = true): void {
+    if (this.inputBlocked || this.dragging) return;
+    if (!this.numberEditing) return super.repeatStart(event, direction, hold);
+
+    // Pointerdown precedes input blur. Consume the edit as the starting
+    // point of this gesture, without first submitting the unstepped value.
+    event.preventDefault();
+    const input = this.numberInput?.nativeElement;
+    if (!input || this.numberComposing) return;
+    if (this.parsedDraft === undefined) {
+      this.finishNumber(input, true);
+      return;
+    }
+    const base = this.stepBase;
+    this.cancelNumber(input, true);
+    // Capture the pre-edit value for cancellation and keep all subsequent
+    // repeats at one step, even when the typed value was far away.
+    super.repeatStart(event, direction, hold);
+    this.preview(base + direction * this.step);
+  }
+
+  beginNumber(input: HTMLInputElement): void {
+    if (this.inputBlocked || this.numberEditing) return;
+    this.numberEditing = true;
+    this.numberStart = this.numberDraft = this.entryValue;
+    this.numberInvalid = false;
+    this.numberComposing = false;
+    input.setCustomValidity('');
+    input.value = this.numberDraft;
+  }
+
+  updateNumber(input: HTMLInputElement): void {
+    if (!this.numberEditing || this.inputBlocked) return;
+    this.numberDraft = input.value;
+    this.numberInvalid = false;
+    input.setCustomValidity('');
+  }
+
+  numberKey(event: KeyboardEvent, input: HTMLInputElement): void {
+    if (event.isComposing || event.keyCode === 229 || this.numberComposing || !this.numberEditing) return;
+    if (event.key === 'Escape') {
+      event.preventDefault(); event.stopPropagation(); this.cancelNumber(input, true);
+    } else if (event.key === 'Enter') {
+      event.preventDefault(); event.stopPropagation();
+      if (this.finishNumber(input, true)) input.blur();
+    }
+  }
+
+  finishNumber(input: HTMLInputElement, submit = false): boolean {
+    if (!this.numberEditing) return false;
+    if (this.inputBlocked || this.numberComposing) { this.cancelNumber(input); return false; }
+    const value = this.parsedDraft;
+    if (value === undefined) {
+      if (!submit) this.cancelNumber(input);
+      else {
+        this.numberInvalid = true;
+        input.setCustomValidity(`请输入 ${this.min} 至 ${this.max} 范围内的有效数值`);
+        input.reportValidity();
+      }
+      return false;
+    }
+    const changed = this.numberDraft !== this.numberStart;
+    this.numberEditing = false;
+    this.numberInvalid = false;
+    input.setCustomValidity('');
+    // Focusing alone must not overwrite a newer device report. Actions keep
+    // their existing draft-only behavior until an explicit send or Enter.
+    if (changed && (this.missingReading || value !== this.value)) this.commit(value);
+    input.value = this.entryValue;
+    if (submit && this.command) this.send();
+    return true;
+  }
+
+  cancelNumber(input = this.numberInput?.nativeElement, blur = false): void {
+    this.numberEditing = false;
+    this.numberInvalid = false;
+    this.numberComposing = false;
+    if (input) {
+      input.setCustomValidity(''); input.value = this.entryValue;
+      if (blur || input === input.ownerDocument.activeElement) input.blur();
+    }
+  }
+
   // An action only moves the value on screen; send() fires it.
   override commit(raw: number): void {
+    if (this.inputBlocked) return;
     if (this.command) this.preview(raw);
     else super.commit(raw);
   }
 
   send(): void {
-    if (this.card.disabled || !this.command) return;
-    this.act.emit({ kind: 'range', value: this.value });
+    if (this.inputBlocked || !this.command) return;
+    if (this.numberEditing) {
+      const input = this.numberInput?.nativeElement;
+      if (input && this.finishNumber(input, true)) input.blur();
+      return;
+    }
+    const value = this.value;
+    if (quantize(value, this.min, this.max, this.step) !== value) return;
+    this.act.emit({ kind: 'range', value });
     this.sent.set(true);
     clearTimeout(this.sentTimer);
     this.sentTimer = setTimeout(() => this.sent.set(false), SENT_MS);
@@ -46,6 +197,7 @@ export class StepperWidgetComponent extends RangeWidgetBase implements OnDestroy
   }
 
   override ngOnDestroy(): void {
+    this.cancelNumber();
     super.ngOnDestroy();
     clearTimeout(this.sentTimer);
   }

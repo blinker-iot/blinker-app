@@ -1,0 +1,163 @@
+<header>
+  <button type="button" class="back" [attr.aria-label]="picking ? '返回组件编辑' : '返回画布'" (click)="close()">
+    <i class="fal fa-times" aria-hidden="true"></i>
+  </button>
+  <strong>{{ picking ? '请选择图标' : '组件编辑' }}</strong>
+  @if (!picking) {
+    <button type="button" class="apply-widget" aria-label="应用" (click)="confirmed.emit()">
+      <i class="fal fa-check" aria-hidden="true"></i>
+    </button>
+  }
+</header>
+<div class="setting-content" [hidden]="!!picking">
+  <section class="setting-box0">
+    <div class="setting-title">样式设置
+      @if (custom) { <small>当前 {{ custom.cols }} 列 × {{ custom.rows }} 行</small> }
+      <div class="h-line"></div>
+    </div>
+    <div #strip class="scrollHeight" appHorizontalDragScroll>
+      <div class="widgetitem-box">
+        @for (sample of previews; track $index) {
+          @let width = pitch * sample.cols - 5;
+          @let height = pitch * sample.rows - 5;
+          @let zoom = sample === custom ? customScale : scale;
+          @let current = sample.lstyle === widget.lstyle && sample.cols === widget.cols && sample.rows === widget.rows;
+          <div class="sample" [style.width.px]="width * zoom" [style.height.px]="height * zoom"
+            [style.margin-inline.px]="10 * scale">
+            <div class="widgetitem" [style.width.px]="width" [style.height.px]="height"
+              [style.transform]="'scale(' + zoom + ')'"
+              [class.translucent]="background(sample) === 1" [class.transparent]="background(sample) === 2"
+              [class.round]="background(sample) === 3" [class.selected]="current">
+              <app-original-tile inert [widget]="sample" [endpoint]="bound" [value]="previewValue" [interactive]="false" />
+            </div>
+            <button class="choose-style" type="button" [disabled]="sample === custom"
+              [class.tiny]="sample === custom && zoom < 0.25" (click)="changeStyle(sample.lstyle)"
+              [attr.aria-label]="(sample === custom ? '当前尺寸' : '样式 ' + (sample.lstyle + 1)) + '，' + sample.cols + '列' + sample.rows + '行'"
+              [attr.aria-pressed]="current"></button>
+          </div>
+        } @empty {
+          <p>保留原有样式</p>
+        }
+      </div>
+    </div>
+  </section>
+  @if (error) {
+    <div role="alert">{{ error }}
+      @if (canRelocate) {
+        <button type="button" class="relocate" (click)="relocated.emit()">移到空位并应用</button>
+      }
+    </div>
+  }
+  <section class="setting-box">
+    <div class="setting-title">参数设置<div class="h-line"></div></div>
+    @for (field of parameters; track field.key) {
+      <ng-container [ngTemplateOutlet]="setting" [ngTemplateOutletContext]="{ $implicit: field }" />
+    }
+    <details>
+      <summary>更多设置</summary>
+      @for (field of extra; track field.key) {
+        <ng-container [ngTemplateOutlet]="setting" [ngTemplateOutletContext]="{ $implicit: field }" />
+      }
+    </details>
+  </section>
+</div>
+@if (editing && !picking) {
+  <button type="button" class="delete" (click)="removed.emit()">删除组件</button>
+}
+
+<ng-template #setting let-field>
+  <div class="setting-item" [attr.data-field]="field.key">
+    @if (field.kind === 'note') {
+      <div>{{ field.title }}</div>
+    } @else {
+      <div class="item-name">{{ field.title }}</div>
+    }
+    @switch (field.kind) {
+      @case ('text') {
+        <input [attr.name]="field.key === 't0' ? 'title' : field.key" [attr.aria-label]="field.title"
+          type="text" [maxlength]="field.max" autocomplete="off" spellcheck="false"
+          [ngModel]="fieldValue(field)" (ngModelChange)="update(field.key, $event)" />
+      }
+      @case ('number') {
+        <input [attr.name]="field.key" [attr.aria-label]="field.title" type="number"
+          [attr.min]="field.min" [attr.max]="field.max" [attr.placeholder]="limitHint(field.key)"
+          [attr.step]="field.key === 'min' || field.key === 'max' || field.key === 'step' ? 'any' : null"
+          [ngModel]="fieldValue(field)" (ngModelChange)="update(field.key, $event)" />
+      }
+      @case ('choice') {
+        <div class="btnmode" role="group" [attr.aria-label]="field.title">
+          @for (item of field.choices; track item[0]) {
+            @let checked = selected(fieldValue(field), item[0]);
+            <button type="button" (click)="choose(field, item[0])" [class.selected]="checked"
+              [attr.aria-pressed]="checked">
+              <i [class]="checked ? 'fal fa-check-square' : 'fal fa-square'" aria-hidden="true"></i>
+              {{ item[1] }}
+            </button>
+          }
+        </div>
+      }
+      @case ('color') {
+        <div class="colors" role="group" [attr.aria-label]="field.title">
+          @for (color of colors; track color) {
+            <button type="button" [style.background-color]="color" [attr.aria-label]="color"
+              [attr.aria-pressed]="customColor(field).toLowerCase() === (color === '#FFF' ? '#ffffff' : color.toLowerCase())"
+              (click)="update(field.key, color)"></button>
+          }
+        </div>
+      }
+      @case ('custom') {
+        <input type="color" [name]="field.key" [attr.aria-label]="'自定义' + field.title" [ngModel]="customColor(field)"
+          (ngModelChange)="update(field.key, $event)" />
+      }
+      @case ('icon') {
+        <div class="icon-box">
+          <button type="button" (click)="picking = field.key; weight = 'fad'">修改图标</button>
+        </div>
+      }
+      @case ('private') {
+        <span class="retained">{{ field.key === 'cus' ? '保留原指令，不发送' : '保留原地址，不加载外链' }}</span>
+      }
+      @case ('image') {
+        @let path = imageAt(field.slot);
+        <select [attr.aria-label]="field.title" [ngModel]="path" (ngModelChange)="chooseImage(field.slot, $event)">
+          @if (path === 'retained') { <option value="retained">保留原地址，不加载外链</option> }
+          @for (image of images; track image.img) {
+            <option [value]="image.img">{{ image.img ? image.label : '无图片' }}</option>
+          }
+        </select>
+      }
+      @case ('binding') {
+        <select aria-label="选择设备功能" [ngModel]="widget.key" (ngModelChange)="bind($event)">
+          @if (!bound) { <option [value]="widget.key">保留原键名</option> }
+          @for (item of options; track item.key) { <option [value]="item.key">{{ item.key }}</option> }
+        </select>
+      }
+    }
+  </div>
+</ng-template>
+
+@if (picking) {
+  <section class="icon-list">
+    <div class="tab-box">
+      <div class="caption">图标风格</div>
+      @for (choice of weights; track choice[0]) {
+        <button type="button" [class.selected]="choice[0] === weight" [attr.aria-pressed]="choice[0] === weight"
+          (click)="weight = choice[0]">{{ choice[1] }}</button>
+      }
+    </div>
+    @for (category of icons; track category.title) {
+      <div class="class-box">
+        @if (category.title) { <div>{{ category.title }}</div> }
+        <div class="item-box">
+          @for (item of category.icon; track $index) {
+            <button type="button" [attr.aria-label]="iconClass(item) || '移除图标'" (click)="pick(item)">
+              @if (item) {
+                <i aria-hidden="true" [class]="iconClass(item).replace('iconfont ', 'original-icons ')"></i>
+              } @else { <span>无图标</span> }
+            </button>
+          }
+        </div>
+      </div>
+    }
+  </section>
+}

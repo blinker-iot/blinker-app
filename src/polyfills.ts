@@ -42,12 +42,17 @@
  *
  */
  
+import './compat/abort-signal';
+import { installLegacyPromiseAny } from './compat/modern-apis';
 import './zone-flags';
 
 /***************************************************************************************************
  * Zone JS is required by default for Angular itself.
  */
 import 'zone.js';  // Included with Angular CLI.
+
+// ZoneJS replaces Promise; preserve the legacy-only ordered rejection fallback.
+installLegacyPromiseAny();
 
 
 /***************************************************************************************************

@@ -8,8 +8,11 @@
 </ion-header>
 
 <ion-content [fullscreen]="true">
-  <main>
-    <h1 class="device-name">{{ device?.config?.customName || '设备' }}</h1>
+  <main class="device-sharing-page">
+    <section class="surface-card sharing-heading" aria-label="当前设备">
+      <h1 class="device-name">{{ device?.config?.customName || '设备' }}</h1>
+      <p class="hint">管理当前设备的分享与访问权限。</p>
+    </section>
 
     @if (supportsConsoleLink && !device?.config?.isShared) {
     <section class="settings-card public-card" aria-label="公开访问设置">
@@ -30,6 +33,7 @@
           (change)="setPublicAccess($any($event.target).checked)"
         />
       </label>
+      <p class="public-note">公开链接可转发，持有链接的人可查看；不授予账号成员控制权限。</p>
 
       @if (linkLoading) {
       <div class="link-row muted" role="status"><ion-spinner name="crescent" />正在读取</div>
@@ -66,7 +70,7 @@
       <div class="link-row">
         <span class="link-expiry"><i class="fa-light fa-clock" aria-hidden="true"></i>{{ linkExpiryLabel }}</span>
 
-        @if (viewLink) {
+        @if (linkActive) {
         <button
           type="button"
           class="text-action link-settings-action"
@@ -78,9 +82,7 @@
           <i class="fa-light fa-sliders" aria-hidden="true"></i>
           设置
         </button>
-        }
-
-        @if (!linkActive) {
+        } @else {
         <button type="button" class="compact-primary" [disabled]="!!busyId" (click)="openLinkSettings()">生成链接</button>
         }
 
@@ -90,8 +92,20 @@
     </section>
     }
 
+    <section class="members-section" aria-labelledby="sharing-members-title">
+    @let memberCount = sharedUserCount;
+    @let pending = pendingShares;
     <div class="section-heading">
-      <h2>成员@if (sharedUserCount) { <span>{{ sharedUserCount }}</span> }</h2>
+      <h2 id="sharing-members-title">
+        @if (memberCount || pending.length) {
+          {{ 'SHARING.MEMBER_COUNT' | translate: { count: memberCount } }}
+          @if (pending.length) {
+            <span>· {{ 'SHARING.PENDING_COUNT' | translate: { count: pending.length } }}</span>
+          }
+        } @else {
+          {{ 'SHARING.MEMBERS' | translate }}
+        }
+      </h2>
 
       @if (device && !device.config.isShared) {
       <div class="invite-actions">
@@ -125,7 +139,7 @@
           <i class="fa-light fa-xmark" aria-hidden="true"></i>
         </button>
       </div>
-      } @for (item of pendingShares; track item.invitationId) {
+      } @for (item of pending; track item.invitationId) {
       <div class="member-row">
         <button type="button" class="invitation-entry" [disabled]="!!busyId || item.targeted" (click)="openInvitation(item)">
           <span class="member-avatar"><i class="fa-light fa-link" aria-hidden="true"></i></span>
@@ -150,10 +164,20 @@
           撤销
         </button>
       </div>
-      } @if (!sharedUserCount) {
+      } @if (membersLoading) {
+      <p class="empty-members" role="status"><ion-spinner name="crescent" />正在读取共享成员…</p>
+      } @else if (membersError) {
+      <p class="empty-members error" role="alert">
+        {{ membersError }}
+        @if (device && !device.config.isShared) {
+          <button type="button" class="text-action" [disabled]="!!busyId" (click)="retryMembers()">重新读取</button>
+        }
+      </p>
+      } @else if (!memberCount && !pending.length) {
       <p class="empty-members">暂无成员</p>
       }
 
+    </section>
     </section>
   </main>
 </ion-content>
@@ -169,6 +193,11 @@
       </div>
       <h3 class="invitation-device">{{ device?.config?.customName || '设备' }}</h3>
 
+      @if (invitationExpired) {
+        <p class="empty-members" role="status">按本机时间，此邀请已到期。请关闭后联网核对共享成员。</p>
+      } @else if (invitationUnavailable) {
+        <p class="empty-members" role="status">此链接已不在待接受列表，请关闭后查看当前成员。</p>
+      } @else {
       <div class="invitation-settings" [attr.aria-busy]="busyId === 'invitation-permissions'">
         <div class="invitation-setting">
           <span>有效期</span>
@@ -181,14 +210,19 @@
         </label>
         <label class="invitation-setting">
           <span>编辑控制台</span>
-          <input class="toggle" type="checkbox" role="switch" [checked]="item.canEditConsole === true" [disabled]="!!busyId"
+          <input class="toggle" type="checkbox" role="switch" [checked]="item.canEditConsole === true" [disabled]="!!busyId || !canGrantConsoleEdit"
             (change)="updateInvitationPermission('edit', $any($event.target).checked)" />
         </label>
       </div>
-      <p class="public-link invitation-link">{{ invitationLink }}</p>
-      <button type="button" class="options-save" [disabled]="!!busyId" (click)="copyInvitation()">
-        <i class="fa-light fa-copy" aria-hidden="true"></i>复制邀请链接
-      </button>
+      @if (invitationNeedsReplacement) {
+        <p class="empty-members" role="status">此邀请含控制台编辑权限，当前服务无法接收。请关闭此窗口，撤销旧邀请后重新创建。</p>
+      } @else {
+        <p class="public-link invitation-link">{{ invitationLink }}</p>
+        <button type="button" class="options-save" [disabled]="!!busyId" (click)="copyInvitation()">
+          <i class="fa-light fa-copy" aria-hidden="true"></i>复制邀请链接
+        </button>
+      }
+      }
     </section>
     }
 
@@ -215,11 +249,16 @@
             role="switch"
 
             [checked]="permissionRole === 'operator'"
+            [disabled]="!!busyId"
             (change)="permissionRole = $any($event.target).checked ? 'operator' : 'viewer'"
           />
         </label>
         <label class="permission-option">
-          <span class="setting-copy"><strong>编辑控制台</strong><small>修改对所有查看者生效</small></span>
+          <span class="setting-copy">
+            <strong>编辑控制台</strong>
+            <small>{{ canGrantConsoleEdit ? '修改对所有查看者生效' : membersLoading ? '正在读取权限…' :
+              membersError ? '请重新读取权限' : '当前服务暂不支持更改此项' }}</small>
+          </span>
           <input
             class="toggle"
 
@@ -227,13 +266,17 @@
 
             role="switch"
 
-            [checked]="permissionEdit"
+            [checked]="displayedPermissionEdit"
+            [disabled]="!!busyId || !canGrantConsoleEdit"
             (change)="permissionEdit = $any($event.target).checked"
           />
         </label>
       </div>
-      <button type="button" class="options-save" [disabled]="!!busyId" (click)="savePermissions()">
-        {{ busyId ? '正在保存…' : '确认' }}
+      @if (membersError) {
+        <button type="button" class="text-action" [disabled]="!!busyId" (click)="retryMembers()">重新读取成员</button>
+      }
+      <button type="button" class="options-save" [disabled]="permissionSaveBlocked" (click)="savePermissions()">
+        {{ busyId ? '正在保存…' : permissionSaveBlocked && membersLoading ? '正在读取成员…' : '确认' }}
       </button>
     </section>
   </ng-template>
@@ -271,7 +314,7 @@
           长期
         </button>
       </div>
-      <p class="options-note">链接可转发，请确认自定义内容适合公开。</p>
+      <p class="options-note">链接可转发，请确认自定义内容适合公开。此入口仅供查看，不改变已授权成员的权限。</p>
 
       @if (linkError) {
       <p class="error" role="alert">{{ linkError }}</p>

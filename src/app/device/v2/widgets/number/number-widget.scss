@@ -4,6 +4,9 @@
 @include c.base;
 @include c.readout;
 
+// A wrapped unit must overflow towards the scrollable end, never into the title.
+.bn { min-height: min-content; }
+
 .bn-num {
   container-type: inline-size;
   flex-wrap: wrap;
@@ -13,7 +16,11 @@
 .bn-value {
   max-width: 100%;
 
-  font-size: min(1em, calc(100cqi / var(--reading-length) * 1.5));
+  // Old WebViews already measure the square grid in pixels. A compact panel
+  // has at most four columns. Allow for the card's 16px insets and 1px borders.
+  --reading-width: calc((var(--legacy-row-h, 63px) + var(--gap, 12px)) * min(var(--span, 2), 4) - var(--gap, 12px) - 34px);
+  @supports (width: 1cqi) { --reading-width: 100cqi; }
+  font-size: min(1em, calc(var(--reading-width) / var(--reading-length) * 1.5));
 
   white-space: normal;
   overflow-wrap: anywhere;
@@ -23,6 +30,22 @@
   max-width: 100%;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+// One saved row is 78px on a phone. Keep the title, value and optional note
+// in their own lines; the larger readout options remain unchanged elsewhere.
+:host(.rowc) {
+  padding: 8px 12px;
+  gap: 4px;
+
+  .hd { flex: none; font-size: 12px; line-height: 16px; }
+  .hd-ico { width: 16px; height: 16px; }
+  .bn { gap: 2px; }
+  .bn .bn-num { flex-wrap: nowrap; font-size: 26px; }
+  .bn-value { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bn-u { flex: none; max-width: 40%; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bn-sub { font-size: 11px; line-height: 12px; }
+  .delta { padding: 0 4px; font-size: 10px; line-height: 12px; }
 }
 
 .delta {

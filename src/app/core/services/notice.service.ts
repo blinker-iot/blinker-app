@@ -1,4 +1,5 @@
-import { Injectable } from '@angular/core';
+import { Injectable, inject, OnDestroy } from '@angular/core';
+import { TranslateService } from '@ngx-translate/core';
 import {
   ToastController,
   LoadingController,
@@ -7,14 +8,41 @@ import {
 // import { OpenNativeSettings } from '@awesome-cordova-plugins/open-native-settings/ngx';
 import { TipService } from './tip.service';
 
+// OAuth callbacks can arrive before the selected language finishes loading.
+const accountMessages = {
+  githubNeedsWechat: '绑定微信后即可完成登录。',
+  githubLoginFailed: 'GitHub 登录未完成，请重试。',
+  wechatAuthorizationExpired: '微信授权已过期，请重新授权。',
+  emailBindingExpired: '验证已过期，请重新登录。',
+  wechatBindingCancelled: '已取消微信授权。',
+  wechatBindingConflict: '微信已绑定其他账号，请使用原账号登录。',
+  emailBindingConflict: '该邮箱已被其他账号使用。',
+  wechatNotInstalled: '请先安装微信。',
+  wechatNativeOnly: '请在 Android 或 iOS App 中绑定微信。',
+  wechatBindingFailed: '微信绑定未完成，请重试。',
+  wechatLoginFailed: '微信登录未完成，请重试或使用邮箱验证码。',
+  emailBindingFailed: '请检查邮箱验证码后重试。',
+  emailLoginFailed: '邮箱登录失败，请检查验证码。',
+  needValidPhone: '请输入有效的中国大陆手机号。',
+  needSmsCode: '请输入 6 位短信验证码。',
+  smsCodeSent: '短信验证码已发送。',
+  phoneLoginFailed: '手机号登录失败，请检查验证码后重试。',
+  phoneAccountReviewRequired: '请使用原登录方式核验账号，或联系支持。',
+  emailChangeFailed: '更换邮箱失败，请检查验证码和新邮箱。',
+  emailChanged: '邮箱已更换，请重新登录。',
+  wechatBinding: '等待微信授权…',
+};
+
 @Injectable({
   providedIn: 'root',
 })
-export class NoticeService {
+export class NoticeService implements OnDestroy {
+  private readonly translate = inject(TranslateService, { optional: true });
   toast;
   alert;
-  loading;
-  loadTimer;
+  loading?: HTMLIonLoadingElement;
+  loadTimer?: number;
+  private loadingRevision = 0;
 
   toastCodeList = [
     -1,
@@ -58,13 +86,52 @@ export class NoticeService {
   lastCode = 0;
 
 
+  private accountText(code: string, fallback: string): string {
+    const key = 'ACCOUNT.NOTICE.' + code;
+    const text = this.translate?.instant(key);
+    return typeof text === 'string' && text && text !== key ? text : fallback;
+  }
+
   async showToast(code, delay = 5000) {
     this.hideLoading();
-    // console.log(code);
-    if (typeof this.mess[code.toString()] != 'undefined')
+    if (Object.hasOwn(accountMessages, code)) {
+      const type = code === 'emailChanged' || code === 'smsCodeSent' ? 'success' : code.endsWith('Failed') ? 'error' : 'warn';
+      this.tipService.show({ message: this.accountText(code, accountMessages[code]), type });
+    } else if (['needValidEmail', 'needVerifyCode', 'codeSent', 'sendCodeFailed'].includes(code)) {
+      this.tipService.show({ ...this.mess[code], message: this.accountText(code, this.mess[code].message) });
+    } else if (typeof this.mess[code.toString()] != 'undefined')
       this.tipService.show(this.mess[code.toString()])
     else
       this.tipService.show({ message: code.toString(), delay: delay })
+  }
+
+  private messageRetry?: HTMLIonToastElement;
+
+  dismissMessageRetry(): void {
+    const toast = this.messageRetry;
+    this.messageRetry = undefined;
+    if (toast) void toast.dismiss().catch(() => undefined);
+  }
+
+  async offerMessageRetry(current: () => boolean, retry: () => void): Promise<void> {
+    const toast = await this.toastCtrl.create({
+      message: '未能打开这条消息',
+      duration: 8000,
+      buttons: [
+        { text: '关闭', role: 'cancel' },
+        { text: '重新打开', handler: retry },
+      ],
+    });
+    if (!current()) { toast.remove(); return; }
+    this.messageRetry = toast;
+    try {
+      const closed = toast.onDidDismiss();
+      await toast.present();
+      if (!current() && this.messageRetry === toast) this.dismissMessageRetry();
+      await closed;
+    } finally {
+      if (this.messageRetry === toast) this.messageRetry = undefined;
+    }
   }
 
   async showAlert(code) {
@@ -78,25 +145,66 @@ export class NoticeService {
     this.alert.present()
   }
 
-  async showLoading(content) {
-    this.hideLoading();
-    this.loading = await this.loadingCtrl.create(this.loadingMess[content])
-    await this.loading.present();
-    if (content == "connect" || content == "login" || content == "load")
-      this.loadTimer = window.setTimeout(async () => {
-        let toast = await this.toastCtrl.create(this.loadTimeoutMess[content])
-        toast => toast.present()
-        if (typeof this.loading != 'undefined') {
-          this.loading.dismiss();
-        }
-      }, 10000);
-    return
+  async showLoading(content): Promise<void> {
+    // Retire the previous request before yielding: either create or present can
+    // finish after a hide, a replacement, or destruction of the service.
+    const revision = ++this.loadingRevision;
+    await this.dismissLoading();
+    if (revision !== this.loadingRevision) return;
+    const options = ['login', 'sendingCode', 'wechatBinding'].includes(content)
+      ? { message: this.accountText(content, accountMessages[content] ?? this.loadingMess[content]?.message ?? '正在发送验证码…') }
+      : this.loadingMess[content];
+    let overlay: HTMLIonLoadingElement | undefined;
+    try {
+      overlay = await this.loadingCtrl.create(options);
+      if (revision !== this.loadingRevision) {
+        // Ionic dismiss() is a no-op on an overlay that was never presented.
+        overlay.remove();
+        return;
+      }
+      await overlay.present();
+    } catch (error) {
+      overlay?.remove();
+      if (revision === this.loadingRevision) throw error;
+      return;
+    }
+    if (revision !== this.loadingRevision) {
+      await this.dismissOverlay(overlay);
+      return;
+    }
+    this.loading = overlay;
+    if (['connect', 'login', 'load'].includes(content)) {
+      // A timeout only retires this spinner. It cannot decide the operation's outcome.
+      this.loadTimer = window.setTimeout(() => {
+        if (revision === this.loadingRevision && this.loading === overlay) void this.hideLoading();
+      }, 10_000);
+    }
   }
 
-  async hideLoading() {
-    if (typeof this.loading != 'undefined')
-      await this.loading.dismiss();
-    return
+  async hideLoading(): Promise<void> {
+    ++this.loadingRevision;
+    await this.dismissLoading();
+  }
+
+  private async dismissLoading(): Promise<void> {
+    if (this.loadTimer !== undefined) {
+      window.clearTimeout(this.loadTimer);
+      this.loadTimer = undefined;
+    }
+    const overlay = this.loading;
+    this.loading = undefined;
+    if (overlay) await this.dismissOverlay(overlay);
+  }
+
+  private async dismissOverlay(overlay: HTMLIonLoadingElement): Promise<void> {
+    try {
+      if (await overlay.dismiss()) return;
+    } catch { /* A failed dismissal must not strand the backdrop. */ }
+    overlay.remove();
+  }
+
+  ngOnDestroy(): void {
+    void this.hideLoading();
   }
 
   hideAlert() {
@@ -114,7 +222,7 @@ export class NoticeService {
       message: `登录中...`
     },
     "cancelAccount": {
-      message: `正在验证并注销账号...`
+      message: `正在注销 Blinker 服务账号...`
     },
     "load": {
       message: `加载中...`
@@ -133,24 +241,6 @@ export class NoticeService {
     },
     "loadingTiming": {
       message: `同步定时任务中...`
-    }
-  }
-
-  loadTimeoutMess = {
-    'connect': {
-      message: '连接失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
-    },
-    'login': {
-      message: '登录失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
-    },
-    'load': {
-      message: '加载失败，请稍后再试',
-      duration: 5000,
-      position: 'middle'
     }
   }
 

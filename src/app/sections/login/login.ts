@@ -1,6 +1,7 @@
-import { parseConsoleLink } from '../../core/services/device-console.service';
-import { isServiceRegion } from '../../configs/service-region.config';
-import { parseShareInvitation } from '../../core/device-v2/sharing/invitation-link';
+import { Capacitor } from '@capacitor/core';
+import { installedBetaApp } from '../../core/services/app-version-label';
+import { wechatAvailability } from './social-login-availability';
+import { returnAfterLogin } from '../../core/services/login-return';
 import { ActivatedRoute } from '@angular/router';
 import { Subscription } from 'rxjs';
 
@@ -22,8 +23,10 @@ import {
 } from '@ionic/angular/standalone';
 
 import { UserService } from 'src/app/core/services/user.service';
-import { AuthService } from 'src/app/core/services/auth.service';
+import { AuthService, LoginGuard } from 'src/app/core/services/auth.service';
+import { captureAuthSessionScope, isAuthSessionScopeCurrent } from '../../core/services/auth-session-scope';
 import { CONFIG } from 'src/app/configs/app.config';
+import { getServiceRegion } from 'src/app/configs/service-region.config';
 import { DocPage } from 'src/app/core/pages/doc/doc.page';
 import { NoticeService } from 'src/app/core/services/notice.service';
 import { FormsModule } from '@angular/forms';
@@ -33,6 +36,12 @@ import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-
 import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 
 const CODE_COOLDOWN_MS = 60_000;
+type CodeMethod = 'phone' | 'email';
+type LoginRequest = {
+  provider: CodeMethod | 'wechat' | 'github' | 'bindWechat' | 'bindEmail' | 'skipEmail' | 'restore';
+  epoch: number;
+  resume?: () => void;
+};
 
 @Component({
   selector: 'app-login',
@@ -53,18 +62,57 @@ const CODE_COOLDOWN_MS = 60_000;
 
 export class LoginPage implements OnDestroy {
   LOGO = CONFIG.LOGIN_LOGO;
+  githubReturnName = '';
 
+  phoneAvailable = getServiceRegion() === 'China';
+  private selectedMethod: CodeMethod = this.phoneAvailable ? 'phone' : 'email';
+  get method(): CodeMethod { return this.choosingEmail ? 'email' : this.selectedMethod; }
+  private phoneNumber = '';
+  get phone(): string { return this.phoneNumber; }
+  set phone(value: string) {
+    if (value !== this.phoneNumber) this.resetRecipientCode();
+    this.phoneNumber = value;
+    this.syncCountdown();
+  }
   email: string = '';
+  changeEmail(value: string): void {
+    if (value !== this.email) this.resetRecipientCode();
+    this.email = value;
+  }
+
+  private resetRecipientCode(): void {
+    this.cancelCodePreparation();
+    this.code = '';
+    if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
+  }
+
   code: string = '';
   countdown: number = 0;
   private countdownTimer?: ReturnType<typeof setInterval>;
-  private countdownUntil = 0;
+  private readonly countdownUntil = new Map<string, number>();
+  private get countdownKey(): string { return this.method === 'phone' ? `phone:${this.phone}` : 'email'; }
   private pageVisible = false;
   private readonly visibilitySubscription: Subscription;
-  private sendingCode = false;
+  private codePreparation?: AbortController;
+  get preparingCode(): boolean { return !!this.codePreparation; }
+  sendingCode = false;
   private destroyed = false;
 
-  showPoweredBy = true;
+  private loginRequest?: LoginRequest;
+  private loadingRequest?: LoginRequest;
+  choosingEmail = false;
+  get socialPending(): boolean { return !!this.loginRequest || this.sendingCode; }
+  // Keep code login available during a native WeChat preflight, including a hung plugin.
+  get codeBusy(): boolean { return this.socialPending && this.loginRequest?.provider !== 'wechat'; }
+  get emailNeedsWechatBinding(): boolean { return this.authService.emailNeedsWechatBinding; }
+  get wechatNeedsBinding(): boolean { return this.authService.wechatNeedsBinding; }
+  get title(): string {
+    if (this.emailNeedsWechatBinding) return 'ACCOUNT.BIND_WECHAT';
+    return this.wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL' : 'ACCOUNT.LOGIN';
+  }
+  socialMessage = '';
+  loginStatus: '' | 'ACCOUNT.SESSION_ENDED' | 'ACCOUNT.EMAIL_LOGIN_FAILED'
+    | 'ACCOUNT.SESSION_SAVE_FAILED' | 'ACCOUNT.SESSION_RESTORE_FAILED' = '';
   USER_AGREEMENT = CONFIG.USER_AGREEMENT;
   PRIVACY_POLICY = CONFIG.PRIVACY_POLICY;
 
@@ -80,22 +128,59 @@ export class LoginPage implements OnDestroy {
     private readonly cd: ChangeDetectorRef,
     private readonly visibility: AppVisibilityService,
   ) {
-    this.visibilitySubscription = visibility.active.subscribe(() => this.syncCountdown());
+    void this.loadGithubReturnName();
+    this.visibilitySubscription = visibility.active.subscribe(active => {
+      this.syncCountdown();
+      if (active) this.loginRequest?.resume?.();
+    });
+  }
+
+  // Two Android test packages can handle the same registered callback. Use
+  // the actual launcher label without enumerating other apps or delaying login.
+  private async loadGithubReturnName(): Promise<void> {
+    const app = await installedBetaApp();
+    if (!app || this.destroyed) return;
+    this.githubReturnName = app.name;
+    this.cd.markForCheck();
   }
 
   ionViewWillEnter(): void {
     if (this.destroyed) return;
+    const phoneAvailable = getServiceRegion() === 'China';
+    if (this.phoneAvailable !== phoneAvailable) {
+      this.phoneAvailable = phoneAvailable;
+      this.selectedMethod = phoneAvailable ? 'phone' : 'email';
+      this.phone = this.email = this.code = '';
+      this.choosingEmail = false;
+      this.countdownUntil.clear();
+    }
+    if (!this.pageVisible) {
+      this.loginStatus = '';
+      this.showExpiryIfNeeded();
+    }
     this.pageVisible = true;
     this.syncCountdown();
   }
 
+  private showExpiryIfNeeded(): void {
+    if (!this.dataService.takeSessionExpiryNotice()) return;
+    this.loginStatus = 'ACCOUNT.SESSION_ENDED';
+    this.countdownUntil.clear();
+    this.phone = this.email = this.code = '';
+    this.socialMessage = '';
+  }
+
   ionViewWillLeave(): void {
     this.pageVisible = false;
+    this.cancelCodePreparation();
+    this.cancelPendingLogin();
     this.stopCountdownTimer();
   }
 
   ngOnDestroy(): void {
     this.destroyed = true;
+    this.cancelCodePreparation();
+    this.cancelPendingLogin();
     this.visibilitySubscription.unsubscribe();
     this.stopCountdownTimer();
   }
@@ -111,63 +196,82 @@ export class LoginPage implements OnDestroy {
   }
 
   private returnAfterLogin(): void {
-    const token = parseConsoleLink('diandeng://console/' + this.route.snapshot.queryParamMap.get('returnConsole'));
-    const region = this.route.snapshot.queryParamMap.get('returnConsoleRegion');
-    const invitation = parseShareInvitation(this.route.snapshot.queryParamMap.get('returnInvitation'));
-    const sharing = this.route.snapshot.queryParamMap.get('returnSharing') === '1';
-
-    const target = token ? '/s/' + token : invitation ? '/share-invitation/' + invitation
-      : this.shareInvitation.hasPending ? '/share-invitation' : sharing ? '/share-manager' : '/';
-    if (token && isServiceRegion(region)) {
-      void this.navCtrl.navigateRoot(target, { queryParams: { region } });
-    } else {
-      void this.navCtrl.navigateRoot(target);
-    }
+    void returnAfterLogin(this.navCtrl, this.route.snapshot.queryParamMap, this.shareInvitation.hasPending);
   }
-  // 验证邮箱格式
-  isValidEmail(email: string): boolean {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-    return emailRegex.test(email);
+  selectMethod(method: CodeMethod): void {
+    if (this.codeBusy || !this.phoneAvailable || this.wechatNeedsBinding || this.method === method) return;
+    this.cancelCodePreparation();
+    this.selectedMethod = method;
+    if (this.loginStatus === 'ACCOUNT.EMAIL_LOGIN_FAILED') this.loginStatus = '';
+    this.code = '';
+    this.syncCountdown();
+  }
+
+  private validRecipient(): boolean {
+    const sms = this.method === 'phone';
+    if (sms ? /^1[3-9]\d{9}$/.test(this.phone) : /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(this.email)) return true;
+    void this.noticeService.showToast(sms ? 'needValidPhone' : 'needValidEmail');
+    return false;
   }
 
   // 发送验证码
   async sendCode(event: Event) {
     event.preventDefault();
-    if (!this.canPresent || this.sendingCode) return;
+    if (!this.canPresent || this.preparingCode || this.socialPending || this.emailNeedsWechatBinding
+      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
     this.syncCountdown();
     if (this.countdown > 0) return;
 
-    if (!this.email || !this.isValidEmail(this.email)) {
-      this.noticeService.showToast('needValidEmail');
+    if (!this.validRecipient()) return;
 
-      return;
-    }
-
-    this.sendingCode = true;
+    const method = this.method;
+    const recipient = method === 'phone' ? this.phone : this.email;
+    const epoch = this.dataService.sessionEpoch;
+    const scope = captureAuthSessionScope();
+    const task = this.codePreparation = new AbortController();
+    const current = () => !task.signal.aborted && !this.destroyed && this.method === method
+      && recipient === (method === 'phone' ? this.phone : this.email)
+      && this.dataService.sessionEpoch === epoch && isAuthSessionScopeCurrent(scope);
+    this.cd.markForCheck();
     try {
-      await this.noticeService.showLoading('sendingCode');
-      if (!this.canPresent) {
-        await this.noticeService.hideLoading();
-        return;
+      // Give a same-turn leave/destroy time to retire this request before HTTP.
+      await Promise.resolve();
+      if (!this.canPresent || !current()) return;
+      const guard = {
+        signal: task.signal,
+        canSend: () => current() && this.canPresent && !this.socialPending,
+        onSending: () => {
+          this.codePreparation = undefined;
+          this.sendingCode = true;
+          this.cd.markForCheck();
+        },
+      };
+      const result = method === 'phone' ? await this.authService.sendPhoneCode(recipient, guard)
+        : await this.authService.sendEmailCode(recipient, guard);
+      // A hidden page retains the deadline for an accepted POST, without a timer.
+      if (!current()) return;
+      if (result !== false) {
+        if (result === true) this.resetRecipientCode();
+        this.startCountdown(result === true ? CODE_COOLDOWN_MS : result.retryAfterSeconds * 1000);
       }
-
-      const success = await this.authService.sendEmailCode(this.email);
-      // Accepted response starts the UI cooldown, not a delayed overlay close.
-      // A hidden page retains the deadline without owning a ticking resource.
-      if (success) this.startCountdown();
-
-      await this.noticeService.hideLoading();
-      if (!this.canPresent) return;
-
-      if (success) {
-        this.noticeService.showToast('codeSent');
-      } else {
-        this.noticeService.showToast('sendCodeFailed');
+      if (this.canPresent && !this.loginRequest) {
+        const sent = method === 'phone' ? 'smsCodeSent' : 'codeSent';
+        void this.noticeService.showToast(result === true ? sent : 'sendCodeFailed');
       }
     } finally {
-      this.sendingCode = false;
+      if (this.codePreparation === task) this.codePreparation = undefined;
+      if (!task.signal.aborted) this.sendingCode = false;
+      if (!this.destroyed) this.cd.markForCheck();
     }
+  }
+
+  cancelCodePreparation(): void {
+    const task = this.codePreparation;
+    if (!task) return;
+    this.codePreparation = undefined;
+    task.abort();
+    if (!this.destroyed) this.cd.markForCheck();
   }
 
   private get canPresent(): boolean {
@@ -175,9 +279,9 @@ export class LoginPage implements OnDestroy {
   }
 
   // UI only: authoritative send limits remain on the existing Auth service.
-  startCountdown() {
+  startCountdown(durationMs = CODE_COOLDOWN_MS) {
     if (this.destroyed) return;
-    this.countdownUntil = Date.now() + CODE_COOLDOWN_MS;
+    this.countdownUntil.set(this.countdownKey, Date.now() + durationMs);
     this.syncCountdown();
   }
 
@@ -186,10 +290,12 @@ export class LoginPage implements OnDestroy {
       this.stopCountdownTimer();
       return;
     }
-    this.countdown = Math.max(0, Math.ceil((this.countdownUntil - Date.now()) / 1000));
-    if (this.countdown === 0) this.countdownUntil = 0;
-    if (this.countdown === 0) this.stopCountdownTimer();
-    else if (this.countdownTimer === undefined) {
+    const deadline = this.countdownUntil.get(this.countdownKey) ?? 0;
+    this.countdown = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+    if (this.countdown === 0) {
+      this.countdownUntil.delete(this.countdownKey);
+      this.stopCountdownTimer();
+    } else if (this.countdownTimer === undefined) {
       this.countdownTimer = setInterval(() => this.syncCountdown(), 1000);
     }
     this.cd.markForCheck();
@@ -202,36 +308,23 @@ export class LoginPage implements OnDestroy {
   }
 
   async login() {
-    if (!this.email || !this.isValidEmail(this.email)) {
-      this.noticeService.showToast('needValidEmail');
+    if (!this.canPresent || this.codeBusy || this.emailNeedsWechatBinding
+      || (this.wechatNeedsBinding && !this.choosingEmail)) return;
+    if (!this.validRecipient()) return;
+
+    const sms = this.method === 'phone';
+    if (sms ? !/^\d{6}$/.test(this.code) : !this.code || this.code.length < 4) {
+      this.noticeService.showToast(sms ? 'needSmsCode' : 'needVerifyCode');
 
       return;
     }
 
-    if (!this.code || this.code.length < 4) {
-      this.noticeService.showToast('needVerifyCode');
-
+    if (this.choosingEmail) {
+      await this.completeWechatLogin(false);
       return;
     }
-
-    await this.noticeService.showLoading('login');
-
-    // 使用邮箱+验证码登录，如果账号不存在会自动创建
-    if (await this.authService.loginWithEmailCode(this.email, this.code)) {
-      await this.userService.getAllInfo();
-      await this.noticeService.hideLoading();
-      this.returnAfterLogin();
-    } else {
-      await this.noticeService.hideLoading();
-    }
-  }
-
-  onFocus() {
-    this.showPoweredBy = false;
-  }
-
-  onBlur() {
-    this.showPoweredBy = true;
+    // A deliberate code login supersedes a pending provider preflight.
+    await this.submitLogin(this.method);
   }
 
   async openUrl(url, title) {
@@ -247,37 +340,233 @@ export class LoginPage implements OnDestroy {
     modal.present();
   }
 
-  async loginWithGithub() {
-    await this.noticeService.showLoading('login');
+  async loginWithGithub(): Promise<void> {
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    if (!this.authService.githubLoginSupported) {
+      this.socialMessage = 'ACCOUNT.GITHUB_NATIVE_ONLY';
+      this.cd.markForCheck();
+      return;
+    }
+    await this.submitLogin('github');
+  }
 
-    try {
-      if (await this.authService.loginWithGithub()) {
-        await this.userService.getAllInfo();
-        await this.noticeService.hideLoading();
-        this.returnAfterLogin();
-      } else {
-        await this.noticeService.hideLoading();
-      }
-    } catch (error) {
-      await this.noticeService.hideLoading();
-      this.noticeService.showToast('loginFailed');
+  async loginWithWechat(): Promise<void> {
+    if (!this.canPresent || this.socialPending || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    await this.submitLogin('wechat');
+  }
+
+  async bindWechatForLogin(): Promise<void> {
+    if (!this.canPresent || this.socialPending || !this.emailNeedsWechatBinding) return;
+    await this.submitLogin('bindWechat');
+  }
+
+  chooseEmailBinding(choosing: boolean): void {
+    if (this.socialPending || !this.wechatNeedsBinding) return;
+    this.cancelCodePreparation();
+    this.choosingEmail = choosing;
+    this.code = '';
+    this.syncCountdown();
+  }
+
+  cancelBinding(): void {
+    if (this.socialPending) return;
+    this.resetBinding();
+  }
+
+  private resetBinding(): void {
+    this.cancelCodePreparation();
+    this.authService.cancelEmailWechatBinding();
+    this.choosingEmail = false;
+    this.code = '';
+    this.syncCountdown();
+    this.socialMessage = '';
+  }
+
+  async completeWechatLogin(skipEmail: boolean): Promise<void> {
+    if (!this.canPresent || this.socialPending) return;
+    if (!this.wechatNeedsBinding) {
+      this.cancelBinding();
+      await this.noticeService.showToast('wechatAuthorizationExpired');
+      return;
+    }
+    await this.submitLogin(skipEmail ? 'skipEmail' : 'bindEmail');
+  }
+
+  get canRestoreSession(): boolean {
+    return this.dataService.canRetryAuthRestore;
+  }
+
+  async restoreSession(): Promise<void> {
+    if (!this.canPresent || !this.canRestoreSession || this.socialPending
+      || this.emailNeedsWechatBinding || this.wechatNeedsBinding) return;
+    await this.submitLogin('restore');
+  }
+
+  private cancelPendingLogin(): void {
+    const previous = this.loginRequest;
+    this.loginRequest = undefined;
+    previous?.resume?.();
+  }
+
+  // Native auth and profile reads may finish while the WebView is paused.
+  // Resume only the original continuation. Never resubmit a code or OAuth request.
+  private async waitForForeground(request: LoginRequest): Promise<void> {
+    while (this.loginRequest === request && !this.visibility.active.value) {
+      await new Promise<void>(resolve => { request.resume = resolve; });
+      request.resume = undefined;
     }
   }
 
-  async loginWithWechat() {
-    await this.noticeService.showLoading('login');
-
+  private async submitLogin(provider: LoginRequest['provider']): Promise<void> {
+    this.cancelCodePreparation();
+    this.cancelPendingLogin();
+    this.loginStatus = '';
+    const request: LoginRequest = this.loginRequest = { provider, epoch: this.dataService.sessionEpoch };
+    // Backgrounding leaves this attempt in charge of its storage work. Leaving
+    // the route, changing region or starting a new attempt revokes that right.
+    const scope = captureAuthSessionScope();
+    const owns = () => this.loginRequest === request && this.pageVisible && !this.destroyed
+      && isAuthSessionScopeCurrent(scope);
+    let saveFailed = false;
+    const guard: LoginGuard = { isCurrent: owns, onPersistenceError: () => { saveFailed = true; } };
+    const current = (committed = false) => owns() && this.visibility.active.value
+      && this.dataService.sessionEpoch === (committed ? request.epoch + 1 : request.epoch)
+      && (!committed || this.authService.isLogin());
+    this.socialMessage = '';
+    this.cd.markForCheck();
     try {
-      if (await this.authService.loginWithWechat()) {
-        await this.userService.getAllInfo();
-        await this.noticeService.hideLoading();
-        this.returnAfterLogin();
-      } else {
-        await this.noticeService.hideLoading();
+      if (provider === 'wechat') {
+        const unavailable = await wechatAvailability({
+          native: Capacitor.isNativePlatform(),
+          platform: Capacitor.getPlatform(),
+          pluginAvailable: Capacitor.isPluginAvailable('Wechat'),
+          guard,
+        });
+        if (!current()) return;
+        if (unavailable) {
+          this.socialMessage = unavailable;
+          return;
+        }
       }
-    } catch (error) {
-      await this.noticeService.hideLoading();
-      this.noticeService.showToast('loginFailed');
+      this.loadingRequest = request;
+      await this.noticeService.showLoading(provider === 'bindWechat' ? 'wechatBinding' : 'login');
+      if (!current()) return;
+      if (provider === 'github') {
+        // The browser callback completes authentication in ViewService.
+        if (!await this.authService.loginWithGithub() && current()) {
+          await this.noticeService.showToast('githubLoginFailed');
+        }
+        return;
+      }
+      const reportSaveFailure = () => {
+        if (!owns() || this.dataService.sessionEpoch !== request.epoch + 1 || !saveFailed) return false;
+        // Binding completed on the server. A rejected local write consumed its
+        // epoch, so return to the login form instead of offering the stale ticket.
+        if (provider === 'bindWechat' || provider === 'bindEmail' || provider === 'skipEmail') {
+          this.resetBinding();
+        }
+        this.loginStatus = 'ACCOUNT.SESSION_SAVE_FAILED';
+        return true;
+      };
+      if (provider === 'bindWechat') {
+        const result = await this.authService.bindWechatForLogin(guard);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (result !== 'success') {
+          if (reportSaveFailure() || !current()) return;
+          if (result === 'expired') this.authService.cancelEmailWechatBinding();
+          await this.noticeService.showToast({
+            expired: 'emailBindingExpired', cancelled: 'wechatBindingCancelled',
+            not_installed: 'wechatNotInstalled', unsupported: 'wechatNativeOnly',
+            conflict: 'wechatBindingConflict', failed: 'wechatBindingFailed',
+          }[result]);
+          return;
+        }
+      } else if (provider === 'bindEmail' || provider === 'skipEmail') {
+        const result = provider === 'skipEmail' ? await this.authService.completeWechatLogin(undefined, undefined, guard)
+          : await this.authService.completeWechatLogin(this.email.trim(), this.code.trim(), guard);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (result !== 'success') {
+          if (reportSaveFailure() || !current()) return;
+          if (result === 'expired') {
+            this.choosingEmail = false;
+            this.code = '';
+            this.syncCountdown();
+          }
+          await this.noticeService.showToast({
+            expired: 'wechatAuthorizationExpired', conflict: 'emailBindingConflict',
+            failed: provider === 'skipEmail' ? 'wechatLoginFailed' : 'emailBindingFailed',
+          }[result]);
+          return;
+        }
+      } else {
+        const result = provider === 'restore' ? await this.dataService.retryAuthRestore(owns)
+          : provider === 'wechat' ? await this.authService.loginWithWechat(guard)
+          : provider === 'phone' ? await this.authService.loginWithPhoneCode(this.phone, this.code, guard)
+          : await this.authService.loginWithEmailCode(this.email.trim(), this.code.trim(), guard);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (result !== true) {
+          if (reportSaveFailure()) return;
+          if (provider === 'restore') {
+            if (owns() && this.canRestoreSession) this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
+            return;
+          }
+          if (!current()) return;
+          if (result === 'review_required') {
+            await this.noticeService.showToast('phoneAccountReviewRequired');
+          } else if (this.emailNeedsWechatBinding || this.wechatNeedsBinding) {
+            this.choosingEmail = false;
+            this.code = '';
+          } else if (provider === 'wechat') {
+            this.socialMessage = '微信登录未完成，服务可能未配置或授权已取消；可使用邮箱验证码登录。';
+          } else if (provider === 'phone') {
+            await this.noticeService.showToast('phoneLoginFailed');
+          } else {
+            this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
+          }
+          return;
+        }
+      }
+
+      if (current(true)) {
+        this.choosingEmail = false;
+        this.code = '';
+        await this.userService.getAllInfo();
+        await this.dismissLogin(request);
+        if (!this.visibility.active.value) await this.waitForForeground(request);
+        if (current(true)) this.returnAfterLogin();
+      }
+    } catch {
+      if (current()) {
+        if (provider === 'wechat') {
+          this.socialMessage = '微信登录暂不可用，请稍后重试或使用邮箱验证码登录。';
+        } else if (provider === 'email') {
+          this.loginStatus = 'ACCOUNT.EMAIL_LOGIN_FAILED';
+        } else if (provider === 'restore') {
+          this.loginStatus = 'ACCOUNT.SESSION_RESTORE_FAILED';
+        } else {
+          await this.noticeService.showToast({
+            phone: 'phoneLoginFailed', github: 'githubLoginFailed', bindWechat: 'wechatBindingFailed',
+            bindEmail: 'emailBindingFailed', skipEmail: 'wechatLoginFailed',
+          }[provider]);
+        }
+      }
+    } finally {
+      await this.dismissLogin(request);
+      // A rejected restored session may stay on /login without a new Ionic entry.
+      if (owns() && this.dataService.sessionEpoch === request.epoch + 2 && !this.authService.isLogin()) {
+        this.showExpiryIfNeeded();
+      }
+      if (this.loginRequest === request) {
+        this.loginRequest = undefined;
+        if (!this.destroyed) this.cd.markForCheck();
+      }
     }
+  }
+
+  private async dismissLogin(request: LoginRequest): Promise<void> {
+    if (this.loadingRequest !== request) return;
+    this.loadingRequest = undefined;
+    // A dismissed overlay should never lock the page or consume a new attempt.
+    try { await this.noticeService.hideLoading(); } catch { /* already dismissed */ }
   }
 }

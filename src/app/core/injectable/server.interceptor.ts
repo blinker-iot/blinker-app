@@ -1,6 +1,7 @@
 import { Injectable } from '@angular/core';
 import {
   HttpBackend,
+  HttpContext,
   HttpContextToken,
   HttpClient,
   HttpErrorResponse,
@@ -8,12 +9,14 @@ import {
   HttpHandler,
   HttpInterceptor,
   HttpRequest,
+  HttpResponse,
 } from '@angular/common/http';
 import { NavController } from '@ionic/angular/standalone';
 import {
   Observable,
   TimeoutError,
   catchError,
+  defer,
   finalize,
   from,
   map,
@@ -21,6 +24,7 @@ import {
   shareReplay,
   switchMap,
   throwError,
+  tap,
   timeout,
 } from 'rxjs';
 import { API, isGatewayUrl } from 'src/app/configs/api.config';
@@ -34,9 +38,29 @@ import {
   NormalizedHttpError,
 } from '../model/response.model';
 import { DataService } from '../services/data.service';
+import { getAuthSessionBinding, isAuthSessionScopeCurrent } from '../services/auth-session-scope';
+import { authDiagnostics } from './auth-diagnostics';
+import { feedbackHistoryVersion, recordFeedbackFailure, recordFeedbackHttpEvent, resetFeedbackHistory } from '../../sections/feedback/feedback-diagnostics';
 
+type AuthSessionBinding = NonNullable<ReturnType<typeof getAuthSessionBinding>>;
 const REQUEST_RETRIED = new HttpContextToken<boolean>(() => false);
 const REQUEST_REFRESH_TOKEN = new HttpContextToken<string>(() => '');
+const REQUEST_AUTH_BINDING = new HttpContextToken<AuthSessionBinding | null>(() => null);
+const REQUEST_AUTH_EPOCH = new HttpContextToken<number>(() => -1);
+// Opt-in for management operations whose caller must reconcile explicitly.
+export const GATEWAY_NO_AUTH_REPLAY = new HttpContextToken<boolean>(() => false);
+// A short inventory timeout belongs to one GET attempt. Only a request
+// admitted to recovery may borrow the shared renewal's longer deadline.
+export const INVENTORY_RECOVERY = new HttpContextToken<{
+  renewing: () => void;
+  beginRetry: () => boolean;
+} | null>(() => null);
+// The admitted one-shot read can repair its own session, never repeat the POST.
+// Bind the opt-in to the logical device so copied contexts cannot enable it elsewhere.
+export const GATEWAY_TASK_SNAPSHOT_RENEW = new HttpContextToken<string>(() => '');
+// A typed caller may need the original wire fields to validate a conflict.
+// Normalization drops extra fields, aliases "code" and coerces values to strings.
+export const GATEWAY_PRESERVE_CONFLICT = new HttpContextToken<boolean>(() => false);
 const GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 const GATEWAY_UPLOAD_TIMEOUT_MS = 120_000;
 let requestSequence = 0;
@@ -48,6 +72,8 @@ export class ServerInterceptor implements HttpInterceptor {
   private refreshSource: {
     accessToken: string;
     refreshToken: string;
+    binding: AuthSessionBinding;
+    epoch: number;
   } | null = null;
   private refreshTarget: {
     accessToken: string;
@@ -57,6 +83,8 @@ export class ServerInterceptor implements HttpInterceptor {
     sourceAccessToken: string;
     sourceRefreshToken: string;
     tokens: AuthTokenPair;
+    binding: AuthSessionBinding;
+    epoch: number;
   } | null = null;
 
   constructor(
@@ -65,19 +93,37 @@ export class ServerInterceptor implements HttpInterceptor {
     private dataService: DataService,
   ) {
     this.rawHttp = new HttpClient(httpBackend);
+    let previousEpoch = this.dataService.sessionEpoch;
+    let previousUser = this.dataService.auth?.uuid;
+    let hadSession = !!this.dataService.auth;
     this.dataService.authDataChanged.subscribe(() => {
+      // Preserve sign-in diagnostics and an ordinary token rotation. Retire
+      // the old history on logout, account replacement or login rollback.
+      const auth = this.dataService.auth;
+      if (hadSession && (!auth || previousEpoch !== this.dataService.sessionEpoch
+        || (previousUser && previousUser !== auth.uuid))) resetFeedbackHistory();
+      previousEpoch = this.dataService.sessionEpoch;
+      previousUser = auth?.uuid;
+      hadSession = !!auth;
+
       if (
         this.lastRefresh &&
-        !this.tokensMatchCurrentSession(this.lastRefresh.tokens)
+        (!this.tokensMatchCurrentSession(this.lastRefresh.tokens) ||
+          this.lastRefresh.epoch !== this.dataService.sessionEpoch ||
+          !this.bindingMatchesCurrentSession(this.lastRefresh.binding))
       ) {
         this.lastRefresh = null;
       }
       const current = this.dataService.auth;
       if (this.refreshRequest && this.refreshSource) {
         const matchesSource =
+          this.refreshSource.epoch === this.dataService.sessionEpoch &&
+          this.bindingMatchesCurrentSession(this.refreshSource.binding) &&
           this.refreshSource.accessToken === current?.accessToken &&
           this.refreshSource.refreshToken === current?.refreshToken;
         const matchesTarget =
+          this.refreshSource.epoch === this.dataService.sessionEpoch &&
+          this.bindingMatchesCurrentSession(this.refreshSource.binding) &&
           this.refreshTarget?.accessToken === current?.accessToken &&
           this.refreshTarget?.refreshToken === current?.refreshToken;
         if (!matchesSource && !matchesTarget) {
@@ -101,6 +147,37 @@ export class ServerInterceptor implements HttpInterceptor {
     request: HttpRequest<unknown>,
     next: HttpHandler,
   ): Observable<HttpEvent<unknown>> {
+    // Keep admission and session capture synchronous; do not move them into defer.
+    const history = feedbackHistoryVersion();
+    const source = this.interceptOwned(request, next);
+    return defer(() => {
+      const started = performance.now();
+      let status: number | null = null;
+      let outcome: 'response' | 'error' | 'cancelled' = 'cancelled';
+      return source.pipe(
+        tap({
+          next: result => { if (result instanceof HttpResponse) { status = result.status; outcome = 'response'; } },
+          error: error => {
+            outcome = 'error';
+            try {
+              status = error instanceof GatewayHttpError ? error.httpStatus : typeof error?.status === 'number' ? error.status : null;
+            } catch { status = null; }
+          },
+        }),
+        finalize(() => {
+          if (history !== feedbackHistoryVersion()) return;
+          if (outcome === 'error' && status !== null && isGatewayUrl(request.url)) recordFeedbackFailure(status);
+          recordFeedbackHttpEvent({ url: request.url, method: request.method, status,
+            durationMs: performance.now() - started, outcome });
+        }),
+      );
+    });
+  }
+
+  private interceptOwned(
+    request: HttpRequest<unknown>,
+    next: HttpHandler,
+  ): Observable<HttpEvent<unknown>> {
     if (request.url.startsWith(API.BASE_URL + '/api/')) {
       const requestedRegion = request.headers.get('x-region');
 
@@ -113,66 +190,105 @@ export class ServerInterceptor implements HttpInterceptor {
     if (!isGatewayUrl(request.url)) return next.handle(request);
 
     const prepared = this.prepareGatewayRequest(request);
+    if (!prepared) return this.sessionChanged();
+    const requestEpoch = this.dataService.sessionEpoch;
     return this.withGatewayTimeout(
-      next.handle(prepared),
+      defer(() => this.requestScopeIsCurrent(prepared) ? next.handle(prepared) : this.sessionChanged()),
       this.gatewayTimeoutMs(prepared.url),
     ).pipe(
       catchError((error: unknown) => {
+        authDiagnostics.record('request-error', error instanceof HttpErrorResponse ? error.status : 0);
+        if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
+        if (error instanceof HttpErrorResponse && error.status === 401
+          && prepared.method === 'DELETE' && prepared.url === API.ACCOUNT.ROOT) {
+          authDiagnostics.record('session-retained', 401, 'AUTH_OPERATION_ONLY');
+          return throwError(() => this.normalizeError(error));
+        }
+        const snapshotId = prepared.context.get(GATEWAY_TASK_SNAPSHOT_RENEW);
+        const renewSnapshot = !!snapshotId && prepared.method === 'POST' &&
+          prepared.urlWithParams === API.DEVICE_V2.TASK_SNAPSHOT(snapshotId);
         if (
           error instanceof HttpErrorResponse &&
           error.status === 401 &&
-          this.isProtected(prepared.url) &&
+          this.isProtected(prepared) &&
           !this.isConsoleViewUrl(prepared.url) &&
-          !this.isAccountDeletionTokenMissing(prepared.url, error) &&
           !prepared.context.get(REQUEST_RETRIED) &&
+          (!prepared.context.get(GATEWAY_NO_AUTH_REPLAY) || renewSnapshot) &&
           !!this.dataService.auth?.refreshToken
         ) {
           const recovery = this.tokensForUnauthorized(prepared);
           if (!recovery) {
+            authDiagnostics.record('session-retained', 401, 'AUTH_RECOVERY_SKIPPED');
             return throwError(() => this.normalizeError(error));
           }
+          const joinedRefresh = recovery === this.refreshRequest;
+          const inventory = prepared.method === 'GET' ? prepared.context.get(INVENTORY_RECOVERY) : null;
+          inventory?.renewing();
           return recovery.pipe(
             catchError((refreshError: unknown) => {
-              if (this.isAccountDeletionUrl(prepared.url)) {
-                return throwError(() => this.normalizeError(refreshError));
+              if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
+              const normalized = this.normalizeError(refreshError);
+              const matchesCurrent = this.requestMatchesCurrentSession(prepared);
+              // A late GET can share the same refresh after its bearer rotates.
+              // Only the original binding, epoch and region may see the failure.
+              const joinedCurrentSession = joinedRefresh && prepared.method === 'GET' &&
+                this.dataService.sessionEpoch === requestEpoch &&
+                prepared.headers.get('x-region') === getServiceRegion();
+              if ((matchesCurrent || joinedCurrentSession) && !this.isRefreshRejection(normalized)) {
+                authDiagnostics.record('session-retained', normalized.httpStatus, normalized.code);
+                if (renewSnapshot) return throwError(() => new GatewayHttpError({
+                  httpStatus: normalized.httpStatus, code: 'TASK_SNAPSHOT_REFRESH_UNAVAILABLE',
+                  message: 'The task snapshot could not renew its session.',
+                }));
+                return throwError(() => normalized);
               }
-              if (this.requestMatchesCurrentSession(prepared)) {
-                return this.expireSessionAndThrow(refreshError);
+              if (matchesCurrent) {
+                return this.expireSessionAndThrow(normalized, prepared.context.get(REQUEST_AUTH_BINDING),
+                  prepared.context.get(REQUEST_AUTH_EPOCH));
               }
+              authDiagnostics.record('session-retained', 401, 'AUTH_SESSION_CHANGED');
               return throwError(() => this.normalizeError(error));
             }),
             switchMap((tokens) => {
+              if (!this.requestScopeIsCurrent(prepared)) return this.sessionChanged();
               if (!this.tokensMatchCurrentSession(tokens)) {
+                authDiagnostics.record('session-retained', 401, 'AUTH_SESSION_CHANGED');
                 return throwError(() => this.normalizeError(error));
               }
+              if (renewSnapshot) return throwError(() => new GatewayHttpError({
+                httpStatus: 401, code: 'TASK_SNAPSHOT_SESSION_RENEWED',
+                message: 'Session renewed. The task snapshot was not replayed.',
+              }));
+              if (inventory && !inventory.beginRetry()) return this.sessionChanged();
               const replay = prepared.clone({
                 headers: prepared.headers.set(
                   'Authorization',
                   'Bearer ' + tokens.accessToken,
                 ),
-                context: prepared.context
+                context: this.copyContext(prepared)
                   .set(REQUEST_RETRIED, true)
                   .set(REQUEST_REFRESH_TOKEN, tokens.refreshToken),
               });
               return this.withGatewayTimeout(
-                next.handle(replay),
+                defer(() => this.requestScopeIsCurrent(replay) ? next.handle(replay) : this.sessionChanged()),
                 this.gatewayTimeoutMs(replay.url),
               ).pipe(
                 catchError((replayError: unknown) => {
+                  authDiagnostics.record('replay-error', replayError instanceof HttpErrorResponse ? replayError.status : 0);
+                  if (!this.requestScopeIsCurrent(replay)) return this.sessionChanged();
                   if (
                     replayError instanceof HttpErrorResponse &&
                     replayError.status === 401
                   ) {
-                    if (this.isAccountDeletionUrl(replay.url)) {
-                      return throwError(() => this.normalizeError(replayError));
-                    }
                     if (
                       !this.tokensMatchCurrentSession(tokens) ||
                       this.refreshInFlightFor(tokens)
                     ) {
+                      authDiagnostics.record('session-retained', 401, 'AUTH_RECOVERY_SUPERSEDED');
                       return throwError(() => this.normalizeError(replayError));
                     }
-                    return this.expireSessionAndThrow(replayError);
+                    return this.expireSessionAndThrow(replayError, replay.context.get(REQUEST_AUTH_BINDING),
+                      replay.context.get(REQUEST_AUTH_EPOCH));
                   }
                   return throwError(() => this.normalizeError(replayError));
                 }),
@@ -180,9 +296,28 @@ export class ServerInterceptor implements HttpInterceptor {
             }),
           );
         }
+        authDiagnostics.record('session-retained', error instanceof HttpErrorResponse ? error.status : 0,
+          'AUTH_RECOVERY_SKIPPED');
+        if (error instanceof HttpErrorResponse && error.status === 409 &&
+            prepared.context.get(GATEWAY_NO_AUTH_REPLAY) && prepared.context.get(GATEWAY_PRESERVE_CONFLICT)) {
+          return throwError(() => error);
+        }
         return throwError(() => this.normalizeError(error));
       }),
+      // A successful initial response or replay can also outlive logout or an
+      // account switch. Ordinary token rotation leaves the session epoch intact.
+      tap(() => {
+        if (!this.requestScopeIsCurrent(prepared)) throw this.sessionChangedError();
+      }),
     );
+  }
+
+  private copyContext(request: HttpRequest<unknown>): HttpContext {
+    // HttpClient can dispatch the same request on every subscription. Angular's
+    // mutable context would let another dispatch replace our epoch or retry flag.
+    const context = new HttpContext();
+    for (const token of request.context.keys()) context.set(token, request.context.get(token));
+    return context;
   }
 
   private isConsoleViewUrl(url: string): boolean {
@@ -191,9 +326,10 @@ export class ServerInterceptor implements HttpInterceptor {
 
   private prepareGatewayRequest(
     request: HttpRequest<unknown>,
-  ): HttpRequest<unknown> {
+  ): HttpRequest<unknown> | null {
     let headers = request.headers;
     let sessionRefreshToken = '';
+    let binding: AuthSessionBinding | null = null;
     const existingRequestId = headers.get('X-Request-ID')?.trim();
     const requestId = existingRequestId && existingRequestId.length <= 128
       ? existingRequestId
@@ -204,10 +340,13 @@ export class ServerInterceptor implements HttpInterceptor {
       if (request.url === API.CONSOLE_VIEW_SESSIONS || !/^ConsoleView [A-Za-z0-9_-]{43}$/.test(headers.get('Authorization') || '')) {
         headers = headers.delete('Authorization');
       }
-    } else if (this.isPublic(request.url)) {
+    } else if (this.isPublic(request)) {
       headers = headers.delete('Authorization');
     } else {
       const auth = this.dataService.auth;
+      binding = auth ? getAuthSessionBinding(auth) ?? null : null;
+      if (auth && (!this.isBindingCurrent(binding) || !this.requestMatchesScope(request, binding))) return null;
+      if (headers.has('Authorization') && !auth?.accessToken) return null;
       const token = auth?.accessToken;
       if (token) headers = headers.set('Authorization', 'Bearer ' + token);
       sessionRefreshToken = auth?.refreshToken || '';
@@ -222,10 +361,11 @@ export class ServerInterceptor implements HttpInterceptor {
     return request.clone({
       headers,
       body,
-      context: request.context.set(
+      context: this.copyContext(request).set(
         REQUEST_REFRESH_TOKEN,
         sessionRefreshToken,
-      ),
+      ).set(REQUEST_AUTH_BINDING, binding)
+        .set(REQUEST_AUTH_EPOCH, binding ? this.dataService.sessionEpoch : -1),
       params: request.params.delete('uuid').delete('token'),
     });
   }
@@ -234,7 +374,12 @@ export class ServerInterceptor implements HttpInterceptor {
     sourceAccessToken: string,
     sourceRefreshToken: string,
   ): Observable<AuthTokenPair> {
-    if (this.refreshRequest) return this.refreshRequest;
+    const current = this.dataService.auth;
+    const binding = current ? getAuthSessionBinding(current) : undefined;
+    const epoch = this.dataService.sessionEpoch;
+    if (!this.bindingMatchesCurrentSession(binding)) return this.sessionChanged();
+    if (this.refreshRequest) return this.refreshSource?.epoch === epoch && this.bindingMatchesCurrentSession(this.refreshSource?.binding)
+      ? this.refreshRequest : this.sessionChanged();
     const refreshToken = this.dataService.auth?.refreshToken;
     if (!refreshToken) {
       return throwError(() => new GatewayHttpError({
@@ -247,22 +392,32 @@ export class ServerInterceptor implements HttpInterceptor {
     this.refreshSource = {
       accessToken: sourceAccessToken,
       refreshToken: sourceRefreshToken,
+      binding,
+      epoch,
     };
     let createdRequest!: Observable<AuthTokenPair>;
     createdRequest = this.withGatewayTimeout(
-      this.rawHttp.post<AilyResponse<AuthTokenResponseData>>(
-        API.AUTH.REFRESH,
-        { refresh_token: refreshToken },
-        {
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Request-ID': this.createRequestId(),
-            'x-region': getServiceRegion(),
+      defer(() => {
+        if (this.dataService.sessionEpoch !== epoch || !this.bindingMatchesCurrentSession(binding) ||
+          this.dataService.auth?.accessToken !== sourceAccessToken ||
+          this.dataService.auth?.refreshToken !== sourceRefreshToken ||
+          !API.AUTH.REFRESH.startsWith(binding.scope.authority + '/api/')) return this.sessionChanged();
+        return this.rawHttp.post<AilyResponse<AuthTokenResponseData>>(
+          API.AUTH.REFRESH,
+          { refresh_token: refreshToken },
+          {
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Request-ID': this.createRequestId(),
+              'x-region': binding.scope.region,
+            },
           },
-        },
-      ),
+        );
+      }),
     ).pipe(
+        tap({ subscribe: () => authDiagnostics.record('refresh-start', null, 'NONE') }),
         map((response) => {
+          if (this.dataService.sessionEpoch !== epoch || !this.bindingMatchesCurrentSession(binding)) throw this.sessionChangedError();
           const data = response?.data;
           if (!data?.access_token?.trim() || !data?.refresh_token?.trim()) {
             throw new GatewayHttpError({
@@ -286,6 +441,7 @@ export class ServerInterceptor implements HttpInterceptor {
           }
           const current = this.dataService.auth;
           if (
+            this.dataService.sessionEpoch !== epoch || !this.bindingMatchesCurrentSession(binding) ||
             current?.accessToken !== sourceAccessToken ||
             current.refreshToken !== sourceRefreshToken
           ) {
@@ -303,7 +459,7 @@ export class ServerInterceptor implements HttpInterceptor {
             tokens,
           )).pipe(
             switchMap((replaced) => {
-              if (!replaced) {
+              if (!replaced || this.dataService.sessionEpoch !== epoch || !this.bindingMatchesCurrentSession(binding)) {
                 return throwError(() => new GatewayHttpError({
                   httpStatus: 401,
                   code: 'AUTH_SESSION_CHANGED',
@@ -314,14 +470,19 @@ export class ServerInterceptor implements HttpInterceptor {
                 sourceAccessToken,
                 sourceRefreshToken,
                 tokens: { ...tokens },
+                binding,
+                epoch,
               };
               return of(tokens);
             }),
           );
         }),
-        catchError((error: unknown) =>
-          throwError(() => this.normalizeError(error)),
-        ),
+        tap(() => authDiagnostics.record('refresh-success', null, 'NONE')),
+        catchError((error: unknown) => {
+          const normalized = this.normalizeError(error);
+          authDiagnostics.record('refresh-rejected', error instanceof HttpErrorResponse ? error.status : null, normalized.code);
+          return throwError(() => normalized);
+        }),
         finalize(() => {
           if (this.refreshRequest === createdRequest) {
             this.refreshRequest = null;
@@ -338,6 +499,7 @@ export class ServerInterceptor implements HttpInterceptor {
   private tokensForUnauthorized(
     request: HttpRequest<unknown>,
   ): Observable<AuthTokenPair> | null {
+    if (!this.requestScopeIsCurrent(request)) return this.sessionChanged();
     const attemptedToken = request.headers
       .get('Authorization')
       ?.replace(/^Bearer\s+/i, '');
@@ -370,6 +532,8 @@ export class ServerInterceptor implements HttpInterceptor {
     if (
       lastRefresh?.sourceAccessToken === attemptedToken &&
       lastRefresh.sourceRefreshToken === attemptedRefreshToken &&
+      lastRefresh.epoch === this.dataService.sessionEpoch &&
+      this.bindingMatchesCurrentSession(lastRefresh.binding) &&
       this.tokensMatchCurrentSession(lastRefresh.tokens)
     ) {
       if (this.refreshInFlightFor(lastRefresh.tokens)) {
@@ -393,6 +557,7 @@ export class ServerInterceptor implements HttpInterceptor {
     const attemptedRefreshToken = request.context.get(REQUEST_REFRESH_TOKEN);
     const current = this.dataService.auth;
     return !!attemptedToken &&
+      this.requestScopeIsCurrent(request) &&
       !!attemptedRefreshToken &&
       attemptedToken === current?.accessToken &&
       attemptedRefreshToken === current.refreshToken;
@@ -401,6 +566,7 @@ export class ServerInterceptor implements HttpInterceptor {
   private tokensMatchCurrentSession(tokens: AuthTokenPair): boolean {
     const current = this.dataService.auth;
     return !!current &&
+      this.bindingMatchesCurrentSession(getAuthSessionBinding(current)) &&
       current.accessToken === tokens.accessToken &&
       current.refreshToken === tokens.refreshToken;
   }
@@ -409,30 +575,83 @@ export class ServerInterceptor implements HttpInterceptor {
     tokens: Pick<AuthTokenPair, 'accessToken' | 'refreshToken'>,
   ): boolean {
     return !!this.refreshRequest &&
+      this.refreshSource?.epoch === this.dataService.sessionEpoch &&
+      this.bindingMatchesCurrentSession(this.refreshSource?.binding) &&
       this.refreshSource?.accessToken === tokens.accessToken &&
       this.refreshSource.refreshToken === tokens.refreshToken;
   }
 
+  private isRefreshRejection(error: GatewayHttpError): boolean {
+    // Routing, parsing and request errors cannot establish revocation. Fail
+    // this operation without replay. An incomplete pair is already a 401.
+    return error.httpStatus === 401 || error.httpStatus === 403;
+  }
+
   private expireSessionAndThrow(
     error: unknown,
+    binding: AuthSessionBinding | null,
+    expectedEpoch: number,
   ): Observable<never> {
+    if (this.dataService.sessionEpoch !== expectedEpoch || !this.bindingMatchesCurrentSession(binding)) return this.sessionChanged();
     const normalized = this.normalizeError(error);
-    const expectedEpoch = this.dataService.sessionEpoch;
-    return from(this.clearExpiredSession(expectedEpoch)).pipe(
+    return from(this.clearExpiredSession(expectedEpoch,
+      error instanceof HttpErrorResponse ? error.status : null, normalized.code, binding)).pipe(
       switchMap(() => throwError(() => normalized)),
     );
   }
 
-  private async clearExpiredSession(expectedEpoch: number): Promise<void> {
-    if (this.dataService.sessionEpoch !== expectedEpoch) return;
+  private async clearExpiredSession(expectedEpoch: number, status: number | null, code: string,
+    binding: AuthSessionBinding): Promise<void> {
+    if (!this.bindingMatchesCurrentSession(binding)) throw this.sessionChangedError();
+    if (this.dataService.sessionEpoch !== expectedEpoch) {
+      authDiagnostics.record('logout-skipped', status, 'AUTH_SESSION_CHANGED');
+      throw this.sessionChangedError();
+    }
+    authDiagnostics.record('logout-triggered', status, code);
     this.dataService.authDataExpire.next(true);
-    await this.dataService.removeAuthData();
+    if (this.dataService.sessionEpoch !== expectedEpoch || !this.bindingMatchesCurrentSession(binding)) {
+      throw this.sessionChangedError();
+    }
+    await this.dataService.removeAuthData('expired');
+    if (!this.isBindingCurrent(binding)) throw this.sessionChangedError();
     if (
       this.dataService.sessionEpoch === expectedEpoch + 1 &&
       !this.dataService.auth
     ) {
       await this.navCtrl.navigateRoot('/login');
     }
+  }
+
+  private isBindingCurrent(binding: AuthSessionBinding | null | undefined): binding is AuthSessionBinding {
+    return !!binding && isAuthSessionScopeCurrent(binding.scope) && binding.isCurrent();
+  }
+
+  private bindingMatchesCurrentSession(binding: AuthSessionBinding | null | undefined): binding is AuthSessionBinding {
+    const auth = this.dataService.auth;
+    const current = auth ? getAuthSessionBinding(auth) : undefined;
+    return this.isBindingCurrent(binding) && this.isBindingCurrent(current) &&
+      binding.scope.authority === current.scope.authority && binding.scope.region === current.scope.region;
+  }
+
+  private requestMatchesScope(request: HttpRequest<unknown>, binding: AuthSessionBinding): boolean {
+    return request.url.startsWith(binding.scope.authority + '/api/') &&
+      request.headers.get('x-region') === binding.scope.region;
+  }
+
+  private requestScopeIsCurrent(request: HttpRequest<unknown>): boolean {
+    const binding = request.context.get(REQUEST_AUTH_BINDING);
+    return !binding || request.context.get(REQUEST_AUTH_EPOCH) === this.dataService.sessionEpoch &&
+      this.bindingMatchesCurrentSession(binding) && this.requestMatchesScope(request, binding);
+  }
+
+  private sessionChangedError(): GatewayHttpError {
+    return new GatewayHttpError({ httpStatus: 401, code: 'AUTH_SESSION_CHANGED',
+      message: 'The authenticated session scope changed.' });
+  }
+
+  private sessionChanged(): Observable<never> {
+    authDiagnostics.record('session-retained', null, 'AUTH_SESSION_CHANGED');
+    return throwError(() => this.sessionChangedError());
   }
 
   private normalizeError(error: unknown): GatewayHttpError {
@@ -479,19 +698,29 @@ export class ServerInterceptor implements HttpInterceptor {
     return new GatewayHttpError(normalized);
   }
 
-  private isPublic(url: string): boolean {
+  private isPublic({ url, body }: HttpRequest<unknown>): boolean {
+    if (url === API.AUTH.WECHAT_MOBILE_BIND) {
+      return this.isRecord(body) && typeof body['pending_ticket'] === 'string'
+        && !!body['pending_ticket'].trim();
+    }
     return [
       API.AUTH.ALTCHA_CHALLENGE,
+      API.AUTH.PHONE_CODE,
+      API.AUTH.PHONE_LOGIN,
       API.AUTH.EMAIL_CODE,
       API.AUTH.EMAIL_LOGIN,
+      API.AUTH.GITHUB_START,
+      API.AUTH.GITHUB_LOGIN,
       API.AUTH.WECHAT_MOBILE_START,
       API.AUTH.WECHAT_MOBILE_LOGIN,
+      API.AUTH.WECHAT_MOBILE_COMPLETE,
       API.AUTH.REFRESH,
     ].includes(url as never);
   }
 
-  private isProtected(url: string): boolean {
-    if (this.isPublic(url)) return false;
+  private isProtected(request: HttpRequest<unknown>): boolean {
+    if (this.isPublic(request)) return false;
+    const { url } = request;
     return url !== API.FEEDBACK.SUBMIT && url !== API.FEEDBACK.UPLOAD_IMAGE;
   }
 
@@ -533,20 +762,6 @@ export class ServerInterceptor implements HttpInterceptor {
 
   private isRecord(value: unknown): value is Record<string, unknown> {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
-  }
-
-  private isAccountDeletionTokenMissing(
-    url: string,
-    error: HttpErrorResponse,
-  ): boolean {
-    if (!this.isAccountDeletionUrl(url)) return false;
-    const body = this.isRecord(error.error) ? error.error : {};
-    return body['errorCode'] === 'AUTH_TOKEN_MISSING'
-      || body['code'] === 'AUTH_TOKEN_MISSING';
-  }
-
-  private isAccountDeletionUrl(url: string): boolean {
-    return url === API.ACCOUNT.ROOT || url === API.ACCOUNT.DELETION_CODE;
   }
 
   private parseRetryAfter(value: string | null | undefined): number | undefined {

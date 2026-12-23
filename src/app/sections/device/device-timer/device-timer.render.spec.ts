@@ -15,7 +15,8 @@ function timerState() {
   return { ready: true, busy: false, capacity: 6 as number | null, revision: 2, generation: 1,
     records: structuredClone([record]), targets: [{ key: 'power', valueType: 'boolean' }],
     deviceName: '客厅灯', error: '', notice: '', statusText: '', timingText: '', pending: undefined as any, journal: { held: false } as any,
-    canInitialize: false, canRetry: false, canReviewPending: false,
+    canInitialize: false, canRetry: false, canReviewPending: false, bleDispatch: false, dispatchLabel: 'HTTP开始',
+    get canRefresh() { return !this.busy; },
     get canWrite() { return this.ready && !this.busy && !this.pending; },
     get canCreate() { return this.canWrite && this.capacity !== null && this.targets.length > 0 && this.records.length < this.capacity; },
     get capacityText() { return this.ready && this.capacity !== null ? `已用 ${this.records.length} / ${this.capacity} 条` : '容量尚未确认'; },
@@ -44,8 +45,35 @@ async function render(kind: 'list' | 'edit', timer: TimerService | ReturnType<ty
 
 describe('task pages production template rendering', () => {
   afterEach(() => TestBed.resetTestingModule());
+  it('identifies the authorization request without claiming to time the first BLE packet', async () => {
+    const timer = timerState();
+    timer.timingText = '蓝牙授权请求开始至设备确认 80 ms';
+    timer.bleDispatch = true;
+    timer.dispatchLabel = '蓝牙授权请求开始';
+    const { element } = await render('list', timer);
+    const details = element.querySelector('.task-timing-details')!;
+    expect(details.textContent).toContain('蓝牙授权请求开始不是设备收到');
+    expect(details.textContent).toContain('蓝牙准备可能先于授权请求');
+    expect(details.textContent).not.toContain('HTTP');
+  });
 
-  it('shows confirmation separately from ongoing refresh and folds truthful client timing details', async () => {
+  it.each(['list', 'edit'] as const)('offers a single manual BLE recovery action on a stale %s', async kind => {
+    const timer = timerState();
+    Object.assign(timer, { reconnectRequired: true, sourceText: '蓝牙连接已断开。上次查询的任务仅供查看。' });
+    Object.defineProperty(timer, 'canWrite', { get: () => false });
+    const f = await render(kind, timer);
+    const buttons = Array.from(f.element.querySelectorAll<HTMLElement>('ion-button'))
+      .filter(button => button.textContent?.trim() === '重新连接并查询');
+    expect(buttons).toHaveLength(1);
+    expect(f.element.textContent).toContain('蓝牙连接已断开');
+    if (kind === 'edit') expect(f.element.querySelector<HTMLFieldSetElement>('fieldset')?.disabled).toBe(true);
+    buttons[0].click(); await f.fixture.whenStable();
+    expect(timer.refresh).toHaveBeenCalledOnce();
+    expect(timer.retry).not.toHaveBeenCalled();
+    expect(timer.write).not.toHaveBeenCalled();
+  });
+
+  it('shows confirmation and client durations directly while folding only timing explanations', async () => {
     const timer = timerState(); timer.ready = false; timer.busy = true;
     timer.notice = '设备已确认本次管理操作；不代表到期动作或物理输出已完成。';
     timer.statusText = '正在更新任务目录与列表；不会重复下发已确认的操作…';
@@ -56,7 +84,10 @@ describe('task pages production template rendering', () => {
     expect(f.element.textContent).not.toContain('正在等待设备确认/读取任务');
     const details = f.element.querySelector<HTMLDetailsElement>('.task-timing-details')!;
     expect(details.open).toBe(false); expect(details.textContent).toContain('HTTP开始不是设备收到');
-    expect(details.textContent).toContain('550 ms'); expect(timer.write).not.toHaveBeenCalled();
+    expect(details.textContent).not.toContain('蓝牙准备');
+    const duration = f.element.querySelector('.task-diagnostics .client-timing')!;
+    expect(duration.textContent).toContain('550 ms'); expect(duration.closest('details')).toBeNull();
+    expect(timer.write).not.toHaveBeenCalled();
   });
 
   it('renders an asynchronous service result through the real template without a user click or extra request', async () => {
@@ -121,6 +152,62 @@ describe('task pages production template rendering', () => {
     expect(timer.forget).toHaveBeenCalledWith(timer.journal); expect(timer.write).not.toHaveBeenCalled();
   });
 
+  it.each(['恢复原请求', '启用/同步本机任务授权', '恢复原授权同步'])(
+    'discloses the original cloud route on a BLE page before confirming %s', async label => {
+      const timer = timerState();
+      timer.sourceText = '查询和新操作通过已认证的蓝牙连接完成。';
+      timer.bleDispatch = true;
+      timer.pending = { operation: 'start', requestId: 'cloud-original' };
+      timer.canRetry = label === '恢复原请求';
+      timer.canInitialize = !timer.canRetry;
+      timer.journal = { held: label === '恢复原授权同步', pending: timer.pending };
+      if (timer.journal.held) timer.journal.authority = { operation: 'initialize', requestId: 'cloud-sync' };
+      const f = await render('list', timer);
+      f.alerts.create.mockResolvedValueOnce({ present: async () => undefined, onDidDismiss: async () => ({ role: 'cancel' }) });
+      const panel = f.element.querySelector('[aria-label="未确认请求"]')!;
+      expect(panel.textContent).toContain('原请求来自云端');
+      const buttons = [...f.element.querySelectorAll<HTMLElement>('ion-button')];
+      buttons.find(button => button.textContent?.trim() === label)!.click();
+      await f.fixture.whenStable();
+      expect(f.alerts.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        message: expect.stringContaining(timer.canRetry ? '通过云端重新提交' : '通过云端同步'),
+      }));
+      expect(timer.retry).not.toHaveBeenCalled();
+      expect(timer.write).not.toHaveBeenCalled();
+    });
+
+  it('keeps an original BLE authorization sync distinct from cloud recovery', async () => {
+    const timer = timerState();
+    timer.canInitialize = true;
+    timer.pending = { operation: 'start', requestId: 'ble-original' };
+    timer.journal = { held: true, pending: timer.pending, carrierRecord: { format: 'task-carrier/3' } };
+    const f = await render('list', timer);
+    f.element.querySelector<HTMLElement>('.task-recovery-actions ion-button')!.click();
+    await f.fixture.whenStable();
+    expect(f.alerts.create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      message: expect.stringContaining('通过蓝牙同步'),
+    }));
+    expect(timer.write).toHaveBeenCalledExactlyOnceWith({ operation: 'initialize' });
+    expect(timer.retry).not.toHaveBeenCalled();
+  });
+
+  it('offers only a read and reviewed stop-tracking for a held BLE task without suggesting resubmission', async () => {
+    const timer = timerState();
+    timer.pending = { operation: 'start', requestId: 'ble-original' };
+    timer.journal = { held: true, pending: timer.pending, carrierRecord: { format: 'task-carrier/3' } };
+    const journal = structuredClone(timer.journal), f = await render('list', timer);
+    const panel = f.element.querySelector('[aria-label="未确认请求"]')!;
+    expect(panel.textContent).toContain('不会重新下发原蓝牙请求');
+    expect(panel.textContent).not.toContain('原请求来自云端');
+    expect(panel.textContent).not.toContain('恢复原请求');
+    const buttons = [...panel.querySelectorAll<HTMLElement>('ion-button')];
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['查询当前任务', '已核对，停止追踪原请求']);
+    buttons[0].click(); await f.fixture.whenStable();
+    expect(timer.refresh).toHaveBeenCalledOnce();
+    expect(timer.retry).not.toHaveBeenCalled(); expect(timer.write).not.toHaveBeenCalled();
+    expect(timer.journal).toEqual(journal);
+  });
+
   it.each(['loading', 'blocked', 'pending'])('never renders fake zero capacity or empty task results when %s', async mode => {
     const timer = timerState(); timer.ready = false; timer.capacity = null; timer.records = [];
     timer.busy = mode === 'loading';
@@ -134,6 +221,30 @@ describe('task pages production template rendering', () => {
     expect(timer.write).not.toHaveBeenCalled(); expect(timer.retry).not.toHaveBeenCalled();
   });
 
+  it('removes the old cloud task list and pending request details as soon as the device disappears', async () => {
+    const deviceDataLoader = new Subject<boolean>();
+    const data = { auth: { uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(), deviceDataLoader,
+      device: { dict: { device_a: { config: { mode: 'bbp2' } } } } };
+    const client = { carrierFor: () => 'cloud-v1',
+      inspect: async () => ({ held: false, pending: { operation: 'start', requestId: 'old-cloud-task-request' } }),
+      snapshot: vi.fn(async () => ({ catalog: { capacity: 4, targets: [{ key: 'power', valueType: 'boolean' }] },
+        table: { revision: 2, records: structuredClone([record]) } })), submit: vi.fn() };
+    const timer = new TimerService(client as any, data as any, { load: () => undefined } as any);
+    try {
+      await timer.open('device_a');
+      const { fixture, element } = await render('list', timer);
+      expect(element.querySelector('.task-main')).not.toBeNull();
+      expect(element.textContent).toContain('old-cloud-task-request');
+      Reflect.deleteProperty(data.device.dict, 'device_a');
+      deviceDataLoader.next(true);
+      fixture.detectChanges();
+      expect(element.querySelector('.task-main, .task-pending, .add-task-button')).toBeNull();
+      expect(element.textContent).not.toContain('old-cloud-task-request');
+      expect(element.textContent).toContain('尚未找到设备');
+      expect(client.snapshot).toHaveBeenCalledOnce();
+      expect(client.submit).not.toHaveBeenCalled();
+    } finally { timer.ngOnDestroy(); }
+  });
   it.each(['full', 'no-target', 'pending'])('disables only creation and explains %s without writing', async mode => {
     const timer = timerState();
     if (mode === 'full') timer.capacity = 1;

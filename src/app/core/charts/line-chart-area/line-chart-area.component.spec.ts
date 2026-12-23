@@ -47,6 +47,38 @@ describe('LineChartAreaComponent', () => {
     return component;
   }
 
+  it('waits for a chart container and initializes the same view only once', () => {
+    const component = new LineChartAreaComponent();
+    component.ngAfterViewInit();
+    component.darwChart();
+    expect(chartMock.createChart).not.toHaveBeenCalled();
+    component.chartContainer = createComponent().chartContainer;
+    component.ngAfterViewInit();
+    component.ngAfterViewInit();
+    expect(chartMock.createChart).toHaveBeenCalledOnce();
+    component.ngOnDestroy();
+  });
+
+  it('retires each chart once and ignores late data, redraw and theme callbacks', async () => {
+    const component = createComponent();
+    component.ngAfterViewInit();
+    component.darwChart();
+    expect(chartMock.createChart).toHaveBeenCalledTimes(2);
+    expect(chartMock.remove).toHaveBeenCalledOnce();
+    component.chartContainer.nativeElement.className = 'pending-theme';
+    component.ngOnDestroy();
+    component.ngOnDestroy();
+    component.ngOnChanges({ color: new SimpleChange('red', 'blue', false) });
+    component.updateData();
+    component.darwChart();
+    component.ngAfterViewInit();
+    await Promise.resolve();
+    expect(chartMock.remove).toHaveBeenCalledTimes(2);
+    expect(chartMock.createChart).toHaveBeenCalledTimes(2);
+    expect(chartMock.chart.applyOptions).toHaveBeenCalledTimes(2);
+    expect(chartMock.setData).toHaveBeenCalledTimes(2);
+  });
+
   it('renders initial data as soon as the chart is ready', () => {
     const component = createComponent();
     component.data = [

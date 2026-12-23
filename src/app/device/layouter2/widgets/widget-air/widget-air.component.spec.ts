@@ -220,6 +220,29 @@ describe('WidgetAirComponent', () => {
     expect(component.errorMessage).toContain('加载失败');
   });
 
+  it('keeps raw provider messages and credentials out of offline hints', async () => {
+    const { component, getAirQuality } = createComponent();
+    getAirQuality.mockReturnValueOnce(throwError(() => ({
+      status: 503, error: { error: { message: 'E_NETWORK_DOWN key=private' } }, message: 'API Key: private',
+    })));
+    component.ngOnInit();
+    await vi.waitFor(() => expect(component.airState).toBe('error'));
+    expect(component.errorMessage).toBe('空气质量数据加载失败，请稍后重试');
+  });
+
+  it('shows the last snapshot and a network hint after the provider times out', async () => {
+    const { component, getAirQuality } = createComponent();
+    component.ngOnInit();
+    await vi.waitFor(() => expect(component.airState).toBe('ready'));
+    const snapshot = component.snapshot;
+    getAirQuality.mockReturnValueOnce(throwError(() => ({ name: 'TimeoutError' })));
+    component.refresh(false);
+    await vi.waitFor(() => expect(component.stale).toBe(true));
+    expect(component.snapshot).toBe(snapshot);
+    expect(component.refreshing).toBe(false);
+    expect(component.errorMessage).toBe('暂时无法更新空气质量，请检查网络后重试');
+  });
+
   it('preserves current data as stale after a background refresh failure', async () => {
     const { component, getAirQuality } = createComponent();
     component.ngOnInit();

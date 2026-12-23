@@ -1,0 +1,173 @@
+@use '../device/device-feature-page' as feature;
+@include feature.base;
+
+ion-content { --background: var(--blinker-surface); }
+
+.toolbar-action {
+  min-height: 44px;
+  margin-inline-end: 8px;
+  padding: 0 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ion-color-primary-shade, #075fc6);
+  font: inherit;
+  font-size: 14px;
+}
+
+.toolbar-action:disabled { opacity: .5; }
+
+.source-switch {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 16px;
+  background: var(--blinker-surface);
+
+  button {
+    flex: 1;
+    min-height: 48px;
+    padding: 8px 12px;
+    border: 1px solid transparent;
+    border-radius: 12px;
+    color: var(--blinker-text-primary);
+    background: transparent;
+    font: inherit;
+    font-size: 15px;
+  }
+
+  button[aria-pressed='true'] {
+    border-color: var(--blinker-border);
+    color: var(--ion-color-primary-shade, #075fc6);
+    background: var(--blinker-bg-elevated);
+  }
+}
+
+.map-area {
+  height: clamp(300px, 57vh, 740px);
+
+  &[hidden] { display: none; }
+}
+
+app-location-map { display: block; height: 100%; }
+.has-selection .map-area { height: clamp(320px, 42vh, 600px); }
+
+.gis-panel {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 16px 16px max(24px, env(safe-area-inset-bottom));
+}
+
+.selected-device {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--blinker-border);
+  border-radius: 12px;
+  background: var(--blinker-bg-elevated);
+}
+
+.selected-device-heading {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+
+  b-device-img { flex: 0 0 44px; width: 44px; height: 44px; }
+
+  h2 {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    color: var(--blinker-text-primary);
+    font-size: 16px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+}
+
+// Chromium 80 accepts gap in grids but ignores it in flex rows.
+.selected-device-actions, .heatmap-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  margin: -4px;
+
+  > * { margin: 4px; }
+}
+
+.gis-device-metric {
+  display: flex;
+  flex-wrap: wrap;
+  margin: -2px -4px;
+  color: var(--blinker-text-primary);
+  font-size: 14px;
+
+  > * { margin: 2px 4px; overflow-wrap: anywhere; }
+  strong { color: var(--blinker-text-primary); }
+}
+
+.device-action {
+  min-height: 44px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 12px;
+  color: var(--ion-color-primary-shade, #075fc6);
+  background: transparent;
+  font: inherit;
+  font-size: 14px;
+}
+
+.gis-device-close { color: var(--blinker-text-primary); }
+.gis-device-picker { margin-bottom: 12px; }
+.gis-device-metric small { color: var(--blinker-text-secondary); }
+
+.gis-heatmap-toggle[aria-pressed='true'] {
+  border-color: var(--ion-color-primary);
+  color: var(--ion-color-primary-shade, #075fc6);
+}
+
+.metric-label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--blinker-text-primary);
+  font-size: 13px;
+
+  span { flex-shrink: 0; }
+
+  select {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 0 10px;
+    border: 1px solid var(--blinker-border);
+    border-radius: 12px;
+    color: var(--blinker-text-primary);
+    background: var(--blinker-bg-elevated);
+    font: inherit;
+  }
+}
+
+button:focus-visible,
+select:focus-visible {
+  outline: 2px solid var(--ion-color-primary);
+  outline-offset: 2px;
+}
+
+.gis-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 12px 0 0;
+  color: var(--blinker-text-primary);
+  font-size: 13px;
+  line-height: 1.6;
+
+  ion-spinner { width: 18px; height: 18px; color: var(--ion-color-primary); }
+
+  &.error { color: var(--ion-color-danger-shade, #b62336); }
+}

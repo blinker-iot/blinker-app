@@ -1,7 +1,7 @@
-import { HttpClient } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { TranslateService } from '@ngx-translate/core';
 import { firstValueFrom } from 'rxjs';
+import languageList from '../../../../public/i18n/i18n.json';
 import {
   LanguageCode,
   SUPPORTED_LANGUAGE_CODES,
@@ -20,6 +20,9 @@ const LEGACY_LANGUAGE_CODES: Readonly<Record<string, LanguageCode>> = {
 };
 
 const SUPPORTED_LANGUAGE_SET = new Set<string>(SUPPORTED_LANGUAGE_CODES);
+const LANGUAGES = languageList.filter((option): option is LanguageOption =>
+  SUPPORTED_LANGUAGE_SET.has(option.code)
+);
 
 const TIME_ZONE_LANGUAGE_MAP: Readonly<Partial<Record<string, LanguageCode>>> = {
   // Chinese time zones
@@ -54,30 +57,50 @@ export function getLanguageForTimeZone(timeZone: string | undefined): LanguageCo
   return TIME_ZONE_LANGUAGE_MAP[timeZone] || 'en';
 }
 
+function normalizeLanguageCode(language: string | null): LanguageCode | undefined {
+  if (!language) return undefined;
+  const code = LEGACY_LANGUAGE_CODES[language] || language.toLowerCase().replace(/-/g, '_');
+  return SUPPORTED_LANGUAGE_SET.has(code) ? code as LanguageCode : undefined;
+}
+
+export function selectedLanguage(): LanguageCode {
+  try {
+    const saved = normalizeLanguageCode(localStorage.getItem('language'));
+    if (saved) return saved;
+  } catch {
+    // Storage can be disabled in a WebView. Use the same time-zone choice as a fresh install.
+  }
+  try {
+    return getLanguageForTimeZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  } catch {
+    return 'en';
+  }
+}
+
 @Injectable({
   providedIn: 'root'
 })
 export class TranslationService {
-  private readonly languageList: LanguageOption[] = [];
-
-  constructor(
-    private translate: TranslateService,
-    private http: HttpClient
-  ) {}
+  constructor(private translate: TranslateService) {}
 
   async init(): Promise<void> {
-    await this.loadLanguageList();
-    this.translate.addLangs(this.languageList.map(({ code }) => code));
+    this.translate.addLangs(LANGUAGES.map(({ code }) => code));
     const selectedLanguage = this.getSelectedLanguage();
     this.translate.setFallbackLang(selectedLanguage);
-    await this.setLanguage(selectedLanguage);
+    try {
+      await this.setLanguage(selectedLanguage);
+    } catch (error) {
+      // A failed startup request must not leave the home labels unusable.
+      console.warn('Failed to initialise the selected language:', error);
+    }
   }
 
   async setLanguage(language: string): Promise<void> {
-    const code = this.normalizeLanguageCode(language);
+    const code = normalizeLanguageCode(language);
     if (!code) return;
 
     await firstValueFrom(this.translate.use(code));
+    if (this.translate.getCurrentLang() !== code) return;
     localStorage.setItem('language', code);
 
     if (typeof document !== 'undefined') {
@@ -87,64 +110,14 @@ export class TranslationService {
   }
 
   getLanguageList(): readonly LanguageOption[] {
-    return this.languageList;
+    return LANGUAGES;
   }
 
   getSelectedLanguage(): LanguageCode {
-    const storedLanguage = localStorage.getItem('language');
-    const normalizedStoredLanguage = this.normalizeLanguageCode(storedLanguage);
-    if (normalizedStoredLanguage) {
-      return normalizedStoredLanguage;
-    }
-
-    return this.getTimeZoneLanguage();
+    return selectedLanguage();
   }
 
   getLanguageImage(code: LanguageCode): string {
     return `i18n/${code}/${code}.jpg`;
-  }
-
-  private async loadLanguageList(): Promise<void> {
-    try {
-      const languageList = await firstValueFrom(
-        this.http.get<LanguageOption[]>('i18n/i18n.json')
-      );
-      const supportedLanguages = languageList.filter(({ code }) =>
-        SUPPORTED_LANGUAGE_SET.has(code)
-      );
-      this.languageList.splice(0, this.languageList.length, ...supportedLanguages);
-    } catch (error) {
-      console.error('Failed to load the language list:', error);
-      this.languageList.splice(
-        0,
-        this.languageList.length,
-        { name: '中文简体', code: 'zh_cn' },
-        { name: 'English', code: 'en' }
-      );
-    }
-  }
-
-  private getTimeZoneLanguage(): LanguageCode {
-    try {
-      const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      return getLanguageForTimeZone(timeZone);
-    } catch {
-      return 'en';
-    }
-  }
-
-  private normalizeLanguageCode(
-    language: string | null | undefined
-  ): LanguageCode | undefined {
-    if (!language) return undefined;
-
-    const migratedCode =
-      LEGACY_LANGUAGE_CODES[language]
-      || language.toLowerCase().replace(/-/g, '_');
-    if (SUPPORTED_LANGUAGE_SET.has(migratedCode)) {
-      return migratedCode as LanguageCode;
-    }
-
-    return undefined;
   }
 }

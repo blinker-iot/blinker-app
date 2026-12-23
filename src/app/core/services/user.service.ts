@@ -1,11 +1,12 @@
 import { isRegionSnapshot, RegionSnapshot } from '../model/region.model';
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpContext, HttpErrorResponse, HttpResponse } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { BehaviorSubject, firstValueFrom, map, NEVER, switchMap, takeUntil, timeout } from 'rxjs';
+import { completeDirectory, receivedDirectory } from '../device-v2/sharing/received-directory';
+import { INVENTORY_RECOVERY } from '../injectable/server.interceptor';
 import { API } from 'src/app/configs/api.config';
 import { sha256 } from '../functions/func';
 import {
-  AccountDeletionCodeData,
   AilyResponse,
   BlinkerResponse,
   CurrentUser,
@@ -18,6 +19,8 @@ import {
 } from '../model/response.model';
 import { DataService } from './data.service';
 import { NoticeService } from './notice.service';
+
+export const ACCOUNT_DELETION_CONFIRMATION = '我确认要注销';
 
 interface SessionFence {
   epoch: number;
@@ -44,23 +47,30 @@ export class UserService {
     private noticeService: NoticeService,
   ) {}
 
-  async getAllInfo(): Promise<boolean> {
+  async getAllInfo(mode: 'interactive' | 'startup' = 'interactive'): Promise<boolean> {
     const request = ++this.inventoryRequest;
     const session = this.captureSession();
     if (!session) return false;
+    const receivedAtStart = this.dataService.share?.received;
+    const authority = API.BASE_URL;
     this.dataService.userLoadError.next(null);
     this.dataService.deviceLoadError.next(null);
     this.dataService.configLoadError.next(null);
 
+    // Restored cards are usable while startup runs in the background. A cold
+    // WebView can spend more than 8s on its first preflight and 401 alone.
+    // Do not extend an empty home or a user's pull-to-refresh gesture.
+    const attemptMs = mode === 'startup' && this.dataService.device?.list?.length ? 15_000 : 8_000;
+    const read = <T>(url: string, decode?: (response: HttpResponse<T>) => T) =>
+      this.readInventory<T>(url, session, request, attemptMs, decode);
     const [userResult, deviceResult, receivedResult, regionResult] = await Promise.allSettled([
-      firstValueFrom(this.http.get<AilyResponse<CurrentUser>>(API.AUTH.ME)),
-      firstValueFrom(this.http.get<DeviceKeyListResponse>(API.DEVICE_V2.LIST)),
-      firstValueFrom(this.http.get<DeviceV2ReceivedSharesResponse>(
-        API.DEVICE_V2.RECEIVED_SHARES,
-      )),
-      firstValueFrom(this.http.get<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS)),
+      read<AilyResponse<CurrentUser>>(API.AUTH.ME),
+      read<DeviceKeyListResponse>(API.DEVICE_V2.LIST, completeDirectory),
+      read<DeviceV2ReceivedSharesResponse>(API.DEVICE_V2.RECEIVED_SHARES, response =>
+        ({ status: 200, data: { devices: receivedDirectory(response) } })),
+      read<AilyResponse<RegionSnapshot>>(API.ACCOUNT.REGIONS),
     ]);
-    if (!this.sessionMatches(session) || request !== this.inventoryRequest) return false;
+    if (!this.sessionMatches(session) || request !== this.inventoryRequest || API.BASE_URL !== authority) return false;
 
     const deletedAccountError =
       userResult.status === 'rejected' &&
@@ -111,6 +121,11 @@ export class UserService {
           : new Error('The device-list response is invalid.'),
       );
       this.dataService.loadGatewayUser(userResult.value.data);
+      if (receivedResult.status === 'fulfilled' && receivedAtStart === this.dataService.share?.received
+        && this.sessionMatches(session) && request === this.inventoryRequest && API.BASE_URL === authority
+        && this.dataService.auth?.uuid === userResult.value.data.id) {
+        this.dataService.reconcileExistingShares(receivedResult.value.data.devices);
+      }
       applyRegions();
       this.dataService.initCompleted.next(true);
       await this.noticeService.hideLoading();
@@ -129,12 +144,39 @@ export class UserService {
       );
     }
 
-    if (!this.sessionMatches(session) || request !== this.inventoryRequest) return false;
-    this.dataService.loadGatewayData(userResult.value.data, devices, received,
-      receivedResult.status === 'fulfilled' && Array.isArray(receivedResult.value?.data?.devices));
+    if (!this.sessionMatches(session) || request !== this.inventoryRequest || API.BASE_URL !== authority) return false;
+    // A share refresh or leave may have settled while the other GETs were
+    // pending. Only reuse that more recent list for the very same principal.
+    const latest = this.dataService.share?.received;
+    if (latest && receivedAtStart !== latest && this.dataService.auth?.uuid === userResult.value.data.id) {
+      received = latest;
+    }
+    this.dataService.loadGatewayData(userResult.value.data, devices, received, receivedResult.status === 'fulfilled');
     applyRegions();
     await this.noticeService.hideLoading();
     return true;
+  }
+
+  private readInventory<T>(
+    url: string, session: SessionFence, request: number, attemptMs: number,
+    decode?: (response: HttpResponse<T>) => T,
+  ): Promise<T> {
+    const budget = new BehaviorSubject(attemptMs);
+    const context = new HttpContext().set(INVENTORY_RECOVERY, {
+      renewing: () => budget.next(30_000),
+      beginRetry: () => {
+        if (request !== this.inventoryRequest || !this.sessionMatches(session)) return false;
+        budget.next(attemptMs);
+        return true;
+      },
+    });
+    // Reset only this request's timer on a phase change. A timeout still
+    // unsubscribes the GET and yields TimeoutError to the per-source handler.
+    const deadline = budget.pipe(switchMap(first => NEVER.pipe(timeout({ first }))));
+    const source = decode
+      ? this.http.get<T>(url, { context, observe: 'response' }).pipe(map(decode))
+      : this.http.get<T>(url, { context });
+    return firstValueFrom(source.pipe(takeUntil(deadline)));
   }
 
   getUserInfo(): Promise<boolean> {
@@ -143,6 +185,33 @@ export class UserService {
 
   getDeviceInfo(): Promise<boolean> {
     return this.getAllInfo();
+  }
+
+  async requestEmailChangeCode(email: string, target?: 'new' | 'current'): Promise<void> {
+    const session = this.requireSession();
+    const response = await firstValueFrom(
+      this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CHANGE_CODE, {
+        new_email: email,
+        ...(target ? { target } : {}),
+      }),
+    );
+    this.assertSessionMatches(session);
+    if (response?.status !== 200) throw new Error('The email-change code request failed.');
+  }
+
+  async bindEmail(email: string, code: string, currentEmailCode?: string): Promise<void> {
+    const session = this.requireSession();
+    const response = await firstValueFrom(
+      this.http.post<AilyResponse<{ email: string }>>(API.AUTH.EMAIL_CHANGE, {
+        new_email: email,
+        code,
+        ...(currentEmailCode ? { current_email_code: currentEmailCode } : {}),
+      }),
+    );
+    this.assertSessionMatches(session);
+    if (response?.status !== 200 || !response.data?.email?.trim()) {
+      throw new Error('The email-change response is invalid.');
+    }
   }
 
   saveUserConfig(userConfig): Promise<boolean> {
@@ -201,18 +270,18 @@ export class UserService {
       .catch(this.handleError);
   }
 
-  async cancelBlinkerAccount(code: string): Promise<DeletedAccountResponse> {
+  async cancelBlinkerAccount(confirmation: string): Promise<DeletedAccountResponse> {
     const session = this.requireSession();
-    if (!/^D-\d{6}$/.test(code)) {
+    if (confirmation !== ACCOUNT_DELETION_CONFIRMATION) {
       throw new GatewayHttpError({
         httpStatus: 400,
-        code: 'ACCOUNT_DELETION_CODE_INVALID',
-        message: 'The account-deletion code format is invalid.',
+        code: 'ACCOUNT_DELETION_CONFIRMATION_INVALID',
+        message: 'Account deletion requires the exact confirmation text.',
       });
     }
     const response = await firstValueFrom(
       this.http.delete<DeletedAccountResponse>(API.ACCOUNT.ROOT, {
-        body: { code },
+        body: { confirmation },
         observe: 'response',
       }),
     );
@@ -224,31 +293,6 @@ export class UserService {
       throw this.invalidAccountDeletionResponse();
     }
     return response.body;
-  }
-
-  async requestAccountDeletionCode(): Promise<AccountDeletionCodeData> {
-    const session = this.requireSession();
-    const response = await firstValueFrom(
-      this.http.post<AilyResponse<AccountDeletionCodeData>>(
-        API.ACCOUNT.DELETION_CODE,
-        {},
-        { observe: 'response' },
-      ),
-    );
-    this.assertSessionMatches(session);
-    const body = response.body;
-    const data = body?.data;
-    if (
-      response.status !== 200
-      || body?.status !== 200
-      || data?.purpose !== 'account_deletion'
-      || !Number.isFinite(data.expiresIn)
-      || data.expiresIn <= 0
-      || !data.maskedEmail?.trim()
-    ) {
-      throw this.invalidAccountDeletionResponse();
-    }
-    return data;
   }
 
   cancelAccount(password): Promise<boolean> {

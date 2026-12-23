@@ -1,5 +1,18 @@
-import { parseStateHistoryPage, stateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
+import { historyReading, parseStateHistoryPage, stateHistoryQuery, STATE_HISTORY_MAX_AGE_MS, STATE_HISTORY_MAX_RECORDS,
   STATE_HISTORY_RECORDED_TYPES } from './state-history';
+
+describe('recorded scalar labels', () => {
+  it('shortens only binary32 and keeps adjacent, subnormal and extreme readings distinct', () => {
+    const values = [0, 1, 1 + 2 ** -23, -1.2345678, 2 ** -149, 2 ** -126, 3.4028235e38, 22.7].map(Math.fround);
+    const labels = values.map(v => historyReading(3, v));
+    expect(labels.at(-1)).toBe('22.7');
+    expect(new Set(labels).size).toBe(values.length);
+    expect(labels.map(s => Math.fround(Number(s)))).toEqual(values);
+    expect(historyReading(4, Math.fround(22.7))).toBe('22.700000762939453');
+    expect(historyReading(2, '18446744073709551615')).toBe('18446744073709551615');
+    expect(historyReading(5, '001.00')).toBe('001.00');
+  });
+});
 
 const id = 'device_a', query = { from: 1000, to: 2000, limit: 50 };
 const row = { id: '42', segmentId: '12345678-1234-4234-9234-123456789abc', key: 'power', kind: 0, type: 0,

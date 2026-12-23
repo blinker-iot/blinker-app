@@ -85,7 +85,7 @@ export class LanDiscoveryPage implements OnInit, OnDestroy {
   searchKeyword = '';
   isScanning = false;
   scanElapsed = 0;
-  statusMessage = '选择服务类型后开始发现';
+  statusMessage = '';
   errorMessage = '';
   networkStatus: ConnectionStatus = {
     connected: false,
@@ -179,11 +179,9 @@ export class LanDiscoveryPage implements OnInit, OnDestroy {
   }
 
   selectType(type: string): void {
-    if (this.isScanning) return;
+    if (this.isScanning || this.serviceType === type) return;
     this.serviceType = type;
-    this.services = [];
-    this.expandedIds = new Set<string>();
-    this.statusMessage = `准备发现 ${this.typeLabel(type)} 服务`;
+    this.clearResults();
     this.errorMessage = '';
   }
 
@@ -292,9 +290,7 @@ export class LanDiscoveryPage implements OnInit, OnDestroy {
     this.services = [];
     this.expandedIds = new Set<string>();
     this.searchKeyword = '';
-    this.statusMessage = this.isScanning
-      ? `正在发现 ${this.typeLabel(this.serviceType)} 服务…`
-      : '发现结果已清空';
+    this.statusMessage = this.isScanning ? `正在发现 ${this.typeLabel(this.serviceType)} 服务…` : '';
   }
 
   toggleDetails(service: DiscoveredService): void {

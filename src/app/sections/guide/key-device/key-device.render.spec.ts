@@ -70,21 +70,35 @@ describe('DeviceKey recovery production template', () => {
     expect(management.revealDeviceKeyV2).not.toHaveBeenCalled();
   });
 
-  it('offers the retained device, not create/reveal replay, when recent login is required', async () => {
+  async function renderConfirmedDevice(rejected: boolean) {
+    const id = 'device_a';
+    const card = { id, deviceName: id, deviceType: 'diy',
+      config: { mode: 'bbp2', isShared: false, disabled: false, isPreview: false } };
+    const data = {
+      auth: { accessToken: 'fixture-token', uuid: 'fixture-owner' },
+      sessionEpoch: 1, authDataChanged: new Subject<void>(),
+      device: { list: [] as string[], dict: {} as Record<string, typeof card> },
+      deviceLoadError: { value: null },
+      getDevice(key: string) { return this.device.dict[key]; },
+    };
+    const getAllInfo = vi.fn(async () => {
+      data.device = { list: [id], dict: { [id]: card } };
+      return true;
+    });
     const management = {
       createDeviceKeyV2: vi.fn().mockResolvedValue({ data: { device: {
-        logicalDeviceId: 'device_a', credentialVersion: 1, locator: 'fixture-locator',
+        logicalDeviceId: id, credentialVersion: 1, locator: 'fixture-locator',
       } } }),
-      revealDeviceKeyV2: vi.fn().mockRejectedValue(new GatewayHttpError({
+      revealDeviceKeyV2: rejected ? vi.fn().mockRejectedValue(new GatewayHttpError({
         httpStatus: 403, code: 'DEVICE_KEY_RECENT_AUTH_REQUIRED', message: 'Recent login required',
-      })),
+      })) : vi.fn().mockResolvedValue({ data: { deviceKey: 'A'.repeat(43) } }),
     };
     const nav = { navigateRoot: vi.fn(async () => true) };
     await TestBed.configureTestingModule({ imports: [KeyDeviceGuidePage], providers: [
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
-      { provide: DataService, useValue: { auth: { accessToken: 'fixture-token' }, sessionEpoch: 1, authDataChanged: new Subject<void>() } },
+      { provide: DataService, useValue: data },
       { provide: DeviceV2ManagementService, useValue: management },
-      { provide: UserService, useValue: { getAllInfo: vi.fn(async () => true) } },
+      { provide: UserService, useValue: { getAllInfo } },
       { provide: NavController, useValue: nav },
       { provide: ToastController, useValue: {} },
     ] }).compileComponents();
@@ -93,12 +107,40 @@ describe('DeviceKey recovery production template', () => {
     await fixture.componentInstance.createKeyDevice();
     await fixture.whenStable();
     const element = fixture.nativeElement as HTMLElement;
+    return { fixture, element, nav, management, getAllInfo };
+  }
+
+  it('offers the retained device without prompting for login when an older gateway rejects reveal', async () => {
+    const { fixture, element, nav, management } = await renderConfirmedDevice(true);
     expect(element.querySelector('form')).toBeNull();
-    expect(element.querySelector('[role="alert"]')?.textContent).toContain('DEVICE_GUIDE.KEY_RECENT_AUTH_DESCRIPTION');
+    expect(element.querySelector('[role="alert"]')?.textContent).toContain('DEVICE_GUIDE.KEY_REVEAL_BLOCKED_DESCRIPTION');
+    expect(nav.navigateRoot).not.toHaveBeenCalled();
     const button = element.querySelector<HTMLButtonElement>('.flow-status button')!;
     expect(button.textContent).toContain('DEVICE_GUIDE.KEY_OPEN_DEVICE');
     button.click(); await fixture.whenStable();
     expect(nav.navigateRoot).toHaveBeenCalledWith('/device/device_a');
+    expect(management.createDeviceKeyV2).toHaveBeenCalledTimes(1);
+    expect(management.revealDeviceKeyV2).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])('retries only the directory refresh from the retained result (reveal rejected: %s)', async rejected => {
+    const { fixture, element, nav, management, getAllInfo } = await renderConfirmedDevice(rejected);
+    const selector = rejected ? '.flow-status button' : '.key-result .complete-action';
+    const button = () => element.querySelector<HTMLButtonElement>(selector)!;
+    // A profile-only response keeps the previous directory, even if it already contains this card.
+    getAllInfo.mockResolvedValueOnce(true);
+    button().click();
+    await fixture.whenStable();
+    expect(nav.navigateRoot).not.toHaveBeenCalled();
+    expect(element.querySelector('form')).toBeNull();
+    expect(element.querySelector('.form-error')?.textContent).toContain('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+    expect(button().textContent).toContain('DEVICE_GUIDE.COMPLETE');
+    expect(button().disabled).toBe(false);
+    if (!rejected) expect(element.querySelector('.key-card code.concealed')?.textContent).toContain('••••');
+    button().click();
+    await fixture.whenStable();
+    expect(nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/device/device_a');
+    expect(getAllInfo).toHaveBeenCalledTimes(rejected ? 2 : 3);
     expect(management.createDeviceKeyV2).toHaveBeenCalledTimes(1);
     expect(management.revealDeviceKeyV2).toHaveBeenCalledTimes(1);
   });

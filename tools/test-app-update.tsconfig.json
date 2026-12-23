@@ -1,0 +1,6 @@
+{
+  "extends": "../tsconfig.spec.json",
+  "compilerOptions": { "rootDir": ".." },
+  "include": ["../src/app/sections/settings/settings.page.spec.ts", "../src/app/core/services/app-update-bootstrap.spec.ts",
+    "../src/**/*.d.ts", "../src/test-setup.ts"]
+}

@@ -1,6 +1,6 @@
-import { HttpClient, HttpErrorResponse, HttpParams } from '@angular/common/http';
-import { Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { HttpClient, HttpErrorResponse, HttpParams, HttpResponse } from '@angular/common/http';
+import { Injectable, NgZone, signal } from '@angular/core';
+import { filter, firstValueFrom, take, tap, timeout, TimeoutError } from 'rxjs';
 import { API } from 'src/app/configs/api.config';
 import {
   AilyResponse,
@@ -26,30 +26,64 @@ interface RequestContext {
   generation: number;
 }
 
+class InvalidUnreadSummary extends Error {}
+class InvalidMessageReceipt extends Error {}
+
+function validReceiptTime(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
 @Injectable({ providedIn: 'root' })
 export class MessageService {
   get available(): boolean { return environment.deployment.messages; }
-  private currentItems: MessageItem[] = [];
-  private currentSummary: UnreadSummary = this.emptySummary();
+  // Native push callbacks can run outside Angular. Notify the list and badge
+  // independently, including when the screen is idle and no tap follows.
+  private readonly currentItems = signal<MessageItem[]>([]);
+  private readonly currentSummary = signal<UnreadSummary>(this.emptySummary());
+  private readonly summaryUnavailable = signal(false);
   private currentNextCursor: string | null = null;
   private currentFilters: MessageListFilters = { limit: 15 };
   private loaded = false;
+  // A cold notification can fail after the inbox itself failed to load.
+  // Dismissing the linked detail must leave the first page retry available.
+  private firstPageFailure: string | null = null;
   private firstPageLoading = false;
   private nextPageLoading = false;
-  private currentErrorMessage: string | null = null;
+  // Retire the retry destination together with its banner. A later list
+  // failure must never reopen (and mark read) an unrelated notification.
+  private currentError: {
+    message: string;
+    retry?: { cursor: string } | { detailId: string } | { filters: Readonly<MessageListFilters> };
+  } | null = null;
 
   private observedSessionEpoch: number;
   private generation = 0;
   private listRequestId = 0;
   private summaryRequestId = 0;
+  private markAllRequestId = 0;
+  // Overlay only changes acknowledged while a snapshot is in flight.
+  // A timestamp means read, null means removed, absence means unchanged.
+  private readonly pageChanges = new Map<string, number | null>();
+  // Only the currently opened detail may reconcile the inbox or own a retry.
+  private pendingDetail?: { id: string; readAt?: number | null };
+  // Read receipts and counter requests may outlive the detail GET.
+  private detailRevision = 0;
+  private expirationTimer?: ReturnType<typeof setTimeout>;
+  private expirationEpoch = 0;
+  private readonly expirationChecks = new Map<string, Promise<boolean>>();
+  private lastExpiration?: { key: string; at: number; missing: boolean };
+  private readonly expirationAttempts = new WeakSet<MessageItem>();
   private initialized = false;
-  private lifecycleRefreshQueued = false;
+  private restoredEpoch?: number | null;
+  private lifecycleRefreshQueued?: { context: RequestContext; current?: () => boolean; deferred?: boolean };
+  private foregroundListId?: number;
 
   constructor(
     private readonly http: HttpClient,
     private readonly dataService: DataService,
     private readonly appVisibility: AppVisibilityService,
     private readonly ntfyService: NtfyService,
+    private readonly zone?: NgZone,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.observeLifecycle();
@@ -57,14 +91,29 @@ export class MessageService {
 
   get items(): readonly MessageItem[] {
     this.syncSession();
-    return this.currentItems;
+    return this.currentItems();
   }
 
   get sessionEpoch(): number { return this.dataService.sessionEpoch; }
+  get restoringSession(): boolean {
+    return !this.dataService.auth && this.dataService.authRestoreCompleted?.value === false;
+  }
+  get restoredSessionEpoch(): number | null | undefined { return this.restoredEpoch; }
+
+  private captureInitialSession(): void {
+    if (this.restoredEpoch === undefined) {
+      this.restoredEpoch = this.dataService.auth ? this.sessionEpoch : null;
+    }
+  }
 
   get summary(): Readonly<UnreadSummary> {
     this.syncSession();
-    return this.currentSummary;
+    return this.currentSummary();
+  }
+
+  get categoryFilter(): string | undefined {
+    this.syncSession();
+    return this.currentFilters.category;
   }
 
   get nextCursor(): string | null {
@@ -89,20 +138,57 @@ export class MessageService {
 
   get errorMessage(): string | null {
     this.syncSession();
-    return this.currentErrorMessage;
+    return this.currentError?.message ?? null;
+  }
+
+  get initialListError(): string | null {
+    this.syncSession();
+    return this.firstPageFailure;
+  }
+
+  get retryTarget() {
+    this.syncSession();
+    return this.currentError?.retry;
+  }
+
+  dismissDetailRetry(messageId: string): void {
+    const target = this.retryTarget;
+    if (target && 'detailId' in target && target.detailId === messageId) this.currentError = null;
   }
 
   get unreadTotal(): number {
     return this.summary.total;
   }
 
+  get unreadUnavailable(): boolean {
+    this.syncSession();
+    return this.summaryUnavailable();
+  }
+
   get hasMore(): boolean {
-    return this.nextCursor !== null;
+    // The visible rows still belong to the last successful category. Infinite
+    // scroll must not replace a switch retry with that category's next page.
+    const retry = this.retryTarget;
+    return this.nextCursor !== null && !(retry && 'filters' in retry);
   }
 
   async init(): Promise<void> {
+    if (!this.available) return;
+    // A cold notification/deep link can arrive before secure session restore.
+    const restored = this.dataService.authRestoreCompleted;
+    if (restored?.value === false) {
+      try {
+        // Bind a cold link at restore, before a subsequent account can replace it.
+        await firstValueFrom(restored.pipe(filter(done => done), take(1),
+          tap(() => this.captureInitialSession()), timeout(15000)));
+      } catch {
+        this.currentError = { message: '登录状态恢复超时，请稍后重试。' };
+        throw new Error('MESSAGE_AUTH_RESTORE_UNAVAILABLE');
+      }
+    }
     this.syncSession();
-    if (!this.available || this.initialized) return;
+    if (this.initialized) return;
+    this.captureInitialSession();
     this.initialized = true;
     if (!this.canRefreshInBackground()) return;
     await this.loadFirst();
@@ -115,39 +201,59 @@ export class MessageService {
     const normalizedFilters = this.normalizeFilters(filters);
     const context = this.requestContext();
     const listRequestId = ++this.listRequestId;
+    // This first-page request covers all earlier hints. Subsequent deliveries
+    // share one follow-up instead of invalidating a successful page mid-flight.
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = this.appVisibility.active.value ? listRequestId : undefined;
     const summaryRequestId = ++this.summaryRequestId;
+    this.pageChanges.clear();
     this.firstPageLoading = true;
-    this.currentErrorMessage = null;
+    this.firstPageFailure = null;
+    this.nextPageLoading = false;
+    this.currentError = null;
 
     try {
-      const [pageResponse, summaryResponse] = await Promise.all([
+      const [pageResponse, summary] = await Promise.all([
         firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
           API.MESSAGE.COLLECTION,
           { params: this.listParams(normalizedFilters) },
         )),
-        firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
-          API.MESSAGE.UNREAD_SUMMARY,
-        )),
+        this.fetchSummary().catch(error => {
+          // A failed counter must not discard a successful inbox page.
+          // Access denial still fails the whole request.
+          if (summaryRequestId !== this.summaryRequestId || this.counterUnavailable(error)) return null;
+          throw error;
+        }),
       ]);
-      if (!this.isCurrent(context)
-        || listRequestId !== this.listRequestId
-        || summaryRequestId !== this.summaryRequestId) return;
+      if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
 
       const page = this.responseData(pageResponse);
-      this.currentItems = this.dedupe([], page.items);
-      this.currentNextCursor = page.nextCursor;
-      this.currentSummary = this.responseData(summaryResponse);
+      this.currentItems.set(this.dedupe([], page.items, normalizedFilters));
+      this.acceptNextCursor(page.nextCursor);
+      if (summaryRequestId === this.summaryRequestId) {
+        this.summaryUnavailable.set(!summary);
+        if (summary) this.currentSummary.set(summary);
+      }
       this.currentFilters = normalizedFilters;
       this.loaded = true;
+      this.scheduleExpiration();
     } catch (error) {
-      if (!this.isCurrent(context)
-        || listRequestId !== this.listRequestId
-        || summaryRequestId !== this.summaryRequestId) return;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      if (!this.isCurrent(context) || listRequestId !== this.listRequestId) return;
+      // Commit the new selection only when its first page succeeds. Keep the
+      // requested filters, including the absence of a category for “全部”.
+      this.currentError = {
+        message: this.errorMessageFor(error),
+        ...(normalizedFilters.category !== this.currentFilters.category
+          ? { retry: { filters: normalizedFilters } } : {}),
+      };
+      if (!this.loaded) this.firstPageFailure = this.currentError.message;
       throw error;
     } finally {
       if (this.isCurrent(context) && listRequestId === this.listRequestId) {
+        this.pageChanges.clear();
         this.firstPageLoading = false;
+        this.foregroundListId = undefined;
+        if (this.lifecycleRefreshQueued) queueMicrotask(() => this.flushLifecycleRefresh());
       }
     }
   }
@@ -155,13 +261,14 @@ export class MessageService {
   async loadMore(): Promise<void> {
     this.syncSession();
     const cursor = this.currentNextCursor;
-    if (!this.available || !this.dataService.auth || !cursor || this.firstPageLoading
+    if (!this.available || !this.dataService.auth || !cursor || !this.hasMore || this.firstPageLoading
       || this.nextPageLoading) return;
 
     const context = this.requestContext();
     const requestId = ++this.listRequestId;
+    this.pageChanges.clear();
     this.nextPageLoading = true;
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessagePage>>(
@@ -171,8 +278,9 @@ export class MessageService {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
 
       const page = this.responseData(response);
-      this.currentItems = this.dedupe(this.currentItems, page.items);
-      this.currentNextCursor = page.nextCursor;
+      this.currentItems.update(items => this.dedupe(items, page.items, this.currentFilters));
+      this.acceptNextCursor(page.nextCursor, cursor);
+      this.scheduleExpiration();
     } catch (error) {
       if (!this.isCurrent(context) || requestId !== this.listRequestId) return;
       if (this.errorCode(error) === 'MESSAGE_CURSOR_INVALID') {
@@ -181,10 +289,11 @@ export class MessageService {
         await this.loadFirst(this.currentFilters);
         return;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error), retry: { cursor } };
       throw error;
     } finally {
       if (this.isCurrent(context) && requestId === this.listRequestId) {
+        this.pageChanges.clear();
         this.nextPageLoading = false;
       }
     }
@@ -198,29 +307,48 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
-    this.currentErrorMessage = null;
+    const pending: { id: string; readAt?: number | null } = { id: messageId };
+    this.detailRevision++;
+    this.pendingDetail = pending;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.get<AilyResponse<MessageItem>>(
         API.MESSAGE.DETAIL(messageId),
       ));
-      if (!this.isCurrent(context)) return null;
+      if (!this.isCurrent(context) || this.pendingDetail !== pending || pending.readAt === null) return null;
       const value = this.responseData(response);
       if (value.id !== messageId) throw new Error('Message identity mismatch');
       const item = { ...value, action: value.type === 'share.invitation' && value.category === 'device_sharing'
         ? parseMessageAction(value.action) : null };
-      this.replaceLocalItem(item);
+      const listed = this.currentItems().find(row => row.id === messageId);
+      // There is no mark-unread operation. A delayed GET cannot undo a read
+      // already observed from a newer list or another detail.
+      const readAt = pending.readAt ?? (listed?.unread === false ? listed.readAt : null);
+      if (readAt != null && (pending.readAt !== undefined || item.unread)) {
+        item.readAt = readAt;
+        item.unread = false;
+      }
+      if (!item.unread && item.readAt != null && pending.readAt === undefined) {
+        // Another client may have read it. Reconcile without sending a duplicate POST.
+        this.applyRead(item.id, item.readAt, item);
+        if (listed?.unread || this.firstPageLoading || this.nextPageLoading
+          || (!listed && this.unreadTotal > 0)) void this.bestEffortUnreadSummary();
+      } else {
+        this.replaceLocalItem(item);
+      }
       return item;
     } catch (error) {
-      if (!this.isCurrent(context)) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (!this.isCurrent(context) || this.pendingDetail !== pending || pending.readAt === null) return null;
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error), retry: { detailId: messageId } };
       throw error;
+    } finally {
+      if (this.pendingDetail === pending) this.pendingDetail = undefined;
     }
   }
 
@@ -228,35 +356,31 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
-    this.currentErrorMessage = null;
+    const owner = this.detailRevision;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.post<AilyResponse<MessageReadResult>>(
         API.MESSAGE.READ(messageId),
         null,
+        { observe: 'response' },
       ));
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
-      const item = this.currentItems.find(value => value.id === messageId);
-      const wasUnread = item?.unread === true;
-      if (item) {
-        this.currentItems = this.currentItems.map(value => value.id === messageId
-          ? { ...value, readAt: result.readAt, unread: false }
-          : value);
-      }
-      if (wasUnread) this.decrementUnread(item.category);
-      this.invalidateEarlierStateRequests();
-      await this.bestEffortUnreadSummary();
+      const result = this.confirmReceipt(response, data =>
+        data.id === messageId && validReceiptTime(data.readAt));
+      // A confirmed read still belongs to its row, but an older detail must
+      // not clear or replace the current notification's retry.
+      this.applyRead(messageId, result.readAt);
+      await this.bestEffortUnreadSummary(owner);
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
-        await this.bestEffortUnreadSummary();
+        await this.bestEffortUnreadSummary(owner);
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      if (owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -264,28 +388,34 @@ export class MessageService {
   async markAllRead(): Promise<MessageMarkAllReadResult | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
+    const context = this.requestContext();
+    const requestId = ++this.markAllRequestId;
     const snapshot = await this.refreshUnreadSummary();
-    if (!snapshot) return null;
+    if (!snapshot || !this.isCurrent(context) || requestId !== this.markAllRequestId || !this.dataService.auth) return null;
     const beforeCursor = snapshot.beforeCursor;
     if (!beforeCursor) {
       if (this.loaded) await this.refresh();
       return null;
     }
 
-    const context = this.requestContext();
-    this.currentErrorMessage = null;
+    this.currentError = null;
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<MessageMarkAllReadResult>>(
           API.MESSAGE.MARK_ALL_READ,
           { beforeCursor },
+          { observe: 'response' },
         ),
       );
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
+      const result = this.confirmReceipt(response, data =>
+        Number.isSafeInteger(data.marked) && data.marked >= 0 && validReceiptTime(data.readAt));
+      // A detail receipt can enable mark-all before the first page arrives.
+      // Its retired request cannot apply that page or service any queued push.
+      const refreshList = this.loaded || (this.foregroundListId === this.listRequestId && this.canRefreshInBackground());
       this.invalidateEarlierStateRequests();
       try {
-        if (this.loaded) await this.refresh();
+        if (refreshList) await this.refresh();
         else await this.refreshUnreadSummary();
       } catch {
         // The mutation succeeded. Keep its result and expose the refresh error in state.
@@ -293,7 +423,7 @@ export class MessageService {
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
@@ -302,44 +432,53 @@ export class MessageService {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
-    this.currentErrorMessage = null;
+    this.currentError = null;
 
     try {
       const response = await firstValueFrom(this.http.delete<AilyResponse<MessageDeleteResult>>(
         API.MESSAGE.DETAIL(messageId),
+        { observe: 'response' },
       ));
       if (!this.isCurrent(context)) return null;
-      const result = this.responseData(response);
+      const result = this.confirmReceipt(response, data =>
+        data.id === messageId && validReceiptTime(data.deletedAt));
       this.removeLocalItem(messageId);
-      this.invalidateEarlierStateRequests();
       await this.bestEffortUnreadSummary();
       return this.isCurrent(context) ? result : null;
     } catch (error) {
       if (!this.isCurrent(context)) return null;
-      if (this.errorCode(error) === 'MESSAGE_NOT_FOUND') {
+      if (this.messageMissing(error)) {
         this.removeLocalItem(messageId);
-        this.invalidateEarlierStateRequests();
         await this.bestEffortUnreadSummary();
         return null;
       }
-      this.currentErrorMessage = this.errorMessageFor(error);
+      this.currentError = { message: this.errorMessageFor(error) };
       throw error;
     }
   }
 
   reset(): void {
     this.generation += 1;
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = undefined;
+    this.stopExpiration();
+    this.expirationChecks.clear();
+    this.lastExpiration = undefined;
+    this.pageChanges.clear();
+    this.pendingDetail = undefined;
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.observedSessionEpoch = this.dataService.sessionEpoch;
-    this.currentItems = [];
-    this.currentSummary = this.emptySummary();
+    this.currentItems.set([]);
+    this.currentSummary.set(this.emptySummary());
+    this.summaryUnavailable.set(false);
     this.currentNextCursor = null;
     this.currentFilters = { limit: 15 };
     this.loaded = false;
+    this.firstPageFailure = null;
     this.firstPageLoading = false;
     this.nextPageLoading = false;
-    this.currentErrorMessage = null;
+    this.currentError = null;
   }
 
   private observeLifecycle(): void {
@@ -353,50 +492,186 @@ export class MessageService {
       if (loaded) this.queueLifecycleRefresh();
     });
     this.appVisibility.active.subscribe(active => {
+      if (!active) {
+        // The next foreground must not wait for a read on the old network.
+        this.lifecycleRefreshQueued = undefined;
+        this.foregroundListId = undefined;
+        this.stopExpiration();
+        this.expirationEpoch++;
+        this.expirationChecks.clear();
+        this.lastExpiration = undefined;
+      }
       if (subscriptionsReady && active) this.queueLifecycleRefresh();
     });
     this.ntfyService.messageIds$.subscribe(() => {
       if (subscriptionsReady) this.queueLifecycleRefresh();
     });
+    this.ntfyService.inboxRecovered$.subscribe(current => {
+      if (subscriptionsReady) this.queueLifecycleRefresh(current);
+    });
     subscriptionsReady = true;
   }
 
-  private queueLifecycleRefresh(): void {
-    if (!this.initialized || this.lifecycleRefreshQueued) return;
-    this.lifecycleRefreshQueued = true;
-    queueMicrotask(() => {
-      this.lifecycleRefreshQueued = false;
-      this.syncSession();
-      if (!this.canRefreshInBackground()) return;
-      const refresh = this.refresh();
-      void refresh.catch(() => undefined);
-    });
+  private stopExpiration(): void {
+    clearTimeout(this.expirationTimer);
+    this.expirationTimer = undefined;
   }
 
-  private async refreshUnreadSummary(): Promise<UnreadSummary | null> {
+  // The phone clock only schedules a GET. It cannot decide that a message
+  // has expired. Probe one row at a time and never loop on a fast clock or
+  // failing connection. A new page from the server gets a fresh opportunity.
+  private scheduleExpiration(): void {
+    this.stopExpiration();
+    if (!this.canRefreshInBackground()) return;
+    let next: MessageItem | undefined;
+    for (const row of this.currentItems()) {
+      if (!row.expiresAt || !Number.isSafeInteger(row.expiresAt) || row.expiresAt < 0
+        || this.expirationAttempts.has(row)) continue;
+      if (!next || row.expiresAt < next.expiresAt!) next = row;
+    }
+    if (!next) return;
+    const item = next;
+    const context = this.requestContext();
+    const due = item.expiresAt! + 1000;
+    const delay = Math.min(0x7fffffff, Math.max(1000, due - Date.now()));
+    const probe = () => {
+      if (timer !== this.expirationTimer || !this.isCurrent(context)) return;
+      this.expirationTimer = undefined;
+      if (!this.canRefreshInBackground()) return;
+      if (Date.now() < due || !this.currentItems().includes(item) || this.expirationAttempts.has(item)) {
+        this.scheduleExpiration();
+        return;
+      }
+      void this.recheckExpiration(item).then(() => {
+        if (this.isCurrent(context) && this.expirationTimer === undefined) this.scheduleExpiration();
+      });
+    };
+    // Days-long deadlines must not block Angular's first stable render.
+    const arm = () => setTimeout(probe, delay);
+    const timer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+    this.expirationTimer = timer;
+  }
+
+  // A linked detail need not be on the loaded page. Share its in-flight
+  // availability check without opening the message or marking it read.
+  recheckExpiration(item: MessageItem): Promise<boolean> {
+    this.syncSession();
+    if (!this.canRefreshInBackground() || !item.expiresAt || !Number.isSafeInteger(item.expiresAt)
+      || item.expiresAt <= 0 || item.expiresAt > Date.now()) return Promise.resolve(false);
+    const key = JSON.stringify([item.id, item.expiresAt]);
+    const listed = this.currentItems().find(row => row.id === item.id);
+    if (listed && listed.expiresAt !== item.expiresAt) return Promise.resolve(false);
+    if (listed) this.expirationAttempts.add(listed);
+    const pending = this.expirationChecks.get(key);
+    if (pending) return pending;
+    // Two timers can run in separate tasks, with a fast GET fully settled
+    // between them. Never reuse a missing result over a newly listed row.
+    const last = this.lastExpiration;
+    if (last?.key === key && (!last.missing || !listed) && performance.now() - last.at < 1000) {
+      return Promise.resolve(last.missing);
+    }
+    const check = this.confirmExpiration(item, this.requestContext()).then(missing => {
+      if (this.expirationChecks.get(key) === check) {
+        this.expirationChecks.delete(key);
+        this.lastExpiration = { key, at: performance.now(), missing };
+      }
+      return missing;
+    });
+    this.expirationChecks.set(key, check);
+    return check;
+  }
+
+  private async confirmExpiration(item: MessageItem, context: RequestContext): Promise<boolean> {
+    const epoch = this.expirationEpoch;
+    try {
+      await firstValueFrom(this.http.get(API.MESSAGE.DETAIL(item.id)).pipe(timeout(15000)));
+      return false;
+    } catch (error) {
+      if (!this.messageMissing(error)
+        || epoch !== this.expirationEpoch || !this.isCurrent(context) || !this.canRefreshInBackground()) return false;
+      const listed = this.currentItems().find(row => row.id === item.id);
+      if (listed && listed.expiresAt !== item.expiresAt) return false;
+      this.removeLocalItem(item.id);
+      void this.refreshUnreadSummary(true).catch(() => undefined);
+      return true;
+    }
+  }
+
+  private queueLifecycleRefresh(current?: () => boolean): void {
+    if (!this.initialized) return;
+    this.syncSession();
+    const pending = this.lifecycleRefreshQueued;
+    // The buffered IDs emitted with a recovery share its ownership check.
+    // A later delivery must not depend on that stream remaining connected.
+    if (pending && this.isCurrent(pending.context) && (!pending.current || (!pending.deferred && pending.current()))) return;
+    this.lifecycleRefreshQueued = { context: this.requestContext(), current };
+    queueMicrotask(() => this.flushLifecycleRefresh());
+  }
+
+  private flushLifecycleRefresh(): void {
+    const queued = this.lifecycleRefreshQueued;
+    if (!queued) return;
+    if (this.foregroundListId === this.listRequestId) {
+      queued.deferred = true;
+      return;
+    }
+    this.lifecycleRefreshQueued = undefined;
+    if (!this.isCurrent(queued.context) || (queued.current && !queued.current()) || !this.canRefreshInBackground()) return;
+    void this.refresh().catch(() => undefined);
+  }
+
+  private counterUnavailable(error: unknown): boolean {
+    if (error instanceof TimeoutError || error instanceof InvalidUnreadSummary) return true;
+    const status = this.httpStatus(error);
+    return status !== undefined && (status === 0 || status === 408 || status === 429 || status >= 500);
+  }
+
+  private async fetchSummary(): Promise<UnreadSummary> {
+    const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
+      API.MESSAGE.UNREAD_SUMMARY,
+    ).pipe(timeout(15000)));
+    const value = response?.data;
+    if (response?.status === 401 || response?.status === 403) {
+      throw new GatewayHttpError({ httpStatus: response.status, code: 'MESSAGE_ACCESS_DENIED', message: '消息访问受限' });
+    }
+    if (response?.status !== 200 || !value || !Number.isSafeInteger(value.total) || value.total < 0
+      || !value.categories || typeof value.categories !== 'object' || Array.isArray(value.categories)
+      || Object.values(value.categories).some(count => !Number.isSafeInteger(count) || count < 0)
+      || (value.beforeCursor !== null && (typeof value.beforeCursor !== 'string' || !value.beforeCursor.trim()))) {
+      throw new InvalidUnreadSummary();
+    }
+    return value;
+  }
+
+  private async refreshUnreadSummary(silent = false, owner = this.detailRevision): Promise<UnreadSummary | null> {
     this.syncSession();
     if (!this.available || !this.dataService.auth) return null;
     const context = this.requestContext();
     const requestId = ++this.summaryRequestId;
-    this.currentErrorMessage = null;
+    if (!silent && owner === this.detailRevision) this.currentError = null;
     try {
-      const response = await firstValueFrom(this.http.get<AilyResponse<UnreadSummary>>(
-        API.MESSAGE.UNREAD_SUMMARY,
-      ));
-      if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
-      const summary = this.responseData(response);
-      this.currentSummary = summary;
+      const summary = await this.fetchSummary();
+      if (!this.isCurrent(context)) return null;
+      // A push can replace the badge, but the user's mark-all action still
+      // needs exactly its own beforeCursor, never the newer push snapshot.
+      if (requestId === this.summaryRequestId) {
+        this.currentSummary.set(summary);
+        this.summaryUnavailable.set(false);
+      }
       return summary;
     } catch (error) {
-      if (!this.isCurrent(context) || requestId !== this.summaryRequestId) return null;
-      this.currentErrorMessage = this.errorMessageFor(error);
+      if (!this.isCurrent(context)) return null;
+      if (requestId === this.summaryRequestId) {
+        if (this.counterUnavailable(error)) this.summaryUnavailable.set(true);
+        if (!silent && owner === this.detailRevision) this.currentError = { message: this.errorMessageFor(error) };
+      }
       throw error;
     }
   }
 
-  private async bestEffortUnreadSummary(): Promise<void> {
+  private async bestEffortUnreadSummary(owner = this.detailRevision): Promise<void> {
     try {
-      await this.refreshUnreadSummary();
+      await this.refreshUnreadSummary(false, owner);
     } catch {
       // The mutation already succeeded; errorMessage exposes the refresh failure.
     }
@@ -447,6 +722,18 @@ export class MessageService {
     };
   }
 
+  private acceptNextCursor(value: unknown, consumed?: string): void {
+    // Keep valid rows, but do not let infinite scroll spin on a broken cursor.
+    // Valid cursors are opaque and must be passed back unchanged.
+    this.currentNextCursor = null;
+    if (value === null) return;
+    if (typeof value !== 'string' || !value.trim() || value === consumed) {
+      this.currentError ??= { message: '暂时无法加载更早的消息，请刷新重试。' };
+      return;
+    }
+    this.currentNextCursor = value;
+  }
+
   private listParams(filters: MessageListFilters, cursor?: string): HttpParams {
     let params = new HttpParams().set('limit', String(filters.limit ?? 15));
     if (filters.category !== undefined) params = params.set('category', filters.category);
@@ -459,10 +746,31 @@ export class MessageService {
     return response.data;
   }
 
-  private dedupe(existing: readonly MessageItem[], incoming: readonly MessageItem[]): MessageItem[] {
+  private confirmReceipt<T>(response: HttpResponse<AilyResponse<T>>, matches: (data: T) => boolean): T {
+    const body = response.body;
+    // A malformed receipt does not tell us whether the write reached the server.
+    if (response.status !== 200 || body?.status !== 200 || body.errorCode != null
+      || !body.data || !matches(body.data)) throw new InvalidMessageReceipt();
+    return body.data;
+  }
+
+  private recordChange(id: string, readAt: number | null): void {
+    // A late read receipt cannot undo a deletion. Keep unrelated rows and
+    // the cursor from the pending push/foreground refresh or next page.
+    if ((this.firstPageLoading || this.nextPageLoading) && this.pageChanges.get(id) !== null) {
+      this.pageChanges.set(id, readAt);
+    }
+    const detail = this.pendingDetail;
+    if (detail?.id === id && detail.readAt !== null) detail.readAt = readAt;
+  }
+
+  private dedupe(existing: readonly MessageItem[], incoming: readonly MessageItem[], filters: MessageListFilters): MessageItem[] {
     const merged = [...existing];
     const indexes = new Map(merged.map((item, index) => [item.id, index]));
-    for (const item of incoming) {
+    for (const value of incoming) {
+      const readAt = this.pageChanges.get(value.id);
+      if (readAt === null || (readAt !== undefined && filters.unread === true)) continue;
+      const item = readAt === undefined ? value : { ...value, readAt, unread: false };
       const index = indexes.get(item.id);
       if (index === undefined) {
         indexes.set(item.id, merged.length);
@@ -475,33 +783,59 @@ export class MessageService {
   }
 
   private replaceLocalItem(item: MessageItem): void {
-    if (!this.currentItems.some(value => value.id === item.id)) return;
-    this.currentItems = this.currentItems.map(value => value.id === item.id ? item : value);
+    if (!this.currentItems().some(value => value.id === item.id)) return;
+    this.currentItems.update(items => items.map(value => value.id === item.id ? item : value));
+  }
+
+  private applyRead(messageId: string, readAt: number, detail?: MessageItem): void {
+    this.recordChange(messageId, readAt);
+    const item = this.currentItems().find(row => row.id === messageId);
+    if (!item) return;
+    if (this.currentFilters.unread === true) {
+      this.currentItems.update(items => items.filter(row => row.id !== messageId));
+    } else {
+      this.replaceLocalItem(detail ?? { ...item, readAt, unread: false });
+    }
+    if (item.unread) this.decrementUnread(item.category);
   }
 
   private removeLocalItem(messageId: string): void {
-    const item = this.currentItems.find(value => value.id === messageId);
-    this.currentItems = this.currentItems.filter(value => value.id !== messageId);
+    this.recordChange(messageId, null);
+    const item = this.currentItems().find(value => value.id === messageId);
+    this.currentItems.update(items => items.filter(value => value.id !== messageId));
     if (item?.unread) this.decrementUnread(item.category);
   }
 
   private decrementUnread(category: string): void {
-    const categories = { ...this.currentSummary.categories };
+    const summary = this.currentSummary();
+    const categories = { ...summary.categories };
     const categoryTotal = Math.max(0, (categories[category] || 0) - 1);
     if (categoryTotal === 0) delete categories[category];
     else categories[category] = categoryTotal;
-    this.currentSummary = {
-      ...this.currentSummary,
-      total: Math.max(0, this.currentSummary.total - 1),
+    this.currentSummary.set({
+      ...summary,
+      total: Math.max(0, summary.total - 1),
       categories,
-    };
+    });
   }
 
   private invalidateEarlierStateRequests(): void {
+    this.pageChanges.clear();
+    this.lifecycleRefreshQueued = undefined;
+    this.foregroundListId = undefined;
     this.listRequestId += 1;
     this.summaryRequestId += 1;
     this.firstPageLoading = false;
     this.nextPageLoading = false;
+  }
+
+  private httpStatus(error: unknown): number | undefined {
+    return error instanceof GatewayHttpError ? error.httpStatus
+      : error instanceof HttpErrorResponse ? error.status : undefined;
+  }
+
+  private messageMissing(error: unknown): boolean {
+    return this.httpStatus(error) === 404 && this.errorCode(error) === 'MESSAGE_NOT_FOUND';
   }
 
   private errorCode(error: unknown): string | null {
@@ -514,15 +848,16 @@ export class MessageService {
   }
 
   private errorMessageFor(error: unknown): string {
+    if (error instanceof InvalidMessageReceipt) return '消息状态待确认，请刷新后核对。';
     const code = this.errorCode(error);
-    const status = error instanceof GatewayHttpError
-      ? error.httpStatus
-      : error instanceof HttpErrorResponse
-        ? error.status
-        : 0;
-    if (status === 401 || status === 403) return '登录状态已失效，请重新登录。';
+    const status = this.httpStatus(error);
+    if (status === 401) return '登录状态已失效，请重新登录。';
+    if (status === 403) return '当前账号暂时无法访问消息，请检查账号权限。';
     if (status === 429) return '请求过于频繁，请稍后重试。';
-    if (status === 0 && error instanceof HttpErrorResponse) {
+    if (error instanceof TimeoutError || (status === 0 && code === 'GATEWAY_TIMEOUT')) {
+      return '消息请求超时，请稍后重试。';
+    }
+    if (status === 0 && (error instanceof HttpErrorResponse || code === 'NETWORK_ERROR' || code === 'HTTP_0')) {
       return '网络连接失败，请检查网络后重试。';
     }
     if (code === 'MESSAGE_INVALID_INPUT'

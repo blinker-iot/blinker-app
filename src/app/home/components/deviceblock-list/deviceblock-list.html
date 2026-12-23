@@ -3,9 +3,16 @@
   #sortbox
 >
   @for (deviceId of deviceDataList; track deviceId) {
+  @let alternate = registeredBle(deviceId);
+  @let covers = legacyCards?.artwork();
+  @let bleCover = alternate && !covers?.has(deviceId) ? covers?.get(alternate.ble) : undefined;
+  <!-- Only borrow the image of a confirmed, folded BLE card in this room.
+       An ambiguous direct link stays unresolved. Names and controls remain local. -->
+  @let artwork = bleCover ? { name: '', image: bleCover.image } : covers?.get(deviceId);
   <div
     class="deviceblock device-card-item"
-    [class.wide-device]="isWideDevice(deviceId)"
+    [class.legacy-item]="!!artwork"
+    #item
     [class.editing]="editing"
     [class.sortable-card]="interactiveEditor"
     [class.selected]="editing && cardEditor.selectedId() === deviceId"
@@ -25,15 +32,23 @@
     (keydown.arrowup)="moveDevice(deviceId, -1, $event)"
     (keydown.arrowdown)="moveDevice(deviceId, 1, $event)"
   >
-    <deviceblock [device]="deviceDataDict[deviceId]" [wide]="isWideDevice(deviceId)"
+    <deviceblock #card [device]="deviceDataDict[deviceId]" [wide]="cardWidthOverride(deviceId)"
+      [linkedArtwork]="artwork"
+      (wideChange)="item.classList.toggle('wide-device', $event)"
       [bindings]="cardEditor.bindings(deviceId)" [editing]="editing"
       [controlsEnabled]="controlsEnabled" [controlStates]="cardControls.states(deviceId)"
       (configure)="configureCard(deviceId, $event)"
       (control)="control(deviceId, $event)" (interactionChange)="controlInteraction($event)"
-      (capacityChange)="cardEditor.setCapacity(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"
-      (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, isWideDevice(deviceId) ? 'wide' : 'standard', $event)"></deviceblock>
+      (capacityChange)="cardEditor.setCapacity(deviceId, card.wide ? 'wide' : 'standard', $event)"
+      (rangeCapacityChange)="cardEditor.setRangeFits(deviceId, card.wide ? 'wide' : 'standard', $event)"></deviceblock>
+    @if (alternate) {
+      <button type="button" class="registered-ble" [disabled]="!controlsEnabled"
+        (click)="openRegisteredBle(alternate, $event)">蓝牙接入</button>
+    }
   </div>
   }
 
-  <div class="device-count">共 {{ deviceDataList.length }} 个设备</div>
+  @if (showCount) {
+  <div class="device-count">共 {{ deviceDataList.length + sourceCount }} 个设备</div>
+  }
 </div>

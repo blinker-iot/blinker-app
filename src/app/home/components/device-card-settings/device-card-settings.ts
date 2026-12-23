@@ -116,9 +116,12 @@ export class DeviceCardSettingsPanel {
         if (!this.current(id, generation)) return;
         this.snapshot.set(snapshot);
         const panel = this.panel()!;
-        if (!panel.changed && panel.bindings === undefined) {
-          const bindings = legacyCardBindings(this.device(), snapshot);
-          if (bindings !== undefined) this.panel.set({ ...panel, bindings });
+
+        if (!panel.changed) {
+          const layout = this.editor.layout(id, snapshot);
+          const bindings = panel.bindings ?? legacyCardBindings(this.device(), snapshot);
+
+          if (layout !== panel.layout || bindings !== panel.bindings) this.panel.set({ ...panel, layout, bindings });
         }
       },
       error: () => { if (this.current(id, generation)) { this.snapshot.set(undefined); this.readFailed.set(true); } },

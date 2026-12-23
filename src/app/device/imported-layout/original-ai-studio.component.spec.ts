@@ -1,0 +1,480 @@
+import { provideHttpClient } from '@angular/common/http';
+import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
+import { TestBed } from '@angular/core/testing';
+import { Subject } from 'rxjs';
+import { API } from '../../configs/api.config';
+import { DEVICE_CONSOLE_HOST } from '../../core/device-v2/console-host';
+import type { DeviceUiEndpoint } from '../../core/device-v2/device-ui.port';
+import { DeviceV2EndpointKind as Kind, DeviceV2ValueType as Type } from '../../core/protocol/device-v2/types';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../core/services/auth-session-scope';
+import { DataService } from '../../core/services/data.service';
+import { readOriginalDocument } from './imported-document';
+import type { DraftEntry } from './original-draft';
+import { OriginalAiStudioComponent } from './original-ai-studio.component';
+
+const sw: DeviceUiEndpoint = { id: 4, key: 'private-relay', role: 'property', valueType: 'boolean',
+  manifestType: Type.Boolean, manifestKind: Kind.Property, readable: true, writable: true, notifies: true, value: true };
+const num: DeviceUiEndpoint = { ...sw, id: 7, key: 'temperature', writable: false, valueType: 'number',
+  unit: '°C', manifestType: Type.Float32, value: 23.75 };
+const txt: DeviceUiEndpoint = { ...sw, id: 8, key: 'private-note', writable: true, valueType: 'text',
+  manifestType: Type.Text, value: 'live reading' };
+const proposed = { type: 'complete', data: { summary: '', widgets: [
+  { id: 'original-2', title: '室温', width: 4, emphasized: true },
+  { id: 'original-1', title: '灯', width: 4, emphasized: false },
+] } };
+
+describe('original layout generation from visible capabilities', () => {
+  async function mount(signedIn = true) {
+    const data = { sessionEpoch: 4, authDataChanged: new Subject<void>(), authTokensRenewed: new Subject<void>(), isAuthCommitted: signedIn,
+      user: { id: 'author' }, auth: { uuid: 'author', accessToken: 'local-fixture' } };
+    bindAuthSessionScope(data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+    const copyText = vi.fn(async (_text: string) => {});
+    await TestBed.configureTestingModule({ imports: [OriginalAiStudioComponent], providers: [
+      provideHttpClient(), provideHttpClientTesting(), { provide: DataService, useValue: data },
+      { provide: DEVICE_CONSOLE_HOST, useValue: { copyText } },
+    ] }).compileComponents();
+    const fixture = TestBed.createComponent(OriginalAiStudioComponent);
+    const http = TestBed.inject(HttpTestingController);
+    const page = fixture.componentInstance;
+    const adopt = vi.fn();
+    page.accept.subscribe(adopt);
+    const set = (name: string, value: unknown) => { fixture.componentRef.setInput(name, value); fixture.detectChanges(); };
+    fixture.componentRef.setInput('scopeKey', 'private-device');
+    set('endpoints', [sw, num, txt]);
+    return { page, fixture, http, data, copyText, set, adopt };
+  }
+  afterEach(() => TestBed.resetTestingModule());
+
+  function background(t: Awaited<ReturnType<typeof mount>>, paused: boolean) {
+    t.fixture.componentRef.setInput('backgrounded', paused);
+    t.set('active', !paused);
+  }
+
+  async function generateOnce(t: Awaited<ReturnType<typeof mount>>) {
+    const first = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
+    await first;
+    t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+  }
+
+  function startRenewal(t: Awaited<ReturnType<typeof mount>>) {
+    const previous = t.data.auth;
+    t.data.isAuthCommitted = false;
+    t.data.auth = { ...previous, accessToken: 'rotated-fixture' };
+    bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => true);
+    t.data.authDataChanged.next();
+    t.fixture.detectChanges();
+    return previous;
+  }
+
+  it.each(['commit', 'rollback', 'background'])('holds a finished layout through same-session renewal (%s)', async mode => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.page.prompt = '温度放在上面';
+    await generateOnce(t);
+    const prior = t.page.entries;
+    const previous = startRenewal(t);
+    expect(t.fixture.nativeElement.textContent).toContain('正在更新登录状态');
+    expect(t.page.entries).toHaveLength(0);
+    expect(t.page.creditScope).toBeUndefined();
+    await t.page.generate();
+    await t.page.copy();
+    t.page.adopt();
+    expect(t.copyText).not.toHaveBeenCalled();
+    expect(t.adopt).not.toHaveBeenCalled();
+    if (mode === 'background') background(t, true);
+    t.set('endpoints', [sw, { ...num, value: 31 }, txt]);
+    t.data.isAuthCommitted = true;
+    if (mode === 'rollback') {
+      t.data.auth = previous;
+      t.data.authDataChanged.next();
+    } else {
+      t.data.authTokensRenewed.next();
+    }
+    if (mode === 'background') {
+      expect(t.page.entries).toHaveLength(0);
+      background(t, false);
+    }
+    t.fixture.detectChanges();
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.entries).not.toBe(prior);
+    expect(t.page.prompt).toBe('温度放在上面');
+    expect(t.page.values.get(num.key)).toBe(31);
+    expect(t.page.creditScope).toBeTruthy();
+    expect(t.page.message).toBe('');
+    t.page.adopt();
+    expect(t.adopt).toHaveBeenCalledWith(prior);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['session', 'subject', 'binding', 'capability'])('retires a held layout on a %s change during renewal', async change => {
+    const t = await mount();
+    t.page.prompt = '不应恢复';
+    await generateOnce(t);
+    const previous = startRenewal(t);
+    if (change === 'session') t.data.sessionEpoch++;
+    if (change === 'subject') t.data.auth.uuid = 'different';
+    if (change === 'binding') {
+      bindAuthSessionScope(t.data.auth as NonNullable<DataService['auth']>, captureAuthSessionScope(), () => false);
+    }
+    if (change === 'capability') t.set('endpoints', [{ ...sw, writable: false }, num, txt]);
+    t.data.authDataChanged.next();
+    t.data.auth = previous;
+    t.data.isAuthCommitted = true;
+    t.data.authDataChanged.next();
+    t.set('endpoints', [sw, num, txt]);
+    expect(t.page.generated).toBe(false);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.entries).toHaveLength(3);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['cancel', 'renewal'])('ignores an already resolved second proposal after %s', async reason => {
+    const t = await mount();
+    t.set('offerApply', true);
+    await generateOnce(t);
+    const prior = t.page.entries;
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify({ type: 'complete', data: {
+      summary: '', widgets: [proposed.data.widgets[1]],
+    } }));
+    // The HTTP response is complete but the component continuation is still queued.
+    if (reason === 'cancel') t.page.cancel();
+    else {
+      startRenewal(t);
+      t.data.isAuthCommitted = true;
+      t.data.authTokensRenewed.next();
+    }
+    await pending;
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.message).toContain('仍可能消耗额度');
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    expect(t.adopt).toHaveBeenCalledWith(prior);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('keeps the previous proposal and network warning across copies and backgrounding', async () => {
+    const t = await mount();
+    await generateOnce(t);
+    const prior = t.page.entries;
+    let complete!: () => void;
+    t.copyText.mockImplementationOnce(() => new Promise<void>(resolve => { complete = resolve; }));
+    const copying = t.page.copy();
+    t.page.prompt = '改成只看灯';
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    await pending;
+    complete();
+    await copying;
+    t.fixture.detectChanges();
+    expect(t.page.entries).toBe(prior);
+    expect(t.page.message).toContain('请勿重复生成');
+    expect(t.page.message).toContain('上一次生成的布局');
+    expect(t.fixture.nativeElement.textContent).not.toContain('已复制');
+    await t.page.copy();
+    t.fixture.detectChanges();
+    expect(t.fixture.nativeElement.textContent).toContain('已复制');
+    expect(t.fixture.nativeElement.textContent).toContain('请勿重复生成');
+    background(t, true);
+    background(t, false);
+    expect(t.page.entries).toEqual(prior);
+    expect(t.page.prompt).toBe('改成只看灯');
+    expect(t.page.message).toContain('请勿重复生成');
+    expect(t.fixture.nativeElement.textContent).not.toContain('已复制');
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('never carries a pending replacement across a reset, failed regeneration or interruption', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.set('replacementWarning', '将覆盖组件草稿');
+    await generateOnce(t);
+    t.page.adopt();
+    t.page.reset();
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).error(new ProgressEvent('error'));
+    await pending;
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    background(t, true);
+    background(t, false);
+    t.page.adopt(true);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    t.page.adopt(true);
+    expect(t.adopt).toHaveBeenCalledExactlyOnceWith(t.page.entries);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it.each(['prompt', 'complete', 'regenerating'])('resumes only a finished draft and prompt after app background (%s)', async state => {
+    const t = await mount();
+    t.page.prompt = '温度放在开关上面';
+    if (state !== 'prompt') await generateOnce(t);
+    const last = t.page.entries;
+    const outstanding = state === 'regenerating' ? t.page.generate() : undefined;
+    const request = outstanding && t.http.expectOne(API.INTERFACE_GENERATE);
+    background(t, true);
+    if (request) {
+      expect(request.cancelled).toBe(true);
+      await outstanding;
+    }
+    expect(t.page.busy).toBe(false);
+    expect(t.page.prompt).toBe('');
+    expect(t.page.entries).toHaveLength(0);
+    expect(t.fixture.nativeElement.querySelector('app-original-board')).toBeNull();
+    await t.page.generate();
+    await t.page.copy();
+    expect(t.copyText).not.toHaveBeenCalled();
+    t.set('endpoints', [sw, { ...num, value: 31 }, txt]);
+    t.data.authDataChanged.next();
+    background(t, false);
+    expect(t.page.prompt).toBe('温度放在开关上面');
+    expect(t.page.generated).toBe(state !== 'prompt');
+    expect(t.page.entries).toEqual(last);
+    expect(t.page.entries).not.toBe(last);
+    expect(t.page.values.get(num.key)).toBe(31);
+    if (request) expect(t.page.message).toContain('已停止等待');
+    t.page.reset();
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.adopt).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'session', 'permission', 'device', 'capability', 'exit'])(
+    'discards the paused proposal and prompt permanently on %s change', async change => {
+      const t = await mount();
+      t.page.prompt = '这份草稿不应恢复';
+      await generateOnce(t);
+      background(t, true);
+      if (change === 'account') {
+        t.data.auth.uuid = 'other';
+        t.data.authDataChanged.next();
+        t.data.auth.uuid = 'author';
+      } else if (change === 'session') {
+        t.data.sessionEpoch++;
+        t.data.authDataChanged.next();
+      } else if (change === 'permission') {
+        t.set('allowAi', false);
+        t.set('allowAi', true);
+      } else if (change === 'device') {
+        t.set('scopeKey', 'other');
+        t.set('scopeKey', 'private-device');
+      } else if (change === 'capability') {
+        t.set('endpoints', [{ ...sw, writable: false }, num, txt]);
+        t.set('endpoints', [sw, num, txt]);
+      } else {
+        // The cached Ionic page leaves while the app is still in the background.
+        t.set('backgrounded', false);
+      }
+      background(t, false);
+      expect(t.page.prompt).toBe('');
+      expect(t.page.generated).toBe(false);
+      expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+      t.http.expectNone(API.INTERFACE_GENERATE);
+      expect(t.adopt).not.toHaveBeenCalled();
+    },
+  );
+
+  it('renders live read-only original widgets without logging in, requesting AI, sending commands or saving', async () => {
+    const t = await mount(false);
+    t.http.expectNone(() => true);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelectorAll('app-original-tile fieldset:disabled')).toHaveLength(3);
+    expect(dom.querySelector('widget-number')).toBeTruthy();
+    expect(dom.textContent).toContain('live reading');
+    expect(dom.querySelector('.ai')).toBeNull();
+    expect(t.page.entries.map(x => x.widget.type)).toEqual(['btn', 'num', 'tex']);
+    t.page.adopt();
+    expect(t.adopt).not.toHaveBeenCalled();
+    await t.page.copy();
+    const layout = t.copyText.mock.calls[0][0];
+    expect(layout).not.toContain('live reading');
+    expect(layout).not.toContain('private-device');
+    expect(readOriginalDocument({ format: 'layouter', data: layout })?.dashboard.map(w => w.key)).toEqual([sw.key, num.key, txt.key]);
+    t.set('endpoints', []);
+    expect(dom.querySelector('app-original-tile')).toBeNull();
+  });
+
+  it('keeps a chosen custom background on the phone without copying its URL or query into ZIPSON', async () => {
+    const t = await mount(false);
+    const skin = { headerColor: 'transparent', headerStyle: 'dark',
+      background: { img: 'https://images.example.invalid/private-photo.jpg?link=sample', isFull: true } };
+    t.set('skin', skin);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelector('button.copy')?.textContent).toContain('仅复制组件');
+    expect(dom.textContent).toContain('复制时会移除自定义背景网址');
+    await t.page.copy();
+    const encoded = t.copyText.mock.calls[0][0];
+    expect(encoded).not.toMatch(/example\.invalid|private-photo|link=sample/);
+    const document = readOriginalDocument({ format: 'layouter', data: encoded })!;
+    expect(document.config).toMatchObject({ background: { img: '', isFull: false } });
+    expect(document.dashboard).toHaveLength(3);
+    expect(t.page.skin).toEqual(skin);
+    expect(t.page.copyMessage).toContain('不含自定义背景网址');
+    expect(t.adopt).not.toHaveBeenCalled();
+  });
+
+  it('uses the component route once and binds the final validated proposal against local fields', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    const pending = t.page.generate();
+    await t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(request.request.body.widgets.map((v: { type: string }) => v.type)).toEqual(['switch', 'value', 'value']);
+    expect(JSON.stringify(request.request.body)).not.toMatch(/private-|live reading|23\.75|temperature|°C|manifest|local-fixture/);
+    t.set('endpoints', [sw, { ...num, value: 19.5 }, txt]);
+    expect(request.cancelled).toBe(false);
+    t.page.adopt();
+    expect(t.adopt).not.toHaveBeenCalled();
+    request.flush(JSON.stringify(proposed));
+    await pending;
+    t.fixture.detectChanges();
+    expect(t.page.values.get(num.key)).toBe(19.5);
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([num.key, sw.key]);
+    expect(t.page.entries[0].widget['t0']).toBe('室温');
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.page.adopt();
+    expect(t.adopt).toHaveBeenCalledWith(t.page.entries);
+    t.page.reset();
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key, num.key, txt.key]);
+  });
+
+  it('keeps one caption for missing read-only text and boolean samples until readings arrive', async () => {
+    const t = await mount(false);
+    const status = { ...txt, key: 'statusText', writable: false, value: undefined };
+    const flag = { ...sw, key: 'power', writable: false, value: undefined };
+    t.set('endpoints', [status, flag]);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    const lines = () => Array.from(dom.querySelectorAll('.textbox'), box =>
+      ['.title', '.subtitle'].map(selector => box.querySelector(selector)?.textContent?.trim()));
+    expect(lines()).toEqual([['—', '状态文本'], ['—', '电源开关']]);
+    const entries = t.page.entries;
+    t.set('endpoints', [{ ...status, value: '手动' }, { ...flag, value: false }]);
+    expect(t.page.entries).toBe(entries);
+    expect(lines()).toEqual([['手动', '状态文本'], ['false', '电源开关']]);
+    t.set('endpoints', [status, flag]);
+    expect(lines()).toEqual([['—', '状态文本'], ['—', '电源开关']]);
+    t.http.expectNone(() => true);
+  });
+
+  it('previews, adopts and copies only reachable slider ticks and shows single-tick fields as readings', async () => {
+    const t = await mount();
+    t.set('offerApply', true);
+    const slider = { ...num, writable: true, minimum: -5, maximum: 6, step: 2.5, value: 2.5 };
+    const fixed = { ...slider, id: 12, key: 'fixed', minimum: 17, maximum: 18, step: 2, value: 17 };
+    t.set('endpoints', [slider, fixed]);
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    expect(request.request.body.widgets).toEqual([
+      { id: 'original-1', type: 'slider', title: '温度' },
+      { id: 'original-2', type: 'value', title: '读数 2' },
+    ]);
+    request.flush(JSON.stringify({ type: 'complete', data: { summary: '', widgets: [
+      { id: 'original-1', title: '调温', width: 8, emphasized: true },
+      { id: 'original-2', title: '固定值', width: 4, emphasized: false },
+    ] } }));
+    await pending;
+    t.fixture.detectChanges();
+    expect(t.page.generated).toBe(true);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelectorAll('input[type="range"]')).toHaveLength(1);
+    const control = dom.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect([control.min, control.max, control.step]).toEqual(['-5', '5', '2.5']);
+    expect(dom.querySelector('widget-number')?.textContent).toContain('17');
+    t.page.adopt();
+    await t.page.copy();
+    const adopted = t.adopt.mock.calls[0][0].map(({ widget }: DraftEntry) => widget);
+    const copied = readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })!.dashboard;
+    for (const widgets of [adopted, copied]) {
+      expect(widgets).toMatchObject([
+        { key: slider.key, type: 'ran', t0: '调温', min: -5, max: 5, step: 2.5 },
+        { key: fixed.key, type: 'num', t0: '固定值', uni: '°C' },
+      ]);
+    }
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('renders a 64-bit device counter exactly without storing its current value in the layout', async () => {
+    const t = await mount(false);
+    const counter: DeviceUiEndpoint = { ...num, key: 'count', manifestType: Type.UnsignedInteger,
+      valueType: 'integer', value: 18446744073709551615n, unit: '次' };
+    t.set('endpoints', [counter]);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    expect(dom.querySelector('widget-number')?.textContent).toContain('18446744073709551615');
+    await t.page.copy();
+    expect(t.copyText.mock.calls[0][0]).not.toContain('18446744073709551615');
+    t.set('endpoints', [{ ...counter, value: 0 }]);
+    expect(dom.querySelector('widget-number .value')?.textContent).toContain('0');
+    t.http.expectNone(() => true);
+  });
+
+  it('warns before copying over 20 rows but keeps every widget available for the in-app draft', async () => {
+    const t = await mount(false);
+    const fields = Array.from({ length: 11 }, (_, i) => ({ ...txt, key: 'sensor' + i, id: i + 1 }));
+    t.set('endpoints', fields);
+    const dom = t.fixture.nativeElement as HTMLElement;
+    const copy = dom.querySelector<HTMLButtonElement>('button.copy')!;
+    const notice = () => dom.querySelector('.copy-warning')?.textContent;
+    expect(notice()).toContain('22 行');
+    expect(notice()).toContain('原版点灯 App');
+    expect(notice()).toContain('20 行');
+    expect(notice()).not.toContain('采用');
+    expect(copy.disabled).toBe(true);
+    copy.click();
+    expect(t.copyText).not.toHaveBeenCalled();
+    t.set('offerApply', true);
+    expect(notice()).toContain('200 行');
+    dom.querySelector<HTMLButtonElement>('button.primary')!.click();
+    expect(t.adopt).toHaveBeenCalledWith(t.page.entries);
+    expect(t.page.entries).toHaveLength(11);
+    t.set('endpoints', fields.slice(0, 10));
+    expect(notice()).toBeUndefined();
+    expect(copy.disabled).toBe(false);
+    copy.click();
+    expect(readOriginalDocument({ format: 'layouter', data: t.copyText.mock.calls[0][0] })?.dashboard).toHaveLength(10);
+    t.http.expectNone(() => true);
+  });
+
+  it.each(['account', 'scopeKey', 'active', 'endpoints', 'cancel', 'destroy'])('retires outstanding generation on %s', async reason => {
+    const t = await mount();
+    const pending = t.page.generate();
+    const request = t.http.expectOne(API.INTERFACE_GENERATE);
+    if (reason === 'account') { t.data.sessionEpoch++; t.data.authDataChanged.next(); }
+    else if (reason === 'cancel') t.page.cancel();
+    else if (reason === 'destroy') {
+      t.fixture.destroy();
+      expect(t.data.authDataChanged.observed).toBe(false);
+      expect(t.data.authTokensRenewed.observed).toBe(false);
+    }
+    else t.set(reason, reason === 'scopeKey' ? 'other' : reason === 'endpoints' ? [txt, num, sw] : false);
+    expect(request.cancelled).toBe(true);
+    await pending;
+    expect(t.page.busy).toBe(false);
+    expect(t.page.generated).toBe(false);
+    expect(t.adopt).not.toHaveBeenCalled();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+  });
+
+  it('keeps the basic preview on oversized requests and invalid proposals', async () => {
+    const t = await mount();
+    t.set('endpoints', Array.from({ length: 45 }, (_, i) => ({ ...num, key: 'x' + i, id: i + 1 })));
+    t.page.prompt = '🌱'.repeat(600);
+    await t.page.generate();
+    t.http.expectNone(API.INTERFACE_GENERATE);
+    expect(t.page.message).toContain('超出上限');
+    t.set('endpoints', [sw]);
+    const pending = t.page.generate();
+    t.http.expectOne(API.INTERFACE_GENERATE).flush(JSON.stringify(proposed));
+    await pending;
+    expect(t.page.entries.map(x => x.widget.key)).toEqual([sw.key]);
+    expect(t.page.generated).toBe(false);
+    expect(t.page.message).toBeTruthy();
+  });
+});

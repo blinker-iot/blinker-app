@@ -1,12 +1,15 @@
-import { HttpClient } from '@angular/common/http';
-import { Injectable } from '@angular/core';
+import { HttpClient, HttpContext } from '@angular/common/http';
+import { Injectable, signal } from '@angular/core';
+import { Browser } from '@capacitor/browser';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
 import { Capacitor } from '@capacitor/core';
 import { NavController } from '@ionic/angular/standalone';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, fromEvent, takeUntil, timeout } from 'rxjs';
 import { solveChallenge } from 'altcha-lib/v1';
 import { Wechat } from 'capacitor-wechat';
 import { API } from 'src/app/configs/api.config';
-import { ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
+import { getServiceRegion, ServiceRegion, setServiceRegion } from 'src/app/configs/service-region.config';
 
 import {
   AilyResponse,
@@ -21,6 +24,47 @@ import { sha256 } from '../functions/func';
 import { AuthData } from '../model/data.model';
 import { DataService } from './data.service';
 import { NtfyService } from './ntfy.service';
+import { checkWechatInstallation } from './wechat-installation';
+import { AuthSessionScope, bindAuthSessionScope, captureAuthSessionScope, getAuthSessionBinding, isAuthSessionScopeCurrent } from './auth-session-scope';
+
+export interface EmailCodeGuard {
+  readonly signal: AbortSignal;
+  readonly canSend: () => boolean;
+  readonly onSending: () => void;
+}
+
+export interface LoginGuard {
+  readonly isCurrent: () => boolean;
+  readonly onPersistenceError: () => void;
+}
+
+interface LoginAttempt {
+  readonly guard?: LoginGuard;
+  readonly sequence: number;
+  readonly epoch: number;
+  readonly scope: AuthSessionScope;
+}
+
+type CodeSendResult = boolean | { retryAfterSeconds: number };
+
+export const GITHUB_CALLBACK_URL = 'tech.diandeng.iot://auth/github';
+const GITHUB_PENDING_KEY = 'github-login';
+
+interface GithubStartData {
+  authorization_url: string;
+  state: string;
+  provider: string;
+}
+
+interface WechatTicket {
+  status: 'needs_wechat_bind';
+  pending_ticket: string;
+  expires_in?: number;
+}
+
+export type GithubLoginResult = 'success' | 'cancelled' | 'failed' | 'needs_wechat_bind' | 'ignored';
+export type WechatCompletionResult = 'success' | 'expired' | 'conflict' | 'failed';
+export type WechatBindingResult = WechatCompletionResult | 'cancelled' | 'not_installed' | 'unsupported';
 
 interface WechatStartData {
   login_id: string;
@@ -37,12 +81,38 @@ interface WechatBindData {
 interface PendingWechatBind {
   loginId: string;
   expiresAt: number;
+  scope: AuthSessionScope;
+  epoch: number;
 }
 
 @Injectable({ providedIn: 'root' })
 export class AuthService {
-  private emailCodeRequest: Promise<boolean> | null = null;
+  private emailCodeRequest?: {
+    email: string;
+    guard?: EmailCodeGuard;
+    result: Promise<boolean>;
+  };
   private pendingWechatBind: PendingWechatBind | null = null;
+  private loginSequence = 0;
+  private githubStarting = false;
+  private githubCallbackRunning = false;
+  private githubAttempt: LoginAttempt | null = null;
+  private wechatBindingRunning = false;
+  private readonly wechatTicket = signal<{ ticket: string; attempt: LoginAttempt; expiresAt?: number } | null>(null);
+
+  get githubLoginSupported(): boolean {
+    return Capacitor.isNativePlatform();
+  }
+
+  get emailNeedsWechatBinding(): boolean {
+    return this.wechatTicket() !== null;
+  }
+
+  cancelEmailWechatBinding(): void {
+    if (this.pendingWechatBind || this.wechatTicket()) this.loginSequence++;
+    this.wechatTicket.set(null);
+    this.pendingWechatBind = null;
+  }
 
   get accessToken(): string | null {
     return this.dataService.auth?.accessToken || null;
@@ -57,7 +127,8 @@ export class AuthService {
   }
 
   get wechatNeedsBinding(): boolean {
-    return !!this.getPendingWechatBind();
+    // Keep the choice visible until the next action can explain the expiry.
+    return this.pendingWechatBind !== null;
   }
 
   constructor(
@@ -93,6 +164,7 @@ export class AuthService {
   }
 
   async login(username: string, password: string): Promise<boolean> {
+    const attempt = this.beginLogin();
     try {
       const response = await firstValueFrom(
         this.http.get<BlinkerResponse>(API.AUTH.LOGIN, {
@@ -102,7 +174,7 @@ export class AuthService {
           },
         }),
       );
-      return await this.storeLegacyAuth(response);
+      return await this.storeLegacyAuth(response, attempt);
     } catch (error) {
       return this.handleError(error);
     }
@@ -113,6 +185,7 @@ export class AuthService {
     smscode: string,
     password: string,
   ): Promise<boolean> {
+    const attempt = this.beginLogin();
     try {
       const response = await firstValueFrom(
         this.http.get<BlinkerResponse>(API.AUTH.REGISTER, {
@@ -123,7 +196,7 @@ export class AuthService {
           },
         }),
       );
-      return await this.storeLegacyAuth(response);
+      return await this.storeLegacyAuth(response, attempt);
     } catch (error) {
       return this.handleError(error);
     }
@@ -163,18 +236,52 @@ export class AuthService {
     }
   }
 
-  sendEmailCode(email: string): Promise<boolean> {
-    if (this.emailCodeRequest) return this.emailCodeRequest;
-    this.emailCodeRequest = this.sendEmailCodeOnce(email).finally(() => {
-      this.emailCodeRequest = null;
-    });
-    return this.emailCodeRequest;
+  sendPhoneCode(phone: string, guard?: EmailCodeGuard): Promise<CodeSendResult> {
+    return this.sendCodeOnce({ phone }, guard);
   }
 
-  async loginWithEmailCode(email: string, code: string): Promise<boolean> {
+  async loginWithPhoneCode(phone: string, code: string, guard?: LoginGuard): Promise<boolean | 'review_required'> {
+    if (getServiceRegion() !== 'China' || this.wechatBindingRunning
+      || this.emailNeedsWechatBinding || this.wechatNeedsBinding || (guard && !guard.isCurrent())) return false;
+    const attempt = this.beginLogin(guard);
     try {
       const response = await firstValueFrom(
-        this.http.post<AilyResponse<AuthTokenResponseData>>(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.PHONE_LOGIN, {
+          phone, code, device_id: this.dataService.getInstallationId(),
+        }),
+      );
+      const tokens = response?.status === 200 ? this.toTokenPair(response.data) : null;
+      return !!tokens && await this.storeLoginAuth(tokens, attempt);
+    } catch (error) {
+      if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError
+        && error.httpStatus === 409 && error.code === 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED') {
+        return 'review_required';
+      }
+      return false;
+    }
+  }
+
+  sendEmailCode(email: string, guard?: EmailCodeGuard): Promise<boolean> {
+    const pending = this.emailCodeRequest;
+    if (pending && !pending.guard?.signal.aborted) {
+      // A different page or address must not inherit the original receipt.
+      return pending.email === email && pending.guard === guard ? pending.result : Promise.resolve(false);
+    }
+    const result = this.sendCodeOnce({ email }, guard).then(sent => sent === true).finally(() => {
+      if (this.emailCodeRequest?.result === result) this.emailCodeRequest = undefined;
+    });
+    this.emailCodeRequest = { email, guard, result };
+    return result;
+  }
+
+  async loginWithEmailCode(email: string, code: string, guard?: LoginGuard): Promise<boolean> {
+    if (this.wechatBindingRunning) return false;
+    this.wechatTicket.set(null);
+    const verified = this.getPendingWechatBind();
+    const attempt = this.beginLogin(guard);
+    try {
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData | WechatTicket>>(
           API.AUTH.EMAIL_LOGIN,
           {
             email,
@@ -183,11 +290,21 @@ export class AuthService {
           },
         ),
       );
-      const tokens = this.toTokenPair(response?.data);
+      if (!this.isLoginAttemptCurrent(attempt)) return false;
+      const data = response?.data;
+      if (!data) return false;
+      if ('status' in data) {
+        this.stageWechatTicket(data, attempt);
+        return false;
+      }
+      const tokens = this.toTokenPair(data);
       if (!tokens) return false;
-      if (!await this.dataService.setAuthData(tokens)) return false;
-      await this.bindPendingWechatIfPossible();
-      return true;
+      if (!await this.storeLoginAuth(tokens, attempt)) return false;
+      if (verified && this.pendingWechatBind === verified && this.isLoginCommitCurrent(attempt)) {
+        this.pendingWechatBind = null;
+        if (verified.expiresAt > Date.now()) await this.bindPendingWechatIfPossible(verified);
+      }
+      return this.isLoginCommitCurrent(attempt);
     } catch {
       return false;
     }
@@ -195,7 +312,10 @@ export class AuthService {
 
   async refreshSession(): Promise<AuthTokenPair | null> {
     const current = this.dataService.auth;
+    const epoch = this.dataService.sessionEpoch;
     if (!current?.refreshToken) return null;
+    const scope = getAuthSessionBinding(current)?.scope;
+    if (!scope || !isAuthSessionScopeCurrent(scope)) return null;
     try {
       const response = await firstValueFrom(
         this.http.post<AilyResponse<AuthTokenResponseData>>(
@@ -205,6 +325,7 @@ export class AuthService {
       );
       const tokens = this.toTokenPair(response?.data);
       if (!tokens) return null;
+      if (this.dataService.sessionEpoch !== epoch || !isAuthSessionScopeCurrent(scope)) return null;
       const replaced = await this.dataService.replaceAuthData(current, tokens);
       return replaced ? tokens : null;
     } catch {
@@ -212,60 +333,54 @@ export class AuthService {
     }
   }
 
-  async loginWithWechat(): Promise<boolean> {
+  private async authorizeWechat(attempt: LoginAttempt, deviceId: string, platform: string) {
+    const installation = await checkWechatInstallation(attempt.guard);
+    if (!this.isLoginAttemptCurrent(attempt)) return 'failed';
+    if (installation === 'not_installed') return 'not_installed';
+    if (installation !== 'installed') return 'failed';
+    const response = await firstValueFrom(
+      this.http.post<AilyResponse<WechatStartData>>(API.AUTH.WECHAT_MOBILE_START, {
+        device_id: deviceId, platform,
+      }),
+    );
+    const start = response?.data;
+    if (!this.isValidWechatStart(start) || !this.isLoginAttemptCurrent(attempt)) return 'failed';
+    const expiresAt = Date.now() + start.expires_in * 1000;
+    const result = await Wechat.login({ scope: start.scope, state: start.state });
+    if (!result?.code || result.state !== start.state || Date.now() >= expiresAt
+      || !this.isLoginAttemptCurrent(attempt)) return 'failed';
+    return {
+      authorization: { login_id: start.login_id, code: result.code, state: result.state },
+      expiresAt,
+    };
+  }
+
+  async loginWithWechat(guard?: LoginGuard): Promise<boolean> {
+    if (this.emailNeedsWechatBinding || this.wechatBindingRunning) return false;
+    const attempt = this.beginLogin(guard);
+    this.pendingWechatBind = null;
     const platform = Capacitor.getPlatform();
-    if (
-      !Capacitor.isNativePlatform() ||
-      (platform !== 'android' && platform !== 'ios')
-    ) {
-      return this.loginWithLegacyWechat();
+    if (!Capacitor.isNativePlatform() || (platform !== 'android' && platform !== 'ios')) {
+      return this.loginWithLegacyWechat(attempt);
     }
-
     try {
-      const installed = await Wechat.isInstalled();
-      if (!installed.value) return false;
-
       const deviceId = this.dataService.getInstallationId();
-      const startResponse = await firstValueFrom(
-        this.http.post<AilyResponse<WechatStartData>>(
-          API.AUTH.WECHAT_MOBILE_START,
-          { device_id: deviceId, platform },
-        ),
-      );
-      const start = startResponse?.data;
-      if (!this.isValidWechatStart(start)) return false;
-
-      const expiresAt = Date.now() + start.expires_in * 1000;
-      const sdkResult = await Wechat.login({
-        scope: start.scope,
-        state: start.state,
-      });
-      if (!sdkResult?.code || sdkResult.state !== start.state || Date.now() >= expiresAt) {
-        return false;
-      }
-
+      const verified = await this.authorizeWechat(attempt, deviceId, platform);
+      if (typeof verified === 'string' || !this.isLoginAttemptCurrent(attempt)) return false;
       try {
-        const loginResponse = await firstValueFrom(
-          this.http.post<AilyResponse<AuthTokenResponseData>>(
-            API.AUTH.WECHAT_MOBILE_LOGIN,
-            {
-              login_id: start.login_id,
-              code: sdkResult.code,
-              state: sdkResult.state,
-              device_id: deviceId,
-            },
-          ),
+        const response = await firstValueFrom(
+          this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.WECHAT_MOBILE_LOGIN, {
+            ...verified.authorization, device_id: deviceId,
+          }),
         );
-        const tokens = this.toTokenPair(loginResponse?.data);
-        if (!tokens) return false;
-        if (!await this.dataService.setAuthData(tokens)) return false;
-        this.pendingWechatBind = null;
-        return true;
+        const tokens = this.toTokenPair(response?.data);
+        return !!tokens && await this.storeLoginAuth(tokens, attempt);
       } catch (error) {
-        if (error instanceof GatewayHttpError && error.code === 'AUTH_WECHAT_NOT_BOUND') {
+        if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError &&
+          (error.code === 'AUTH_WECHAT_NOT_BOUND' || error.code === 'AUTH_WECHAT_EMAIL_REQUIRED')) {
           this.pendingWechatBind = {
-            loginId: start.login_id,
-            expiresAt,
+            loginId: verified.authorization.login_id, expiresAt: verified.expiresAt,
+            scope: attempt.scope, epoch: attempt.epoch,
           };
         }
         return false;
@@ -275,17 +390,128 @@ export class AuthService {
     }
   }
 
+  async completeWechatLogin(email?: string, code?: string, guard?: LoginGuard): Promise<WechatCompletionResult> {
+    if (this.wechatBindingRunning || this.emailNeedsWechatBinding) return 'failed';
+    const pending = this.getPendingWechatBind();
+    if (!pending) return 'expired';
+    const attempt = this.beginLogin(guard);
+    this.wechatBindingRunning = true;
+    try {
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.WECHAT_MOBILE_COMPLETE, {
+          login_id: pending.loginId,
+          device_id: this.dataService.getInstallationId(),
+          ...(email === undefined ? { skip_email: true } : { email, code }),
+        }),
+      );
+      const tokens = this.toTokenPair(response?.data);
+      if (!tokens || !await this.storeLoginAuth(tokens, attempt)) return 'failed';
+      this.pendingWechatBind = null;
+      return 'success';
+    } catch (error) {
+      if (this.isLoginAttemptCurrent(attempt) && error instanceof GatewayHttpError) {
+        if (error.code === 'AUTH_WECHAT_LOGIN_SESSION_NOT_FOUND') {
+          this.pendingWechatBind = null;
+          return 'expired';
+        }
+        if (error.code === 'AUTH_WECHAT_ALREADY_BOUND' || error.code === 'AUTH_WECHAT_USER_ALREADY_BOUND' ||
+            error.code === 'AUTH_EMAIL_ALREADY_USED') return 'conflict';
+      }
+      return 'failed';
+    } finally {
+      this.wechatBindingRunning = false;
+    }
+  }
+
+  // OAuth can return a ticket without a local expiry. The server still validates it on bind.
+  private stageWechatTicket(data: WechatTicket, attempt: LoginAttempt): boolean {
+    if (data.status !== 'needs_wechat_bind' || !data.pending_ticket?.trim() ||
+        'access_token' in data || 'refresh_token' in data ||
+        (data.expires_in !== undefined && (!Number.isSafeInteger(data.expires_in) || data.expires_in <= 0))) {
+      return false;
+    }
+    this.wechatTicket.set({
+      ticket: data.pending_ticket, attempt,
+      expiresAt: data.expires_in === undefined ? undefined : Date.now() + data.expires_in * 1000,
+    });
+    return true;
+  }
+
+  async bindWechatForLogin(guard?: LoginGuard): Promise<WechatBindingResult> {
+    if (this.wechatBindingRunning) return 'failed';
+    const pending = this.wechatTicket();
+    // Binding is a new UI request. Preserve the ticket's original login,
+    // account and region fences, but retire the completed form's guard.
+    const attempt = pending && { ...pending.attempt, guard };
+    if (!pending || !attempt || !this.isLoginAttemptCurrent(attempt) ||
+      (pending.expiresAt !== undefined && Date.now() >= pending.expiresAt)) {
+      this.cancelEmailWechatBinding();
+      return 'expired';
+    }
+    const platform = Capacitor.getPlatform();
+    if (!Capacitor.isNativePlatform() || (platform !== 'android' && platform !== 'ios')) return 'unsupported';
+    this.wechatBindingRunning = true;
+    try {
+      const deviceId = this.dataService.getInstallationId();
+      const verified = this.getPendingWechatBind();
+      let authorization: { login_id: string; code?: string; state?: string };
+      if (verified) {
+        authorization = { login_id: verified.loginId };
+      } else {
+        const fresh = await this.authorizeWechat(attempt, deviceId, platform);
+        if (typeof fresh === 'string') return fresh;
+        authorization = fresh.authorization;
+      }
+      if (!this.isLoginAttemptCurrent(attempt)) return 'failed';
+      if (pending.expiresAt !== undefined && Date.now() >= pending.expiresAt) {
+        this.cancelEmailWechatBinding();
+        return 'expired';
+      }
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData>>(API.AUTH.WECHAT_MOBILE_BIND, {
+          ...authorization, pending_ticket: pending.ticket, device_id: deviceId,
+        }),
+      );
+      const tokens = this.toTokenPair(response?.data);
+      if (!tokens || !await this.storeLoginAuth(tokens, attempt)) return 'failed';
+      this.wechatTicket.set(null);
+      this.pendingWechatBind = null;
+      return 'success';
+    } catch (error) {
+      if (!this.isLoginAttemptCurrent(attempt)) return 'failed';
+      const code = error && typeof error === 'object' && 'code' in error ? error.code : '';
+      if (code === 'AUTH_WECHAT_PENDING_LOGIN_EXPIRED') {
+        this.cancelEmailWechatBinding();
+        return 'expired';
+      }
+      if (code === 'WECHAT_USER_CANCELLED' || code === 'WECHAT_AUTH_DENIED') return 'cancelled';
+      if (code === 'WECHAT_NOT_INSTALLED') return 'not_installed';
+      this.pendingWechatBind = null;
+      if (code === 'AUTH_WECHAT_ALREADY_BOUND' || code === 'AUTH_WECHAT_USER_ALREADY_BOUND') return 'conflict';
+      return 'failed';
+    } finally {
+      this.wechatBindingRunning = false;
+    }
+  }
+
   async logout(nextRegion?: ServiceRegion): Promise<void> {
+    this.loginSequence += 1;
+    this.wechatTicket.set(null);
+    this.pendingWechatBind = null;
     const expectedEpoch = this.dataService.sessionEpoch;
     try {
-      await this.ntfyService.revoke();
+      await this.ntfyService.revokeForLogout();
     } catch {
       // Server logout and local cleanup must still complete if revocation is unavailable.
     }
     if (this.dataService.sessionEpoch !== expectedEpoch) return;
     try {
       if (this.dataService.auth?.accessToken) {
-        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}));
+        // An already rejected bearer is a completed local logout. Refreshing
+        // here could instead expire the session and skip the region change.
+        await firstValueFrom(this.http.post(API.AUTH.LOGOUT, {}, {
+          context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true),
+        }).pipe(timeout(8_000)));
       }
     } catch {
       // Local cleanup is required even when the server session is unavailable.
@@ -299,8 +525,15 @@ export class AuthService {
     nextRegion?: ServiceRegion,
   ): Promise<boolean> {
     if (this.dataService.sessionEpoch !== expectedEpoch) return false;
+    this.loginSequence += 1;
+    this.wechatTicket.set(null);
     this.pendingWechatBind = null;
+    if (this.githubLoginSupported) {
+      await this.clearPendingGithubLogin().catch(() => undefined);
+      if (this.dataService.sessionEpoch !== expectedEpoch) return false;
+    }
     this.dataService.authDataExpire.next(true);
+    if (this.dataService.sessionEpoch !== expectedEpoch) return false;
     await this.dataService.removeAuthData();
     if (
       this.dataService.sessionEpoch !== expectedEpoch + 1 ||
@@ -315,41 +548,162 @@ export class AuthService {
     return true;
   }
 
+  // The browser can finish before open() resolves. Publish the attempt only after secure persistence.
   async loginWithGithub(): Promise<boolean> {
+    if (!this.githubLoginSupported || this.isLogin() || this.githubStarting ||
+        this.githubCallbackRunning || this.wechatBindingRunning || this.emailNeedsWechatBinding) return false;
+    this.githubStarting = true;
+    const attempt = this.beginLogin();
+    this.pendingWechatBind = null;
     try {
+      await this.clearPendingGithubLogin();
+      const codeVerifier = this.encodeBase64Url(crypto.getRandomValues(new Uint8Array(32)));
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(codeVerifier));
+      if (!this.isLoginAttemptCurrent(attempt)) return false;
+      const codeChallenge = this.encodeBase64Url(new Uint8Array(digest));
       const response = await firstValueFrom(
-        this.http.get<BlinkerResponse>(API.AUTH.GITHUB_LOGIN),
+        this.http.post<AilyResponse<GithubStartData>>(API.AUTH.GITHUB_START, {
+          code_challenge: codeChallenge, code_challenge_method: 'S256',
+        }),
       );
-      return await this.storeLegacyAuth(response);
-    } catch (error) {
-      return this.handleError(error);
+      const start = response?.data;
+      if (!start?.state?.trim() || start.provider !== 'github' || !this.isLoginAttemptCurrent(attempt)) return false;
+      const authorization = new URL(start.authorization_url);
+      const expected = {
+        state: start.state, redirect_uri: GITHUB_CALLBACK_URL,
+        code_challenge: codeChallenge, code_challenge_method: 'S256',
+      };
+      if (authorization.origin !== 'https://github.com' || authorization.pathname !== '/login/oauth/authorize' ||
+          authorization.username || authorization.password || authorization.hash ||
+          Object.entries(expected).some(([key, value]) => {
+            const values = authorization.searchParams.getAll(key);
+            return values.length !== 1 || values[0] !== value;
+          })) return false;
+
+      await SecureStorage.set(GITHUB_PENDING_KEY, {
+        ...attempt.scope, state: start.state, codeVerifier, expiresAt: Date.now() + 10 * 60 * 1000,
+      }, false, false);
+      if (!this.isLoginAttemptCurrent(attempt)) {
+        await SecureStorage.remove(GITHUB_PENDING_KEY, false);
+        return false;
+      }
+      this.githubAttempt = attempt;
+      await Browser.open({ url: authorization.href });
+      return true;
+    } catch {
+      await SecureStorage.remove(GITHUB_PENDING_KEY, false).catch(() => undefined);
+      return false;
+    } finally {
+      this.githubStarting = false;
     }
   }
 
-  private async loginWithLegacyWechat(): Promise<boolean> {
+  completeGithubLogin(url?: string): Promise<GithubLoginResult> | null {
+    if (!url?.startsWith(GITHUB_CALLBACK_URL + '?') || url.includes('#') ||
+        !this.githubLoginSupported || this.githubCallbackRunning) return null;
+    // A fresh service may resume a cold launch. Never upgrade a stale callback
+    // into a new login attempt after logout or after a competing login.
+    if (this.isLogin() || (!this.githubAttempt && this.loginSequence !== 0) ||
+        (this.githubAttempt && !this.isLoginAttemptCurrent(this.githubAttempt))) {
+      return Promise.resolve('ignored');
+    }
+    const attempt = this.githubAttempt ?? {
+      sequence: this.loginSequence, epoch: this.dataService.sessionEpoch, scope: captureAuthSessionScope(),
+    };
+    this.githubCallbackRunning = true;
+    return this.completeGithubLoginOnce(new URL(url), attempt).finally(() => {
+      this.githubCallbackRunning = false;
+    });
+  }
+
+  private async completeGithubLoginOnce(callback: URL, attempt: LoginAttempt): Promise<GithubLoginResult> {
+    let closeBrowser = false;
+    try {
+      await SecureStorage.setKeyPrefix('blinker_');
+      const saved = await SecureStorage.get(GITHUB_PENDING_KEY, false, false);
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved) || saved instanceof Date) return 'ignored';
+      if (saved['authority'] !== attempt.scope.authority || saved['region'] !== attempt.scope.region ||
+          typeof saved['state'] !== 'string' || !saved['state'] ||
+          typeof saved['codeVerifier'] !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(saved['codeVerifier']) ||
+          typeof saved['expiresAt'] !== 'number' || !Number.isFinite(saved['expiresAt']) ||
+          saved['expiresAt'] <= Date.now()) {
+        await SecureStorage.remove(GITHUB_PENDING_KEY, false);
+        return 'failed';
+      }
+      const states = callback.searchParams.getAll('state');
+      if (states.length !== 1 || states[0] !== saved['state']) return 'failed';
+      closeBrowser = true;
+      // Consume before exchange: the launch intent and appUrlOpen can deliver the same callback.
+      if (!await SecureStorage.remove(GITHUB_PENDING_KEY, false)) return 'failed';
+      if (!this.isLoginAttemptCurrent(attempt)) return 'ignored';
+      const errors = callback.searchParams.getAll('error');
+      const codes = callback.searchParams.getAll('code');
+      if (errors.length) return !codes.length && errors.length === 1 && errors[0] === 'access_denied'
+        ? 'cancelled' : 'failed';
+      if (codes.length !== 1 || !codes[0].trim()) return 'failed';
+
+      const response = await firstValueFrom(
+        this.http.post<AilyResponse<AuthTokenResponseData | WechatTicket>>(API.AUTH.GITHUB_LOGIN, {
+          code: codes[0], state: states[0], code_verifier: saved['codeVerifier'],
+          device_id: this.dataService.getInstallationId(),
+        }),
+      );
+      if (!this.isLoginAttemptCurrent(attempt)) return 'ignored';
+      const data = response?.data;
+      if (!data) return 'failed';
+      if ('status' in data) return this.stageWechatTicket(data, attempt) ? 'needs_wechat_bind' : 'failed';
+      const tokens = this.toTokenPair(data);
+      return tokens && await this.storeLoginAuth(tokens, attempt) ? 'success' : 'failed';
+    } catch {
+      return 'failed';
+    } finally {
+      if (closeBrowser) await Browser.close().catch(() => undefined);
+    }
+  }
+
+  private async clearPendingGithubLogin(): Promise<void> {
+    this.githubAttempt = null;
+    await SecureStorage.setKeyPrefix('blinker_');
+    await SecureStorage.remove(GITHUB_PENDING_KEY, false);
+  }
+
+  private encodeBase64Url(bytes: Uint8Array): string {
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  private async loginWithLegacyWechat(attempt: LoginAttempt): Promise<boolean> {
     try {
       const response = await firstValueFrom(
         this.http.get<BlinkerResponse>(API.AUTH.WECHAT_LOGIN),
       );
-      return await this.storeLegacyAuth(response);
+      return await this.storeLegacyAuth(response, attempt);
     } catch (error) {
       return this.handleError(error);
     }
   }
 
-  private async sendEmailCodeOnce(email: string): Promise<boolean> {
+  private async sendCodeOnce(recipient: { email: string } | { phone: string }, guard?: EmailCodeGuard): Promise<CodeSendResult> {
+    const scope = captureAuthSessionScope();
+    if ('phone' in recipient && scope.region !== 'China') return false;
+    const eligible = () => isAuthSessionScopeCurrent(scope)
+      && (!guard || (!guard.signal.aborted && guard.canSend()));
     try {
+      if (!eligible()) return false;
+      const source = this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE);
       const challenge = await firstValueFrom(
-        this.http.get<AltchaChallenge>(API.AUTH.ALTCHA_CHALLENGE),
+        guard ? source.pipe(takeUntil(fromEvent(guard.signal, 'abort'))) : source,
       );
-      if (!this.isValidChallenge(challenge)) return false;
-      const solution = await solveChallenge(
+      if (!eligible() || !this.isValidChallenge(challenge)) return false;
+      const work = solveChallenge(
         challenge.challenge,
         challenge.salt,
         challenge.algorithm,
         challenge.maxnumber,
-      ).promise;
-      if (!solution) return false;
+      );
+      const cancel = () => work.controller.abort();
+      guard?.signal.addEventListener('abort', cancel, { once: true });
+      const solution = await work.promise.finally(() => guard?.signal.removeEventListener('abort', cancel));
+      if (!solution || !eligible()) return false;
 
       const altcha = this.encodeAltchaPayload({
         algorithm: challenge.algorithm,
@@ -358,33 +712,42 @@ export class AuthService {
         salt: challenge.salt,
         signature: challenge.signature,
       });
-      const response = await firstValueFrom(
-        this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { email, altcha }),
-      );
+      // After dispatch, wait for one authoritative response even if hidden.
+      guard?.onSending();
+      if (!isAuthSessionScopeCurrent(scope)) return false;
+      const response = await firstValueFrom('phone' in recipient
+        ? this.http.post<AilyResponse<null>>(API.AUTH.PHONE_CODE, {
+          ...recipient, altcha, device_id: this.dataService.getInstallationId(),
+        })
+        : this.http.post<AilyResponse<null>>(API.AUTH.EMAIL_CODE, { ...recipient, altcha }));
       return response?.status === 200;
-    } catch {
+    } catch (error) {
+      if ('phone' in recipient && error instanceof GatewayHttpError && error.httpStatus === 429
+        && error.code === 'COMMON_RATE_LIMITED' && error.retryAfterSeconds !== undefined
+        && error.retryAfterSeconds >= 1 && error.retryAfterSeconds <= 3600) {
+        return { retryAfterSeconds: error.retryAfterSeconds };
+      }
       return false;
     }
   }
 
-  private async bindPendingWechatIfPossible(): Promise<void> {
-    const pending = this.getPendingWechatBind();
-    if (!pending) return;
+  private async bindPendingWechatIfPossible(pending: PendingWechatBind): Promise<void> {
     try {
-      const response = await firstValueFrom(
+      await firstValueFrom(
         this.http.post<AilyResponse<WechatBindData>>(
           API.AUTH.WECHAT_MOBILE_BIND,
           { login_id: pending.loginId },
         ),
       );
-      if (response?.data?.bound === true) this.pendingWechatBind = null;
     } catch {
       // Email authentication remains valid even if the optional bind fails.
     }
   }
 
   private getPendingWechatBind(): PendingWechatBind | null {
-    if (this.pendingWechatBind && this.pendingWechatBind.expiresAt > Date.now()) {
+    if (this.pendingWechatBind && this.pendingWechatBind.expiresAt > Date.now()
+      && this.pendingWechatBind.epoch === this.dataService.sessionEpoch
+      && isAuthSessionScopeCurrent(this.pendingWechatBind.scope)) {
       return this.pendingWechatBind;
     }
     this.pendingWechatBind = null;
@@ -400,11 +763,53 @@ export class AuthService {
     };
   }
 
-  private async storeLegacyAuth(response: BlinkerResponse): Promise<boolean> {
+  private beginLogin(guard?: LoginGuard): LoginAttempt {
+    return {
+      guard,
+      sequence: ++this.loginSequence,
+      epoch: this.dataService.sessionEpoch,
+      scope: captureAuthSessionScope(),
+    };
+  }
+
+  private ownsLogin(attempt: LoginAttempt): boolean {
+    return this.loginSequence === attempt.sequence
+      && isAuthSessionScopeCurrent(attempt.scope)
+      && (!attempt.guard || attempt.guard.isCurrent());
+  }
+
+  private isLoginAttemptCurrent(attempt: LoginAttempt): boolean {
+    return this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch;
+  }
+
+  private async storeLoginAuth(auth: AuthData, attempt: LoginAttempt): Promise<boolean> {
+    if (!this.isLoginAttemptCurrent(attempt)) return false;
+    if (this.githubLoginSupported && !this.githubCallbackRunning) {
+      await this.clearPendingGithubLogin();
+      if (!this.isLoginAttemptCurrent(attempt)) return false;
+    }
+    bindAuthSessionScope(auth, attempt.scope, () => this.ownsLogin(attempt));
+    try {
+      return await this.dataService.setAuthData(auth) && this.isLoginCommitCurrent(attempt);
+    } catch (error) {
+      // A failed write rolls back the account but still consumes its epoch.
+      if (this.ownsLogin(attempt) && this.dataService.sessionEpoch === attempt.epoch + 1) {
+        attempt.guard?.onPersistenceError();
+      }
+      throw error;
+    }
+  }
+
+  private isLoginCommitCurrent(attempt: LoginAttempt): boolean {
+    return this.ownsLogin(attempt)
+      && this.dataService.sessionEpoch === attempt.epoch + 1 && this.isLogin();
+  }
+
+  private async storeLegacyAuth(response: BlinkerResponse, attempt: LoginAttempt): Promise<boolean> {
     if (response?.message !== 1000) return false;
     const auth = this.toLegacyAuth(response.detail);
     if (!auth) return false;
-    return this.dataService.setAuthData(auth);
+    return this.storeLoginAuth(auth, attempt);
   }
 
   private toLegacyAuth(detail: unknown): AuthData | null {

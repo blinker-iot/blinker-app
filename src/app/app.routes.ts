@@ -2,6 +2,11 @@ import { Routes, RouterStateSnapshot } from '@angular/router';
 import { deploymentGuard } from './core/injectable/deployment.guard';
 import { LayouterGuard } from './device/layouter2/layouter.guard';
 import { asHomeTabId } from './home/home-tab-state';
+import { esp8266LabEnabled } from './tools/esp8266-lab';
+
+declare const BLINKER_ESP8266_LAB: boolean | undefined;
+declare const BLINKER_BC5_SOURCE_DIAGNOSTIC: boolean | undefined;
+declare const BLINKER_ACCOUNT_SERVER: boolean | undefined;
 
 export const routes: Routes = [
   { path: '', redirectTo: 'home/device', pathMatch: 'full' },
@@ -51,10 +56,16 @@ export const routes: Routes = [
     ],
   },
   { path: 'login', loadComponent: () => import('./sections/login/login').then(m => m.LoginPage) },
+  { path: 'view/gis', loadComponent: () => import('./sections/gis/gis.page').then(m => m.GisPage) },
+  { path: 'legacy-device-migration', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage) },
+  { path: 'legacy-device-migration/:collection/:sourceId', loadComponent: () => import('./sections/legacy-device-migration/legacy-device-migration.page').then(m => m.LegacyDeviceMigrationPage),
+    canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()] },
   { path: 'settings', loadComponent: () => import('./sections/settings/settings.page').then(m => m.SettingsPage) },
   {
     path: 'self-hosted-server',
-    loadComponent: () => import('./sections/self-hosted-server/self-hosted-server.page').then(m => m.SelfHostedServerPage),
+    loadComponent: () => typeof BLINKER_ACCOUNT_SERVER !== 'undefined' && BLINKER_ACCOUNT_SERVER === true
+      ? import('./sections/self-hosted-server/managed-server.page').then(m => m.ManagedServerPage)
+      : import('./sections/self-hosted-server/self-hosted-server.page').then(m => m.SelfHostedServerPage),
   },
   {
     path: 'third-party-services',
@@ -129,6 +140,7 @@ export const routes: Routes = [
     path: 'automation-manager',
     canMatch: [deploymentGuard('automation')],
     loadComponent: () => import('./sections/scene/automation/automation.page').then(m => m.AutomationPage),
+    canDeactivate: [(component: { canDeactivate(): Promise<boolean> | boolean }) => component.canDeactivate()],
   },
   {
     path: 's/:token',
@@ -230,9 +242,34 @@ export const routes: Routes = [
     loadComponent: () => import('./sections/device/device-settings/device-settings').then(m => m.DeviceSettingsPage),
   },
   {
+    path: 'tools/bc5-acceptance',
+    pathMatch: 'full',
+    canMatch: [async () => {
+      const network = await import('./core/device-v2/ble-direct/initial-network-launch-profile')
+        .then(m => m.readInitialNetworkLaunchProfile()).catch(() => undefined);
+      return !!network || import('./core/device-v2/ble-direct/bc5-launch-profile')
+        .then(m => m.readBc5LaunchProfile()).then(Boolean).catch(() => false);
+    }],
+    loadComponent: () => import('./tools/bc5-acceptance/bc5-acceptance.page').then(m => m.Bc5AcceptancePage),
+  },
+  {
+    path: 'tools/bc5-acceptance/recovery',
+    pathMatch: 'full',
+    canMatch: [() => import('./core/device-v2/ble-direct/bc5-launch-profile')
+      .then(m => m.readBc5RecoveryProfile()).then(Boolean).catch(() => false)],
+    loadComponent: () => typeof BLINKER_BC5_SOURCE_DIAGNOSTIC !== 'undefined' && BLINKER_BC5_SOURCE_DIAGNOSTIC === true
+      ? import('./tools/bc5-acceptance/bc5-source-diagnostic.page').then(m => m.Bc5SourceDiagnosticPage)
+      : import('./tools/bc5-acceptance/bc5-recovery.page').then(m => m.Bc5RecoveryPage),
+  },
+  {
     path: 'tools/esp32-provision',
     loadComponent: () => import('./tools/esp32-provision/esp32-provision.page').then(m => m.Esp32ProvisionPage),
   },
+  ...(typeof BLINKER_ESP8266_LAB !== 'undefined' && BLINKER_ESP8266_LAB === true ? [{
+    path: 'tools/esp8266-provision',
+    canMatch: [esp8266LabEnabled],
+    loadComponent: () => import('./tools/esp8266-provision/esp8266-provision.page').then(m => m.Esp8266ProvisionPage),
+  }] : []),
   {
     path: 'tools/ble-debug',
     loadComponent: () => import('./tools/ble-debug/ble-debug.page').then(m => m.BleDebugPage),

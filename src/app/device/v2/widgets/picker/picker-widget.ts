@@ -1,5 +1,5 @@
 import { NgTemplateOutlet } from '@angular/common';
-import { Component, signal } from '@angular/core';
+import { Component, Input, OnChanges, signal } from '@angular/core';
 
 import { parseList } from '../../../../core/device-v2/page-widget';
 import { UiIconComponent } from '../icon/ui-icon';
@@ -20,9 +20,27 @@ const LIGHTNESS = 58;
   templateUrl: './picker-widget.html',
   styleUrls: ['./picker-widget.scss'],
 })
-export class PickerWidgetComponent extends WidgetBase {
+export class PickerWidgetComponent extends WidgetBase implements OnChanges {
+  @Input() readOnly = false;
   readonly local = signal<number | null>(null);
+  inputKeys: { id: string }[] = [];
   private pointerId?: number;
+
+  get inputBlocked(): boolean {
+    const { field } = this.card;
+    return this.card.disabled || this.readOnly || this.card.controlAvailable === false
+      || !field.writable || field.role !== 'property' || field.valueType !== 'integer';
+  }
+
+  ngOnChanges(): void {
+    // A late release or swatch click belongs to the original target. Keep
+    // gestures and keyboard focus intact across ordinary device reports.
+    const { minimum, maximum, step } = this.card.field;
+    const key = JSON.stringify([this.controlBinding, this.inputBlocked, minimum, maximum, step, this.mode, this.options.palette]);
+    if (this.inputKeys[0]?.id === key) return;
+    this.inputKeys = [{ id: key }];
+    this.resetGesture();
+  }
 
   get mode(): string { return this.options.mode ?? 'both'; }
   get ring(): number { return this.options.thickness ?? 18; }
@@ -40,8 +58,9 @@ export class PickerWidgetComponent extends WidgetBase {
   }
 
   turnStart(event: PointerEvent): void {
-    if (this.card.disabled || this.pointerId !== undefined) return;
-    (event.currentTarget as Element).setPointerCapture(event.pointerId);
+    if (this.inputBlocked || this.pointerId !== undefined) return;
+    try { (event.currentTarget as Element).setPointerCapture(event.pointerId); }
+    catch { return; } // The WebView may already have cancelled this pointer.
     this.pointerId = event.pointerId;
     this.turnMove(event);
   }
@@ -60,7 +79,18 @@ export class PickerWidgetComponent extends WidgetBase {
     if (value !== null) this.send(value);
   }
 
+  turnCancel(event: PointerEvent): void {
+    if (this.pointerId !== event.pointerId) return;
+    this.resetGesture();
+  }
+
+  private resetGesture(): void {
+    this.pointerId = undefined;
+    this.local.set(null);
+  }
+
   key(event: KeyboardEvent): void {
+    if (this.inputBlocked) return;
     const direction = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[event.key];
     if (!direction) return;
     event.preventDefault();
@@ -69,6 +99,6 @@ export class PickerWidgetComponent extends WidgetBase {
 
   private send(rgb: number): void {
     this.local.set(null);
-    if (!this.card.disabled && rgb !== numeric(this.card.value)) this.act.emit({ kind: 'range', value: rgb });
+    if (!this.inputBlocked && rgb !== numeric(this.card.value)) this.act.emit({ kind: 'range', value: rgb });
   }
 }

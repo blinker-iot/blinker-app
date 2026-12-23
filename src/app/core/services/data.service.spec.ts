@@ -7,6 +7,7 @@ import { environment } from '../../../environments/environment';
 import {
   AUTH_INVALIDATED_STORAGE_KEY,
   DEV_WEB_AUTH_STORAGE_KEY,
+  WEB_AUTH_STORAGE_KEY,
   DataService,
 } from './data.service';
 
@@ -26,10 +27,10 @@ describe('DataService', () => {
     vi.clearAllMocks();
     localStorage.clear();
     sessionStorage.clear();
-    vi.mocked(SecureStorage.setKeyPrefix).mockResolvedValue(undefined);
-    vi.mocked(SecureStorage.get).mockResolvedValue(null);
-    vi.mocked(SecureStorage.set).mockResolvedValue(undefined);
-    vi.mocked(SecureStorage.remove).mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.setKeyPrefix).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.get).mockReset().mockResolvedValue(null);
+    vi.mocked(SecureStorage.set).mockReset().mockResolvedValue(undefined);
+    vi.mocked(SecureStorage.remove).mockReset().mockResolvedValue(undefined);
     service = new DataService();
   });
 
@@ -41,6 +42,29 @@ describe('DataService', () => {
   const auth = { accessToken: 'a', refreshToken: 'r', tokenType: 'bearer', uuid: 'user-a' };
   const item = { device: { logicalDeviceId: 'ble_one', name: 'Sensor', deviceType: 'ble', cloudEnabled: true },
     state: 'active', shared: true, access: { shareId: 'share-1', role: 'viewer' as const } };
+
+  it('displays a forced sign-out only once, without inferring expiry from the logout marker', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    expect(service.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+    expect(service.takeSessionExpiryNotice()).toBe(true);
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    expect(new DataService().takeSessionExpiryNotice()).toBe(false);
+    service.auth = auth;
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
+
+  it('cannot carry an old expiry notice into a replacement login or logout', async () => {
+    service.auth = auth;
+    await service.removeAuthData('expired');
+    await service.setAuthData({ ...auth, uuid: 'other' });
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+    await service.removeAuthData('expired');
+    await service.removeAuthData();
+    expect(service.takeSessionExpiryNotice()).toBe(false);
+  });
 
   it('restores directory only after native auth; no fake user, online state, values or credential', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
@@ -56,6 +80,224 @@ describe('DataService', () => {
     expect(service.user.id).toBeUndefined();
     expect(service.getDevice('ble_one')?.data.power).toBeUndefined();
     expect(SecureStorage.get).toHaveBeenCalledExactlyOnceWith('session');
+  });
+
+  it('announces initial account restoration only after the native read settles and only once', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let restore!: (saved: typeof auth) => void;
+    vi.mocked(SecureStorage.get).mockReturnValueOnce(new Promise(resolve => { restore = resolve; }));
+    const completed: boolean[] = [];
+    const subscription = service.authRestoreCompleted.subscribe(value => completed.push(value));
+    const loading = service.init();
+    await vi.waitFor(() => expect(restore).toBeDefined());
+    expect(completed).toEqual([false]); expect(service.auth).toBeNull();
+    restore(auth); await loading;
+    expect(service.auth?.uuid).toBe('user-a'); expect(completed).toEqual([false, true]);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth); await service.init();
+    expect(completed).toEqual([false, true]); subscription.unsubscribe();
+  });
+
+  it.each(['empty', 'read-failure'] as const)('finishes initial account restoration for %s without pretending the account or catalog is ready', async kind => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    if (kind === 'read-failure') vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporary read failure'));
+    await service.init();
+    expect(service.authRestoreCompleted.value).toBe(true); expect(service.auth).toBeNull();
+    expect(service.authDataLoader.value).toBe(false); expect(service.initCompleted.value).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledOnce(); expect(SecureStorage.set).not.toHaveBeenCalled();
+  });
+
+  it('allows an explicit auth reload after transient native storage configuration failure, without an automatic retry', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.setKeyPrefix).mockRejectedValueOnce(Error('temporary configuration failure'));
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+
+    await service.loadAuthData();
+    await Promise.resolve();
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.setKeyPrefix).toHaveBeenCalledOnce();
+    expect(SecureStorage.get).not.toHaveBeenCalled();
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+
+    await service.loadAuthData();
+    expect(SecureStorage.setKeyPrefix).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.get).toHaveBeenCalledExactlyOnceWith('session');
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+  });
+
+  it.each(['native', 'web', 'development'] as const)(
+    'keeps stored credentials untouched when reading the logout marker fails (%s)', async platform => {
+      const prior = environment.production;
+      const native = platform === 'native';
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(native);
+      environment.production = platform !== 'development';
+      try {
+        if (native) vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+        else await new DataService().setAuthData(auth);
+        const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+        const saved = sessionStorage.getItem(key);
+        const read = localStorage.getItem.bind(localStorage);
+        const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+          if (k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('marker temporarily unavailable');
+          return read(k);
+        });
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(service.authRestoreCompleted.value).toBe(true);
+        expect(service.takeSessionExpiryNotice()).toBe(false);
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+        expect(await service.retryAuthRestore(() => true)).toBe(false);
+        marker.mockRestore();
+        expect(sessionStorage.getItem(key)).toBe(saved);
+        expect(service.canRetryAuthRestore).toBe(true);
+        expect(await service.retryAuthRestore(() => true)).toBe(true);
+        expect(service.auth?.uuid).toBe('user-a');
+        expect(service.canRetryAuthRestore).toBe(false);
+      } finally { environment.production = prior; }
+    },
+  );
+
+  it.each(['revoked', 'switched', 'after-read'] as const)(
+    'rechecks the logout marker and session before restoring native auth (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let blocked = action !== 'after-read';
+      vi.mocked(SecureStorage.get).mockImplementation(async () => {
+        if (action === 'after-read') blocked = true;
+        return auth;
+      });
+      const read = localStorage.getItem.bind(localStorage);
+      const marker = vi.spyOn(localStorage, 'getItem').mockImplementation(k => {
+        if (blocked && k === AUTH_INVALIDATED_STORAGE_KEY) throw new Error('unavailable');
+        return read(k);
+      });
+      await service.init();
+      expect(service.auth).toBeNull();
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+      marker.mockRestore();
+      if (action === 'revoked') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'switched') await service.setAuthData({ ...auth, uuid: 'other' });
+      expect(await service.retryAuthRestore(() => true)).toBe(action === 'after-read');
+      expect(service.auth?.uuid).toBe(action === 'switched' ? 'other' : action === 'revoked' ? undefined : 'user-a');
+    },
+  );
+
+  it.each(['bound', 'unscoped', 'other-region', 'revoked'] as const)(
+    'requires a matching scoped native record after the whole storage API was unavailable (%s)', async kind => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.mocked(SecureStorage.get).mockResolvedValue(kind === 'unscoped' ? auth : {
+        ...auth, authority: API.BASE_URL, region: kind === 'other-region' ? 'Global' : 'China',
+      });
+      const storage = localStorage;
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true, get: () => { throw new Error('storage denied'); },
+      });
+      try {
+        await service.init();
+        expect(service.auth).toBeNull();
+        expect(SecureStorage.get).not.toHaveBeenCalled();
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+      } finally {
+        Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storage });
+      }
+      if (kind === 'revoked') storage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      expect(await service.retryAuthRestore(() => true)).toBe(kind === 'bound');
+      expect(service.auth?.uuid).toBe(kind === 'bound' ? 'user-a' : undefined);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+    },
+  );
+
+  it('allows one explicit recovery after a secure read failure, without reauthorizing a logged-out account', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporarily unavailable')).mockResolvedValue(auth);
+    await service.init();
+    expect(service.canRetryAuthRestore).toBe(true);
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    const first = service.retryAuthRestore(() => true);
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(await first).toBe(true);
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(service.canRetryAuthRestore).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+    await service.removeAuthData();
+    expect(await service.retryAuthRestore(() => true)).toBe(false);
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['left', 'invalidated', 'logout', 'different-login', 'wrong-region', 'missing'] as const)(
+    'does not revive cached auth if the retry is stale or untrusted (%s)', async action => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let deliver!: (value: any) => void;
+      vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('unavailable'))
+        .mockImplementationOnce(() => new Promise(resolve => { deliver = resolve; }));
+      await service.init();
+      let active = true;
+      const pending = service.retryAuthRestore(() => active);
+      await vi.waitFor(() => expect(deliver).toBeTypeOf('function'));
+      if (action === 'left') active = false;
+      if (action === 'invalidated') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+      if (action === 'logout') await service.removeAuthData();
+      if (action === 'different-login') await service.setAuthData({ ...auth, uuid: 'other' });
+      deliver(action === 'missing' ? null : action === 'wrong-region'
+        ? { ...auth, authority: API.BASE_URL, region: 'unrelated' } : auth);
+      expect(await pending).toBe(false);
+      expect(service.auth?.uuid).toBe(action === 'different-login' ? 'other' : undefined);
+      expect(service.canRetryAuthRestore).toBe(action === 'left');
+    },
+  );
+
+  it('shares pending native configuration and keeps the successful configuration cached', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let configure!: () => void;
+    vi.mocked(SecureStorage.setKeyPrefix).mockReturnValueOnce(new Promise<void>(resolve => { configure = resolve; }));
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+
+    const first = service.loadAuthData(), second = service.loadAuthData();
+    expect(SecureStorage.setKeyPrefix).toHaveBeenCalledOnce();
+    expect(SecureStorage.get).not.toHaveBeenCalled();
+    configure();
+    await Promise.all([first, second]);
+    expect(service.auth?.uuid).toBe('user-a');
+    await service.loadAuthData();
+    expect(SecureStorage.setKeyPrefix).toHaveBeenCalledExactlyOnceWith('blinker_');
+    expect(SecureStorage.set).not.toHaveBeenCalled();
+  });
+
+  it('does not discard successful configuration when only the native auth read fails', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('temporary read failure')).mockResolvedValue(auth);
+
+    await service.loadAuthData();
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).toHaveBeenCalledOnce();
+    await service.loadAuthData();
+    expect(service.auth?.uuid).toBe('user-a');
+    expect(SecureStorage.setKeyPrefix).toHaveBeenCalledOnce();
+    expect(SecureStorage.get).toHaveBeenCalledTimes(2);
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+  });
+
+  it('keeps logout authoritative when the old pending native configuration fails', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let fail!: (reason: Error) => void;
+    vi.mocked(SecureStorage.setKeyPrefix).mockReturnValueOnce(new Promise<void>((_resolve, reject) => { fail = reject; }));
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+
+    const loading = service.loadAuthData(), logout = service.removeAuthData();
+    fail(Error('late configuration failure'));
+    await Promise.all([loading, logout]);
+    expect(service.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+    expect(SecureStorage.get).not.toHaveBeenCalled();
+
+    await service.loadAuthData();
+    expect(service.auth).toBeNull();
+    expect(SecureStorage.get).not.toHaveBeenCalled();
+    expect(SecureStorage.remove).toHaveBeenCalledExactlyOnceWith('session');
   });
 
   it('clears old account view synchronously and does not restore another account catalog', async () => {
@@ -99,6 +341,65 @@ describe('DataService', () => {
     saveDeviceCatalog(scope(), [item]);
     service.loadGatewayData({ id: 'user-a' } as any, [], [], false);
     expect(loadDeviceCatalog(scope())).toBeUndefined();
+  });
+
+  it('retains the current owned cards alone when the optional received directory fails', async () => {
+    await service.setAuthData(auth);
+    const device = { ...item.device, logicalDeviceId: 'owned', state: 'active' };
+    saveDeviceCatalog(scope(), [item, { ...item, device: { ...item.device, logicalDeviceId: 'obsolete' },
+      shared: false, access: null }]);
+    service.loadGatewayData({ id: 'user-a' } as any, [device as any], [], false);
+    expect(loadDeviceCatalog(scope())).toMatchObject([{ shared: false, access: null, device: { logicalDeviceId: 'owned' } }]);
+    const cold = new DataService();
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    await cold.init();
+    expect(cold.device.list).toEqual(['owned']);
+    expect(cold.ownedDeviceCount).toBeNull();
+    expect(cold.userDataLoader.value).toBe(false);
+    expect(cold.getDevice('owned')?.data).toMatchObject({ enable: false, cloudReachable: null });
+  });
+
+  it('cannot write a removed grant back to disk when a subscriber removes it during refresh', async () => {
+    await service.setAuthData(auth);
+    const removed = vi.spyOn(service, 'removeReceivedShareCard');
+    const sub = service.deviceDataLoader.subscribe(() => {
+      if (service.share.received.length) service.removeReceivedShareCard('ble_one', 'share-1');
+    });
+    service.loadGatewayData({ id: 'user-a' } as any, [], [{ ...item.device, share: { ...item.access, state: 'active' } } as any]);
+    sub.unsubscribe();
+    expect(removed).toHaveBeenCalledOnce();
+    expect(service.device.list).toEqual([]);
+    expect(loadDeviceCatalog(scope())).toEqual([]);
+  });
+
+  it('restores an operator display without enabling commands or editing until a verified refresh', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue(auth);
+    const grant = { ...item.access, role: 'operator' as const, canEditConsole: true,
+      commandEndpointKeys: ['light'], state: 'active', version: 1 };
+    saveDeviceCatalog(scope(), [{ ...item, access: grant }]);
+    await service.init();
+    expect(service.share.received).toEqual([]);
+    expect(service.getDevice('ble_one')).toMatchObject({
+      config: { isShared: true, canEditConsole: false },
+      data: { shareId: 'share-1', canCommand: false, commandEndpointKeys: [] },
+    });
+    const snapshots: string[][] = [];
+    const sub = service.deviceDataLoader.subscribe(() => snapshots.push(service.share.received.map(d => d.logicalDeviceId)));
+    service.loadGatewayData({ id: 'user-a' } as any, [], [{ ...item.device, share: grant } as any]);
+    expect(snapshots.at(-1)).toEqual(['ble_one']);
+    const old = service.getDevice('ble_one')!;
+    expect(old.data).toMatchObject({ canCommand: true, commandEndpointKeys: ['light'] });
+    expect(old.config.canEditConsole).toBe(true);
+    service.loadGatewayData({ id: 'user-a' } as any, [{ ...item.device, state: 'active' } as any],
+      [{ ...item.device, share: grant } as any]);
+    const owned = service.getDevice('ble_one')!;
+    expect(snapshots.at(-1)).toEqual([]);
+    expect(owned.config.isShared).toBe(false);
+    expect(owned.config).not.toBe(old.config);
+    for (const key of ['shareId', 'accessRole', 'canCommand', 'commandEndpointKeys']) expect(owned.data).not.toHaveProperty(key);
+    sub.unsubscribe();
   });
 
   it('counts only the complete owned response, independent of shared catalog and optional sharing errors', async () => {
@@ -159,7 +460,11 @@ describe('DataService', () => {
       refreshToken: 'refresh-token',
       tokenType: 'bearer',
       token: 'access-token',
+      authority: API.BASE_URL,
+      region: 'China',
+      loginWriteId: expect.stringMatching(/^[0-9a-f-]{36}$/i),
     });
+    expect(service.auth).not.toHaveProperty('loginWriteId');
     expect(service.auth).toMatchObject({
       accessToken: 'access-token',
       refreshToken: 'refresh-token',
@@ -168,7 +473,7 @@ describe('DataService', () => {
     expect(localStorage.getItem('auth')).toBeNull();
   });
 
-  it('persists and restores a development Web session in the current tab', async () => {
+  it('persists and restores only the configured Web session in the current tab', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
 
     await expect(service.setAuthData({
@@ -178,12 +483,17 @@ describe('DataService', () => {
       uuid: 'web-user',
     })).resolves.toBe(true);
 
-    expect(JSON.parse(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY) ?? '')).toEqual({
+    const saved = {
       accessToken: 'web-access',
       refreshToken: 'web-refresh',
       tokenType: 'bearer',
       uuid: 'web-user',
-    });
+    };
+    const key = environment.production ? WEB_AUTH_STORAGE_KEY : DEV_WEB_AUTH_STORAGE_KEY;
+    expect(JSON.parse(sessionStorage.getItem(key) ?? '')).toEqual(environment.production
+      ? { version: 1, authority: API.BASE_URL, region: 'China', auth: saved } : saved);
+    expect(sessionStorage.getItem(environment.production ? DEV_WEB_AUTH_STORAGE_KEY : WEB_AUTH_STORAGE_KEY)).toBeNull();
+    expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
 
     const restarted = new DataService();
@@ -223,7 +533,7 @@ describe('DataService', () => {
     expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
   });
 
-  it('does not persist or restore the development Web session in production', async () => {
+  it('restores production Web login after a same-tab reload without importing development credentials', async () => {
     vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
     const previousProduction = environment.production;
     environment.production = true;
@@ -241,13 +551,120 @@ describe('DataService', () => {
       })).resolves.toBe(true);
 
       expect(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
+      expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      expect(SecureStorage.set).not.toHaveBeenCalled();
 
       const restarted = new DataService();
-      await restarted.loadAuthData();
-      expect(restarted.auth).toBeNull();
+      await restarted.init();
+      expect(restarted.auth).toMatchObject({ accessToken: 'production-access', refreshToken: 'production-refresh' });
+      expect(restarted.authRestoreCompleted.value).toBe(true);
+      expect(restarted.userDataLoader.value).toBe(false);
+      sessionStorage.clear();
+      const independentTab = new DataService();
+      await independentTab.init();
+      expect(independentTab.auth).toBeNull();
     } finally {
       environment.production = previousProduction;
     }
+  });
+
+  describe('production Web session boundaries', () => {
+    let production: boolean;
+    beforeEach(() => {
+      production = environment.production; environment.production = true;
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(false);
+    });
+    afterEach(() => { environment.production = production; });
+
+    it.each(['authority', 'region', 'version', 'auth', 'json', 'development', 'logout'])(
+      'does not restore a mismatched, invalid or logged-out session: %s', async kind => {
+        await service.setAuthData(auth);
+        const saved = JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!);
+        if (kind === 'authority') saved.authority = 'https://different.invalid';
+        if (kind === 'region') saved.region = 'Global';
+        if (kind === 'version') saved.version = 2;
+        if (kind === 'auth') delete saved.auth.refreshToken;
+        sessionStorage.setItem(WEB_AUTH_STORAGE_KEY, kind === 'json' ? '{broken' : JSON.stringify(saved));
+        if (kind === 'development') {
+          sessionStorage.removeItem(WEB_AUTH_STORAGE_KEY);
+          sessionStorage.setItem(DEV_WEB_AUTH_STORAGE_KEY, JSON.stringify(auth));
+        }
+        if (kind === 'logout') localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, '1');
+        const restarted = new DataService(); await restarted.init();
+        expect(restarted.auth).toBeNull(); expect(restarted.authRestoreCompleted.value).toBe(true);
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+        expect(sessionStorage.getItem(DEV_WEB_AUTH_STORAGE_KEY)).toBeNull();
+      });
+
+    it('persists only the rotated pair, and logout prevents restoration on a subpage reload', async () => {
+      await service.setAuthData(auth);
+      const epoch = service.sessionEpoch;
+      await expect(service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-refresh' })).resolves.toBe(true);
+      expect(service.sessionEpoch).toBe(epoch);
+      const restarted = new DataService(); await restarted.init();
+      expect(restarted.auth).toMatchObject({ accessToken: 'rotated', refreshToken: 'rotated-refresh', uuid: auth.uuid });
+      await restarted.removeAuthData();
+      expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      const loggedOut = new DataService(); await loggedOut.init(); expect(loggedOut.auth).toBeNull();
+    });
+
+    it.each(['region', 'authority'] as const)('rejects a refresh after %s drifts without relabeling the China session', async kind => {
+      await service.setAuthData(auth);
+      const original = sessionStorage.getItem(WEB_AUTH_STORAGE_KEY);
+      const authority = API.BASE_URL;
+      try {
+        if (kind === 'region') localStorage.setItem('service-region', 'Global');
+        else Object.defineProperty(API, 'BASE_URL', { value: 'https://other.invalid' });
+        await expect(service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-r' })).resolves.toBe(false);
+        expect(service.auth?.accessToken).toBe(auth.accessToken);
+        expect(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBe(original);
+        const restarted = new DataService(); await restarted.init();
+        expect(restarted.auth).toBeNull();
+      } finally { Object.defineProperty(API, 'BASE_URL', { value: authority }); }
+    });
+
+    it('does not relabel a restored China session when user metadata arrives after a cross-tab region change', async () => {
+      await service.setAuthData(auth);
+      const restarted = new DataService(); await restarted.init();
+      localStorage.setItem('service-region', 'Global');
+      restarted.loadGatewayUser({ id: 'resolved-user' } as any);
+      await Promise.resolve();
+      const saved = JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!);
+      expect(saved.region).toBe('China');
+      expect(saved.auth.accessToken).toBe(auth.accessToken);
+      const globalReload = new DataService(); await globalReload.init();
+      expect(globalReload.auth).toBeNull();
+    });
+
+    it('rolls back a refresh if the region changes while its persistence is pending', async () => {
+      await service.setAuthData(auth);
+      let release!: () => void;
+      const internals = service as unknown as { persistAuthData(auth: unknown): Promise<void> };
+      vi.spyOn(internals, 'persistAuthData').mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+      const refresh = service.replaceAuthData(auth, { ...auth, accessToken: 'rotated', refreshToken: 'rotated-r' });
+      localStorage.setItem('service-region', 'Global');
+      release();
+      await expect(refresh).resolves.toBe(false);
+      expect(service.auth?.accessToken).toBe(auth.accessToken);
+      expect(JSON.parse(sessionStorage.getItem(WEB_AUTH_STORAGE_KEY)!).region).toBe('China');
+      const restarted = new DataService(); await restarted.init(); expect(restarted.auth).toBeNull();
+    });
+
+    it('fails a login closed when session storage is unavailable without falling back to localStorage', async () => {
+      vi.spyOn(sessionStorage, 'setItem').mockImplementation(() => { throw new Error('storage unavailable'); });
+      await expect(service.setAuthData(auth)).rejects.toThrow('storage unavailable');
+      expect(service.auth).toBeNull(); expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+    });
+
+    it('finishes restoration signed out when the browser denies session storage access', async () => {
+      const storage = sessionStorage;
+      Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, get: () => { throw new Error('storage denied'); } });
+      try {
+        await service.init(); expect(service.auth).toBeNull(); expect(service.authRestoreCompleted.value).toBe(true);
+        await expect(service.setAuthData(auth)).rejects.toThrow('Session storage is unavailable');
+        expect(service.auth).toBeNull(); expect(localStorage.getItem(WEB_AUTH_STORAGE_KEY)).toBeNull();
+      } finally { Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storage }); }
+    });
   });
 
   it('restores a valid native token pair and never restores through a logout tombstone', async () => {
@@ -274,6 +691,307 @@ describe('DataService', () => {
 
     expect(SecureStorage.get).not.toHaveBeenCalled();
     expect(restarted.auth).toBeNull();
+  });
+
+  it.each(['region', 'authority'] as const)('does not restore a native session under a different %s', async kind => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.mocked(SecureStorage.get).mockResolvedValue({ ...auth,
+      authority: kind === 'authority' ? 'https://other.invalid' : API.BASE_URL,
+      region: kind === 'region' ? 'Global' : 'China' });
+    await service.loadAuthData();
+    expect(service.auth).toBeNull();
+  });
+
+  it('does not restore a native read completed after a region switch', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let release!: (value: any) => void;
+    vi.mocked(SecureStorage.get).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const loading = service.loadAuthData();
+    await vi.waitFor(() => expect(SecureStorage.get).toHaveBeenCalledOnce());
+    localStorage.setItem('service-region', 'Global');
+    release(auth); await loading;
+    expect(service.auth).toBeNull();
+  });
+
+  it.each([
+    ['write', 'confirmed'], ['remove', 'confirmed'],
+    ['write', 'rejected'], ['remove', 'rejected'],
+  ] as const)('reconciles a late native repair %s after a newer login (ack %s)', async (repair, ack) => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null;
+    let releaseOld!: () => void;
+    let releaseRepair!: () => void;
+    let middleWrites = 0, removals = 0;
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+      if (value.accessToken === 'old') await new Promise<void>(resolve => { releaseOld = resolve; });
+      if (value.accessToken === 'middle' && ++middleWrites === 2) {
+        await new Promise<void>(resolve => { releaseRepair = resolve; });
+      }
+      saved = value;
+      if (value.accessToken === 'middle' && middleWrites === 2 && ack === 'rejected') throw Error('late write');
+    });
+    vi.mocked(SecureStorage.remove).mockImplementation(async () => {
+      if (++removals === 2) await new Promise<void>(resolve => { releaseRepair = resolve; });
+      saved = null;
+      if (removals === 2 && ack === 'rejected') throw Error('late remove');
+      return true;
+    });
+    vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+    const old = service.setAuthData({ ...auth, accessToken: 'old' });
+    await vi.waitFor(() => expect(releaseOld).toBeDefined());
+    if (repair === 'write') await service.setAuthData({ ...auth, accessToken: 'middle' });
+    else await service.removeAuthData();
+    releaseOld();
+    await vi.waitFor(() => expect(releaseRepair).toBeDefined());
+    await service.setAuthData({ ...auth, accessToken: 'latest' });
+    releaseRepair();
+    await expect(old).resolves.toBe(false);
+    expect(saved.accessToken).toBe('latest');
+    const restarted = new DataService(); await restarted.loadAuthData();
+    expect(restarted.auth?.accessToken).toBe('latest');
+  });
+
+  it.each(['initial', 'replacing', 'not-written', 'new-login', 'same-pair', 'logout', 'new-pending', 'new-fails'] as const)(
+    'does not restore a rejected native login after a lost write acknowledgement (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let saved: any = null;
+      let releaseFirst!: () => void, releaseNext!: () => void;
+      const previous = { ...auth, uuid: 'previous', accessToken: 'old', refreshToken: 'old-r' };
+      const next = scenario === 'same-pair' ? { ...auth, uuid: 'next' }
+        : { ...auth, uuid: 'next', accessToken: 'next-a', refreshToken: 'next-r' };
+      const keepPrevious = scenario === 'replacing' || scenario === 'not-written';
+      const pending = scenario === 'new-pending' || scenario === 'new-fails';
+      const writes: string[] = [];
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+        writes.push(value.uuid);
+        if (value.uuid === auth.uuid) {
+          await new Promise<void>(resolve => { releaseFirst = resolve; });
+          if (scenario !== 'not-written') saved = value;
+          throw Error('first write rejected');
+        }
+        if (value.uuid === 'next' && pending && !releaseNext) {
+          await new Promise<void>(resolve => { releaseNext = resolve; });
+          if (scenario === 'new-fails') throw Error('next write rejected');
+        }
+        saved = value;
+      });
+      if (keepPrevious) await service.setAuthData(previous);
+      const first = expect(service.setAuthData(auth)).rejects.toThrow('first write rejected');
+      await vi.waitFor(() => expect(releaseFirst).toBeDefined());
+      if (scenario === 'logout') await service.removeAuthData();
+      if (scenario === 'new-login' || scenario === 'same-pair') await service.setAuthData(next);
+      const newer = pending ? service.setAuthData(next) : null;
+      if (pending) await vi.waitFor(() => expect(releaseNext).toBeDefined());
+      releaseFirst();
+      if (newer) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(writes.filter(id => id === 'next')).toHaveLength(1);
+        releaseNext();
+        if (scenario === 'new-fails') await expect(newer).rejects.toThrow('next write rejected');
+        else await expect(newer).resolves.toBe(true);
+      }
+      await first;
+      expect(writes.filter(id => id === auth.uuid)).toHaveLength(1);
+      if (scenario === 'not-written') expect(writes).toEqual(['previous', auth.uuid]);
+      const expected = keepPrevious ? previous :
+        ['new-login', 'same-pair', 'new-pending'].includes(scenario) ? next : null;
+      if (expected) expect(saved).toMatchObject(expected);
+      else expect(saved).toBeNull();
+      const restarted = new DataService();
+      await restarted.init();
+      for (const state of [service.auth, restarted.auth]) {
+        if (expected) expect(state).toMatchObject(expected);
+        else expect(state).toBeNull();
+      }
+    });
+
+  it.each(['unknown', 'timeout', 'unrelated', 'logout', 'same-user-retry', 'second-failure'] as const)(
+    'isolates an unconfirmed native login across restart when readback fails (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      const rejected = { ...auth, accessToken: 'rejected-access', refreshToken: 'rejected-refresh' };
+      const other = { ...rejected, uuid: 'different-owner', authority: API.BASE_URL, region: 'China' };
+      let saved: any = scenario === 'unrelated' ? other : null;
+      let write = 0;
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => {
+        if (++write === 1 && scenario !== 'unrelated') saved = value;
+        if (write === 2 && scenario === 'same-user-retry') { saved = value; return; }
+        throw Error('bridge did not acknowledge');
+      });
+      vi.mocked(SecureStorage.get).mockImplementation(async () => {
+        if (scenario === 'timeout') return new Promise<never>(() => undefined);
+        throw Error('unavailable');
+      });
+      vi.mocked(SecureStorage.remove).mockImplementation(async () => { saved = null; return true; });
+      if (scenario === 'logout') await service.removeAuthData();
+      vi.useFakeTimers();
+      try {
+        const first = expect(service.setAuthData(rejected)).rejects.toThrow('bridge did not acknowledge');
+        await vi.advanceTimersByTimeAsync(1100);
+        await first;
+        expect(service.auth).toBeNull();
+        if (scenario === 'same-user-retry') await expect(service.setAuthData(rejected)).resolves.toBe(true);
+        if (scenario === 'second-failure') {
+          await expect(service.setAuthData({ ...rejected, uuid: 'second' })).rejects.toThrow('bridge did not acknowledge');
+        }
+      } finally {
+        vi.useRealTimers();
+      }
+      if (scenario === 'logout') expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe('1');
+      expect(JSON.stringify(localStorage)).not.toMatch(/rejected-access|rejected-refresh|user-a/);
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      const restarted = new DataService();
+      await restarted.init();
+      if (scenario === 'same-user-retry') expect(restarted.auth).toMatchObject(rejected);
+      else expect(restarted.auth?.uuid).not.toBe(rejected.uuid);
+      expect(restarted.auth ?? {}).not.toHaveProperty('loginWriteId');
+      if (scenario === 'unrelated') {
+        expect(saved).toEqual(other);
+        expect(SecureStorage.remove).not.toHaveBeenCalled();
+      }
+    });
+
+  it('ignores a late unconfirmed write even after a different login has successfully committed', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null, release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value: any) => {
+      if (value.uuid === auth.uuid) {
+        await new Promise<void>(resolve => { release = resolve; });
+        saved = value;
+        throw Error('old write failed');
+      }
+      saved = value;
+    });
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('cannot confirm'))
+      .mockImplementation(async () => saved);
+    const first = expect(service.setAuthData(auth)).rejects.toThrow('old write failed');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const current = { ...auth, uuid: 'later' };
+    await service.setAuthData(current);
+    const committed = saved;
+    release();
+    await first;
+    expect(service.auth).toMatchObject(current);
+    const restart = new DataService();
+    await restart.init();
+    expect(restart.auth?.uuid).not.toBe(auth.uuid);
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+    saved = committed;
+    const restored = new DataService();
+    await restored.init();
+    expect(restored.auth).toMatchObject(current);
+    expect(restored.auth).not.toHaveProperty('loginWriteId');
+  });
+
+  it.each(['readback', 'cleanup'])('never restores a rejected login during native %s', async phase => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = null, release!: () => void;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(async (_key, value) => {
+      saved = value;
+      throw Error('lost write acknowledgement');
+    });
+    const pause = () => new Promise<void>(resolve => { release = resolve; });
+    vi.mocked(SecureStorage.get).mockImplementationOnce(async () => {
+      if (phase === 'readback') await pause();
+      return saved;
+    }).mockImplementation(async () => saved);
+    vi.mocked(SecureStorage.remove).mockImplementationOnce(async () => {
+      if (phase === 'cleanup') await pause();
+      saved = null;
+      return true;
+    });
+    const failed = expect(service.setAuthData(auth)).rejects.toThrow('lost write acknowledgement');
+    await vi.waitFor(() => expect(release).toBeDefined());
+    const restart = new DataService();
+    await restart.init();
+    release();
+    await failed;
+    expect(restart.auth).toBeNull();
+    expect(SecureStorage.remove).toHaveBeenCalledOnce();
+  });
+
+  it.each(['absent', 'logout', 'other failure'] as const)(
+    'releases only its own missing write marker after a late read (%s)', async scenario => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('rejected'));
+      let release!: () => void;
+      vi.mocked(SecureStorage.get).mockImplementationOnce(async () => {
+        await new Promise<void>(resolve => { release = resolve; });
+        return null;
+      });
+      const failed = expect(service.setAuthData(auth)).rejects.toThrow('rejected');
+      await vi.waitFor(() => expect(release).toBeDefined());
+      const held = localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY);
+      expect(held).toBeTruthy();
+      const later = scenario === 'absent' ? null : scenario === 'logout' ? '1' : held + ',other-attempt';
+      if (later) localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, later);
+      release();
+      await failed;
+      expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)).toBe(later);
+      expect(SecureStorage.remove).not.toHaveBeenCalled();
+    });
+
+  it.each(['cleared', 'read-only'] as const)(
+    'keeps acknowledged native logins independent of a %s WebView store', async state => {
+      vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+      let saved: any;
+      vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => { saved = value; });
+      vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+      if (state === 'read-only') vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw Error('denied'); });
+      await expect(service.setAuthData(auth)).resolves.toBe(true);
+      if (state === 'cleared') localStorage.clear();
+      const restarted = new DataService();
+      await restarted.init();
+      expect(restarted.auth).toMatchObject(auth);
+      expect(restarted.auth).not.toHaveProperty('loginWriteId');
+    });
+
+  it('bounds unresolved write IDs without silently reauthorizing an older failed login', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    localStorage.setItem(AUTH_INVALIDATED_STORAGE_KEY, Array.from({ length: 64 }, (_, i) => 'failed-' + i).join(','));
+    let saved: any = null;
+    vi.mocked(SecureStorage.set).mockImplementationOnce(async (_key, value) => {
+      saved = value;
+      throw Error('lost acknowledgement');
+    }).mockImplementation(async (_key, value) => { saved = value; });
+    vi.mocked(SecureStorage.get).mockRejectedValueOnce(Error('read unavailable')).mockImplementation(async () => saved);
+    await expect(service.setAuthData(auth)).rejects.toThrow('lost acknowledgement');
+    const rejected = saved;
+    const blocked = new DataService();
+    await blocked.init();
+    expect(blocked.auth).toBeNull();
+    expect(SecureStorage.remove).not.toHaveBeenCalled();
+    await expect(service.setAuthData(auth)).resolves.toBe(true);
+    const allowed = new DataService();
+    await allowed.init();
+    expect(allowed.auth).toMatchObject(auth);
+    saved = rejected;
+    const stale = new DataService();
+    await stale.init();
+    expect(stale.auth).toBeNull();
+    expect(localStorage.getItem(AUTH_INVALIDATED_STORAGE_KEY)!.length).toBeLessThan(64);
+  });
+
+  it('repairs a stale removal of a malformed native record even when the bridge rejects after deleting', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    let saved: any = { malformed: true }, release!: () => void;
+    vi.mocked(SecureStorage.get).mockImplementation(async () => saved);
+    vi.mocked(SecureStorage.set).mockImplementation(async (_key, value) => { saved = value; });
+    vi.mocked(SecureStorage.remove).mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      saved = null;
+      throw Error('lost removal acknowledgement');
+    });
+    const restore = service.init();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    await service.setAuthData(auth);
+    release();
+    await restore;
+    expect(service.auth).toMatchObject(auth);
+    const restarted = new DataService();
+    await restarted.init();
+    expect(restarted.auth).toMatchObject(auth);
   });
 
   it('does not let a late refresh replace a newer login', async () => {

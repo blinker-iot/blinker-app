@@ -24,6 +24,7 @@ export interface MenuListItem {
   iconColor?: string;
   description?: string;
   value?: string;
+  valueDot?: boolean;
   badge?: string;
   route?: string;
   muted?: boolean;
@@ -61,6 +62,7 @@ export class MenuListComponent
   }
 
   @Input() detailed = false;
+  @Input() appearance: 'default' | 'settings' = 'default';
   @Input()
   set editMode(value: boolean) {
     this._editMode = value;

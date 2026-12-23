@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.webview80.json",
+  "files": ["src/main.phone-qa.ts", "src/polyfills.webview80.ts"]
+}

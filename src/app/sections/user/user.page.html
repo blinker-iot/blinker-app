@@ -3,31 +3,89 @@
     <ion-buttons slot="start">
       <ion-back-button text="" defaultHref="/home/profile"></ion-back-button>
     </ion-buttons>
-    <ion-title>用户资料</ion-title>
+    <ion-title>账号</ion-title>
   </ion-toolbar>
 </ion-header>
 
 <ion-content fullscreen="true">
-  <div class="editor-content">
-    <div class="avatar-display" aria-label="用户头像">
-      <div class="avatar-preview">
-        @if (avatar) {
-        <img [src]="avatar" alt="用户头像" />
-        } @else {
-        <span>{{ draftName.slice(0, 1) || 'A' }}</span>
-        }
+  <main class="editor-content">
+    <section class="account-card" aria-labelledby="account-name">
+      <div class="account-identity">
+        <div class="avatar-preview" aria-hidden="true">
+          @if (avatar) {
+          <img [src]="avatar" alt="" width="56" height="56" />
+          } @else {
+          <span>{{ draftName.slice(0, 1) || 'B' }}</span>
+          }
+        </div>
+        <div class="account-copy">
+          <h1 id="account-name">{{ draftName || '账号资料' }}</h1>
+          <p>{{emailIsVirtual ? ('ACCOUNT.VIRTUAL_EMAIL' | translate) : draftEmail}}</p>
+        </div>
       </div>
-    </div>
-    <app-menu-list
-      class="profile-menu-list"
-      [items]="profileMenuItems"
-      (itemSelected)="selectMenuItem($event)"
-    ></app-menu-list>
+      <dl class="account-details">
+        <div class="read-row">
+          <dt>昵称</dt>
+          <dd>{{ draftName || '—' }}</dd>
+        </div>
+        <div class="read-row">
+          <dt>{{'ACCOUNT.EMAIL' | translate}}</dt>
+          <dd>
+            <button type="button" class="edit-email" (click)="openEmailEditor()"
+              [attr.aria-expanded]="editingEmail" [disabled]="editingEmail || !!emailAction()">
+              {{'ACCOUNT.CHANGE_EMAIL' | translate}}
+              <i class="fa-light fa-chevron-right" aria-hidden="true"></i>
+            </button>
+          </dd>
+        </div>
+      </dl>
+    </section>
 
-    <div class="section-label">账户安全</div>
-    <app-menu-list
-      [items]="securityMenuItems"
-      (itemSelected)="selectMenuItem($event)"
-    ></app-menu-list>
-  </div>
+    @if (editingEmail) {
+    <form class="email-editor" (ngSubmit)="bindEmail()" aria-labelledby="edit-email-title">
+      <h2 id="edit-email-title">{{'ACCOUNT.CHANGE_EMAIL' | translate}}</h2>
+      @if (requiresCurrentEmailVerification) {
+      <p>{{'ACCOUNT.VERIFY_BOTH' | translate}}</p>
+      } @else if (emailIsVirtual) {
+      <p>{{'ACCOUNT.VERIFY_NEW_ONLY' | translate}}</p>
+      }
+      <p>{{'ACCOUNT.EMAIL_RELOGIN' | translate}}</p>
+      <label for="binding-email">{{'ACCOUNT.NEW_EMAIL' | translate}}</label>
+      <input id="binding-email" type="email" name="newEmail" autocomplete="email" [ngModel]="newEmail"
+        (ngModelChange)="changeNewEmail($event)" [disabled]="!!emailAction()" required />
+      @if (requiresCurrentEmailVerification) {
+      <label for="current-email-code">{{'ACCOUNT.CURRENT_EMAIL_CODE' | translate}}</label>
+      <div class="code-row">
+        <input id="current-email-code" name="currentEmailCode" type="text" inputmode="numeric"
+          autocomplete="one-time-code" maxlength="6" [(ngModel)]="currentEmailCode" [disabled]="!!emailAction()" required />
+        <button type="button" [disabled]="!!emailAction() || remaining().current > 0" (click)="sendEmailCode('current')">
+          {{remaining().current ? remaining().current + 's' : ('ACCOUNT.SEND_CODE' | translate)}}
+        </button>
+      </div>
+      }
+      <label for="binding-email-code">{{'ACCOUNT.NEW_EMAIL_CODE' | translate}}</label>
+      <div class="code-row">
+        <input id="binding-email-code" name="emailCode" type="text" inputmode="numeric"
+          autocomplete="one-time-code" maxlength="6" [(ngModel)]="emailCode" [disabled]="!!emailAction()" required />
+        <button type="button" [disabled]="!!emailAction() || remaining().new > 0" (click)="sendEmailCode()">
+          {{remaining().new ? remaining().new + 's' : ('ACCOUNT.SEND_CODE' | translate)}}
+        </button>
+      </div>
+      <div class="email-actions">
+        <button type="button" [disabled]="!!emailAction()" (click)="closeEmailEditor()">{{'ACCOUNT.CANCEL_CHANGE' | translate}}</button>
+        <button type="submit" class="confirm" [disabled]="!!emailAction()">{{'ACCOUNT.CONFIRM_CHANGE' | translate}}</button>
+      </div>
+    </form>
+    }
+
+    <section class="security-section" aria-labelledby="account-security-heading">
+      <h2 id="account-security-heading" class="section-label">账户安全</h2>
+      <app-menu-list
+        appearance="settings"
+        [items]="securityMenuItems"
+        (itemSelected)="selectMenuItem($event)"
+      ></app-menu-list>
+      <p class="section-help">注销 Blinker 服务账号前，请先解绑全部设备。你的 Aily 账号会保留。</p>
+    </section>
+  </main>
 </ion-content>

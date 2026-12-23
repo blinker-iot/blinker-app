@@ -1,11 +1,17 @@
-import { provideHttpClient } from '@angular/common/http';
+import { HTTP_INTERCEPTORS, provideHttpClient, withInterceptorsFromDi } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { TestBed } from '@angular/core/testing';
 import { ActivatedRoute, convertToParamMap, provideRouter } from '@angular/router';
+import { SecureStorage } from '@aparajita/capacitor-secure-storage';
+import { Capacitor } from '@capacitor/core';
+import { App } from '@capacitor/app';
 import { ModalController, NavController, provideIonicAngular } from '@ionic/angular/standalone';
-import { provideTranslateService } from '@ngx-translate/core';
+import { provideTranslateService, TranslateService } from '@ngx-translate/core';
+import { TipService } from '../../core/services/tip.service';
 import { BehaviorSubject } from 'rxjs';
 import { API } from '../../configs/api.config';
+import { ServiceRegion, setServiceRegion } from '../../configs/service-region.config';
+import { ServerInterceptor } from '../../core/injectable/server.interceptor';
 import { AppVisibilityService } from '../../core/services/app-visibility.service';
 import { AuthService } from '../../core/services/auth.service';
 import { DataService } from '../../core/services/data.service';
@@ -14,6 +20,22 @@ import { NoticeService } from '../../core/services/notice.service';
 import { NtfyService } from '../../core/services/ntfy.service';
 import { UserService } from '../../core/services/user.service';
 import { LoginPage } from './login';
+
+vi.mock('@aparajita/capacitor-secure-storage', () => ({
+  SecureStorage: {
+    setKeyPrefix: vi.fn().mockResolvedValue(undefined),
+    get: vi.fn().mockResolvedValue(null),
+    set: vi.fn().mockResolvedValue(undefined),
+    remove: vi.fn().mockResolvedValue(undefined),
+  },
+}));
+vi.mock('@capacitor/app', () => ({ App: { getInfo: vi.fn() } }));
+vi.mock('capacitor-wechat', () => ({
+  Wechat: {
+    isInstalled: async () => ({ value: true }),
+    login: async () => ({ code: 'fixture-code', state: 'fixture-state' }),
+  },
+}));
 
 vi.mock('altcha-lib/v1', () => ({
   solveChallenge: vi.fn(() => ({
@@ -25,7 +47,8 @@ vi.mock('altcha-lib/v1', () => ({
 // Real LoginPage template and AuthService; every HTTP request stays in the
 // Angular testing backend. Manual detectChanges verifies the template contract,
 // not Android/NgZone/Ionic cached-route behavior or actual email delivery.
-async function render() {
+async function render(region: ServiceRegion = 'Global') {
+  setServiceRegion(region);
   const active = new BehaviorSubject(true);
   const notice = {
     showLoading: vi.fn().mockResolvedValue(undefined),
@@ -36,9 +59,9 @@ async function render() {
     imports: [LoginPage],
     providers: [
       provideRouter([]), provideIonicAngular({ animated: false }), provideTranslateService(),
-      provideHttpClient(), provideHttpClientTesting(), AuthService,
+      provideHttpClient(withInterceptorsFromDi()), provideHttpClientTesting(), AuthService,
       { provide: ActivatedRoute, useValue: { snapshot: { queryParamMap: convertToParamMap({}) } } },
-      { provide: DataService, useValue: { auth: null } },
+      DataService,
       { provide: UserService, useValue: { getAllInfo: vi.fn() } },
       { provide: NoticeService, useValue: notice },
       { provide: NtfyService, useValue: { revoke: vi.fn() } },
@@ -51,8 +74,12 @@ async function render() {
   const fixture = TestBed.createComponent(LoginPage), page = fixture.componentInstance;
   fixture.detectChanges(); await fixture.whenStable();
   const element = fixture.nativeElement as HTMLElement;
-  const email = element.querySelector<HTMLInputElement>('input[name="email"]')!;
-  email.value = 'offline@example.invalid'; email.dispatchEvent(new Event('input', { bubbles: true }));
+  function enter(name: string, value: string) {
+    const input = element.querySelector<HTMLInputElement>(`input[name="${name}"]`)!;
+    input.value = value;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  if (region === 'Global') enter('email', 'offline@example.invalid');
   fixture.detectChanges(); await fixture.whenStable();
   const button = element.querySelector<HTMLButtonElement>('.send-code-btn')!;
   const http = TestBed.inject(HttpTestingController);
@@ -77,18 +104,381 @@ async function render() {
     expect(request.request.body.email).toBe('offline@example.invalid');
     return request;
   }
-  return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest };
+  return { fixture, page, element, button, http, notice, active, settle, issuedEmailRequest, enter };
 }
 
-describe('Login email-code production template and lifecycle', () => {
+describe('Login code production template and lifecycle', () => {
   afterEach(() => {
     try { TestBed.inject(HttpTestingController).verify(); }
     finally {
       TestBed.resetTestingModule();
+      localStorage.clear();
+      sessionStorage.clear();
       // A failed lifecycle regression must not leak its fake interval to peers.
       if (vi.isFakeTimers()) vi.clearAllTimers();
       vi.useRealTimers(); vi.restoreAllMocks();
     }
+  });
+
+  it('shows a local, actionable message when the real email login rejects, then accepts a fresh retry', async () => {
+    const f = await render();
+    f.page.code = '123456';
+    const send = async () => {
+      const pending = f.page.login();
+      await f.settle();
+      const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+      expect(request.request.method).toBe('POST');
+      request.flush({ errorCode: 'AUTH_VERIFICATION_FAILED', message: 'private detail' },
+        { status: 401, statusText: 'Unauthorized' });
+      await pending;
+      await f.settle();
+    };
+    await send();
+    const msg = f.element.querySelector('.login-status[role="status"]');
+    expect(msg?.textContent).toContain('ACCOUNT.EMAIL_LOGIN_FAILED');
+    expect(msg?.textContent).not.toMatch(/private|123456|AUTH_VERIFICATION|offline@/);
+    expect(f.page.socialPending).toBe(false);
+    await send();
+    expect(f.notice.hideLoading).toHaveBeenCalledTimes(2);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  async function startBinding(step: 'bindWechat' | 'skipEmail' | 'bindEmail') {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render(), auth = TestBed.inject(AuthService);
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    const authorize = async () => {
+      await f.settle();
+      f.http.expectOne(API.AUTH.WECHAT_MOBILE_START).flush({ status: 200, data: {
+        login_id: 'fixture-login', app_id: 'fixture-app', state: 'fixture-state',
+        scope: 'snsapi_userinfo', expires_in: 300,
+      } });
+      await f.settle();
+    };
+    if (step === 'bindWechat') {
+      const login = auth.loginWithEmailCode('offline@example.invalid', '123456');
+      f.http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 200, data: {
+        status: 'needs_wechat_bind', pending_ticket: 'fixture-ticket', expires_in: 300,
+      } });
+      await login;
+      await f.settle();
+      expect(f.element.querySelector('.wechat-binding')).toBeTruthy();
+    } else {
+      // The login page marks the view for checking after the native callback.
+      // Calling AuthService directly skips that part of the user interaction.
+      vi.spyOn(Capacitor, 'isPluginAvailable').mockReturnValue(true);
+      const login = vi.spyOn(f.page, 'loginWithWechat');
+      f.element.querySelector<HTMLButtonElement>('.wechat-btn')!.click();
+      await authorize();
+      f.http.expectOne(API.AUTH.WECHAT_MOBILE_LOGIN).flush({ errorCode: 'AUTH_WECHAT_NOT_BOUND' },
+        { status: 409, statusText: 'Conflict' });
+      expect(login).toHaveBeenCalledOnce();
+      await login.mock.results[0].value;
+      await f.settle();
+      expect(f.element.querySelector('.email-choice')).toBeTruthy();
+      expect(f.element.querySelector('.welcome-title')?.textContent).toContain('ACCOUNT.BIND_EMAIL');
+      if (step === 'bindEmail') {
+        f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
+        await f.settle();
+        expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+      }
+    }
+    f.page.code = '123456';
+    const binding = vi.spyOn(auth, 'bindWechatForLogin');
+    const submitted = step === 'bindWechat' ? f.page.bindWechatForLogin()
+      : f.page.completeWechatLogin(step === 'skipEmail');
+    if (step === 'bindWechat') await authorize();
+    else await f.settle();
+    const request = f.http.expectOne(step === 'bindWechat' ? API.AUTH.WECHAT_MOBILE_BIND : API.AUTH.WECHAT_MOBILE_COMPLETE);
+    return { ...f, auth, binding, submitted, request };
+  }
+
+  it.each(['bindWechat', 'skipEmail', 'bindEmail'] as const)(
+    'returns to a usable form with a visible save error after %s', async step => {
+      const f = await startBinding(step);
+      vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('storage full'));
+      f.request.flush({ status: 200, data: { access_token: 'fixture-access', refresh_token: 'fixture-refresh' } });
+      await f.submitted;
+      await f.settle();
+      expect(f.auth.isLogin()).toBe(false);
+      expect(f.element.querySelector('.wechat-binding, .email-choice')).toBeNull();
+      expect(f.element.querySelector('form .login-status[role="status"]')?.textContent).toContain('ACCOUNT.SESSION_SAVE_FAILED');
+      expect(f.element.querySelector<HTMLButtonElement>('form .login-btn')?.disabled).toBe(false);
+      expect(f.page.code).toBe('');
+      expect(f.page.choosingEmail).toBe(false);
+      expect(f.page.wechatNeedsBinding || f.page.emailNeedsWechatBinding).toBe(false);
+      expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+      f.http.expectNone(() => true);
+    },
+  );
+
+  it('does not clear a newer identity when an old binding save fails in the background', async () => {
+    const f = await startBinding('bindWechat'), data = TestBed.inject(DataService);
+    const cancel = vi.spyOn(f.auth, 'cancelEmailWechatBinding');
+    vi.mocked(SecureStorage.set).mockRejectedValueOnce(Error('storage full'));
+    f.active.next(false);
+    f.request.flush({ status: 200, data: { access_token: 'old', refresh_token: 'old-refresh' } });
+    expect(await f.binding.mock.results[0].value).toBe('failed');
+    expect(data.auth).toBeNull();
+    await data.setAuthData({ accessToken: 'new', refreshToken: 'new-refresh', tokenType: 'bearer' });
+    f.active.next(true);
+    await f.submitted;
+    await f.settle();
+    expect(data.auth?.accessToken).toBe('new');
+    expect(cancel).not.toHaveBeenCalled();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('announces a forced sign-out once on entry without retaining old form details', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    f.page.ionViewWillLeave();
+    f.page.code = '123456';
+    vi.spyOn(data, 'takeSessionExpiryNotice').mockReturnValueOnce(true);
+    f.page.ionViewWillEnter();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.SESSION_ENDED');
+    expect(f.page.code).toBe('');
+    expect(f.page.email).toBe('');
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+  });
+
+  it('offers a recovery only after storage failed, and uses it instead of sending another login', async () => {
+    const f = await render(), data = TestBed.inject(DataService);
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    const available = vi.spyOn(data, 'canRetryAuthRestore', 'get').mockReturnValue(true);
+    const recovery = vi.spyOn(data, 'retryAuthRestore').mockImplementation(async current => {
+      if (!current()) return false;
+      available.mockReturnValue(false);
+      return data.setAuthData({ accessToken: 'test', refreshToken: 'test-refresh', tokenType: 'bearer' });
+    });
+    f.fixture.componentRef.changeDetectorRef.markForCheck();
+    await f.settle();
+    const retry = f.element.querySelector<HTMLButtonElement>('.retry-session')!;
+    expect(retry.type).toBe('button');
+    retry.click();
+    await f.settle();
+    expect(recovery).toHaveBeenCalledOnce();
+    expect(TestBed.inject(UserService).getAllInfo).toHaveBeenCalledOnce();
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+    expect(f.element.querySelector('.retry-session')).toBeNull();
+    f.http.expectNone(() => true);
+  });
+
+  it('defaults to SMS in China and signs in with the same installation used to request the code', async () => {
+    const f = await render('China');
+    expect(f.element.querySelector('input[name="phone"][type="tel"]')).toBeTruthy();
+    expect(f.element.textContent).not.toContain('+86');
+    f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    const sent = f.http.expectOne({ method: 'POST', url: API.BASE_URL + '/api/v1/auth/phone/code' });
+    expect(sent.request.body).toEqual({
+      phone: '13800000000', altcha: expect.any(String), device_id: expect.any(String),
+    });
+    sent.flush({ status: 200, data: null }); await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledWith('smsCodeSent');
+    expect(f.button.disabled).toBe(true);
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne({ method: 'POST', url: API.BASE_URL + '/api/v1/auth/phone/login' });
+    expect(request.request.body).toEqual({
+      phone: '13800000000', code: '012345', device_id: sent.request.body.device_id,
+    });
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh', is_new_user: true } });
+    await login;
+    expect(TestBed.inject(AuthService).isLogin()).toBe(true);
+    expect(TestBed.inject(NavController).navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it.each(['edit', 'switch', 'leave'])('cancels pending SMS preparation on %s without posting a code', async action => {
+    const f = await render('China');
+    f.enter('phone', '13800000000');
+    f.button.click(); await f.settle();
+    const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+    expect(f.element.querySelector('.input-box .cancel-code-btn')).toBeTruthy();
+    if (action === 'edit') f.enter('phone', '13800000001');
+    else if (action === 'switch') f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click();
+    else f.page.ionViewWillLeave();
+    await f.settle();
+    expect(challenge.cancelled).toBe(true);
+    expect(f.page.preparingCode).toBe(false);
+    expect(f.page.countdown).toBe(0);
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.http.expectNone(API.AUTH.PHONE_CODE);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+
+  it('discards a late SMS login after the cached page loses the attempt', async () => {
+    const f = await render('China');
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    const request = f.http.expectOne(API.AUTH.PHONE_LOGIN);
+    f.page.ionViewWillLeave();
+    f.page.ionViewWillEnter();
+    request.flush({ status: 200, data: { access_token: 'access', refresh_token: 'refresh' } });
+    await login;
+    expect(TestBed.inject(DataService).auth).toBeNull();
+    expect(TestBed.inject(UserService).getAllInfo).not.toHaveBeenCalled();
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('switches to email from the Aily account hint without submitting the form', async () => {
+    const f = await render('China');
+    const tip = f.element.querySelector('.login-btn + .login-consent + .account-tip')!;
+    const methods = f.element.querySelector('.social-buttons')!;
+    expect(methods.children[0].matches('button[value="email"]')).toBe(true);
+    expect(methods.children[1].matches('.github-btn')).toBe(true);
+    expect(methods.children[2].matches('.wechat-btn')).toBe(true);
+    expect(f.element.querySelector('.social-login + .console-link-entry')).toBeTruthy();
+    expect(tip.textContent).not.toContain('ACCOUNT.PHONE_LOGIN_TIP');
+    expect(tip.textContent).toContain('ACCOUNT.HAVE_AILY_ACCOUNT');
+    const link = tip.querySelector<HTMLButtonElement>('button')!;
+    expect(link.textContent).toContain('ACCOUNT.USE_EMAIL_LOGIN');
+    expect(link.type).toBe('button');
+    link.click(); await f.settle();
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(methods.children[0].matches('button[value="phone"]')).toBe(true);
+    expect(f.element.querySelector('.login-tip')).toBeNull();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+  });
+
+  it('keeps the server retry deadline only for the matching phone, independent of email', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    async function send(phone: string) {
+      f.enter('phone', phone); await f.settle();
+      expect(f.button.disabled).toBe(false);
+      f.button.click(); await f.settle();
+      f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+        algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100, salt: 'salt', signature: 'signature',
+      });
+      await f.settle();
+      return f.http.expectOne(API.AUTH.PHONE_CODE);
+    }
+    (await send('13800000000')).flush({ errorCode: 'COMMON_RATE_LIMITED' }, {
+      status: 429, statusText: 'Too Many Requests', headers: { 'Retry-After': '3600' },
+    });
+    await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('sendCodeFailed');
+    expect(f.button.textContent?.trim()).toBe('3600s');
+    (await send('13800000001')).flush({ status: 200 }); await f.settle();
+    expect(f.page.countdown).toBe(60);
+    f.element.querySelector<HTMLButtonElement>('button[value="email"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    vi.setSystemTime(Date.now() + 61_000);
+    f.element.querySelector<HTMLButtonElement>('button[value="phone"]')!.click(); await f.settle();
+    expect(f.button.disabled).toBe(false);
+    f.enter('phone', '13800000000'); await f.settle();
+    expect(f.button.disabled).toBe(true);
+    expect(f.page.countdown).toBe(3539);
+  });
+
+  it('suggests the original sign-in method when phone ownership needs review', async () => {
+    TestBed.configureTestingModule({ providers: [
+      { provide: HTTP_INTERCEPTORS, useClass: ServerInterceptor, multi: true },
+    ] });
+    const f = await render('China');
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    const login = f.page.login(); await f.settle();
+    f.http.expectOne(API.AUTH.PHONE_LOGIN).flush(
+      { errorCode: 'AUTH_PHONE_ACCOUNT_REVIEW_REQUIRED', errorMessage: 'internal detail' },
+      { status: 409, statusText: 'Conflict' },
+    );
+    await login;
+    expect(f.notice.showToast).toHaveBeenCalledExactlyOnceWith('phoneAccountReviewRequired');
+    expect(TestBed.inject(AuthService).isLogin()).toBe(false);
+    expect(TestBed.inject(NavController).navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('validates mainland numbers and six SMS digits, and keeps the email fallback independent', async () => {
+    const f = await render('China');
+    expect(f.element.querySelector('form button[value="email"]')).toBeNull();
+    expect(f.element.querySelector('.social-buttons button[value="phone"]')).toBeNull();
+    f.enter('phone', '12000000000');
+    f.button.click(); await f.settle();
+    expect(f.notice.showToast).toHaveBeenCalledWith('needValidPhone');
+    f.enter('phone', '13800000000');
+    f.enter('code', '01234a'); await f.page.login();
+    expect(f.notice.showToast).toHaveBeenCalledWith('needSmsCode');
+    f.page.startCountdown();
+    f.element.querySelector<HTMLButtonElement>('.social-buttons button[value="email"]')!.click(); await f.settle();
+    expect(f.element.querySelector('.social-buttons button[value="email"]')).toBeNull();
+    expect(f.page.code).toBe('');
+    expect(f.button.disabled).toBe(false);
+    f.enter('email', 'offline@example.invalid');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 429 }); await f.settle();
+    f.element.querySelector<HTMLButtonElement>('.social-buttons button[value="phone"]')!.click(); await f.settle();
+    expect(f.element.querySelector('input[name="phone"]')).toBeTruthy();
+    expect(f.button.disabled).toBe(true);
+  });
+
+  it('resets the cached sign-in form after changing service regions', async () => {
+    const f = await render('Development');
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('button[value="phone"]')).toBeNull();
+    f.page.ionViewWillLeave();
+    setServiceRegion('China');
+    f.page.ionViewWillEnter(); await f.settle();
+    f.enter('phone', '13800000000');
+    f.enter('code', '012345');
+    f.page.ionViewWillLeave();
+    setServiceRegion('Global');
+    f.page.ionViewWillEnter(); await f.settle();
+    expect(f.element.querySelector('input[name="phone"]')).toBeNull();
+    expect(f.element.querySelectorAll('.social-buttons button')).toHaveLength(2);
+    expect(f.page.code).toBe('');
+  });
+
+  it('does not carry a verification code or rejection over to a different mailbox', async () => {
+    const f = await render();
+    f.enter('code', '123456');
+    const rejected = f.page.login();
+    await f.settle();
+    f.http.expectOne(API.AUTH.EMAIL_LOGIN).flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await rejected;
+    await f.settle();
+    expect(f.page.loginStatus).toBe('ACCOUNT.EMAIL_LOGIN_FAILED');
+    f.enter('email', 'another@example.invalid');
+    await f.settle(); await f.settle();
+    expect(f.element.querySelector<HTMLInputElement>('input[name="code"]')!.value).toBe('');
+    expect(f.page.loginStatus).toBe('');
+    await f.page.login();
+    f.http.expectNone(API.AUTH.EMAIL_LOGIN);
+    expect(f.notice.showToast).toHaveBeenCalledWith('needVerifyCode');
+  });
+
+  it('retires a previous email code only on successful resend and keeps the original cooldown', async () => {
+    const f = await render();
+    f.enter('code', '123456');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 503 }, { status: 503, statusText: 'Unavailable' });
+    await f.settle();
+    expect(f.page.code).toBe('123456');
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: null });
+    await f.settle();
+    expect(f.page.code).toBe('');
+    f.enter('email', 'another@example.invalid');
+    await f.settle();
+    expect(f.page.countdown).toBe(60);
+    expect(f.button.disabled).toBe(true);
   });
 
   it('renders 60 seconds after success, blocks cooldown clicks and becomes available at zero', async () => {
@@ -158,7 +548,8 @@ describe('Login email-code production template and lifecycle', () => {
     f.button.click(); f.button.click();
     const request = await f.issuedEmailRequest();
     request.flush({ status: 200, data: null }); await f.settle();
-    expect(f.notice.showLoading).toHaveBeenCalledTimes(1);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    expect(f.notice.hideLoading).not.toHaveBeenCalled();
     expect(interval).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1000); f.fixture.detectChanges();
     expect(f.page.countdown).toBe(59);
@@ -174,16 +565,70 @@ describe('Login email-code production template and lifecycle', () => {
     expect(f.page.countdown).toBe(0);
   });
 
-  it('does not begin Auth HTTP after destruction while the loading overlay is pending', async () => {
+  it('does not dispatch a challenge after immediate destruction', async () => {
     const f = await render(), interval = vi.spyOn(globalThis, 'setInterval');
-    let presented!: () => void;
-    f.notice.showLoading.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
-    f.button.click(); await f.settle();
+    f.button.click();
+    f.fixture.destroy(); await f.settle();
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    f.fixture.destroy(); presented(); await f.settle();
-    f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    expect(f.notice.hideLoading).toHaveBeenCalledTimes(1);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
     expect(interval).not.toHaveBeenCalled(); expect(f.page.countdown).toBe(0);
+  });
+
+  it('cancels a pending challenge inline and never posts the abandoned code request', async () => {
+    const f = await render();
+    f.button.click(); await f.settle();
+    const challenge = f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE);
+    expect(f.element.textContent).not.toContain('ACCOUNT.CODE_PREPARING');
+    expect(f.button.hidden).toBe(true);
+    expect(f.button.disabled).toBe(true);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.input-box .cancel-code-btn')!.click(); await f.settle();
+    expect(challenge.cancelled).toBe(true);
+    expect(f.button.disabled).toBe(false);
+    expect(f.button.hidden).toBe(false);
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    f.button.click();
+    const issued = await f.issuedEmailRequest();
+    expect(f.element.textContent).not.toContain('ACCOUNT.CODE_SENDING');
+    expect(f.element.querySelector('.cancel-code-btn')).toBeNull();
+    expect(f.button.disabled).toBe(true);
+    expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(true);
+    issued.flush({ status: 200, data: null }); await f.settle();
+    expect(f.page.countdown).toBe(60);
+    expect(f.element.querySelector<HTMLInputElement>('input[name=email]')!.readOnly).toBe(false);
+  });
+
+  it.each(['edit', 'leave', 'cancel', 'destroy'])('aborts slow code preparation on %s even if the solver later resolves', async action => {
+    const f = await render();
+    const { solveChallenge } = await import('altcha-lib/v1');
+    let complete!: (result: { number: number; took: number }) => void;
+    const controller = new AbortController();
+    vi.mocked(solveChallenge).mockReturnValueOnce({ controller, promise: new Promise(resolve => { complete = resolve; }) });
+    f.button.click(); await f.settle();
+    f.http.expectOne(API.AUTH.ALTCHA_CHALLENGE).flush({
+      algorithm: 'SHA-256', challenge: 'challenge', maxnumber: 100,
+      salt: 'salt', signature: 'signature',
+    });
+    await f.settle();
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(f.button.disabled).toBe(true);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    if (action === 'edit') {
+      const input = f.element.querySelector<HTMLInputElement>('input[name=email]')!;
+      input.value = 'changed@example.invalid';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    } else if (action === 'leave') {
+      f.page.ionViewWillLeave(); f.page.ionViewWillEnter();
+    } else if (action === 'destroy') f.fixture.destroy();
+    else f.element.querySelector<HTMLButtonElement>('.cancel-code-btn')!.click();
+    expect(controller.signal.aborted).toBe(true);
+    complete({ number: 7, took: 55000 });
+    await f.settle();
+    f.http.expectNone(API.AUTH.EMAIL_CODE);
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.page.countdown).toBe(0);
+    if (action !== 'destroy') expect(f.button.disabled).toBe(false);
   });
 
   it('rejects an invalid address in the real form without requesting a challenge or starting a timer', async () => {
@@ -303,20 +748,18 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
-  it.each(['cached-page', 'background'])('D6 does not start Auth HTTP when %s while loading is pending', async hidden => {
+  it.each(['cached-page', 'background'])('D6 does not dispatch from a page hidden before the challenge (%s)', async hidden => {
     const f = await render();
-    let presented!: () => void;
-    f.notice.showLoading.mockImplementationOnce(() => new Promise<void>(resolve => { presented = resolve; }));
-    f.button.click(); await f.settle();
-    if (hidden === 'cached-page') (f.page as any).ionViewWillLeave?.();
+    f.button.click();
+    if (hidden === 'cached-page') f.page.ionViewWillLeave();
     else f.active.next(false);
-    presented(); await f.settle();
-    expect(f.notice.hideLoading).toHaveBeenCalledTimes(1);
+    await f.settle();
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
     expect(f.notice.showToast).not.toHaveBeenCalled();
     expect(f.page.countdown).toBe(0);
     expect(vi.getTimerCount()).toBe(0);
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
-    if (hidden === 'cached-page') (f.page as any).ionViewWillEnter?.();
+    if (hidden === 'cached-page') f.page.ionViewWillEnter();
     else f.active.next(true);
     await f.settle();
     expect(f.button.disabled).toBe(false);
@@ -324,10 +767,10 @@ describe('Login email-code production template and lifecycle', () => {
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
   });
 
-  it('D6 starts the cooldown at accepted HTTP response rather than delayed loading dismissal', async () => {
+  it('D6 starts the cooldown immediately on acceptance even if the toast is still pending', async () => {
     const f = await render();
     let dismissed!: () => void;
-    f.notice.hideLoading.mockImplementationOnce(() => new Promise<void>(resolve => { dismissed = resolve; }));
+    f.notice.showToast.mockImplementationOnce(() => new Promise<void>(resolve => { dismissed = resolve; }));
     f.button.click();
     const request = await f.issuedEmailRequest();
     request.flush({ status: 200, data: null }); await f.settle();
@@ -354,5 +797,113 @@ describe('Login email-code production template and lifecycle', () => {
     f.active.next(false); f.active.next(true);
     expect(vi.getTimerCount()).toBe(0);
     f.http.expectNone(API.AUTH.ALTCHA_CHALLENGE); f.http.expectNone(API.AUTH.EMAIL_CODE);
+  });
+});
+
+
+describe('social login page availability', () => {
+  afterEach(() => { TestBed.resetTestingModule(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
+  it('uses a readable callback message during startup and the selected language on retry', async () => {
+    const show = vi.fn();
+    const instant = vi.fn((key: string) => key);
+    TestBed.configureTestingModule({ providers: [
+      provideIonicAngular({ animated: false }), NoticeService,
+      { provide: TipService, useValue: { show } },
+      { provide: TranslateService, useValue: { instant } },
+    ] });
+    const notice = TestBed.inject(NoticeService);
+    await notice.showToast('githubNeedsWechat');
+    expect(show.mock.calls[0][0].message).toContain('微信');
+    instant.mockReturnValue('Sign-in failed. Try again.');
+    await notice.showToast('githubLoginFailed');
+    expect(instant).toHaveBeenLastCalledWith('ACCOUNT.NOTICE.githubLoginFailed');
+    expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ message: 'Sign-in failed. Try again.' }));
+  });
+
+  it.each([
+    ['android', 'tech.diandeng.iot.beta', 'Blinker 3.0 内测', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.1', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.147', true],
+    ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.01', false],
+    ['android', 'tech.diandeng.iot.beta', '点灯 测试3.0.2-extra', false],
+    ['android', 'tech.diandeng.iot.beta', '点灯 测试3.1.2', false],
+    ['android', 'iot.diandeng.tech.beta', '点灯 测试3.0.1', false],
+    ['android', 'tech.diandeng.iot', '点灯 测试3.0.1', false],
+    ['ios', 'tech.diandeng.iot.beta', '点灯 测试3.0.1', false],
+    ['android', 'tech.diandeng.iot.beta', 'Blinker 内测', false],
+    ['android', 'iot.diandeng.tech.beta', 'Blinker 内测', false],
+    ['android', 'tech.diandeng.iot', '点灯·blinker', false],
+    ['ios', 'tech.diandeng.iot.beta', 'Blinker 3.0 内测', false],
+  ] as const)('identifies the Android GitHub return app for %s %s', async (platform, id, name, shown) => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue(platform);
+    const version = name.startsWith('点灯 测试') ? name.slice('点灯 测试'.length) + '-beta' : '1.0-beta';
+    vi.mocked(App.getInfo).mockResolvedValue({ id, name, version, build: '1' });
+    const f = await render('China');
+    const translate = TestBed.inject(TranslateService);
+    translate.setTranslation('en', { ACCOUNT: { GITHUB_RETURN_APP: 'Choose {{app}}' } });
+    translate.use('en');
+    await f.settle();
+    const hint = f.element.querySelector('.github-return-app');
+    expect(!!hint).toBe(shown);
+    if (shown) expect(hint!.textContent).toContain(name);
+    expect(f.element.querySelector<HTMLButtonElement>('.github-btn')?.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.GITHUB_START);
+  });
+  it('keeps the login form usable when the native app name is unavailable', async () => {
+    vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    vi.spyOn(Capacitor, 'getPlatform').mockReturnValue('android');
+    vi.mocked(App.getInfo).mockRejectedValueOnce(new Error('Unavailable'));
+    const f = await render();
+    await f.settle();
+    expect(f.element.querySelector('.github-return-app')).toBeNull();
+    expect(f.element.querySelector<HTMLButtonElement>('.github-btn')?.disabled).toBe(false);
+    expect(f.page.socialPending).toBe(false);
+    f.http.expectNone(API.AUTH.GITHUB_START);
+  });
+
+  it('explains GitHub availability on web without sending legacy login HTTP', async () => {
+    const f = await render();
+    f.element.querySelector<HTMLButtonElement>('.github-btn')!.click(); await f.settle();
+    expect(f.page.socialMessage).toBe('ACCOUNT.GITHUB_NATIVE_ONLY');
+    expect(f.element.querySelector('.social-login [role="status"]')).toBeTruthy();
+    f.http.expectNone(API.AUTH.GITHUB_LOGIN);
+    expect(f.notice.showLoading).not.toHaveBeenCalled();
+    f.fixture.destroy(); f.http.verify();
+  });
+  it('shows the email choice only after authorization, and clears codes on back and cancel', async () => {
+    const f = await render('China');
+    const auth = TestBed.inject(AuthService);
+    const binding = vi.spyOn(auth, 'wechatNeedsBinding', 'get').mockReturnValue(true);
+    const cancel = vi.spyOn(auth, 'cancelEmailWechatBinding');
+    f.fixture.detectChanges();
+    expect(f.element.querySelector('.email-choice .skip-email-btn')).toBeTruthy();
+    expect(f.element.querySelector('form')).toBeNull();
+    f.element.querySelector<HTMLButtonElement>('.email-choice .login-btn')!.click();
+    await f.settle();
+    expect(f.element.querySelector('input[name="email"]')).toBeTruthy();
+    expect(f.element.querySelector('.login-tip')?.textContent?.trim()).toBe('ACCOUNT.WECHAT_BIND_TIP');
+    expect(f.element.querySelector('.social-buttons')).toBeNull();
+    f.page.code = '123456';
+    f.element.querySelector<HTMLButtonElement>('form .back-to-email-btn')!.click();
+    await f.settle();
+    expect(f.page.code).toBe('');
+    expect(cancel).not.toHaveBeenCalled();
+    f.element.querySelector<HTMLButtonElement>('.email-choice .back-to-email-btn')!.click();
+    expect(cancel).toHaveBeenCalledOnce();
+    binding.mockReturnValue(false); await f.settle();
+    expect(f.element.querySelector('.console-link-entry')).toBeTruthy();
+    f.fixture.destroy(); f.http.verify();
+  });
+
+  it('explains web WeChat unavailability without starting legacy login or blocking email', async () => {
+    const f = await render();
+    await f.page.loginWithWechat(); await f.settle();
+    expect(f.page.socialMessage).toContain('手机App');
+    expect(f.page.socialPending).toBe(false);
+    expect(f.button.disabled).toBe(false);
+    f.http.expectNone(API.AUTH.WECHAT_LOGIN);
+    f.http.expectNone(API.AUTH.WECHAT_MOBILE_START);
+    f.fixture.destroy(); f.http.verify();
   });
 });

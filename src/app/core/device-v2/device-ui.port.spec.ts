@@ -2,6 +2,8 @@ import { BehaviorSubject, firstValueFrom, Subject, take } from 'rxjs';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
+  Bbp2FrameFlag, Bbp2MessageKind as Kind, DeviceV2Channel,
+  decodeDeliveryBody, decodeFrame, encodeDeliveryBody, encodeFrame, hexToBytes,
   DeviceV2EndpointAccess,
   DeviceV2EndpointKind,
   DeviceV2Event,
@@ -9,7 +11,11 @@ import {
   DeviceV2TelemetrySnapshot,
   DeviceV2ValueType,
 } from '../protocol/device-v2';
+import type { AccountConnectionResponse } from '../model/response.model';
+import { DeviceV2AccountClient, type DeviceV2AccountState } from './account-client';
 import { DeviceUiPort } from './device-ui.port';
+import { generateDefaultPageLayout } from './page-layout';
+import { deviceUiRange } from './endpoint-control';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -54,6 +60,280 @@ function inventory() {
 }
 
 describe('DeviceUiPort', () => {
+  describe('cloud card reads on an existing inventory', () => {
+    function cards(count = 1, reachable: boolean | null = false) {
+      const items = Array.from({ length: count }, (_, i) => ({
+        deviceName: 'device-' + i, cloudEnabled: true, data: { cloudReachable: reachable },
+        config: { mode: 'bbp2', disabled: false, isPreview: false }, subject: new Subject<void>(),
+      }));
+      const dict = Object.fromEntries(items.map(d => [d.deviceName, d]));
+      const data = { device: { dict }, sessionEpoch: 1, getDevice: (id: string) => dict[id] };
+      const wait = vi.fn(async (_id: string, _signal: AbortSignal) => {});
+      const service = { waitUntilReady: wait, inventoryCloudPause: undefined as string | undefined,
+        state: new BehaviorSubject<DeviceV2AccountState>('ready'),
+        snapshot: vi.fn(() => ({ ...rawSnapshot(), stateFresh: false })) };
+      const active = new BehaviorSubject(true);
+      const port = new DeviceUiPort(service as any, {} as any, {} as any, { active } as any, data as any);
+      const controller = new AbortController();
+      const read = () => port.refreshCardStates(Object.keys(dict), controller.signal);
+      function presence(i: number, available: boolean | null) {
+        items[i].data.cloudReachable = available;
+        items[i].subject.next();
+      }
+      return { read, presence, wait, controller, data, items, service, active };
+    }
+
+    it('recovers a failed first login through the account session even when Presence never changes', async () => {
+      // Only the credential provider and wire peer are synthetic. Exercise
+      // account backoff, ReadyWaits, session framing and the accepted Store.
+      const routes: Kind[] = [];
+      const frames = new Subject<Uint8Array>();
+      let sequence = 100;
+      const channel: DeviceV2Channel = {
+        onMessage: callback => { const sub = frames.subscribe(callback); return () => sub.unsubscribe(); },
+        onClose: () => () => undefined,
+        publish: async bytes => {
+          const frame = decodeFrame(bytes);
+          const flags = Bbp2FrameFlag.IsResponse;
+          const ack = Uint8Array.of(0xa1, 0, frame.sequence);
+          if (frame.kind === Kind.Hello) {
+            frames.next(encodeFrame({ kind: Kind.Hello, flags, sequence: frame.sequence,
+              body: hexToBytes('a6000201810202191cc303190200041902000904') }));
+            frames.next(encodeFrame({ kind: Kind.Ack, flags, sequence: ++sequence, body: ack }));
+            return;
+          }
+          const request = decodeDeliveryBody(frame.body);
+          routes.push(request.messageKind);
+          const reply = (messageKind: Kind, messageBody: Uint8Array, messageFlags = flags) =>
+            frames.next(encodeFrame({ kind: Kind.Delivery, flags, sequence: ++sequence,
+              body: encodeDeliveryBody({ ...request, messageKind, messageFlags, messageBody }) }));
+          switch (request.messageKind) {
+            case Kind.PresenceControl: return reply(Kind.Presence, hexToBytes('a200f5011864'));
+            case Kind.ManifestRequest: return reply(Kind.Manifest, hexToBytes(
+              'a600010158204c765bdde27719d7beac22883b160c8b592b22d94844cd90911d3ec6c66a9dbf0200030204020582a50065706f7765720100020003030401a50065616c61726d0102020003080402'));
+            case Kind.ManifestAccept: return reply(Kind.Ack, ack);
+            case Kind.StateRequest: return reply(Kind.StatePage, hexToBytes('a5000201000202030204a101f4'), flags | Bbp2FrameFlag.IdMode);
+            default: throw new Error('unexpected card request');
+          }
+        },
+      };
+      const credentials = vi.fn(async () => ({ wire: 'bbp2', protocolVersion: 2,
+        transport: 'websocket', mqtt: { expiresIn: 600 } } as AccountConnectionResponse))
+        .mockRejectedValueOnce(new Error('first login unavailable'));
+      const client = new DeviceV2AccountClient(credentials, async () => channel, { reconnectBaseMs: 10 });
+      const state = new BehaviorSubject(client.state);
+      const detach = client.subscribeState(value => state.next(value));
+      const service = { state, snapshot: client.snapshot.bind(client), waitUntilReady: vi.fn(client.waitUntilReady.bind(client)) };
+      const row = { config: { mode: 'bbp2' }, cloudEnabled: true, data: { cloudReachable: true }, subject: new Subject() };
+      const data = { device: {}, sessionEpoch: 1, getDevice: () => row };
+      const port = new DeviceUiPort(service as any, {} as any, {} as any, { active: new BehaviorSubject(true) } as any, data as any);
+      const controller = new AbortController();
+      try {
+        client.store.applyPresence(logicalDeviceId, { cloudReachable: true, cloudLastSeenAt: 100 });
+        const login = client.watchPresence([logicalDeviceId]);
+        const initial = port.refreshCardStates([logicalDeviceId], controller.signal);
+        await expect(login).rejects.toThrow('first login unavailable');
+        await initial;
+        await vi.waitFor(() => expect(client.snapshot(logicalDeviceId).stateFresh).toBe(true));
+        expect(client.snapshot(logicalDeviceId).values['power']?.value).toBe(false);
+        expect(routes).toEqual([Kind.PresenceControl, Kind.ManifestRequest, Kind.ManifestAccept, Kind.StateRequest]);
+        expect(credentials).toHaveBeenCalledTimes(2);
+        expect(service.waitUntilReady).toHaveBeenCalledTimes(2);
+      } finally { controller.abort(); detach(); await client.stop(); }
+    });
+
+    it('rechecks a late rejection after ready once, never looping across repeated session failures', async () => {
+      const { read, wait, service, controller } = cards(1, true);
+      let reject!: (error: Error) => void;
+      wait.mockImplementation(() => new Promise<void>((_, fail) => reject = fail));
+      const initial = read();
+      for (let i = 0; i < 2; i++) {
+        service.state.next('retrying');
+        service.state.next('ready');
+        expect(wait).toHaveBeenCalledTimes(i + 1);
+        reject(new Error('old session failed'));
+        await Promise.resolve();
+      }
+      await initial;
+      service.state.next('ready');
+      expect(wait).toHaveBeenCalledTimes(2);
+      controller.abort();
+      expect(service.state.observed).toBe(false);
+    });
+
+    it.each(['abort', 'account', 'inventory', 'replaced', 'pause', 'hidden', 'stopped', 'offline', 'fresh'] as const)(
+      'drops an interrupted read after %s while the account recovers', async boundary => {
+        const { read, wait, service, controller, data, items, active, presence } = cards(1, true);
+        wait.mockRejectedValueOnce(new Error('login unavailable'));
+        const initial = read();
+        service.state.next('retrying');
+        await initial;
+        if (boundary === 'abort') controller.abort();
+        if (boundary === 'account') data.sessionEpoch++;
+        if (boundary === 'inventory') data.device = { ...data.device };
+        if (boundary === 'replaced') data.device.dict['device-0'] = { ...items[0] };
+        if (boundary === 'pause') service.inventoryCloudPause = 'released';
+        if (boundary === 'hidden') active.next(false);
+        if (boundary === 'stopped') service.state.next('stopped');
+        if (boundary === 'offline') presence(0, false);
+        if (boundary === 'fresh') service.snapshot.mockReturnValue(rawSnapshot());
+        service.state.next('ready');
+        await Promise.resolve();
+        expect(wait).toHaveBeenCalledOnce();
+        controller.abort();
+      });
+
+    it('shares all four slots with interrupted reads, checking freshness again when a slot opens', async () => {
+      const { read, wait, service, controller, presence } = cards(6);
+      for (let i = 0; i < 4; i++) presence(i, true);
+      wait.mockRejectedValue(new Error('login unavailable'));
+      const initial = read();
+      service.state.next('retrying');
+      await initial;
+      const release: Array<() => void> = [];
+      wait.mockImplementation(() => new Promise<void>(resolve => release.push(resolve)));
+      presence(4, true); presence(5, true);
+      service.state.next('ready');
+      expect(release).toHaveLength(4);
+      service.snapshot.mockReturnValueOnce(rawSnapshot());
+      release.shift()!();
+      await Promise.resolve();
+      expect(release).toHaveLength(4);
+      expect(wait.mock.calls.slice(4).map(([id]) => id)).toEqual([4, 5, 0, 1, 3].map(i => 'device-' + i));
+      controller.abort();
+      release.forEach(finish => finish());
+    });
+
+    it('reads a previously offline device once on return, without waiting for navigation or polling', async () => {
+      const { read, wait, presence, controller, items } = cards(2);
+      await read();
+      expect(wait).not.toHaveBeenCalled();
+      presence(1, true);
+      presence(1, true);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledExactlyOnceWith('device-1', controller.signal));
+      presence(1, true);
+      await Promise.resolve();
+      expect(wait).toHaveBeenCalledOnce();
+      presence(1, false);
+      presence(1, true);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(2));
+      controller.abort();
+      expect(items.every(item => !item.subject.observed)).toBe(true);
+    });
+
+    it.each(['abort', 'account', 'inventory', 'replaced', 'disabled', 'preview', 'direct', 'pause', 'hidden'] as const)(
+      'does not revive a device on a retired or ineligible %s list', async boundary => {
+        const { read, wait, data, items, presence, controller, service, active } = cards();
+        await read();
+        if (boundary === 'abort') controller.abort();
+        if (boundary === 'account') data.sessionEpoch++;
+        if (boundary === 'inventory') data.device = { ...data.device };
+        if (boundary === 'replaced') data.device.dict['device-0'] = { ...items[0] };
+        if (boundary === 'disabled') items[0].config.disabled = true;
+        if (boundary === 'preview') items[0].config.isPreview = true;
+        if (boundary === 'direct') items[0].cloudEnabled = false;
+        if (boundary === 'pause') service.inventoryCloudPause = 'released';
+        if (boundary === 'hidden') active.next(false);
+        presence(0, true);
+        await Promise.resolve(); await Promise.resolve();
+        expect(wait).not.toHaveBeenCalled();
+        controller.abort();
+      });
+
+    it('shares four read slots across initial and returning cards, dropping an offline queued target', async () => {
+      const { read, wait, presence, controller } = cards(7);
+      const release: Array<() => void> = [];
+      wait.mockImplementation(() => new Promise<void>(resolve => release.push(resolve)));
+      for (let i = 0; i < 3; ++i) presence(i, true);
+      const first = read();
+      for (let i = 3; i < 7; ++i) presence(i, true);
+      presence(4, false);
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(4));
+      release.shift()!();
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(5));
+      expect(wait.mock.calls[4][0]).toBe('device-5');
+      release.splice(0).forEach(resolve => resolve());
+      await vi.waitFor(() => expect(wait).toHaveBeenCalledTimes(6));
+      expect(wait.mock.calls.map(([id]) => id)).toEqual([0, 1, 2, 3, 5, 6].map(i => 'device-' + i));
+      controller.abort();
+      release.splice(0).forEach(resolve => resolve());
+      await first;
+    });
+
+    it('keeps a queued initial read through metadata updates while Presence is unknown', async () => {
+      const { read, wait, items, controller } = cards(5, null);
+      let release!: () => void;
+      const blocked = new Promise<void>(resolve => { release = resolve; });
+      wait.mockImplementation(() => blocked);
+      const first = read();
+      expect(wait).toHaveBeenCalledTimes(4);
+      items[4].subject.next();
+      release();
+      await first;
+      expect(wait).toHaveBeenCalledTimes(5);
+      controller.abort();
+    });
+
+    it('coalesces a late first Presence with the initial read and does not loop on failures', async () => {
+      const { read, wait, presence, controller } = cards(1, null);
+      wait.mockRejectedValueOnce(new Error('offline'));
+      const first = read();
+      presence(0, true);
+      await first;
+      presence(0, true);
+      expect(wait).toHaveBeenCalledOnce();
+      controller.abort();
+    });
+  });
+
+  it.each(['offline', 'presence-lost'])('reports target %s and recovery while the account stays ready', reason => {
+    let snapshot: DeviceV2TargetSnapshot = rawSnapshot();
+    let notify!: (id: string, value: DeviceV2TargetSnapshot) => void;
+    const detach = vi.fn();
+    const service = { state: new BehaviorSubject('ready'), snapshot: () => snapshot,
+      store: { subscribe: vi.fn(listener => { notify = listener; return detach; }) } };
+    const ble = { connectionSnapshot: () => 'idle', watchConnection: () => new BehaviorSubject('idle') };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    const states: string[] = [];
+    const subscription = port.watchConnection(logicalDeviceId).subscribe(state => states.push(state));
+    expect(states).toEqual(['ready']);
+
+    snapshot = { ...snapshot, cloudReachable: reason === 'offline' ? false : null,
+      cloudPresenceLost: reason === 'presence-lost', stateFresh: false };
+    notify('device_22222222-2222-4222-8222-222222222222', snapshot);
+    expect(states).toEqual(['ready']);
+    notify(logicalDeviceId, snapshot);
+    notify(logicalDeviceId, snapshot);
+    expect(states).toEqual(['ready', 'stopped']);
+
+    snapshot = { ...snapshot, cloudReachable: true, cloudPresenceLost: false };
+    notify(logicalDeviceId, snapshot);
+    notify(logicalDeviceId, { ...snapshot, stateFresh: true });
+    expect(states).toEqual(['ready', 'stopped', 'ready']);
+    expect(service.state.value).toBe('ready');
+    subscription.unsubscribe();
+    expect(detach).toHaveBeenCalledOnce();
+  });
+
+  it.each(['ble', 'lan'])('does not interrupt ready %s when Cloud Presence is lost', carrier => {
+    let snapshot: DeviceV2TargetSnapshot = rawSnapshot();
+    let notify!: (id: string, value: DeviceV2TargetSnapshot) => void;
+    const service = { state: new BehaviorSubject('ready'), snapshot: () => snapshot,
+      store: { subscribe: vi.fn(listener => { notify = listener; return () => undefined; }) } };
+    const ble = { connectionSnapshot: () => 'ready', watchConnection: () => new BehaviorSubject('ready') };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    vi.spyOn(port as any, 'lanSession').mockReturnValue(carrier === 'lan' ? {} : undefined);
+    (port as any).transport(logicalDeviceId).next(carrier);
+    const states: string[] = [];
+    const subscription = port.watchConnection(logicalDeviceId).subscribe(state => states.push(state));
+    snapshot = { ...snapshot, cloudReachable: false, cloudPresenceLost: true };
+    notify(logicalDeviceId, snapshot);
+    expect(states).toEqual(['ready']);
+    subscription.unsubscribe();
+  });
+
   it('does not mark a residual BLE ready state online when the adapter is disabled', () => {
     let enabled: boolean | null = true;
     const device = { data: { cloudReachable: false } };
@@ -130,7 +410,7 @@ describe('DeviceUiPort', () => {
     expect(page.signal.aborted).toBe(true);
   });
 
-  it.each(['page', 'background', 'account'])('retires its late Direct selection without taking root ownership on %s', async reason => {
+  it.each(['page', 'background', 'account'])('retires its late Direct selection without interrupting the Cloud path on %s', async reason => {
     let finishBle!: () => void;
     const direct = new Promise<void>(resolve => { finishBle = resolve; });
     const release = vi.fn(), active = new BehaviorSubject(true), authDataChanged = new Subject<void>();
@@ -138,7 +418,8 @@ describe('DeviceUiPort', () => {
     const service = { acquireStateInterest: vi.fn(async () => ({ accepted: Promise.resolve(),
       closed: new Promise<any>(() => undefined), release })), waitUntilReady: vi.fn(async () => undefined) };
     const ble = { hasActiveCredential: vi.fn(async () => true), canManagePresenceCredential: vi.fn(async () => false),
-      ensureReady: vi.fn(() => direct), connectionSnapshot: () => 'ready', disconnect: vi.fn(async () => undefined) };
+      ensureReady: vi.fn(() => direct), connectionSnapshot: () => 'ready', disconnect: vi.fn(async () => undefined),
+      releaseIdleOrdinary: vi.fn(async () => undefined) };
     const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
       { active } as any, data as any);
     const page = port.openConnection(logicalDeviceId);
@@ -150,11 +431,87 @@ describe('DeviceUiPort', () => {
       else page.close();
       finishBle(); await page.closed;
       await Promise.resolve(); await Promise.resolve();
-      // Root lifecycle teardown is covered by the BLE service boundary tests.
+      // Background and account retirement already run the BLE service's global teardown.
+      if (reason === 'page') await vi.waitFor(() => expect(ble.releaseIdleOrdinary).toHaveBeenCalledOnce());
+      else expect(ble.releaseIdleOrdinary).not.toHaveBeenCalled();
       expect(ble.disconnect).not.toHaveBeenCalled();
       expect(page.signal.aborted).toBe(true); expect(release).toHaveBeenCalledOnce();
       expect(port.isBleDirect(logicalDeviceId)).toBe(false);
     } finally { page.close(); finishBle(); }
+  });
+
+  it('releases ordinary Direct only after the last scope, including a same-turn successor', async () => {
+    const service = { acquireStateInterest: vi.fn(async () => undefined), waitUntilReady: vi.fn(async () => undefined) };
+    const ble = { hasActiveCredential: vi.fn(async () => true), canManagePresenceCredential: vi.fn(async () => false),
+      ensureReady: vi.fn(async () => undefined), connectionSnapshot: () => 'ready',
+      releaseIdleOrdinary: vi.fn(async (_id: string, inUse: () => boolean) => { expect(inUse()).toBe(false); }) };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    const first = port.openConnection(logicalDeviceId), second = port.openConnection(logicalDeviceId);
+    let successor: typeof first | undefined;
+    try {
+      await Promise.all([first.ready, second.ready]);
+      await vi.waitFor(() => expect(ble.ensureReady).toHaveBeenCalledTimes(2));
+      first.close(); await first.closed;
+      expect(ble.releaseIdleOrdinary).not.toHaveBeenCalled();
+      second.close(); successor = port.openConnection(logicalDeviceId);
+      await successor.ready;
+      expect(ble.releaseIdleOrdinary).not.toHaveBeenCalled();
+      successor.close();
+      await vi.waitFor(() => expect(ble.releaseIdleOrdinary).toHaveBeenCalledWith(logicalDeviceId, expect.any(Function)));
+      expect(ble.releaseIdleOrdinary).toHaveBeenCalledOnce();
+    } finally { first.close(); second.close(); successor?.close(); }
+  });
+
+  it('keeps the existing Cloud snapshot when the last Direct page leaves', async () => {
+    const cloud = rawSnapshot(), state = new BehaviorSubject<any>('nearby');
+    const service = { state: new BehaviorSubject('ready'), snapshot: () => cloud, store: { subscribe: () => () => undefined },
+      acquireStateInterest: vi.fn(async () => undefined), waitUntilReady: vi.fn(async () => undefined) };
+    const ble = { hasActiveCredential: vi.fn(async () => true), canManagePresenceCredential: vi.fn(async () => false),
+      ensureReady: vi.fn(async () => state.next('ready')), connectionSnapshot: () => state.value, watchConnection: () => state,
+      snapshot: () => ({ ...cloud, stateFresh: false, values: {} }), subscribe: () => () => undefined,
+      releaseIdleOrdinary: vi.fn(async () => state.next('stopped')) };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    const watcher = port.watchConnection(logicalDeviceId).subscribe();
+    const page = port.openConnection(logicalDeviceId);
+    try {
+      await page.ready;
+      await vi.waitFor(() => expect(port.isBleDirect(logicalDeviceId)).toBe(true));
+      page.close();
+      await vi.waitFor(() => expect(port.isBleDirect(logicalDeviceId)).toBe(false));
+      const displayed = await firstValueFrom(port.watchState(logicalDeviceId).pipe(take(1)));
+      expect(displayed.stateFresh).toBe(true);
+      expect(displayed.endpoints[0].value).toBe(25);
+      expect(service.state.value).toBe('ready');
+    } finally { watcher.unsubscribe(); page.close(); }
+  });
+
+  it('passes release to a later Cloud-only successor while the old native owner is still in use', async () => {
+    let checkUse!: () => boolean, settle!: () => void;
+    const service = { acquireStateInterest: vi.fn(async () => undefined), waitUntilReady: vi.fn(async () => undefined) };
+    const ble = { hasActiveCredential: vi.fn(async () => false).mockResolvedValueOnce(true),
+      canManagePresenceCredential: vi.fn(async () => false), ensureReady: vi.fn(async () => undefined), connectionSnapshot: () => 'ready',
+      releaseIdleOrdinary: vi.fn(async (_id: string, _inUse: () => boolean) => undefined).mockImplementationOnce(async (_id, inUse) => {
+        checkUse = inUse; await new Promise<void>(resolve => { settle = resolve; });
+        expect(checkUse()).toBe(true);
+      }) };
+    const port = new DeviceUiPort(service as any, ble as any, { run: f => f() } as any,
+      { active: new BehaviorSubject(true) } as any, inventory() as any);
+    const first = port.openConnection(logicalDeviceId);
+    let successor: typeof first | undefined;
+    try {
+      await first.ready;
+      await vi.waitFor(() => expect(ble.ensureReady).toHaveBeenCalledOnce());
+      first.close();
+      await vi.waitFor(() => expect(ble.releaseIdleOrdinary).toHaveBeenCalledOnce());
+      successor = port.openConnection(logicalDeviceId);
+      await successor.ready;
+      settle(); await ble.releaseIdleOrdinary.mock.results[0].value;
+      expect(ble.ensureReady).toHaveBeenCalledOnce();
+      successor.close();
+      await vi.waitFor(() => expect(ble.releaseIdleOrdinary).toHaveBeenCalledTimes(2));
+    } finally { first.close(); successor?.close(); settle?.(); }
   });
 
   it.each(['ready', 'failed', 'cancelled'])('keeps Cloud selected until a Direct candidate is proved: %s', async outcome => {
@@ -463,7 +820,42 @@ describe('DeviceUiPort', () => {
     expect(snapshot.manifestAccepted).toBe(true);
     expect(snapshot.manifestFingerprint).toBe('ab'.repeat(32));
     expect(snapshot.stateFresh).toBe(false);
+    expect(snapshot.fromCache).toBe(true);
+    expect(deviceUiRange(snapshot.endpoints[0])).toEqual({minimum: 0, maximum: 100, step: 5});
+    expect(generateDefaultPageLayout(snapshot).widgets[0].type).toBe('slider');
     expect(snapshot.endpoints.map(endpoint => endpoint.key)).toEqual(['level']);
+    await expect(port.sendCommand(logicalDeviceId, 'level', 20)).rejects.toThrow(/连接/);
+  });
+
+  it('updates the offline layout, prefers live state, drops a revoked subscription and blocks dispatch', async () => {
+    let live = { ...rawSnapshot(), manifest: null, manifestAccepted: false, stateFresh: false };
+    const changes$ = new Subject<{id: string; invalidated: boolean}>();
+    let cached = rawSnapshot().manifest;
+    const scope = {};
+    const authorized = vi.fn(() => true);
+    const cache = { load: () => cached, changes$, scope: () => scope, canDisplay: authorized };
+    const cloud = { state: new BehaviorSubject('stopped'), snapshot: () => live, command: vi.fn(),
+      store: { subscribe: () => () => undefined } };
+    const port = new DeviceUiPort(cloud as any, {subscribe: () => () => undefined} as any,
+      {run: fn => fn()} as any, {active: new BehaviorSubject(true)} as any, inventory() as any, cache as any);
+    const values = [];
+    const sub = port.watchState(logicalDeviceId).subscribe(value => values.push(value));
+    expect(values.at(-1)).toMatchObject({fromCache: true, stateFresh: false});
+    const oldLayout = generateDefaultPageLayout(values.at(-1));
+    cached = { ...cached, revision: 4, fingerprint: 'ef'.repeat(32) };
+    changes$.next({ id: logicalDeviceId, invalidated: false });
+    expect(values.at(-1)).toMatchObject({fromCache: true, manifestRevision: 4});
+    live = rawSnapshot();
+    changes$.next({ id: logicalDeviceId, invalidated: false });
+    expect(values.at(-1)).toMatchObject({stateFresh: true, manifestRevision: 3});
+    expect(generateDefaultPageLayout(values.at(-1))).toEqual(oldLayout);
+    authorized.mockReturnValue(false);
+    changes$.next({id: logicalDeviceId, invalidated: true});
+    expect(values.at(-1)).toMatchObject({ accessInvalidated: true, manifestAccepted: false, endpoints: [] });
+    expect(sub.closed).toBe(true);
+    expect(changes$.observed).toBe(false);
+    await expect(port.sendCommand(logicalDeviceId, 'level', 20)).rejects.toThrow(/访问权限/);
+    expect(cloud.command).not.toHaveBeenCalled();
   });
 
   it('syncs an owner PresenceKey before proving a pure BLE credential', async () => {

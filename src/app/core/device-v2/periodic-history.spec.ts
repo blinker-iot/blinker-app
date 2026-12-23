@@ -47,6 +47,20 @@ describe('Online periodic history bounded contract', () => {
     const value = page([{ ...row(), ...patch }]); delete (value as any).limit;
     expect(() => parsePeriodicHistoryPage(value, id, { ...query, key: 'reading' })).toThrow();
   });
+  it('breaks the affected line at an exact integer without breaking another field', () => {
+    const samples = [
+      { ...row(5, 130000), state: { type: 2, cbor: 'Ag', value: 2 } },
+      { ...row(4, 130000), key: 'other' },
+      { ...row(3, 70000), state: { type: 2, cbor: 'G___________', value: '18446744073709551615', encoding: 'uint64' as const } },
+      { ...row(2, 10000), key: 'other' }, row(1, 10000),
+    ];
+    const curves = periodicHistoryCurves(samples);
+    expect(curves.find(c => c.key === 'reading')).toMatchObject({
+      paths: ['M4,96', 'M296,4'], min: 1, max: 2, dots: [{ x: 4, y: 96 }, { x: 296, y: 4 }],
+    });
+    expect(curves.find(c => c.key === 'other')?.paths).toEqual(['M4,50 L296,50']);
+    expect(samples[2].state.value).toBe('18446744073709551615');
+  });
   it('rejects overlap/order and duplicate pages, but preserves exact uint64 values as text', () => {
     const value = page([row(10), row(11)]); delete (value as any).limit;
     expect(() => parsePeriodicHistoryPage(value, id, query)).toThrow();

@@ -13,7 +13,7 @@ import { SwitchWidgetBase } from '../switch-base';
   styleUrls: ['./tile-widget.scss'],
   host: {
     role: 'switch',
-    tabindex: '0',
+    '[attr.tabindex]': 'card.disabled ? -1 : 0',
     '[attr.aria-checked]': 'on',
     '[attr.aria-label]': 'title',
     '[attr.data-style]': 'options.activeStyle ?? "fill"',

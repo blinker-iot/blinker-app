@@ -1,0 +1,4 @@
+# Only tools/build-webview80.mjs selects this file; normal Angular builds retain
+# the builder's default browser policy. This is an experimental UI candidate.
+[webview80]
+chrome 80

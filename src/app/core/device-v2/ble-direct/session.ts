@@ -1,6 +1,8 @@
 import { Bbp2FrameFlag, Bbp2MessageKind } from '../../protocol/device-v2';
 import { DirectDeviceSession } from '../../protocol/device-v2/direct-session';
 import { BleDirectCrypto } from './crypto';
+import type { BleControllerCredential } from './credential-store';
+import { exchangeProvisioningMode, MaintenanceWindow, ProvisioningBearer, ProvisioningOperation } from './network-maintenance';
 import {
   ControllerMutationReceipt,
   decodeControllerControlChallengeBody,
@@ -19,6 +21,13 @@ import {
 // ACK/replay and cleanup are shared with the LAN self-device session.
 export class BleDirectSession extends DirectDeviceSession {
   private readonly crypto = new BleDirectCrypto();
+
+  exchangeProvisioning(admin: BleControllerCredential, target: ProvisioningBearer, prior: ProvisioningOperation | undefined,
+    window: MaintenanceWindow, remember: (op: ProvisioningOperation) => void) {
+    return this.enqueue(() => exchangeProvisioningMode(admin, target, prior, this.crypto, async body =>
+      (await this.exchange(Bbp2MessageKind.NetworkMaintenance, Bbp2FrameFlag.AckRequired, body,
+        Bbp2MessageKind.NetworkMaintenance, Bbp2FrameFlag.IsResponse, window)).body, window, remember));
+  }
 
   openControllerControl(): Promise<Uint8Array> {
     return this.enqueue(async () => {

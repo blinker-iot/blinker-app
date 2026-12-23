@@ -1,9 +1,9 @@
 import type { BlinkerDevice } from '../../../core/model/device.model';
 import type { DeviceUiEndpoint, DeviceUiSnapshot } from '../../../core/device-v2/device-ui.port';
-import { capabilityBooleanLabel, capabilityDisplayName } from '../../../core/device-v2/display-metadata';
+import { capabilityBooleanLabel, capabilityDisplayName, type DisplayEndpoint } from '../../../core/device-v2/display-metadata';
 import { compactNumber } from '../../../device/v2/widgets/widget-kit';
 import { deviceUiRange } from '../../../core/device-v2/endpoint-control';
-import type { HomeCardBinding, HomeCardMode } from '../../device-card-preferences';
+import type { HomeCardBinding, HomeCardLayout, HomeCardMode } from '../../device-card-preferences';
 
 export interface DeviceCardMetric {
   key: string;
@@ -89,6 +89,36 @@ export function legacyCardBindings(device: BlinkerDevice | undefined,
   return result;
 }
 
+export function defaultDeviceCardLayout(device: BlinkerDevice | undefined, readingCount = 0): HomeCardLayout {
+  const card = device?.config?.card;
+  if (card?.layout === 'standard' || card?.layout === 'wide') return card.layout;
+  return (card?.metrics?.length ?? readingCount) > 2 ? 'wide' : 'standard';
+}
+
+// Automatic readings use the same validated, readable scalar fields as the editor.
+// Never turn an unconfigured card into a control or reveal a hidden field.
+export function automaticDeviceCardMetrics(device: BlinkerDevice | undefined, snapshot: DeviceUiSnapshot | undefined) {
+  if (!device || snapshot?.accessInvalidated || device.config.card?.metrics !== undefined) return [];
+  const hidden = new Set(device.config.hiddenEndpointKeys);
+  return homeCardReadableFields(snapshot)
+    .filter(field => !hidden.has(field.key) && scalarValue(field))
+    .slice(0, 6)
+    .map(field => ({ key: field.key, ...reading(device,
+      { key: field.key, kind: field.manifestKind, type: field.manifestType }, field) }));
+}
+
+function reading(device: BlinkerDevice | undefined, endpoint: DisplayEndpoint,
+  field?: DeviceUiEndpoint) {
+  const label = capabilityDisplayName(device, endpoint);
+  const value = field && scalarValue(field) ? field.value : undefined;
+  const numeric = typeof value === 'bigint' || typeof value === 'number' && Number.isFinite(value);
+  const unit = numeric || typeof value === 'string' ? field?.unit ?? '' : '';
+  const display = typeof value === 'boolean' ? capabilityBooleanLabel(device, endpoint, value)
+    : typeof value === 'string' ? value
+    : numeric ? (value > -1000 && value < 1000 ? String(value) : compactNumber(value)) : '—';
+  return { label, unit, display, description: `${label}：${numeric ? String(value) : display}${unit}` };
+}
+
 export function deviceCardMetrics(device: BlinkerDevice | undefined, snapshot: DeviceUiSnapshot | undefined,
   bindings?: readonly HomeCardBinding[]): DeviceCardMetric[] {
   const configured = bindings ?? device?.config.card?.metrics;
@@ -110,19 +140,15 @@ export function deviceCardMetrics(device: BlinkerDevice | undefined, snapshot: D
       : !eligible(candidate, mode) ? '字段不再符合所选显示或控制模式' : null;
     const field = unavailable ? undefined : candidate;
     const endpoint = full ?? { key, kind: field?.manifestKind, type: field?.manifestType };
-    const label = capabilityDisplayName(device, endpoint);
-    const value = mode !== 'action' && field && scalarValue(field) ? field.value : undefined;
-    const numeric = typeof value === 'bigint' || typeof value === 'number' && Number.isFinite(value);
-    const unit = numeric || typeof value === 'string' ? field?.unit ?? '' : '';
-    const display = mode === 'action' && !unavailable ? '执行'
-      : typeof value === 'boolean' ? capabilityBooleanLabel(device, endpoint, value)
-      : typeof value === 'string' ? value
-      : numeric ? (value > -1000 && value < 1000 ? String(value) : compactNumber(value)) : '—';
-    const fullValue = numeric ? String(value) : display;
+    const metric = reading(device, endpoint, mode === 'action' ? undefined : field);
+    if (mode === 'action' && !unavailable) {
+      metric.display = '执行';
+      metric.description = `${metric.label}：执行`;
+    }
+    if (unavailable) metric.description = `${metric.label}：不可用，${unavailable}`;
     // -1 is an unresolved, display-only legacy type, never a command or persisted migration.
     const reference: HomeCardBinding = full ?? { key, kind: candidate?.manifestKind ?? 0, type: candidate?.manifestType ?? -1 };
-    return [{ key, label, display, unit, unavailable, binding: reference, mode, span: homeCardSpan(reference), field,
-      description: unavailable ? `${label}：不可用，${unavailable}` : `${label}：${fullValue}${unit}` }];
+    return [{ key, ...metric, unavailable, binding: reference, mode, span: homeCardSpan(reference), field }];
   });
 }
 

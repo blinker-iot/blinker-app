@@ -1,4 +1,5 @@
 import type { DeviceUiEndpoint, DeviceUiValue } from '../../../core/device-v2/device-ui.port';
+import { decimal, decimalInput } from '../../../core/device-v2/numeric-input';
 import type { HistoryPoint } from '../../../core/device-v2/endpoint-history';
 import type { PageLayoutWidget } from '../../../core/device-v2/page-layout';
 import { PAGE_WIDGET_TONES, PAGE_WIDGET_VARIANTS, PageWidgetOptions, PageWidgetVariant, parsePairs } from '../../../core/device-v2/page-widget';
@@ -20,14 +21,25 @@ export interface PanelCard {
   draft: string;
   error: string;
   disabled: boolean;
+  // Host-owned command lifetime. Unlike disabled, availability excludes pending.
+  controlScope?: string;
+  controlAvailable?: boolean;
 }
 
 export type PanelActionKind = 'toggle' | 'range' | 'select' | 'draft' | 'commit' | 'invoke';
 export type PanelActionValue = boolean | number | string;
 
+// App-internal Hold pairing only; never an authorization or device wire field.
+export interface HoldGesture {
+  id: string;
+  phase: 'press' | 'release';
+  target: { field: DeviceUiEndpoint; widgetId: string; scope?: string };
+}
+
 export interface WidgetAct {
   kind: PanelActionKind;
   value?: PanelActionValue;
+  hold?: HoldGesture;
 }
 
 export interface PanelAction extends WidgetAct {
@@ -67,6 +79,38 @@ export function numeric(value: DeviceUiValue | undefined): number | undefined {
   return undefined;
 }
 
+// Scale only finite JS numbers. Never use a user-supplied exponent as
+// the size of a BigInt or allocate it from unbounded keyboard input.
+function decimalGrid(...values: number[]) {
+  const parts = values.map(value => decimal(String(value)));
+  const precision = Math.max(0, ...parts.map(part => -part.exponent));
+  const units = parts.map(part => BigInt(part.digits) * 10n ** BigInt(precision + part.exponent));
+  return { precision, units };
+}
+
+export function numericInput(raw: string): number | undefined {
+  const value = decimalInput(raw);
+  if (value === undefined || (Number.isInteger(value) && !Number.isSafeInteger(value))) return;
+  return value;
+}
+
+// A keyboard value is explicit. Unlike a drag, do not silently round it to a
+// neighbouring step, coerce an empty string to zero, or submit numeric hex.
+export function numericDraft(field: DeviceUiEndpoint, raw: string): number | undefined {
+  if (field.valueType !== 'integer' && field.valueType !== 'number') return;
+  const value = numericInput(raw);
+  const { minimum, maximum, step } = field;
+  if (value === undefined || (field.valueType === 'integer' && !Number.isSafeInteger(value))
+    || (minimum != null && (!Number.isFinite(minimum) || value < minimum))
+    || (maximum != null && (!Number.isFinite(maximum) || value > maximum))) return;
+  if (step != null) {
+    if (!Number.isFinite(step) || step <= 0) return;
+    const { units: [target, start, stride] } = decimalGrid(value, minimum ?? 0, step);
+    if ((target - start) % stride !== 0n) return;
+  }
+  return value;
+}
+
 export function clamp(value: number, minimum: number, maximum: number): number {
   return Math.min(maximum, Math.max(minimum, value));
 }
@@ -76,17 +120,19 @@ export function ratio(value: number, minimum: number, maximum: number): number {
   return maximum > minimum ? clamp((value - minimum) / (maximum - minimum), 0, 1) : 0;
 }
 
-// Snap to the endpoint's own step grid; the port still validates the result.
-export function quantize(value: number, minimum: number, maximum: number, step: number): number {
-  const snapped = minimum + Math.round((value - minimum) / step) * step;
-
-  return Number(clamp(snapped, minimum, maximum).toFixed(decimalsOf(step)));
+// Round from the endpoint's origin, with ties going up as in Math.round.
+// Clamp the step index, since the upper limit need not itself be a step.
+export function quantize(value: number, minimum: number, maximum: number, step: number): number | undefined {
+  if (![value, minimum, maximum, step].every(Number.isFinite) || minimum > maximum || step <= 0) return;
+  const { precision, units: [target, start, end, stride] } = decimalGrid(clamp(value, minimum, maximum), minimum, maximum, step);
+  const index = (2n * (target - start) + stride) / (2n * stride);
+  const last = (end - start) / stride;
+  const snapped = start + (index > last ? last : index) * stride;
+  return numericInput(String(snapped) + 'e-' + precision);
 }
 
 export function decimalsOf(step: number | undefined): number {
-  if (!step || Number.isInteger(step)) return 0;
-
-  return Math.min(4, String(step).split('.')[1]?.length ?? 0);
+  return step && Number.isFinite(step) ? Math.max(0, -decimal(String(step)).exponent) : 0;
 }
 
 export function formatValue(value?: DeviceUiValue): string {
@@ -98,6 +144,8 @@ export function formatValue(value?: DeviceUiValue): string {
 }
 
 export function formatNumber(value: number, decimals?: number): string {
+  // Tiny ranges can require more places than Number.toFixed supports.
+  if (decimals > 15) return String(value);
   if (decimals !== undefined) return value.toFixed(decimals);
 
   return Number.isInteger(value) ? String(value) : String(Number(value.toFixed(2)));

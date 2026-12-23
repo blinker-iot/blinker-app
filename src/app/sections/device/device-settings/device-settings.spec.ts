@@ -5,8 +5,12 @@ import { DeviceSettingsPage } from './device-settings';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { CapacitorWiFiProvAllocationStore } from '../../../core/device-v2/provisioning/wifiprov-allocation-store';
 import { DeviceCardEditor } from '../../../home/device-card-editor.service';
+import { Capacitor } from '@capacitor/core';
+import { CapacitorBleControllerCredentialStore } from '../../../core/device-v2/ble-direct/credential-store';
 import { environment } from 'src/environments/environment';
 import { cloudBetaCapabilities, localCapabilities } from 'src/environments/deployment';
+import { API } from 'src/app/configs/api.config';
+import { readTaskCarrierProfile, type TaskCarrierProfile } from '../../../core/device-v2/tasks/task-carrier-context';
 
 const originalDeployment = environment.deployment;
 beforeEach(() => { environment.deployment = localCapabilities; });
@@ -29,7 +33,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
   const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
   const deviceKey = 'A'.repeat(43);
 
-  function harness(confirmRole = 'confirm', cardEditor?: Partial<DeviceCardEditor>) {
+  function harness(confirmRole = 'confirm', cardEditor?: Partial<DeviceCardEditor>, taskProfile?: TaskCarrierProfile) {
     const device: any = {
       logicalDeviceId,
       credentialVersion: 1,
@@ -53,7 +57,8 @@ describe('DeviceSettingsPage V2 access flow', () => {
       paramMap: new BehaviorSubject<{ get: (name: string) => string | null }>({ get: (name: string) => name === 'id' ? logicalDeviceId : null }),
     };
     const data = {
-      auth: { uuid: 'owner' }, sessionEpoch: 1,
+      auth: { uuid: 'owner', accessToken: 'test' }, sessionEpoch: 1,
+      share: { received: [] as any[] }, forgetReceivedShare: vi.fn(),
       authDataChanged: new BehaviorSubject<void>(undefined),
       deviceDataLoader: new BehaviorSubject(true),
       getDevice: vi.fn(() => device),
@@ -72,10 +77,12 @@ describe('DeviceSettingsPage V2 access flow', () => {
     const users = { getAllInfo: vi.fn().mockResolvedValue(true) };
     const alert = {
       present: vi.fn().mockResolvedValue(undefined),
+      dismiss: vi.fn().mockResolvedValue(true),
       onDidDismiss: vi.fn().mockResolvedValue({ role: confirmRole }),
     };
     const alerts = { create: vi.fn().mockResolvedValue(alert) };
-    const nav = { navigateForward: vi.fn().mockResolvedValue(true) };
+    const nav = { navigateForward: vi.fn().mockResolvedValue(true), navigateRoot: vi.fn() };
+    const sharing = { leaveShare: vi.fn(), listReceived: vi.fn().mockResolvedValue([]) };
     const notice = { showToast: vi.fn().mockResolvedValue(undefined) };
     const cd = { markForCheck: vi.fn() };
     const page = new DeviceSettingsPage(
@@ -86,7 +93,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
       alerts as any,
       nav as any,
       {} as any,
-      {} as any,
+      sharing as any,
       management as any,
       { isAvailable: false } as any,
       notice as any,
@@ -95,10 +102,96 @@ describe('DeviceSettingsPage V2 access flow', () => {
       undefined,
       undefined,
       cardEditor as DeviceCardEditor | undefined,
+      taskProfile,
     );
     page.ngOnInit();
-    return { page, device, data, management, users, alerts, nav, notice, route };
+    return { page, device, data, management, users, alerts, alert, nav, notice, route, sharing };
   }
+
+  it('shows BLE tasks only for the current service, owner and device, and rechecks on tap', () => {
+    const profile = readTaskCarrierProfile({ value: {
+      contract: 'admin-ble-tasks/3', sealed: true,
+      bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: logicalDeviceId, authorityOperation: 1 }],
+    } });
+    const f = harness('confirm', undefined, profile);
+    const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    try {
+      f.device.deviceType = 'ble';
+      f.device.cloudEnabled = false;
+      f.device.config.disabled = false;
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      const entry = timer();
+      expect(entry.disabled).toBe(false);
+      expect(entry.description).toContain('蓝牙');
+      f.data.auth.uuid = 'other';
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      f.data.auth.uuid = 'owner';
+      f.device.config.isShared = true;
+      f.page.selectMenuItem(entry);
+      f.device.config.isShared = false;
+      native.mockReturnValue(false);
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      native.mockReturnValue(true);
+      environment.deployment = { ...localCapabilities, directAccess: false };
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      environment.deployment = localCapabilities;
+      f.device.cloudEnabled = true;
+      expect(timer().disabled).toBe(true);
+      f.page.selectMenuItem(entry);
+      f.device.cloudEnabled = false;
+      f.page.selectMenuItem({ ...entry, route: '/device-manager/other/timer' });
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+      f.page.selectMenuItem(entry);
+      expect(f.nav.navigateForward).toHaveBeenCalledExactlyOnceWith(`/device-manager/${logicalDeviceId}/timer`);
+      environment.deployment = cloudBetaCapabilities;
+      expect(timer().disabled).toBe(true);
+    } finally { native.mockRestore(); f.page.ngOnDestroy(); }
+  });
+
+  it.each(['ble', 'wifi'])('blocks an unsealed BLE binding on a %s card without falling back to Cloud', deviceType => {
+    const profile = readTaskCarrierProfile({ value: {
+      contract: 'admin-ble-tasks/3', sealed: false,
+      bindings: [{ authority: API.BASE_URL, accountId: 'owner', deviceId: logicalDeviceId, authorityOperation: 1 }],
+    } });
+    const f = harness('confirm', undefined, profile);
+    try {
+      f.device.deviceType = deviceType;
+      f.device.cloudEnabled = deviceType !== 'ble';
+      f.device.config.disabled = false;
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      f.data.auth.uuid = 'other';
+      const previous = timer();
+      if (deviceType === 'wifi') {
+        expect(previous.disabled).toBe(false); expect(previous.description).toContain('云端');
+      } else expect(previous.disabled).toBe(true);
+      f.data.auth.uuid = 'owner';
+      const entry = timer();
+      f.page.selectMenuItem(previous);
+      f.page.selectMenuItem({ ...entry, disabled: false, route: `/device-manager/${logicalDeviceId}/timer` });
+      expect.soft(f.nav.navigateForward).not.toHaveBeenCalled();
+      expect(entry.disabled).toBe(true); expect(entry.showChevron).toBe(false);
+      expect(entry.route).toBeUndefined(); expect(entry.description).toContain('蓝牙定时暂不可用');
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('does not open a stale cloud task route when the directory turns off cloud access', () => {
+    const f = harness();
+    try {
+      f.device.deviceType = 'diy';
+      const timer = () => f.page.deviceMenuItems.find(item => item.id === 'timer')!;
+      const previous = timer();
+      expect(previous.disabled).toBe(false);
+      f.device.cloudEnabled = false;
+      expect(timer().disabled).toBe(true);
+      expect(timer().route).toBeUndefined();
+      expect(timer().description).toContain('未启用云端连接');
+      f.page.selectMenuItem(previous);
+      expect(f.nav.navigateForward).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
 
   it('keeps one task entry for ordinary WiFi candidates without promising firmware support or a fixed capacity', () => {
     const f = harness(); f.device.deviceType = 'wifi';
@@ -206,6 +299,18 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
 
+  it('keeps the open alias draft editable when the trimmed device name is unchanged', async () => {
+    const f = harness();
+    await f.page.loadDisplayMetadata();
+    f.page.displayRows[0].displayName = '电源';
+    await f.page.saveName('  Hybrid light  ');
+    expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled();
+    expect(f.notice.showToast).not.toHaveBeenCalled();
+    expect(f.page.canSaveDisplay).toBe(true);
+    expect(f.page.displayRows[0].displayName).toBe('电源');
+    f.page.ngOnDestroy();
+  });
+
   it('renames through V2 CAS and preserves existing shared capability aliases', async () => {
     const f = harness();
     const current = { logicalDeviceId, revision: 3, name: 'Hybrid light', capabilities: [
@@ -215,6 +320,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.saveDisplayMetadataV2).toHaveBeenCalledExactlyOnceWith({ ...current, name: '客厅灯' });
     expect(f.data.updateDeviceV2DisplayMetadata).toHaveBeenCalledWith({ ...current, revision: 4, name: '客厅灯' });
     expect(f.device.config.customName).toBe('客厅灯');
+    expect(f.notice.showToast).not.toHaveBeenCalled();
     f.page.ngOnDestroy();
   });
 
@@ -279,6 +385,67 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled(); f.page.ngOnDestroy();
   });
 
+  it('renders matching catalog aliases immediately but only a current read enables saving', async () => {
+    const f = harness();
+    vi.useFakeTimers();
+    try {
+      const cached = { logicalDeviceId, revision: 1, name: 'Light', capabilities: [
+        { key: 'power', kind: 0, type: 0, displayName: '旧开关', trueLabel: '亮' }] };
+      f.device.displayMetadata = cached;
+      let finish!: (record: typeof cached) => void;
+      f.management.getDisplayMetadataV2.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+      const pending = f.page.loadDisplayMetadata();
+      expect(f.page.displayRows[0]).toMatchObject({ displayName: '旧开关', trueLabel: '亮' });
+      expect(f.page.canSaveDisplay).toBe(false);
+      await vi.advanceTimersByTimeAsync(5500);
+      await pending;
+      expect(f.page.displayBusy).toBe(false);
+      expect(f.page.displayError).toContain('仅供查看');
+      expect(f.page.displayError).not.toContain('保存');
+      await f.page.saveDisplayMetadata();
+      expect(f.management.saveDisplayMetadataV2).not.toHaveBeenCalled();
+      f.management.getDisplayMetadataV2.mockResolvedValueOnce({ ...cached, revision: 3, capabilities: [
+        { key: 'power', kind: 0, type: 0, displayName: '新开关' }] });
+      await f.page.loadDisplayMetadata();
+      finish({ ...cached, revision: 2 });
+      await Promise.resolve();
+      expect(f.page.displayRows[0].displayName).toBe('新开关');
+      expect(f.page.canSaveDisplay).toBe(true);
+      expect(f.data.updateDeviceV2DisplayMetadata).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); f.page.ngOnDestroy(); }
+  });
+
+  it('does not expose an old catalog or a raw server message after access is denied', async () => {
+    const f = harness();
+    f.device.displayMetadata = { logicalDeviceId, revision: 1, name: 'Light', capabilities: [
+      { key: 'power', kind: 0, type: 0, displayName: '旧开关' }] };
+    f.management.getDisplayMetadataV2.mockRejectedValueOnce(new GatewayHttpError({
+      httpStatus: 403, code: 'FORBIDDEN', message: 'raw-device-error' }));
+    await f.page.loadDisplayMetadata();
+    expect(f.page.displayRows).toEqual([]);
+    expect(f.page.displayError).toContain('权限');
+    expect(f.page.displayError).not.toContain('raw-device-error');
+    f.management.getDisplayMetadataV2.mockRejectedValueOnce(new Error('offline'));
+    const retry = f.page.loadDisplayMetadata();
+    expect(f.page.displayRows).toEqual([]);
+    await retry;
+    expect(f.page.canSaveDisplay).toBe(false);
+    f.page.ngOnDestroy();
+  });
+
+  it('retires displayed aliases on removal and does not restore them on a late read', async () => {
+    const f = harness();
+    const pending = f.page.loadDisplayMetadata();
+    f.data.getDevice.mockReturnValue(undefined);
+    f.data.deviceDataLoader.next(true);
+    await pending;
+    expect(f.page.loaded).toBe(false);
+    expect(f.page.displayRows).toEqual([]);
+    expect(f.page.displayBusy).toBe(false);
+    expect(f.data.updateDeviceV2DisplayMetadata).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
   it('fences an old form load after leaving and returning to the same device, including the new busy state', async () => {
     const f = harness();
     let resolveOld!: (value: any) => void, resolveNew!: (value: any) => void;
@@ -315,15 +482,13 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(device.deviceKey).toBeUndefined();
   });
 
-  it.each([
-    [403, 'DEVICE_KEY_RECENT_AUTH_REQUIRED', '请先退出并重新登录'],
-    [503, 'DEVICE_KEY_STEP_UP_UNAVAILABLE', '安全校验暂时不可用'],
-    [403, 'DEVICE_FORBIDDEN', '只有设备所有者'],
-  ])('distinguishes Key reveal errors %s/%s without changing identity or authorization', async (httpStatus, code, hint) => {
+  it('keeps the current identity and device when the owner check rejects a Key read', async () => {
     const f = harness(), original = structuredClone(f.device), originalAuth = f.data.auth;
-    f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({ httpStatus, code, message: 'Rejected' }));
+    f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({
+      httpStatus: 403, code: 'DEVICE_FORBIDDEN', message: 'Rejected',
+    }));
     await f.page.revealKey();
-    expect(f.page.keyError).toContain(hint);
+    expect(f.page.keyError).toContain('只有设备所有者');
     expect(f.page.secretKey).toBe('');
     expect(f.page.keyVisible).toBe(false);
     expect(f.page.keyBusy).toBe(false);
@@ -353,14 +518,29 @@ describe('DeviceSettingsPage V2 access flow', () => {
     f.page.ngOnDestroy();
   });
 
-  it('does not copy a Key after a recent-auth rejection', async () => {
+  it.each(['copyKey', 'showAuthKey'] as const)('does not apply a delayed %s after an account switch', async method => {
+    const f = harness();
+    const copy = vi.spyOn(f.page as any, 'writeClipboard').mockResolvedValue(undefined);
+    const pending = f.page[method]();
+    expect(f.management.revealDeviceKeyV2).toHaveBeenCalledOnce();
+    ++f.data.sessionEpoch;
+    f.data.authDataChanged.next();
+    await pending;
+    expect(f.page.secretKey).toBe('');
+    expect(f.page.displayedAuthKey).toBe('');
+    expect(f.page.keyVisible || f.page.showKey).toBe(false);
+    expect(copy).not.toHaveBeenCalled();
+    f.page.ngOnDestroy();
+  });
+
+  it('does not copy a Key or tell the owner to log out if an older gateway blocks the read', async () => {
     const f = harness(), copy = vi.spyOn(f.page as any, 'writeClipboard');
     f.management.revealDeviceKeyV2.mockRejectedValue(new GatewayHttpError({
       httpStatus: 403, code: 'DEVICE_KEY_RECENT_AUTH_REQUIRED', message: 'Rejected',
     }));
     await f.page.copyKey();
     expect(copy).not.toHaveBeenCalled();
-    expect(f.page.keyError).toContain('请先退出并重新登录');
+    expect(f.page.keyError).toContain('无法读取设备 Key');
     f.page.ngOnDestroy();
   });
 
@@ -371,7 +551,7 @@ describe('DeviceSettingsPage V2 access flow', () => {
     }));
     try {
       await f.page.showAuthKey();
-      expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('请先退出并重新登录'));
+      expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('设备密钥读取失败'));
       expect(log).not.toHaveBeenCalled();
       expect(f.page.showKey).toBe(false);
     } finally { log.mockRestore(); f.page.ngOnDestroy(); }
@@ -385,13 +565,47 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(notice.showToast).toHaveBeenCalledWith('云端授权已撤销，通信清理中；本地权限尚未确认清除');
   });
 
+  it('confirms independent registration removal before waiting for local cleanup and keeps another card explicit', async () => {
+    const f = harness(); f.page.secretKey = deviceKey;
+    let release!: (value: undefined) => void, settled = false;
+    const pending = new Promise<undefined>(resolve => { release = resolve; });
+    const find = vi.spyOn(CapacitorWiFiProvAllocationStore.prototype, 'findDevice').mockReturnValueOnce(pending);
+    f.management.deleteDeviceV2.mockResolvedValue({ data: { brokerCleanupPending: false,
+      realtimeRefreshPending: false, rootDisposition: 'retained_for_other_registration' } });
+    try {
+      const work = (f.page as any).removeOwnedDevice().then((result: boolean) => { settled = true; return result; });
+      await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
+      expect(f.page.secretKey).toBe(''); expect(settled).toBe(false);
+      expect(f.notice.showToast).toHaveBeenCalledWith('设备已移除；同一设备的其它设备卡保留，本地权限尚未确认清除');
+      release(undefined); expect(await work).toBe(true);
+    } finally { release(undefined); find.mockRestore(); f.page.ngOnDestroy(); }
+  });
+
+  it('keeps a confirmed Key rotation when local shared-root invalidation fails', async () => {
+    const f = harness();
+    const native = vi.spyOn(Capacitor, 'isNativePlatform').mockReturnValue(true);
+    const secret = new Uint8Array(32).fill(3);
+    const load = vi.spyOn(CapacitorBleControllerCredentialStore.prototype, 'load').mockResolvedValue({ logicalDeviceId,
+      rootCredentialRef: 'root', cloudContext: { credentialVersion: 1 }, controllerSecret: secret } as any);
+    const invalidate = vi.spyOn(CapacitorBleControllerCredentialStore.prototype, 'invalidateRootReferences').mockRejectedValue(Error('disk'));
+    f.management.rotateDeviceKeyV2.mockResolvedValue({ status: 200, data: { logicalDeviceId,
+      credentialVersion: 2, locator: 'locator-v2', deviceKey: 'B'.repeat(43) } });
+    try {
+      await f.page.refreshKey();
+      expect(invalidate).toHaveBeenCalledExactlyOnceWith('root'); expect(secret.some(Boolean)).toBe(false);
+      expect(f.device.credentialVersion).toBe(2); expect(f.page.secretKey).toBe('B'.repeat(43));
+      expect((f.page as any).rotateIdempotencyKey).toBe('');
+      expect(f.page.keyError).toContain('Key 已刷新'); expect(f.page.keyError).toContain('本机');
+    } finally { load.mockRestore(); invalidate.mockRestore(); native.mockRestore(); f.page.ngOnDestroy(); }
+  });
+
   it('reports local allocation cleanup failure separately from confirmed cloud removal', async () => {
     const { page, management, notice } = harness();
     management.deleteDeviceV2.mockResolvedValue({ data: { brokerCleanupPending: false, realtimeRefreshPending: false } });
     const find = vi.spyOn(CapacitorWiFiProvAllocationStore.prototype, 'findDevice').mockRejectedValue(Error('disk'));
     try {
       expect(await (page as any).removeOwnedDevice()).toBe(true);
-      expect(notice.showToast).toHaveBeenCalledWith('云端授权已撤销，本机配网记录清理未完成；重置设备后再次配网可重试清理');
+      expect(notice.showToast).toHaveBeenCalledWith('设备已移除，本机授权或未决记录待核对；其它设备卡不受影响');
     } finally { find.mockRestore(); }
   });
 
@@ -418,8 +632,9 @@ describe('DeviceSettingsPage V2 access flow', () => {
   });
 
   it.each([false, true])('distinguishes cloud owner removal from shared-member exit: shared=%s', async shared => {
-    const { page, device, alerts, management } = harness();
+    const { page, device, alerts, management, sharing } = harness('cancel');
     device.config.isShared = shared;
+    device.data.shareId = 'legacy_before';
     (page as any).bindDevice();
     await page.showUnbindConfirm();
     const options = alerts.create.mock.calls[0][0];
@@ -427,6 +642,112 @@ describe('DeviceSettingsPage V2 access flow', () => {
     expect(options.buttons[1].text).toBe(shared ? '退出分享' : '移除设备');
     if (!shared) expect(options.message).toContain('仅重启或移除云端记录不代表本地权限已清除');
     expect(management.deleteDeviceV2).not.toHaveBeenCalled();
+    expect(sharing.leaveShare).not.toHaveBeenCalled();
+  });
+
+  it.each(['owner', 'new-grant', 'account', 'device', 'cached-view'])(
+    'does not redirect an open exit confirmation after a change of %s', async change => {
+      const f = harness();
+      f.device.config.isShared = true;
+      f.device.data.shareId = 'before';
+      const remove = vi.spyOn(f.page as any, 'removeOwnedDevice').mockResolvedValue(true);
+      f.alert.present.mockImplementation(async () => {
+        if (change === 'owner') f.device.config.isShared = false;
+        if (change === 'new-grant') f.device.data.shareId = 'new-grant';
+        if (change === 'account') f.data.sessionEpoch++;
+        if (change === 'device') f.device.id = 'other';
+        if (change === 'cached-view') { f.page.ionViewWillLeave(); f.page.ionViewWillEnter(); }
+      });
+      await f.page.showUnbindConfirm();
+      expect(f.alert.present).toHaveBeenCalledOnce();
+      expect(remove).not.toHaveBeenCalled();
+      expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+      expect(f.data.forgetReceivedShare).not.toHaveBeenCalled();
+      expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    },
+  );
+
+  it('binds a shared card exit to the displayed grant and forgets that grant on confirmed success', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.device.data.shareId = 'legacy_before';
+    f.sharing.leaveShare.mockResolvedValue({ logicalDeviceId, share: { shareId: 'legacy_before', state: 'revoked' } });
+    await f.page.showUnbindConfirm();
+    expect(f.alert.onDidDismiss).toHaveBeenCalledOnce();
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_before');
+    expect(f.sharing.listReceived).not.toHaveBeenCalled();
+    expect(f.data.forgetReceivedShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_before');
+    expect(f.nav.navigateRoot).toHaveBeenCalledExactlyOnceWith('/');
+  });
+
+  it('resolves an older shared card without a grant ID before asking for confirmation', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.sharing.listReceived.mockResolvedValue([{ logicalDeviceId, name: 'Desk light',
+      share: { state: 'active', shareId: 'legacy_grant' } }]);
+    f.sharing.leaveShare.mockResolvedValue({ logicalDeviceId, share: { shareId: 'legacy_grant', state: 'revoked' } });
+    await f.page.showUnbindConfirm();
+    expect(f.sharing.listReceived).toHaveBeenCalledBefore(f.alerts.create);
+    expect(f.alerts.create.mock.calls[0][0].subHeader).toBe('Desk light');
+    expect(f.alert.onDidDismiss).toHaveBeenCalledBefore(f.sharing.leaveShare);
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'legacy_grant');
+  });
+
+  it('ignores duplicate exit taps and drops a late grant lookup after switching accounts', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    let release!: (rows: any[]) => void;
+    f.sharing.listReceived.mockReturnValue(new Promise<any[]>(resolve => { release = resolve; }));
+    const first = f.page.showUnbindConfirm();
+    const second = f.page.showUnbindConfirm();
+    f.data.auth.uuid = 'other-account';
+    f.data.sessionEpoch++;
+    release([{ logicalDeviceId, name: 'Desk light', share: { state: 'active', shareId: 'old' } }]);
+    await Promise.all([first, second]);
+    expect(f.sharing.listReceived).toHaveBeenCalledOnce();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not launch the owner action when an owned card becomes shared during confirmation', async () => {
+    const f = harness();
+    const remove = vi.spyOn(f.page as any, 'removeOwnedDevice').mockResolvedValue(true);
+    f.alert.onDidDismiss.mockImplementation(async () => {
+      f.device.config.isShared = true;
+      f.device.data.shareId = 'new';
+      return { role: 'confirm' };
+    });
+    await f.page.showUnbindConfirm();
+    expect(remove).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('does not open a confirmation if no active grant is available for an old card', async () => {
+    const f = harness();
+    f.device.config.isShared = true;
+    await f.page.showUnbindConfirm();
+    expect(f.alerts.create).not.toHaveBeenCalled();
+    expect(f.sharing.leaveShare).not.toHaveBeenCalled();
+    expect(f.notice.showToast).toHaveBeenCalledWith(expect.stringContaining('刷新'));
+  });
+
+  it.each(['replaced', 'wrong-receipt', 'account'])('protects the new card on %s before the exit response', async change => {
+    const f = harness();
+    f.device.config.isShared = true;
+    f.device.data.shareId = 'before';
+    f.sharing.leaveShare.mockImplementation(async () => {
+      if (change === 'replaced') f.device.data.shareId = 'after';
+      if (change === 'account') f.data.sessionEpoch++;
+      return { logicalDeviceId, share: { shareId: change === 'wrong-receipt' ? 'after' : 'before', state: 'revoked' } };
+    });
+    await f.page.showUnbindConfirm();
+    expect(f.sharing.leaveShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'before');
+    if (change === 'replaced') expect(f.data.forgetReceivedShare).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'before');
+    else expect(f.data.forgetReceivedShare).not.toHaveBeenCalled();
+    expect(f.nav.navigateRoot).not.toHaveBeenCalled();
+    expect(f.users.getAllInfo).not.toHaveBeenCalled();
   });
 
   it('unsupported mixed/gateway removal does not pretend the device was removed', async () => {

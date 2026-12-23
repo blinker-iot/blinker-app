@@ -169,3 +169,26 @@ Pending/Unknown的显式入口：
 - 设备433项源码清单在独立目录重建出与上一批实物完全一致的单库ZIP，公开任务入口隔离安装/编译通过；不需要App新接口、MQTT连接或页面改动。详情见设备执行器§10.44和交接说明§5～6。
 - 本批没有新APK、ADB、App回归或部署，不重复累计旧测试结果；任务页仍取认证目录与当前owner授权。两既有测试账号仍分属不同shard，已分享operator实物继续待测。
 - 下一批只评审A1状态触发/持久执行及最小配置职责，不将当前任务列表扩成通用自动化编辑器，也不由手机定时触发设备任务。T2生产发布/其他平台任务/未知根恢复不因交接而自动完成。
+
+## 云定时合并读取测试包
+
+日常包默认按页查询。只有明确选择快照测试包并匹配网关、当前所有者账号和逻辑设备的云定时列表，才会单次请求 `POST /api/v2/devices/{id}/tasks:snapshot`。网关还须单独核验所有权、物理实例及容量。普通读取的 `broker-v1` 响应头仅用于节拍协商。BLE、写操作和新建表单沿用原流程。
+
+合并查询遇到 401 时，只允许带当前设备标记的这条查询加入同一登录会话的续期。即使续期成功也不重放查询，由用户手动刷新。续期等待计入本次查询的 3 秒总期限，超时或离页后不再更新页面。其他管理请求继续沿用各自的续期和重放规则。
+
+沿用项目现有前端构建依赖和预构建资源，在工作树外准备 UTF-8 紧凑 JSON。以下值仅用于本机演示。只填标识和容量，禁止填写密钥、令牌或密码。名单会嵌入所选测试包，构建参数也对本机进程可见，测试包仅供内部使用。
+
+```json
+{"contract":"device-task-snapshot/1","bindings":[{"authority":"http://127.0.0.1:17000","accountId":"fixture","deviceId":"device_test","capacity":4}]}
+```
+
+在 App 根目录执行。预设可选 `local`、`local-device`、`cloud-phone-qa`、`phone-qa-honor`，所有条目的 `authority` 须与预设的网关地址完全相同。使用支持直接导入 TypeScript 的 Node.js 22.18 或更高的 22.x 版本。
+
+```powershell
+$env:BLINKER_CLOUD_TIMER_PROFILE = 'D:\private\timer-snapshot.json'
+$env:BLINKER_CLOUD_TIMER_SHA256 = (Get-FileHash -LiteralPath $env:BLINKER_CLOUD_TIMER_PROFILE -Algorithm SHA256).Hash.ToLowerInvariant()
+node tools/cloud-timer-snapshot.mjs --check local
+node tools/cloud-timer-snapshot.mjs --build local
+```
+
+构建命令输出 `dist/task-snapshot-qa` 下本次生成的独立页面目录，保持 `www` 原样，无同步或安装步骤。原始剩余时间涵盖发送间隔、HTTP、目录指纹校验和回页前的本地记录检查。目录候选只传同会话已确认的键名、类型和 Manifest 中可写属性的键名、类型，缺失时发送空数组让服务端读取。授权失败、超时、目录或表修订对不上时，手动核对后再查询，不自动重发或切回分页。

@@ -1,5 +1,28 @@
 import type { PageWidgetOptionKey, PageWidgetType, PageWidgetVariant } from '../../../core/device-v2/page-widget';
 
+// Run after title resolution and eligibility filtering. Only the displayed
+// choices get a suffix. Never edit a saved title, a shared name or a binding.
+export function distinguishFieldLabels<K extends 'title' | 'label', T extends { key: string } & Record<K, string>>(
+  choices: readonly T[], field: K,
+): (T & { baseLabel?: string })[] {
+  const counts = new Map<string, number>();
+  const visible = (text: string) => text.trim().replace(/\s+/gu, ' ');
+  for (const choice of choices) {
+    const name = visible(choice[field]);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
+  return choices.map(choice => {
+    const name = choice[field];
+    if (counts.get(visible(name)) === 1) return choice;
+    const qualified = name + '（' + choice.key + '）';
+    let label = qualified;
+    // A user-defined title can itself look like a qualified field.
+    for (let n = 2; counts.has(visible(label)); n++) label = qualified + ' · ' + n;
+    counts.set(visible(label), 1);
+    return { ...choice, [field]: label, baseLabel: name };
+  });
+}
+
 export const TYPE_LABELS: Readonly<Record<PageWidgetType, string>> = {
   switch: '开关', button: '按钮', slider: '调节', select: '选择', input: '输入', value: '显示', color: '颜色',
 };
@@ -41,7 +64,7 @@ export const VALUE_LABELS: Readonly<Record<string, string>> = {
   inline: '两侧按钮', split: '底部按钮', sup: '右上', base: '基线',
   line: '折线', area: '面积', bars: '柱形', steps: '阶梯',
   wheel: '色环', swatches: '色板', both: '两者',
-  tiles: '宫格', segmented: '分段', chips: '胶囊', dots: '圆点', segment: '分段', text: '文字', banner: '横幅',
+  tiles: '宫格', segmented: '分段', chips: '胶囊', dropdown: '下拉菜单', dots: '圆点', segment: '分段', text: '文字', banner: '横幅',
   number: '数字', percent: '百分比', duration: '时长', clock: '时钟', bytes: '字节',
 };
 

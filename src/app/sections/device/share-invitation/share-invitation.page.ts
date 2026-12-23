@@ -1,6 +1,7 @@
-import { Component } from '@angular/core';
+import { ChangeDetectorRef, Component, DoCheck, NgZone, OnDestroy, OnInit, signal } from '@angular/core';
 import { DatePipe } from '@angular/common';
 import { ActivatedRoute, Router } from '@angular/router';
+import { Subscription } from 'rxjs';
 
 import {
   IonBackButton,
@@ -14,6 +15,9 @@ import {
   NavController,
 } from '@ionic/angular/standalone';
 import { DeviceV2ShareInvitationService } from 'src/app/core/services/device-v2-share-invitation.service';
+import { invitationPastDeadline, nextInvitationExpiryDelay } from 'src/app/core/device-v2/sharing/invitation-expiry';
+import type { DeviceV2ShareMutation, DeviceV2SharePreview } from 'src/app/core/model/response.model';
+import { AppVisibilityService } from 'src/app/core/services/app-visibility.service';
 import { DataService } from 'src/app/core/services/data.service';
 import { UserService } from 'src/app/core/services/user.service';
 
@@ -34,16 +38,72 @@ import { UserService } from 'src/app/core/services/user.service';
   styleUrls: ['./share-invitation.page.scss'],
 })
 
-export class ShareInvitationPage {
-  opening = false;
-  openError = '';
+export class ShareInvitationPage implements OnInit, DoCheck, OnDestroy {
+  private readonly entry = signal<{ result: DeviceV2ShareMutation; error?: string } | null>(null);
   private leavingForLogin = false;
+  private visit: object | null = {};
+  private watching?: DeviceV2SharePreview;
+  private expiryTimer?: ReturnType<typeof setTimeout>;
+  private visibilitySubscription?: Subscription;
+
+  get previewExpired(): boolean {
+    const { phase, preview } = this.invitation.state();
+    return phase === 'preview' && preview?.state === 'pending' && invitationPastDeadline(preview);
+  }
+
+  get opening(): boolean {
+    const entry = this.entry();
+    return !!entry && !entry.error && entry.result === this.invitation.state().result;
+  }
+
+  get openError(): string {
+    const entry = this.entry();
+    return entry && entry.result === this.invitation.state().result ? entry.error ?? '' : '';
+  }
 
   constructor(public readonly invitation: DeviceV2ShareInvitationService,
     private readonly users: UserService, private readonly data: DataService, private readonly nav: NavController,
-    private readonly route: ActivatedRoute, private readonly router: Router) {}
+    private readonly route: ActivatedRoute, private readonly router: Router,
+    private readonly visibility?: AppVisibilityService, private readonly cd?: ChangeDetectorRef,
+    private readonly zone?: NgZone) {}
+
+  ngOnInit(): void {
+    this.visibilitySubscription = this.visibility?.active.subscribe(active => {
+      this.stopWatching();
+      if (active && this.visit) this.cd?.markForCheck();
+    });
+  }
+
+  ngDoCheck(): void {
+    const { phase, preview } = this.invitation.state();
+    const target = this.visit && this.visibility?.active.value !== false && phase === 'preview'
+      && preview?.state === 'pending' ? preview : undefined;
+    if (target === this.watching) return;
+    this.stopWatching();
+    if (!target) return;
+    this.watching = target;
+    const delay = nextInvitationExpiryDelay([target]);
+    if (delay === undefined) return;
+    const arm = () => setTimeout(() => {
+      this.watching = undefined;
+      this.cd?.markForCheck();
+    }, delay);
+    this.expiryTimer = this.zone ? this.zone.runOutsideAngular(arm) : arm();
+  }
+
+  private stopWatching(): void {
+    clearTimeout(this.expiryTimer);
+    this.expiryTimer = undefined;
+    this.watching = undefined;
+  }
+
+  ngOnDestroy(): void {
+    this.visibilitySubscription?.unsubscribe();
+    this.ionViewWillLeave();
+  }
 
   ionViewWillEnter(): void {
+    this.visit = {};
     this.leavingForLogin = false;
 
     const code = this.route.snapshot.paramMap.get('code');
@@ -52,7 +112,16 @@ export class ShareInvitationPage {
     else void this.invitation.refresh();
   }
 
+  ionViewWillLeave(): void {
+    // Stop automatic entry as soon as the user goes back. The acceptance or
+    // catalog read can finish while Ionic is still animating the transition.
+    this.visit = null;
+    this.stopWatching();
+    this.entry.set(null);
+  }
+
   ionViewDidLeave(): void {
+    this.ionViewWillLeave();
     // An outgoing Ionic page must not clear a new invitation opened during its transition.
     if (!this.leavingForLogin && !/^\/share-invitation(?:\/|\?|$)/.test(this.router.url)) this.invitation.clear();
   }
@@ -68,35 +137,63 @@ export class ShareInvitationPage {
     void this.nav.navigateBack('/share-manager');
   }
 
+  async decline(): Promise<void> {
+    if (!this.visit || this.previewExpired) return;
+    await this.invitation.decline();
+  }
+
   async accept(): Promise<void> {
+    const visit = this.visit;
+    if (!visit || this.previewExpired) return;
+    const { preview } = this.invitation.state();
+    const epoch = this.data.sessionEpoch;
     await this.invitation.accept();
 
-    if (this.invitation.state().result?.share.state === 'active') await this.openDevice();
+    const view = this.invitation.state();
+    if (visit === this.visit && epoch === this.data.sessionEpoch && view.preview === preview && view.result?.share.state === 'active') {
+      await this.openDevice();
+    }
   }
 
   async openDevice(): Promise<void> {
     const result = this.invitation.state().result;
 
-    if (this.opening || result?.share.state !== 'active') return;
+    if (!this.visit || this.opening || result?.share.state !== 'active') return;
 
-    this.opening = true; this.openError = '';
-
+    const entry = { result };
+    this.entry.set(entry);
     const epoch = this.data.sessionEpoch;
+    const current = () => this.entry() === entry && epoch === this.data.sessionEpoch &&
+      this.invitation.state().result === result;
+    let error = '';
 
     try {
       const loaded = await this.users.getAllInfo();
 
-      if (epoch !== this.data.sessionEpoch || this.invitation.state().result !== result) return;
+      if (!current()) return;
 
-      if (!loaded || !this.data.getDevice(result.logicalDeviceId)) {
-        this.openError = '分享已领取，设备列表暂未刷新，请重试进入'; return;
+      // A successful profile refresh can leave an older device catalog in memory.
+      if (!loaded || this.data.deviceLoadError.value) {
+        error = '分享已领取，设备列表暂未刷新，请重试进入';
+        return;
       }
 
-      await this.nav.navigateForward(['/device', result.logicalDeviceId]);
+      const { logicalDeviceId, share } = result;
+      const card = this.data.getDevice(logicalDeviceId);
+      const grant = this.data.share.received.find(item => item.logicalDeviceId === logicalDeviceId)?.share;
+      if (!card?.config?.isShared || card.data?.shareId !== share.shareId || grant?.state !== 'active' ||
+          grant.shareId !== share.shareId || !Number.isSafeInteger(grant.version) || grant.version < share.version) {
+        error = '暂未确认这次分享的权限，请重试或到“分享给我”查看';
+        return;
+      }
 
-      if (this.invitation.state().result === result) this.invitation.clear();
+      const entered = await this.nav.navigateForward(['/device', logicalDeviceId]);
+      if (!entered) error = '分享已领取，暂时无法进入设备，请重试';
+      else if (current()) this.invitation.clear();
     } catch {
-      if (epoch === this.data.sessionEpoch) this.openError = '分享已领取，暂时无法进入设备，请重试';
-    } finally { this.opening = false; }
+      error = '分享已领取，暂时无法进入设备，请重试';
+    } finally {
+      if (this.entry() === entry) this.entry.set(current() && error ? { result, error } : null);
+    }
   }
 }

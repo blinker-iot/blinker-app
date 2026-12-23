@@ -4,6 +4,7 @@
 
 export const PAGE_WIDGET_TYPES = ['switch', 'button', 'slider', 'select', 'input', 'value', 'color'] as const;
 export type PageWidgetType = typeof PAGE_WIDGET_TYPES[number];
+export const PAGE_WIDGET_TITLE_MAX_BYTES = 64;
 
 // The first variant of each type is its default. Each variant is one component
 // of the 「Blinker 控件库」 design (docs/2026-10-10/设备组件库设计稿.html);
@@ -88,7 +89,7 @@ export type PageWidgetFormat = typeof PAGE_WIDGET_FORMATS[number];
 
 // Every value any variant offers for `style`; each variant uses its own subset.
 export const PAGE_WIDGET_STYLES = [
-  'tiles', 'segmented', 'chips', 'bars', 'dots', 'segment', 'ring', 'bar', 'text', 'dot', 'pill', 'banner',
+  'tiles', 'segmented', 'chips', 'dropdown', 'bars', 'dots', 'segment', 'ring', 'bar', 'text', 'dot', 'pill', 'banner',
 ] as const;
 export type PageWidgetStyle = typeof PAGE_WIDGET_STYLES[number];
 
@@ -283,7 +284,7 @@ export const VARIANT_OPTION_VALUES: Readonly<Partial<Record<PageWidgetVariant, P
   ring: { shape: ['ring', 'half', 'segments'] },
   toggle: { size: ['sm', 'md', 'lg'] },
   number: { size: ['md', 'lg', 'xl'] },
-  mode: { style: ['tiles', 'segmented', 'chips'] },
+  mode: { style: ['tiles', 'segmented', 'chips', 'dropdown'] },
   levels: { style: ['bars', 'dots', 'segment'] },
   timer: { style: ['ring', 'bar', 'text'] },
   status: { style: ['dot', 'pill', 'banner'] },

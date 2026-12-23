@@ -1,0 +1,213 @@
+import { TestBed } from '@angular/core/testing';
+import { DataService } from '../../core/services/data.service';
+import { ImportedLayoutComponent } from './imported-layout';
+import { originalDraftKey } from './original-draft';
+import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
+import { OriginalLayoutPasteComponent } from './original-layout-paste.component';
+import { parseOriginalLayoutPaste } from './original-layout-paste';
+
+const pasted = { dashboard: [
+  { type: 'btn', key: 'new-button', t0: '<img src=x onerror=alert(1)>', x: 0, y: 0, cols: 2, rows: 2, lstyle: 0, mode: 0 },
+] };
+
+describe('original layout paste preview and confirmation', () => {
+  afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+
+  async function mount() {
+    await TestBed.configureTestingModule({ imports: [OriginalLayoutPasteComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(OriginalLayoutPasteComponent);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const confirmed = vi.fn();
+    fixture.componentInstance.confirmed.subscribe(confirmed);
+    const input = (text: string) => {
+      const area = root.querySelector<HTMLTextAreaElement>('.paste-source')!;
+      area.value = text; area.dispatchEvent(new Event('input', { bubbles: true })); fixture.detectChanges();
+    };
+    const click = (selector: string) => { root.querySelector<HTMLButtonElement>(selector)!.click(); fixture.detectChanges(); };
+    return { fixture, root, confirmed, input, click };
+  }
+
+  it('parses and previews escaped data without saving, then confirms at most once and retains JSON', async () => {
+    const t = await mount();
+    t.input(JSON.stringify(pasted)); t.click('.parse-paste');
+    expect(t.confirmed).not.toHaveBeenCalled();
+    expect(t.fixture.componentInstance.pendingInput).toBe(true);
+    expect(localStorage.length).toBe(0);
+    expect(t.root.querySelector('img')).toBeNull();
+    expect(t.root.querySelector('ul')!.textContent).toContain(pasted.dashboard[0].t0);
+    const json = t.root.querySelector<HTMLTextAreaElement>('.parsed-json')!;
+    expect(json.readOnly).toBe(true); expect(JSON.parse(json.value)).toEqual(pasted);
+    t.click('.confirm-paste');
+    expect(t.confirmed).toHaveBeenCalledOnce();
+    expect(t.fixture.componentInstance.pendingInput).toBe(false);
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.root.querySelector<HTMLTextAreaElement>('.parsed-json')!.value).toBe(json.value);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('keeps the decoded JSON when cancelling, without emitting a replacement', async () => {
+    const t = await mount(); t.input(JSON.stringify(pasted)); t.click('.parse-paste'); t.click('.cancel-paste');
+    expect(t.confirmed).not.toHaveBeenCalled();
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    expect(t.root.querySelector<HTMLTextAreaElement>('.parsed-json')!.value).toContain('new-button');
+  });
+
+  it('retires a previous preview on new input and rejects corruption without replacing it', async () => {
+    const t = await mount(); t.input(JSON.stringify(pasted)); t.click('.parse-paste');
+    t.input('{broken');
+    expect(t.root.querySelector('.confirm-paste')).toBeNull();
+    t.click('.parse-paste');
+    expect(t.root.querySelector('[role="alert"]')!.textContent).toContain('未更改');
+    expect(t.root.textContent).toContain('上次解析结果');
+    expect(t.confirmed).not.toHaveBeenCalled();
+  });
+});
+
+describe('paste into the real original layout draft', () => {
+  afterEach(() => { localStorage.clear(); TestBed.resetTestingModule(); });
+
+  function fixture() {
+    const data = { auth: { uuid: 'paste-owner', accessToken: 'controlled' }, sessionEpoch: 2 };
+    TestBed.configureTestingModule({ providers: [{ provide: DataService, useValue: data }] });
+    const record = { sourceCollection: 'devices' as const, sourceId: 'b'.repeat(24), snapshot: {
+      displayName: 'original', layout: { format: 'layouter', data: { config: {}, dashboard: [
+        { type: 'tex', key: 'old', t0: '原资料', x: 0, y: 0, cols: 2, rows: 1, lstyle: 0 },
+      ] } },
+    } };
+    const create = () => {
+      const page = TestBed.runInInjectionContext(() => new ImportedLayoutComponent());
+      page.record = record; page.ngOnChanges({ record: {} as never }); return page;
+    };
+    return { data, record, create, page: create(), key: originalDraftKey(record, data.auth)! };
+  }
+
+  it('does not save during confirmation, restores cancelled edits, and saves only on the existing Save action', () => {
+    const f = fixture(), original = JSON.stringify(f.record);
+    const preview = parseOriginalLayoutPaste(JSON.stringify(pasted));
+    f.page.edit(); f.page.applyPastedLayout(preview);
+    expect(f.page.cells[0].widget.key).toBe('new-button');
+    expect(localStorage.getItem(f.key)).toBeNull(); expect(JSON.stringify(f.record)).toBe(original);
+    f.page.cancel(); expect(f.page.cells[0].widget.key).toBe('old');
+    expect(localStorage.getItem(f.key)).toBeNull();
+    f.page.edit(); f.page.applyPastedLayout(preview); f.page.save();
+    expect(f.create().cells[0].widget).toMatchObject({ key: 'new-button', t0: pasted.dashboard[0].t0 });
+    expect(JSON.stringify(f.record)).toBe(original);
+  });
+
+  it('keeps Zipson captions, icons, colours and a chosen background after confirming, saving and reopening', () => {
+    const f = fixture();
+    const paste = new OriginalLayoutPasteComponent();
+    paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const source = '|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨¨tex1¨¨手动¨¨icon¨¨fal fa-leaf¨¨color¨¨#338855¨¨cmd¨¨do-not-copy¨}÷';
+    paste.change(source);
+    paste.parse();
+    const expected = { t0: '工作模式', t1: '手动', ico: 'fal fa-leaf', clr: '#338855' };
+    expect(paste.candidate?.document.dashboard[0]).toMatchObject(expected);
+    expect(JSON.parse(paste.json)[0]).not.toHaveProperty('t0');
+    f.page.edit();
+    f.page.openBackground();
+    const skin = { ...f.page.skin, background: { img: 'https://example.com/custom-background.jpg', isFull: true } };
+    f.page.finishBackground(skin);
+    paste.confirm();
+    expect(f.page.cells[0].widget).toMatchObject(expected);
+    expect(localStorage.getItem(f.key)).toBeNull();
+    f.page.save();
+    expect(localStorage.getItem(f.key)).not.toContain('do-not-copy');
+    const reopened = f.create();
+    expect(reopened.skin).toEqual(skin);
+    expect(reopened.cells[0].widget).toMatchObject(expected);
+    expect(reopened.cells[0].widget).not.toHaveProperty('cmd');
+  });
+
+  it('cancels independent ZIPSON and picture previews, then persists only the confirmed choices on reopen', () => {
+    const f = fixture();
+    const paste = new OriginalLayoutPasteComponent();
+    paste.confirmed.subscribe(candidate => f.page.applyPastedLayout(candidate));
+    const openPicture = () => {
+      f.page.openBackground();
+      const picker = new OriginalBackgroundPickerComponent();
+      picker.skin = f.page.skin;
+      picker.preview.subscribe(value => f.page.skin = value);
+      picker.cancelled.subscribe(() => f.page.finishBackground());
+      picker.confirmed.subscribe(value => f.page.finishBackground(value));
+      return picker;
+    };
+    f.page.edit();
+    const first = openPicture();
+    first.custom('https://example.com/garden.jpg');
+    first.confirm();
+    const chosen = f.page.skin;
+    expect(chosen.background.img).toBe('https://example.com/garden.jpg');
+    paste.change('{¨config¨{¨background¨{¨img¨¨https://example.com/from-file.jpg¨}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨mode¨¨tex¨¨工作模式¨}÷}');
+    paste.parse();
+    expect(paste.candidate?.document.dashboard[0].key).toBe('mode');
+    paste.cancel();
+    expect(f.page.cells[0].widget.key).toBe('old');
+    expect(f.page.skin).toEqual(chosen);
+    paste.parse();
+    paste.confirm();
+    expect(f.page.skin).toEqual(chosen);
+    const second = openPicture();
+    second.custom('https://example.com/preview.jpg');
+    second.applyCustom();
+    expect(f.page.skin.background.img).toBe('https://example.com/preview.jpg');
+    second.cancel();
+    expect(f.page.skin).toEqual(chosen);
+    expect(localStorage.getItem(f.key)).toBeNull();
+    f.page.save();
+    const reopened = f.create();
+    expect(reopened.skin).toEqual(chosen);
+    expect(reopened.cells[0].widget).toMatchObject({ key: 'mode', t0: '工作模式' });
+    expect(localStorage.getItem(f.key)).not.toMatch(/from-file|preview\.jpg/);
+  });
+
+  it('respects display precedence, explicit blanks and zero without promoting chart aliases', () => {
+    const f = fixture();
+    const preview = parseOriginalLayoutPaste(JSON.stringify([
+      { type: 'tex', t0: '', tex: 'old', t1: '', tex1: 'old', ico: '', icon: 'fal fa-leaf', clr: 0, col: '#fff' },
+      { type: 'num', text: '温度', unit: '°C', col: '#abc', color: '#fff' },
+      { type: 'tab', tex: '状态', text: 'old', tex2: '开', icon2: 'fal fa-power-off', t3: '', tex3: 'old' },
+      { type: 'cha', tex: 'old', color: '#fff' },
+    ]));
+    f.page.edit();
+    f.page.applyPastedLayout(preview);
+    f.page.save();
+    const [label, number, tabs, chart] = f.create().cells.map(c => c.widget);
+    expect(label).toMatchObject({ t0: '', t1: '', ico: '', clr: 0 });
+    expect(number).toMatchObject({ t0: '温度', uni: '°C', clr: '#abc' });
+    expect(tabs).toMatchObject({ t0: '状态', t2: '开', ico2: 'fal fa-power-off', t3: '' });
+    expect(chart).not.toHaveProperty('t0');
+    expect(chart).not.toHaveProperty('clr');
+  });
+
+  it('preserves the previous saved draft when a replacement is cancelled or storage rejects it', () => {
+    const f = fixture(); f.page.edit(); f.page.cells[0].widget['t0'] = '已保存的修改'; f.page.save();
+    const stored = localStorage.getItem(f.key);
+    f.page.edit(); f.page.applyPastedLayout(parseOriginalLayoutPaste(JSON.stringify(pasted))); f.page.cancel();
+    expect(localStorage.getItem(f.key)).toBe(stored);
+    f.page.edit(); f.page.applyPastedLayout(parseOriginalLayoutPaste(JSON.stringify(pasted)));
+    // test-setup installs MemoryStorage rather than the DOM Storage instance.
+    // Intercept the actual persistence port and prove this save reached it.
+    const save = vi.spyOn(localStorage, 'setItem').mockImplementation(() => { throw Error('quota'); });
+    try {
+      f.page.save();
+      expect(save).toHaveBeenCalledExactlyOnceWith(f.key, expect.any(String));
+    } finally { save.mockRestore(); }
+    expect(f.page.editing).toBe(true); expect(localStorage.getItem(f.key)).toBe(stored);
+    expect(f.page.status).toContain('未能保存到本机');
+    expect(f.create().cells[0].widget['t0']).toBe('已保存的修改');
+  });
+
+  it.each(['account', 'readonly', 'preview', 'disabled', 'closed'])('rejects stale confirmation after %s', reason => {
+    const f = fixture(); f.page.edit(); const before = f.page.cells;
+    if (reason === 'account') f.data.sessionEpoch++;
+    if (reason === 'readonly') f.page.editable = false;
+    if (reason === 'preview') Object.assign(f.record, { previewOnly: true });
+    if (reason === 'disabled') Object.assign(f.record.snapshot, { disabled: true });
+    if (reason === 'closed') f.page.cancel();
+    const current = reason === 'closed' ? f.page.cells : before;
+    f.page.applyPastedLayout(parseOriginalLayoutPaste(JSON.stringify(pasted)));
+    expect(f.page.cells).toBe(current); expect(localStorage.getItem(f.key)).toBeNull();
+  });
+});

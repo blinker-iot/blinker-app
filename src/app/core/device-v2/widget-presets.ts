@@ -1,6 +1,6 @@
 import type { PageWidgetOptions, PageWidgetType, PageWidgetVariant } from './page-widget';
 import type { DeviceUiEndpoint } from './device-ui.port';
-import { variantsFor } from './page-layout';
+import { variantsFor } from './page-widget-bindings';
 
 export interface WidgetPreset {
   type: PageWidgetType;
@@ -348,6 +348,12 @@ export const WIDGET_PRESETS = {
     type: 'input', variant: 'text',
     width: 8, height: 2,
     options: { icon: 'terminal', actionText: '发送', multiline: true },
+  },
+
+  'mode-dropdown': {
+    type: 'select', variant: 'mode',
+    width: 4, height: 1,
+    options: { style: 'dropdown' },
   },
 } as const satisfies Record<string, WidgetPreset>;
 

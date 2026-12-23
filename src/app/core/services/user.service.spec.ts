@@ -43,6 +43,7 @@ describe('UserService API contracts', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     httpTesting.verify();
     vi.restoreAllMocks();
   });
@@ -56,9 +57,77 @@ describe('UserService API contracts', () => {
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ data: { devices: present ? [{ logicalDeviceId: 'ble_one', name: 'Sensor',
       deviceType: 'ble', cloudEnabled: true, state: 'active' }] : [] } });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
   }
+
+  const owner = { logicalDeviceId: 'owned', name: 'Sensor', deviceType: 'ble', cloudEnabled: true, state: 'active' };
+  const guest = { ...owner, logicalDeviceId: 'guest', tenantId: 'lab', cloudReachable: null,
+    cloudLastSeenAt: null, manifestRevision: null, manifestFingerprint: null, manifestUpdatedAt: null,
+    share: { shareId: 'grant', role: 'operator', version: 1, createdAt: 1, updatedAt: 1,
+      state: 'active', commandEndpointKeys: null, canEditConsole: true } };
+
+  function respondToProfile(requests: ReturnType<typeof inventoryRequests>) {
+    requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
+  }
+
+  it.each(['partial', 'truncated', 'unavailable'])('retains only verified owned cards for %s shared inventory', async kind => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [], [guest] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    if (kind === 'unavailable') requests.shared.flush({}, { status: 503, statusText: 'Unavailable' });
+    else if (kind === 'partial') requests.shared.flush({ status: 200, data: { devices: [guest] } },
+      { status: 206, statusText: 'Partial Content' });
+    else requests.shared.flush({ status: 200, data: { devices: [guest], nextCursor: 'another' } });
+    await expect(loading).resolves.toBe(true);
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.share.received).toEqual([]);
+    expect(dataService.ownedDeviceCount).toBe(1);
+    expect(dataService.configLoadError.value).toBeTruthy();
+    expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
+      row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+  it('keeps a previous owned card and quota on incomplete owner lookup', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [owner] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.shared.flush({ status: 200, data: { devices: [] } });
+    requests.owned.flush({ status: 200, data: { devices: [], pagination: { totalCount: 1 } } });
+    await loading;
+    expect(dataService.deviceLoadError.value).toBeTruthy();
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.ownedDeviceCount).toBe(1);
+  });
+
+  it('applies verified share removals even during an owner outage without replacing the live owner', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [owner] as any, [guest] as any);
+    const existing = dataService.getDevice('owned');
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.owned.flush({}, { status: 503, statusText: 'Unavailable' });
+    requests.shared.flush({ status: 200, data: { devices: [{ ...guest, logicalDeviceId: 'other' }] } });
+    await loading;
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.getDevice('owned')).toBe(existing);
+    expect(dataService.ownedDeviceCount).toBe(1);
+    expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })?.map(row =>
+      row.device.logicalDeviceId)).toEqual(['owned']);
+  });
+
+  it('does not reintroduce a removed grant while the owner lookup is still pending', async () => {
+    dataService.loadGatewayData({ id: 'legacy-uuid' } as any, [], [guest] as any);
+    const loading = service.getAllInfo(), requests = inventoryRequests();
+    respondToProfile(requests);
+    requests.shared.flush({ status: 200, data: { devices: [guest] } });
+    dataService.removeReceivedShareCard('guest', 'grant');
+    requests.owned.flush({ status: 200, data: { devices: [owner] } });
+    await loading;
+    expect(dataService.device.list).toEqual(['owned']);
+    expect(dataService.share.received).toEqual([]);
+  });
 
   it.each(['logout', 'account-switch'])('does not refill a successor after a late inventory %s', async action => {
     const loading = service.getAllInfo(), requests = inventoryRequests();
@@ -81,12 +150,31 @@ describe('UserService API contracts', () => {
     expect(loadDeviceCatalog({ authority: API.BASE_URL, accountId: 'legacy-uuid' })).toEqual([]);
   });
 
+  it('cancels a stalled inventory refresh and keeps the current list until a verified empty replacement', async () => {
+    vi.useFakeTimers();
+    const initial = service.getAllInfo();
+    flushInventory(inventoryRequests(), true);
+    await initial;
+    const loading = service.getAllInfo(), pending = inventoryRequests();
+    pending.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
+    await vi.advanceTimersByTimeAsync(8_000);
+    await loading;
+    expect(pending.owned.cancelled && pending.shared.cancelled && pending.regions.cancelled).toBe(true);
+    expect(dataService.deviceLoadError.value).toMatchObject({ name: 'TimeoutError' });
+    expect(dataService.device.list).toEqual(['ble_one']);
+    const retry = service.getAllInfo();
+    flushInventory(inventoryRequests(), false);
+    await retry;
+    expect(dataService.device.list).toEqual([]);
+    expect(dataService.deviceLoadError.value).toBeNull();
+  });
+
   it('keeps the device inventory usable when optional region metadata is unavailable', async () => {
     const loading = service.getAllInfo(), requests = inventoryRequests();
     requests.regions.flush({ message: 'Unavailable' }, { status: 503, statusText: 'Unavailable' });
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ data: { devices: [] } });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.configLoadError.value).toMatchObject({ status: 503 });
     expect(dataService.auth?.uuid).toBe('legacy-uuid');
@@ -99,7 +187,7 @@ describe('UserService API contracts', () => {
     const loading = service.getAllInfo(), requests = inventoryRequests();
     requests.user.flush({ data: { id: 'legacy-uuid', nickname: 'User' } });
     requests.owned.flush({ message: 'Unavailable' }, { status: 503, statusText: 'Unavailable' });
-    requests.shared.flush({ data: { devices: [] } });
+    requests.shared.flush({ status: 200, data: { devices: [] } });
     requests.regions.flush({ data: { revision: 0, order: [], rooms: {} } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.deviceLoadError.value).toMatchObject({ status: 503 });
@@ -116,6 +204,7 @@ describe('UserService API contracts', () => {
         id: 'user-1',
         nickname: 'Person',
         email: 'person@example.com',
+        email_is_virtual: true,
         phone: null,
         avatar: null,
         subscription_plan: {
@@ -151,6 +240,7 @@ describe('UserService API contracts', () => {
       status: 200,
       data: { devices: [{
         logicalDeviceId: 'device_shared',
+        cloudEnabled: true,
         tenantId: 'tenant-shared',
         name: 'Shared lamp',
         deviceType: 'diy',
@@ -175,6 +265,7 @@ describe('UserService API contracts', () => {
     httpTesting.expectOne(API.ACCOUNT.REGIONS).flush({ data: { revision: 0, order: [], rooms: {} } });
     await expect(loading).resolves.toBe(true);
     expect(dataService.user.id).toBe('user-1');
+    expect(dataService.user.emailIsVirtual).toBe(true);
     expect(dataService.device.list).toEqual([deviceId, 'device_shared']);
     expect(dataService.ownedDeviceCount).toBe(1);
     expect(dataService.device.dict['device_shared'].config.isShared).toBe(true);
@@ -266,41 +357,40 @@ describe('UserService API contracts', () => {
     await expect(cancellation).resolves.toBe(true);
   });
 
-  it('requests an account-deletion code with an exact empty body', async () => {
-    const codeInfo = service.requestAccountDeletionCode();
-    const request = httpTesting.expectOne(API.ACCOUNT.DELETION_CODE);
-
-    expect(request.request.method).toBe('POST');
-    expect(request.request.body).toEqual({});
-    expect(Object.keys(request.request.body)).toEqual([]);
-    httpTesting.expectNone(API.AUTH.EMAIL_CODE);
-    httpTesting.expectNone(API.AUTH.EMAIL_LOGIN);
-    request.flush({
-      status: 200,
-      errorCode: null,
-      errorMessage: null,
-      data: {
-        purpose: 'account_deletion',
-        expiresIn: 125,
-        maskedEmail: 'p***@example.com',
-      },
-    });
-
-    await expect(codeInfo).resolves.toEqual({
-      purpose: 'account_deletion',
-      expiresIn: 125,
-      maskedEmail: 'p***@example.com',
-    });
+  it('requests current and new email codes and only supplies a current code for real mailboxes', async () => {
+    const email = 'next@example.com';
+    for (const target of ['current', undefined] as const) {
+      const sending = service.requestEmailChangeCode(email, target);
+      const request = httpTesting.expectOne({ url: API.AUTH.EMAIL_CHANGE_CODE, method: 'POST' });
+      expect(request.request.body).toEqual({ new_email: email, ...(target ? { target } : {}) });
+      request.flush({ status: 200, data: null });
+      await sending;
+      const binding = service.bindEmail(email, '123456', target ? '654321' : undefined);
+      const change = httpTesting.expectOne({ url: API.AUTH.EMAIL_CHANGE, method: 'POST' });
+      expect(change.request.body).toEqual({
+        new_email: email, code: '123456', ...(target ? { current_email_code: '654321' } : {}),
+      });
+      change.flush({ status: 200, data: { email } });
+      await binding;
+    }
   });
 
-  it('sends the complete D-code and leaves local cleanup to logout after 200', async () => {
+  it('does not report an old email change as successful after account replacement', async () => {
+    const email = 'next@example.com';
+    const change = service.bindEmail(email, '123456');
+    dataService.auth = { ...dataService.auth!, accessToken: 'other-account' };
+    httpTesting.expectOne(API.AUTH.EMAIL_CHANGE).flush({ status: 200, data: { email } });
+    await expect(change).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+  });
+
+  it('sends the exact confirmation and leaves local cleanup to logout after 200', async () => {
     const clearData = vi.spyOn(dataService, 'clearBlinkerData');
     const expireAuth = vi.spyOn(dataService.authDataExpire, 'next');
-    const cancellation = service.cancelBlinkerAccount('D-123456');
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
     const request = httpTesting.expectOne(API.ACCOUNT.ROOT);
 
     expect(request.request.method).toBe('DELETE');
-    expect(request.request.body).toEqual({ code: 'D-123456' });
+    expect(request.request.body).toEqual({ confirmation: '我确认要注销' });
     httpTesting.expectNone(API.AUTH.EMAIL_LOGIN);
     request.flush({
       account: {
@@ -324,15 +414,22 @@ describe('UserService API contracts', () => {
     expect(dataService.auth?.accessToken).toBe('access-token');
   });
 
-  it('rejects a login-style six-digit code without sending a DELETE', async () => {
-    await expect(service.cancelBlinkerAccount('123456')).rejects.toMatchObject({
-      code: 'ACCOUNT_DELETION_CODE_INVALID',
+  it('rejects an inexact confirmation without sending a DELETE', async () => {
+    await expect(service.cancelBlinkerAccount(' 我确认要注销')).rejects.toMatchObject({
+      code: 'ACCOUNT_DELETION_CONFIRMATION_INVALID',
     });
     httpTesting.expectNone(API.ACCOUNT.ROOT);
   });
 
+  it('rejects a successful DELETE from a previous session', async () => {
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
+    dataService.auth = { ...dataService.auth!, accessToken: 'other-account' };
+    httpTesting.expectOne(API.ACCOUNT.ROOT).flush({ account: { status: 'deleted' } });
+    await expect(cancellation).rejects.toMatchObject({ code: 'AUTH_SESSION_CHANGED' });
+  });
+
   it('does not accept a deleted body from a non-200 DELETE response', async () => {
-    const cancellation = service.cancelBlinkerAccount('D-123456');
+    const cancellation = service.cancelBlinkerAccount('我确认要注销');
     httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
       {
         account: {
@@ -354,7 +451,7 @@ describe('UserService API contracts', () => {
   it('preserves the session and permits retrying the same DELETE after failure', async () => {
     const clearData = vi.spyOn(dataService, 'clearBlinkerData');
     const expireAuth = vi.spyOn(dataService.authDataExpire, 'next');
-    const firstAttempt = service.cancelBlinkerAccount('D-654321');
+    const firstAttempt = service.cancelBlinkerAccount('我确认要注销');
     httpTesting.expectOne(API.ACCOUNT.ROOT).flush(
       {
         status: 409,
@@ -369,9 +466,9 @@ describe('UserService API contracts', () => {
     expect(expireAuth).not.toHaveBeenCalled();
     expect(dataService.auth?.accessToken).toBe('access-token');
 
-    const retry = service.cancelBlinkerAccount('D-654321');
+    const retry = service.cancelBlinkerAccount('我确认要注销');
     const retryRequest = httpTesting.expectOne(API.ACCOUNT.ROOT);
-    expect(retryRequest.request.body).toEqual({ code: 'D-654321' });
+    expect(retryRequest.request.body).toEqual({ confirmation: '我确认要注销' });
     retryRequest.flush({
       account: {
         accountId: 'user-1',

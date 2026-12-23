@@ -1,12 +1,13 @@
-import { HttpClient } from '@angular/common/http';
+import { HttpClient, HttpContext } from '@angular/common/http';
 import { Inject, Injectable } from '@angular/core';
-import { firstValueFrom } from 'rxjs';
+import { firstValueFrom, timeout } from 'rxjs';
 import { getServiceRegion, ServiceRegion } from '../../configs/service-region.config';
 import { DEVICE_CONSOLE_API_BASE } from '../device-v2/console-host';
 import { CustomPanelDocument, PanelMode, parseCustomPanel } from '../device-v2/custom-panel';
 import { PageLayout, parsePageLayout } from '../device-v2/page-layout';
 import { BlinkerDevice } from '../model/device.model';
 import { DeviceV2PageLayoutRecord } from './device-v2-page-layout.service';
+import { GATEWAY_NO_AUTH_REPLAY } from '../injectable/server.interceptor';
 
 export interface DeviceConsole {
   logicalDeviceId: string;
@@ -60,6 +61,11 @@ export function canEditConsole(device?: BlinkerDevice): boolean {
   return !!device && (!device.config.isShared || device.config.canEditConsole === true);
 }
 
+export function consoleWriteConflict(error: unknown): boolean {
+  return ['DEVICE_CONSOLE_CONFLICT', 'DEVICE_CONSOLE_OWNER_CHANGED', 'DEVICE_CONSOLE_EDIT_FORBIDDEN',
+    'DEVICE_V2_PAGE_LAYOUT_MANIFEST_STALE'].includes((error as { code?: string })?.code || '');
+}
+
 export function parseConsoleLink(value?: string | null): string | null {
   if (typeof value !== 'string') return null;
 
@@ -90,8 +96,23 @@ export function consoleLayout(record: DeviceConsole): DeviceV2PageLayoutRecord |
     : null;
 }
 
+// Inventory refresh replaces the device wrapper while keeping its live config.
+// Track the object that a late poll could mutate, never the persisted device ID alone.
+const installedRevisions = new WeakMap<BlinkerDevice['config'], { id: string; revision: number }>();
+export function installedConsoleRevision(device: BlinkerDevice): number | undefined {
+  const current = installedRevisions.get(device.config);
+  return current && current.id === (device.id || device.deviceName) ? current.revision : undefined;
+}
+
 export function installConsole(device: BlinkerDevice, record: DeviceConsole): void {
   if ((device.id || device.deviceName) !== record.logicalDeviceId) throw new Error('控制台设备不匹配');
+
+  // A new permission check can legitimately carry the same layout revision.
+  // Reject an older layout before touching config, permissions or the editor's base.
+  const installed = installedConsoleRevision(device);
+  if (installed !== undefined && record.revision < installed) {
+    throw Object.assign(new Error('界面已在其他位置更新，请重新读取后确认。'), { code: 'DEVICE_CONSOLE_CONFLICT' });
+  }
 
   Object.assign(device.config, record.uiConfig, { canEditConsole: record.capabilities.canEditConsole });
 
@@ -101,6 +122,7 @@ export function installConsole(device: BlinkerDevice, record: DeviceConsole): vo
   device.config.hiddenEndpointKeys = record.uiConfig.hiddenEndpointKeys ?? [];
   device.data.canCommand = record.capabilities.canCommand;
   device.data.commandEndpointKeys = record.capabilities.commandEndpointKeys;
+  installedRevisions.set(device.config, { id: record.logicalDeviceId, revision: record.revision });
 }
 
 @Injectable({ providedIn: 'root' })
@@ -116,16 +138,23 @@ export class DeviceConsoleService {
   }
 
   async get(id: string): Promise<DeviceConsole> {
-    const result = await firstValueFrom(this.http.get<{ data: DeviceConsole }>(this.consoleUrl(id)));
+    const result = await firstValueFrom(this.http.get<{ data: DeviceConsole }>(this.consoleUrl(id))
+      .pipe(timeout({ first: 8000 })));
 
     return this.record(result.data, id);
   }
 
   async save(
     id: string,
-    change: { layout?: PageLayout; uiConfig?: DeviceConsole['uiConfig'] }
+    change: { layout?: PageLayout; uiConfig?: DeviceConsole['uiConfig'] },
+    expectedRevision: number,
   ): Promise<DeviceConsole> {
-    const response = await firstValueFrom(this.http.put<{ data: DeviceConsole }>(this.consoleUrl(id), change));
+    if (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
+      throw new Error('DEVICE_CONSOLE_REVISION_REQUIRED');
+    }
+    const response = await firstValueFrom(this.http.put<{ data: DeviceConsole }>(this.consoleUrl(id),
+      { ...change, expectedRevision }, { context: new HttpContext().set(GATEWAY_NO_AUTH_REPLAY, true) })
+      .pipe(timeout({ first: 8000 })));
 
     return this.record(response.data, id);
   }

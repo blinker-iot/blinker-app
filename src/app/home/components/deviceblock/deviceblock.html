@@ -1,11 +1,51 @@
+@let readings = automaticMetrics;
+@let compact = linkedReading;
+@let power = linkedPower;
+@let powered = !!power && canControl && power.field?.value === true;
 <article
   #cardElement
   class="device-card"
+  [class.legacy-linked]="!!linkedArtwork"
+  [class.legacy-power]="!!power"
+  [class.power-on]="powered"
+  [class.automatic]="readings.length > 0"
   [class.wide]="wide"
   [class.status-offline]="status === 'offline'"
   [class.status-reachable]="status === 'reachable'"
   [class.status-ready]="status === 'ready'"
 >
+  @if (linkedArtwork; as art) {
+    @let customImage = linkedImageOverride;
+    <app-legacy-device-face [name]="displayName" [image]="customImage ? '' : art.image"
+      [class.with-power]="!!power" [class.power-on]="powered"
+      [status]="statusText" [active]="status === 'ready' || status === 'reachable'">
+      @if (customImage) {
+        <b-device-img customArt [filename]="customImage"></b-device-img>
+      }
+      @if (compact) {
+        <span cardReading class="device-metric linked-reading" [attr.title]="compact.description"
+          [attr.aria-label]="compact.description">
+          <small>{{ compact.label }}</small>
+          <strong>{{ compact.display }}{{ compact.unit }}</strong>
+          @if (stale && compact.display !== '—') { <small>缓存</small> }
+        </span>
+      }
+      @if (power && stale && hasToggleValue(power)) {
+        <small cardReading class="last-power">缓存 · {{ power.field?.value ? '开' : '关' }}</small>
+      }
+      @if (device.config.isShared) {
+        <i class="shared-device-badge fa-light fa-share-nodes" role="img" aria-label="别人共享的设备"></i>
+      }
+      @if (showBleNearby) {
+        <span class="device-nearby" role="img" aria-label="蓝牙在附近，非当前控制通道">
+          <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i><span>附近</span>
+        </span>
+      }
+      <span class="device-status" role="img" [attr.aria-label]="statusText" [attr.title]="statusText">
+        <i [class]="'device-state-icon ' + transportIcon" aria-hidden="true"></i>
+      </span>
+    </app-legacy-device-face>
+  } @else {
   <header class="device-heading">
     <div class="device-name">
       <span class="device-name-text" [attr.title]="displayName">{{ displayName }}</span>
@@ -15,6 +55,11 @@
         </span>
       }
     </div>
+    @if (showBleNearby) {
+      <span class="device-nearby" role="img" aria-label="蓝牙在附近，非当前控制通道" title="蓝牙在附近，非当前控制通道">
+        <i class="fa-brands fa-bluetooth-b" aria-hidden="true"></i><span>附近</span>
+      </span>
+    }
     <span class="device-status" role="img" [attr.aria-label]="statusText" [attr.title]="statusText">
       <i [class]="'device-state-icon ' + transportIcon" aria-hidden="true"></i>
     </span>
@@ -23,12 +68,39 @@
   <div class="device-visual" aria-hidden="true">
     <b-device-img [filename]="device.config.image"></b-device-img>
   </div>
+  }
 
+  @if (accessInvalidated) {
+    @if (!linkedArtwork) {
+      <footer class="device-metrics">
+        <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
+      </footer>
+    }
+  } @else if (!compact && readings.length) {
+    <aside class="device-extension" [class.stale]="stale"
+      [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
+      @if (!linkedArtwork) { <span class="reading-status">{{ statusText }}@if (stale) { · 缓存 }</span> }
+      @else if (stale) { <span class="reading-status">缓存</span> }
+      <div class="extension-grid">
+        @for (metric of readings; track metric.key) {
+          <div class="extension-metric" [attr.title]="metric.description" [attr.aria-label]="metric.description">
+            <small>{{ metric.label }}</small>
+            <strong>{{ metric.display }}<em>{{ metric.unit }}</em></strong>
+          </div>
+        }
+      </div>
+    </aside>
+  } @else if (!compact && (!linkedArtwork || editing || visibleMetrics.length || hasMore)) {
+  @let hint = dataHint;
+  @if (linkedArtwork && !power && hint?.cached) { <span class="linked-cache">缓存</span> }
   <footer class="device-metrics" [class.stale]="stale"
     [style.grid-template-columns]="'repeat(' + rowColumns + ', minmax(max(44px, 3rem), 1fr))'"
-    [attr.aria-label]="stale ? '设备数据，缓存状态' : '设备数据'">
-    @if (cachedReadings) {
-      <span class="device-data-hint">缓存</span>
+    [attr.aria-label]="stale ? (hint?.cached ? '设备数据，缓存状态' : '设备数据，缓存状态，暂无读数') : '设备数据'">
+    @if (hint && !linkedArtwork) {
+      <span class="device-data-hint" aria-hidden="true">
+        @if (hint.status) { <span>{{ hint.status }}</span> }
+        @if (hint.cached) { <span class="cache-label">缓存</span> }
+      </span>
     }
     @for (metric of visibleMetrics; track metric.key) {
       @if (editing || metric.mode === 'read') {
@@ -80,13 +152,16 @@
       </div>
       } @else {
       <button type="button" class="device-metric device-control" [disabled]="!canInteract(metric)"
-        [attr.role]="metric.mode === 'toggle' ? 'switch' : null"
-        [attr.aria-checked]="metric.mode === 'toggle' ? metric.field?.value === true : null"
-        [attr.title]="controlDescription(metric)" [attr.aria-label]="controlDescription(metric)"
+        [attr.role]="hasToggleValue(metric) && !(power && stale) ? 'switch' : null"
+        [attr.aria-checked]="hasToggleValue(metric) && !(power && stale) ? metric.field?.value === true : null"
+        [attr.title]="controlDescription(metric)"
+        [attr.aria-label]="(power && stale && hasToggleValue(metric) ? '缓存，' : '') + controlDescription(metric)"
         (click)="activateControl(metric, $event)">
-        <span class="device-control-body device-metric-visual" aria-hidden="true">
+        <span class="device-control-body device-metric-visual" [class.show-feedback]="!!power && !!controlFeedback(metric)" aria-hidden="true">
           @if (controlFeedback(metric)) {
             <strong class="device-control-feedback">{{ controlFeedback(metric) }}</strong>
+          } @else if (power) {
+            <i class="fa-light fa-power-off"></i>
           } @else if (metric.mode === 'toggle') {
             <span class="device-switch-track" [class.is-on]="metric.field?.value === true">
               <span class="device-switch-thumb"></span>
@@ -105,6 +180,9 @@
         <span class="device-metric-visual" aria-hidden="true"><strong>···</strong></span>
       </span>
     }
+    @if (!editing && !visibleMetrics.length && !hasMore) {
+      <span class="device-empty-status" aria-hidden="true">{{ statusText }}</span>
+    }
     @if (editing && metrics.length === 0 && !hasMore) {
       <span class="device-metric device-metric-empty" role="button" tabindex="0" aria-label="设置卡片显示内容"
         (click)="configureMetric($event)" (keydown.enter)="configureMetric($event)" (keydown.space)="configureMetric($event)">
@@ -112,4 +190,5 @@
       </span>
     }
   </footer>
+  }
 </article>

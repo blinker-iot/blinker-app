@@ -1,4 +1,4 @@
-import { of, throwError } from 'rxjs';
+import { NEVER, TimeoutError, finalize, of, throwError } from 'rxjs';
 
 import { API, isGatewayUrl } from '../../configs/api.config';
 import { DeviceUiEndpoint } from '../device-v2/device-ui.port';
@@ -30,6 +30,21 @@ const layout = {
 };
 
 describe('DeviceV2PageLayoutService', () => {
+  it('ends silent layout requests once, even when a write has no reply', async () => {
+    vi.useFakeTimers();
+    try {
+      const closed = vi.fn(), silent = () => NEVER.pipe(finalize(closed));
+      const client = { get: vi.fn(silent), put: vi.fn(silent), delete: vi.fn(silent) };
+      const service = new DeviceV2PageLayoutService(client as any);
+      const calls = [service.get(logicalDeviceId), service.saveCandidate(logicalDeviceId, layout, endpoints, 0),
+        service.delete(logicalDeviceId, 3)].map(call => call.catch(error => error));
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(closed).toHaveBeenCalledTimes(3);
+      for (const result of await Promise.all(calls)) expect(result).toBeInstanceOf(TimeoutError);
+      for (const request of Object.values(client)) expect(request).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
   it('uses one authenticated Gateway resource and sends optimistic revision metadata', async () => {
     const put = vi.fn(() => of({
       status: 201,

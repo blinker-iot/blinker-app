@@ -1,6 +1,9 @@
 import type { CustomPanelDocument, PanelMode } from '../device-v2/custom-panel';
 import { Subject } from "rxjs";
 
+// Inventory placeholder for devices without a user-selected 3.0 image.
+export const DEFAULT_INVENTORY_IMAGE = 'diyarduino.png';
+
 export interface DeviceCardMetricConfig {
     key: string;
     label?: string;
@@ -25,6 +28,7 @@ export interface BlinkerDevice {
     displayMetadata?: import('../device-v2/display-metadata').DeviceDisplayMetadata,
     deviceName: string,
     id?: string,
+    tenantId?: string,
     cloudEnabled?: boolean,
     gatewayRouted?: boolean,
     deviceType?: string,

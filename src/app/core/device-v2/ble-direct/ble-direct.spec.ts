@@ -252,7 +252,9 @@ describe('BLE Direct production wire', () => {
     const api = new HttpBleEnrollmentApi(
       http as unknown as ConstructorParameters<typeof HttpBleEnrollmentApi>[0],
     );
+    const legacySource = { sourceCollection: 'devices' as const, sourceId: 'a'.repeat(24) };
     await api.issue({
+      legacySource,
       requestId: bytes(16, 1),
       displayName: 'Desk lamp',
       deviceInstanceId: bytes(16, 2),
@@ -268,6 +270,7 @@ describe('BLE Direct production wire', () => {
     });
 
     expect(submitted).toBeDefined();
+    expect(submitted).toHaveProperty('legacySource', legacySource);
     expect(submitted).not.toHaveProperty('controllerSecret');
     expect(submitted).toHaveProperty('controllerSecretDigest');
   });

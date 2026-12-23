@@ -14,9 +14,15 @@ import {
 
 import { BlinkerDevice } from '../../core/model/device.model';
 import { generateDefaultPageLayout } from '../../core/device-v2/page-layout';
+import { generateAutomaticPageLayout } from '../../core/device-v2/automatic-page-layout';
 import { EndpointHistory } from '../../core/device-v2/endpoint-history';
 import { DeviceUiConnectionScope } from '../../core/device-v2/connection-scope';
+import { EndpointCommandGate } from '../../core/device-v2/endpoint-control';
 import { DeviceV2Page } from './device-v2.page';
+import { SessionLayoutPreviews } from './session-layout-previews';
+import { installConsole, installedConsoleRevision } from '../../core/services/device-console.service';
+import { clientTimings } from '../../core/device-v2/client-timings';
+import { DeviceV2CommandOutcomeUnknownError, DeviceV2RouteError, Bbp2ErrorCode } from '../../core/protocol/device-v2';
 
 const logicalDeviceId = 'device_11111111-1111-4111-8111-111111111111';
 
@@ -84,11 +90,27 @@ function device(): BlinkerDevice {
   };
 }
 
+function previewContext(drawing?: ReturnType<typeof generateDefaultPageLayout>) {
+  const owner = device();
+  Object.assign(owner.config, { mode: 'bbp2', isShared: false });
+  owner.cloudEnabled = true;
+  const host = { sessionVersion: 7, authenticated: true };
+  const changes = new Subject<{ id: string; invalidated: boolean }>();
+  const grant = { scope: {}, allowed: true };
+  const previews = new SessionLayoutPreviews({
+    changes$: changes, canDisplay: () => grant.allowed, scope: () => grant.scope,
+    setOwnerDisplay: vi.fn(), ownerDisplay: () => drawing, forgetOwnerDisplay: vi.fn(),
+  } as never, { sessionEpoch: 7, getDevice: () => owner } as never);
+  return { owner, host, previews, changes, grant };
+}
+
 function harness(
   initial = snapshot(),
   pageLayouts?: any,
   openTelemetry?: () => Promise<DeviceUiTelemetryLease>,
   viewActive = true,
+  consoles?: any,
+  context?: ReturnType<typeof previewContext>,
 ) {
   const state = new BehaviorSubject(initial);
   const events = new Subject<DeviceUiEvent>();
@@ -172,9 +194,10 @@ function harness(
     })),
   };
 
-  const page = new DeviceV2Page(port as any, localPageLayouts, {} as never, { sessionVersion: 0 } as never);
+  const page = new DeviceV2Page(port as any, localPageLayouts, consoles ?? {} as never, (context?.host ?? { sessionVersion: 0 }) as never, undefined, context?.previews);
 
-  page.device = device();
+  page.device = context?.owner ?? device();
+  if (consoles) { page.device.config.mode = 'bbp2'; page.device.cloudEnabled = true; }
   page.viewActive = viewActive;
 
   page.ngOnInit();
@@ -183,6 +206,345 @@ function harness(
 }
 
 describe('DeviceV2Page UI port lifecycle', () => {
+  it('forwards the original editor exit decision without overriding cancellation', async () => {
+    const { page } = harness();
+    const canDeactivate = vi.fn().mockResolvedValue(false);
+    (page as any).originalEditor = { canDeactivate };
+    try {
+      expect(await page.canDeactivate()).toBe(false);
+      canDeactivate.mockResolvedValue(true);
+      expect(await page.canDeactivate()).toBe(true);
+      expect(canDeactivate).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('never edits or falls back to native original storage for a disabled linked source', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', disabled: true, layout: { format: 'none' } } };
+    const save = vi.fn(() => true), saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { save, saveNative };
+    page.legacyRecord = record; page.hasOriginal = true; page.useModern = false;
+    const edit = vi.fn(); (page as any).originalEditor = { edit };
+    try {
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalContext).toBe(record);
+      expect(page.originalGenerationScope).toBe('');
+      // The active native card may still edit its modern layout if ready;
+      // only the disabled source's original editor must remain inaccessible.
+      page.beginPanelEdit();
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(edit).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled(); expect(saveNative).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+  it('opens a native V2 blank original without inventing a migration record and keeps modern layout intact', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const saveNative = vi.fn(() => true);
+    (page as any).legacyThemes = { saveNative };
+    try {
+      const modern = page.layout;
+      expect(page.legacyRecord).toBeUndefined();
+      expect(page.originalThemeAvailable).toBe(true);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(page.originalContext).toMatchObject({ kind: 'native-device', logicalDeviceId });
+      expect(page.originalContext).not.toHaveProperty('sourceId');
+      expect(page.originalContext).not.toHaveProperty('sourceCollection');
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(saveNative).toHaveBeenLastCalledWith(logicalDeviceId, 'modern');
+      expect(page.layout).toBe(modern); expect(page.legacyRecord).toBeUndefined();
+      page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+  it('switches the same registered source between independent original and modern layouts without discarding either', () => {
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, previewContext());
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    const save = vi.fn(() => true);
+    (page as any).legacyThemes = { save };
+    page.legacyRecord = record;
+    try {
+      const layout = page.layout;
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
+      expect(page.selectModernTheme()).toBe(true);
+      expect(page.showOriginal).toBe(false);
+      expect(save).toHaveBeenLastCalledWith(record, 'modern');
+      expect(page.layout).toBe(layout); expect(page.legacyRecord).toBe(record);
+      page.editingOriginal = true;
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+      page.editingOriginal = false; page.device.config.isShared = true;
+      expect(page.originalThemeAvailable).toBe(false);
+      expect(page.selectOriginalTheme()).toBe(false);
+      expect(save).toHaveBeenCalledTimes(2);
+    } finally { page.ngOnDestroy(); }
+  });
+  it.each([true, false])('displays a saved empty-source canvas without an edit grant (cached=%s)', cached => {
+    const context = previewContext();
+    const { page } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    try {
+      page.device.config.canEditConsole = false;
+      page.legacyRecord = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices',
+        previewOnly: cached ? true : undefined, snapshot: { disabled: cached, displayName: 'lamp', layout: { format: 'none' } } };
+      page.hasOriginal = false;
+      (page as any).linkedSession = context.host.sessionVersion;
+      (page as any).legacyThemes = { read: () => 'legacy', hasLinkedCanvas: () => true };
+      (page as any).restoreOriginalTheme();
+      expect(page.showOriginal).toBe(true);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.savedCanvasReadOnly).toBe(true);
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isShared = true;
+      expect(page.showOriginal).toBe(false);
+      page.device.config.isShared = false;
+      context.host.sessionVersion++;
+      expect(page.showOriginal).toBe(false);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('lets owners reopen an empty-source board while requiring an accepted manifest to generate it', () => {
+    const context = previewContext();
+    const { page, state, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
+    const record = { logicalDeviceId, sourceId: 'a'.repeat(24), sourceCollection: 'devices' as const,
+      snapshot: { displayName: 'lamp', layout: { format: 'none' } } };
+    try {
+      page.legacyRecord = record;
+      // Model the linked-layout subscription's complete projection, rather than
+      // borrowing the native card's current render mode after injecting a record.
+      page.hasOriginal = false;
+      page.creatingOriginal = false;
+      page.useModern = true;
+      const save = vi.fn(() => true);
+      (page as any).legacyThemes = { save };
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      expect(page.selectOriginalTheme()).toBe(true);
+      expect(save).toHaveBeenLastCalledWith(record, 'legacy');
+      expect(page.showOriginal).toBe(true);
+      const scope = page.originalGenerationScope;
+      expect(scope).toContain(logicalDeviceId);
+      appActive.next(false);
+      expect(page.originalGenerationActive).toBe(false);
+      appActive.next(true);
+      page.legacyRecord = { ...record, logicalDeviceId: 'other' };
+      expect(page.showOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+      page.legacyRecord = { ...record, previewOnly: true };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = { ...record, snapshot: { displayName: 'lamp', issues: [{ path: 'config.layout', code: 'bad' }] } };
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.legacyRecord = record;
+      page.device.config.isPreview = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.isPreview = false;
+      page.device.config.disabled = true;
+      expect(page.originalGenerationScope).toBe('');
+      page.device.config.disabled = false;
+      page.device.config.canEditConsole = false;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.canEditConsole = true;
+      page.device.config.isShared = true;
+      expect(page.canOpenBlankOriginal).toBe(false);
+      page.device.config.isShared = false;
+      state.next({ ...snapshot(), manifestAccepted: false });
+      expect(page.originalGenerationScope).toBe('');
+      expect(page.canOpenBlankOriginal).toBe(true);
+      expect(page.showOriginal).toBe(true);
+      state.next({ ...snapshot(), manifestFingerprint: 'ff'.repeat(32) });
+      expect(page.originalGenerationScope).not.toBe(scope);
+      expect(page.canOpenBlankOriginal).toBe(true);
+      state.next({ ...snapshot(), accessInvalidated: true });
+      expect(page.showOriginal).toBe(false);
+      expect(page.canOpenBlankOriginal).toBe(false);
+      expect(page.originalGenerationScope).toBe('');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('distinguishes a lost reply in diagnostics without exposing wire details on a control', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    port.sendCommand.mockRejectedValueOnce(new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2));
+    await page.send(state.value.endpoints[0], true);
+    expect(clientTimings.read('control').records.at(-1)).toMatchObject({
+      outcome: 'failure', evidence: 'none', physicalExecution: 'unobserved',
+      diagnostic: { code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', commandStage: 'reply-timeout', publishAttempts: 2 },
+    });
+    expect(page.timingText).toContain('等待指令回执超时');
+    expect(page.fieldError(state.value.endpoints[0])).not.toMatch(/DEVICE_V2|reply-timeout/);
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+  it.each([
+    [{ code: 'DEVICE_V2_TARGET_UNREACHABLE' }, 'DEVICE_V2_TARGET_UNREACHABLE', undefined],
+    [{ code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' }, 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN', undefined],
+    [new DeviceV2RouteError(Bbp2ErrorCode.NegotiationRequired), 'DEVICE_V2_WIRE_REJECTION', 3],
+  ])('records the failing control readiness without replaying the command', async (error, code, wireError) => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    port.sendCommand.mockRejectedValueOnce(error);
+    await page.send(state.value.endpoints[0], true);
+    expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'failure',
+      diagnostic: { code, carrier: 'ble', viewReady: true, cloudAccountReady: false, connectionOpen: true,
+        synchronized: true, manifestAccepted: true, stateFresh: true,
+        ...(wireError === undefined ? {} : { wireError }) } });
+    expect(page.timingText).toContain(code);
+    if (wireError !== undefined) expect(page.fieldError(state.value.endpoints[0])).toContain('设备能力尚未同步');
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+  it('explains only typed route failures and keeps raw diagnostics out of UI messages', () => {
+    const { page } = harness();
+    const explain = (error: unknown) => (page as any).messageOf(error, '设备同步失败');
+    try {
+      const hints = ['无法识别', '鉴权已失效', '尚未同步', '不支持', '未找到', '拒绝执行',
+        '正忙', '通信异常', '通信顺序', '状态已变化', '能力已变化', '过于频繁'];
+      hints.forEach((hint, index) => {
+        const error = new DeviceV2RouteError(index + 1, 23456, 78901);
+        const message = explain(error);
+        expect(message).toContain(hint);
+        expect(message).not.toMatch(/Device V2|wire error|23456|78901/);
+      });
+      expect(explain(new DeviceV2RouteError(255 as Bbp2ErrorCode))).toBe('设备同步失败');
+      expect(explain(new Error('Device V2 route failed with wire error 6'))).toBe('设备同步失败');
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('measures the real port call, not optimistic state, and never logs payloads', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    let finish!: () => void, now = 100;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const log = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    try {
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const task = page.send(state.value.endpoints[2], 'private-body-token-key');
+      now = 170; state.next({ ...snapshot(), stateRevision: 8 });
+      expect(clientTimings.read('control').records.at(-1)!.outcome).toBe('running');
+      now = 250; finish(); await task;
+      expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'success',
+        evidence: 'protocol-return', physicalExecution: 'unobserved', elapsedMs: 150, phases: { queueMs: 0, commandMs: 150 } });
+      expect(page.timingText).toContain('命令调用 150 ms');
+      expect(page.timingJson + JSON.stringify(log.mock.calls)).not.toContain('private-body-token-key');
+      expect(port.sendCommand).toHaveBeenCalledOnce();
+    } finally { clock.mockRestore(); log.mockRestore(); page.ngOnDestroy(); }
+  });
+  it('records coalesced queue cancellation, failure and navigation cancellation exactly once', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const after = clientTimings.read().records.at(-1)?.id ?? 0;
+    let fail!: (error: Error) => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, reject) => { fail = reject; }));
+    const field = state.value.endpoints[0], task = page.send(field, true);
+    await page.send(field, false); await page.send(field, true);
+    fail(Error('private-error-token')); await task;
+    const records = () => clientTimings.read('control').records.filter(r => r.id > after);
+    expect(records().map(r => r.outcome)).toEqual(['failure', 'cancelled', 'cancelled']);
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    let finish!: () => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const next = page.send(field, true);
+    page.viewActive = false;
+    expect(records().at(-1)!.outcome).toBe('cancelled');
+    finish(); await next;
+    expect(records().at(-1)).toMatchObject({ outcome: 'cancelled', evidence: 'none' });
+    expect(page.timingJson).not.toContain('private-error-token');
+    page.ngOnDestroy();
+  });
+  it('includes actual queued time when a successful command releases the next command', async () => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    let finish!: () => void, now = 0;
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    try {
+      port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+      const task = page.send(state.value.endpoints[0], true);
+      now = 10; await page.send(state.value.endpoints[0], false);
+      now = 40; finish(); await task; await Promise.resolve();
+      expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      expect(clientTimings.read('control').records.at(-1)).toMatchObject({ outcome: 'success', phases: { queueMs: 30, commandMs: 0 } });
+    } finally { clock.mockRestore(); page.ngOnDestroy(); }
+  });
+  it.each([true, false])('reacquires a recovered target only while the page is visible (%s)', async visible => {
+    const { page, port, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const opens = port.openConnection.mock.calls.length;
+    if (!visible) { page.viewActive = false; page.ngOnChanges(changed('viewActive')); }
+    state.next({ ...snapshot(), stateFresh: false });
+    port.connectionState.next('stopped');
+    expect(page.canControl).toBe(false);
+    port.connectionState.next('ready');
+    await Promise.resolve(); await Promise.resolve();
+    expect(port.openConnection).toHaveBeenCalledTimes(opens + (visible ? 1 : 0));
+    expect(port.sendCommand).not.toHaveBeenCalled();
+    if (visible) {
+      state.next(snapshot());
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+    }
+    page.ngOnDestroy();
+  });
+
+  it.each(['carrier', 'readiness', 'freshness'] as const)(
+    'QA5 Hold retires old release and queued tails across a %s round trip', async boundary => {
+    const { page, port, connectivity, state } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const card = page.panelCards.find(card => card.field.key === 'power')!;
+    let finish!: () => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const target = { field: card.field, widgetId: card.widget.widgetId, scope: card.controlScope };
+    const release = { field: card.field, kind: 'toggle' as const, value: false,
+      hold: { id: 'carrier-hold', phase: 'release' as const, target } };
+    page.onPanelAction({ ...release, value: true, hold: { ...release.hold, phase: 'press' } });
+    page.onPanelAction(release);
+    if (boundary === 'carrier') {
+      connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+      connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+    } else if (boundary === 'readiness') {
+      port.connectionState.next('retrying'); port.connectionState.next('ready');
+    } else {
+      state.next({ ...state.value, stateFresh: false }); state.next({ ...state.value, stateFresh: true });
+    }
+    expect(page.canControl).toBe(true);
+    expect(page.panelCards.find(card => card.field.key === 'power')!.controlScope).not.toBe(card.controlScope);
+    page.onPanelAction(release); finish(); await Promise.resolve(); await Promise.resolve();
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    page.ngOnDestroy();
+  });
+
+  it('QA5 Hold keeps the current paired release behind the existing confirmed-only queue', async () => {
+    const { page, port } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const card = page.panelCards.find(card => card.field.key === 'power')!;
+    expect(card.controlAvailable).toBe(true); expect(card.controlScope).toBeTypeOf('string');
+    let finish!: () => void;
+    port.sendCommand.mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const target = { field: card.field, widgetId: card.widget.widgetId, scope: card.controlScope };
+    page.onPanelAction({ field: card.field, kind: 'toggle', value: true, hold: { id: 'current-hold', phase: 'press', target } });
+    page.onPanelAction({ field: card.field, kind: 'toggle', value: false, hold: { id: 'current-hold', phase: 'release', target } });
+    expect(port.sendCommand).toHaveBeenCalledOnce();
+    finish();
+    await vi.waitFor(() => expect(port.sendCommand).toHaveBeenCalledTimes(2));
+    expect(port.sendCommand.mock.lastCall).toEqual([logicalDeviceId, 'power', false]);
+    page.ngOnDestroy();
+  });
+
+  it('QA5 Hold rejects an old control scope even when the endpoint is identical', async () => {
+    const { page, port } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const field = page.snapshot.endpoints[0]!;
+    page.onPanelAction({ field, kind: 'toggle', value: false, hold: { id: 'old-hold', phase: 'release',
+      target: { field, widgetId: 'saved-hold', scope: 'retired-device-session' } } });
+    expect(port.sendCommand).not.toHaveBeenCalled();
+    page.ngOnDestroy();
+  });
+
   it('preserves a queued release only after the press is confirmed', async () => {
     const { page, port } = harness();
     await vi.waitFor(() => expect(page.canControl).toBe(true));
@@ -250,6 +612,27 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { storage.mockRestore(); }
   });
 
+  it('restores only old generated writable booleans without changing the saved card or widening access', async () => {
+    const { page, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const legacy = { widgetId: 'endpoint-1', endpointKey: 'power', type: 'value' as const,
+        grid: { x: 0, y: 0, width: 8, height: 1 } };
+      page.layout = { ...generateDefaultPageLayout(snapshot()), widgets: [legacy] };
+      expect(page.widgets[0].type).toBe('switch');
+      expect(page.layout.widgets[0].type).toBe('value');
+      for (const override of [{ title: '自定义' }, { widgetId: 'manual' }, { appearance: 'compact' as const },
+        { grid: { ...legacy.grid, width: 4 } }, { options: {} }]) {
+        page.layout.widgets = [{ ...legacy, ...override }];
+        expect(page.widgets[0].type).toBe('value');
+      }
+      page.layout.widgets = [legacy];
+      page.device.config.isShared = true;
+      page.device.data.canCommand = false;
+      expect(page.widgets[0].type).toBe('value');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
   it('uses compatible shared labels while preserving explicit widget titles and protocol values', async () => {
     const { page } = harness();
     page.device.displayMetadata = { logicalDeviceId, revision: 1, name: '客厅灯', capabilities: [
@@ -261,18 +644,34 @@ describe('DeviceV2Page UI port lifecycle', () => {
     expect(page.fieldTitle(widget, field)).toBe('电源开关');
     expect(page.fieldTitle({ ...widget, title: 'power' }, field)).toBe('电源开关');
     expect(page.fieldTitle({ ...widget, title: '我的按钮' }, field)).toBe('我的按钮');
-    expect(page.fieldTitle(widget, { ...field, manifestType: 2 })).toBe('power');
+    expect(page.fieldTitle(widget, { ...field, manifestType: 2 })).toBe('功率');
     expect(page.display(field)).toBe('亮');
     expect(page.value(field)).toBe(true);
+    expect(field.key).toBe('power');
+    page.ngOnDestroy();
+  });
+  it('uses dynamic power names in automatic panels while retaining saved explicit titles', () => {
+    const { page } = harness();
+    const field = endpoint({ manifestKind: 0, manifestType: 0, value: true });
+    const widget = generateAutomaticPageLayout({ ...snapshot(), endpoints: [field] }).widgets[0];
+    expect(page.fieldTitle(widget, field)).toBe('电源开关');
+    page.device.displayMetadata = { logicalDeviceId, revision: 1, name: '灯', capabilities: [
+      { key: 'power', kind: 0, type: 0, displayName: '客厅主灯' },
+    ] };
+    expect(page.fieldTitle(widget, field)).toBe('客厅主灯');
+    expect(page.fieldTitle({ ...widget, title: '功率' }, field)).toBe('功率');
+    expect(page.fieldTitle({ ...widget, title: '我的按钮' }, field)).toBe('我的按钮');
+    expect(page.fieldTitle(widget, { ...field, manifestType: 2, valueType: 'integer' })).toBe('功率');
+    expect(page.fieldTitle(widget, { ...field, manifestType: 5, valueType: 'text' })).toBe('power');
     expect(field.key).toBe('power');
     page.ngOnDestroy();
   });
   it('does not clear a layout-fetch failure just because another State arrives', async () => {
     const layouts = { get: vi.fn().mockRejectedValue(Error('LAYOUT_FETCH_FAILED')), saveCandidate: vi.fn() };
     const { page, state } = harness(snapshot(), layouts);
-    await vi.waitFor(() => expect(page.error).toBe('LAYOUT_FETCH_FAILED'));
+    await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
     state.next(snapshot(true));
-    expect(page.error).toBe('LAYOUT_FETCH_FAILED');
+    expect(page.error).toBe('页面布局同步失败');
     page.ngOnDestroy();
   });
   it.each([false, true])('recovers a corrupt schema preview without clearing unrelated errors (%s)', async unrelated => {
@@ -280,7 +679,7 @@ describe('DeviceV2Page UI port lifecycle', () => {
     await vi.waitFor(() => expect((page as any).storedLayout).toBeDefined());
     const valid = snapshot();
     state.next({ ...valid, endpoints: valid.endpoints.map(f => f.id === 1 ? { ...f, key: 'corrupt' } : f) });
-    expect(page.error).toContain('incompatible');
+    expect(page.error).toBe('页面布局生成失败');
     if (unrelated) page.error = 'UNRELATED_FAILURE';
     state.next(valid);
     expect(page.layout?.widgets.some(w => w.endpointKey === 'power')).toBe(true);
@@ -446,6 +845,210 @@ describe('DeviceV2Page UI port lifecycle', () => {
     if (reason !== 'destroyed') page.ngOnDestroy();
   });
 
+  describe('fresh State after a command with an unknown result', () => {
+    const unknown = { code: 'DEVICE_V2_COMMAND_OUTCOME_UNKNOWN' };
+    const matched = '当前读数已符合目标，指令回执未确认，勿重复操作';
+    function level(value: number, stateRevision: number, overrides: Partial<DeviceUiSnapshot> = {}) {
+      const next = snapshot();
+      next.endpoints[1].value = value;
+      return { ...next, stateRevision, ...overrides };
+    }
+
+    it('handles a stale interval on the same cloud connection without converting State to ACK or releasing the queue', async () => {
+      const { page, port, state, connectivity } = harness(level(73, 10));
+      try {
+        connectivity.next({ ...connectivity.value, activeTransport: 'cloud', cloudSessionState: 'ready' });
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        const id = clientTimings.read().records.at(-1)?.id ?? 0;
+        let reject!: (reason: unknown) => void;
+        port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+        const write = page.send(field, 100, undefined, 'keypad');
+        await page.send(field, 42);
+        state.next(level(73, 10, { stateFresh: false }));
+        reject(unknown);
+        await write;
+        expect(page.pending.size).toBe(0);
+        expect(page.fieldError(field)).toContain('请先检查设备状态');
+        state.next(level(100, 11));
+        expect(page.fieldError(field)).toBe(matched);
+        page.layout = { ...generateDefaultPageLayout(state.value), widgets: [
+          { widgetId: 'slider', type: 'slider', endpointKey: 'level', grid: { x: 0, y: 0, width: 2, height: 3 } },
+          { widgetId: 'keypad', type: 'input', endpointKey: 'level', grid: { x: 2, y: 0, width: 4, height: 2 } },
+        ] };
+        expect(page.panelCards.map(c => c.error)).toEqual(['', matched]);
+        page.layout.widgets.pop();
+        expect(page.panelCards.map(c => c.error)).toEqual([matched]);
+        state.next(level(99, 12));
+        expect(page.fieldError(field)).toContain('请先检查设备状态');
+        expect(port.sendCommand).toHaveBeenCalledExactlyOnceWith(logicalDeviceId, 'level', 100);
+        const records = clientTimings.read('control').records.filter(r => r.id > id);
+        expect(records.map(r => r.outcome)).toEqual(['failure', 'cancelled']);
+        expect(records[0]).toMatchObject({ evidence: 'none', physicalExecution: 'unobserved',
+          diagnostic: { code: unknown.code, stateFresh: false } });
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it('also accepts the new reading before timeout and drops it for a new draft or an explicit rejection', async () => {
+      const { page, port, state } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        port.sendCommand.mockImplementationOnce(async () => { state.next(level(100, 8)); throw unknown; });
+        page.onPanelAction({ kind: 'draft', field, value: '100' });
+        await page.commit(field);
+        expect(page.fieldError(field)).toBe(matched);
+        page.onPanelAction({ kind: 'draft', field, value: '73' });
+        expect(page.fieldError(field)).toBe('');
+        port.sendCommand.mockRejectedValueOnce(new DeviceV2RouteError(Bbp2ErrorCode.CommandRejected));
+        await page.commit(field);
+        state.next(level(73, 9));
+        expect(page.fieldError(field)).toContain('设备拒绝');
+        expect(port.sendCommand).toHaveBeenCalledTimes(2);
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it('never takes a draft, event, stale, cached, unrelated or non-advancing revision as evidence', async () => {
+      const { page, port, state, events } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        page.onPanelAction({ kind: 'draft', field, value: '73' });
+        port.sendCommand.mockRejectedValueOnce(unknown);
+        await page.commit(field);
+        events.next({ logicalDeviceId, values: { level: 73 } });
+        for (const next of [level(73, 7), level(73, 6), level(12, 8), level(73, 9, { stateFresh: false }),
+          level(73, 10, { fromCache: true })]) {
+          state.next(next);
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+        }
+        expect(port.sendCommand).toHaveBeenCalledOnce();
+      } finally { page.ngOnDestroy(); }
+    });
+
+    it.each(['same-value', 'unknown-initial', 'write-only', 'action', 'free-text'] as const)(
+      'does not infer a matching state for %s', async kind => {
+        const initial = snapshot();
+        const field = initial.endpoints[kind === 'free-text' ? 2 : 0];
+        if (kind === 'unknown-initial') field.value = undefined;
+        if (kind === 'write-only') field.readable = false;
+        if (kind === 'action') field.role = 'action';
+        const value = kind === 'free-text' ? 'private-example' : kind !== 'same-value';
+        const { page, port, state } = harness(initial);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          port.sendCommand.mockRejectedValueOnce(unknown);
+          await page.send(field, value);
+          state.next({ ...initial, stateRevision: 8, endpoints: initial.endpoints.map(f =>
+            f === field ? { ...f, value } : f) });
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+          expect(page.timingJson).not.toContain('private-example');
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['carrier', 'account', 'manifest', 'resume', 'replacement', 'hidden', 'permission', 'endpoint'] as const)(
+      'does not use a matching value from another %s scope', async boundary => {
+        const context = previewContext();
+        const { page, port, state, connectivity, appActive } = harness(snapshot(), undefined, undefined, true, undefined, context);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[0];
+          port.sendCommand.mockRejectedValueOnce(unknown);
+          await page.send(field, true);
+          const next = { ...snapshot(true), stateRevision: 8 };
+          if (boundary === 'carrier') {
+            connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+            connectivity.next({ ...connectivity.value, activeTransport: 'ble' });
+          }
+          if (boundary === 'account') context.host.sessionVersion++;
+          if (boundary === 'manifest') state.next({ ...snapshot(), manifestFingerprint: '01'.repeat(32) });
+          if (boundary === 'resume') { appActive.next(false); appActive.next(true); }
+          if (boundary === 'replacement') { port.connectionState.next('retrying'); port.connectionState.next('ready'); }
+          if (boundary === 'hidden') { page.viewActive = false; page.viewActive = true; }
+          if (boundary === 'permission') next.endpoints[0].writable = false;
+          if (boundary === 'endpoint') next.endpoints[0].id = 9;
+          state.next(next);
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          expect(page.fieldError(field)).not.toBe(matched);
+          expect(port.sendCommand).toHaveBeenCalledOnce();
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['stopped', 'handoff', 'reconnected'] as const)(
+      'retains a generic warning if a %s notification beats a lost BLE reply', async boundary => {
+        const { page, port, state, connectivity } = harness();
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const id = clientTimings.read().records.at(-1)?.id ?? 0;
+          const write = page.send(field, 75);
+          await page.send(field, 42);
+          if (boundary !== 'handoff') port.connectionState.next('stopped');
+          if (boundary !== 'stopped') connectivity.next({ ...connectivity.value, activeTransport: 'cloud' });
+          if (boundary === 'reconnected') {
+            port.connectionState.next('ready');
+            await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          }
+          reject(new DeviceV2CommandOutcomeUnknownError('reply-timeout', 2));
+          await write;
+          expect(page.fieldError(field)).toContain('勿重复操作');
+          if (boundary === 'stopped') port.connectionState.next('ready');
+          state.next(level(75, 8));
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          expect(page.fieldError(field)).toContain('请先检查设备状态');
+          expect(port.sendCommand).toHaveBeenCalledOnce();
+          const records = clientTimings.read('control').records.filter(r => r.id > id);
+          expect(records[1].outcome).toBe('cancelled');
+          if (boundary !== 'reconnected') expect(records[0]).toMatchObject({ outcome: 'failure',
+            diagnostic: { carrier: 'ble', commandStage: 'reply-timeout' } });
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it.each(['new-command', 'account', 'manifest'] as const)(
+      'ignores an old lost reply after a connection replacement and %s', async boundary => {
+        const context = previewContext();
+        const { page, port, state } = harness(snapshot(), undefined, undefined, true, undefined, context);
+        try {
+          await vi.waitFor(() => expect(page.canControl).toBe(true));
+          const field = state.value.endpoints[1];
+          let reject!: (reason: unknown) => void;
+          port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+          const write = page.send(field, 75);
+          port.connectionState.next('stopped');
+          port.connectionState.next('ready');
+          await vi.waitFor(() => expect(page.pending.size).toBe(0));
+          if (boundary === 'new-command') await page.send(field, 25);
+          if (boundary === 'account') context.host.sessionVersion++;
+          if (boundary === 'manifest') state.next({ ...snapshot(), manifestFingerprint: '01'.repeat(32) });
+          reject(unknown);
+          await write;
+          expect(page.fieldError(field)).toBe('');
+          expect(port.sendCommand).toHaveBeenCalledTimes(boundary === 'new-command' ? 2 : 1);
+        } finally { page.ngOnDestroy(); }
+      });
+
+    it('does not use a late failure to overwrite a new validation error', async () => {
+      const { page, port, state } = harness();
+      try {
+        await vi.waitFor(() => expect(page.canControl).toBe(true));
+        const field = state.value.endpoints[1];
+        let reject!: (reason: unknown) => void;
+        port.sendCommand.mockImplementationOnce(() => new Promise<void>((_, fail) => { reject = fail; }));
+        const write = page.send(field, 75);
+        page.onPanelAction({ kind: 'draft', field, value: '1.5' });
+        await page.commit(field);
+        reject(unknown);
+        await write;
+        state.next(level(75, 8));
+        expect(page.fieldError(field)).toBe('请输入有效数值');
+        expect(port.sendCommand).toHaveBeenCalledOnce();
+        expect(page.pending.size).toBe(0);
+      } finally { page.ngOnDestroy(); }
+    });
+  });
+
   it('shows an unknown execution result and does not retry when the connection recovers', async () => {
     const { page, port } = harness();
     await vi.waitFor(() => expect(page.canControl).toBe(true));
@@ -457,6 +1060,32 @@ describe('DeviceV2Page UI port lifecycle', () => {
     await Promise.resolve();
     expect(port.sendCommand).toHaveBeenCalledOnce();
     page.ngOnDestroy();
+  });
+
+  it.each([
+    ['DEVICE_UI_COMMAND_PENDING', '该控件的上一笔操作尚未结束，请等待结果', 1],
+    ['DEVICE_UI_COMMAND_CAPACITY', '当前操作较多，请稍后手动重试', 16],
+  ] as const)('explains a real %s gate rejection without sending again automatically', async (code, message, count) => {
+    const { page, port } = harness();
+    await vi.waitFor(() => expect(page.canControl).toBe(true));
+    const field = page.endpoint(page.widgets[0])!, gate = new EndpointCommandGate();
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const owners = Array.from({ length: count }, (_, index) => gate.run('held-' + index, () => blocked));
+    const dispatch = vi.fn().mockResolvedValue(undefined);
+    port.sendCommand.mockImplementation(() => gate.run(count === 1 ? 'held-0' : 'target', dispatch));
+    try {
+      await page.send(field, true);
+      expect(page.fieldError(field)).toBe(message);
+      expect(page.fieldError(field)).not.toContain(code);
+      expect(page.pending.size).toBe(0); expect(dispatch).not.toHaveBeenCalled();
+      await Promise.resolve(); await Promise.resolve();
+      expect(port.sendCommand).toHaveBeenCalledOnce();
+      release(); await Promise.all(owners);
+      await page.send(field, false); // A new explicit action, not a queued retry.
+      expect(port.sendCommand).toHaveBeenCalledTimes(2); expect(dispatch).toHaveBeenCalledOnce();
+      expect(page.fieldError(field)).toBe(''); expect(page.pending.size).toBe(0);
+    } finally { release(); await Promise.all(owners); page.ngOnDestroy(); }
   });
 
   it('keeps cached values but disables controls after a ready timeout', async () => {
@@ -530,6 +1159,46 @@ describe('DeviceV2Page UI port lifecycle', () => {
     } finally { page.ngOnDestroy(); }
   });
 
+  it('checks numeric drafts against the live range and step before dispatch', async () => {
+    const { page, port } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'level')!;
+      field.step = 2;
+      for (const value of ['101', '-1', '3', '0x10', '2.5', '0', '42']) {
+        page.onPanelAction({ kind: 'draft', field, value });
+        await page.commit(field);
+      }
+      expect(port.sendCommand.mock.calls).toEqual([
+        [logicalDeviceId, 'level', 0], [logicalDeviceId, 'level', 42],
+      ]);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('sends only current enum strings and refuses stale, offline or revoked choices', async () => {
+    const { page, port, state } = harness();
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      const field = page.snapshot.endpoints.find(item => item.key === 'label')!;
+      field.choices = ['0', '10'];
+      const stale = { ...field, choices: ['0', '10', 'old'] };
+      page.onPanelAction({ kind: 'select', field: stale, value: 'old' });
+      page.onPanelAction({ kind: 'draft', field: stale, value: 'old' });
+      await page.commit(stale);
+      page.onPanelAction({ kind: 'select', field, value: 10 });
+      field.writable = false;
+      page.onPanelAction({ kind: 'select', field: stale, value: '10' });
+      field.writable = true;
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      page.onPanelAction({ kind: 'select', field, value: '10' });
+      expect(port.sendCommand.mock.calls).toEqual([[logicalDeviceId, 'label', '10']]);
+      state.next({ ...state.value, stateFresh: false });
+      expect(page.canControl).toBe(false);
+      page.onPanelAction({ kind: 'select', field, value: '0' });
+      expect(port.sendCommand).toHaveBeenCalledTimes(1);
+    } finally { page.ngOnDestroy(); }
+  });
+
   it('uses only compatible current endpoint aliases for recent event names', () => {
     const initial = snapshot();
     initial.endpoints.push(endpoint({ id: 5, key: 'alarm', role: 'event', valueType: 'integer',
@@ -557,13 +1226,249 @@ describe('DeviceV2Page UI port lifecycle', () => {
     page.device = { ...device(), deviceName: logicalDeviceId.replace(/1/g, '2') };
 
     page.ngOnChanges(changed('device'));
-    await vi.waitFor(() => expect(page.error).toContain('connection lost'));
+    await vi.waitFor(() => expect(page.error).toBe('设备同步失败'));
     port.connectionState.next('ready');
 
     await vi.waitFor(() => {
       expect(port.connect).toHaveBeenCalledTimes(3);
       expect(page.error).toBe('');
     });
+  });
+
+  it('keeps cached controls visible and read-only, refreshes once and hands off to fresh state', async () => {
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const { page, state, port } = harness(cached, undefined, undefined, false, {
+      get: vi.fn().mockRejectedValue(new Error('HTTP_503 /private-path')),
+    });
+    const read = vi.fn().mockResolvedValue(cached);
+    Object.assign(port, { readStoredSnapshot: read });
+    page.viewActive = true;
+    try {
+      await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
+      expect(read).toHaveBeenCalledOnce();
+      expect(page.showingSavedPanel).toBe(true);
+      expect(page.panelCards.length).toBeGreaterThan(0);
+      expect(page.panelCards.every(c => !c.controlAvailable)).toBe(true);
+      expect(page.offlineHint).not.toMatch(/HTTP|private-path/);
+      await page.send(cached.endpoints[0], true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      state.next(snapshot(true));
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      expect(page.showingSavedPanel).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('offers retry after four seconds without cancelling a healthy route or replaying commands', async () => {
+    vi.useFakeTimers();
+    const { page, state, port } = harness(snapshot(), undefined, undefined, false);
+    try {
+      state.next({ manifestAccepted: false, manifestFingerprint: null, manifestRevision: null,
+        stateFresh: false, stateRevision: null, endpoints: [] });
+      port.connect.mockImplementationOnce(() => new Promise<void>(() => undefined));
+      page.viewActive = true;
+      expect(page.waitingForCapabilities).toBe(true);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.waitingForCapabilities).toBe(false);
+      page.retry();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(port.connect).toHaveBeenCalledTimes(2);
+      expect(port.connect.mock.calls[0][1].aborted).toBe(true);
+      state.next(snapshot());
+      expect(page.canControl).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each([401, 403, 410])('retires cached and live console access on a denied initial read (%s)', async httpStatus => {
+    const consoles = { get: vi.fn().mockRejectedValue({ httpStatus, message: 'private denial data' }) };
+    const { page, state, port } = harness(snapshot(), undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.snapshot.accessInvalidated).toBe(true));
+      state.next(snapshot(true));
+      page.retry();
+      await page.send(snapshot().endpoints[0], true);
+      expect(page.layout).toBeUndefined();
+      expect(page.canControl || page.canEdit).toBe(false);
+      expect(page.offlineHint).toContain('权限');
+      expect(page.offlineHint).not.toContain('private');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      expect(consoles.get).toHaveBeenCalledOnce();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('rejects delayed console data and further state after losing access on the periodic read', async () => {
+    vi.useFakeTimers();
+    let finish!: (record: unknown) => void;
+    const consoles = { get: vi.fn().mockReturnValueOnce(new Promise(resolve => { finish = resolve; }))
+      .mockRejectedValueOnce({ status: 403 }) };
+    const { page, state, port } = harness(snapshot(), undefined, undefined, true, consoles);
+    try {
+      page.device.config.isShared = true;
+      page.device.data.canCommand = true;
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.snapshot.accessInvalidated).toBe(true);
+      finish({ logicalDeviceId, revision: 9, layout: null, uiConfig: { panelMode: 'custom' },
+        capabilities: { canRead: true, canCommand: true, canEditConsole: true } });
+      state.next(snapshot(true));
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(page.layout).toBeUndefined();
+      expect(page.device.data.canCommand).toBe(false);
+      expect(page.device.config.canEditConsole).toBe(false);
+      expect(page.device.config.panelMode).not.toBe('custom');
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('keeps the cached hint across periodic outages and clears only a recovered layout warning', async () => {
+    vi.useFakeTimers();
+    const offline = { status: 0, message: 'HTTP error /private/path' };
+    const fresh = { logicalDeviceId, revision: 1, layout: null, uiConfig: {},
+      capabilities: { canRead: true, canCommand: true, canEditConsole: true } };
+    const consoles = { get: vi.fn().mockRejectedValueOnce(offline).mockRejectedValueOnce(offline)
+      .mockResolvedValueOnce(fresh).mockRejectedValueOnce(offline).mockResolvedValue(fresh) };
+    const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);
+    try {
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(consoles.get).toHaveBeenCalledTimes(2);
+      expect(page.offlineHint).toContain('仅供查看');
+      expect(page.offlineHint).not.toMatch(/权限|配置|private|HTTP/);
+      expect(page.canControl).toBe(false);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.error).toBe('');
+      expect(page.canControl).toBe(false);
+      page.error = '操作结果尚未确认';
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(page.error).toBe('操作结果尚未确认');
+      expect(consoles.get).toHaveBeenCalledTimes(5);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('uses a cold owner drawing only for display and lets the next server layout win regardless of revision', async () => {
+    vi.useFakeTimers();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const drawing = generateDefaultPageLayout(cached);
+    drawing.revision = 10;
+    drawing.widgets[0].title = '上次的灯';
+    const synced = generateDefaultPageLayout(cached);
+    synced.widgets[0].title = '已同步的灯';
+    const get = vi.fn().mockRejectedValueOnce({ httpStatus: 503 }).mockResolvedValue({
+      logicalDeviceId, revision: 1, layout: synced, uiConfig: { panelMode: 'normal' },
+      capabilities: { canRead: true, canEditConsole: true, canCommand: true },
+    });
+    const context = previewContext(drawing);
+    const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('上次的灯');
+      expect(installedConsoleRevision(context.owner)).toBeUndefined();
+      expect(page.canControl).toBe(false);
+      expect(page.beginPanelEdit()).toBe(false);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('已同步的灯');
+      expect(installedConsoleRevision(context.owner)).toBe(1);
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('reopens the last verified owner layout read-only on a temporary outage and replaces it after sync', async () => {
+    vi.useFakeTimers();
+    const cached = { ...snapshot(), fromCache: true, stateFresh: false };
+    const source = (revision: number, title: string) => {
+      const layout = generateDefaultPageLayout(cached);
+      layout.revision = revision;
+      layout.widgets[0].title = title;
+      return { logicalDeviceId, revision, layout, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+    };
+    const get = vi.fn().mockResolvedValueOnce(source(3, '客厅灯'))
+      .mockRejectedValueOnce({ httpStatus: 503 }).mockResolvedValueOnce(source(2, '陈旧布局'))
+      .mockResolvedValue(source(4, '门厅灯'));
+    const context = previewContext();
+    const first = harness(cached, undefined, undefined, true, { get }, context);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(first.page.layout?.widgets[0].title).toBe('客厅灯');
+    first.page.ngOnDestroy();
+    const { page, port } = harness(cached, undefined, undefined, true, { get }, context);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(page.layout?.widgets[0].title).toBe('客厅灯');
+      expect(page.offlineHint).toContain('上次');
+      expect(page.canControl).toBe(false);
+      expect(page.beginPanelEdit()).toBe(false);
+      expect(page.panelCards.every(card => !card.controlAvailable)).toBe(true);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('客厅灯');
+      expect(page.beginPanelEdit()).toBe(false);
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(page.layout?.widgets[0].title).toBe('门厅灯');
+      expect(page.offlineHint).not.toContain('上次');
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it.each(['role', 'revoked', 'removed', 'logout', 'session', 'account', 'fingerprint', 'version', 'new layout', 'html'])(
+    'never revives a prior owner layout on %s', change => {
+      const { owner, host, previews, grant, changes } = previewContext();
+      const current = snapshot();
+      const layout = generateDefaultPageLayout(current);
+      const source = { logicalDeviceId, revision: 3, layout, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+      installConsole(owner, source as never);
+      previews.remember(owner, host as never, current, 3, layout);
+      expect(previews.read(owner, host as never, current)?.layout.widgets).toHaveLength(layout.widgets.length);
+      switch (change) {
+        case 'role': owner.config.isShared = true; break;
+        case 'revoked': grant.allowed = false; break;
+        case 'removed': changes.next({ id: logicalDeviceId, invalidated: true }); break;
+        case 'logout': host.authenticated = false; break;
+        case 'session': host.sessionVersion++; break;
+        case 'account': grant.scope = {}; break;
+        case 'fingerprint': current.manifestFingerprint = 'ff'.repeat(32); break;
+        case 'version': current.manifestRevision = 5; break;
+        case 'new layout': installConsole(owner, { ...source, revision: 4 } as never); break;
+        case 'html': owner.config.panelMode = 'custom'; break;
+      }
+      expect(previews.read(owner, host as never, current)).toBeUndefined();
+      previews.ngOnDestroy();
+    },
+  );
+
+  it('keeps an offline preview after temporary console failure without exposing diagnostics', async () => {
+    const consoles = { get: vi.fn().mockRejectedValue({ httpStatus: 503, message: 'private diagnostic' }) };
+    const { page, port } = harness({ ...snapshot(), fromCache: true, stateFresh: false }, undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.error).toBe('页面布局同步失败'));
+      expect(page.snapshot.accessInvalidated).not.toBe(true);
+      expect(page.showingSavedPanel).toBe(true);
+      expect(page.offlineHint).not.toContain('private');
+      expect(page.offlineHint).toContain('默认布局');
+      expect(page.canControl).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('drops cached panels, pending layout results and events on access loss', async () => {
+    let complete!: (record: unknown) => void;
+    const { page, state, port, events } = harness(snapshot(), { get: () => new Promise(resolve => { complete = resolve; }) });
+    const field = snapshot().endpoints[0];
+    try {
+      await vi.waitFor(() => expect(page.canControl).toBe(true));
+      state.next({ accessInvalidated: true, manifestAccepted: false, manifestFingerprint: null,
+        manifestRevision: null, stateFresh: false, stateRevision: null, endpoints: [] });
+      complete(null);
+      events.next({ logicalDeviceId, values: { secret: 1 } });
+      await page.send(field, true);
+      expect(page.layout).toBeUndefined();
+      expect(page.lastEvent).toBeUndefined();
+      expect(page.panelCards).toEqual([]);
+      expect(page.canControl).toBe(false);
+      expect(page.canEdit).toBe(false);
+      expect(port.sendCommand).not.toHaveBeenCalled();
+    } finally { page.ngOnDestroy(); }
   });
 
   it('detaches page subscriptions without stopping the shared account connection', () => {
@@ -968,6 +1873,38 @@ describe('DeviceV2Page UI port lifecycle', () => {
     }
   });
 
+  it.each(['page', 'renewed inventory'] as const)(
+    'keeps an editor save when an earlier poll arrives late on the %s', async wrapper => {
+      vi.useFakeTimers();
+      let finish!: (value: unknown) => void;
+      const normal = { logicalDeviceId, revision: 1, layout: null, uiConfig: { panelMode: 'normal' },
+        capabilities: { canRead: true, canEditConsole: true, canCommand: true } };
+      const latest = { ...normal, revision: 3, uiConfig: { panelMode: 'custom', hiddenEndpointKeys: ['power'] } };
+      const get = vi.fn().mockResolvedValueOnce(normal)
+        .mockReturnValueOnce(new Promise(resolve => { finish = resolve; })).mockResolvedValue(latest);
+      const { page, port } = harness(snapshot(), undefined, undefined, true, { get });
+      try {
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(2);
+        // Inventory refresh keeps the config object shared with the active panel.
+        const editor = wrapper === 'page' ? page.device : { ...page.device, data: { ...page.device.data } };
+        page.viewActive = false;
+        installConsole(editor, latest as never);
+        page.viewActive = true;
+        finish({ ...normal, revision: 2 });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(page.customMode).toBe(true);
+        expect(page.device.config.hiddenEndpointKeys).toEqual(['power']);
+        expect(installedConsoleRevision(page.device)).toBe(3);
+        expect(page.error).toBe('');
+        await vi.advanceTimersByTimeAsync(4000);
+        expect(get).toHaveBeenCalledTimes(3);
+        expect(page.customMode).toBe(true);
+        expect(port.sendCommand).not.toHaveBeenCalled();
+      } finally { page.ngOnDestroy(); vi.useRealTimers(); }
+    },
+  );
+
   it('owns console polling only while a cloud console is visible in the foreground', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const { page, appActive } = harness();
@@ -1045,5 +1982,41 @@ describe('DeviceV2Page UI port lifecycle', () => {
 
     expect(page.layoutStale).toBeUndefined();
     expect(page.layout?.revision).toBe(5);
+  });
+
+  it('uses the read aggregate Console token for layout migration and passes the actual result to inline editing', async () => {
+    const current = snapshot(), old = { ...current, manifestFingerprint: '11'.repeat(32), endpoints: [current.endpoints[0]] };
+    const oldLayout = { ...generateDefaultPageLayout(old), revision: 4 };
+    const source = { logicalDeviceId, name: '测试', deviceType: 'WiFi', revision: 101, layout: oldLayout,
+      uiConfig: {}, defaultMode: 'normal', availableModes: ['normal'],
+      capabilities: { canRead: true, canCommand: true, commandEndpointKeys: null, canEditConsole: true, canManageSharing: true } };
+    const consoles = { get: vi.fn(async () => source), save: vi.fn(async (_id, change) => ({ ...source,
+      revision: 103, layout: { ...change.layout, revision: 5 } })) };
+    const { page } = harness(current, undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.layoutStale).toBeDefined()); await page.updateLayout();
+      expect(consoles.save).toHaveBeenCalledExactlyOnceWith(logicalDeviceId,
+        { layout: expect.objectContaining({ manifestFingerprint: current.manifestFingerprint }) }, 101);
+      expect(consoles.get).toHaveBeenCalledOnce(); expect(page.layout?.revision).toBe(5);
+      expect(page.beginPanelEdit()).toBe(true); expect(page.panelEditSession?.consoleRevision).toBe(103);
+    } finally { page.ngOnDestroy(); }
+  });
+
+  it('does not use polling to rebase a Console migration conflict; only explicit retry reads again', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const current = snapshot(), old = { ...current, manifestFingerprint: '11'.repeat(32), endpoints: [current.endpoints[0]] };
+    const source = { logicalDeviceId, name: '测试', deviceType: 'WiFi', revision: 101,
+      layout: { ...generateDefaultPageLayout(old), revision: 4 }, uiConfig: {}, defaultMode: 'normal', availableModes: ['normal'],
+      capabilities: { canRead: true, canCommand: true, commandEndpointKeys: null, canEditConsole: true, canManageSharing: true } };
+    const consoles = { get: vi.fn(async () => source), save: vi.fn(async () => { throw { code: 'DEVICE_CONSOLE_CONFLICT' }; }) };
+    const { page } = harness(current, undefined, undefined, true, consoles);
+    try {
+      await vi.waitFor(() => expect(page.layoutStale).toBeDefined()); await page.updateLayout();
+      expect(page.error).toContain('重新读取后确认'); await page.updateLayout();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(consoles.save).toHaveBeenCalledOnce(); expect(consoles.get).toHaveBeenCalledOnce();
+      page.retry(); await vi.waitFor(() => expect(consoles.get).toHaveBeenCalledTimes(2));
+      expect(consoles.save).toHaveBeenCalledOnce();
+    } finally { page.ngOnDestroy(); vi.useRealTimers(); }
   });
 });

@@ -6,6 +6,7 @@ import {
   OnDestroy,
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
+import { OtaExamples } from '../ota/ota-examples';
 import { Capacitor } from '@capacitor/core';
 import { bleScanner } from '../../core/bluetooth/scan';
 
@@ -93,6 +94,7 @@ const SECTOR_ACK_TIMEOUT = 15000;
   standalone: true,
   changeDetection: ChangeDetectionStrategy.Eager,
   imports: [
+    OtaExamples,
     FormsModule,
     IonBackButton,
     IonButtons,

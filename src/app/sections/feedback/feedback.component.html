@@ -1,4 +1,4 @@
-<ion-header class="feedback-header">
+<ion-header class="feedback-header control-page-header">
   <ion-toolbar>
     <ion-buttons slot="start">
       <ion-back-button text="" defaultHref="/home/profile"></ion-back-button>
@@ -8,30 +8,38 @@
 </ion-header>
 <ion-content fullscreen="true">
   <main>
-    @if (isDone) {
+    @if (!isCurrentSession()) {
+    <section class="success-card" aria-live="polite">
+      <p>登录状态已变化，请返回“我的”重新打开反馈。</p>
+      <button type="button" class="primary-action" (click)="returnToProfile()">返回我的</button>
+    </section>
+    } @else if (isDone) {
     <section class="success-card" aria-live="polite">
       <div class="success-icon" aria-hidden="true">
         <i class="fa-light fa-check"></i>
       </div>
       <h1>感谢你的反馈</h1>
-      <p>“{{ selectedTypeLabel }}”已成功提交。需要进一步了解情况时，我们会通过你填写的联系方式与你联系。</p>
+      <p>“{{ selectedTypeLabel }}”已提交。</p>
+      @if (submittedDiagnosticsPreview) {
+      <div class="diagnostics-section"><span class="field-label">本次提交的诊断日志</span><p class="diagnostics-note" role="status">{{ diagnosticsNotice }}</p><pre class="diagnostics-preview" tabindex="0">{{ submittedDiagnosticsPreview }}</pre></div>
+      }
       <button type="button" class="primary-action success-action" (click)="returnToProfile()">
         返回我的
       </button>
     </section>
     } @else {
-    <form class="feedback-form" (ngSubmit)="submit()" novalidate>
-      <div class="section-label">
+    <form class="feedback-form" (ngSubmit)="submit()" [attr.aria-busy]="isSubmitting" novalidate>
+      <h2 class="section-label" id="feedback-type-heading">
         反馈类型 <span aria-hidden="true">*</span>
-      </div>
-      <section class="type-card" aria-label="反馈类型">
+      </h2>
+      <section class="type-card" aria-labelledby="feedback-type-heading">
         <div class="type-options" role="radiogroup" aria-label="请选择反馈类型">
           @for (type of feedbackTypes; track type.value) {
           <button
             type="button"
             class="type-option"
             [class.selected]="feedbackType === type.value"
-            [disabled]="isSubmitting"
+            [disabled]="formLocked"
             role="radio"
             [attr.aria-checked]="feedbackType === type.value"
             (click)="selectType(type.value)"
@@ -56,37 +64,43 @@
         </div>
       </section>
 
-      <div class="section-label form-section-label">
+      <h2 class="section-label form-section-label" id="feedback-content-heading">
         反馈内容
-      </div>
-      <section class="form-card">
+      </h2>
+      <section class="form-card" aria-labelledby="feedback-content-heading">
         <label class="form-field title-field">
           <span class="field-label">标题 <b aria-hidden="true">*</b></span>
           <input
             type="text"
+            id="feedback-title"
             name="feedbackTitle"
+            aria-required="true"
+            aria-describedby="feedback-title-count"
             [(ngModel)]="title"
             (ngModelChange)="onFormChange()"
             maxlength="80"
             placeholder="用一句话概括问题或建议"
             autocomplete="off"
-            [disabled]="isSubmitting"
+            [disabled]="formLocked"
           />
-          <span class="field-count">{{ title.length }}/80</span>
+          <span class="field-count" id="feedback-title-count">{{ title.length }}/80</span>
         </label>
 
         <label class="form-field content-field">
           <span class="field-label">问题描述 <b aria-hidden="true">*</b></span>
           <textarea
+            id="feedback-content"
             name="feedbackContent"
+            aria-required="true"
+            aria-describedby="feedback-content-count"
             [(ngModel)]="content"
             (ngModelChange)="onFormChange()"
             maxlength="2000"
             rows="8"
             placeholder="请详细说明发生了什么、如何复现，以及你期望的结果……"
-            [disabled]="isSubmitting"
+            [disabled]="formLocked"
           ></textarea>
-          <span class="field-count">{{ content.length }}/2000</span>
+          <span class="field-count" id="feedback-content-count">{{ content.length }}/2000</span>
         </label>
 
         <label class="form-field email-field">
@@ -95,6 +109,7 @@
           </span>
           <input
             type="email"
+            id="feedback-email"
             name="feedbackEmail"
             [(ngModel)]="email"
             (ngModelChange)="onFormChange()"
@@ -102,20 +117,66 @@
             placeholder="便于我们与你进一步沟通"
             inputmode="email"
             autocomplete="email"
-            [disabled]="isSubmitting"
+            [disabled]="formLocked"
           />
         </label>
       </section>
 
+      @let reviewing = submissionRecorded || submissionUnknown;
+      <div class="diagnostics-section" #diagnosticsSection [class.hold-preview-height]="holdPreviewHeight">
+        <div class="diagnostics-controls">
+          <label class="diagnostics-choice"><input type="checkbox" name="includeDiagnostics" [(ngModel)]="includeDiagnostics" (ngModelChange)="onDiagnosticsChange()" [disabled]="formLocked" /><span>同步提交诊断日志</span></label>
+          @if (includeDiagnostics && !reviewing) { <button type="button" class="diagnostics-refresh" (click)="refreshDiagnostics('manual', diagnosticsSection)" [disabled]="isSubmitting || diagnosticsLoading"><i class="fa-light fa-arrows-rotate" aria-hidden="true"></i>{{ diagnosticsLoading ? '刷新中…' : '刷新' }}</button> }
+        </div>
+        @if (includeDiagnostics) {
+        @if (diagnosticsSnapshot?.viewport; as view) {
+        <section class="screen-summary" aria-label="屏幕参数">
+          <div class="screen-heading">
+            <strong>屏幕参数</strong>
+            @if (screenPreview; as screen) {
+              <span>{{ screen.width === screen.height ? '方屏' : screen.width > screen.height ? '横屏' : '竖屏' }}</span>
+            }
+          </div>
+          <dl>
+            @if (screenPreview; as screen) {
+              @if (screen.pixelWidth && screen.pixelHeight) {
+                <div><dt>屏幕分辨率</dt><dd>{{ screen.pixelWidth }} × {{ screen.pixelHeight }} px</dd></div>
+              }
+              <div><dt>逻辑屏幕</dt><dd>{{ screen.width }} × {{ screen.height }} CSS px</dd></div>
+            }
+            <div><dt>应用窗口</dt><dd>{{ view.width }} × {{ view.height }} CSS px</dd></div>
+            <div><dt>像素比</dt><dd>{{ view.pixelRatio }}×</dd></div>
+            @if (screenPreview; as screen) {
+              <div><dt>安全区边距</dt><dd>上 {{ screen.insetTop }}　右 {{ screen.insetRight }}　下 {{ screen.insetBottom }}　左 {{ screen.insetLeft }} </dd></div>
+            }
+          </dl>
+          <p class="screen-coverage">
+            @if (view.screen) {
+              日志包含上方屏幕参数。
+            } @else {
+              仅包含窗口尺寸和像素比。@if (screenPreview) { 其他参数仅在本机显示。 }
+              @if (!reviewing) {
+                @switch (screenLimitation) {
+                  @case ('timeout') { 检查超时，可刷新重试。 }
+                  @case ('unsupported') { 服务暂不支持详细参数。 }
+                  @case ('unavailable') { 暂时无法确认，可稍后刷新。 }
+                  @default { 可点“刷新”重新检查。 }
+                }
+              }
+            }
+          </p>
+        </section>
+        }
+        <p class="diagnostics-note" role="status">{{ diagnosticsLoading ? '正在整理日志…' : diagnosticsNotice }}</p>
+        @if (diagnosticsPreview) { <pre class="diagnostics-preview" tabindex="0" [attr.aria-label]="reviewing ? '上次提交的诊断日志' : '将发送的诊断日志'">{{ diagnosticsPreview }}</pre> }
+        }
+      </div>
+      @if (!reviewing) {
       <aside class="feedback-tips">
         <i class="fa-light fa-lightbulb-on" aria-hidden="true"></i>
-        <div>
-          <strong>提交小贴士</strong>
-          <p>提供设备型号、固件版本和复现步骤，可以帮助我们更快定位问题。</p>
-          <p>请勿填写密码、设备密钥等敏感信息。</p>
-          <p>开发相关问题也可以前往点灯官网的开发者社区交流。</p>
-        </div>
+        <p>@if (feedbackType === 'device') { 设备问题请注明型号和固件版本。 }请勿填写密码、设备密钥等敏感信息。</p>
       </aside>
+      }
 
       @if (errorMessage) {
       <div class="form-error" role="alert">
@@ -124,7 +185,13 @@
       </div>
       }
 
-      <button type="submit" class="primary-action" [disabled]="isSubmitting">
+      @if (submissionUnknown) {
+        <button type="button" class="diagnostics-refresh feedback-resume" (click)="resumeDraft()">已核对，恢复编辑</button>
+      }
+      @if (reviewing) {
+      <button type="button" class="diagnostics-refresh" (click)="writeNewFeedback()">写新反馈</button>
+      } @else {
+      <button type="submit" class="primary-action" [disabled]="isSubmitting || (includeDiagnostics && diagnosticsLoading)">
         @if (isSubmitting) {
         <ion-spinner name="crescent" aria-hidden="true"></ion-spinner>
         <span>正在提交</span>
@@ -135,9 +202,10 @@
       </button>
 
       <p class="draft-hint">
-        <i class="fa-light fa-cloud-check" aria-hidden="true"></i>
+        <i class="fa-light fa-floppy-disk" aria-hidden="true"></i>
         未提交的内容会自动保存在本机
       </p>
+      }
     </form>
     }
   </main>

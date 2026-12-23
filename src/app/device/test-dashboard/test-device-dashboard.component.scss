@@ -17,6 +17,33 @@
   background: transparent;
 }
 
+.connection-hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--ui-radius);
+  background: var(--card-background);
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+
+  div { flex: 1 1 140px; }
+  span { display: block; color: var(--text-secondary); font-size: 12px; }
+  button {
+    min-height: 44px;
+    padding: 0 12px;
+    border-radius: 12px;
+    background: var(--ion-color-primary);
+    color: var(--ion-color-primary-contrast, white);
+    font: inherit;
+  }
+  button:disabled { opacity: .65; }
+}
+
 .device-hero {
   padding: 16px;
 

@@ -13,13 +13,23 @@ export interface DeviceDisplayMetadata {
   name: string;
   capabilities: CapabilityDisplayMetadata[];
 }
-export interface DisplayEndpoint { key: string; kind?: number; type?: number; }
+export interface DisplayEndpoint {
+  key: string;
+  kind?: number;
+  type?: number;
+  /** Presentation fallback only; an exact Manifest type always takes precedence. */
+  valueType?: string;
+}
 export interface DeviceDisplaySource {
   name?: string;
   displayMetadata?: DeviceDisplayMetadata;
   config?: { customName?: string };
 }
 const encoder = new TextEncoder();
+const defaultCapabilityNames: Readonly<Record<string, string>> = {
+  switch: '电源开关', temperature: '温度', humidity: '湿度', brightness: '亮度',
+  soilMoisture: '土壤湿度', co2: '二氧化碳', voltage: '电压',
+};
 
 export function displayText(value: unknown, label = false): string {
   if (typeof value !== 'string' || /[\u0000-\u001f\u007f-\u009f]/u.test(value)) throw Error('DEVICE_V2_DISPLAY_INVALID');
@@ -67,8 +77,40 @@ export function parseDeviceDisplayMetadata(value: unknown, expectedId?: string):
 export function deviceDisplayName(device: DeviceDisplaySource | undefined, fallback = '设备'): string {
   return device?.displayMetadata?.name?.trim() || device?.name?.trim() || device?.config?.customName?.trim() || fallback;
 }
-export function capabilityDisplayName(device: DeviceDisplaySource | undefined, endpoint: DisplayEndpoint): string {
-  return compatibleAlias(device, endpoint)?.displayName || endpoint.key;
+
+// Both naming forms write the complete metadata collection at one revision.
+// A blank entry only clears the same capability. A renamed replacement must
+// not inherit the previous kind's boolean labels, even under an identical key.
+export function mergeCapabilityNames(
+  original: DeviceDisplayMetadata, edits: readonly CapabilityDisplayMetadata[],
+): DeviceDisplayMetadata {
+  const aliases = new Map(original.capabilities.map(row => [row.key, row]));
+  for (const row of edits) {
+    const { key, kind, type } = row;
+    const next: CapabilityDisplayMetadata = { key, kind, type };
+    for (const name of ['displayName', 'trueLabel', 'falseLabel'] as const) {
+      const value = row[name];
+      if (!value?.trim()) continue;
+      if (name !== 'displayName' && type !== 0) throw Error('DEVICE_V2_DISPLAY_INVALID');
+      next[name] = displayText(value, true);
+    }
+    const prior = aliases.get(key);
+    if (next.displayName || next.trueLabel || next.falseLabel) aliases.set(key, next);
+    else if (prior?.kind === kind && prior.type === type) aliases.delete(key);
+  }
+  return { ...original, capabilities: [...aliases.values()] };
+}
+export function capabilityDisplayName(device: DeviceDisplaySource | undefined, endpoint: DisplayEndpoint, title?: string): string {
+  if (title) return title;
+  const alias = compatibleAlias(device, endpoint)?.displayName;
+  if (alias) return alias;
+  if (endpoint.key === 'power') {
+    if (endpoint.type === 0 || endpoint.type === undefined && endpoint.valueType === 'boolean') return '电源开关';
+    if (endpoint.type !== undefined && [1, 2, 3, 4].includes(endpoint.type) || endpoint.type === undefined
+      && (endpoint.valueType === 'integer' || endpoint.valueType === 'number')) return '功率';
+    return endpoint.key;
+  }
+  return Object.hasOwn(defaultCapabilityNames, endpoint.key) ? defaultCapabilityNames[endpoint.key] : endpoint.key;
 }
 export function capabilityBooleanLabel(device: DeviceDisplaySource | undefined, endpoint: DisplayEndpoint, value: boolean): string {
   const alias = endpoint.type === 0 ? compatibleAlias(device, endpoint) : undefined;

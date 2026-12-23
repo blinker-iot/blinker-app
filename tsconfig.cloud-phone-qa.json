@@ -1,0 +1,4 @@
+{
+  "extends": "./tsconfig.app.json",
+  "files": ["src/main.phone-qa.ts", "src/polyfills.ts"]
+}

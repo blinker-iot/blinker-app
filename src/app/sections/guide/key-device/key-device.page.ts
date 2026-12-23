@@ -4,6 +4,10 @@ import {
   Component,
   OnDestroy,
 } from '@angular/core';
+import { ActivatedRoute, Router } from '@angular/router';
+import { takeLegacyKeyRequest } from '../../legacy-device-migration/legacy-key-request';
+import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
+import { LegacyImportService } from '../../../core/services/legacy-import.service';
 import { FormsModule } from '@angular/forms';
 
 import { Clipboard } from '@capacitor/clipboard';
@@ -37,8 +41,6 @@ type KeyDevicePhase =
   | 'revealing'
   | 'reveal-failed'
   | 'reveal-blocked'
-  | 'recent-auth-required'
-  | 'step-up-blocked'
   | 'revealed';
 
 @Component({
@@ -80,9 +82,13 @@ void loop() {
   secretKey = '';
   keyVisible = false;
   keyError = '';
+  finishing = false;
+  finishError = '';
   createBlockedTitleKey = 'DEVICE_GUIDE.KEY_CREATE_BLOCKED_TITLE';
   phase: KeyDevicePhase = 'idle';
 
+  private sourceLoading = false;
+  private source?: LegacyImportRecord;
   private idempotencyKey = '';
   private idempotencyName = '';
   private revealContext: DeviceKeyContext | null = null;
@@ -97,7 +103,10 @@ void loop() {
     private navController: NavController,
     private toastController: ToastController,
     private translate: TranslateService,
-    private cd: ChangeDetectorRef
+    private cd: ChangeDetectorRef,
+    private route: ActivatedRoute,
+    private legacyImports: LegacyImportService,
+    private router?: Router,
   ) {
     this.observedSessionEpoch = this.dataService.sessionEpoch;
     this.authChangeSubscription = this.dataService.authDataChanged.subscribe(
@@ -108,7 +117,9 @@ void loop() {
         if (!this.dataService.auth || sessionChanged) {
           this.resetProvisioningState();
           this.cd.markForCheck();
-          if (!this.dataService.auth) {
+          if (sessionChanged && this.dataService.auth && this.isMigration) {
+            void this.navController.navigateRoot('/home/device');
+          } else if (!this.dataService.auth) {
             void this.navController.navigateRoot('/login');
           }
         }
@@ -116,8 +127,13 @@ void loop() {
     );
   }
 
+  private get isMigration(): boolean {
+    const params = this.route.snapshot.queryParamMap;
+    return params.get('sourceId') !== null || params.get('sourceCollection') !== null;
+  }
+
   get isBusy(): boolean {
-    return this.phase === 'creating' || this.phase === 'revealing';
+    return this.sourceLoading || this.phase === 'creating' || this.phase === 'revealing';
   }
 
   get showsCreateForm(): boolean {
@@ -129,11 +145,38 @@ void loop() {
     );
   }
 
-  ionViewWillEnter(): void {
+  async ionViewWillEnter(): Promise<void> {
     if (!this.dataService.auth?.accessToken) {
       this.resetProvisioningState();
       void this.navController.navigateRoot('/login');
+      return;
     }
+    if (!this.isMigration || this.isBusy) return;
+    const navigation = this.router?.currentNavigation() ?? this.router?.lastSuccessfulNavigation();
+    const requested = takeLegacyKeyRequest(navigation?.extras.info);
+    const generation = ++this.operationGeneration;
+    this.sourceLoading = true;
+    try {
+      const record = await this.legacyImports.enrollmentSource(this.route.snapshot.queryParamMap, 'key');
+      if (generation !== this.operationGeneration) return;
+      if (requested && !requested(this.dataService, record)) {
+        this.phase = 'create-blocked';
+        this.keyError = '设备或账号状态已变化，请返回迁入页面重新确认';
+        return;
+      }
+      this.source = record;
+      this.deviceName = record.snapshot.displayName;
+    } catch {
+      if (generation !== this.operationGeneration) return;
+      this.phase = 'create-blocked';
+      this.keyError = '旧设备资料不可用，请返回迁入页面核对';
+    } finally {
+      if (generation === this.operationGeneration) {
+        this.sourceLoading = false;
+        this.cd.markForCheck();
+      }
+    }
+    if (requested && generation === this.operationGeneration && this.source) await this.createKeyDevice();
   }
 
   async createKeyDevice(): Promise<void> {
@@ -142,6 +185,7 @@ void loop() {
       await this.navController.navigateRoot('/login');
       return;
     }
+    if (this.sourceLoading || (this.isMigration && !this.source)) return;
     if (this.phase !== 'idle' && this.phase !== 'create-failed') return;
 
     const customName =
@@ -165,10 +209,15 @@ void loop() {
       const response = await this.deviceService.createDeviceKeyV2(
         customName,
         this.idempotencyKey,
-        'diy'
+        'diy',
+        ...(this.source ? [legacySource(this.source)] : []),
       );
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       const device = response.data.device;
+      if (this.source && device.state === 'active' && device.deviceType === 'diy'
+        && (response.status === 200 || response.status === 201)) {
+        this.legacyImports.confirmEnrollment(this.source, device.logicalDeviceId);
+      }
       this.revealContext = {
         logicalDeviceId: device.logicalDeviceId,
         credentialVersion: device.credentialVersion,
@@ -182,7 +231,11 @@ void loop() {
         : 'create-failed';
       const failure = this.createFailureKeys(error);
       this.createBlockedTitleKey = failure.title;
-      this.keyError = this.translate.instant(failure.description);
+      this.keyError = this.isErrorCode(error, 'LEGACY_DEVICE_ENROLLMENT_PENDING')
+        ? '这台旧设备有未完成的蓝牙注册，请先恢复注册'
+        : this.isErrorCode(error, 'LEGACY_DEVICE_TARGET_CONFLICT')
+          ? '这台旧设备已接入，请返回迁入页面查看设备'
+          : this.translate.instant(failure.description);
       this.cd.markForCheck();
       return;
     }
@@ -216,11 +269,47 @@ void loop() {
 
   async finishKeySetup(): Promise<void> {
     const logicalDeviceId = this.revealContext?.logicalDeviceId;
-    if (logicalDeviceId) await this.userService.getAllInfo().catch(() => false);
-    this.resetProvisioningState();
-    await this.navController.navigateRoot(
-      logicalDeviceId ? `/device/${encodeURIComponent(logicalDeviceId)}` : '/home/device'
-    );
+    if (!logicalDeviceId || this.finishing || (this.phase !== 'revealed' && this.phase !== 'reveal-blocked')) return;
+    const generation = this.operationGeneration;
+    const epoch = this.dataService.sessionEpoch;
+    const account = this.dataService.auth?.uuid;
+    const current = () => this.isOperationActive(generation, epoch)
+      && (!account || this.dataService.auth?.uuid === account);
+    if (!current()) return;
+    this.finishing = true;
+    this.finishError = '';
+    this.keyVisible = false;
+    this.cd.markForCheck();
+    try {
+      // A profile refresh can succeed even when the device request failed.
+      // Open only a new, owned directory entry for the confirmed creation.
+      const previous = this.dataService.device;
+      const loaded = await this.userService.getAllInfo().catch(() => false);
+      if (!current()) return;
+      const directory = this.dataService.device;
+      const card = this.dataService.getDevice(logicalDeviceId);
+      if (!loaded || directory === previous || this.dataService.deviceLoadError.value !== null
+        || !directory.list.includes(logicalDeviceId) || card?.id !== logicalDeviceId
+        || card.deviceName !== logicalDeviceId || card.deviceType !== 'diy'
+        || card.config?.mode !== 'bbp2' || card.config.isShared !== false
+        || card.config.disabled !== false || card.config.isPreview) {
+        this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_REFRESH_FAILED');
+        return;
+      }
+      let opened = false;
+      try {
+        opened = await this.navController.navigateRoot(`/device/${encodeURIComponent(logicalDeviceId)}`);
+      } catch { /* Keep the confirmed registration available for a navigation retry. */ }
+      if (!current()) return;
+      if (opened) this.resetProvisioningState();
+      else this.finishError = this.translate.instant('DEVICE_GUIDE.BLE_REGISTRATION_OPEN_FAILED');
+    } finally {
+      if (this.operationGeneration === generation) {
+        if (!current()) this.resetProvisioningState();
+        else this.finishing = false;
+      }
+      this.cd.markForCheck();
+    }
   }
 
   ionViewWillLeave(): void {
@@ -253,23 +342,13 @@ void loop() {
       const response = await this.deviceService.revealDeviceKeyV2(context);
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       this.secretKey = response.data.deviceKey;
-      this.keyVisible = false;
+      this.keyVisible = true;
       this.phase = 'revealed';
       void this.userService.getAllInfo().catch(() => false);
     } catch (error) {
       if (!this.isOperationActive(operationGeneration, sessionEpoch)) return;
       this.clearSecretKey();
-      if (this.isErrorCode(error, 'DEVICE_KEY_RECENT_AUTH_REQUIRED')) {
-        this.phase = 'recent-auth-required';
-        this.keyError = this.translate.instant(
-          'DEVICE_GUIDE.KEY_RECENT_AUTH_DESCRIPTION'
-        );
-      } else if (this.isErrorCode(error, 'DEVICE_KEY_STEP_UP_UNAVAILABLE')) {
-        this.phase = 'step-up-blocked';
-        this.keyError = this.translate.instant(
-          'DEVICE_GUIDE.KEY_STEP_UP_BLOCKED_DESCRIPTION'
-        );
-      } else if (this.isTerminalV2Error(error)) {
+      if (this.isTerminalV2Error(error)) {
         this.phase = 'reveal-blocked';
         this.keyError = this.translate.instant(
           'DEVICE_GUIDE.KEY_REVEAL_BLOCKED_DESCRIPTION'
@@ -286,6 +365,11 @@ void loop() {
 
   private resetProvisioningState(): void {
     this.operationGeneration += 1;
+    this.finishing = false;
+    this.finishError = '';
+    if (this.source) this.deviceName = '';
+    this.source = undefined;
+    this.sourceLoading = false;
     this.clearSecretKey();
     this.revealContext = null;
     this.idempotencyKey = '';

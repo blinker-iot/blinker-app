@@ -46,7 +46,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: i3water/capacitor-mdns
-          ref: 00f994f2896327781c64f93851932f1acbddcb8e
+          ref: 8525b992e8a53c4f60b97b076da48606a373135e
           path: capacitor-mdns
           token: ${{ secrets.CI_REPOS_TOKEN || github.token }}
           persist-credentials: false
@@ -55,7 +55,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: i3water/capacitor-ntfy
-          ref: 83b57ee2efdd829db025d37fb898d349e6cd6a35
+          ref: ed658dd2b6e89fa6fd89a8c85df7b5680851170e
           path: capacitor-ntfy
           token: ${{ secrets.CI_REPOS_TOKEN || github.token }}
           persist-credentials: false
@@ -73,7 +73,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: i3water/capacitor-wifiprov
-          ref: a21e87642a853242677f7dccd8847e9785837ab0
+          ref: 8cc0af3a2a6f4f78f5337af80867f6985e3f054e
           path: capacitor-wifiprov
           token: ${{ secrets.CI_REPOS_TOKEN || github.token }}
           persist-credentials: false

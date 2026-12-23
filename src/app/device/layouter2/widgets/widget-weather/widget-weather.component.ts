@@ -815,7 +815,7 @@ export class WidgetWeatherComponent
   private describeError(error: unknown): string {
     const candidate = error as {
       status?: number;
-      error?: { error?: { message?: string }; message?: string };
+      name?: string;
       message?: string;
     };
     const status = Number(candidate?.status);
@@ -823,11 +823,10 @@ export class WidgetWeatherComponent
       return 'API Key 无效，或尚未开通对应天气服务';
     }
     if (status === 429) return '天气服务请求过于频繁，请稍后再试';
-    if (status === 0) return '无法连接天气服务，请检查网络或跨域设置';
-    const providerMessage =
-      candidate?.error?.error?.message || candidate?.error?.message;
-    if (providerMessage) return providerMessage;
-    if (candidate?.message?.includes('API Key')) return candidate.message;
+    if (status === 0 || candidate?.name === 'TimeoutError') {
+      return '暂时无法更新天气，请检查网络后重试';
+    }
+    if (candidate?.message === '当前天气服务未配置有效的 API Key') return '请先在设置中配置天气服务';
     return '天气数据加载失败，请稍后重试';
   }
 

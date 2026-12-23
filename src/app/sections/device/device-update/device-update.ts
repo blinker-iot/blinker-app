@@ -14,6 +14,7 @@ import {
 } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { BlinkerDevice } from 'src/app/core/model/device.model';
+import { isLogicalDeviceReferenceId } from 'src/app/core/protocol/device-v2/logical-device-reference';
 import { DataService } from 'src/app/core/services/data.service';
 import { DeviceService } from 'src/app/core/services/device.service';
 import { NoticeService } from 'src/app/core/services/notice.service';
@@ -56,7 +57,6 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
   device?: BlinkerDevice;
   loaded = false;
   checking = false;
-  usingTestData = false;
   updateState: UpdateState = 0;
   progress = 0;
 
@@ -70,17 +70,17 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
   }
 
   get currentVersion(): string {
-    return String(this.device?.data?.version || '1.4.2');
+    return String(this.device?.data?.version || (this.usingTestData ? '1.4.2' : '未知'));
   }
 
   get latestVersion(): string {
-    return String(this.device?.data?.newVersion || '1.6.0');
+    return String(this.device?.data?.newVersion || (this.usingTestData ? '1.6.0' : '未知'));
   }
 
   get releaseDescription(): string {
     return String(
       this.device?.data?.newVersionDescription ||
-        '优化设备连接稳定性，降低待机功耗，并修复少量已知问题。',
+        (this.usingTestData ? '优化设备连接稳定性，降低待机功耗，并修复少量已知问题。' : '暂无更新说明'),
     );
   }
 
@@ -88,14 +88,33 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
     return Boolean(this.device?.data?.enable);
   }
 
+  get usingTestData(): boolean {
+    return this.device?.config?.isPreview === true;
+  }
+
+  get usesDeviceV2(): boolean {
+    return this.device?.config?.mode === 'bbp2' || isLogicalDeviceReferenceId(this.id) ||
+      isLogicalDeviceReferenceId(this.device?.id) || isLogicalDeviceReferenceId(this.device?.deviceName);
+  }
+
+  get supportsLegacyUpdate(): boolean {
+    const version = this.device?.data?.version;
+    return Boolean(this.device && !this.usingTestData && !this.usesDeviceV2 &&
+      typeof version === 'string' && version.trim() && version.trim() !== '0.0.0');
+  }
+
+  get showUpdateControls(): boolean {
+    return this.usingTestData || this.supportsLegacyUpdate;
+  }
+
   get hasNewVersion(): boolean {
-    if (this.updateState === 100) return false;
+    if (!this.showUpdateControls || this.updateState === 100) return false;
     const value = this.device?.data?.hasNewVersion;
     return typeof value === 'boolean' ? value : this.usingTestData;
   }
 
   get isWorking(): boolean {
-    return this.updateState === 1 || this.updateState === 99;
+    return this.showUpdateControls && (this.updateState === 1 || this.updateState === 99);
   }
 
   get canUpdate(): boolean {
@@ -107,6 +126,15 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
   }
 
   get stateMeta(): UpdateStateMeta {
+    if (!this.showUpdateControls) {
+      return {
+        title: this.usesDeviceV2 ? '此设备暂不支持在 APP 中更新固件' : '尚未收到设备固件版本',
+        description: this.usesDeviceV2 ? '当前没有可用的设备固件更新服务。' : '请确认设备在线并已上报固件信息。',
+        icon: 'fa-circle-info',
+        tone: 'offline',
+      };
+    }
+
     if (!this.deviceEnable && !this.usingTestData && this.updateState === 0) {
       return {
         title: '设备当前离线',
@@ -194,23 +222,25 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
   }
 
   async refreshStatus(): Promise<void> {
-    if (!this.device || this.checking || this.usingTestData) return;
+    if (!this.device || this.checking || !this.supportsLegacyUpdate) return;
+
+    const target = this.device;
 
     this.checking = true;
     try {
-      this.deviceService.queryDevice(this.device);
+      this.deviceService.queryDevice(target);
       const [state] = await Promise.all([
-        this.deviceService.checkDeviceUpdate(this.device),
-        this.deviceService.checkDeviceNewVersion(this.device),
+        this.deviceService.checkDeviceUpdate(target),
+        this.deviceService.checkDeviceNewVersion(target),
       ]);
-      if (typeof state === 'number') this.applyState(state);
+      if (this.device === target && this.supportsLegacyUpdate && typeof state === 'number') this.applyState(state);
     } finally {
       this.checking = false;
     }
   }
 
   updateDevice(): void {
-    if (!this.device || (!this.canUpdate && this.updateState >= 0)) return;
+    if (!this.device || !this.showUpdateControls || (!this.canUpdate && this.updateState >= 0)) return;
 
     if (this.usingTestData) {
       this.startSimulation();
@@ -240,14 +270,12 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
     if (!this.device) return;
 
     this.device.data ||= {};
-    this.usingTestData = Boolean(this.device.config?.isPreview || !this.device.data.version);
-
     const storedState = Number(this.device.data?.upgradeData?.step);
     if (this.initializedDeviceId !== this.id) {
       this.updateState = this.isUpdateState(storedState) ? storedState : 0;
       this.progress = this.updateState === 100 ? 100 : 0;
       this.initializedDeviceId = this.id;
-      if (!this.usingTestData) void this.refreshStatus();
+      if (this.supportsLegacyUpdate) void this.refreshStatus();
     }
   }
 
@@ -276,8 +304,13 @@ export class DeviceUpdatePage implements OnInit, OnDestroy {
 
     let attempts = 0;
     this.pollTimer = setInterval(async () => {
-      if (!this.device) return;
-      const state = await this.deviceService.checkDeviceUpdate(this.device);
+      if (!this.device || !this.supportsLegacyUpdate) {
+        this.stopTimers();
+        return;
+      }
+      const target = this.device;
+      const state = await this.deviceService.checkDeviceUpdate(target);
+      if (this.device !== target || !this.supportsLegacyUpdate) return;
       attempts += 1;
       if (typeof state === 'number' && this.isUpdateState(state)) {
         this.applyState(state);

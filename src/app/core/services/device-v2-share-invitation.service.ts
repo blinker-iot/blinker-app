@@ -21,18 +21,21 @@ export class DeviceV2ShareInvitationService {
   readonly state = signal<InvitationState>({ phase: 'empty' });
   private reference: ShareInvitationReference | null = null;
   private generation = 0;
-  private account: string | undefined;
   private previewEpoch = -1;
 
   constructor(private readonly data: DataService, private readonly sharing: DeviceV2SharingService) {
-    this.account = data.auth?.uuid;
+    let account = data.auth?.uuid;
+    let epoch = data.sessionEpoch;
 
     data.authDataChanged.subscribe(() => {
       const next = data.auth?.uuid;
+      // Token rotation and its storage rollback both emit without replacing
+      // the session. Neither should retire an invitation already being handled.
+      if (next && account === next && epoch === data.sessionEpoch) return;
 
       // Preserve an anonymous invitation across initial login only. Account
       // switching/logout cannot carry an old member's confirmation forward.
-      if (this.account && this.account !== next) this.clear();
+      if (account) this.clear();
       else {
         this.generation++;
 
@@ -41,7 +44,8 @@ export class DeviceV2ShareInvitationService {
         this.state.set({ phase: this.reference && !next ? 'login' : 'empty' });
       }
 
-      this.account = next;
+      account = next;
+      epoch = data.sessionEpoch;
 
       if (next && this.reference) void this.refresh();
     });

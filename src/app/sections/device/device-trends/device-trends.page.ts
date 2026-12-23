@@ -1,21 +1,33 @@
 import { CommonModule } from '@angular/common';
 import { Component, OnDestroy, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { ActivatedRoute } from '@angular/router';
+import { ActivatedRoute, RouterLink } from '@angular/router';
 import { IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar } from '@ionic/angular/standalone';
 import { Subscription } from 'rxjs';
 import { API } from '../../../configs/api.config';
+import { historyReading, STATE_HISTORY_PAGE_LIMIT } from '../../../core/device-v2/state-history';
 import { assertDeviceV2AccountContext, captureDeviceV2AccountContext, DeviceV2AccountContext } from '../../../core/device-v2/account-scope';
 import { capabilityDisplayName, deviceDisplayName } from '../../../core/device-v2/display-metadata';
-import { HistoryWindow, historyEndInput, historyWindow, parseHistoryEnd, shiftHistoryWindow } from '../../../core/device-v2/history-window';
+import { HistoryWindow, historyEndInput, historyLocalText, historyWindow, parseHistoryEnd, shiftHistoryWindow } from '../../../core/device-v2/history-window';
 import { PeriodicHistoryDetail, PeriodicHistoryItem, PeriodicHistoryPolicyInput, periodicHistoryCurves,
   PERIODIC_HISTORY_VIEW_LIMIT } from '../../../core/device-v2/periodic-history';
 import { GatewayHttpError } from '../../../core/model/response.model';
 import { AppVisibilityService } from '../../../core/services/app-visibility.service';
 import { DataService } from '../../../core/services/data.service';
 import { DeviceV2PeriodicHistoryService } from '../../../core/services/device-v2-periodic-history.service';
+import { waitForDevicePageBootstrap } from '../../../core/device-v2/device-page-bootstrap';
 
 const DAY = 86400000;
+const DEFAULT_QUERY = { rangeMs: DAY, key: '', from: 0, to: 0, endInput: '' };
+function accessDenied(error: unknown): boolean {
+  return error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
+}
+// Both reads have a timeout. A temporary failure must not abort the other
+// response before it can report lost access. A denial still ends both now.
+function readFailure(error: unknown): undefined {
+  if (accessDenied(error)) throw error;
+  return undefined;
+}
 const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = {
   disabled: '记录未启用', waiting: '设置已保存，等待在线样本', active: '已收到归档样本',
   capacity: '暂未记录：资源或报文容量受限', cadence: '暂未记录：当前采样频率不兼容',
@@ -24,53 +36,70 @@ const PHASE_LABELS: Record<PeriodicHistoryDetail['runtime']['phase'], string> = 
 };
 @Component({
   selector: 'app-device-trends', templateUrl: './device-trends.page.html', styleUrls: ['./device-trends.page.scss'],
-  imports: [CommonModule, FormsModule, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
+  imports: [CommonModule, FormsModule, RouterLink, IonBackButton, IonButtons, IonContent, IonHeader, IonSpinner, IonTitle, IonToolbar],
 })
 export class DeviceTrendsPage implements OnDestroy {
   id = '';
   readonly ranges = [{ value: 3600000, label: '1 小时' }, { value: DAY, label: '24 小时' }, { value: 7 * DAY, label: '7 天' }];
   readonly viewLimit = PERIODIC_HISTORY_VIEW_LIMIT;
   readonly state = signal({ busy: false, ready: false, detail: null as PeriodicHistoryDetail | null,
-    rows: [] as PeriodicHistoryItem[], rangeMs: DAY, key: '', from: 0, to: 0, endInput: '', nextCursor: null as string | null,
+    rows: [] as PeriodicHistoryItem[], ...DEFAULT_QUERY, nextCursor: null as string | null, truncatedPage: false,
     draftEnabled: false, draftKeys: [] as string[], writeBlocked: false, error: '', notice: '' });
   private readonly subscriptions = new Subscription();
   private account?: DeviceV2AccountContext;
+  private bootstrap?: AbortController;
   private controller?: AbortController;
   private generation = 0;
   private visible = false;
   private destroyed = false;
+  private readonly foreground = signal(true);
   // This is only an uncertainty guard, not a replay queue. No request body or
   // account data is persisted; recovery always reads the authoritative policy.
-  private needsConfirmation = false;
+  private pendingSave?: DeviceV2AccountContext & { deviceId: string };
+  // Read failures require a user action; uncertain saves still recover by reading.
+  private readFailed = false;
+  private metadataDenied = false;
+  private appliedEndInput = '';
 
   constructor(private readonly route: ActivatedRoute, private readonly data: DataService,
-    private readonly history: DeviceV2PeriodicHistoryService, private readonly visibility: AppVisibilityService) {
+    private readonly history: DeviceV2PeriodicHistoryService, visibility: AppVisibilityService) {
     this.subscriptions.add(data.authDataChanged.subscribe(() => {
-      if (this.account && !this.accountCurrent()) { this.close(); this.needsConfirmation = false; }
+      this.discardUnrelatedSave();
+      if (this.account && !this.accountCurrent()) this.close();
     }));
     this.subscriptions.add(visibility.active.subscribe(active => {
-      if (!active) this.clear(true); else if (this.canQuery) void this.refresh();
+      // Notify the template before the independent read-failure/UNKNOWN gates.
+      this.foreground.set(active);
+      if (!active) this.clear(true);
+      else if (this.canQuery) {
+        this.syncEndInput();
+        if (!this.readFailed) void this.refresh();
+      }
     }));
     this.subscriptions.add(data.deviceDataLoader.subscribe(() => {
-      if (this.visible && !this.available) { this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' })); }
+      if (this.visible && this.account && !this.available) {
+        this.metadataDenied = true;
+        this.clear(); this.state.update(s => ({ ...s, error: '设备或访问权限已变化，请返回设备列表。' }));
+      }
     }));
   }
   get defaultBackHref(): string { return `/device-manager/${this.id}`; }
-  get deviceName(): string { return this.accountCurrent() ? deviceDisplayName(this.data.device?.dict?.[this.id]) : '设备'; }
+  get deviceName(): string { return !this.metadataDenied && this.accountCurrent() && this.available
+    ? deviceDisplayName(this.data.device?.dict?.[this.id]) : '设备'; }
   get available(): boolean {
     const device = this.data.device?.dict?.[this.id];
     return !!device && device.config.mode === 'bbp2' && !device.config.isPreview && !device.config.disabled;
   }
-  get canQuery(): boolean { return this.visible && !this.destroyed && this.visibility.active.value && this.available && this.accountCurrent(); }
+  get canQuery(): boolean { return this.visible && !this.destroyed && this.foreground() && this.available && this.accountCurrent(); }
   get canConfigure(): boolean { return this.canQuery && !!this.state().detail?.canConfigure && !this.data.device?.dict?.[this.id]?.config.isShared; }
   get canSave(): boolean { return this.canConfigure && !this.state().busy && !this.state().writeBlocked && !!this.input(); }
   get canLoadMore(): boolean { const s = this.state(); return this.canQuery && s.ready && !s.busy && !!s.nextCursor && s.rows.length < this.viewLimit; }
-  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && !!s.nextCursor; }
-  get windowPending(): boolean { const s = this.state(); return !!s.to && parseHistoryEnd(s.endInput) !== s.to; }
+  get bounded(): boolean { const s = this.state(); return s.ready && s.rows.length >= this.viewLimit && (!!s.nextCursor || s.truncatedPage); }
+  get windowPending(): boolean { const s = this.state(); return !!s.to && parseHistoryEnd(s.endInput, s.to) !== s.to; }
   get windowError(): string {
     const s = this.state(); if (!s.to) return '';
-    const to = parseHistoryEnd(s.endInput);
-    if (to === undefined) return '请输入有效的 UTC 结束日期和时间。';
+    const to = parseHistoryEnd(s.endInput, s.to);
+    if (to === undefined) return '请输入有效的手机本地结束时间，避开夏令时跳变或重复时刻。';
     if (to > Date.now()) return '结束时间不能晚于当前时间。';
     return historyWindow(to, s.rangeMs) ? '' : '时间窗口超出可查询范围。';
   }
@@ -79,6 +108,15 @@ export class DeviceTrendsPage implements OnDestroy {
     return this.canQuery && !this.state().busy && !!this.state().to && !!shiftHistoryWindow(this.state(), direction);
   }
   get phaseLabel(): string { const detail = this.state().detail; return detail ? PHASE_LABELS[detail.runtime.phase] : '尚未读取记录状态'; }
+  get unavailableFields(): string {
+    const detail = this.state().detail;
+    if (!detail?.manifestFingerprint || !detail.policy) return '';
+    return detail.policy.keys.filter(key => !detail.fields.some(field => field.key === key)).join('、');
+  }
+  private editableKeys(detail: PeriodicHistoryDetail, keys = detail.policy?.keys ?? []): string[] {
+    // Keep the original policy intact for an exact disable, without spending draft slots on hidden fields.
+    return keys.filter(key => detail.fields.some(field => field.key === key));
+  }
   get curves() { return periodicHistoryCurves(this.state().rows); }
   get keyOptions(): { key: string; type: number }[] {
     const fields = new Map((this.state().detail?.fields ?? []).map(field => [field.key, field]));
@@ -90,24 +128,44 @@ export class DeviceTrendsPage implements OnDestroy {
     return capabilityDisplayName(this.data.device?.dict?.[this.id], { ...field, kind: 0 });
   }
   utcDate(at: number): string { return new Date(at).toISOString(); }
-  utcText(at: number): string { return this.utcDate(at).replace('T', ' ').replace('Z', ' UTC'); }
+  readonly reading = historyReading;
+  localText(at: number): string { return historyLocalText(at); }
   ionViewWillEnter(): void {
     this.close(); this.id = this.route.snapshot.paramMap.get('id') || ''; this.visible = true;
-    this.state.update(s => ({ ...s, rangeMs: DAY, from: 0, to: 0, endInput: '' }));
+    const controller = this.bootstrap = new AbortController();
+    void this.openWhenReady(controller);
+  }
+  private async openWhenReady(controller: AbortController): Promise<void> {
     try {
+      if (this.data.authRestoreCompleted?.value === false || this.data.initCompleted?.value === false) {
+        await waitForDevicePageBootstrap(this.data, controller.signal, () => API.BASE_URL,
+          { changed: 'PERIODIC_HISTORY_ACCOUNT_CHANGED', unavailable: 'PERIODIC_HISTORY_CONTEXT_UNAVAILABLE' });
+      }
+      if (controller !== this.bootstrap || controller.signal.aborted || !this.visible || this.destroyed) return;
       if (!this.data.auth?.uuid) throw Error('PERIODIC_HISTORY_ACCOUNT_CHANGED');
       this.account = captureDeviceV2AccountContext(this.data, API.BASE_URL);
-      if (!this.available) throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE');
+      this.discardUnrelatedSave();
+      if (!this.available) { this.metadataDenied = true; throw Error('PERIODIC_HISTORY_DEVICE_UNAVAILABLE'); }
       if (this.canQuery) void this.refresh();
-    } catch { this.state.update(s => ({ ...s, error: '请登录并从有效的 V2 设备重新进入。' })); }
+    } catch {
+      if (controller === this.bootstrap && !controller.signal.aborted && this.visible && !this.destroyed)
+        this.state.update(s => ({ ...s, error: '请登录并从有效的 V2 设备重新进入。' }));
+    }
   }
   ionViewWillLeave(): void { this.close(); }
   ngOnDestroy(): void { this.destroyed = true; this.close(); this.subscriptions.unsubscribe(); }
-  close(): void { this.visible = false; this.account = undefined; this.clear(); }
+  close(): void {
+    this.bootstrap?.abort(); this.bootstrap = undefined;
+    this.visible = false; this.account = undefined; this.clear();
+  }
   private clear(preserveFilter = false): void {
     ++this.generation; this.controller?.abort(); this.controller = undefined;
-    this.state.update(s => ({ ...s, busy: false, ready: false, detail: null, rows: [], nextCursor: null,
-      draftKeys: [], draftEnabled: false, key: preserveFilter ? s.key : '', writeBlocked: this.needsConfirmation, error: '', notice: '' }));
+    // Only a pause within the same access context may retain a field or a local time draft.
+    if (!preserveFilter) { this.readFailed = false; this.appliedEndInput = ''; }
+    this.state.update(s => ({ ...s, ...(preserveFilter ? {} : DEFAULT_QUERY),
+      busy: false, ready: false, detail: null, rows: [], nextCursor: null, truncatedPage: false,
+      draftKeys: [], draftEnabled: false, writeBlocked: !!this.account && !!this.pendingSave,
+      error: preserveFilter && this.readFailed ? s.error : '', notice: '' }));
   }
   selectField(key: string, selected: boolean): void {
     const s = this.state();
@@ -120,22 +178,41 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   async refresh(): Promise<void> {
     if (!this.canQuery || this.state().busy) return;
+    this.syncEndInput();
     const baseline = this.state();
     const window = baseline.to ? { from: baseline.from, to: baseline.to }
       : historyWindow(Math.floor(Date.now() / 1000) * 1000, baseline.rangeMs);
     if (!window) return;
+    const endInput = baseline.to ? baseline.endInput : historyEndInput(window.to);
+    if (!baseline.to) this.appliedEndInput = endInput;
     const { key } = baseline;
     const request = this.begin();
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, writeBlocked: true, ...window,
-      endInput: baseline.to ? s.endInput : historyEndInput(window.to) }));
+    this.state.update(s => ({ ...s, error: '', ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true, ...window,
+      endInput }));
     try {
-      const [detail, page] = await Promise.all([this.history.detail(this.id, request.controller.signal),
-        this.history.read(this.id, { ...window, limit: 50, ...(key ? { key } : {}) }, request.controller.signal)]);
+      const [detail, page] = await Promise.all([
+        this.history.detail(this.id, request.controller.signal).catch(readFailure),
+        this.history.read(this.id, { ...window, limit: STATE_HISTORY_PAGE_LIMIT, ...(key ? { key } : {}) }, request.controller.signal).catch(readFailure),
+      ]);
       this.assertCurrent(request);
-      const recovered = this.needsConfirmation; this.needsConfirmation = false;
+      if (!detail || !page) throw Error('PERIODIC_HISTORY_READ_INCOMPLETE');
+      this.metadataDenied = false;
+      const recovered = !!this.pendingSave; this.pendingSave = undefined;
+      // History queries do not discard edits or rebase them onto a new policy.
+      // An uncertain save must always recover the authoritative server settings.
+      const previous = baseline.detail;
+      const samePolicy = !!previous && previous.logicalDeviceId === detail.logicalDeviceId
+        && previous.manifestFingerprint === detail.manifestFingerprint
+        && (previous.policy?.revision ?? 0) === (detail.policy?.revision ?? 0)
+        && previous.policy?.manifestFingerprint === detail.policy?.manifestFingerprint;
+      const preserveDraft = !recovered && samePolicy && previous?.canConfigure && detail.canConfigure
+        && !this.data.device?.dict?.[this.id]?.config.isShared;
       this.state.update(s => ({ ...s, detail, ready: true, rows: page.items, nextCursor: page.nextCursor,
-        draftKeys: [...(detail.policy?.keys ?? [])], draftEnabled: detail.policy?.enabled ?? false, writeBlocked: false,
-        notice: recovered ? '已只读刷新服务器设置，请核对当前内容；不会自动重发之前的保存。' : s.notice }));
+        draftKeys: this.editableKeys(detail, preserveDraft ? baseline.draftKeys : undefined),
+        draftEnabled: preserveDraft ? baseline.draftEnabled : detail.policy?.enabled ?? false, writeBlocked: false,
+        notice: recovered ? '已只读刷新服务器设置，请核对当前内容；不会自动重发之前的保存。'
+          : previous && (!samePolicy || previous.canConfigure !== detail.canConfigure)
+            ? '记录设置、设备能力或权限已变化，已读取服务器设置，请核对当前内容。' : s.notice }));
     } catch (error) { this.fail(request, error); }
     finally { this.finish(request); }
   }
@@ -143,15 +220,18 @@ export class DeviceTrendsPage implements OnDestroy {
     if (!this.canLoadMore) return;
     const baseline = this.state(), request = this.begin();
     try {
-      const page = await this.history.read(this.id, { from: baseline.from, to: baseline.to, limit: 50,
+      const page = await this.history.read(this.id, { from: baseline.from, to: baseline.to, limit: STATE_HISTORY_PAGE_LIMIT,
         ...(baseline.key ? { key: baseline.key } : {}), before: baseline.nextCursor! }, request.controller.signal);
       this.assertCurrent(request);
       const rows = [...baseline.rows, ...page.items];
-      if (rows.length > this.viewLimit || new Set(rows.map(row => row.id)).size !== rows.length
+      if (page.items.length > STATE_HISTORY_PAGE_LIMIT || new Set(rows.map(row => row.id)).size !== rows.length
         || page.items.length && baseline.rows.length && BigInt(page.items[0].id) >= BigInt(baseline.rows.at(-1)!.id)) {
         throw Error('PERIODIC_HISTORY_RESPONSE_INVALID');
       }
-      this.state.update(s => ({ ...s, rows, nextCursor: page.nextCursor }));
+      // The response byte cap can shorten any page. Cursors bind the request
+      // limit, so validate the whole batch before clipping only the display.
+      this.state.update(s => ({ ...s, rows: rows.slice(0, this.viewLimit),
+        truncatedPage: rows.length > this.viewLimit, nextCursor: page.nextCursor }));
     } catch (error) { this.fail(request, error); }
     finally { this.finish(request); }
   }
@@ -165,7 +245,7 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   applyWindow(): void {
     if (!this.canApplyWindow) return;
-    const window = historyWindow(parseHistoryEnd(this.state().endInput)!, this.state().rangeMs);
+    const window = historyWindow(parseHistoryEnd(this.state().endInput, this.state().to)!, this.state().rangeMs);
     if (window) this.queryWindow(window);
   }
   shiftWindow(direction: -1 | 1): void {
@@ -179,28 +259,36 @@ export class DeviceTrendsPage implements OnDestroy {
     if (window) this.queryWindow(window);
   }
   private queryWindow(window: HistoryWindow): void {
-    this.state.update(s => ({ ...s, ...window, endInput: historyEndInput(window.to) }));
+    const endInput = this.appliedEndInput = historyEndInput(window.to);
+    this.state.update(s => ({ ...s, ...window, endInput }));
     void this.refresh();
+  }
+  private syncEndInput(): void {
+    const s = this.state();
+    if (!s.to || s.endInput !== this.appliedEndInput) return;
+    const endInput = this.appliedEndInput = historyEndInput(s.to);
+    if (endInput !== s.endInput) this.state.update(current => ({ ...current, endInput }));
   }
   changeKey(key: string): void {
     if (!this.canQuery || this.state().busy || key && !this.keyOptions.some(field => field.key === key)) return;
     this.state.update(s => ({ ...s, key })); void this.refresh();
   }
   async save(): Promise<void> {
-    const input = this.input(); if (!this.canSave || !input) return;
-    const request = this.begin(); this.needsConfirmation = true;
-    this.state.update(s => ({ ...s, writeBlocked: true, notice: '' }));
+    const input = this.input(); if (!this.account || !this.canSave || !input) return;
+    const request = this.begin(); this.pendingSave = { ...this.account, deviceId: this.id };
+    this.state.update(s => ({ ...s, writeBlocked: true, notice: '', error: '' }));
     try {
       const detail = await this.history.save(this.id, input, request.controller.signal);
-      this.assertCurrent(request); this.needsConfirmation = false;
-      this.state.update(s => ({ ...s, detail, draftEnabled: detail.policy!.enabled, draftKeys: [...detail.policy!.keys],
+      this.assertCurrent(request); this.pendingSave = undefined;
+      this.state.update(s => ({ ...s, detail, draftEnabled: detail.policy!.enabled, draftKeys: this.editableKeys(detail),
         writeBlocked: false, notice: '服务器已确认记录设置。此确认不保证每个样本都已送达或持久化。' }));
       // No list refresh on save: the accepted result is immediately visible,
       // while the runtime phase and sample history remain separate facts.
     } catch (error) {
-      const denied = error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
-      if (this.current(request)) this.state.update(s => ({ ...s, writeBlocked: true,
-        ...(denied ? { detail: null, rows: [], ready: false, nextCursor: null, draftKeys: [], draftEnabled: false } : {}),
+      if (!this.current(request)) return;
+      const denied = accessDenied(error);
+      if (denied) { this.metadataDenied = true; this.clear(); }
+      this.state.update(s => ({ ...s, writeBlocked: true,
         error: error instanceof GatewayHttpError && error.httpStatus === 409
           ? '设置版本或设备能力已变化，请只读刷新后核对；旧版本禁止再次保存。'
           : denied ? '设备不存在或设置权限已变化，请只读刷新后核对；不会自动重发。'
@@ -210,7 +298,8 @@ export class DeviceTrendsPage implements OnDestroy {
   private input(): PeriodicHistoryPolicyInput | undefined {
     const s = this.state(), detail = s.detail; if (!detail || detail.policy?.revision === 0xffffffff) return;
     // A changed Manifest must not prevent the owner disabling the exact old policy.
-    if (!s.draftEnabled && detail.policy && detail.manifestFingerprint !== detail.policy.manifestFingerprint) {
+    if (!s.draftEnabled && detail.policy && (detail.manifestFingerprint !== detail.policy.manifestFingerprint || this.unavailableFields)) {
+      if (!detail.policy.enabled) return;
       return { expectedRevision: detail.policy.revision, enabled: false,
         manifestFingerprint: detail.policy.manifestFingerprint, keys: [...detail.policy.keys] };
     }
@@ -220,8 +309,10 @@ export class DeviceTrendsPage implements OnDestroy {
       manifestFingerprint: detail.manifestFingerprint, keys: [...s.draftKeys] };
   }
   private begin() {
+    this.readFailed = false;
     const request = { id: this.id, generation: ++this.generation, controller: this.controller = new AbortController() };
-    this.state.update(s => ({ ...s, busy: true, error: '' })); return request;
+    // Reading another page cannot resolve a policy conflict or an uncertain save.
+    this.state.update(s => ({ ...s, busy: true })); return request;
   }
   private assertCurrent(request: { id: string; generation: number; controller: AbortController }): void {
     request.controller.signal.throwIfAborted();
@@ -238,12 +329,23 @@ export class DeviceTrendsPage implements OnDestroy {
   }
   private fail(request: { id: string; generation: number; controller: AbortController }, error: unknown): void {
     if (!this.current(request)) return;
-    const denied = error instanceof GatewayHttpError && [403, 404].includes(error.httpStatus);
-    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, ...(denied ? { detail: null, draftKeys: [], draftEnabled: false } : {}),
-      error: denied ? '设备不存在或访问权限已变化，请返回设备列表。' : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));
+    const denied = accessDenied(error);
+    if (denied) { this.metadataDenied = true; this.clear(); }
+    this.readFailed = true;
+    this.state.update(s => ({ ...s, ready: false, rows: [], nextCursor: null, truncatedPage: false, writeBlocked: true,
+      error: denied ? '设备不存在或访问权限已变化，请返回设备列表。'
+        : this.pendingSave ? '尚未取得有效在线趋势，记录设置仍需核对。请手动只读刷新，不会自动重发保存。'
+        : '尚未取得有效在线趋势，请手动刷新；不会使用缓存或演示点代替。' }));
   }
-  private accountCurrent(): boolean {
-    try { if (!this.account || !this.data.auth?.uuid) return false; assertDeviceV2AccountContext(this.data, this.account); return true; }
+  // Ionic can keep a hidden page alive across an account or device change.
+  private discardUnrelatedSave(): void {
+    const pending = this.pendingSave;
+    if (pending && (pending.deviceId !== this.id || pending.authority !== API.BASE_URL || !this.accountCurrent(pending))) {
+      this.pendingSave = undefined;
+    }
+  }
+  private accountCurrent(account = this.account): boolean {
+    try { if (!account || !this.data.auth?.uuid) return false; assertDeviceV2AccountContext(this.data, account); return true; }
     catch { return false; }
   }
 }

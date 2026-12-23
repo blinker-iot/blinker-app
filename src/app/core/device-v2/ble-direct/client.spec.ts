@@ -243,8 +243,19 @@ describe('BLE enrollment client commit boundary', () => {
     expect(pending.controllerSecret).toEqual(bytes(32, 3));
   });
 
+  it('rejects a credential for another card before opening the native link', async () => {
+    const credential = { state: 'active', logicalDeviceId: 'device_11111111-1111-4111-8111-111111111111',
+      controllerSecret: bytes(32, 1), presenceKeys: [] };
+    const link = { connect: vi.fn() };
+    const client = new BleDirectClient(link as any, {} as any, { load: async () => credential } as any);
+    await expect(client.connect('device_22222222-2222-4222-8222-222222222222', {} as BleDirectTarget))
+      .rejects.toThrow('BLE_DIRECT_TARGET_MISMATCH');
+    expect(link.connect).not.toHaveBeenCalled();
+    expect(credential.controllerSecret).toEqual(bytes(32, 0));
+  });
+
   it('closes an authenticated session if initial synchronization fails before the service can own it', async () => {
-    const credential = { state: 'active', controllerSecret: bytes(32, 1), presenceKeys: [] };
+    const credential = { state: 'active', logicalDeviceId: 'ble_test', controllerSecret: bytes(32, 1), presenceKeys: [] };
     const client = new BleDirectClient({} as any, {} as any, { load: async () => credential } as any);
     const error = Error('INITIAL_STATE_FAILED'), session = {
       synchronize: vi.fn().mockRejectedValue(error), close: vi.fn().mockResolvedValue(undefined),

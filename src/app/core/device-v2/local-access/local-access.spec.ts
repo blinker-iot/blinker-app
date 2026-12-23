@@ -12,6 +12,7 @@ import { HttpLocalAccessApi, LocalAccessRequest } from './api';
 import { LocalAccessPreparationError } from './preparation-error';
 import { GatewayHttpError } from '../../model/response.model';
 import { ServerInterceptor } from '../../injectable/server.interceptor';
+import { bindAuthSessionScope, captureAuthSessionScope } from '../../services/auth-session-scope';
 import type { DataService } from '../../services/data.service';
 import type { NavController } from '@ionic/angular/standalone';
 
@@ -57,12 +58,16 @@ function contextResponse(changes: Record<string, unknown> = {}, headers = 'priva
 describe('LocalAccess trusted self identity lookup', () => {
   beforeEach(() => { Object.assign(apiConfig, { BASE_URL: 'https://local-access.test' }); });
   it('keeps exact preparation markers through the real production interceptor, without HTTP replay', async () => {
-    // Only the backend is a fixture. This exercises HttpClient -> interceptor
-    // -> adapter rather than assuming the adapter sees raw HttpErrorResponse.
+    // Exercise HttpClient -> interceptor -> adapter with a bound test session
+    // and a fixture backend.
+    Object.assign(apiConfig, { BASE_URL: originalAuthority });
     vi.mocked(apiConfig.DEVICE_V2.LOCAL_ACCESS).mockReturnValue(originalLocalAccessUrl);
     const h = harness(), signal = new AbortController().signal;
+    h.context.authority = originalAuthority;
     const backend = { handle: vi.fn() };
-    const data = { auth: { accessToken: 'fixture-access', refreshToken: 'fixture-refresh' }, authDataChanged: new Subject() };
+    const auth = { accessToken: 'fixture-access', refreshToken: 'fixture-refresh', tokenType: 'bearer' };
+    const data = { auth, sessionEpoch: h.context.sessionEpoch, authDataChanged: new Subject() };
+    bindAuthSessionScope(auth, captureAuthSessionScope(), () => data.auth === auth && data.sessionEpoch === h.context.sessionEpoch);
     const nav = { navigateRoot: vi.fn() };
     const interceptor = new ServerInterceptor(backend, nav as unknown as NavController, data as unknown as DataService);
     const http = new HttpClient({ handle: req => interceptor.intercept(req, backend) });

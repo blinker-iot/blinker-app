@@ -30,8 +30,40 @@
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black" />
 
-  <!-- Font-awesome 6 -->
-  <link rel="stylesheet" href="fontawesome6/css/all.min.css" />
+  <!-- Icons must not hold the first paint on older Android WebViews. -->
+  <link rel="stylesheet" href="fontawesome6/css/all.min.css" media="print" onload="this.media='all'" data-beasties-skip />
+  <style>
+    #blinker-startup {
+      position: fixed; top: 0; right: 0; bottom: 0; left: 0; z-index: 1;
+      box-sizing: border-box; padding: 24px; pointer-events: auto;
+      display: flex; flex-direction: column; justify-content: center; align-items: center;
+      background: #f7f9fc; color: #17263c; text-align: center;
+      font: 15px/1.6 system-ui, sans-serif;
+    }
+    #blinker-startup[hidden] { display: none; }
+    #blinker-startup[data-theme="dark"] { background: #071b2e; color: #e6f3ff; }
+    @media (prefers-color-scheme: dark) {
+      #blinker-startup:not([data-theme]) { background: #071b2e; color: #e6f3ff; }
+    }
+    #blinker-startup strong { font: 700 34px/1.2 system-ui, sans-serif; letter-spacing: -1px; }
+    #blinker-startup strong::after {
+      content: ""; display: inline-block; width: 7px; height: 7px;
+      margin-left: 3px; border-radius: 50%; background: #2785fa;
+    }
+    #blinker-startup i {
+      width: 120px; height: 4px; margin: 24px 0 16px;
+      overflow: hidden; border-radius: 4px; background: rgba(39, 133, 250, .18);
+    }
+    #blinker-startup i::after {
+      content: ""; display: block; height: 100%; width: 40%;
+      background: #2785fa; border-radius: inherit;
+      animation: blinker-startup-progress 1.1s ease-in-out infinite alternate;
+    }
+    @keyframes blinker-startup-progress { to { transform: translateX(150%); } }
+    @media (prefers-reduced-motion: reduce) {
+      #blinker-startup i::after { animation: none; width: 100%; }
+    }
+  </style>
 
   <!-- PWA support -->
   <!-- <link rel="manifest" href="manifest.webmanifest">
@@ -39,6 +71,59 @@
 </head>
 
 <body>
+  <!-- Keep the native-to-web handoff visible while Angular creates app-root. -->
+  <div id="blinker-startup" hidden>
+    <strong aria-hidden="true">Blinker</strong>
+    <i aria-hidden="true"></i>
+    <span role="status">正在启动点灯…</span>
+  </div>
+  <script>
+    (function (surface) {
+      try {
+        var theme = localStorage.getItem('blinker-theme');
+        if (theme === 'dark' || theme === 'light') surface.dataset.theme = theme;
+      } catch (_) {}
+      surface.hidden = false;
+      var status = surface.querySelector('span');
+      var timer, since, elapsed = 0;
+      function progress() {
+        clearTimeout(timer);
+        var now = performance.now();
+        if (since !== undefined) elapsed += now - since;
+        since = undefined;
+        if (document.hidden) return;
+        if (elapsed >= 60000) {
+          status.textContent = '启动时间较长。如仍无响应，请关闭点灯后重新打开。';
+          document.removeEventListener('visibilitychange', progress);
+          return;
+        }
+        if (elapsed >= 12000) status.textContent = '启动较慢，请再等一会儿…';
+        since = now;
+        timer = setTimeout(progress, (elapsed < 12000 ? 12000 : 60000) - elapsed);
+      }
+      function cleanup() {
+        clearTimeout(timer);
+        document.removeEventListener('visibilitychange', progress);
+        window.removeEventListener('error', scriptError, true);
+        surface.removeEventListener('startup-failed', fail);
+        surface.removeEventListener('startup-ready', cleanup);
+      }
+      function fail() {
+        cleanup();
+        surface.querySelector('i').hidden = true;
+        status.textContent = '点灯未能启动，请关闭后重新打开。';
+      }
+      function scriptError(event) {
+        var el = event.target;
+        if (el instanceof HTMLScriptElement && el.type === 'module' && el.parentElement === document.body) fail();
+      }
+      window.addEventListener('error', scriptError, true);
+      surface.addEventListener('startup-failed', fail);
+      surface.addEventListener('startup-ready', cleanup);
+      document.addEventListener('visibilitychange', progress);
+      progress();
+    })(document.getElementById('blinker-startup'));
+  </script>
   <app-root></app-root>
   <noscript>Please enable JavaScript to continue using this application.</noscript>
 </body>

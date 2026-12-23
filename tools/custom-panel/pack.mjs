@@ -2,13 +2,19 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve, dirname } from 'node:path';
 import { build } from 'esbuild';
 
-const root = resolve('dist/custom-panel');
-const assets = resolve('public/custom-panel-runtime');
+const legacy = process.env.BLINKER_WEBVIEW80_BUILD === '1';
+const root = resolve(legacy ? 'dist/webview80-stage/panel/browser' : 'dist/custom-panel');
+const assets = resolve(legacy ? 'dist/webview80-stage/runtime' : 'public/custom-panel-runtime');
 
 await mkdir(assets, { recursive: true });
 
-const bundle = await build({ entryPoints: [resolve(root, 'main.js')], bundle: true,
-  format: 'iife', write: false, minify: true, target: 'es2022' });
+// The panel runs in a separate iframe. App-level shims are not visible there.
+const entry = legacy ? { stdin: {
+  contents: "import './src/compat/webview80-panel-runtime'; import './dist/webview80-stage/panel/browser/main.js';",
+  resolveDir: process.cwd(),
+} } : { entryPoints: [resolve(root, 'main.js')] };
+const bundle = await build({ ...entry, bundle: true,
+  format: 'iife', write: false, minify: true, target: legacy ? 'chrome80' : 'es2022' });
 
 async function inlineFonts(css, base) {
   const urls = [...new Set([...css.matchAll(/url\(["']?([^"')]+)["']?\)/g)].map(match => match[1]))];

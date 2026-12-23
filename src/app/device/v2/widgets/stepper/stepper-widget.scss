@@ -3,6 +3,13 @@
 
 @include c.base;
 
+:host { container-type: inline-size; }
+
+// Keep the visible keys separate: these are real, non-overlapping targets,
+// not pseudo-elements extending into the reading or adjacent controls.
+.rbtn { width: 48px; height: 48px; }
+.ns-shell { display: contents; }
+
 .ns {
   flex: 1;
   min-height: 0;
@@ -42,6 +49,40 @@
   font-size: 11px;
 }
 
+.ns-number {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  max-width: 100%;
+  min-height: 48px;
+  min-width: 3.2ch;
+}
+
+.ns-digits { pointer-events: none; }
+.entry-active .ns-digits { visibility: hidden; }
+.ns-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  min-width: 0;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  appearance: textfield;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--ui-ink);
+  font: inherit;
+  text-align: center;
+  &:read-only { cursor: default; }
+  &[aria-invalid='true'] { outline: 2px solid var(--ui-danger, #c83434); outline-offset: 2px; }
+  &::-webkit-inner-spin-button, &::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+}
+.entry-active .ns-input { color: var(--ui-ink); }
+
 .ns.split {
   flex-direction: column;
   align-items: stretch;
@@ -50,19 +91,41 @@
 }
 
 .ns-row {
+  flex: none;
+  min-height: 48px;
   display: flex;
   gap: 10px;
+  overflow-x: auto;
 
-  .rbtn { flex: 1; height: 38px; border-radius: 12px; }
+  .rbtn { flex: 1; min-width: 48px; height: 48px; border-radius: 12px; }
 }
 
 // One row high: icon, title and range, then − value +.
 
-:host(.rowc) {
+:host(.rowc) { padding: 0 2px; }
+
+.rc-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
   flex-direction: row;
   align-items: center;
   gap: 12px;
-  padding-block: 10px;
+  padding-inline: 8px;
+}
+
+.rc-controls {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+
+  .ns-v { white-space: nowrap; }
+  .ns-digits { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+  .ns-input:focus-visible { outline-offset: -2px; }
 }
 
 .rc-ico {
@@ -94,10 +157,10 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: 48px;
+  height: 48px;
   margin-left: auto;
-  padding: 9px;
+  padding: 15px;
   border-radius: 50%;
   background: var(--ui-accent);
   color: var(--ui-on-accent);
@@ -109,4 +172,67 @@
   @include theme.electronic { border: 1.5px dotted var(--ui-accent); background: none; color: var(--ui-accent); }
 }
 
-.hd .ns-go { width: 30px; height: 30px; margin-block: -4px; padding: 8px; }
+.hd .ns-go { margin-block: -14px; }
+
+// A 63px saved row has 61px inside its borders. Stack the 13px label above
+// the 48px controls so the title cannot collapse. Scroll only if the keys and
+// reading together exceed the full width of the row.
+@mixin narrow-controls {
+  .rc-body {
+    flex-direction: column;
+    justify-content: center;
+    align-items: stretch;
+    gap: clamp(0px, calc(var(--fill-h, 78px) - 64px), 4px);
+    padding-inline: 0;
+  }
+  .rc-ico, .rc-copy small, .rc-copy.range-only { display: none; }
+  .rc-copy { flex: none; padding-inline: 12px; }
+  .rc-copy strong { font-size: 12px; line-height: 13px; text-align: center; }
+  .rc-controls { justify-content: space-between; gap: 4px; }
+  .ns-v.ns-sm { min-width: 48px; font-size: 20px; }
+  .ns-v.ns-sm small { font-size: 11px; }
+  .ns.split .ns-v { font-size: 32px; }
+  .ns.split .ns-range { font-size: 10px; line-height: 12px; }
+}
+@container (max-width: 380px) { @include narrow-controls; }
+:host([data-legacy-width='narrow']), :host([data-legacy-width='small']) { @include narrow-controls; }
+
+// The same 48px keys must not squeeze a multi-row quarter-card's reading.
+// Reuse the existing split arrangement visually without changing its options.
+@mixin small-controls {
+  // At 2 x 2 the send key and the number share one row. Keep the
+  // +/- pair on a separate row so the input never covers a key.
+  .ns-shell.with-send {
+    display: grid;
+    flex: 1;
+    margin: -6px -4px;
+    grid-template-columns: minmax(48px, 1fr) 48px;
+    grid-template-rows: auto minmax(48px, 1fr) 48px;
+    gap: 4px;
+    align-items: center;
+
+    .hd, .ns, .ns:not(.split), .ns-row { display: contents; }
+    .hd-ico, .ns-range { display: none; }
+    .hd-t { grid-area: 1 / 1 / 2 / -1; font-size: 12px; line-height: 16px; }
+    .ns .ns-mid { grid-area: 2 / 1; }
+    .ns .ns-v { min-width: 48px; font-size: 20px; }
+    .ns-v small { font-size: 11px; }
+    .ns-digits { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ns-go { grid-area: 2 / 2; margin: 0; }
+    .rbtn { grid-row: 3; width: 100%; border-radius: 12px; }
+  }
+  .ns:not(.split) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(48px, 1fr));
+    grid-template-rows: minmax(0, 1fr) 48px;
+    margin-inline: -4px;
+    gap: 8px;
+
+    .ns-mid { grid-column: 1 / -1; grid-row: 1; align-self: center; }
+    .rbtn { width: 100%; border-radius: 12px; }
+    .ns-v { font-size: 32px; }
+    .ns-range { font-size: 10px; line-height: 12px; }
+  }
+}
+@container (max-width: 230px) { @include small-controls; }
+:host([data-legacy-width='small']) { @include small-controls; }

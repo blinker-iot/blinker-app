@@ -19,22 +19,87 @@
 
     <div class="logo-box">
       <img class="logo" src="{{LOGO}}" />
-      <h2 class="welcome-title">{{'ACCOUNT.LOGIN' | translate}}</h2>
+      <h2 class="welcome-title">{{title | translate}}</h2>
     </div>
 
+    @if (emailNeedsWechatBinding) {
+    <div class="form-box wechat-binding">
+      <div class="binding-icon"><i class="fa-brands fa-weixin" aria-hidden="true"></i></div>
+      <div class="login-tip" role="status">
+        {{'ACCOUNT.NOTICE.githubNeedsWechat' | translate}}
+      </div>
+      <button
+        type="button"
+        class="login-btn"
+        [disabled]="socialPending"
+        (click)="bindWechatForLogin()"
+      >
+        {{'ACCOUNT.BIND_WECHAT_AND_LOGIN' | translate}}
+      </button>
+      <button
+        type="button"
+        class="back-to-email-btn"
+        [disabled]="socialPending"
+        (click)="cancelBinding()"
+      >
+        {{'ACCOUNT.BACK_TO_LOGIN' | translate}}
+      </button>
+    </div>
+    } @else if (wechatNeedsBinding && !choosingEmail) {
+    <div class="form-box email-choice">
+      <div class="binding-icon"><i class="fa-brands fa-weixin" aria-hidden="true"></i></div>
+      <p class="binding-status">{{'ACCOUNT.WECHAT_AUTHORIZED' | translate}}</p>
+      <div class="login-tip" role="status">{{'ACCOUNT.WECHAT_EMAIL_CHOICE_TIP' | translate}}</div>
+      <button type="button" class="login-btn" [disabled]="socialPending" (click)="chooseEmailBinding(true)">
+        {{'ACCOUNT.BIND_EMAIL_NOW' | translate}}
+      </button>
+      <button type="button" class="skip-email-btn" [disabled]="socialPending" (click)="completeWechatLogin(true)">
+        {{'ACCOUNT.SKIP_EMAIL' | translate}}
+      </button>
+      <p class="binding-note">{{'ACCOUNT.VIRTUAL_EMAIL_TIP' | translate}}</p>
+      <button type="button" class="back-to-email-btn" [disabled]="socialPending" (click)="cancelBinding()">
+        {{'ACCOUNT.BACK_TO_LOGIN' | translate}}
+      </button>
+    </div>
+    } @else {
     <form class="form-box" (ngSubmit)="login()" #formBox="ngForm">
+      @if (canRestoreSession && !wechatNeedsBinding) {
+        <button type="button" class="retry-session" [disabled]="socialPending" (click)="restoreSession()">
+          {{ 'ACCOUNT.RETRY_SESSION' | translate }}
+        </button>
+      }
       <div class="input-box">
+        @if (method === 'phone') {
+        <div class="item-img">
+          <i class="fa-light fa-mobile-screen" aria-hidden="true"></i>
+        </div>
+        <input
+          type="tel"
+          name="phone"
+          [ngModel]="phone"
+          (ngModelChange)="phone = $event"
+          inputmode="numeric"
+          autocomplete="tel-national"
+          maxlength="11"
+          [attr.aria-label]="'ACCOUNT.PHONENUM' | translate"
+          [readOnly]="codeBusy"
+          placeholder="{{'ACCOUNT.PHONENUM' | translate}}"
+        />
+        } @else {
         <div class="item-img">
           <i class="fal fa-envelope"></i>
         </div>
         <input
           type="email"
-          [(ngModel)]="email"
+          [ngModel]="email"
+          (ngModelChange)="changeEmail($event)"
           name="email"
+          autocomplete="email"
+          [attr.aria-label]="'ACCOUNT.EMAIL' | translate"
+          [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.EMAIL' | translate}}"
-          (focus)="onFocus()"
-          (blur)="onBlur()"
         />
+        }
       </div>
       <div class="input-box">
         <div class="item-img">
@@ -44,15 +109,18 @@
           type="text"
           [(ngModel)]="code"
           name="code"
+          inputmode="numeric"
+          autocomplete="one-time-code"
+          [attr.aria-label]="'ACCOUNT.VERIFY_CODE' | translate"
+          [readOnly]="codeBusy"
           placeholder="{{'ACCOUNT.VERIFY_CODE' | translate}}"
           maxlength="6"
-          (focus)="onFocus()"
-          (blur)="onBlur()"
         />
         <button
           type="button"
           class="send-code-btn"
-          [disabled]="countdown > 0"
+          [hidden]="preparingCode"
+          [disabled]="countdown > 0 || preparingCode || socialPending"
           (click)="sendCode($event)"
         >
           @if (countdown === 0) {
@@ -61,33 +129,71 @@
           <span>{{countdown}}s</span>
           }
         </button>
+        @if (preparingCode) {
+          <button type="button" class="cancel-code-btn" (click)="cancelCodePreparation()">
+            {{ 'ACCOUNT.CODE_CANCEL' | translate }}
+          </button>
+        }
       </div>
-      <div class="login-tip">{{'ACCOUNT.LOGIN_TIP' | translate}}</div>
+      @if (loginStatus) {
+        <p class="login-status" role="status" aria-live="polite">{{ loginStatus | translate }}</p>
+      }
+      <button type="submit" class="login-btn" [disabled]="codeBusy">
+        {{(wechatNeedsBinding ? 'ACCOUNT.BIND_EMAIL_AND_LOGIN' : 'ACCOUNT.LOGIN') | translate}}
+      </button>
       <div class="login-consent">
         {{'ACCOUNT.LOGIN_AGREEMENT_PREFIX' | translate}}
-        <span class="link-text" (click)="openUrl(USER_AGREEMENT,'用户协议')">
-          {{'ACCOUNT.USER_AGREEMENT' | translate}}
-        </span>
+        <button type="button" class="link-text" (click)="openUrl(USER_AGREEMENT,'用户协议')">{{'ACCOUNT.USER_AGREEMENT' | translate}}</button>
         {{'ACCOUNT.AND' | translate}}
-        <span class="link-text" (click)="openUrl(PRIVACY_POLICY,'隐私政策')">
-          {{'ACCOUNT.PRIVACY_POLICY' | translate}}
-        </span>
+        <button type="button" class="link-text" (click)="openUrl(PRIVACY_POLICY,'隐私政策')">{{'ACCOUNT.PRIVACY_POLICY' | translate}}</button>
       </div>
-      <button type="submit" class="login-btn">
-        {{'ACCOUNT.LOGIN' | translate}}
+      @if (wechatNeedsBinding) {
+      <div class="login-tip">{{'ACCOUNT.WECHAT_BIND_TIP' | translate}}</div>
+      <button type="button" class="back-to-email-btn" [disabled]="socialPending" (click)="chooseEmailBinding(false)">
+        {{'ACCOUNT.BACK_TO_EMAIL_CHOICE' | translate}}
       </button>
+      } @else if (method === 'phone') {
+      <div class="login-tip account-tip">
+        <div>
+          {{'ACCOUNT.HAVE_AILY_ACCOUNT' | translate}}
+          <button type="button" class="email-login-link" [disabled]="codeBusy" (click)="selectMethod('email')">
+            {{'ACCOUNT.USE_EMAIL_LOGIN' | translate}}
+          </button>
+        </div>
+      </div>
+      }
     </form>
 
-    <button type="button" class="console-link-entry" (click)="openSharedDevices()"><i class="fa-light fa-link" aria-hidden="true"></i> 设备共享</button>
-
+    @if (!wechatNeedsBinding) {
     <div class="social-login">
       <div class="social-divider">
         <span>{{'ACCOUNT.OR_LOGIN_WITH' | translate}}</span>
       </div>
-      <div class="social-buttons">
+      @if (socialMessage) {
+        <p role="status" aria-live="polite">{{socialMessage | translate}}</p>
+      }
+      <div class="social-buttons" role="group" [attr.aria-label]="'ACCOUNT.OR_LOGIN_WITH' | translate">
+        @if (phoneAvailable) {
+        @let alternative = method === 'phone' ? 'email' : 'phone';
+        @let label = (alternative === 'email' ? 'ACCOUNT.EMAIL' : 'ACCOUNT.PHONENUM') | translate;
+        <button
+          type="button"
+          class="social-btn"
+          [value]="alternative"
+          [attr.aria-label]="label"
+          [title]="label"
+          [disabled]="codeBusy"
+          (click)="selectMethod(alternative)"
+        >
+          <i [class]="alternative === 'email' ? 'fa-regular fa-envelope' : 'fa-regular fa-mobile-screen'" aria-hidden="true"></i>
+        </button>
+        }
         <button
           type="button"
           class="social-btn github-btn"
+          [attr.aria-describedby]="githubReturnName ? 'github-return-app' : null"
+          aria-label="GitHub登录"
+          [disabled]="socialPending"
           (click)="loginWithGithub()"
         >
           <i class="fa-brands fa-github"></i>
@@ -95,12 +201,24 @@
         <button
           type="button"
           class="social-btn wechat-btn"
+          aria-label="微信登录"
+          [disabled]="socialPending"
           (click)="loginWithWechat()"
         >
           <i class="fa-brands fa-weixin"></i>
         </button>
       </div>
+      @if (githubReturnName) {
+        <p class="github-return-app" id="github-return-app">
+          {{ 'ACCOUNT.GITHUB_RETURN_APP' | translate: { app: githubReturnName } }}
+        </p>
+      }
     </div>
-
+    <button type="button" class="console-link-entry" (click)="openSharedDevices()">
+      <i class="fa-light fa-link" aria-hidden="true"></i>
+      {{'PROFILE.DEVICE_SHARING' | translate}}
+    </button>
+    }
+    }
   </div>
 </ion-content>

@@ -109,6 +109,22 @@ afterEach(() => {
 });
 
 describe('page-owned device card controls', () => {
+  it('retires an in-progress connection as soon as the device grant is revoked', async () => {
+    const h = harness({ manualReady: true });
+    const pending = h.service.control(id, intent(h.state.value));
+    h.state.next(snapshot({ accessInvalidated: true, manifestAccepted: false, stateFresh: false, endpoints: [] }));
+    expect(h.scopes[0].signal.aborted).toBe(true);
+    await pending;
+    expect(h.status().busy).toBe(false);
+    expect(h.ui.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it('never dispatches using a cache projection even if it was accidentally marked fresh', async () => {
+    const h = harness({ initial: snapshot({ fromCache: true }) });
+    await h.service.control(id, intent(h.state.value));
+    expect(h.status().phase).toBe('rejected');
+    expect(h.ui.sendCommand).not.toHaveBeenCalled();
+  });
   it('uses a stale first gesture only to prepare; requires a second fresh witness before toggling', async () => {
     const stale = snapshot({ stateFresh: false });
     const h = harness({ initial: stale, manualReady: true });

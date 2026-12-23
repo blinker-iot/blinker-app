@@ -5,32 +5,39 @@ import { environment as local } from './environment.local';
 import { environment as device } from './environment.local-device';
 import { environment as priorityTest } from './environment.ble-priority-test';
 import { environment as cloudBeta } from './environment.cloud-beta';
+import { environment as cloudPhoneQA } from './environment.cloud-phone-qa';
 import { cloudBetaCapabilities, localCapabilities } from './deployment';
 
 describe('build-time device communication profiles', () => {
-  it('keeps the deployed cloud boundary separate from the existing local capabilities', () => {
+  it('keeps idle protection specific to company QA phones', () => {
+    expect(cloudPhoneQA).toEqual({
+      ...cloudBeta, labScreenGuard: true, labScreenBadge: false,
+    });
+    for (const profile of [development, production, cloudBeta]) {
+      expect(profile).not.toHaveProperty('labScreenGuard');
+    }
+  });
+  it('enables only inbox and notifications by default and keeps local capabilities available', () => {
+    expect(cloudBetaCapabilities).toEqual({
+      notifications: true, messages: true, tasks: false, automation: false,
+      directAccess: false, directedSharing: false, consoleLinks: false,
+    });
     for (const profile of [development, production]) {
       expect(profile.gatewayBaseUrl).toBe('https://iot.yiyu.pro');
-      expect(profile.deployment).toEqual(cloudBetaCapabilities);
-      expect(Object.values(profile.deployment).every(value => value === false)).toBe(true);
+      expect(profile.deployment).toBe(cloudBetaCapabilities);
     }
     for (const profile of [local, device, priorityTest]) {
       expect(profile.deployment).toEqual(localCapabilities);
       expect(Object.values(profile.deployment).every(Boolean)).toBe(true);
     }
   });
-  it('opens only existing automation and Task routes in beta without changing ordinary profiles', () => {
+  it('opens existing Direct access, automation and Task routes in beta without changing ordinary profiles', () => {
     expect(cloudBeta).toEqual({ ...production, deployment: {
-      notifications: false, messages: false, tasks: true, automation: true,
-      directAccess: false, directedSharing: false, consoleLinks: false,
+      ...cloudBetaCapabilities, tasks: true, automation: true, directAccess: true,
     } });
     expect(Object.isFrozen(cloudBetaCapabilities)).toBe(true);
     expect(cloudBeta.gatewayBaseUrl).toBe('https://iot.yiyu.pro');
     expect(cloudBeta.deployment).not.toBe(cloudBetaCapabilities);
-    for (const profile of [development, production]) {
-      expect(profile.deployment).toBe(cloudBetaCapabilities);
-      expect(Object.values(profile.deployment).every(value => value === false)).toBe(true);
-    }
   });
   it('keeps browser local and Android hardware authorities explicit and separate', () => {
     expect(local.gatewayBaseUrl).toBe('http://127.0.0.1:17000');
