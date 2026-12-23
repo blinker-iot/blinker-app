@@ -146,6 +146,26 @@ describe('WiFiProv first allocation journal', () => {
     expect([...storage.values.values()]).toEqual(before);
   });
 
+  it('only reports the original verified creation once, never a restored journal', async () => {
+    const h = harness(), onCreated = vi.fn();
+    const client = () => new WiFiProvAllocation(h.store(), h.management as any, () => {}, onCreated);
+    await client().create(instance, 'Lamp');
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith(context.logicalDeviceId);
+    await client().create(instance, 'Lamp');
+    expect(onCreated).toHaveBeenCalledOnce();
+    expect(h.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+  });
+
+  it('never reports creation from an unconfirmed reveal or its later recovery', async () => {
+    const h = harness(), onCreated = vi.fn();
+    const client = () => new WiFiProvAllocation(h.store(), h.management as any, () => {}, onCreated);
+    h.management.revealDeviceKeyV2.mockRejectedValueOnce(Error('offline'));
+    await expect(client().create(instance, 'Lamp')).rejects.toThrow('offline');
+    await client().create(instance, 'Lamp');
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(h.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+  });
+
   it('persists before CREATE, then context before REVEAL; no secrets or request-body drift', async () => {
     const h = harness();
     h.management.createDeviceKeyV2.mockImplementation(async () => {

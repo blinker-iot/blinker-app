@@ -1,4 +1,6 @@
+import '@angular/compiler';
 import { GatewayHttpError } from '../../../core/model/response.model';
+import { newDeviceOffer } from '../../../core/services/first-device-guide';
 import { HttpResponse } from '@angular/common/http';
 import { BehaviorSubject, of, Subject, throwError } from 'rxjs';
 import { API } from '../../../configs/api.config';
@@ -26,6 +28,72 @@ describe('BleDeviceGuidePage', () => {
       store: { snapshot: () => ({ manifest: { fields: [{ key: 'power' }] } }) } };
     return { page, ble, data, changes, nav, session, users, imports, active, paramsChanged };
   }
+
+  function guideFixture() {
+    const f = recoveryFixture();
+    const id = 'ble_AgICAgICAgICAgICAgICAg';
+    const card = { id, deviceName: id, cloudEnabled: false, config: { mode: 'bbp2', isShared: false } };
+    const data = Object.assign(f.data, { device: { list: [] as string[], dict: { [id]: card } },
+      getDevice: () => card, deviceLoadError: new BehaviorSubject(null) });
+    const offered = () => !!newDeviceOffer(data as any, id, card as any)?.current();
+    const target = { device: { deviceId: 'offline-ble-fixture' } };
+    return { ...f, data, id, offered, target };
+  }
+
+  it.each(['directory', 'existing', 'account', 'different-id', 'failure', 'resume'] as const)(
+    'ties first-panel onboarding to one new direct enrollment with %s', async scenario => {
+      const f = guideFixture();
+      const { page, data, ble, id, session } = f;
+      if (scenario === 'existing') data.device.list.push(id);
+      ble.discoverProvisioningDevices.mockResolvedValue([f.target]);
+      ble.enroll.mockImplementation(async (_target, _options, observer) => {
+        await observer.pendingCredentialSaved(scenario === 'different-id' ? 'other' : id);
+        if (scenario === 'failure') throw Error('offline');
+        if (scenario === 'directory') data.device.list.push(id);
+        if (scenario === 'account') data.auth.uuid = 'another-owner';
+        return { logicalDeviceId: id, session };
+      });
+      page.ionViewWillEnter();
+      if (scenario === 'resume') {
+        await vi.waitFor(() => expect(page.pendingEnrollments).toContain('ble_pending'));
+        ble.resume.mockResolvedValue({ logicalDeviceId: id, session });
+        await page.resumeEnrollment('ble_pending');
+      } else await page.startDiscovery();
+      expect(page.phase).toBe(scenario === 'failure' ? 'failed' : 'ready');
+      expect(f.offered()).toBe(scenario === 'directory');
+      page.ngOnDestroy();
+    });
+
+  it.each(['directory', 'existing', 'replayed', 'recover', 'continue', 'pending'] as const)(
+    'distinguishes a new independent BLE card from a registration receipt on %s', async scenario => {
+      const { page, data, ble, offered, target, id } = guideFixture();
+      const source = { logicalDeviceId: 'original' };
+      const record = { phase: 'prepared', intent: { state: 'prepared' },
+        request: { sourceLogicalDeviceId: source.logicalDeviceId, requestId: 'prior' } };
+      const commit = vi.fn(async () => {
+        if (scenario === 'directory') data.device.list.push(id);
+        return { intent: { state: 'committed', targetLogicalDeviceId: id, replayed: scenario === 'replayed',
+          device: { logicalDeviceId: id, state: 'active' } }, localReferencePending: scenario === 'pending' };
+      });
+      if (scenario === 'existing') data.device.list.push(id);
+      ble.accessRegistrationSources.mockResolvedValue([source]);
+      ble.accessRegistrationCheckpoints.mockResolvedValue(['continue', 'recover'].includes(scenario) ? [record] : []);
+      Object.assign(ble, { beginAccessRegistration: commit, recoverAccessRegistration: commit,
+        continueAccessRegistration: commit, discoverAccessRegistrationTargets: vi.fn().mockResolvedValue([target]) });
+      page.ionViewWillEnter();
+      const reg = page.registration;
+      await vi.waitFor(() => expect(reg.sources).toHaveLength(1));
+      if (scenario === 'recover') await reg.recover(reg.records[0]);
+      else {
+        if (scenario === 'continue') await reg.continuePrepared(reg.records[0]);
+        else await reg.selectSource(reg.sources[0]);
+        await reg.selectTarget(reg.targets[0], 'Lamp');
+      }
+      expect(commit).toHaveBeenCalledOnce();
+      expect(page.registrationReady).toBe(scenario !== 'pending');
+      expect(offered()).toBe(scenario === 'directory');
+      page.ngOnDestroy();
+    });
 
   async function migrationCandidate(replacementId?: string) {
     const source = { sourceCollection: 'devices', sourceId: 'a'.repeat(24) };
@@ -117,6 +185,12 @@ describe('BleDeviceGuidePage', () => {
 
   it.each([undefined, 'ble_pending'])('requires an explicit migration choice for one board (replacement %s)', async pending => {
     const f = await migrationCandidate(pending);
+    const card = { deviceName: f.id, config: { mode: 'bbp2', isShared: false } };
+    Object.assign(f.data, { device: { list: [], dict: { [f.id]: card } } });
+    f.ble.enroll.mockImplementationOnce(async (_target, _options, observer) => {
+      await observer.pendingCredentialSaved(f.id);
+      return { logicalDeviceId: f.id, session: f.session };
+    });
     expect(f.page.phase).toBe('selecting');
     expect(f.page.candidateId(f.target)).toBe('00:00:02');
     expect(f.ble.enroll).not.toHaveBeenCalled();
@@ -129,6 +203,7 @@ describe('BleDeviceGuidePage', () => {
     expect(f.page.phase).toBe('ready');
     expect(f.page.logicalDeviceId).toBe(f.id);
     expect(f.imports.confirmEnrollment).toHaveBeenCalledOnce();
+    expect(newDeviceOffer(f.data as any, f.id, card as any)).toBeUndefined();
   });
 
   it.each(['enroll', 'recover'])('rechecks an interrupted migration only on request after the old %s settles', async kind => {

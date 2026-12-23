@@ -1,4 +1,4 @@
-import { rememberNewDevice } from '../../../core/services/first-device-guide';
+import { prepareDeviceGuide } from '../../../core/services/first-device-guide';
 import { ActivatedRoute } from '@angular/router';
 import { LegacyImportRecord, legacySource } from '../../../core/model/legacy-import.model';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
@@ -109,10 +109,9 @@ export class BleDeviceGuidePage implements OnDestroy {
       () => this.foreground && this.viewActive && !!this.data.auth?.accessToken
         && ['idle', 'failed'].includes(this.phase),
       () => this.changeDetector.markForCheck(), id => {
-        if (!this.isMigration && !this.source) rememberNewDevice(this.data, id);
         this.registrationReady = true; this.logicalDeviceId = id; this.endpointCount = 0;
         this.phase = 'ready'; this.error = '';
-      });
+      }, () => !this.isMigration && !this.source ? prepareDeviceGuide(this.data) : undefined);
     this.observedSessionEpoch = this.data.sessionEpoch;
     this.subscriptions.add(this.data.authDataChanged.subscribe(() => {
       if (this.observedSessionEpoch === this.data.sessionEpoch &&
@@ -395,6 +394,8 @@ export class BleDeviceGuidePage implements OnDestroy {
     this.changeDetector.markForCheck();
 
     let pendingSaved = false;
+    let pendingId: string | undefined;
+    const guide = !this.source && !this.isMigration ? prepareDeviceGuide(this.data) : undefined;
     let result: BleDirectEnrollmentResult;
     try {
       result = await this.ble.enroll(target, {
@@ -402,8 +403,9 @@ export class BleDeviceGuidePage implements OnDestroy {
         displayName: this.deviceName.trim()
           || this.translate.instant('DEVICE_GUIDE.DEFAULT_DEVICE_NAME'),
       }, {
-        pendingCredentialSaved: async () => {
+        pendingCredentialSaved: async id => {
           pendingSaved = true;
+          pendingId = id;
           if (operation !== this.operation || !this.data.auth?.accessToken || !this.matchesSource()) throw Error('BLE_ENROLLMENT_RETIRED');
         },
       });
@@ -422,10 +424,10 @@ export class BleDeviceGuidePage implements OnDestroy {
       }
       throw error;
     }
-    await this.acceptEnrollment(result, operation);
+    await this.acceptEnrollment(result, operation, pendingId === result.logicalDeviceId ? guide : undefined);
   }
 
-  private async acceptEnrollment(result: BleDirectEnrollmentResult, operation: number): Promise<void> {
+  private async acceptEnrollment(result: BleDirectEnrollmentResult, operation: number, guide?: (id: string) => void): Promise<void> {
     if (operation !== this.operation || !this.matchesSource()) {
       await result.session.close();
       return;
@@ -433,12 +435,12 @@ export class BleDeviceGuidePage implements OnDestroy {
 
     this.session = result.session;
     if (this.source) this.legacyImports.confirmEnrollment(this.source, result.logicalDeviceId);
-    if (!this.source && !this.isMigration && !this.recovery) rememberNewDevice(this.data, result.logicalDeviceId);
     this.logicalDeviceId = result.logicalDeviceId;
     this.endpointCount = result.session.store.snapshot(
       result.logicalDeviceId,
     ).manifest?.fields.length ?? 0;
     this.phase = 'ready';
+    if (!this.source && !this.isMigration && !this.recovery) guide?.(result.logicalDeviceId);
     this.candidates = [];
     this.pendingEnrollments = this.pendingEnrollments.filter(id => id !== result.logicalDeviceId);
     this.changeDetector.markForCheck();

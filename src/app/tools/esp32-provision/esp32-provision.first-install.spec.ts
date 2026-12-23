@@ -8,6 +8,7 @@ import type { WiFiProvAllocationRecord } from '../../core/device-v2/provisioning
 import { WIFI_PROV_COMPLETION_WINDOW_MS } from '../../core/device-v2/provisioning/wifiprov-completion';
 import { createWiFiProvUnknownCheckpoint, WIFI_PROV_UNKNOWN_TTL_MS } from '../../core/device-v2/provisioning/wifiprov-unknown-checkpoint';
 import { GatewayHttpError } from '../../core/model/response.model';
+import { newDeviceOffer } from '../../core/services/first-device-guide';
 import { Esp32ProvisionPage } from './esp32-provision.page';
 
 vi.mock('capacitor-wifiprov', () => ({ WiFiProv: {
@@ -131,6 +132,14 @@ async function setup(persistence: { record?: WiFiProvAllocationRecord } = {}) {
     record: () => persistence.record };
 }
 
+function guideDirectory(source: Awaited<ReturnType<typeof setup>>['data']) {
+  Object.assign(source.auth, { accessToken: 'offline-fixture' });
+  const id = context.logicalDeviceId;
+  const card = { deviceName: id, config: { mode: 'bbp2', isShared: false } };
+  const data = Object.assign(source, { device: { list: [] as string[], dict: { [id]: card } } });
+  return { list: data.device.list, offered: () => newDeviceOffer(data as any, id, card as any)?.current() === true };
+}
+
 function noGenericWrites() {
   expect(WiFiProv.sendCustomData).not.toHaveBeenCalled(); expect(WiFiProv.provision).not.toHaveBeenCalled();
   expect(WiFiProv.resetWifi).not.toHaveBeenCalled();
@@ -195,6 +204,24 @@ describe('sealed ordinary BLE first-install page boundary', () => {
     });
     return { ...f, internal: page, create, read, trace, checkpoint: () => checkpoint };
   }
+
+  it('retains a sealed first-add guide across a racing directory but waits for this id to be online', async () => {
+    const f = await sealed();
+    const directory = guideDirectory(f.data);
+    const install = f.create.getMockImplementation()!;
+    f.create.mockImplementationOnce(async (...args) => {
+      const response = await install(...args);
+      directory.list.push(context.logicalDeviceId);
+      return response;
+    });
+    await f.internal.installBlinkerIdentity();
+    expect(directory.offered()).toBe(false);
+    f.internal.confirmNewDeviceGuide('different');
+    expect(directory.offered()).toBe(false);
+    f.internal.confirmNewDeviceGuide(context.logicalDeviceId);
+    expect(directory.offered()).toBe(true);
+    expect(f.internal.confirmNewDeviceGuide).toBeUndefined();
+  });
 
   it('keeps both dispatch fences ahead of their sends and never calls the legacy create or reveal', async () => {
     const f = await sealed();
@@ -670,6 +697,27 @@ describe('AR-4n explicit first-install Page on the original identity/stage chain
     expect(WiFiProv.provisionBlinkerWifi).not.toHaveBeenCalled();
     noGenericWrites();
   });
+
+  it.each(['directory', 'existing', 'replay', 'status200', 'unknown'] as const)(
+    'only offers a first panel after a new Wi-Fi card is online with %s', async scenario => {
+      const f = await setup();
+      const directory = guideDirectory(f.data);
+      if (scenario === 'existing') directory.list.push(context.logicalDeviceId);
+      f.management.createDeviceKeyV2.mockImplementationOnce(async () => {
+        if (scenario === 'directory') directory.list.push(context.logicalDeviceId);
+        return { status: scenario === 'status200' ? 200 : 201, data: { replayed: scenario === 'replay',
+          device: { ...context, state: 'active', deviceType: 'diy' } } };
+      });
+      if (scenario === 'unknown') f.management.readProvisioningCloudV2.mockResolvedValueOnce(unavailableCloud());
+      await f.connect();
+      const handoff = await f.toLocal();
+      expect(directory.offered()).toBe(false);
+      await handoff.resume();
+      await handoff.work;
+      expect(f.page.completion?.outcome).toBe(scenario === 'unknown' ? 'wifi-connected' : 'ready');
+      expect(directory.offered()).toBe(scenario === 'directory');
+      expect(f.management.createDeviceKeyV2).toHaveBeenCalledOnce();
+    });
 
   it('waits for exact owner death and explicit Cloud/Local phases before one Bootstrap and one WiFi', async () => {
     const f = await setup(); await f.connect(); const death = deferred<void>();

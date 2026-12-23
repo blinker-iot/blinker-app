@@ -24,7 +24,8 @@ export class BleAccessRegistrationGuide {
   private selection?: { sourceId: string; requestId?: string };
 
   constructor(private readonly port: RegistrationPort, private readonly available: () => boolean,
-    private readonly changed: () => void, private readonly confirmed: (id: string) => void) {}
+    private readonly changed: () => void, private readonly confirmed: (id: string) => void,
+    private readonly prepareGuide: () => ((id: string) => void) | undefined) {}
 
   get busy(): boolean { return ['discovering', 'registering', 'recovering'].includes(this.phase); }
 
@@ -49,9 +50,10 @@ export class BleAccessRegistrationGuide {
   async selectTarget(target: BleDirectTarget, name: string): Promise<void> {
     if (!this.available() || this.phase !== 'selecting' || !this.targets.includes(target) || !this.selection) return;
     const selection = this.selection;
+    const guide = selection.requestId ? undefined : this.prepareGuide();
     await this.run('registering', async signal => selection.requestId
       ? this.port.continueAccessRegistration(selection.requestId, signal, target)
-      : this.port.beginAccessRegistration(selection.sourceId, name, signal, target));
+      : this.port.beginAccessRegistration(selection.sourceId, name, signal, target), guide);
   }
 
   recover(record: AccessRegistrationCheckpoint): Promise<void> {
@@ -126,7 +128,8 @@ export class BleAccessRegistrationGuide {
     }
   }
 
-  private async run(phase: 'registering' | 'recovering', action: (signal: AbortSignal) => Promise<AccessRegistrationOutcome>): Promise<void> {
+  private async run(phase: 'registering' | 'recovering', action: (signal: AbortSignal) => Promise<AccessRegistrationOutcome>,
+    guide?: (id: string) => void): Promise<void> {
     if (!this.available() || this.busy) return;
     const generation = ++this.generation, abort = this.abort = new AbortController();
     this.phase = phase; this.targets = []; this.errorKey = ''; this.noticeKey = ''; this.changed();
@@ -142,6 +145,11 @@ export class BleAccessRegistrationGuide {
         else {
           this.presenceSetupPending = result.presenceSetupPending === true;
           this.confirmed(intent.targetLogicalDeviceId);
+          // Reading a committed receipt also opens the card. Only the fresh
+          // begin path can offer onboarding, never a recovery or continuation.
+          if (intent.replayed === false && intent.device.logicalDeviceId === intent.targetLogicalDeviceId) {
+            guide?.(intent.targetLogicalDeviceId);
+          }
         }
       } else this.noticeKey = intent.state === 'prepared' ? 'DEVICE_GUIDE.BLE_REGISTRATION_PREPARED'
         : 'DEVICE_GUIDE.BLE_REGISTRATION_CLOSED';

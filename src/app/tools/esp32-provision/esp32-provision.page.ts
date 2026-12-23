@@ -2648,7 +2648,6 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
               credentialStored: true,
             };
         this.allocation = allocation;
-        if (!this.reconfiguring) this.confirmNewDeviceGuide = prepareDeviceGuide(this.dataService, allocation.logicalDeviceId);
       }
     }
 
@@ -2698,6 +2697,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       throw new ProvisioningNotice('设备已有接入记录，请从原设备页面继续。');
     }
     this.sealedInstallingGeneration = this.generation;
+    const guide = !this.reconfiguring ? prepareDeviceGuide(this.dataService) : undefined;
     const material = await createFreshSealed(info.deviceInstanceId, this.blinkerDeviceName, this.allocationStore, {
       createDeviceForWiFiProvInstallV2: (...args) => this.deviceManagement.createDeviceForWiFiProvInstallV2(...args),
     }, assertCurrent, 'Development', this.cloudNetworkAbort.signal);
@@ -2713,7 +2713,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
     await this.allocationStore.markSealedBootstrapAccepted(instance, requestId, 'Development');
     assertCurrent();
     this.sealedInstall = { instance, requestId };
-    this.confirmNewDeviceGuide = prepareDeviceGuide(this.dataService, material.logicalDeviceId);
+    this.bindDeviceGuide(guide, material.logicalDeviceId);
     this.rememberIdentity({ ...allocationContext(material), accessEpoch: 1 }, info);
   }
 
@@ -2779,8 +2779,21 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
   private async createDeviceIdentity(instance: Uint8Array, management: WiFiProvManagement,
     freshOnly = false, mode?: WiFiProvCreateMode): Promise<DeviceKeyContext & { deviceKey: string }> {
     const expected = this.currentAccount();
-    const allocation = new WiFiProvAllocation(this.allocationStore, management, () => this.checkAccount(expected));
+    const guide = !this.reconfiguring ? prepareDeviceGuide(this.dataService) : undefined;
+    this.confirmNewDeviceGuide = undefined;
+    const allocation = new WiFiProvAllocation(this.allocationStore, management, () => this.checkAccount(expected),
+      id => this.bindDeviceGuide(guide, id));
     return freshOnly ? allocation.createNew(instance, this.blinkerDeviceName, mode) : allocation.create(instance, this.blinkerDeviceName, mode);
+  }
+
+  // Keep only the public id and the pre-CREATE snapshot while waiting for
+  // online confirmation. Allocation or Bootstrap alone cannot offer a guide.
+  private bindDeviceGuide(guide: ((id: string) => void) | undefined, created: string): void {
+    this.confirmNewDeviceGuide = guide && (confirmed => {
+      if (confirmed !== created) return;
+      this.confirmNewDeviceGuide = undefined;
+      guide(confirmed);
+    });
   }
 
   private rotationRequestId(): string {
@@ -3066,6 +3079,7 @@ export class Esp32ProvisionPage implements OnInit, OnDestroy {
       const checkpoint = { identity: allocationContext(entry.context), deviceInstanceId: entry.deviceInstanceId.slice(),
         attemptedAt: entry.checkpoint.attemptedAt };
       this.confirmedIdentityContext = checkpoint.identity;
+      this.confirmNewDeviceGuide = undefined;
       this.unknownWiFi = { ...checkpoint, account: { ...account }, reader: new WiFiProvCloudReconciliation(checkpoint), recovery: entry };
       this.completion = wiFiProvCompletionResult('unknown', 'unconfirmed');
       this.wifiCheckpointState = 'saved'; this.recoveryBlocked = false;

@@ -25,15 +25,14 @@ function scope(data: DataService): string | undefined {
   } catch { return undefined; }
 }
 
-// Wi-Fi can allocate a new card well before confirming that provisioning
-// succeeded. Capture the original account, not a new account at completion.
-export function prepareDeviceGuide(data: DataService, id: string): ((confirmed: string) => void) | undefined {
-  const account = scope(data), epoch = data.sessionEpoch;
-  if (!account || !id || !Number.isSafeInteger(epoch) || data.device?.list?.includes(id)) return;
+// Take the directory snapshot before BLE/Wi-Fi dispatch, even when the new
+// id isn't known yet. These flows already require a resolved owner.
+export function prepareDeviceGuide(data: DataService, id?: string): ((confirmed: string) => void) | undefined {
+  if (!scope(data) || (id !== undefined && (!id || data.device?.list?.includes(id)))) return;
+  const offer = prepareKeyDeviceGuide(data);
+  if (!offer) return;
   return confirmed => {
-    if (id === confirmed && data.sessionEpoch === epoch && scope(data) === account) {
-      pending.set(data, { account, epoch, device: id, until: Date.now() + 30 * 60_000 });
-    }
+    if (id === undefined || confirmed === id) offer(confirmed, '');
   };
 }
 
@@ -53,7 +52,10 @@ export function prepareKeyDeviceGuide(data: DataService): ((id: string, tenant: 
   try {
     const service = captureAuthSessionScope();
     if (login && !isAuthSessionScopeCurrent(login)) return;
+    let completed = false;
     return (id, tenant) => {
+      if (completed) return;
+      completed = true;
       if (!id || existing.has(id) || data.sessionEpoch !== epoch || !data.auth?.uuid) return;
       const account = scope(data);
       if (!account || !isAuthSessionScopeCurrent(service)) return;
