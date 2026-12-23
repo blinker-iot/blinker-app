@@ -64,6 +64,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   protected loading = false;
   private memberWatch?: Subscription;
   private memberCursor = 0;
+  private activeOwnerTicks = 0;
+  private activeOwnerCursor = 0;
   private readonly pollRetries = new OwnerPollRetries();
   private visibleOwners = new WeakSet<DeviceV2OwnerShares>();
   private ownerWake?: { current: () => boolean; remaining: Set<string>; loadGeneration: number };
@@ -174,6 +176,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
       if (!active) {
         this.inboxPause++;
+        this.activeOwnerTicks = 0;
         this.receivedTicks = 0;
         this.inboxWake = undefined;
         this.badgeCheck = undefined;
@@ -222,6 +225,7 @@ export class ShareManagerPage implements OnInit, OnDestroy {
   changeTab(tab: string): void {
     if ((tab !== 'sharing' && tab !== 'received') || this.tab === tab) return;
     this.tab = tab;
+    this.activeOwnerTicks = 0;
     this.visibleOwners = new WeakSet();
     this.scheduleInvitationExpiry();
     // Keep unprocessed devices, but invalidate reads from the prior tab visit
@@ -286,6 +290,8 @@ export class ShareManagerPage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.memberCursor = 0;
+    this.activeOwnerTicks = 0;
+    this.activeOwnerCursor = 0;
     this.receivedTicks = 0;
     this.visibleOwners = new WeakSet();
     this.pollRetries.clear();
@@ -364,12 +370,23 @@ export class ShareManagerPage implements OnInit, OnDestroy {
         this.cd.markForCheck();
       }
     }
-    const candidates = ids.filter(id => polling.has(id) || this.pollRetries.due(id));
+    // A missed leave/revocation has no pending invitation to poll. Rotate
+    // one active-only device every fourth tick, never alongside a push sweep
+    // or as an additional request. Keep the invitation cursor independent.
+    const candidates: string[] = [], activeOnly: string[] = [];
+    for (const id of ids) {
+      if (polling.has(id) || this.pollRetries.due(id)) candidates.push(id);
+      else if (!wake && this.activeShareCount(id) > 0) activeOnly.push(id);
+    }
+    const checkActive = activeOnly.length > 0 && ++this.activeOwnerTicks >= 4;
+    if (!activeOnly.length || checkActive) this.activeOwnerTicks = 0;
     const id = wake?.remaining.values().next().value ??
-      (candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
+      (checkActive ? activeOnly[this.activeOwnerCursor++ % activeOnly.length] :
+        candidates.length ? candidates[this.memberCursor++ % candidates.length] : undefined);
     if (!id) return;
     const before = this.shareData.byDevice[id];
-    const applicable = () => ready() && this.ownerWake === wake && this.shareData.byDevice[id] === before
+    const observed = this.visibleOwners;
+    const applicable = () => ready() && this.visibleOwners === observed && this.ownerWake === wake && this.shareData.byDevice[id] === before
       && this.shareableDeviceList.includes(id);
     let result: DeviceV2OwnerShares;
     try {

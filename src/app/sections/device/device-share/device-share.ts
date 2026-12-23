@@ -128,6 +128,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private entered = false;
   private memberWatch?: Subscription;
   private pendingMemberHint?: () => boolean;
+  private activeMemberTicks = 0;
   private readonly pollRetries = new OwnerPollRetries();
   private foregroundEpoch = 0;
   private readonly removedGrantVersions = new Map<string, number>();
@@ -190,6 +191,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.visibilitySubscription = this.visibility?.active.subscribe(active => {
       if (!active) {
         this.foregroundEpoch++;
+        this.activeMemberTicks = 0;
         this.pollRetries.clear();
       }
       this.scheduleInvitationExpiry();
@@ -305,7 +307,16 @@ export class DeviceSharePage implements OnInit, OnDestroy {
       && (!this.alert || this.alert === this.invitationCopyAlert);
     if (!ready()) return;
     const waiting = !!this.pendingShares.length || !!this.invitationLink;
-    if (!pending?.() && !waiting && !this.pollRetries.due(this.id)) return;
+    if (!pending?.() && !waiting && !this.pollRetries.due(this.id)) {
+      // A member may leave or be removed on another phone without a push.
+      // Reuse every fourth foreground tick, stopping after the last grant.
+      if (!this.activeShares.length) {
+        this.activeMemberTicks = 0;
+        return;
+      }
+      if (++this.activeMemberTicks < 4) return;
+    }
+    this.activeMemberTicks = 0;
     let access: DeviceV2OwnerShares;
     try {
       access = await this.sharing.listDevice(this.id);
@@ -336,6 +347,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
     this.memberWatch?.unsubscribe();
     this.memberWatch = undefined;
     this.pendingMemberHint = undefined;
+    this.activeMemberTicks = 0;
     this.pollRetries.clear();
     this.removedGrantVersions.clear();
     this.pageEpoch++;
@@ -864,6 +876,7 @@ export class DeviceSharePage implements OnInit, OnDestroy {
   private storeAccess(access: DeviceV2OwnerShares, notify = false): DeviceV2OwnerShares {
     const before = this.access;
     access = reconcileOwnerShares(access, before, this.removedGrantVersions);
+    this.activeMemberTicks = 0;
     this.pollRetries.clear(this.id);
     // A consumed or cancelled invitation cannot become pending again. Some
     // directories retain terminal rows, and a later read may lag a DELETE.

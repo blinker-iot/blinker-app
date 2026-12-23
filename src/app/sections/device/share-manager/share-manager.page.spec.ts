@@ -259,6 +259,76 @@ describe('ShareManagerPage input and inventory', () => {
     } finally { f.page.ngOnDestroy(); }
   });
 
+  it('checks only visible active owner grants on missed revocation and stops after the last member', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    const grant = { state: 'active', version: 1, shareId: 'reader' };
+    f.data.device = { list: ['empty', 'owned', 'received'], dict: { received: { config: { isShared: true } } } };
+    f.data.share.byDevice = {
+      owned: { shares: [grant], invitations: [] },
+      received: { shares: [grant], invitations: [] },
+    };
+    f.sharing.listDevice.mockResolvedValue({ logicalDeviceId: 'owned', shares: [], invitations: [] });
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.page.activeShareCount('owned')).toBe(0);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('owned');
+      expect(f.sharing.listReceived).not.toHaveBeenCalled();
+      expect(f.sharing.listPendingInvitations).not.toHaveBeenCalled();
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('rotates active grants without doubling requests or starving pending invitations', async () => {
+    const f = fixture();
+    f.data.device.list = ['pending', 'a', 'b'];
+    const row = (id: string) => ({
+      logicalDeviceId: id,
+      invitations: id === 'pending' ? [{ state: 'pending' }] : [],
+      shares: id === 'pending' ? [] : [{ state: 'active', version: 1, shareId: id }],
+    });
+    f.data.share.byDevice = { pending: row('pending'), a: row('a'), b: row('b') };
+    f.sharing.listDevice.mockImplementation(async (id: string) => row(id));
+    f.page.ionViewDidEnter();
+    try {
+      const tick = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      for (let i = 1; i <= 8; i++) {
+        await tick(false, () => true);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(i);
+      }
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual([
+        'pending', 'pending', 'pending', 'a', 'pending', 'pending', 'pending', 'b',
+      ]);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
+  it('ignores an active-only check completed after a round trip to the received tab', async () => {
+    const f = fixture(), delayed = deferred<any>();
+    f.data.device.list = ['owned'];
+    f.data.share.byDevice = { owned: { shares: [{ shareId: 'one', state: 'active', version: 1 }], invitations: [] } };
+    f.sharing.listDevice.mockReturnValueOnce(delayed.promise);
+    f.page.ionViewDidEnter();
+    try {
+      const tick = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      for (let i = 0; i < 3; i++) await tick(false, () => true);
+      const read = tick(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      f.page.changeTab('received');
+      f.page.changeTab('sharing');
+      delayed.resolve({ logicalDeviceId: 'owned', shares: [], invitations: [] });
+      await read;
+      expect(f.page.activeShareCount('owned')).toBe(1);
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it('keeps the default sharing entry and refreshes only pending owners until confirmed acceptance', async () => {
     const f = fixture();
     f.data.device = { list: ['other', 'owned'], dict: { owned: { config: { customName: '书房' } } } };
@@ -401,7 +471,8 @@ describe('ShareManagerPage input and inventory', () => {
       if (mode === 'account') f.data.sessionEpoch++;
       if (mode === 'pause') f.active.next(false);
       await vi.advanceTimersByTimeAsync(180000);
-      expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'accepted' ? 2 : mode === 'offline' ? 3 : 1);
+      // The accepted member stays active from t=15s until t=189s (eight slow checks).
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'accepted' ? 2 + 8 : mode === 'offline' ? 3 : 1);
       expect(f.sharing.listDevice).not.toHaveBeenCalledWith('unrelated');
       expect(f.page.activeShareCount('owned')).toBe(mode === 'accepted' ? 1 : 0);
       expect(f.notices.showToast).toHaveBeenCalledTimes(mode === 'accepted' ? 1 : 0);
@@ -469,7 +540,8 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.page.activeShareCount('d0')).toBe(1);
       expect(f.notices.showToast).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(80_000);
-      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['d0', ...ids]);
+      // Only after the sweep completes does the active member get its slow recheck.
+      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['d0', ...ids, 'd0']);
       expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
       expect(f.sharing.leaveShare).not.toHaveBeenCalled();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
@@ -499,7 +571,11 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.page.activeShareCount('pending')).toBe(1);
       expect(f.notices.showToast).toHaveBeenCalledOnce();
       await vi.advanceTimersByTimeAsync(300_000);
-      expect(f.sharing.listDevice.mock.calls.flat()).toEqual(['pending', 'broken', 'pending', 'broken', 'broken']);
+      const reads = f.sharing.listDevice.mock.calls.flat();
+      expect(reads.slice(0, 5)).toEqual(['pending', 'broken', 'pending', 'broken', 'broken']);
+      // Slow checks continue only on the active grant, never on the broken device.
+      expect(reads.slice(5)).toEqual(Array(14).fill('pending'));
+      expect(f.notices.showToast).toHaveBeenCalledOnce();
       expect(f.page.loadError).toBe(overview.PARTIAL);
       expect(f.sharing.acceptInvitation).not.toHaveBeenCalled();
       expect(f.sharing.leaveShare).not.toHaveBeenCalled();
@@ -531,7 +607,7 @@ describe('ShareManagerPage input and inventory', () => {
       expect(f.page.loadError).toBe('');
       expect(f.page.activeShareCount('owned')).toBe(1);
       await vi.advanceTimersByTimeAsync(30_000);
-      expect(f.sharing.listDevice).toHaveBeenCalledTimes(3);
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(4);
       expect(f.notices.showToast).toHaveBeenCalledOnce();
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });

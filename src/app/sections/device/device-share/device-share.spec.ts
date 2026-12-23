@@ -270,6 +270,45 @@ describe('DeviceSharePage sharing contract', () => {
       } finally { f.page.ngOnDestroy(); }
     });
 
+  it('rechecks a sole active grant after a missed leave and stops as soon as the last member goes', async () => {
+    vi.useFakeTimers();
+    const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
+    f.sharing.watchOwnerChanges.mockImplementation(read => service.watchOwnerChanges(read));
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.sharing.listDevice.mockResolvedValue(ownerList());
+    f.page.ionViewDidEnter();
+    try {
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      expect(f.page.activeShares).toEqual([member]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.page.activeShares).toEqual([]);
+      await vi.advanceTimersByTimeAsync(120_000);
+      expect(f.sharing.listDevice).toHaveBeenCalledExactlyOnceWith('device-one');
+      expect(f.notices.showToast).not.toHaveBeenCalled();
+      expect(f.sharing.revokeShare).not.toHaveBeenCalled();
+    } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
+  });
+
+  it('keeps active-only polling out of editors and gives a new invitation the next tick', async () => {
+    const f = fixture();
+    f.data.share.byDevice = { 'device-one': { ...ownerList(), shares: [member] } };
+    f.page.ionViewDidEnter();
+    try {
+      const tick = f.sharing.watchOwnerChanges.mock.calls[0][0];
+      f.page.permissionsOpen = true;
+      for (let i = 0; i < 6; i++) await tick(false, () => true);
+      expect(f.sharing.listDevice).not.toHaveBeenCalled();
+      f.page.permissionsOpen = false;
+      f.data.share.byDevice = { 'device-one': { ...ownerList(pending), shares: [member] } };
+      f.sharing.listDevice.mockResolvedValue({ ...ownerList(), shares: [member, { ...member, shareId: 'second' }] });
+      await tick(false, () => true);
+      expect(f.sharing.listDevice).toHaveBeenCalledOnce();
+      expect(f.page.activeShares).toHaveLength(2);
+      expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
+    } finally { f.page.ngOnDestroy(); }
+  });
+
   it.each(['accepted', 'revoked', 'offline'])('finishes a missed fallback poll across local expiry (%s)', async result => {
     vi.useFakeTimers();
     const f = fixture(), service = new DeviceV2SharingService({} as any, { active: f.active } as any);
@@ -290,7 +329,8 @@ describe('DeviceSharePage sharing contract', () => {
       expect(f.page.activeShares).toEqual(result === 'accepted' ? [member] : []);
       expect(!!f.page.membersError).toBe(result === 'offline');
       await vi.advanceTimersByTimeAsync(180000);
-      expect(f.sharing.listDevice).toHaveBeenCalledTimes(result === 'offline' ? 3 : 2);
+      // After acceptance only, the remaining active grant gets a check every 20 seconds.
+      expect(f.sharing.listDevice).toHaveBeenCalledTimes(result === 'offline' ? 3 : result === 'accepted' ? 2 + 9 : 2);
       expect(f.notices.showToast).toHaveBeenCalledTimes(result === 'accepted' ? 1 : 0);
     } finally { f.page.ngOnDestroy(); vi.useRealTimers(); }
   });
@@ -1011,7 +1051,7 @@ describe('DeviceSharePage sharing contract', () => {
         expect(f.page.activeShares).toEqual(mode === 'offline' ? [] : [member]);
         expect(!!f.page.membersError).toBe(mode === 'offline');
         await vi.advanceTimersByTimeAsync(180000);
-        expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'offline' ? 3 : 2);
+        expect(f.sharing.listDevice).toHaveBeenCalledTimes(mode === 'offline' ? 3 : 2 + 9);
         expect(f.sharing.createInvitation).toHaveBeenCalledOnce();
         if (mode === 'offline') expect(f.notices.showToast).not.toHaveBeenCalled();
         else expect(f.notices.showToast).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('已接受'));
