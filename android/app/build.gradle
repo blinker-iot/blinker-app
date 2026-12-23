@@ -144,6 +144,9 @@ tasks.register('verifyCloudBetaConfig') {
             !registry.any { it.pkg == '@aparajita/capacitor-secure-storage' && it.classpath }) {
             throw new GradleException('Run pnpm run sync:cloud-beta before assembling beta')
         }
+        if (config.appName != "点灯 测试${betaVersion}".toString()) {
+            throw new GradleException('Cloud beta name is out of date. Run pnpm run sync:cloud-phone-qa for the current patch.')
+        }
         // A patch bump can reuse assets synced for a different native startup deadline.
         def expectedReadyTimeout = betaPatch >= 2 ? 60000 : 30000
         def readyTimeout = config.plugins?.CapacitorUpdater?.appReadyTimeout

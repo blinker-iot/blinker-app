@@ -143,6 +143,9 @@ export function verifyNativeInputs(config, plugins, profile, expectedAdmission, 
       !plugins.some(p => p.pkg === '@aparajita/capacitor-secure-storage' && p.classpath)) {
     throw new Error('Incomplete cloud beta native config or plugin registry');
   }
+  if (config.appName !== androidBetaName()) {
+    throw new Error('Cloud beta name is out of date. Sync the current patch before building.');
+  }
   const wechat = config.plugins?.Wechat;
   if (expectedWechatId === undefined ? wechat !== undefined :
     !/^wx[0-9a-f]{16}$/.test(expectedWechatId) || wechat?.appId !== expectedWechatId ||

@@ -9,7 +9,7 @@ import { androidBetaName, bc5Profile, cloudBetaEnvironment, verifyNativeInputs }
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
 const read = name => readFileSync(new URL(`../${name}`, import.meta.url), 'utf8');
-const beta = { appId: 'tech.diandeng.iot.beta', loggingBehavior: 'none',
+const beta = { appId: 'tech.diandeng.iot.beta', appName: androidBetaName(), loggingBehavior: 'none',
   server: { androidScheme: 'https', cleartext: false } };
 const plugins = [{ pkg: '@aparajita/capacitor-secure-storage', classpath: 'SecureStorage' }];
 const cleanNetworkSecurityXml = xml => xml.replace(/^\uFEFF/, '')
@@ -145,6 +145,14 @@ test('native gate rejects missing registration, wrong package, remote server and
   for (const registry of [null, [], [{ ...plugins[0], classpath: '' }]]) {
     assert.throws(() => verifyNativeInputs(beta, registry));
   }
+});
+
+test('both sync and Gradle reject a missing or stale embedded beta name', () => {
+  for (const appName of [undefined, '点灯', androidBetaName(JSON.parse(read('package.json')).blinkerBetaPatch === 1 ? 2 : 1)]) {
+    assert.throws(() => verifyNativeInputs({ ...beta, appName }, plugins), /beta name/);
+  }
+  const gate = read('android/app/build.gradle').split("tasks.register('verifyCloudBetaConfig')")[1];
+  assert.ok(gate.includes('config.appName != "点灯 测试${betaVersion}".toString()'));
 });
 
 test('Android beta stays separate from debug local trust and has a guarded native registry', () => {
