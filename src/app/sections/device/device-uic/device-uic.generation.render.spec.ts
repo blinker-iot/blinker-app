@@ -296,6 +296,78 @@ describe('QA5 AI component generation original template ownership', () => {
     for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
   });
 
+  it('previews the old board but never replaces it ahead of a pending custom panel read', async () => {
+    const t = await mount(true, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    let finish!: (record: DeviceConsole) => void;
+    t.consoles.get.mockReturnValueOnce(new Promise<DeviceConsole>(resolve => { finish = resolve; }));
+    const pending = t.page.refreshCapabilities();
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const preview = t.page.originalStudio!.entries;
+    expect(preview).toHaveLength(1);
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('正在读取设备面板');
+    expect(dom.querySelector('.original-apply .start')).toBeNull();
+    await t.page.prepareOriginalApply();
+    await t.page.confirmOriginalApply();
+    finish({ ...t.consoleRecord(), revision: 105, uiConfig: { panelMode: 'custom' } });
+    await pending;
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.original-apply')?.textContent).toContain('自定义 HTML');
+    expect(t.page.originalStudio!.entries).toBe(preview);
+    expect(t.page.canApplyOriginal).toBe(false);
+    expect(t.confirm).not.toHaveBeenCalled();
+    expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+  });
+
+  it('keeps the last original AI result after generation and reread failures and requires fresh consent', async () => {
+    const t = await mount(true, undefined, 'ai', true);
+    const dom: HTMLElement = t.fixture.nativeElement;
+    t.page.chooseOriginal(true);
+    t.fixture.detectChanges();
+    const studio = t.page.originalStudio!;
+    const first = studio.generate();
+    const tiles = t.generate.mock.calls[0][1].map(tile => ({ ...tile, title: '花房' }));
+    t.calls[0].resolve({ summary: 'ok', tiles });
+    await first;
+    expect(studio.generated).toBe(true);
+    const proposal = studio.entries;
+    const retry = studio.generate();
+    t.calls[1].reject({ code: 'NETWORK_ERROR' });
+    await retry;
+    expect(studio.message).toContain('上一次生成的布局');
+    await t.page.prepareOriginalApply();
+    expect(t.page.originalCheck?.application).toBeTruthy();
+
+    // A second page installs a newer revision without sending a State event.
+    t.setConsoleRevision(105);
+    installConsole(t.data.device.dict['device-a'], t.consoleRecord());
+    t.fixture.detectChanges();
+    expect(dom.querySelector('.original-apply .confirm')).toBeNull();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    const reread = async () => {
+      dom.querySelector<HTMLButtonElement>('.original-apply .reread')!.click();
+      await vi.waitFor(() => expect(t.page.loading).toBe(false));
+      t.fixture.detectChanges();
+      expect(studio.entries).toBe(proposal);
+      expect(t.nav.navigateRoot).not.toHaveBeenCalled();
+    };
+    t.consoles.get.mockRejectedValueOnce(Error('offline'));
+    await reread();
+    expect(t.page.canApplyOriginal).toBe(false);
+    await reread();
+    expect(t.page.canApplyOriginal).toBe(true);
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).not.toHaveBeenCalled();
+    await t.page.prepareOriginalApply();
+    await t.page.confirmOriginalApply();
+    expect(t.confirm).toHaveBeenCalledExactlyOnceWith(proposal, t.page.originalEndpoints);
+    expect(t.nav.navigateRoot).toHaveBeenCalledOnce();
+    expect(t.generate).toHaveBeenCalledTimes(2);
+    for (const write of Object.values(t.writes)) expect(write).not.toHaveBeenCalled();
+  });
+
   it('warns about an incompatible old board without replacing it or losing the preview', async () => {
     const t = await mount(false, undefined, 'ai', true);
     const dom: HTMLElement = t.fixture.nativeElement;

@@ -116,7 +116,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private appearanceRead = 0;
   private originalAppearance?: { scope: string; skin: OriginalSkin };
   get originalPreviewSkin(): OriginalSkin {
-    if (!this.canApplyOriginal) return this.plainOriginalSkin;
+    if (!this.canPreviewOriginal) return this.plainOriginalSkin;
     return this.originalCheck?.application?.skin
       ?? (this.originalAppearance?.scope === this.originalScope ? this.originalAppearance.skin : this.plainOriginalSkin);
   }
@@ -248,10 +248,10 @@ export class DeviceUicPage implements OnInit, OnDestroy {
   private async readOriginalAppearance(): Promise<void> {
     const version = ++this.appearanceRead;
     this.originalAppearance = undefined;
-    if (!this.canApplyOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
+    if (!this.canPreviewOriginal || !this.originalLayouts || isOriginalEditing(this.id)) return;
     const device = this.device!, scope = this.originalScope;
     const current = () => version === this.appearanceRead && device === this.device
-      && this.canApplyOriginal && this.originalScope === scope && !this.originalCheck;
+      && this.canPreviewOriginal && this.originalScope === scope && !this.originalCheck;
     try {
       // Only retain the display values. Confirmation always checks the latest
       // source, local edits and permissions again, even for a cached preview.
@@ -268,7 +268,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
     }
   }
 
-  get canApplyOriginal(): boolean {
+  private get canPreviewOriginal(): boolean {
     const device = this.device;
     return this.showingOriginal && this.generationActive && !this.saving && !this.generating
       && !!this.data.auth?.uuid && !!this.data.auth?.accessToken && this.data.isAuthCommitted
@@ -276,6 +276,17 @@ export class DeviceUicPage implements OnInit, OnDestroy {
       && !device.config.isShared && !device.config.isPreview && !device.config.disabled
       && device.config.canEditConsole !== false && device.config.panelMode !== 'custom'
       && !!this.snapshot?.manifestAccepted && !!this.snapshot.manifestFingerprint && !this.snapshot.accessInvalidated;
+  }
+
+  // The local board can be previewed while the Console read is pending. Its
+  // result may still switch panel mode, hide a field or revoke editing.
+  get originalConsoleNeedsRead(): boolean {
+    return this.showingOriginal && cloudConsole(this.device) && (!this.layoutReady || this.consoleRefreshRequired
+      || this.consoleSession !== this.data.sessionEpoch || this.consoleRevision === undefined || this.aiConsoleChanged);
+  }
+
+  get canApplyOriginal(): boolean {
+    return this.canPreviewOriginal && !this.originalConsoleNeedsRead;
   }
 
   cancelOriginalApply(): void {
@@ -556,6 +567,7 @@ export class DeviceUicPage implements OnInit, OnDestroy {
 
     const version = ++this.refreshVersion;
 
+    if (this.showingOriginal && cloudConsole(this.device)) this.cancelOriginalApply();
     this.loading = true;
     this.layoutReady = false;
     this.error = '';

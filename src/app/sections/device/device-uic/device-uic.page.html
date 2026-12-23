@@ -65,10 +65,17 @@
               [backgrounded]="originalBackgrounded && canEdit && !device.config.disabled && !snapshot?.accessInvalidated"
               [offline]="originalOffline" [skin]="originalPreviewSkin"
           [allowAi]="!device.config.isShared && !device.config.isPreview"
-          [attr.inert]="originalCheck ? '' : null" (closed)="chooseOriginal(false)" />
+          [attr.inert]="originalCheck && !originalConsoleNeedsRead ? '' : null" (closed)="chooseOriginal(false)" />
         @if (studio.entries.length && !device.config.isShared && !device.config.isPreview) {
           <section class="original-apply" aria-label="应用旧版布局">
-            @if (originalCheck; as check) {
+            @if (originalConsoleNeedsRead) {
+              @if (loading) {
+                <p role="status">正在读取设备面板，核对后即可确认布局。</p>
+              } @else {
+                <p role="status">预览已保留。应用前请重新读取设备面板，核对当前组件和编辑权限。</p>
+                <button type="button" class="reread" [disabled]="studio.busy" (click)="refreshCapabilities()">重新读取</button>
+              }
+            } @else if (originalCheck; as check) {
               @if (check.application; as application) {
                 <p>{{ application.replacing ? '将替换本机旧版布局中的组件，保留背景。' : '将为这台设备保存本机旧版布局。' }}新版布局不受影响。</p>
                 <button type="button" class="confirm" [disabled]="!canApplyOriginal || studio.busy || studio.entries !== check.entries"
