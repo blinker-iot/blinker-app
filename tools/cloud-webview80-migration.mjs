@@ -84,3 +84,55 @@ export function createMigrationFixture({ device, panel, manifest, fixtures }) {
   }
   return { handle, stats, first, second, targetId };
 }
+
+// Only the sample identities and the unrelated home card live in the browser.
+// Migration, device creation, association, the offline device row and UI config
+// come from the gateway. No synthetic manifest or populated console is added.
+export async function startMigrationGateway({ migration, device, result }) {
+  const { startGateway } = await import('./cloud-webview80-gateway.mjs');
+  const { initial, send, close } = await startGateway('migration');
+  if (!initial.ready) {
+    await close();
+    throw new Error('Migration fixture unavailable');
+  }
+  const stats = migration.stats;
+  const calls = result.migrationCalls = [];
+  const root = '/api/v2/';
+  const imports = 'account/legacy-imports';
+  const api = async (request, headers) => {
+    const url = new URL(request.url());
+    if (!url.pathname.startsWith(root)) return false;
+    const name = url.pathname.slice(root.length);
+    const method = request.method();
+    const isSource = name === imports || name.startsWith(imports + '/');
+    const entry = 'devices/' + migration.targetId;
+    const isDevice = name === 'devices' || name === entry || name.startsWith(entry + '/');
+    if (!isSource && !isDevice) return false;
+    const op = new Map([
+      ['POST ' + imports + '/preview', 'preview'], ['POST ' + imports + '/sync', 'sync'],
+      ['POST devices', 'create'], ['POST ' + entry + '/device-key:reveal', 'reveal'],
+    ]).get(method + ' ' + name);
+    const body = request.postData();
+    const call = { op: op || (name === imports ? 'imports' : isSource ? 'detail'
+      : name === 'devices' ? 'devices' : name.slice(entry.length) || 'device'), method };
+    calls.push(call);
+    if (op) stats[op]++;
+    const response = await send({ path: name + url.search, method,
+      idempotency: request.headers()['idempotency-key'], body: body ? JSON.parse(body) : null });
+    call.status = response.status;
+    if (response.status >= 400 && /^[A-Z0-9_]{1,65}$/.test(response.envelope?.errorCode)) call.error = response.envelope.errorCode;
+    const data = response.envelope.data;
+    if (op === 'create' && data?.device?.logicalDeviceId) migration.targetId = data.device.logicalDeviceId;
+    if (name === 'devices' && method === 'GET' && Array.isArray(data?.devices)) {
+      call.enrolled = data.devices.length;
+      data.devices.unshift(device);
+    }
+    await request.respond({ status: response.status, headers, body: JSON.stringify(response.envelope) });
+    return true;
+  };
+  return { api, close, async verify() {
+    const last = await send({ finish: true });
+    if (!last.verified || await close() !== 0) throw new Error('Failed to confirm the saved migration');
+    result.migrationReopened = true;
+  } };
+}

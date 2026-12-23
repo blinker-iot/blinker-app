@@ -1,7 +1,7 @@
 // Offline smoke test for the unmodified cloud app in Chromium 80.
-// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
+// Usage: node tools/cloud-webview80-flow.mjs <managed build cache root> [relative browser directory] [--slow-start] [--original-history|--original-series|--widget-inputs|--paired-directory|--paired-ble-first|--first-device|--sharing-preview|--sharing-existing|--sharing-paste|--sharing-paste-legacy|--sharing-paste-console|--sharing-pair|--feedback-refresh|--feedback-recovery|--feedback-recovery-small|--catalog-offline|--sharing|--sharing-revoked|--alarm-retry|--alarm|--alarm-scroll|--migration|--migration-gateway|--migration-blank|--migration-offline|--migration-blank-offline|--migration-background-offline]
 // Blank profiles only, no existing sessions or real devices. The --sharing-pair
-// case uses a disposable loopback gateway for sharing and inbox routes.
+// and --migration-gateway cases use a disposable loopback gateway.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -40,7 +40,8 @@ let finishRefresh;
 const refreshGate = new Promise(resolve => { finishRefresh = resolve; });
 const migrateBlank = ['--migration-blank', '--migration-blank-offline'].includes(args.at(-1));
 const onlyBackground = args.at(-1) === '--migration-background-offline';
-const reopenOffline = onlyBackground || ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
+const migrationGateway = args.at(-1) === '--migration-gateway';
+const reopenOffline = migrationGateway || onlyBackground || ['--migration-offline', '--migration-blank-offline'].includes(args.at(-1));
 const testMigration = migrateBlank || reopenOffline || args.at(-1) === '--migration';
 let offlineGateway = false;
 let failedReceived = false;
@@ -218,13 +219,13 @@ const types = { '.js': 'text/javascript', '.css': 'text/css', '.html': 'text/htm
 const result = { passed: false, profileRemoved: false, errors: [], rejected: [], translationRequests: [], reads: [], loginCount: 0, snapshots: [] };
 const csp = "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; " +
   "style-src 'self' 'unsafe-inline'; worker-src 'none'; frame-src 'none'; connect-src 'self' " + gateway;
-let pairPeer;
+let pairPeer, migrationPeer;
 async function intercept(request, who) {
   const url = new URL(request.url());
   const name = decodeURIComponent(url.pathname);
   const method = request.method();
   const deny = () => {
-    result.rejected.push([method, pairPeer ? 'unexpected-pair-route' :
+    result.rejected.push([method, pairPeer || migrationPeer ? 'unexpected-pair-route' :
       url.origin === gateway || url.origin === origin ? name : 'non-fixture']);
     return request.abort();
   };
@@ -348,6 +349,7 @@ async function intercept(request, who) {
         currentShare: testExisting ? { shareId: 'grant-viewer', role: 'viewer', commandEndpointKeys: null,
           version: 1, state: 'active', createdAt: now, updatedAt: now, revokedAt: null } : null });
   }
+  if (migrationPeer && await migrationPeer.api(request, headers)) return;
   const migrated = migration?.handle({ name, method, request, ok, deny, url });
   if (migrated) return migrated;
   if (testRevokedExpiry && name.startsWith('/api/v2/messages')) {
@@ -511,6 +513,9 @@ try {
   if (browserPair) {
     const { startSharePair } = await import('./cloud-webview80-sharing-pair.mjs');
     pairPeer = await startSharePair();
+  } else if (migrationGateway) {
+    const { startMigrationGateway } = await import('./cloud-webview80-migration.mjs');
+    migrationPeer = await startMigrationGateway({ migration, device, result });
   }
   page = await openIsolatedTab();
   result.step = 'login';
@@ -899,7 +904,7 @@ try {
     assert.equal(await page.evaluate(() => document.body.innerText.includes('A'.repeat(43))), false);
   }
   if (migration) {
-    const { first, second, targetId, stats } = migration;
+    const { first, second, stats } = migration;
     const source = 'app-legacy-import-cards a.source';
     const detail = 'app-legacy-device-migration:not(.ion-page-hidden)';
     const info = detail + ' .device-info:not([hidden])';
@@ -993,12 +998,12 @@ try {
     }, {}, picker);
     await page.type(picker + ' input', image);
     await tap(picker + ' .actions button:last-child');
-    const loaded = async (img, full) => {
+    const loaded = async (img, full, container = detail) => {
       await page.waitForFunction((s, src) => {
         const e = document.querySelector(s + ' .device-bg img');
         return e && e.src === src && e.complete && e.naturalWidth > 0;
-      }, {}, detail, img);
-      const box = await page.$eval(detail + ' .device-bg img', e => {
+      }, {}, container, img);
+      const box = await page.$eval(container + ' .device-bg img', e => {
         const b = e.getBoundingClientRect();
         return { width: b.width, height: b.height, top: b.top, viewport: innerWidth };
       });
@@ -1076,6 +1081,7 @@ try {
     await tap(detail + ' button.get-key');
     await waitVisible('.key-result .complete-action');
     assert.deepEqual(stats, { preview: 1, sync: 1, create: 1, reveal: 1 });
+    const { targetId } = migration;
     await tap('.key-result .complete-action');
     await page.waitForFunction(id => location.pathname === '/device/' + id, {}, targetId);
     if (migrateBlank) {
@@ -1094,6 +1100,7 @@ try {
       const board = 'app-device:not(.ion-page-hidden) app-original-board';
       await tap(linked);
       await waitText(board, '当前温度');
+      result.linkedImage = await loaded(image, true, 'app-device:not(.ion-page-hidden)');
       await tap('app-device ion-back-button');
       await waitText(linked, title);
       result.step = 'offline cold start with a linked import';
@@ -1107,6 +1114,7 @@ try {
       result.step = 'open cached legacy layout without enabling control';
       await tap(linked);
       await waitText(board, '当前温度');
+      result.offlineImage = await loaded(image, true, 'app-device:not(.ion-page-hidden)');
       await waitText('app-device .original-state', '本机预览');
       assert.equal(await page.$$eval(board + ' fieldset', list => list.length > 0 && list.every(f => f.disabled)), true);
       assert.ok(result.offlineGets.includes('/api/v2/account/legacy-imports'));
@@ -1429,6 +1437,7 @@ try {
   assert.deepEqual(result.errors, []);
   assert.deepEqual(result.rejected, []);
   if (pairPeer) await pairPeer.verify();
+  if (migrationPeer) await migrationPeer.verify();
   result.passed = true;
 } catch (error) {
   process.exitCode = 1;
@@ -1442,6 +1451,13 @@ try {
         buttons: Array.from(document.querySelectorAll('button,ion-button')).filter(b => b.offsetWidth).map(b => b.className).slice(0, 10),
       })).catch(() => ({})));
     }
+  } else if (migrationGateway && page && !page.isClosed()) {
+    result.migration = migration.stats;
+    result.phase = await page.evaluate(() => ({
+      route: location.pathname.split('/')[1],
+      progress: Array.from(document.querySelectorAll('.wizard h1, .steps [aria-current=step]')).map(e => e.innerText.slice(0,24)),
+      errors: Array.from(document.querySelectorAll('[role=alert],.error')).filter(e => e.offsetHeight).map(e => e.className),
+    })).catch(() => null);
   } else if (page && !page.isClosed()) {
     result.page = await page.evaluate(() => [location.pathname, document.body.innerText.slice(0, 230)]).catch(() => null);
   }
@@ -1450,6 +1466,7 @@ try {
   confirmAlarm();
   if (browser) await browser.close();
   if (pairPeer) await pairPeer.close();
+  if (migrationPeer) await migrationPeer.close();
   assert.ok(path.dirname(profile) === cache && /^webview80-flow-[A-Za-z0-9]{6}$/.test(path.basename(profile)));
   fs.rmSync(checked(profile), { recursive: true, force: false, maxRetries: 4, retryDelay: 180 });
   result.profileRemoved = !fs.existsSync(profile);
