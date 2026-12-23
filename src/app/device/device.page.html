@@ -88,8 +88,8 @@
   </ion-toolbar>
 </ion-header>
 }
-<ion-modal class="device-theme-modal" [isOpen]="themePickerOpen && !customMode"
-  (didDismiss)="themePickerOpen = false" aria-label="设备主题选择">
+<ion-modal #themePicker class="device-theme-modal" [isOpen]="themePickerOpen && !customMode"
+  (didDismiss)="onThemePickerDismiss($event.detail.role)" aria-label="设备主题选择">
 
   <ng-template>
     <section class="theme-picker" [attr.data-ui-theme]="deviceTheme" aria-label="设备主题选择">
@@ -115,7 +115,14 @@
         </button>
 
       </div>
-      <p class="theme-save-hint" role="status">{{themeSaved ? '仅此设备' : '仅此设备 · 当前浏览器无法保存偏好'}}</p>
+      <div class="theme-footer">
+        <p class="theme-save-hint" role="status">{{themeSaved ? '仅此设备' : '仅此设备 · 当前浏览器无法保存偏好'}}</p>
+        @if (canReplayGuide) {
+          <button type="button" class="theme-replay" (click)="themePicker.dismiss(undefined, 'replay-guide')">
+            <i class="fa-light fa-circle-play" aria-hidden="true"></i> 再看新手引导
+          </button>
+        }
+      </div>
     </section>
   </ng-template>
 </ion-modal>
@@ -156,7 +163,7 @@
 }
 
 @if (device && showGuide) {
-  <app-first-panel-guide [device]="device" [snapshot]="guideSnapshot"
+  <app-first-panel-guide [device]="device" [snapshot]="guideSnapshot" [replay]="replayingGuide"
     [editorReady]="guideEditorReady" [originalAvailable]="originalThemeAvailable"
     (closed)="finishGuide($event)" />
 }

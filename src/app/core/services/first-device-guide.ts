@@ -80,8 +80,33 @@ function current(data: DataService, offer: Offer, id: string, device?: BlinkerDe
 }
 
 export interface DeviceGuideOffer {
+  readonly replay?: boolean;
   current(): boolean;
   dismiss(): boolean;
+}
+
+// An explicit replay belongs to this signed-in owner and card only. It must
+// neither consume an outstanding onboarding offer nor reset the seen marker.
+export function replayDeviceGuide(data: DataService, id: string, device: BlinkerDevice): DeviceGuideOffer | undefined {
+  const account = scope(data), epoch = data.sessionEpoch;
+  if (!id || !account || !Number.isSafeInteger(epoch)) return;
+  const target = { account, epoch, device: id, until: Infinity };
+  let closed = false;
+  const active = () => {
+    if (closed || !data.isAuthCommitted || !data.auth || !current(data, target, id, device)) return false;
+    const binding = getAuthSessionBinding(data.auth);
+    return !binding || (isAuthSessionScopeCurrent(binding.scope) && binding.isCurrent());
+  };
+  if (!active()) return;
+  return {
+    replay: true,
+    current: active,
+    dismiss() {
+      const allowed = active();
+      closed = true;
+      return allowed;
+    },
+  };
 }
 
 // Looking up an offer must be reversible. Ionic can mount a component before a

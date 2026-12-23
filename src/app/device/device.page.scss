@@ -105,7 +105,7 @@
   &:hover { background: var(--blinker-surface-muted); }
 }
 
-.theme-option:focus-visible, .theme-close:focus-visible {
+.theme-option:focus-visible, .theme-close:focus-visible, .theme-replay:focus-visible {
   outline: 2px solid var(--ion-color-primary);
   outline-offset: 3px;
 }
@@ -142,7 +142,29 @@
 }
 
 .theme-check { width: 16px; color: var(--ion-color-primary); font-weight: 700; }
-.theme-save-hint { margin: 14px 0 0; font-size: 12px; line-height: 1.5; text-align: center; color: var(--blinker-text-secondary); }
+.theme-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 4px 14px;
+  margin-top: 12px;
+}
+.theme-save-hint { margin: 0; font-size: 12px; line-height: 1.5; text-align: center; color: var(--blinker-text-secondary); }
+.theme-replay {
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  background: var(--blinker-bg);
+  color: var(--blinker-text-primary);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+
+  i { margin-inline-end: 4px; color: var(--ion-color-primary); }
+}
 
 ion-header:not(.main-tab-header):not(.opaque-page-header) {
   ion-toolbar {

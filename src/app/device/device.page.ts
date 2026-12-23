@@ -1,5 +1,5 @@
 import { FirstPanelGuideComponent, type GuideChoice } from './first-panel-guide';
-import { newDeviceOffer, type DeviceGuideOffer } from '../core/services/first-device-guide';
+import { newDeviceOffer, replayDeviceGuide, type DeviceGuideOffer } from '../core/services/first-device-guide';
 import { saveHomeCardStyle } from '../core/services/home-card-style';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import { canEditConsole } from '../core/services/device-console.service';
@@ -114,13 +114,17 @@ interface LoadedDeviceComponent {
 
 export class DevicePage implements OnInit, OnDestroy {
   private guideGuard?: DeviceGuideOffer;
+  private pickerGuide?: DeviceGuideOffer;
 
-  private get canOfferGuide(): boolean {
+  private get guideEligible(): boolean {
     return this.viewActive && !this.subscriptions.closed && this.deviceComponent === 'DeviceV2'
       && !!this.device && !!this.editablePanel && !this.editablePanel.legacyRecord
       && !this.editablePanel.snapshot?.accessInvalidated && !this.originalDeviceHeader
-      && !this.panelEditing && !this.themePickerOpen && !this.customMode && this.canEdit;
+      && !this.originalThemeSelected && !this.editablePanel.editingOriginal
+      && !this.panelEditing && !this.customMode && this.canEdit;
   }
+
+  private get canOfferGuide(): boolean { return !this.themePickerOpen && this.guideEligible; }
 
   private checkNewDevice(): void {
     if (!this.canOfferGuide || !this.device || this.guideGuard?.current()) return;
@@ -129,6 +133,7 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   get showGuide(): boolean { return !!this.guideGuard?.current() && this.canOfferGuide; }
+  get replayingGuide(): boolean { return !!this.guideGuard?.replay; }
   get guideSnapshot(): DeviceUiSnapshot | undefined { return this.editablePanel?.snapshot; }
   get guideEditorReady(): boolean { return !!this.editablePanel?.panelEditReady; }
 
@@ -215,9 +220,23 @@ export class DevicePage implements OnInit, OnDestroy {
   }
 
   openThemePicker(): void {
-    if (this.customMode) return;
+    if (this.customMode || this.themePickerOpen) return;
 
+    this.pickerGuide = this.guideEligible && this.device
+      ? replayDeviceGuide(this.dataService, this.id, this.device) : undefined;
     this.themePickerOpen = true;
+  }
+
+  get canReplayGuide(): boolean {
+    return this.themePickerOpen && !!this.pickerGuide?.current() && this.guideEligible;
+  }
+
+  // Wait for Ionic to remove the picker before the walkthrough opens its own modal.
+  onThemePickerDismiss(role?: string): void {
+    if (role === 'replay-guide' && this.canReplayGuide) this.guideGuard = this.pickerGuide;
+    this.pickerGuide = undefined;
+    this.themePickerOpen = false;
+    this.cd.markForCheck();
   }
 
   selectDeviceTheme(theme: UiTheme): void {
@@ -447,6 +466,7 @@ export class DevicePage implements OnInit, OnDestroy {
 
   private releaseDeviceView(): void {
     this.guideGuard = undefined;
+    this.pickerGuide = undefined;
     this.themePickerSubscription?.unsubscribe(); this.themePickerSubscription = undefined;
     this.panelEditSubscription?.unsubscribe();
     this.panelEditSubscription = undefined;
@@ -604,6 +624,7 @@ export class DevicePage implements OnInit, OnDestroy {
 
       if (!this.deviceViewContainer) return;
 
+      this.guideGuard = this.pickerGuide = undefined;
       this.deviceViewContainer.clear();
       this.panelEditSubscription?.unsubscribe();
       this.themePickerSubscription?.unsubscribe();
@@ -753,7 +774,7 @@ export class DevicePage implements OnInit, OnDestroy {
     if (active === this.viewActive) return;
 
     this.viewActive = active;
-    if (!active) this.guideGuard = undefined;
+    if (!active) this.guideGuard = this.pickerGuide = undefined;
     else queueMicrotask(() => this.checkNewDevice());
 
     if (this.deviceComponentRef && ['DeviceV2', 'TestDashboard', 'Layouter2Component', 'Layouter2'].includes(this.deviceComponent)) {

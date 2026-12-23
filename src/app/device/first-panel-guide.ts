@@ -1,4 +1,4 @@
-import { Component, EventEmitter, Input, OnChanges, Output } from '@angular/core';
+import { Component, EventEmitter, Input, OnChanges, OnInit, Output } from '@angular/core';
 import { IonModal } from '@ionic/angular/standalone';
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
@@ -48,8 +48,9 @@ export function guideExamples(device: BlinkerDevice, snapshot?: DeviceUiSnapshot
   templateUrl: './first-panel-guide.html',
   styleUrl: './first-panel-guide.scss',
 })
-export class FirstPanelGuideComponent implements OnChanges {
+export class FirstPanelGuideComponent implements OnChanges, OnInit {
   @Input({ required: true }) device!: BlinkerDevice;
+  @Input() replay = false;
   @Input() snapshot?: DeviceUiSnapshot;
   @Input() originalAvailable = false;
   @Input() editorReady = false;
@@ -65,6 +66,10 @@ export class FirstPanelGuideComponent implements OnChanges {
   readonly types = types;
   private result?: GuideChoice;
   pending = false;
+
+  ngOnInit(): void {
+    if (this.replay) this.start();
+  }
 
   start(): void {
     if (this.open || this.pending) return;

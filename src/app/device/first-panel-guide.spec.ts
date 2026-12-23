@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { BlinkerDevice } from '../core/model/device.model';
 import type { DeviceUiSnapshot } from '../core/device-v2/device-ui.port';
 import type { DataService } from '../core/services/data.service';
-import { prepareDeviceGuide, rememberNewDevice, newDeviceOffer } from '../core/services/first-device-guide';
+import { prepareDeviceGuide, rememberNewDevice, newDeviceOffer, replayDeviceGuide } from '../core/services/first-device-guide';
 import { homeCardStyle, saveHomeCardStyle } from '../core/services/home-card-style';
 import { FirstPanelGuideComponent, guideExamples } from './first-panel-guide';
 
@@ -98,6 +98,50 @@ describe('first panel after a new device is added', () => {
     expect(current.dismiss()).toBe(true);
     expect(current.dismiss()).toBe(false);
     expect(newDeviceOffer(data, id, refreshed)).toBeUndefined();
+  });
+
+  it('keeps manual replays separate from both pending and already-seen invitations', () => {
+    const { data, source, device } = fixtureData();
+    rememberNewDevice(data, id);
+    source.device.list.push(id);
+    expect(replayDeviceGuide(data, id, device)).toBeUndefined();
+    Object.assign(source, { isAuthCommitted: true });
+    const invite = newDeviceOffer(data, id, device)!;
+    const replay = replayDeviceGuide(data, id, device)!;
+    expect(replay.dismiss()).toBe(true);
+    expect(replay.dismiss()).toBe(false);
+    expect(invite.dismiss()).toBe(true);
+    expect(replayDeviceGuide(data, id, device)?.dismiss()).toBe(true);
+    expect(newDeviceOffer(data, id, device)).toBeUndefined();
+    const stale = replayDeviceGuide(data, id, device)!;
+    source.device.dict[id] = { ...device } as BlinkerDevice;
+    expect(stale.dismiss()).toBe(false);
+    expect(replayDeviceGuide(data, id, device)).toBeUndefined();
+  });
+
+  it('starts a replay directly with the current capabilities and skips staged choices without saving', async () => {
+    await TestBed.configureTestingModule({ imports: [FirstPanelGuideComponent] })
+      .overrideComponent(FirstPanelGuideComponent, { remove: { imports: [IonModal] }, add: { imports: [ModalBodyComponent] } })
+      .compileComponents();
+    const fixture = TestBed.createComponent(FirstPanelGuideComponent);
+    const panel = fixture.componentInstance;
+    const root: HTMLElement = fixture.nativeElement;
+    const closed = vi.fn();
+    panel.closed.subscribe(closed);
+    fixture.componentRef.setInput('device', fixtureData().device);
+    fixture.componentRef.setInput('snapshot', snapshot);
+    fixture.componentRef.setInput('replay', true);
+    fixture.detectChanges();
+    expect(root.querySelector('.invite')).toBeNull();
+    expect(root.textContent).toContain('按设备能力演示');
+    expect(root.textContent).toContain('电源开关');
+    panel.home = initialStyle === 'classic' ? 'modern' : 'classic';
+    panel.panel = 'legacy';
+    root.querySelector<HTMLButtonElement>('header button')!.click();
+    expect(closed).not.toHaveBeenCalled();
+    panel.dismissed();
+    expect(closed).toHaveBeenCalledWith(undefined);
+    expect(homeCardStyle()).toBe(initialStyle);
   });
 
   it('offers once per account and discards stale add actions', () => {
