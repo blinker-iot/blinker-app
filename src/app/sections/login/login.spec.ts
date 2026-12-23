@@ -617,9 +617,27 @@ describe('Login code production template and lifecycle', () => {
     f.button.click();
     (await f.issuedEmailRequest()).flush({ status: 200, data: null }); await f.settle();
     f.enter('code', '012345');
+    expect(f.page.codeHint).toBe('ACCOUNT.CODE_EMAIL_HINT');
     vi.setSystemTime(Date.now() + 600_000);
     const login = f.page.login(); await f.settle();
     const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
+    await login;
+  });
+
+  it('accepts the first entry after expiry before the timer tick without unlocking resend', async () => {
+    const f = await render();
+    f.button.click();
+    (await f.issuedEmailRequest()).flush({ status: 200, data: { expires_in: 30 } }); await f.settle();
+    vi.setSystemTime(Date.now() + 30_000);
+    f.enter('code', '654321');
+    const login = f.page.login(); await f.settle();
+    expect(f.element.querySelector('.login-status')).toBeNull();
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    expect(f.page.countdown).toBe(30);
+    expect(f.button.disabled).toBe(true);
+    const request = f.http.expectOne(API.AUTH.EMAIL_LOGIN);
+    expect(request.request.body.code).toBe('654321');
     request.flush({ status: 401 }, { status: 401, statusText: 'Unauthorized' });
     await login;
   });
@@ -642,7 +660,9 @@ describe('Login code production template and lifecycle', () => {
       expect(code.placeholder).toBe('ACCOUNT.CODE_EXPIRED');
       expect(f.button.disabled).toBe(false);
       f.enter('code', '123456'); await f.settle();
-      expect(f.element.querySelector('.login-status')?.textContent).toContain('ACCOUNT.CODE_EXPIRED');
+      expect(f.element.querySelector('.login-status')).toBeNull();
+      expect(code.getAttribute('aria-label')).toBe('ACCOUNT.VERIFY_CODE');
+      expect(f.element.querySelector<HTMLButtonElement>('button[type=submit]')!.disabled).toBe(false);
       expect(vi.getTimerCount()).toBe(0);
     }
     f.enter('email', 'different@example.invalid'); await f.settle();
@@ -702,6 +722,9 @@ describe('Login code production template and lifecycle', () => {
     await tab('phone');
     expect(f.page.codeHint).toBe('ACCOUNT.CODE_EXPIRED');
     await expectStopped(2);
+    f.enter('code', '987654'); await f.settle();
+    expect(f.page.codeHint).toBe('ACCOUNT.VERIFY_CODE');
+    expect(f.element.querySelector('.login-status')).toBeNull();
     await tab('email');
     expect(f.page.codeHint).toBe('ACCOUNT.CODE_MINUTES');
     f.enter('email', 'different@example.invalid'); await f.settle();

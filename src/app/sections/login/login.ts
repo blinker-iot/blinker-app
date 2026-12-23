@@ -109,7 +109,10 @@ export class LoginPage implements OnDestroy {
     // retyping the same digits) may be a new code issued on another phone.
     const deadline = this.codeHints[this.method]?.validUntil ?? 0;
     const now = Date.now();
-    if (this.timedEntryMethod === this.method && deadline <= now) delete this.codeHints[this.method];
+    // A new entry may also be the first input after expiry, including on
+    // returning to this tab. A zero deadline alone can mean an unknown TTL.
+    const elapsed = this.codeHint === 'ACCOUNT.CODE_EXPIRED' || (deadline > 0 && deadline <= now);
+    if (elapsed && (value || this.timedEntryMethod === this.method)) delete this.codeHints[this.method];
     this.timedEntryMethod = /^\d{6}$/.test(value) && deadline > now ? this.method : undefined;
     this.enteredCode = value;
   }
