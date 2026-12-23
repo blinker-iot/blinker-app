@@ -170,6 +170,40 @@ describe('registered imports in the home device list', () => {
     expect(f.control).not.toHaveBeenCalled();
   });
 
+  it('keeps a disabled registration as one source-only card on All and restores the ordinary card when enabled', async () => {
+    const f = await render();
+    const pending = { ...linked, sourceId: '8'.repeat(24), logicalDeviceId: null };
+    const other = { ...linked, sourceId: '9'.repeat(24), logicalDeviceId: 'device-b' };
+    const sources = () => Array.from(f.root.querySelectorAll<HTMLAnchorElement>('.room-slide-current a.source'));
+    const path = (record: LegacyImportRecord) => '/legacy-device-migration/devices/' + record.sourceId;
+    f.records.next([pending, linked, other]); await f.settle();
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(pending)]);
+    expect(f.count()).toBe('共 3 个设备');
+
+    f.a.config.disabled = true;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(f.card()).toBeNull();
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(linked) + '?view=source', path(pending)]);
+    expect(sources()[0].textContent).toContain('已禁用');
+    expect(sources()[0].querySelector('button')).toBeNull();
+    expect(f.count()).toBe('共 3 个设备');
+    expect(linked.snapshot.disabled).toBeUndefined();
+    expect(f.records.value).toEqual([pending, linked, other]);
+
+    // The room only contains A. Neither A's source nor B's ordinary card belongs there.
+    await f.swipe(sources()[0], 240, 80);
+    expect(sources()).toHaveLength(0);
+    expect(f.count()).toBe('共 0 个设备');
+    await f.swipe(f.root.querySelector<HTMLElement>('.room-slide-current')!, 80, 240);
+    expect(f.count()).toBe('共 3 个设备');
+    f.a.config.disabled = false;
+    f.data.deviceDataLoader.next(true); await f.settle();
+    expect(f.card().textContent).toContain(f.a.name);
+    expect(sources().map(link => link.getAttribute('href'))).toEqual([path(pending)]);
+    expect(f.count()).toBe('共 3 个设备');
+    expect(f.control).not.toHaveBeenCalled();
+  });
+
   it('keeps a single trailing count when All has only pending imports, no cards, or enters card editing', async () => {
     const f = await render();
     const source = { ...linked, sourceId: '7'.repeat(24), logicalDeviceId: undefined };

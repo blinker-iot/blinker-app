@@ -8,6 +8,8 @@ import { legacyImportPath, type LegacyImportRecord } from '../../../core/model/l
 import { DataService } from '../../../core/services/data.service';
 import { LegacyImportService } from '../../../core/services/legacy-import.service';
 
+type HomeSource = LegacyImportRecord & { sourceOnly?: true };
+
 @Component({
   selector: 'app-legacy-import-cards',
   standalone: true,
@@ -26,7 +28,8 @@ import { LegacyImportService } from '../../../core/services/legacy-import.servic
     @if (cards().length) {
       <app-legacy-device-grid>
         @for (record of cards(); track path(record)) {
-          <a class="source" [legacyDeviceCard]="record" [routerLink]="path(record)"></a>
+          <a class="source" [legacyDeviceCard]="record" [routerLink]="path(record)"
+            [queryParams]="record.sourceOnly ? { view: 'source' } : null"></a>
         }
       </app-legacy-device-grid>
     }
@@ -48,7 +51,10 @@ export class LegacyImportCards implements OnInit {
   ]).pipe(map(([records]) => {
     // Only a unique link to a visible directory entry can replace a source.
     // Ambiguous targets have no linked layout or artwork. Keep each source route.
-    const represented = new Set(this.data.device?.list ?? []);
+    // Match the All list before room filtering and cloud/BLE grouping. A
+    // disabled directory row has no ordinary card to carry its old layout.
+    const listed = new Set(this.data.device?.list ?? []);
+    const dict = this.data.device?.dict ?? {};
     const bySource = new Map(records.map(record => [legacyImportPath(record), record]));
     const links = new Map<string, number>();
     for (const { logicalDeviceId: id } of bySource.values()) {
@@ -56,11 +62,15 @@ export class LegacyImportCards implements OnInit {
     }
     // Registration may arrive before the directory. Keep those sources ahead
     // of unconnected imports without modifying the sync or card editor order.
-    const linked: LegacyImportRecord[] = [], pending: LegacyImportRecord[] = [];
+    const linked: HomeSource[] = [], pending: HomeSource[] = [];
     for (const record of bySource.values()) {
       const id = record.logicalDeviceId;
       if (!id) pending.push(record);
-      else if (!represented.has(id) || links.get(id) !== 1) linked.push(record);
+      else if (listed.has(id) && (!Object.hasOwn(dict, id) || dict[id]?.config?.disabled)) {
+        // Display projection only. Never change the stored source or let an
+        // unavailable target look like an active registration.
+        linked.push({ ...record, sourceOnly: true, snapshot: { ...record.snapshot, disabled: true } });
+      } else if (!listed.has(id) || links.get(id) !== 1) linked.push(record);
     }
     return linked.concat(pending);
   })), { requireSync: true });

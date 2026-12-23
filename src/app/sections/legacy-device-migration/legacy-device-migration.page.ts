@@ -59,6 +59,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   @ViewChild(ImportedLayoutComponent) originalEditor?: ImportedLayoutComponent;
   private get guardOriginalEdit(): boolean {
     return this.detail && !!this.selected && !this.selected.previewOnly && !this.selected.snapshot.disabled
+      && !this.linkedReadOnly(this.selected)
       && !!this.displaySource && sameSource(this.selected, this.displaySource)
       && !!this.data.auth?.accessToken && this.data.auth.uuid === this.observedAccount
       && this.data.sessionEpoch === this.observedEpoch && this.matchesRoute(this.selected);
@@ -191,6 +192,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   private observedEpoch: number;
   private observedAccount?: string;
   private displaySource?: LegacySource;
+  private observedTarget?: string;
   private readonly subscriptions = new Subscription();
 
   constructor(
@@ -206,6 +208,12 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.observedEpoch = data.sessionEpoch;
     this.observedAccount = data.auth?.uuid;
     this.subscriptions.add(data.userDataLoader?.subscribe(() => this.changeDetector?.markForCheck()));
+    this.subscriptions.add(data.deviceDataLoader?.subscribe(() => {
+      this.rememberListedTarget();
+      this.changeDetector?.markForCheck();
+    }));
+    this.subscriptions.add(data.deviceLoadError?.subscribe(() => this.changeDetector?.markForCheck()));
+    this.subscriptions.add(data.userLoadError?.subscribe(() => this.changeDetector?.markForCheck()));
     this.subscriptions.add(data.authCommitCompleted?.subscribe(epoch => {
       if (epoch === this.observedEpoch) this.changeDetector?.markForCheck();
     }));
@@ -241,6 +249,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   private clearDisplay(message = ''): void {
     this.generation++;
     this.displaySource = undefined;
+    this.observedTarget = undefined;
     this.selected = undefined;
     this.modernPending = false;
     this.openingConnection = false;
@@ -281,10 +290,32 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
     this.error = '';
   }
 
+  private rememberListedTarget(): void {
+    const id = this.selected?.logicalDeviceId;
+    if (id && this.data.device?.list?.includes(id)) this.observedTarget = id;
+  }
+
+  private get directoryPending(): boolean {
+    // Cached and share-only inventories do not establish ownership.
+    return this.data.ownedDeviceCount === null || !!this.data.deviceLoadError?.value || !!this.data.userLoadError?.value;
+  }
+
+  protected linkedReadOnly(record: LegacyImportRecord): boolean {
+    // A first registration can legitimately precede its card. Do not mistake
+    // a withdrawn/disabled card for that interval. The URL can only restrict
+    // actions; a live, unique owner match is required to restore them.
+    const sourceOnly = this.route.snapshot.queryParamMap?.get('view') === 'source';
+    const id = record.logicalDeviceId;
+    if (!id) return sourceOnly;
+    if (this.directoryPending) return true;
+    return !!(sourceOnly || this.observedTarget === id || this.data.device?.list?.includes(id))
+      && !this.managedDeviceId(record);
+  }
+
   protected managedDeviceId(record: LegacyImportRecord): string | undefined {
     // A migration receipt alone cannot establish access to a registered device.
     const id = record.logicalDeviceId;
-    if (record.previewOnly || record.snapshot.disabled || !isLogicalDeviceReferenceId(id)) return;
+    if (record.previewOnly || record.snapshot.disabled || this.directoryPending || !isLogicalDeviceReferenceId(id)) return;
     const directory = this.data.device;
     const card = directory?.dict?.[id];
     if (!directory?.list?.includes(id) || card?.deviceName !== id || card.config?.isShared !== false
@@ -352,6 +383,7 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
       if (generation !== this.generation) return;
       if (!sameSource(record, source)) throw new Error('旧设备资料不匹配，请重新选择');
       this.selected = record;
+      this.rememberListedTarget();
       this.modernPending = this.canSwitchPendingTheme(record) && this.themes?.read(record) === 'modern';
     } catch (error) {
       if (generation === this.generation) {
@@ -454,12 +486,12 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   // Registered devices switch themes on the device page. The migration
   // route must still let their owners inspect the saved original layout.
   protected canSwitchPendingTheme(record: LegacyImportRecord): boolean {
-    return record.logicalDeviceId == null && !record.previewOnly && !record.snapshot.disabled;
+    return record.logicalDeviceId == null && !record.previewOnly && !record.snapshot.disabled && !this.linkedReadOnly(record);
   }
 
   get detailMenu(): MenuListItem[] {
     const record = this.selected;
-    if (!record || record.snapshot.disabled || record.previewOnly) return [];
+    if (!record || record.snapshot.disabled || record.previewOnly || this.linkedReadOnly(record)) return [];
     const items: MenuListItem[] = [];
     const disabled = this.busy || this.openingAuthorizationCode || this.openingConnection;
     if (this.canUse(record, 'key')) {
@@ -499,13 +531,13 @@ export class LegacyDeviceMigrationPage implements OnDestroy {
   }
 
   private canOpenDetail(record: LegacyImportRecord): boolean {
-    return !this.busy && !this.openingAuthorizationCode && !this.openingConnection &&
+    return !this.busy && !this.openingAuthorizationCode && !this.openingConnection && !this.linkedReadOnly(record) &&
       !!this.data.auth?.accessToken && this.data.auth.uuid === this.observedAccount &&
       this.observedEpoch === this.data.sessionEpoch && this.matchesRoute(record);
   }
 
   canGetAuthorizationCode(record: LegacyImportRecord): boolean {
-    return record.logicalDeviceId == null && this.canUse(record, 'key');
+    return record.logicalDeviceId == null && !this.linkedReadOnly(record) && this.canUse(record, 'key');
   }
 
   async getAuthorizationCode(): Promise<void> {

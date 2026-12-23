@@ -24,6 +24,7 @@ function harness(alerts?: import('@ionic/angular/standalone').AlertController) {
   const themes = { read: vi.fn().mockReturnValue('legacy'), save: vi.fn().mockReturnValue(true) };
   const data = { auth: { accessToken: 'test', uuid: 'owner' }, sessionEpoch: 1, authDataChanged: new Subject<void>(),
     user: { id: 'owner' }, userDataLoader: new BehaviorSubject(true),
+    deviceDataLoader: new BehaviorSubject(true), ownedDeviceCount: 0 as number | null,
     isAuthCommitted: true, authCommitCompleted: new Subject<number>(),
     device: { list: [] as string[], dict: {} as Record<string, { deviceName: string; config: { isShared: boolean; disabled: boolean } }> } };
   const nav = { navigateRoot: vi.fn(), navigateForward: vi.fn().mockResolvedValue(true) };
@@ -754,6 +755,62 @@ describe('legacy device automatic import', () => {
     expect(nav.navigateForward).toHaveBeenCalledTimes(2);
     expect(nav.navigateForward).toHaveBeenLastCalledWith('/device/' + id);
     expect(detail).toHaveBeenCalledTimes(2);
+    fixture.destroy();
+  });
+
+  it.each([
+    { id: 'device_00000000-0000-4000-8000-000000000001', resume: '继续网络接入' },
+    { id: 'ble_' + 'A'.repeat(21) + 'Q', resume: '恢复蓝牙注册' },
+  ])('keeps the old layout read-only while a disabled or withdrawn target cannot $resume', async ({ id, resume }) => {
+    const { record, records, detail, data, nav, fixture, root, button, openMenu } = await pendingMenu('legacy');
+    const page = fixture.componentInstance;
+    const linked: LegacyImportRecord = { ...record, sourceCollection: 'devices', logicalDeviceId: id };
+    const card = { deviceName: id, config: { isShared: false, disabled: true } };
+    Object.assign(TestBed.inject(ActivatedRoute).snapshot, { queryParamMap: convertToParamMap({ view: 'source' }) });
+    data.device.dict[id] = card;
+    data.device.list = [id];
+    records.next([linked]);
+    detail.mockResolvedValue(linked);
+    await page.refresh();
+    fixture.detectChanges();
+    const checkReadOnly = () => {
+      if (!root.querySelector('.original-menu')) openMenu();
+      expect(root.querySelector('.original-menu')).toBeTruthy();
+      expect(root.querySelector('[data-key="old-lamp"]')).toBeTruthy();
+      expect(root.querySelector('.original-state')?.textContent).toContain('仅供查看');
+      expect(root.querySelector('.edit-layout, .get-key, .open-registered, .original-action, .actions')).toBeNull();
+      expect(page.detailMenu).toEqual([]);
+    };
+    checkReadOnly();
+    for (const method of ['key', 'ble', 'device', 'settings'] as const) await page.connect(method);
+    expect(nav.navigateForward).not.toHaveBeenCalled();
+
+    // A cold reload can temporarily lack the card or contain only its cached copy.
+    data.device.list = [];
+    delete data.device.dict[id];
+    await page.refresh();
+    fixture.detectChanges();
+    checkReadOnly();
+    const render = () => { data.deviceDataLoader.next(true); fixture.detectChanges(); };
+    card.config.disabled = false;
+    data.device.dict[id] = card;
+    data.device.list = [id];
+    data.ownedDeviceCount = null;
+    render();
+    checkReadOnly();
+    data.ownedDeviceCount = 1;
+    card.config.isShared = true;
+    render();
+    checkReadOnly();
+    card.config.isShared = false;
+    render();
+    expect(root.querySelector('.edit-layout')).toBeTruthy();
+    expect(button('设备设置')).toBeTruthy();
+    expect(button(resume)).toBeTruthy();
+    // Recheck even if the button was painted before the loss of permission.
+    card.config.disabled = true;
+    button(resume)!.click();
+    expect(nav.navigateForward).not.toHaveBeenCalled();
     fixture.destroy();
   });
 
