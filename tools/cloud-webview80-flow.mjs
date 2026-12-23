@@ -61,7 +61,9 @@ const testRevoked = args.at(-1) === '--sharing-revoked';
 const withSharedCard = testRevoked || testCatalog;
 const testSharing = testRevoked || args.at(-1) === '--sharing';
 if (testSharing) args.pop();
-const testRegistration = args.at(-1) === '--registration';
+// --code-validity runs --registration and a separate offline French email form.
+const testCodeValidity = args.at(-1) === '--code-validity';
+const testRegistration = testCodeValidity || args.at(-1) === '--registration';
 if (testRegistration) args.pop();
 let simulateAccepted = false;
 const slowStart = args.at(-1) === '--slow-start';
@@ -271,6 +273,23 @@ async function intercept(request, who) {
     return request.respond({ status: 503, headers, body: JSON.stringify({ status: 503, code: 'ERR_OFFLINE_FIXTURE' }) });
   }
   const ok = data => request.respond({ status: 200, headers, body: JSON.stringify({ status: 200, data }) });
+  if (testCodeValidity && who === 'code-fixture') {
+    // A single local challenge and synthetic receipt, with no login or email delivery.
+    if (method === 'GET' && name === '/api/v1/auth/altcha/challenge' && !result.codeChallenge) {
+      result.codeChallenge = true;
+      const salt = 'local-form-fixture';
+      return request.respond({ status: 200, headers, body: JSON.stringify({
+        algorithm: 'SHA-256', challenge: digest(salt + '1'), maxnumber: 2, salt, signature: 'fixture-only',
+      }) });
+    }
+    if (method === 'POST' && name === '/api/v1/auth/email/code' && result.codeChallenge && !result.codeIssued) {
+      const body = JSON.parse(request.postData());
+      if (body.email !== email || !body.altcha || request.headers().authorization) return deny();
+      result.codeIssued = true;
+      return ok({ expires_in: 600 });
+    }
+    return deny();
+  }
   if (ai && method === 'POST' && name.startsWith('/api/v1/interface/')) {
     return ai.reply(request, name, headers);
   }
@@ -493,11 +512,11 @@ async function openIsolatedTab(context = browser, who = 'owner') {
     result.errors.push(e.message.slice(0, 132));
     await request.abort().catch(() => {});
   }));
-  await page.evaluateOnNewDocument(() => {
+  await page.evaluateOnNewDocument(language => {
     window.WebSocket = class { constructor() { throw Error('offline fixture'); } };
     window.open = () => null;
     if (location.origin === 'http://localhost') {
-      localStorage.setItem('language', 'zh_cn');
+      localStorage.setItem('language', language);
       window.firstTabLabels = [];
       function observe() {
         const labels = Array.from(document.querySelectorAll('ion-tab-button ion-label'))
@@ -507,7 +526,7 @@ async function openIsolatedTab(context = browser, who = 'owner') {
       }
       requestAnimationFrame(observe);
     }
-  });
+  }, who === 'code-fixture' ? 'fr' : 'zh_cn');
   return page;
 }
 
@@ -625,6 +644,64 @@ try {
     await waitVisible('.social-buttons');
     assert.equal(result.loginCount, 0);
     result.agreementReset = true;
+    if (testCodeValidity) {
+      result.step = 'check French email validity at 320px while empty, ready to resend and partially entered';
+      const context = await browser.createIncognitoBrowserContext();
+      try {
+        const form = await openIsolatedTab(context, 'code-fixture');
+        await form.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+        await waitVisible('form .login-btn', form);
+        if (await form.$('input[name=phone]')) await tap('button.email-login-link', form);
+        await waitVisible('input[name=email]', form);
+        await form.type('input[name=email]', email);
+        await tap('button.send-code-btn', form);
+        await waitVisible('#code-validity', form);
+        assert.equal(result.codeIssued, true);
+        await form.evaluate(() => document.fonts.ready.then(() => true));
+        const measure = async entered => {
+          const sample = await form.evaluate(() => {
+            const field = document.querySelector('input[name=code]');
+            const hint = document.getElementById('code-validity');
+            const send = document.querySelector('.send-code-btn').getBoundingClientRect();
+            const box = hint.getBoundingClientRect(), input = field.getBoundingClientRect();
+            const text = document.createRange();
+            text.selectNodeContents(hint);
+            const lines = Array.from(text.getClientRects());
+            return {
+              width: innerWidth, lines: lines.length, entered: field.value.length,
+              label: field.getAttribute('aria-label'), hint: hint.innerText,
+              linked: field.getAttribute('aria-describedby') === hint.id && field.placeholder === hint.innerText,
+              fits: box.width > 0 && box.left >= 0 && box.right <= send.left + 1 && send.right <= innerWidth &&
+                document.documentElement.scrollWidth <= innerWidth && lines.every(line =>
+                  line.left >= box.left - 1 && line.right <= box.right + 1 &&
+                  line.top >= box.top - 1 && line.bottom <= box.bottom + 1),
+              placement: field.value ? box.top >= input.bottom - 1 : box.top < input.bottom && box.bottom > input.top,
+            };
+          });
+          assert.equal(sample.width, 320);
+          assert.equal(sample.entered, entered);
+          assert.equal(sample.label, 'Code de vérification');
+          assert.equal(sample.hint, 'Code valable 10 min');
+          assert.ok(sample.lines && sample.linked && sample.fits && sample.placement, JSON.stringify(sample));
+          return sample;
+        };
+        result.codeValidity = [await measure(0)];
+        // Advance only this throwaway tab's clock. The wider resend label must
+        // leave room for the longer validity text after the cooldown ends.
+        await form.evaluate(() => {
+          const now = Date.now;
+          Date.now = () => now() + 61_000;
+        });
+        await waitVisible('button.send-code-btn', form);
+        result.codeValidity.push(await measure(0));
+        await form.type('input[name=code]', code.slice(0, 2));
+        await form.waitForSelector('.code-field.filled');
+        result.codeValidity.push(await measure(2));
+        assert.equal(result.loginCount, 0);
+      } finally {
+        await context.close();
+      }
+    }
   }
   const deferred = await page.evaluate(() => {
     const meta = document.head.querySelector('meta[name="blinker-device-modules"]');
@@ -645,7 +722,7 @@ try {
   await page.waitForFunction(() => window.firstTabLabels.length === 4);
   result.initialLabels = await page.evaluate(() => window.firstTabLabels);
   assert.deepEqual(result.initialLabels, ['设备', '发现', '工具', '我的']);
-  assert.deepEqual(result.translationRequests, []);
+  assert.deepEqual(result.translationRequests, testCodeValidity ? ['/i18n/fr/fr.json'] : []);
   if (deferred.length) {
     assert.ok(await page.evaluate(names => !document.head.querySelector('meta[name="blinker-device-modules"]') &&
       names.every(n => document.head.querySelectorAll('link[rel="modulepreload"][href="' + n + '"]').length === 1), deferred));
@@ -783,13 +860,31 @@ try {
     result.receivedFailures = 0;
     failedReceived = true;
     await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
-    await page.waitForFunction(() => document.body.innerText.includes('部分区域或共享信息未能更新'));
+    await page.waitForFunction(() => document.body.innerText.includes('共享设备列表暂未更新'));
     await waitVisible(owner);
     const partial = await capture('owner-only');
     assert.ok(result.receivedFailures > 0);
     assert.equal(partial.cards.length, 1);
     assert.ok(partial.cards[0].includes(name));
     result.catalog = { initial: home.cards.length, partial: partial.cards.length };
+    result.step = 'recover the missing shared card without navigating or tapping reload';
+    failedReceived = false;
+    await page.waitForFunction(selector => !document.querySelector('.inventory-notice') &&
+      document.querySelectorAll(selector).length === 2, { timeout: 15000 }, card);
+    const recovered = await capture('owner-recovered');
+    result.catalog.recovered = recovered.cards.length;
+    assert.ok(recovered.cards.some(t => t.includes('接收端样例')));
+    assert.ok(recovered.cards.some(t => t.includes(name)));
+    assert.equal(result.receivedFailures, 1);
+    result.step = 'a persistent outage permits one quiet retry only';
+    const beforeFailure = result.receivedFailures;
+    failedReceived = true;
+    await page.goto(origin + '/', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(() => document.body.innerText.includes('共享设备列表暂未更新'));
+    await sleep(6900);
+    assert.equal(result.receivedFailures - beforeFailure, 2);
+    assert.equal((await capture('owner-persistent-outage')).cards.length, 1);
+    assert.ok(await page.$('.inventory-notice button:not(:disabled)'));
     result.step = 'offline restart after a partial directory refresh';
     result.offlineGets = [];
     offlineGateway = true;
@@ -878,6 +973,8 @@ try {
     await tap(dialog + 'footer .primary');
     await waitVisible('app-imported-layout .save-layout');
     assert.equal(await page.evaluate(() => !!document.querySelector('app-panel-editor')), false);
+    // The illustrative fallback is not evidence of a real manifest.
+    assert.equal(await page.$('app-imported-layout button.use-example'), null);
     assert.equal(result.create, 1);
     assert.equal(result.reveal, 1);
     if (testHistory) {
@@ -1499,7 +1596,7 @@ try {
     if (testRevoked) {
       result.step = 'revoked device removed from home without removing the owner card';
       const after = await capture('after-revocation');
-      assert.equal(await page.evaluate(() => document.body.innerText.includes('部分区域或共享信息未能更新')), false);
+      assert.equal(await page.evaluate(() => !!document.querySelector('app-tab-device .inventory-notice')), false);
       result.directoryReads = result.reads.filter(p => p === '/api/v2/shares/received').length - result.beforeRemoval;
       assert.equal(after.cards.length, 1);
       assert.ok(after.cards[0].includes(name));
