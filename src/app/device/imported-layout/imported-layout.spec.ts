@@ -282,6 +282,85 @@ describe('original Blinker document editing and safe endpoint binding', () => {
     return { data, record, view, root, board, send, generate, key, click, enterEditor };
   }
 
+  it('opens the original settings and prefilled ZIPSON, saves once, and returns without committing later input', async () => {
+    const { click, board, root, view, key, record, send, generate } = await mountPasteEditor();
+    const sample = '{¨config¨{¨background¨{¨img¨¨assets/img/headerbg.jpg¨¨isFull¨»}}¨dashboard¨|{¨type¨¨tex¨¨key¨¨temp¨¨t0¨¨当前温度¨¨cols¨Í¨rows¨Ê´x´É´y´É}÷}';
+    const open = () => {
+      click('.open-config');
+      expect(root.querySelector('.legacy-settings h2')!.textContent).toBe('温室配置导出');
+      expect(root.querySelectorAll('.ieconfig textarea, .ieconfig button')).toHaveLength(2);
+      return root.querySelector<HTMLTextAreaElement>('.configzone')!;
+    };
+    const type = (el: HTMLTextAreaElement, value: string) => {
+      el.value = value;
+      el.dispatchEvent(new Event('input'));
+      view.detectChanges();
+    };
+    try {
+      click('.more');
+      const box = open();
+      expect(root.querySelector('.device-box app-original-board')).toBeNull();
+      expect(parseOriginalLayoutPaste(box.value).document.dashboard[0].key).toBe('old');
+      click('.btn40');
+      expect(localStorage.getItem(key)).toBeNull();
+      type(box, '{bad');
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=alert]')).toBeTruthy();
+      expect(box.value).toBe('{bad');
+      expect(localStorage.getItem(key)).toBeNull();
+      type(box, sample);
+      click('.btn40');
+      expect(root.querySelector('.ieconfig [role=status]')?.textContent).toContain('已更新');
+      const saved = localStorage.getItem(key)!;
+      expect(saved).toContain('当前温度');
+      expect(board.skin.background).toEqual({ img: 'assets/img/headerbg.jpg', isFull: true });
+      expect(board.editing).toBe(false);
+      expect(record.snapshot.layout.data.dashboard[0].key).toBe('old');
+      type(box, '[]');
+      click('.menu-dismiss');
+      expect(parseOriginalLayoutPaste(open().value).document.dashboard[0].key).toBe('temp');
+      expect(localStorage.getItem(key)).toBe(saved);
+      click('.menu-dismiss');
+      click('.menu-dismiss');
+      expect(board.cells[0].widget.key).toBe('temp');
+      expect(root.querySelector('.device-box app-original-board')).toBeTruthy();
+      click('.quick-edit');
+      expect(board.editing).toBe(true);
+      click('.cancel-layout');
+      expect(send).not.toHaveBeenCalled();
+      expect(generate).not.toHaveBeenCalled();
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
+  it('does not overwrite a concurrent layout, or expose config on shared, disabled or stale accounts', async () => {
+    const { click, board, root, view, key, data } = await mountPasteEditor();
+    try {
+      click('.more');
+      click('.open-config');
+      const stale = board.configPage!;
+      localStorage.setItem(key, 'another tab');
+      stale.source = '[]';
+      click('.btn40');
+      expect(stale.error).toContain('未覆盖');
+      expect(board.cells[0].widget.key).toBe('old');
+      expect(localStorage.getItem(key)).toBe('another tab');
+      view.componentRef.setInput('shared', true);
+      view.detectChanges();
+      expect(board.configPage).toBeUndefined();
+      click('.more');
+      expect(root.querySelector('.open-config, .configzone, .quick-edit')).toBeNull();
+      view.componentRef.setInput('shared', false);
+      view.detectChanges();
+      click('.open-config');
+      data.sessionEpoch++;
+      data.authDataChanged.next();
+      view.detectChanges();
+      expect(root.querySelector('.configzone, .quick-edit')).toBeNull();
+      board.updateConfig();
+      expect(localStorage.getItem(key)).toBe('another tab');
+    } finally { view.destroy(); localStorage.removeItem(key); }
+  });
+
   it('keeps a saved picture intact if the screen cannot display it and isolates late events on replacement and cancel', async () => {
     const { view, root, board, record, enterEditor, click, key, send } = await mountPasteEditor();
     const img = 'https://images.example.invalid/garden.jpg?expires=fixture';

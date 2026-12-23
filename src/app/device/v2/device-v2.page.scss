@@ -1,3 +1,4 @@
+@use '../imported-layout/original-settings-row' as legacy;
 @use './panel/panel-grid' as grid;
 @use '../../../theme/control-page-chrome' as chrome;
 
@@ -47,14 +48,9 @@ ion-back-button[originalBack] { display: block; --color: var(--legacy-header); }
 }
 .original-links { padding: 12px; }
 .original-action {
-  display: grid;
-  place-items: center;
-  padding: 0 12px;
-  color: #333;
-  background: transparent;
-  font-size: 14px;
+  @include legacy.settings-row;
   text-decoration: none;
-  min-height: 44px;
+  background: transparent;
 }
 
 // The document owns its spacing and scrolling. The host only reserves chrome.

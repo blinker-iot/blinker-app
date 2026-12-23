@@ -1,5 +1,6 @@
+import { exportOriginalConfig } from './original-config-export';
 import type { ChartLookup } from './original-history';
-import { ChangeDetectorRef, Component, ElementRef, EventEmitter, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
+import { ChangeDetectorRef, Component, ElementRef, EventEmitter, HostListener, Input, OnChanges, OnDestroy, Output, SimpleChanges, ViewChild, inject } from '@angular/core';
 import { OriginalBoardComponent, cell, positions, type Cell } from './original-board';
 import { OriginalWidgetEditorComponent } from './original-widget-editor.component';
 import { OriginalBackgroundPickerComponent } from './original-background-picker.component';
@@ -10,10 +11,10 @@ import { canStartLegacyCanvas, hasLegacyLayout, type LegacyImportRecord } from '
 import { DataService } from '../../core/services/data.service';
 import { HorizontalDragScrollDirective } from '../layouter2/horizontal-drag-scroll.directive';
 import { configList, widgetList } from '../layouter2/widgets/config';
-import { checkedOriginalSkin, originalBackgroundChoice, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
+import { checkedOriginalSkin, isOriginalImagePath, originalBackgroundChoice, originalSkin, type OriginalSkin, readOriginalDocument, type OriginalDocument, type OriginalWidget } from './imported-document';
 import { acceptsOriginalCommand, canUseOriginalControl, originalField, type ImportedCommand } from './original-binding';
 import {
-  entriesOf, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
+  entriesOf, pastedDraftEntry, originalDraftKey, originalLinkedBlankDraftKey, originalPendingDraftKey,
   restoreOriginalDraft, restoreOriginalSkin, storeOriginalDraft, type DraftEntry, type OriginalLayoutContext,
 } from './original-draft';
 import { OriginalAiStudioComponent } from './original-ai-studio.component';
@@ -22,7 +23,7 @@ import { hasNumericInput, originalRange, originalRangeSettings } from './origina
 import { OriginalLayoutPasteComponent, pastedCells } from './original-layout-paste.component';
 import { markOriginalEditing } from '../../sections/device/device-uic/original-layout-editing';
 import { AlertController } from '@ionic/angular';
-import type { OriginalLayoutPaste } from './original-layout-paste';
+import { parseOriginalLayoutPaste, OriginalLayoutSlotError, type OriginalLayoutPaste } from './original-layout-paste';
 
 type StudioSession = { scopeKey: string; endpoints: readonly DeviceUiEndpoint[]; replacementWarning: string };
 
@@ -48,7 +49,10 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   private readonly changeDetector = inject(ChangeDetectorRef, { optional: true });
   // Session changes can arrive without a new record input or user interaction.
   // Re-evaluate the paste box owner before exposing any text to the next user.
-  private readonly accountChanges = this.data.authDataChanged?.subscribe(() => this.changeDetector?.markForCheck());
+  private readonly accountChanges = this.data.authDataChanged?.subscribe(() => {
+    if (this.configPage && !this.canConfigure) this.closeSettings();
+    this.changeDetector?.markForCheck();
+  });
   // The info and editor paste boxes are mutually exclusive. Keep the input
   // in its view, never in the saved layout or the navigation state.
   @ViewChild(OriginalLayoutPasteComponent) private paste?: OriginalLayoutPasteComponent;
@@ -114,6 +118,81 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   editorEndpoints: readonly DeviceUiEndpoint[] = [];
   readonly canControl = (widget: OriginalWidget, field?: DeviceUiEndpoint) => this.enabled(widget, field);
   menuOpen = false;
+  // The v2.0 settings page has one editable ZIPSON field. Keep it separate
+  // from the optional preview/draft flow in device information.
+  configPage?: { source: string; initial: string; error: string; message: string };
+  @Input() shared = false;
+
+  get canConfigure(): boolean {
+    return this.devicePage && !!this.original && !this.editing && !this.infoOpen && !this.shared
+      && this.editable && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
+  }
+
+  openSettings(): void {
+    this.closeSettings();
+    this.menuOpen = true;
+    this.layoutTop?.nativeElement.scrollIntoView?.({ block: 'start' });
+  }
+
+  closeSettings(): void {
+    this.menuOpen = false;
+    this.configPage = undefined;
+  }
+
+  leaveSettingsPage(): void {
+    if (this.configPage) this.configPage = undefined;
+    else this.closeSettings();
+  }
+
+  @HostListener('document:ionBackButton', ['$event'])
+  protected onHardwareBack(event: Event): void {
+    if (!(event instanceof CustomEvent) || typeof event.detail?.register !== 'function') return;
+    const host = this.layoutTop?.nativeElement;
+    if (!this.menuOpen || !host?.getClientRects().length || host.closest('.ion-page-hidden, [aria-hidden="true"]')) return;
+    event.detail.register(10, () => {
+      if (document.querySelector('#blinker-lab-screen-guard')?.getClientRects().length) return;
+      this.leaveSettingsPage();
+      this.changeDetector?.markForCheck();
+    });
+  }
+
+  openConfig(): void {
+    if (!this.menuOpen || !this.canConfigure) return;
+    try {
+      const source = exportOriginalConfig(this.saved, this.savedSkin);
+      this.configPage = { source, initial: source, error: '', message: '' };
+    } catch {
+      this.configPage = { source: '', initial: '', error: '当前配置无法导出。原布局已保留，可以粘贴其他配置。', message: '' };
+    }
+  }
+
+  updateConfig(): void {
+    const page = this.configPage;
+    if (!page || !this.menuOpen || !this.canConfigure || !this.original || this.destroyed) return;
+    page.error = page.message = '';
+    if (page.initial && page.source.trim() === page.initial) {
+      page.message = '配置没有变化';
+      return;
+    }
+    let parsed: OriginalLayoutPaste;
+    try {
+      parsed = parseOriginalLayoutPaste(page.source);
+    } catch (error) {
+      page.error = error instanceof OriginalLayoutSlotError ? error.message : '配置格式有误，请粘贴完整的 ZIPSON 或 JSON。原布局已保留。';
+      return;
+    }
+    const entries = parsed.document.dashboard.map(pastedDraftEntry);
+    // Only bundled pictures can be activated by importing text. A partial
+    // configuration or a remote URL cannot replace an opted-in background.
+    const image = parsed.document.config?.['background']?.img;
+    const skin = image === '' || isOriginalImagePath(image) ? originalSkin(parsed.document) : this.savedSkin;
+    const error = this.persistLayout(entries, skin);
+    if (error) { page.error = error; return; }
+    this.resetBoard(false);
+    this.status = '';
+    page.initial = page.source.trim();
+    page.message = '配置已更新到本机';
+  }
   infoOpen = false;
   @Input() endpoints: readonly DeviceUiEndpoint[] = [];
   @Input() generationScope = '';
@@ -213,6 +292,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   ngOnChanges(changes: SimpleChanges): void {
     if (changes['record'] || changes['allowBlank']) {
+      this.closeSettings();
       this.menuOpen = this.infoOpen = false;
       this.status = '';
       this.customized = false;
@@ -249,8 +329,9 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       }
       this.resetBoard(false);
     }
+    if (this.configPage && !this.canConfigure) this.closeSettings();
     if (changes['hiddenKeys'] || changes['endpoints']) this.editorEndpoints = this.visibleEndpoints();
-    if (this.editing && (!this.editable || this.record.previewOnly)) this.cancel();
+    if (this.editing && (this.shared || !this.editable || this.record.previewOnly)) this.cancel();
     if (this.generatedScope && this.generatedScope !== this.currentScope()) {
       this.cancel();
     } else if (this.studio && (!this.generationActive || this.studio.scopeKey !== this.currentScope())) {
@@ -277,7 +358,8 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
 
   edit(): void {
     this.menuOpen = this.infoOpen = false;
-    if (this.record.previewOnly || !this.editable || !this.original || this.editing) return;
+    this.configPage = undefined;
+    if (this.shared || this.record.previewOnly || !this.editable || !this.original || this.editing) return;
     this.editSession++;
     this.resetBoard(true);
     this.status = '';
@@ -292,7 +374,7 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
   }
 
   get canPasteFromInfo(): boolean {
-    return this.devicePage && this.infoOpen && !this.editing && !!this.original && this.editable
+    return this.devicePage && this.infoOpen && !this.shared && !this.editing && !!this.original && this.editable
       && !this.record.previewOnly && !this.record.snapshot.disabled && this.sameOwner();
   }
 
@@ -462,27 +544,30 @@ export class ImportedLayoutComponent implements OnChanges, OnDestroy {
       pending.reviewBeforeSave();
       return;
     }
-    if (this.loadedRaw === undefined) {
-      this.saveError = '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
-      return;
-    }
     const entries = this.cells.map(({ widget, grid, index }) => ({ index, widget: { ...widget, ...positions(grid) } }));
+    const error = this.persistLayout(entries, this.skin);
+    if (error) { this.saveError = error; return; }
+    this.cancel();
+    this.status = '已保存到本机';
+  }
+
+  private persistLayout(entries: DraftEntry[], skin: OriginalSkin): string | undefined {
+    if (!this.original || !this.sameOwner() || this.loadedRaw === undefined) {
+      return '打开时未能读取本机布局，无法安全保存。当前草稿已保留，请核对后重新打开设备。';
+    }
     try {
-      const written = storeOriginalDraft(this.storageKey!, this.original, entries, this.skin, this.loadedRaw);
+      const written = storeOriginalDraft(this.storageKey!, this.original, entries, skin, this.loadedRaw);
       if (written === undefined) {
-        this.saveError = '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
-        return;
+        return '其他页面已更改这台设备的布局，未覆盖。当前草稿已保留，请核对后重新打开设备。';
       }
       this.loadedRaw = written;
     } catch {
-      this.saveError = '未能保存到本机，请检查存储权限和可用空间后重试。';
-      return;
+      return '未能保存到本机，请检查存储权限和可用空间后重试。';
     }
-    this.savedSkin = this.skin;
+    this.savedSkin = skin;
     this.saved = entries;
     this.customized = true;
-    this.cancel();
-    this.status = '已保存到本机';
+    return undefined;
   }
 
   restore(): void {

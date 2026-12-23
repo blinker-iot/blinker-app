@@ -1,3 +1,4 @@
+@use '../../device/imported-layout/original-settings-row' as legacy;
 :host { --ion-toolbar-background: var(--blinker-bg); color: var(--blinker-text-primary); }
 ion-content { --background: var(--blinker-bg); }
 ion-title { font-size: 18px; }
@@ -72,11 +73,9 @@ ion-back-button[originalBack] {
   }
 }
 .original-action {
-  min-height: 44px;
-  padding: 0 12px;
-  color: #333;
+  @include legacy.settings-row;
+  text-decoration: none;
   background: transparent;
-  font-size: 14px;
 }
 .control-page-header {
   .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

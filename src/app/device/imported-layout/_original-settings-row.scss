@@ -1,0 +1,14 @@
+@mixin settings-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 18px 0 0;
+  color: #333;
+  min-height: 48px;
+  border-radius: 0;
+  font-size: 15px;
+  border-bottom: 1px solid #eee;
+  &::after { content: ''; width: 8px; height: 8px; color: #999; border: solid;
+    border-width: 1px 1px 0 0; transform: rotate(45deg); }
+}

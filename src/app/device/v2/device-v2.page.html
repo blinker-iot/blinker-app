@@ -94,7 +94,7 @@
         <ion-button fill="clear" routerLink="/home/device">返回设备列表</ion-button>
       </section>
     } @else if (showOriginal && originalContext) {
-      <app-imported-layout [chartLookup]="originalChart" [record]="originalContext!" [devicePage]="true" [connected]="connectionReady && !legacyRecord?.previewOnly"
+      <app-imported-layout #legacyBoard [chartLookup]="originalChart" [record]="originalContext!" [devicePage]="true" [shared]="!!device.config.isShared" [connected]="connectionReady && !legacyRecord?.previewOnly"
         [allowReconnect]="showOriginalReconnect" (reconnect)="reconnectOriginal()"
         [generationScope]="originalGenerationScope" [generationActive]="originalGenerationActive" [allowBlank]="!hasOriginal"
         [liveManifest]="snapshot.manifestAccepted && !snapshot.fromCache"
@@ -116,7 +116,7 @@
           } @else { ({{ stateLabel }}) }
         </div>
         <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="selectModernTheme()">切换新版界面</button>
-        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="themePickerRequested.emit()">设备主题</button>
+        <button originalActions class="original-action" type="button" [disabled]="editingOriginal" (click)="legacyBoard.closeSettings(); themePickerRequested.emit()">设备主题</button>
         <a originalActions class="original-action" [routerLink]="['/device-manager', device.id || device.deviceName]">{{ canRevealAuthKey ? '设备设置与授权码' : '设备设置' }}</a>
         <div originalInfo class="original-links">
           <p>{{ device.config.customName }} · {{ stateLabel }}</p>

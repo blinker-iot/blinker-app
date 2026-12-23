@@ -1216,6 +1216,65 @@ try {
     await tap(detail + ' .cancel-layout');
     await waitForOriginal();
     result.pasteSample = sampleGeometry;
+    if (!migrateBlank && !reopenOffline) {
+      result.step = '2.0 settings export, invalid text, direct update, and readback';
+      const field = detail + ' .configzone';
+      const back = detail + ' .menu-dismiss';
+      const update = detail + ' .ieconfig .btn40';
+      const openConfig = async () => {
+        await tap(detail + ' button.more');
+        await waitText(detail + ' .open-config', '界面配置');
+        await tap(detail + ' .open-config');
+        await waitText(detail + ' .legacy-settings h2', '配置导出');
+        await waitVisible(field);
+        await waitText(update, '更新配置');
+        return page.$eval(field, el => el.value);
+      };
+      const replace = async text => {
+        await page.focus(field);
+        await page.keyboard.down('Control');
+        await page.keyboard.press('a');
+        await page.keyboard.up('Control');
+        await page.type(field, text);
+        assert.equal(await page.$eval(field, el => el.value), text);
+        await tap(update);
+      };
+      const close = async () => {
+        await tap(back);
+        await waitVisible(detail + ' .open-config');
+        await tap(back);
+        await waitVisible(detail + ' .quick-edit');
+      };
+      const initial = await openConfig();
+      assert.ok(initial.includes('旧版温度') && !initial.startsWith('{"'));
+      const dimensions = await page.$eval(field, el => {
+        const rect = el.getBoundingClientRect(), button = el.parentElement.querySelector('button').getBoundingClientRect();
+        return { width: Math.round(rect.width), height: Math.round(rect.height),
+          fit: rect.x >= 0 && rect.right <= innerWidth && rect.bottom < button.top && button.bottom <= innerHeight };
+      });
+      assert.equal(dimensions.fit, true);
+      await replace('{broken');
+      await waitText(detail + ' .ieconfig [role=alert]', '原布局已保留');
+      await close();
+      await waitForOriginal();
+      assert.equal(await openConfig(), initial);
+      await replace(sample);
+      await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
+      await close();
+      await waitText(oldBoard, '点我开关灯');
+      assert.deepEqual(await tileGeometry(oldBoard), sampleGeometry);
+      await tap(detail + ' .quick-edit');
+      await waitVisible(detail + ' .cancel-layout');
+      await tap(detail + ' .cancel-layout');
+      const roundTrip = await openConfig();
+      assert.ok(roundTrip.includes('btn-abc') && roundTrip.includes('tex-272') && roundTrip.includes('num-abc')
+        && roundTrip.includes('btn-123'));
+      await replace(initial);
+      await waitText(detail + ' .ieconfig [role=status]', '配置已更新');
+      await close();
+      await waitForOriginal();
+      result.zipsonSettings = { ...dimensions, readback: true, restored: true };
+    }
     await tap(detail + ' button.more');
     await tap(detail + ' .original-menu button:last-child');
     await tap(paste + ' summary');

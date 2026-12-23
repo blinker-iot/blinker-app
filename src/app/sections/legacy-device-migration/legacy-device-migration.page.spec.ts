@@ -810,7 +810,14 @@ describe('legacy device automatic import', () => {
     const checkReadOnly = () => {
       if (!root.querySelector('.original-menu')) openMenu();
       expect(root.querySelector('.original-menu')).toBeTruthy();
+      expect(root.querySelector('.edit-layout, .quick-edit, .open-config, .configzone, .get-key, .open-registered, .original-action, .actions')).toBeNull();
+      // A full-page settings screen unmounts the grid. Verify the actual
+      // read-only panel after returning, then check the menu again.
+      root.querySelector<HTMLButtonElement>('.menu-dismiss')!.click();
+      fixture.detectChanges();
+      expect(root.querySelector('.original-menu, .quick-edit, .open-config')).toBeNull();
       expect(root.querySelector('[data-key="old-lamp"]')).toBeTruthy();
+      openMenu();
       expect(root.querySelector('.original-state')?.textContent).toContain('仅供查看');
       expect(root.querySelector('.edit-layout, .get-key, .open-registered, .original-action, .actions')).toBeNull();
       expect(page.detailMenu).toEqual([]);

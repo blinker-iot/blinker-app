@@ -1,17 +1,17 @@
 <section #layoutTop class="original" aria-label="旧版点灯界面" [class.device-page]="devicePage"
   [class.with-image]="skin.background.img && skin.headerStyle === 'dark'"
   [class.image-ready]="imageReady"
-  [class.is-editing]="editing" (keydown.escape)="menuOpen = false; closeInfo(); finishBackground()">
+  [class.is-editing]="editing" (keydown.escape)="leaveSettingsPage(); closeInfo(); finishBackground()">
   @if (devicePage) {
     @if (skin.background.img) {
-      <div class="device-bg" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
+      <div class="device-bg" [hidden]="menuOpen" [class.full]="skin.background.isFull" [class.offline]="!connected" aria-hidden="true">
         @for (picture of [skin.background]; track picture.img) {
           <img appOriginalBackdrop [src]="picture.img" alt="" referrerpolicy="no-referrer" />
         }
       </div>
     }
     @if (editing) { <span #editStart class="edit-start" aria-hidden="true"></span> }
-    <header class="original-header" [class.edit-header]="editing" [attr.inert]="form || choosingSkin ? '' : null">
+    <header class="original-header" [class.edit-header]="editing" [class.read-write]="!editing && canConfigure" [hidden]="menuOpen" [attr.inert]="form || choosingSkin ? '' : null">
       @if (editing) {
         <div class="left-actions">
           @if (studio; as request) {
@@ -51,22 +51,51 @@
             (click)="save()"><i class="original-icons icon-lock"></i></button>
         </div>
       } @else {
-        <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
-          (click)="menuOpen = !menuOpen"><span></span></button>
+        <div class="view-actions">
+          <button class="more" type="button" aria-label="设备菜单" [attr.aria-expanded]="menuOpen"
+            (click)="openSettings()"><i class="original-icons icon-more"></i></button>
+          @if (canConfigure) {
+            <button class="quick-edit" type="button" aria-label="编辑界面" (click)="edit()">
+              <i class="original-icons icon-edit"></i>
+            </button>
+          }
+        </div>
       }
     </header>
     @if (menuOpen && !editing) {
-      <button class="menu-dismiss" type="button" aria-label="关闭设备菜单" (click)="menuOpen = false"></button>
-      <div class="original-menu">
-        @if (allowReconnect && !connected && !record.previewOnly) {
-          <button type="button" class="original-reconnect" (click)="menuOpen = false; reconnect.emit()">重新连接</button>
+      <section class="legacy-settings" aria-label="设备设置">
+        <header>
+          <button type="button" class="menu-dismiss" [attr.aria-label]="configPage ? '返回设备设置' : '返回设备'"
+            (click)="leaveSettingsPage()"><i class="fal fa-chevron-left"></i></button>
+          <h2>{{ record.snapshot.displayName || record.snapshot.deviceName }}{{ configPage ? '配置导出' : ' 设置' }}</h2>
+        </header>
+        @if (configPage && canConfigure) {
+          <div class="ieconfig">
+            <textarea class="configzone" aria-label="界面配置 ZIPSON" #zone [value]="configPage.source"
+              (input)="configPage.source = zone.value; configPage.message = configPage.error = ''"
+              spellcheck="false" autocorrect="off" autocapitalize="off" autocomplete="off"></textarea>
+            <div class="btnbox">
+              <button type="button" fullbtn class="btn40" (click)="updateConfig()">更新配置</button>
+            </div>
+            @if (configPage.error) { <p role="alert">{{ configPage.error }}</p> }
+            @if (configPage.message) { <p role="status">{{ configPage.message }}</p> }
+          </div>
+        } @else {
+          <div class="original-menu">
+            @if (allowReconnect && !connected && !record.previewOnly) {
+              <button type="button" class="original-reconnect" (click)="closeSettings(); reconnect.emit()">重新连接</button>
+            }
+            @if (canConfigure) {
+              <button type="button" class="open-config" (click)="openConfig()">界面配置</button>
+            }
+            @if (original && editable && !shared && !record.previewOnly && !record.snapshot.disabled) {
+              <button type="button" class="edit-layout" (click)="edit()">编辑界面</button>
+            }
+            <ng-content select="[originalActions]" />
+            <button type="button" (click)="infoOpen = true; closeSettings()">设备资料</button>
+          </div>
         }
-        @if (original && editable && !record.previewOnly) {
-          <button type="button" class="edit-layout" (click)="edit()">编辑界面</button>
-        }
-        <ng-content select="[originalActions]" />
-        <button type="button" (click)="infoOpen = true; menuOpen = false">设备资料</button>
-      </div>
+      </section>
     }
     <div class="device-info" [hidden]="!infoOpen">
       <button type="button" class="close-info" (click)="closeInfo()">返回界面</button>
@@ -76,7 +105,7 @@
       <ng-content select="[originalInfo]" />
     </div>
   }
-  <div #boardBox class="device-box" [hidden]="devicePage && infoOpen" [attr.inert]="form ? '' : null">
+  <div #boardBox class="device-box" [hidden]="devicePage && (infoOpen || menuOpen)" [attr.inert]="form ? '' : null">
   @if (original) {
     @if (!devicePage) {
     <div class="bar">
@@ -103,11 +132,14 @@
         (accept)="applyGenerated(request, $event)" (closed)="closeStudio(request)" />
     } @else {
       @if (cells.length) {
-        <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'"
-          [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
-          [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
-          [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
-          (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
+        <!-- A Gridster created inside a hidden settings page would keep a zero-width grid. -->
+        @if (!menuOpen && !infoOpen) {
+          <app-original-board [style.--plain-caption-ink]="imageReady ? null : '#333'"
+            [chartLookup]="chartLookup" [cells]="cells" [endpoints]="endpoints" [hiddenKeys]="hiddenKeys" [pending]="pending"
+            [offline]="devicePage && !connected" [editing]="editing" [showKeys]="showKeys && !choosingSkin"
+            [enabled]="canControl" [controlScope]="controlScope" (command)="emit($event.item, $event.value)"
+            (press)="beginPress($event)" (inspect)="select($event.item, $event.event)" />
+        }
       } @else {
         @if (canUseExample) {
           <p class="hint">用这台设备的功能搭一份示例。可以继续编辑，保存后生效，不消耗 AI 额度。</p>
